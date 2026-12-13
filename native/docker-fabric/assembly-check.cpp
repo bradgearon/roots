@@ -138,6 +138,11 @@ int main(){
     const auto fused=fuse_graphs(resident);
     require(fused.commands_removed==2&&fused.stages_removed==2&&resident.commands.size()==5);
     require(affine_coefficients(resident.commands[1]).apply(5)==17);
+    require(mark_affine_reductions(resident)==1&&resident.commands[1].aot_reduce_pair);
+    auto different=compile("alloc x 1\nfill x 1\ngraph.begin\nexec.range x 0 16 add:1\nreduce.range x 0 8 r0\ngraph.submit\nfree x\nreturn r0",2*mib);
+    require(mark_affine_reductions(different)==0);
+    auto siblings=compile("alloc x 1\nalloc y 1\nfill x 1\nfill y 2\ngraph.begin\nexec y add:2\nexec x add:1\nreduce x r0\ngraph.submit\nfree x\nfree y\nreturn r0",4*mib);
+    require(mark_affine_reductions(siblings)==0);
     auto observer=compile("alloc x 1\nfill x 1\ngraph.begin\nexec x add:1\nreduce x r0\nexec x mul:2\ngraph.submit\nfree x\nreturn r0",2*mib);
     require(fuse_graphs(observer).commands_removed==0);
     rejects([]{compile("param x 1\nfree x",mib);});
