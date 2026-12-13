@@ -1,4 +1,4 @@
-#include "execution-graph.h"
+#include "aot-graph-fusion.h"
 #include <iostream>
 using namespace roots::memory::container_assembly;
 void require(bool b){if(!b)throw std::runtime_error("contract check failed");}
@@ -121,5 +121,16 @@ int main(){
     rejects([]{compile("alloc x 1\ngraph.begin\nfill x 7",mib);});
     rejects([]{compile("alloc x 1\nfill x 7\ngraph.begin\nexec.reg x mul r0\ngraph.submit\nfree x",2*mib);});
     rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\ngraph.begin\nreduce x r0\nexec.reg.range x 0 4 mul r0\ngraph.submit\ncommit x",65*mib,&chunks);});
+    auto resident=compile("param x 1\ngraph.begin\nexec x add:3\nexec x mul:2\nexec x add:1\nreduce x total\ngraph.submit\nfree x\nreturn total",2*mib,nullptr,true);
+    require(resident.peak_bytes==mib+register_bytes&&resident.expanded==3);
+    const auto fused=fuse_graphs(resident);
+    require(fused.commands_removed==2&&fused.stages_removed==2&&resident.commands.size()==5);
+    require(affine_coefficients(resident.commands[1]).apply(5)==17);
+    auto observer=compile("alloc x 1\nfill x 1\ngraph.begin\nexec x add:1\nreduce x r0\nexec x mul:2\ngraph.submit\nfree x\nreturn r0",2*mib);
+    require(fuse_graphs(observer).commands_removed==0);
+    rejects([]{compile("param x 1\nfree x",mib);});
+    rejects([]{compile("param x 1\nfree x\nalloc y 1\nfree y",mib,nullptr,true);});
+    rejects([]{compile("param x 1\nfree x\nalloc x 1\nfree x",2*mib,nullptr,true);});
+    rejects([]{compile("alloc x 1\nfree x\nparam y 1\nfree y",2*mib,nullptr,true);});
     std::cout<<"container assembly, graph, publication, version, segment, batch, register and stream graph contract passed\n";
 }
