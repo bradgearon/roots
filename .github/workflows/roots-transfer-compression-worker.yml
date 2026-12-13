@@ -63,9 +63,13 @@ jobs:
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/spark-fixture.py "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
           "%RCP_BUILD%\Release\roots-affine-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-q8.bin" || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/spark-fixture.py "%RCP_BUILD%\spark-second.bin" --exclude blk.0.ffn_down.weight --rows 512 --cols 512 || exit /b 1
+          "%RCP_BUILD%\Release\roots-rag-spark-check.exe" "%RCP_BUILD%\spark-float.bin" "%RCP_BUILD%\spark-second.bin" "%RCP_BUILD%\spark-chain.rag" || exit /b 1
       - name: Remove temporary local weight fixtures
         if: always()
         run: |
           set "RCP_BUILD=%RUNNER_TEMP%\roots-rcp-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           if exist "%RCP_BUILD%\spark-float.bin" del "%RCP_BUILD%\spark-float.bin"
           if exist "%RCP_BUILD%\spark-q8.bin" del "%RCP_BUILD%\spark-q8.bin"
+          if exist "%RCP_BUILD%\spark-second.bin" del "%RCP_BUILD%\spark-second.bin"
+          if exist "%RCP_BUILD%\spark-chain.rag" del "%RCP_BUILD%\spark-chain.rag"

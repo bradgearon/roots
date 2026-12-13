@@ -1,12 +1,15 @@
 """Bounded Q8_0 FFN import; no model download, no remote upload."""
 import array
+import argparse
 import contextlib
 import os
 import pathlib
 import struct
 import sys
 
-def extract(path, out, raw_out=None):
+def extract(path, out, raw_out=None, exclude=None, rows_limit=2048, cols_limit=4096):
+    if rows_limit<256 or rows_limit>2048 or cols_limit<256 or cols_limit>4096 or cols_limit%256:
+        raise ValueError("fixture limits")
     destinations = [out.resolve()] + ([raw_out.resolve()] if raw_out is not None else [])
     if path.resolve() in destinations or len(set(destinations)) != len(destinations):
         raise ValueError("fixture destinations must be distinct from model")
@@ -58,14 +61,14 @@ def extract(path, out, raw_out=None):
             if not 1<=n<=4: raise ValueError("bad shape")
             dims=[u64() for _ in range(n)]
             typ,offset=u32(),u64()
-            if typ==8 and n==2 and dims[0]%256==0 and dims[0]>=256 and dims[1]>=256:
+            if name!=exclude and typ==8 and n==2 and dims[0]%256==0 and dims[0]>=256 and dims[1]>=256:
                 rank=0 if "ffn" in name.lower() else 1
                 candidates.append((rank,name,dims,offset))
         if not candidates: raise ValueError("no suitable Q8_0 matrix")
         _,name,dims,offset=min(candidates)
         base=(f.tell()+align-1)//align*align
-        cols=min(dims[0],4096)
-        rows=min(dims[1],2048)
+        cols=min(dims[0],cols_limit)
+        rows=min(dims[1],rows_limit)
         stride=dims[0]//32*34
         if base+offset+stride*dims[1]>size: raise ValueError("truncated tensor")
         with out.open("wb") as dst, (raw_out.open("wb") if raw_out is not None else contextlib.nullcontext()) as raw_dst:
@@ -87,5 +90,11 @@ def extract(path, out, raw_out=None):
 if __name__=="__main__":
     path=pathlib.Path(os.environ.get("ROOTS_LLAMA_SPARK") or r"R:\models\llm\Spark-X2.6-4B-Q8_0.gguf")
     if not path.is_file(): raise SystemExit("local Spark GGUF not visible to worker")
-    if len(sys.argv) not in (2,3): raise SystemExit("usage: spark-fixture.py float-output [q8-output]")
-    extract(path,pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]) if len(sys.argv)==3 else None)
+    parser=argparse.ArgumentParser()
+    parser.add_argument("float_output",type=pathlib.Path)
+    parser.add_argument("q8_output",type=pathlib.Path,nargs="?")
+    parser.add_argument("--exclude")
+    parser.add_argument("--rows",type=int,default=2048)
+    parser.add_argument("--cols",type=int,default=4096)
+    args=parser.parse_args()
+    extract(path,args.float_output,args.q8_output,args.exclude,args.rows,args.cols)

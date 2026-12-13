@@ -264,3 +264,25 @@ compilation, not emitted PTX/native machine code, persistent CUDA graphs,
 general DAG lowering or integration into the existing RFA AOT/JIT engine.
 Tests verify forced and calibrated backends against the CPU encoded oracle,
 including error propagation and malformed plan rejection.
+
+## RAG1 real Spark weight slice chain
+
+The worker imports a second local Q8_0 matrix, excluding the observed
+blk.0.ffn_down.weight source used by the first fixture. The harness
+takes matching 256- or 512-wide square prefixes from these distinct
+tensors and applies two compressed matvecs with synthetic dyadic
+activation and intermediate ReLU. It uses the all-width rate planner
+at 1%, 2.5%, and 5% measured weight NRMSE, and derives a bounded exponent
+range from represented operand envelopes. The second policy is
+calibrated against the CPU encoded intermediate for this fixed input;
+these are conservative qualification budgets, not model quality targets.
+The actual text schedule is compiled to RAG1, written to a local file,
+loaded and executed by the calibrated GPU session. Every packed output
+word and stage error metadata are checked against the CPU encoded
+reference. The independent original-weight FP64 chain measures actual
+hidden/output NRMSE, cosine and the propagated bound. Timing excludes
+diagnostic readback. Temporary schedules/fixtures are removed, with
+no model upload. This is a synthetic two-layer chain of real weight
+slices, not the native Spark FFN topology or token inference. Attention,
+normalization, gated activation, residuals, KV, tokenizer and actual
+model graph import remain unsupported by RAG1.
