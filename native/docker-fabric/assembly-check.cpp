@@ -70,5 +70,16 @@ int main(){
     rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\ncommit x",64*mib,&chunks);});
     rejects([&]{compile("acquire.write.range x data "+gen+" 4 8\ncommit x",2*mib,&shared);});
     rejects([&]{compile("alloc.segmented x 128 64\nfree x",128*mib);});
-    std::cout<<"container assembly, graph, publication, version and segment contract passed\n";
+    const auto mixed=compile("alloc x 1\nalloc y 1\nbatch.begin\nfill x 7\nfill y 8\nexec x add:5\nsum y 2097152\nsum x 3145728\ncheck x 12\nbatch.submit\nfree x\nfree y",2*mib);
+    require(mixed.commands[2].batch&&mixed.commands[2].batch==mixed.commands[3].batch);
+    require(mixed.commands[4].batch!=mixed.commands[3].batch&&mixed.commands[4].batch==mixed.commands[5].batch);
+    require(mixed.commands[6].batch!=mixed.commands[5].batch&&mixed.commands[6].batch==mixed.commands[7].batch);
+    const auto limit=compile("alloc.segmented x 64 64\nfill x 7\nbatch.begin\nsum x 117440512\ncheck x 7\nbatch.submit\nfree x",64*mib);
+    require(limit.commands[2].batch!=limit.commands[3].batch);
+    rejects([]{compile("alloc x 1\nbatch.begin\nfill x 1\nfree x\nbatch.submit",mib);});
+    rejects([]{compile("batch.begin\nbatch.submit",mib);});
+    rejects([]{compile("batch.submit",mib);});
+    rejects([]{compile("alloc x 1\nbatch.begin\nfill x 1",mib);});
+    rejects([]{compile("batch.begin\nbatch.begin",mib);});
+    std::cout<<"container assembly, graph, publication, version, segment and batch contract passed\n";
 }
