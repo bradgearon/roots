@@ -68,3 +68,17 @@ visibility, preserving identity across sorting and shard splitting. The
 loader maps each raw tensor to all intersecting destination ranges and
 keeps uncovered tails blocked. This is producer-side raw tensor telemetry;
 it intentionally does not bypass model postprocessing or admit a GGML graph.
+
+## First model-weight graph consumer
+
+Opt in with `--early-embedding` (and `--early-range-acquire --shared-storage`).
+The mixed observer starts a separate CPU backend and executes the actual
+GGML GET_ROWS graph on the original host token embedding weight once its
+whole range is published. A single explicit token ID (default 1) selects
+the row. The producer continues ingesting later ranges while the future
+runs; the future joins before any model postprocessing or cleanup. The
+result is compared to the same one-row operation after ingress. This does
+not reuse the output in the request or execute transformer layers yet, and
+requires the embedding to be in the mixed host plan. The smoke test only
+qualifies the probe if the graph finishes before ingress ends and the
+computed results match. No GPU model readback is performed.

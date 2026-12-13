@@ -101,7 +101,9 @@ def main():
     p.add_argument("--gpu-timestamps",action="store_true",help="Profile startup GPU copy intervals without extra fence waits")
     p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
-    p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup; does not dispatch early inference")
+    p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
+    p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-embedding-token",type=int,default=1,help="Token ID for the experimental embedding graph")
     p.add_argument("--fuse-retirement",action="store_true",help="Signal slot retirement on existing final compute submissions")
     p.add_argument("--inference-timestamps",action="store_true",help="Bounded GPU compute and DMA timestamps")
     p.add_argument("--auto-retained",action="store_true",help="Cap execution pool and retained weights using actual free VRAM")
@@ -143,6 +145,10 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_embedding and (not a.early_range_acquire or not a.shared_storage):
+        p.error("--early-embedding requires --early-range-acquire and --shared-storage")
+    if not 0<=a.early_embedding_token<=2147483647:
+        p.error("early embedding token must fit a nonnegative int32")
     if a.early_range_acquire and not a.shared_storage:
         p.error("--early-range-acquire requires --shared-storage")
     if a.shared_storage: a.parallel_host=True
@@ -262,6 +268,8 @@ def main():
     env["WDS_NVME_ROOTSMAP_CPU"]="1" if a.striped_cpu else "0"
     env["WDS_NVME_SHARED_STORAGE"]="1" if a.shared_storage else "0"
     env["WDS_NVME_EARLY_RANGE_ACQUIRE"]="1" if a.early_range_acquire else "0"
+    env["WDS_NVME_EARLY_EMBEDDING"]="1" if a.early_embedding else "0"
+    env["WDS_NVME_EARLY_EMBEDDING_TOKEN"]=str(a.early_embedding_token)
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -562,6 +570,18 @@ def main():
     if a.early_range_acquire and a.load_order=="layer-fine" and not report["raw_tensor_visibility_observed"]:
         report["fast_observed"]=False
         report["raw_tensor_visibility_warning"]="Fine plan did not qualify raw tensor range coverage."
+    report["early_embedding_requested"]=a.early_embedding
+    report["early_embedding_rows"]=[
+        dict(token=int(token),elements=int(elements),pending_at_submit=int(pending),
+             start_ms=float(start),end_ms=float(end),ingress_end_ms=float(ingress),
+             overlap=bool(int(overlap)),retired_before_end=bool(int(retired)),match=bool(int(match)),reused=bool(int(reused)))
+        for token,elements,pending,start,end,ingress,overlap,retired,match,reused in re.findall(
+            r"roots early embedding graph: token=(\d+) elements=(\d+) pending_at_submit=(\d+) start_ms=([\d.]+) end_ms=([\d.]+) ingress_end_ms=([\d.]+) overlap=([01]) retired_before_end=([01]) match=([01]) reused=([01])",text)]
+    report["early_embedding_observed"]=any(r["retired_before_end"] and r["match"] and r["elements"]>0
+        for r in report["early_embedding_rows"])
+    if a.early_embedding and not report["early_embedding_observed"]:
+        report["fast_observed"]=False
+        report["early_embedding_warning"]="Actual embedding execution before ingress completion not qualified."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]
