@@ -108,3 +108,5 @@ jobs:
           echo "persistent publication, read-only acquisition, budget, failed reader cleanup and destruction validated"
 
           bash native/docker-fabric/qualify-versions.sh roots-fabric:ci "$sock"
+
+          bash native/docker-fabric/qualify-segments.sh roots-fabric:ci "$sock"
