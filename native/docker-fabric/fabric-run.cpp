@@ -75,9 +75,87 @@ static bytes retained(const publications& registry){
     bytes total=0;for(const auto& e:registry)total+=e.second.data.length;return total;
 }
 using parameter_map=std::unordered_map<std::string,rv::view>;
+struct graph_packet {
+    size_t end=0,descriptors=0,fused_reductions=0;
+    bool uses_bank=false,defines_bank=false,stable=false;
+    uint64_t defined_mask=0;
+    std::vector<fabric::native_binding> bindings;
+    std::vector<std::vector<cuda_allocation::graph_op>> stages;
+};
+template<class Get,class Resident>
+static graph_packet prepare_graph(const ca::plan& p,size_t index,Get&& get,Resident&& is_resident,bool replay,bool fuse_reduce){
+    graph_packet packet;
+    const auto& c=p.commands.at(index);
+    auto& end=packet.end;end=index;
+    auto& bindings=packet.bindings;
+    auto& stages=packet.stages;
+    size_t stage_id=0;auto& descriptors=packet.descriptors;auto& fused_reductions=packet.fused_reductions;
+    auto& uses_bank=packet.uses_bank;auto& defines_bank=packet.defines_bank;auto& stable_bindings=packet.stable;stable_bindings=replay;
+    for(;end<p.commands.size()&&p.commands[end].chain==c.chain;++end){
+        const auto& item=p.commands[end];
+        if(item.stage!=stage_id){
+            stage_id=item.stage;stages.emplace_back();
+        }
+        auto& stage=stages.back();
+        if(item.code==ca::op::reg_add){
+            uses_bank=true;
+            stage.push_back({SIZE_MAX,6,item.aot_graph?item.graph_mul:static_cast<uint32_t>(item.ra),item.aot_graph?item.graph_add:static_cast<uint32_t>(item.rb),item.aot_graph?item.graph_slot:static_cast<uint32_t>(item.rd)});
+            packet.defined_mask|=uint64_t(1)<<item.rd;
+            ++descriptors;continue;
+        }
+        stable_bindings=stable_bindings&&is_resident(item.x);
+        const bool write=item.code!=ca::op::reduce_reg;
+        uint32_t opcode=0,mul=0,add=0,slot=0;
+        if(item.aot_graph){
+            opcode=item.graph_opcode;mul=item.graph_mul;add=item.graph_add;slot=item.graph_slot;
+            if(item.code==ca::op::reduce_reg)uses_bank=defines_bank=true;
+            if(item.code==ca::op::exec_reg)uses_bank=true;
+        }else if(item.code==ca::op::exec){
+            auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;
+        }else if(item.code==ca::op::fill){
+            opcode=1;add=static_cast<uint32_t>(item.value);
+        }else if(item.code==ca::op::reduce_reg){
+            uses_bank=defines_bank=true;opcode=2;slot=static_cast<uint32_t>(item.rd);
+        }else if(item.code==ca::op::exec_reg){
+            uses_bank=true;opcode=item.value==1?4:5;slot=static_cast<uint32_t>(item.ra);
+        }else throw std::logic_error("invalid graph command");
+        const bool pair=fuse_reduce&&item.aot_reduce_pair;
+        if(pair){
+            const auto& reduction=p.commands.at(end+1);
+            opcode=3;auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;slot=static_cast<uint32_t>(reduction.rd);
+            uses_bank=defines_bank=true;++fused_reductions;
+        }
+        if(opcode==2||opcode==3)packet.defined_mask|=uint64_t(1)<<slot;
+        const auto before=descriptors;
+        rv::visit(get(item.x),item.offset,item.size,write,[&](const address& h,bytes n){
+            stage.push_back({bindings.size(),opcode,mul,add,slot});
+            bindings.push_back({h,n,write});++descriptors;
+        });
+        if(item.descriptor_count&&descriptors-before!=item.descriptor_count)
+            throw std::logic_error("graph descriptor template mismatch");
+        if(pair)++end;
+    }
+
+    return packet;
+}
+// Only observe graph-produced registers after a suffix containing no
+// computations. Returning a duplicate register does not require a second DMA.
+static uint64_t graph_readback_mask(const ca::plan& p,size_t end,uint64_t defined){
+    uint64_t mask=0;
+    for(size_t i=end;i<p.commands.size();++i){
+        const auto& c=p.commands[i];
+        if(c.code==ca::op::free)continue;
+        if(c.code!=ca::op::return_reg&&c.code!=ca::op::check_reg)break;
+        mask|=(uint64_t(1)<<c.ra)&defined;
+    }
+    return mask;
+}
 static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,publications& registry,
                     const parameter_map* parameters=nullptr,std::vector<uint64_t>* returns=nullptr,
                     const address* persistent_bank=nullptr,bool replay=false){
+    const bool integrated_readback=returns&&!ram&&!ca::env_one("ROOTS_RFC_DISABLE_ASYNC_READBACK");
+    uint64_t cached_scalar_mask=0;
+    std::array<uint64_t,64> cached_scalars{};
     bytes parameter_bytes=0;
     if(parameters)for(const auto& e:*parameters)parameter_bytes+=e.second.length;
     std::unordered_map<std::string,const rv::view*> active_parameters;
@@ -111,53 +189,11 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
         const auto* serial_mode=std::getenv("ROOTS_FABRIC_SERIAL_SEGMENTS");
         if(c.chain&&!ram&&!(serial_mode&&std::string_view(serial_mode)=="1")){
             const auto start=clock_type::now();
-            size_t end=index;
-            std::vector<fabric::native_binding> bindings;
-            std::vector<std::vector<cuda_allocation::graph_op>> stages;
-            size_t stage_id=0,descriptors=0,fused_reductions=0;
-            bool uses_bank=false,defines_bank=false,stable_bindings=replay;
-            for(;end<p.commands.size()&&p.commands[end].chain==c.chain;++end){
-                const auto& item=p.commands[end];
-                if(item.stage!=stage_id){
-                    stage_id=item.stage;stages.emplace_back();
-                }
-                auto& stage=stages.back();
-                if(item.code==ca::op::reg_add){
-                    uses_bank=true;
-                    stage.push_back({SIZE_MAX,6,item.aot_graph?item.graph_mul:static_cast<uint32_t>(item.ra),item.aot_graph?item.graph_add:static_cast<uint32_t>(item.rb),item.aot_graph?item.graph_slot:static_cast<uint32_t>(item.rd)});
-                    ++descriptors;continue;
-                }
-                stable_bindings=stable_bindings&&active_parameters.contains(item.x);
-                const bool write=item.code!=ca::op::reduce_reg;
-                uint32_t opcode=0,mul=0,add=0,slot=0;
-                if(item.aot_graph){
-                    opcode=item.graph_opcode;mul=item.graph_mul;add=item.graph_add;slot=item.graph_slot;
-                    if(item.code==ca::op::reduce_reg)uses_bank=defines_bank=true;
-                    if(item.code==ca::op::exec_reg)uses_bank=true;
-                }else if(item.code==ca::op::exec){
-                    auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;
-                }else if(item.code==ca::op::fill){
-                    opcode=1;add=static_cast<uint32_t>(item.value);
-                }else if(item.code==ca::op::reduce_reg){
-                    uses_bank=defines_bank=true;opcode=2;slot=static_cast<uint32_t>(item.rd);
-                }else if(item.code==ca::op::exec_reg){
-                    uses_bank=true;opcode=item.value==1?4:5;slot=static_cast<uint32_t>(item.ra);
-                }else throw std::logic_error("invalid graph command");
-                const bool pair=fuse_reduce&&item.aot_reduce_pair;
-                if(pair){
-                    const auto& reduction=p.commands.at(end+1);
-                    opcode=3;auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;slot=static_cast<uint32_t>(reduction.rd);
-                    uses_bank=defines_bank=true;++fused_reductions;
-                }
-                const auto before=descriptors;
-                rv::visit(get(item.x),item.offset,item.size,write,[&](const address& h,bytes n){
-                    stage.push_back({bindings.size(),opcode,mul,add,slot});
-                    bindings.push_back({h,n,write});++descriptors;
-                });
-                if(item.descriptor_count&&descriptors-before!=item.descriptor_count)
-                    throw std::logic_error("graph descriptor template mismatch");
-                if(pair)++end;
-            }
+            auto packet=prepare_graph(p,index,get,[&](const std::string& name){return active_parameters.contains(name);},replay,fuse_reduce);
+            const auto end=packet.end,descriptors=packet.descriptors,fused_reductions=packet.fused_reductions;
+            auto& bindings=packet.bindings;auto& stages=packet.stages;
+            const bool uses_bank=packet.uses_bank,defines_bank=packet.defines_bank,stable_bindings=packet.stable;
+            const auto readback=integrated_readback?graph_readback_mask(p,end,packet.defined_mask):0;
             if(uses_bank&&!bank){
                 if(!defines_bank)throw std::logic_error("missing graph register bank");
                 bank.emplace(memory.allocate(hw,ca::register_bytes));
@@ -166,16 +202,17 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             cuda_allocation::graph_execution result;
             try{
                 memory.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
-                    result=cuda_allocation::execute_graph(spans,bindings,stages,uses_bank,stable_bindings&&(!uses_bank||persistent_bank));
+                    result=cuda_allocation::execute_graph(spans,bindings,stages,uses_bank,stable_bindings&&(!uses_bank||persistent_bank),readback);
                 });
             }catch(const std::exception& e){
                 throw std::runtime_error("graph starting line "+std::to_string(c.line)+": "+e.what());
             }
+            cached_scalar_mask=result.readback_mask;cached_scalars=result.scalar_values;
             log<<"graph="<<c.chain<<" dispatch=stream_graph commands="<<end-index
                <<" stages="<<stages.size()<<" descriptors="<<descriptors<<" affine_reduce_fused="<<fused_reductions
                <<" kernel_launches="<<result.launches<<" completion_waits="<<result.completion_waits
                <<" zero_operations="<<result.zero_operations<<" descriptor_upload_bytes="<<result.descriptor_upload_bytes
-               <<" scalar_readback_bytes=0 cache_hit="<<(result.cache_hit?"yes":"no")
+               <<" scalar_readback_bytes="<<result.scalar_readback_bytes<<" async_scalar_readback="<<(result.readback_mask?"yes":"no")<<" cache_hit="<<(result.cache_hit?"yes":"no")
                <<" descriptor_cache_hit="<<(result.descriptor_hit?"yes":"no")<<" graph_replay="<<(result.replayed?"yes":"no")
                <<" graph_captured="<<(result.captured?"yes":"no")<<" graph_launches="<<result.graph_launches
                <<" setup_ms="<<result.setup_ms<<" enqueue_ms="<<result.enqueue_ms
@@ -388,11 +425,13 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             }
             case ca::op::return_reg:case ca::op::check_reg:{
                 if(!bank)throw std::logic_error("missing register bank");
-                uint64_t value=0;memory.download(fabric::offset(*bank,c.ra*8),&value,8);
+                const bool cached=(cached_scalar_mask&(uint64_t(1)<<c.ra))!=0;
+                uint64_t value=0;
+                if(cached)value=cached_scalars[c.ra];else memory.download(fabric::offset(*bank,c.ra*8),&value,8);
                 if(c.code==ca::op::check_reg&&value!=c.value)throw std::runtime_error("register mismatch");
                 if(returns&&c.code==ca::op::return_reg)returns->push_back(value);
-                metrics<<" register="<<c.x<<" result="<<value<<" result_bytes=8 scalar_readback_bytes="<<(ram?0:8)
-                       <<" validated=yes";break;
+                metrics<<" register="<<c.x<<" result="<<value<<" result_bytes=8 scalar_readback_bytes="<<((ram||cached)?0:8)
+                       <<" scalar_cache_hit="<<(cached?"yes":"no")<<" validated=yes";break;
             }
             case ca::op::gemm:{
                 cuda_allocation::matrix_execution r;
