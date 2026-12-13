@@ -109,6 +109,7 @@ def main():
     p.add_argument("--storage-depth",type=int,default=12,help="Startup global staging slots")
     p.add_argument("--storage-chunk-kib",type=int,default=16384,help="Startup maximum request size in KiB")
     p.add_argument("--storage-inflight-mib",type=int,default=256,help="Startup staging budget in MiB")
+    p.add_argument("--ordinary-host-staging",action="store_true",help="Use a bounded additional VirtualAlloc CPU staging pool, not Vulkan-mapped backing")
     p.add_argument("--gpu-reserved-slots",type=int,default=0,help="Reserve logical GPU staging capacity when CPU reads/copies accumulate")
     p.add_argument("--host-copy-workers",type=int,default=0,help="Bounded asynchronous staging-to-CPU copy workers (0 synchronous)")
     p.add_argument("--early-cpu-threads",type=int,choices=range(0,65),default=0,metavar="0..64",help="Independent early CPU graph thread count (0 retains backend default)")
@@ -291,6 +292,8 @@ def main():
         p.error("storage depth even 2..32, chunk 64..65536 KiB aligned to 64 KiB, budget 64..2048 MiB; depth times chunk must fit budget")
     if not 0<=a.storage_rank_window<=64:
         p.error("storage rank window must be 0..64")
+    if a.ordinary_host_staging and (not a.gpu_reserved_slots or not a.host_copy_workers or a.direct_host_ingress):
+        p.error("ordinary CPU staging requires reservation and copy workers; disable direct host ingress")
     if not 0<=a.gpu_reserved_slots<a.storage_depth or (a.gpu_reserved_slots and not a.host_copy_workers):
         p.error("GPU reserved slots must be less than depth and require CPU copy workers")
     if not 0<=a.host_copy_workers<=8 or a.host_copy_workers>a.storage_depth:
@@ -352,6 +355,7 @@ def main():
                WDS_NVME_GPU_PUBLICATION_CACHE="1",WDS_NVME_SERVER_POOL_MIB="0",
                WDS_NVME_SECTOR_LAYOUT="1",WDS_NVME_STREAM="1",WDS_NVME_PACK_SECTORS="1",
                WDS_NVME_COALESCE="1",WDS_NVME_CHUNK_KIB=str(a.storage_chunk_kib),WDS_NVME_QUEUE_DEPTH=str(a.storage_depth),
+               WDS_NVME_ORDINARY_HOST_STAGING="1" if a.ordinary_host_staging else "0",
                WDS_NVME_GPU_RESERVED_SLOTS=str(a.gpu_reserved_slots),
                WDS_NVME_HOST_COPY_WORKERS=str(a.host_copy_workers),
                WDS_NVME_DIRECT_HOST_INGRESS="1" if a.direct_host_ingress else "0",
@@ -1224,6 +1228,21 @@ def main():
     if a.host_copy_workers and not report["async_host_copy_observed"]:
         report["fast_observed"]=False
         report["async_host_copy_warning"]="Async host copy did not account for every staged CPU byte."
+    report["ordinary_host_staging_requested"]=a.ordinary_host_staging
+    report["ordinary_host_staging_rows"]=[dict(slots=int(s),capacity=int(c),bytes=int(b),fallback=int(f),peak=int(p),alloc_ms=float(a),copy_ms=float(m))
+        for s,c,b,f,p,a,m in re.findall(r"roots ordinary CPU staging: slots=(\d+) capacity=(\d+) bytes=(\d+) fallback=(\d+) peak=(\d+) alloc_ms=([\d.]+) copy_ms=([\d.]+)",text)]
+    report["ordinary_host_staging_bytes"]=sum(r["bytes"] for r in report["ordinary_host_staging_rows"])
+    report["ordinary_host_staging_fallback_bytes"]=sum(r["fallback"] for r in report["ordinary_host_staging_rows"])
+    report["ordinary_host_staging_capacity"]=max((r["capacity"] for r in report["ordinary_host_staging_rows"]),default=0)
+    report["ordinary_host_staging_alloc_ms"]=sum(r["alloc_ms"] for r in report["ordinary_host_staging_rows"])
+    report["ordinary_host_staging_observed"]=bool(a.ordinary_host_staging and report["ordinary_host_staging_rows"] and
+        report["ordinary_host_staging_bytes"]>0 and
+        report["ordinary_host_staging_bytes"]+report["ordinary_host_staging_fallback_bytes"]==report["host_ingress_staged_bytes"] and
+        all(0<r["peak"]<=r["slots"]==a.storage_depth-a.gpu_reserved_slots and
+            r["capacity"]==r["slots"]*a.storage_chunk_kib*1024 for r in report["ordinary_host_staging_rows"]))
+    if a.ordinary_host_staging and not report["ordinary_host_staging_observed"]:
+        report["fast_observed"]=False
+        report["ordinary_host_staging_warning"]="Ordinary CPU pool was not exercised or accounting did not qualify."
     report["gpu_reserved_slots_requested"]=a.gpu_reserved_slots
     report["staging_reservation_rows"]=[dict(depth=int(d),reserved=int(r),host_limit=int(l),host_peak=int(p),gpu_admissions=int(g),host_loans=int(h))
         for d,r,l,p,g,h in re.findall(r"roots staging reservation: depth=(\d+) gpu_reserved=(\d+) host_limit=(\d+) host_peak=(\d+) gpu_admissions=(\d+) host_loans=(\d+)",text)]

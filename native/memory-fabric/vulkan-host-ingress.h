@@ -264,6 +264,50 @@ class vulkan_host_ingress {
             }
         }
         const size_t host_limit=depth-gpu_reserved;
+        // Experimental independent CPU backing. Keep the same total
+        // outstanding I/O slots; only the source memory of CPU copies changes.
+        // The additional ordinary RAM is bounded by the CPU admission cap.
+        const char* pool_env=std::getenv("WDS_NVME_ORDINARY_HOST_STAGING");
+        const bool ordinary_requested=mode==pass::combined&&pool_env&&std::strcmp(pool_env,"1")==0&&worker_count;
+        if(ordinary_requested&&!gpu_reserved)
+            throw std::invalid_argument("ordinary host staging requires GPU slot reservation");
+        const size_t ordinary_slots=ordinary_requested?host_limit:0;
+        const bytes ordinary_capacity=bytes(ordinary_slots)*chunk_;
+        auto free_ordinary=[](unsigned char* p){if(p)VirtualFree(p,0,MEM_RELEASE);};
+        const auto ordinary_start=clock::now();
+        std::unique_ptr<unsigned char,decltype(free_ordinary)> ordinary(
+            ordinary_slots?static_cast<unsigned char*>(VirtualAlloc(nullptr,host_size(ordinary_capacity),
+                MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)):nullptr,free_ordinary);
+        if(ordinary_slots&&!ordinary)throw std::runtime_error("VirtualAlloc ordinary CPU staging");
+        const double ordinary_alloc_ms=ordinary_slots?ms(ordinary_start):0;
+        std::array<bool,wds_nvme::max_depth> ordinary_busy{};
+        std::array<size_t,wds_nvme::max_depth> ordinary_index{};
+        ordinary_index.fill(SIZE_MAX);
+        bytes ordinary_bytes=0,ordinary_fallback_bytes=0;
+        size_t ordinary_peak=0,ordinary_active=0;
+        double ordinary_copy_ms=0;
+        auto staging_source=[&](size_t j)->unsigned char*{
+            const auto k=ordinary_index[j];
+            return k==SIZE_MAX?host_+host_size(bytes(j)*chunk_):
+                ordinary.get()+host_size(bytes(k)*chunk_);
+        };
+        auto acquire_ordinary=[&](size_t j){
+            if(ordinary_index[j]!=SIZE_MAX)throw std::logic_error("stale CPU staging lease");
+            for(size_t k=0;k<ordinary_slots;++k)if(!ordinary_busy[k]){
+                ordinary_busy[k]=true;ordinary_index[j]=k;
+                ordinary_peak=std::max(ordinary_peak,++ordinary_active);return;
+            }
+            // Reservation may loan slots to CPU after GPU reads finish.
+            // Those loans use the existing Vulkan backing without over-allocation.
+        };
+        auto retire_ordinary=[&](size_t j,bytes length,double copy_ms){
+            if(!ordinary_slots)return;
+            const auto k=ordinary_index[j];
+            if(k==SIZE_MAX){ordinary_fallback_bytes+=length;return;}
+            if(!ordinary_busy[k]||!ordinary_active)throw std::logic_error("CPU staging lease accounting");
+            ordinary_busy[k]=false;ordinary_index[j]=SIZE_MAX;--ordinary_active;
+            ordinary_bytes+=length;ordinary_copy_ms+=copy_ms;
+        };
         // Track destination publication, not merely completion of ReadFile.
         // A range can span several shards and several independently retiring slots.
         const auto publication_start=clock::now();
@@ -374,7 +418,7 @@ class vulkan_host_ingress {
                         if(!ResetEvent(s.event))throw std::runtime_error("reset host copy event");
                         {
                             std::lock_guard<std::mutex> guard(host_mutex);
-                            host_jobs.push_back({j,p.host_dest,host_+host_size(bytes(j)*chunk_),size_t(got)});
+                            host_jobs.push_back({j,p.host_dest,staging_source(j),size_t(got)});
                             s.state=slot_state::host_copying;++host_copying;++host_copy_jobs;
                             host_copy_peak=std::max(host_copy_peak,host_copying);
                         }
@@ -419,6 +463,7 @@ class vulkan_host_ingress {
                     const auto& p=pieces[s.piece_index];
                     host_copy_ms+=done.duration;
                     staged_host_bytes+=p.length;host_async_bytes+=p.length;
+                    retire_ordinary(j,p.length,done.duration);
                     publish_host(p);
                     s.state=slot_state::free;--host_copying;progress=true;
                 }
@@ -466,8 +511,9 @@ class vulkan_host_ingress {
                     const auto t=clock::now();
                     // Final host memory remains loader-owned until publication.
                     // Direct reads retain the same slot/event/cancellation lifetime.
+                    if(ordinary_slots&&p.host_dest&&!p.direct_host)acquire_ordinary(j);
                     auto* read_dest=mode==pass::combined&&p.direct_host?p.host_dest:
-                        host_+host_size(bytes(j)*chunk_);
+                        staging_source(j);
                     const BOOL ok=ReadFile(s.file,read_dest,DWORD(p.length),nullptr,&s.ov);
                     const DWORD error=ok?ERROR_SUCCESS:GetLastError();r.submit_ms+=ms(t);
                     if(!ok&&error!=ERROR_IO_PENDING)throw std::runtime_error("rolling ReadFile rejected: "+std::to_string(error));
@@ -519,6 +565,13 @@ class vulkan_host_ingress {
                 (unsigned long long)staged_host_bytes,host_copy_ms);
         }
         if(mode==pass::combined&&host_active)throw std::runtime_error("unretired host slots");
+        if(ordinary_slots){
+            if(ordinary_active||ordinary_bytes+ordinary_fallback_bytes!=staged_host_bytes)
+                throw std::runtime_error("ordinary staging accounting mismatch");
+            std::fprintf(stderr,"roots ordinary CPU staging: slots=%zu capacity=%llu bytes=%llu fallback=%llu peak=%zu alloc_ms=%.3f copy_ms=%.3f\n",
+                ordinary_slots,(unsigned long long)ordinary_capacity,(unsigned long long)ordinary_bytes,
+                (unsigned long long)ordinary_fallback_bytes,ordinary_peak,ordinary_alloc_ms,ordinary_copy_ms);
+        }
         if(gpu_reserved){
             std::fprintf(stderr,"roots staging reservation: depth=%zu gpu_reserved=%zu host_limit=%zu host_peak=%zu gpu_admissions=%zu host_loans=%zu\n",
                 depth,gpu_reserved,host_limit,host_active_peak,reserved_gpu_admissions,loaned_host_admissions);
