@@ -356,7 +356,7 @@ static size_t wds_vk_slot_dma_issue(ggml_backend_t backend,ggml_backend_t * sour
     }
     auto cpy=ggml_vk_create_context(ctx,ctx->transfer_cmd_pool);
     ggml_vk_ctx_begin(ctx->device,cpy);
-    for (const auto & r:regions)
+    for (auto & r:regions)
         ggml_vk_buffer_copy_async(cpy,r.to,r.to_offset,r.from,r.from_offset,r.bytes);
     ggml_vk_ctx_end(cpy);
     // No host staging or deferred memcpy: sources are already pinned.
