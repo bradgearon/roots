@@ -574,3 +574,22 @@ warm performance comparison. Build/configuration failures are not retried.
 Single-round timings are not directly comparable to prior warm-round
 results, even though the resident fast path can be exercised within the
 first round. No changes to the engine or parity requirements.
+
+### Q6 gate routing and batched victim ranking
+
+`--native-ffn-gate-b warp4` uses four independent warp-local Q6_K
+paired projection/GEGLU rows per block, without CTA reduction barriers.
+The default block route remains unchanged. Mixed Q4/Q6 gates retain the
+block route. `auto` times both Q6 candidates on the backend stream for
+each new (rows,cols) shape, with a warmup and three timed launches per
+candidate, then caches the winning route for the session. Calibration
+writes the same validated GLU output, and is excluded from dispatch
+counts but included in inference wall time. It changes FP32 reduction
+order; exact greedy parity must qualify both explicit routes before use.
+No claim of universal speedup or cross-session tuning cache.
+
+`--page-evict-batch-b 1` sorts legal next-use victims once per pressured
+window instead of rescanning the catalog after every eviction. The same
+distance, charge, recency and index ordering applies; mapping retirement
+and physical budget checks remain unchanged. The quick worker suite
+selects seven focused controls/new paths, one round and one failure retry.

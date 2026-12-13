@@ -104,11 +104,16 @@ def main():
             cases.append((f"global-{'window' if demand else 'slice'}-{local_mib}-{global_mib}",
                           GEMMA, args + (["--global-window","1"] if demand else []),
                           ["live_global_page","live_page"] + (["live_global_window"] if demand else [])))
+    cases.extend([
+        ("gate-warp4", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","stock","--native-ffn-gate-b","warp4","--native-ffn-profile-b","1"], ["live_native_ffn","live_native_gate","live_native_ffn_profile"]),
+        ("gate-auto", SPARK, ["--native-ffn-b","1","--native-ffn-down-b","stock","--native-ffn-gate-b","auto"], ["live_native_ffn","live_native_gate"]),
+        ("packed-evict-batch", SPARK, paging + ["--page-pack-b","1","--page-evict-batch-b","1"], ["live_page_pack","live_page","live_page_evict_batch"]),
+    ])
     if suite == "quick":
         # One focused regression set; do not repeat the entire history
         # of kernel/budget combinations on each development push.
-        selected = {"stock", "ffn-hybrid", "packed-batch", "resident-fast",
-                    "global-slice-5120-8192", "global-window-5120-8192"}
+        selected = {"stock", "ffn-hybrid", "gate-warp4", "gate-auto",
+                    "packed", "packed-evict-batch", "resident-fast"}
         cases = [case for case in cases if case[0] in selected]
         if {case[0] for case in cases} != selected:
             raise SystemExit("Quick suite configuration missing")
@@ -124,7 +129,7 @@ def main():
             path = local / (os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+label+f"-attempt{attempt}.log")
             markers = {}
             parity_rounds = set()
-            fast_coverage = batch_coverage = False
+            fast_coverage = batch_coverage = eviction_coverage = False
             with path.open("w", encoding="utf-8") as log:
                 with subprocess.Popen([str(exe),"interleave","--model",str(model_a),"--model-b",str(GEMMA),
                                        *common,*args], cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -142,6 +147,8 @@ def main():
                             fast_coverage |= bool(re.search(r"fast_graphs=[1-9]\d*", line))
                         if line.startswith("live_page_batch validated=yes"):
                             batch_coverage |= bool(re.search(r"copy_submissions_saved=[1-9]\d*", line))
+                        if line.startswith("live_page_evict_batch validated=yes"):
+                            eviction_coverage |= bool(re.search(r"victims=[1-9]\d*", line))
                         for marker in required:
                             if line.startswith(marker+" validated=yes"):
                                 markers[marker] = markers.get(marker,0)+1
@@ -156,6 +163,8 @@ def main():
                 ok = ok and fast_coverage
             if "live_page_batch" in required:
                 ok = ok and batch_coverage
+            if "live_page_evict_batch" in required:
+                ok = ok and eviction_coverage
             print(f"qualification_attempt_result={label} attempt={attempt} validated={'yes' if ok else 'no'} exit_code={code} parity_rounds={len(parity_rounds)}", flush=True)
             if ok:
                 if attempt == 2:

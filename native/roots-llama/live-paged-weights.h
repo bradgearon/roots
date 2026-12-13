@@ -66,7 +66,9 @@ class live_paged_weights {
     uint64_t planned_graphs_=0,next_use_evictions_=0,unobserved_evictions_=0;
     bool native_pair_enabled_=false, pool_enabled_=false,dma_enabled_=false,prefetch_enabled_=false,native_ordered_=false;
     bool pack_enabled_=false,native_ffn_enabled_=false,native_plan_started_=false;
-    bool batch_enabled_=false,resident_fast_enabled_=false,fast_active_=false;
+    bool batch_enabled_=false,resident_fast_enabled_=false,fast_active_=false,evict_batch_enabled_=false;
+    uint64_t eviction_batches_=0,eviction_batch_victims_=0;
+    double eviction_rank_ms_=0;
     static constexpr uint64_t host_stage_limit_=512ull*1048576;
     uint64_t staged_host_bytes_=0,staged_pages_=0,stage_failures_=0;
     uint64_t dma_wire_bytes_=0,dma_copy_submissions_=0,batched_restores_=0,copy_submissions_saved_=0;
@@ -435,6 +437,30 @@ class live_paged_weights {
             if(!roots_cuda_weight_vmm_backed(e.buffer))missing+=e.charge;
         }
         if(fast_active_){require(missing==0&&!dma_pending_,"resident graph lost weight backing");++fast_windows_;}
+        if(evict_batch_enabled_&&missing>budget_-backed_){
+            const auto start=std::chrono::steady_clock::now();
+            std::vector<size_t> victims;
+            for(size_t i=0;i<entries_.size();++i)if(!required.count(i)&&!pinned(i)&&roots_cuda_weight_vmm_backed(entries_[i]->buffer))victims.push_back(i);
+            // Exactly the iterative next-use comparator, with index as
+            // final tie-break (the original loop selects first index).
+            std::sort(victims.begin(),victims.end(),[&](size_t a,size_t b){
+                auto da=next_distance(a),db=next_distance(b);
+                if(da!=db)return da>db;
+                const auto& x=*entries_[a];const auto& y=*entries_[b];
+                if(x.charge!=y.charge)return x.charge>y.charge;
+                if(x.last!=y.last)return x.last<y.last;
+                return a<b;
+            });
+            eviction_rank_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            ++eviction_batches_;
+            for(auto id:victims){
+                if(missing<=budget_-backed_)break;
+                ++next_use_evictions_;++eviction_batch_victims_;
+                if(use_positions_[id].empty())++unobserved_evictions_;
+                evict(*entries_[id]);
+            }
+            require(missing<=budget_-backed_,"batched eviction capacity");
+        }
         while(missing>budget_-backed_){
             entry* victim=nullptr;
             size_t victim_id=0,distance=0;
@@ -573,12 +599,13 @@ class live_paged_weights {
 public:
     live_paged_weights(std::string mode,int first,int count,uint64_t budget,bool native_pair=false,
                        const std::vector<std::string>& catalog={},std::string policy="lru",
-                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={},std::string down_route="generic",bool ffn_profile=false,bool batch=false,bool resident_fast=false)
+                       bool pool=false,bool dma=false,bool prefetch=false,uint64_t window=0,bool ordered=false,uint64_t pin=0,bool pack=false,bool ffn=false,std::shared_ptr<live_global_pool> global={},std::string down_route="generic",bool ffn_profile=false,bool batch=false,bool resident_fast=false,std::string gate_route="block",bool evict_batch=false)
         :mode_(std::move(mode)),policy_(std::move(policy)),native_pair_enabled_(native_pair),
          pool_enabled_(pool),dma_enabled_(dma),prefetch_enabled_(prefetch),native_ordered_(ordered),
          pack_enabled_(pack),native_ffn_enabled_(ffn),batch_enabled_(batch),resident_fast_enabled_(resident_fast),window_limit_(window),pin_limit_(pin),global_(std::move(global)),catalog_(catalog.begin(),catalog.end()),first_(first),count_(count),budget_(budget){
         native_pair_.set_down_route(std::move(down_route));
         native_pair_.set_profile(ffn_profile);
+        native_pair_.set_gate_route(std::move(gate_route));evict_batch_enabled_=evict_batch;
         hook_.ordered_only=mode_=="native"&&native_ordered_;
     }
     ~live_paged_weights(){
@@ -829,6 +856,7 @@ public:
         dma_bytes_=dma_batches_=dma_fallback_bytes_=prefetch_bytes_=prefetch_hits_=prefetch_wasted_=0;dma_wait_ms_=0;
         pin_hits_=pin_restores_=pin_demotions_=prefetch_evictions_=0;
         dma_wire_bytes_=dma_copy_submissions_=batched_restores_=copy_submissions_saved_=fast_graphs_=fast_windows_=0;
+        eviction_batches_=eviction_batch_victims_=0;eviction_rank_ms_=0;
         if(pool_)require(roots_cuda_weight_pool_stats(pool_.get(),pool_start_.data()),"weight pool initial stats");
         planned_graphs_=next_use_evictions_=unobserved_evictions_=external_evictions_=0;
         window_requests_=window_pressure_=window_reclaimed_=0;
@@ -842,6 +870,10 @@ public:
                 <<" policy=next-use planned_graphs="<<planned_graphs_
                 <<" next_use_evictions="<<next_use_evictions_
                 <<" unobserved_evictions="<<unobserved_evictions_<<std::endl;
+        }
+        if(evict_batch_enabled_){
+            require(eviction_batch_victims_<=next_use_evictions_,"batched eviction accounting");
+            std::cout<<"live_page_evict_batch validated=yes model="<<label<<" round="<<round<<" batches="<<eviction_batches_<<" victims="<<eviction_batch_victims_<<" rank_ms="<<eviction_rank_ms_<<std::endl;
         }
         if(pin_limit_){
             require(pin_charge_<=pin_limit_&&pin_charge_<=budget_,"pin budget invariant");

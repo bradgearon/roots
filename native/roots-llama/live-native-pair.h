@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <vector>
 #include <memory>
+#include <tuple>
+#include <limits>
 
 extern "C" CUstream roots_cuda_backend_compute_stream(ggml_backend_t);
 namespace roots::llama_adapter {
@@ -23,7 +25,11 @@ class live_native_pair {
     struct kernel {CUmodule module=nullptr;CUfunction fn=nullptr;};
     roots::memory::compute::tensor::tensor_module_loader loader_;
     std::map<std::pair<nt::dtype,nt::dtype>,kernel> modules_;
-    std::map<std::pair<nt::dtype,nt::dtype>,kernel> gated_modules_;
+    std::map<std::tuple<nt::dtype,nt::dtype,int>,kernel> gated_modules_;
+    std::map<std::pair<uint32_t,uint32_t>,int> gate_tuning_;
+    std::string gate_route_="block";
+    uint64_t gate_block_=0,gate_warp4_=0,gate_tunes_=0,gate_tune_hits_=0;
+    double gate_tune_ms_=0;
     std::map<std::pair<nt::dtype,int>,kernel> down_modules_;
     std::string down_route_="generic";
     uint64_t down_generic_=0,down_warp_=0,down_vector_=0,down_stock_=0;
@@ -99,6 +105,7 @@ class live_native_pair {
     }
 public:
     live_native_pair()=default;
+    void set_gate_route(std::string route){gate_route_=std::move(route);}
     int ffn_nodes()const noexcept{return down_route_=="stock"?3:4;}
     void set_profile(bool enabled){profile_=enabled;}
     void set_down_route(std::string route){if(ffn_count_||!down_modules_.empty())throw std::logic_error("FFN route already active");down_route_=std::move(route);}
@@ -210,23 +217,63 @@ public:
         check(cuStreamIsCapturing(target,&capture),"FFN capture state");
         if(capture!=CU_STREAM_CAPTURE_STATUS_NONE)throw std::runtime_error("FFN launch during CUDA capture");
         const auto a=nt::ggml_dtype(w->type),b=nt::ggml_dtype(v->type),dt=dw?nt::ggml_dtype(dw->type):a;
-        auto key=std::make_pair(a,b);
-        auto it=gated_modules_.find(key);
-        if(it==gated_modules_.end()){
+        auto gate_function=[&](int route){
+            auto key=std::make_tuple(a,b,route);
+            auto it=gated_modules_.find(key);
+            if(it!=gated_modules_.end())return it->second.fn;
             kernel q;
             auto ptx=nt::cuda_detail::grouped_gelu_ptx(a,b,true,false,a==nt::dtype::q6_k&&b==nt::dtype::q6_k);
-            // Raw projections are proven dead. Do not overwrite an
-            // allocator-reused GLU output with the raw up projection.
-            const std::string store="    st.global.f32 [%rd15],%f7;";
-            auto at=ptx.find(store);
-            if(at==std::string::npos||ptx.find(store,at+store.size())!=std::string::npos)
-                throw std::runtime_error("FFN epilogue template mismatch");
-            ptx.erase(at,store.size());
+            auto replace=[&](const std::string& old,const std::string& next){
+                auto at=ptx.find(old);
+                if(at==std::string::npos||ptx.find(old,at+old.size())!=std::string::npos)
+                    throw std::runtime_error("FFN gate template mismatch");
+                ptx.replace(at,old.size(),next);
+            };
+            replace("    st.global.f32 [%rd15],%f7;","");
+            if(route==1){
+                // Four independent warps per CTA. A warp owns one row;
+                // each lane walks 0/32/128/160 within each Q6 block,
+                // decoding the corresponding +64 value at each step.
+                // No CTA barrier or shared-memory reduction is needed.
+                auto first=ptx.find("    mov.u32 %r3,%ctaid.x;");
+                auto last=ptx.find("GLOOP:",first);
+                if(first==std::string::npos||last==std::string::npos)throw std::runtime_error("warp4 gate geometry template");
+                ptx.replace(first,last-first,R"PTX(    mov.u32 %r3,%ctaid.x;
+    mov.u32 %r4,%tid.x;
+    shr.u32 %r5,%r4,5;
+    mad.lo.u32 %r3,%r3,4,%r5;
+    setp.ge.u32 %p0,%r3,%r1;
+    @%p0 bra GDONE;
+    and.b32 %r4,%r4,31;
+    mov.u32 %r6,%r3;
+    mov.u32 %r7,%r4;
+    mov.u32 %r19,0;
+    mov.f32 %f0,0f00000000;
+    mov.f32 %f7,0f00000000;
+)PTX");
+                replace("    add.u32 %r7,%r7,256;",R"PTX(    add.u32 %r7,%r7,32;
+    and.b32 %r28,%r7,64;
+    add.u32 %r7,%r7,%r28;)PTX");
+                first=ptx.find("GSTORE:");
+                last=ptx.find("    mul.wide.u32 %rd11,%r3,4;",first);
+                if(first==std::string::npos||last==std::string::npos)throw std::runtime_error("warp4 reduction template");
+                std::string reduction="GSTORE:\n";
+                for(unsigned shift:{16u,8u,4u,2u,1u}){
+                    for(const std::string reg:{"%f0","%f7"}){
+                        reduction+="    mov.b32 %r24,"+reg+";\n";
+                        reduction+="    shfl.sync.bfly.b32 %r25,%r24,"+std::to_string(shift)+",31,0xffffffff;\n";
+                        reduction+="    mov.b32 %f1,%r25;\n    add.rn.f32 "+reg+","+reg+",%f1;\n";
+                    }
+                }
+                reduction+="    setp.ne.u32 %p3,%r4,0;\n    @%p3 bra GDONE;\n";
+                ptx.replace(first,last-first,reduction);
+            }
             loader_.load(&q.module,ptx);
             try{check(cuModuleGetFunction(&q.fn,q.module,"grouped_project"),"FFN gate kernel");
-                it=gated_modules_.emplace(key,q).first;}
+                gated_modules_.emplace(key,q);}
             catch(...){(void)cuModuleUnload(q.module);throw;}
-        }
+            return q.fn;
+        };
         // Event timing is diagnostic and deliberately opt-in. The
         // caller retires the session before reading elapsed GPU times.
         event_sample* sample=nullptr;
@@ -243,9 +290,47 @@ public:
             wa=reinterpret_cast<CUdeviceptr>(w->data),wb=reinterpret_cast<CUdeviceptr>(v->data);
         uint32_t n=uint32_t(w->ne[1]),k=uint32_t(w->ne[0]);
         void* ga[]={&out,&input,&wa,&out,&wb,&n,&k};
+        const bool can_warp4=a==nt::dtype::q6_k&&b==nt::dtype::q6_k;
+        int gate_route=gate_route_=="warp4"&&can_warp4?1:0;
+        auto launch_gate=[&](CUfunction fn,int route){
+            return cuLaunchKernel(fn,route?(n+3)/4:n,1,1,128,1,1,0,target,ga,nullptr);
+        };
+        if(gate_route_=="auto"&&can_warp4){
+            auto shape=std::make_pair(n,k);
+            auto found=gate_tuning_.find(shape);
+            if(found!=gate_tuning_.end()){gate_route=found->second;++gate_tune_hits_;}
+            else{
+                // Both candidates write only the dead-output-checked GLU
+                // destination. No consumer runs until final dispatch.
+                // Resolve modules before timing, then warm and time each
+                // candidate three times on the actual backend stream.
+                const auto tune_start=std::chrono::steady_clock::now();
+                CUfunction fn[2]={gate_function(0),gate_function(1)};
+                event_sample timing;
+                check(cuEventCreate(&timing.start,CU_EVENT_DEFAULT),"gate tune start");
+                check(cuEventCreate(&timing.gate,CU_EVENT_DEFAULT),"gate tune end");
+                float best=std::numeric_limits<float>::max();
+                float elapsed[2]={};
+                for(int route=0;route<2;++route){
+                    check(launch_gate(fn[route],route),"gate tune warm");
+                    check(cuEventRecord(timing.start,target),"gate tune begin");
+                    for(int trial=0;trial<3;++trial)check(launch_gate(fn[route],route),"gate tune launch");
+                    check(cuEventRecord(timing.gate,target),"gate tune finish");
+                    check(cuEventSynchronize(timing.gate),"gate tune retire");
+                    check(cuEventElapsedTime(&elapsed[route],timing.start,timing.gate),"gate tune elapsed");
+                    if(elapsed[route]<best){best=elapsed[route];gate_route=route;}
+                }
+                gate_tuning_.emplace(shape,gate_route);++gate_tunes_;
+                gate_tune_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tune_start).count();
+                std::cout<<"live_native_gate_tune rows="<<n<<" cols="<<k<<" block_gpu_ms="<<elapsed[0]
+                    <<" warp4_gpu_ms="<<elapsed[1]<<" trials=3 chosen="<<(gate_route?"warp4":"block")<<std::endl;
+            }
+        }
+        const auto gate_fn=gate_function(gate_route);
+        if(gate_route)++gate_warp4_;else ++gate_block_;
         if(!d){
             start_sample();
-            auto status=cuLaunchKernel(it->second.fn,n,1,1,128,1,1,0,target,ga,nullptr);
+            auto status=launch_gate(gate_fn,gate_route);
             if(status!=CUDA_SUCCESS){if(cuStreamSynchronize(target)!=CUDA_SUCCESS)std::abort();check(status,"native GLU launch");}
             if(sample)check(cuEventRecord(sample->gate,target),"FFN gate record");
             ++ffn_count_;++ffn_launches_;++down_stock_;
@@ -274,7 +359,7 @@ public:
         uint32_t m=1,dn=uint32_t(dw->ne[1]),dk=n;
         void* da[]={&final,&out,&wd,&m,&dn,&dk};
         start_sample();
-        auto status=cuLaunchKernel(it->second.fn,n,1,1,128,1,1,0,target,ga,nullptr);
+        auto status=launch_gate(gate_fn,gate_route);
         if(status==CUDA_SUCCESS){
             if(sample)check(cuEventRecord(sample->gate,target),"FFN gate record");
             if(route==2){
@@ -318,10 +403,14 @@ public:
         ++pairs_;++launches_;macs_+=2ull*n*k;
         kernel_wall_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();
     }
-    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=ffn_count_=ffn_launches_=down_generic_=down_warp_=down_vector_=down_stock_=0;samples_.clear();kernel_wall_ms_=0;}
+    void reset()noexcept{pairs_=launches_=macs_=ordered_launches_=ffn_count_=ffn_launches_=down_generic_=down_warp_=down_vector_=down_stock_=gate_block_=gate_warp4_=gate_tunes_=gate_tune_hits_=0;gate_tune_ms_=0;samples_.clear();kernel_wall_ms_=0;}
     void report(const std::string& label,int round,bool require_ffn=false)const{
         if(require_ffn&&(!ffn_count_||ffn_launches_!=2*ffn_count_-down_stock_||down_generic_+down_warp_+down_vector_+down_stock_!=ffn_count_||(down_route_!="generic"&&down_route_!="stock"&&!down_warp_&&!down_vector_)))throw std::runtime_error("native FFN coverage missing");
         if(require_ffn)std::cout<<"live_native_ffn validated=yes model="<<label<<" round="<<round<<" fused_ffns="<<ffn_count_<<" replaced_nodes="<<4*ffn_count_-down_stock_<<" launches="<<ffn_launches_<<" down_route="<<down_route_<<" down_generic="<<down_generic_<<" down_warp="<<down_warp_<<" down_vector="<<down_vector_<<" down_stock="<<down_stock_<<" payload_transfers=0"<<std::endl;
+        if(require_ffn){
+            if(gate_block_+gate_warp4_!=ffn_count_||(gate_route_=="warp4"&&!gate_warp4_)||(gate_route_=="auto"&&!gate_tunes_&&!gate_tune_hits_))throw std::runtime_error("FFN gate route coverage");
+            std::cout<<"live_native_gate validated=yes model="<<label<<" round="<<round<<" route="<<gate_route_<<" block_launches="<<gate_block_<<" warp4_launches="<<gate_warp4_<<" tunes="<<gate_tunes_<<" tune_hits="<<gate_tune_hits_<<" tune_wall_ms="<<gate_tune_ms_<<std::endl;
+        }
         if(require_ffn&&profile_){
             if(samples_.size()!=ffn_count_)throw std::runtime_error("FFN event coverage mismatch");
             double gate_ms=0,down_ms=0;
