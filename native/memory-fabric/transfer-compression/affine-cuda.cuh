@@ -263,6 +263,7 @@ public:
         return device_tensor(r.count,d,repack_accumulator(r.grid.get(),r.count,r.exponent,op,stream,r.absolute_error,budget));
     }
     double error_bound()const{return state_.error_bound();}
+    const state& transform()const{return state_;}
     word count()const{return n_;}
     u64 resident_bytes()const{return bytes_;}
     // No device writes, kernel launches, or payload copies for these operations.

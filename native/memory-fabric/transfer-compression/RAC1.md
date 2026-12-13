@@ -240,3 +240,27 @@ encoded outputs with an independent reference using original non-dyadic
 FP32 weights/activations, tests budget rejection and exact provenance,
 and compares split/fused packed output and propagated bounds. CPU
 reference inputs and device_result metadata are trusted internal values.
+
+## RAG1 adaptive planning and compiled schedules
+
+A bounded, linear chain compiler validates all stage shapes, fixed real
+dyadic biases, exponent ranges (at most 32 candidates), error budgets,
+and split/fused/automatic policy. The CPU and CUDA executors try the finest
+permitted grid first and reject if no candidate can represent the output.
+The split search reuses one accumulator. Fused search avoids the global
+accumulator. An opt-in CUDA session calibration compares medians of three
+retired calls after warmup, selects fused only when it is at least 5% faster,
+and retains that preference per stage for subsequent calls. It does not
+assume timing is portable. The stage trace includes the actual route,
+exponent, bytes, error, attempts and calibration timings. Old intermediate
+images are released after the following stage retires. The compile-time
+logical packed intermediate bound excludes input, weights and scratch.
+
+The standalone roots-rag-compile tool converts the text schedule to RAG1
+v1 (little-endian 16-byte header plus 36 bytes per stage). The loader checks
+size, version, flags, geometry and policies before execution; test fixtures
+serialize and reload the plan. This is ahead-of-execution schedule
+compilation, not emitted PTX/native machine code, persistent CUDA graphs,
+general DAG lowering or integration into the existing RFA AOT/JIT engine.
+Tests verify forced and calibrated backends against the CPU encoded oracle,
+including error propagation and malformed plan rejection.
