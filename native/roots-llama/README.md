@@ -92,3 +92,23 @@ prefills and all token slices. Stock sources do not report actual disk
 read counts; model_reloads=0 means no explicit model reload calls.
 This baseline retains real KV state but does not use the native fabric's
 fixed GPU slots, asynchronous promotion, or dynamic weight placement.
+
+## Live weight dependency capture
+
+Add `--trace new-file.tsv` to interleave, optionally with `--quiet 1` to
+suppress debug/info logs while retaining warnings/errors. Isolated token
+references are computed without instrumentation; interleaved sessions
+must still match exactly. The pinned public GGML scheduler callback
+records each evaluated node in split order and the first use of each
+observed weight backing tensor per decode (including prefill). TSV weight
+rows contain model, round, phase, decode index, node ordinal, consumer
+op, tensor name, format, backend buffer and logical byte extent. Decode
+summary rows contain node count and host/non-host observed weight bytes.
+No payloads or raw addresses are exported. Temporary backend copies not
+marked as WEIGHTS may be missed; these are observed dependencies, not an
+exhaustive tensor catalog or measurements of PCIe transfers. Logical byte
+counts can include tied/duplicated allocations. The trace path must be
+new, and trusted local source files must remain immutable. The callback
+causes stock GGML to synchronize backend splits even though it requests
+no tensor contents, so traced timings are not comparable to normal runs.
+Dynamic placement and the native execution path are not enabled by trace.

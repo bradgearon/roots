@@ -1,16 +1,22 @@
 #include "mapped-model-source.h"
+#include "live-weight-trace.h"
 #include <iostream>
 #include <iomanip>
 #include <limits>
 #include <array>
 #include <memory>
+#include <set>
+#include <fstream>
+#include <cstdio>
+#include <exception>
 
 namespace {
 using namespace roots::llama_adapter;
 using clock_type=std::chrono::steady_clock;
 double ms(clock_type::time_point t){return std::chrono::duration<double,std::milli>(clock_type::now()-t).count();}
 struct options {
-    std::string command,map,model,device="CUDA0",prompt,map_b,model_b;
+    std::string command,map,model,device="CUDA0",prompt,map_b,model_b,trace;
+    bool quiet=false;
     int layers_b=0,slice=4;
     int layers=-1,context=2048,tokens=32,repeat=2,threads=8,batch_threads=8;
 };
@@ -23,9 +29,9 @@ void help(){
     std::cout<<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
-             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N]\n"
+             <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE]\n"
              <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
-             <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128\n";
+             <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
 options parse(int argc,char** argv){
     options o;o.command=argv[1];
@@ -33,6 +39,7 @@ options parse(int argc,char** argv){
         std::string k=argv[i];if(i+1>=argc)throw std::invalid_argument("missing value for "+k);
         std::string v=argv[++i];
         if(k=="--map")o.map=v;else if(k=="--model")o.model=v;else if(k=="--device")o.device=v;
+        else if(k=="--trace")o.trace=v;else if(k=="--quiet")o.quiet=number(v,0,1)!=0;
         else if(k=="--model-b")o.model_b=v;else if(k=="--map-b")o.map_b=v;
         else if(k=="--gpu-layers-b")o.layers_b=number(v,0,256);else if(k=="--slice")o.slice=number(v,1,1024);
         else if(k=="--prompt")o.prompt=v;else if(k=="--gpu-layers")o.layers=number(v,-1,256);
@@ -55,6 +62,7 @@ options parse(int argc,char** argv){
         if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.command!="interleave"&&(!o.model_b.empty()||!o.map_b.empty()))throw std::invalid_argument("second source requires interleave");
+    if(o.command!="interleave"&&!o.trace.empty())throw std::invalid_argument("trace requires interleave");
     return o;
 }
 using sequence=std::vector<llama_token>;
@@ -154,6 +162,8 @@ std::vector<sequence> run(const options& o,bool mapped){
 class live_session {
     std::string label_;
     options opt_;
+    live_weight_trace trace_;
+    size_t trace_round_=0,trace_decode_=0;
     std::unique_ptr<mapped_model_source> source_;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model_{nullptr,llama_model_free};
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx_{nullptr,llama_free};
@@ -164,7 +174,7 @@ class live_session {
     bool done_=true;
     double prefill_ms_=0,decode_ms_=0,first_ms_=0;
 public:
-    live_session(std::string label,const options& opt):label_(std::move(label)),opt_(opt){
+    live_session(std::string label,const options& opt,std::ostream* trace=nullptr):label_(std::move(label)),opt_(opt),trace_(trace,label_){
         ggml_backend_dev_t devices[2]={nullptr,nullptr};
         auto mp=llama_model_default_params();
         mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.devices=devices;
@@ -186,6 +196,7 @@ public:
         cp.n_ctx=opt_.context;cp.n_batch=std::min(256,opt_.context);cp.n_ubatch=std::min(128,opt_.context);
         cp.n_threads=opt_.threads;cp.n_threads_batch=opt_.batch_threads;
         if(opt_.device=="CPU"){cp.offload_kqv=false;cp.op_offload=false;}
+        if(trace_.enabled()){cp.cb_eval=live_weight_trace::callback;cp.cb_eval_user_data=&trace_;}
         begin=clock_type::now();
         ctx_.reset(llama_init_from_model(model_.get(),cp));
         if(!ctx_||!llama_get_memory(ctx_.get()))throw std::runtime_error("session context failed: "+label_);
@@ -201,7 +212,14 @@ public:
     void check_source()const{
         if(source_&&source_->source_bytes()!=source_baseline_)throw std::runtime_error("session RootsMap reload");
     }
+    void traced_decode(llama_token* tokens,int32_t count,const char* phase){
+        trace_.begin(trace_round_,++trace_decode_,phase);
+        if(llama_decode(ctx_.get(),llama_batch_get_one(tokens,count))!=0)
+            throw std::runtime_error("session decode failed: "+std::string(phase));
+        if(trace_.enabled()){llama_synchronize(ctx_.get());trace_.end();}
+    }
     void reset(){
+        ++trace_round_;trace_decode_=0;
         llama_synchronize(ctx_.get());llama_memory_clear(llama_get_memory(ctx_.get()),false);
         sampler_.reset(llama_sampler_init_greedy());
         if(!sampler_)throw std::runtime_error("session sampler failed");
@@ -209,8 +227,7 @@ public:
         const auto begin=clock_type::now();
         for(size_t at=0;at<prompt_.size();){
             const auto n=std::min<size_t>(llama_n_batch(ctx_.get()),prompt_.size()-at);
-            if(llama_decode(ctx_.get(),llama_batch_get_one(prompt_.data()+at,static_cast<int32_t>(n)))!=0)
-                throw std::runtime_error("session prefill failed");
+            traced_decode(prompt_.data()+at,static_cast<int32_t>(n),"prefill");
             at+=n;
         }
         llama_synchronize(ctx_.get());prefill_ms_=ms(begin);check_source();
@@ -226,8 +243,7 @@ public:
             if(first)first_ms_=prefill_ms_+ms(begin);
             tokens_.push_back(token);
             done_=llama_vocab_is_eog(vocab_,token)||tokens_.size()==static_cast<size_t>(opt_.tokens);
-            if(!done_&&llama_decode(ctx_.get(),llama_batch_get_one(&token,1))!=0)
-                throw std::runtime_error("session decode failed");
+            if(!done_)traced_decode(&token,1,"decode");
         }
         llama_synchronize(ctx_.get());decode_ms_+=ms(begin);check_source();
     }
@@ -253,7 +269,21 @@ void interleave(const options& o){
         baseline.reset();baseline.advance(static_cast<size_t>(o.tokens));
         baseline.report("isolated",0);reference[i]=baseline.tokens();
     }
-    live_session a("a",o),other("b",b);
+    std::ofstream trace_file;
+    if(!o.trace.empty()){
+        const auto path=std::filesystem::u8path(o.trace);
+        if(std::filesystem::exists(path)){
+            for(const auto* src:{&o.model,&o.map,&o.model_b,&o.map_b})
+                if(!src->empty()&&std::filesystem::equivalent(path,std::filesystem::u8path(*src)))
+                    throw std::invalid_argument("trace output overlaps model source");
+            // Do not truncate a preexisting file (including a map shard).
+            throw std::invalid_argument("trace output already exists; choose a new path");
+        }
+        trace_file.open(path);
+        if(!trace_file)throw std::runtime_error("open trace output");
+        trace_file<<"kind\tmodel\tround\tphase\tdecode\tnode\top\tweight\ttype\tbuffer\thost\tbytes\tnodes\thost_weight_bytes\tdevice_weight_bytes\n";
+    }
+    live_session a("a",o,o.trace.empty()?nullptr:&trace_file),other("b",b,o.trace.empty()?nullptr:&trace_file);
     std::array<live_session*,2> sessions{&a,&other};
     for(int round=1;round<=o.repeat;++round){
         auto start=clock_type::now();
@@ -276,6 +306,10 @@ void interleave(const options& o){
             <<" generated="<<a.tokens().size()+other.tokens().size()
             <<" token_parity=yes model_reloads=0 context_recreates=0 validated=yes"<<std::endl;
     }
+    if(!o.trace.empty()){
+        trace_file.flush();if(!trace_file)throw std::runtime_error("flush trace output");
+        std::cout<<"live_trace path="<<o.trace<<" traced=yes timings_include_observation=yes"<<std::endl;
+    }
     std::cout<<"live interleave validated=yes sessions=2 rounds="<<o.repeat<<std::endl;
 }
 
@@ -290,6 +324,9 @@ int main(int argc,char** argv){
                      <<" metadata_read_bytes="<<s.metadata_bytes()<<" validated=yes\n";
             return 0;
         }
+        if(o.quiet)llama_log_set([](ggml_log_level level,const char* message,void*){
+            if(level==GGML_LOG_LEVEL_WARN||level==GGML_LOG_LEVEL_ERROR)std::fputs(message,stderr);
+        },nullptr);
         llama_backend_init();
         struct backend_guard{~backend_guard(){llama_backend_free();}} guard;
         // Statically registered backends only. Do not discover arbitrary
