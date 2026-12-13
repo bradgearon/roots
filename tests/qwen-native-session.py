@@ -200,13 +200,14 @@ class Acoustic:
     def generate(self,text,language="english",max_frames=128,seed=42):
         prompt=self.prompt(text,language)
         if len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
+        start=time.perf_counter();first=None;stop="limit"
         self.talker.reset();rng=np.random.default_rng(seed);frames=[];seen=[]
         for x in prompt: h,scores=self.talker.step(x)
-        start=time.perf_counter();first=None
         for i in range(max_frames):
             eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score
             c0=self.sample(scores,rng,repeat=seen)
-            if c0==eos: break
+            if c0==eos:
+                stop="eos";break
             if not 0<=c0<2048: raise RuntimeError("reserved acoustic code selected")
             seen.append(c0);codes=[c0]
             self.pred.reset()
@@ -220,33 +221,115 @@ class Acoustic:
             next_x=self.special["pad"].copy()
             for g,code in enumerate(codes): next_x+=self.tables[g][code]
             h,scores=self.talker.step(next_x)
-        return np.asarray(frames,dtype=np.int32).reshape(-1,16),dict(first_code_ms=first or 0,acoustic_ms=(time.perf_counter()-start)*1000)
+        return np.asarray(frames,dtype=np.int32).reshape(-1,16),dict(first_code_ms=first or 0,acoustic_ms=(time.perf_counter()-start)*1000,stop=stop)
     def close(self): self.stack.close()
     def __enter__(self): return self
     def __exit__(self,*args): self.close()
 
+
+class CodecProcess:
+    def __init__(self,command,magic,input_count,output_count,log):
+        self.input_count=input_count;self.output_count=output_count
+        self.log=log.open("wb")
+        self.proc=subprocess.Popen([str(x) for x in command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
+        try:
+            if read_exact(self.proc.stdout,4)!=magic: raise RuntimeError("codec session readiness")
+        except BaseException:
+            self.close();raise
+    def run(self,values):
+        x=np.asarray(values,dtype="<f4").reshape(self.input_count)
+        self.proc.stdin.write(b"S"+x.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("codec session response")
+        return np.frombuffer(read_exact(self.proc.stdout,self.output_count*4),dtype="<f4").copy()
+    close=Recurrent.close
+    __enter__=Recurrent.__enter__
+    __exit__=Recurrent.__exit__
+
+class TTS:
+    def __init__(self,build,model,codec,voice,work,frames):
+        self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
+        try:
+            self.acoustic=self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work))
+            cp=work/"codec.bin";dp=work/"dac.bin"
+            # Generate independent fixed-shape warmup fixtures once per session.
+            # The PCM and embeddings are never put in repository files.
+            for command,name in [
+                ([sys.executable,ROOT/"tests/prepare-qwen-native-stack.py","--model",codec,"--stack","codec","--codes","--rows",frames,"--output",cp],"codec-plan"),
+                ([sys.executable,ROOT/"tests/prepare-qwen-native-dac.py","--model",codec,"--upsample","--rows",frames,"--output",dp],"dac-plan")
+            ]:
+                with (work/(name+".log")).open("wb") as log:
+                    subprocess.run([str(x) for x in command],check=True,stdout=log,stderr=subprocess.STDOUT)
+            self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log"))
+            self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log"))
+            self.requests=0
+            # Real text passes through every component before readiness.
+            warm,stats=self.synthesize("Hello.",seed=3)
+            if not len(warm) or not np.isfinite(warm).all() or np.max(np.abs(warm))<1e-7:
+                raise RuntimeError("end-to-end warmup failed")
+            self.requests=0
+        except BaseException:
+            self.stack.close();raise
+    def synthesize(self,text,seed=42):
+        start=time.perf_counter()
+        codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed)
+        if not len(codes): raise RuntimeError("no acoustic frames generated")
+        padded=np.zeros((self.frames,16),dtype=np.float32);padded[:len(codes)]=codes
+        mid=time.perf_counter()
+        # Right padding is causal: discard padded tail after waveform decode.
+        latent=self.codec.run(padded)
+        pcm=self.dac.run(latent)[:len(codes)*1920].copy()
+        if not np.isfinite(pcm).all() or not len(pcm) or np.max(np.abs(pcm))<1e-7:
+            raise RuntimeError("invalid synthesized waveform")
+        self.requests+=1
+        stats.update(frames=len(codes),codec_ms=(time.perf_counter()-mid)*1000,
+                     total_ms=(time.perf_counter()-start)*1000,
+                     audio_seconds=len(pcm)/24000)
+        return pcm,stats
+    def close(self): self.stack.close()
+    __enter__=Recurrent.__enter__
+    __exit__=Recurrent.__exit__
+
+def write_wav(path,pcm):
+    import wave
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with wave.open(str(path),"wb") as out:
+        out.setnchannels(1);out.setsampwidth(2);out.setframerate(24000)
+        out.writeframes(np.round(np.clip(pcm,-1,1)*32767).astype("<i2").tobytes())
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--exe",type=pathlib.Path,required=True)
+    p.add_argument("--build",type=pathlib.Path,required=True,help="directory containing native Release executables")
     p.add_argument("--model",type=pathlib.Path,required=True)
+    p.add_argument("--codec",type=pathlib.Path,required=True)
     p.add_argument("--voice",type=pathlib.Path,required=True,help="private native speaker embedding F32")
     p.add_argument("--work",type=pathlib.Path,required=True)
     p.add_argument("--text",default="Hello, welcome to the light.")
-    p.add_argument("--frames",type=int,default=64)
-    p.add_argument("--output",type=pathlib.Path,required=True,help="private generated frame-major int32 codes")
-    a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
+    p.add_argument("--frames",type=int,default=16)
+    p.add_argument("--output",type=pathlib.Path,required=True,help="private WAV output")
+    p.add_argument("--repeat",type=int,default=2)
+    p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
+    a=p.parse_args()
+    if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
+    a.work.mkdir(parents=True,exist_ok=True)
     model=Model(a.model);voice=np.fromfile(a.voice,dtype="<f4")
     start=time.perf_counter()
-    with Acoustic(a.exe,model,voice,a.work) as engine:
-        # A real utterance exercises both recurrent stacks and every predictor
-        # head, then the next request resets only request-specific KV length.
-        warm,_=engine.generate("Hello.",max_frames=2,seed=3)
-        if not len(warm): raise RuntimeError("warmup produced no acoustic frames")
-        print(f"qwen_acoustic_ready=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
-        codes,stats=engine.generate(a.text,max_frames=a.frames)
-        if not len(codes): raise RuntimeError("no acoustic frames")
-        codes.astype("<i4").tofile(a.output)
-        print(f"qwen_acoustic_generated=yes frames={len(codes)} codebooks=16 first_code_ms={stats['first_code_ms']:.3f} acoustic_ms={stats['acoustic_ms']:.3f}",flush=True)
+    with TTS(a.build,model,a.codec,voice,a.work,a.frames) as engine:
+        print(f"qwen_native_tts_ready=yes warmup_utterances=1 cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
+        def request(text,number):
+            pcm,stats=engine.synthesize(text,seed=42)
+            path=a.output if number==1 else a.output.with_name(a.output.stem+f"-{number}"+a.output.suffix)
+            write_wav(path,pcm)
+            rtf=stats["total_ms"]/1000/stats["audio_seconds"]
+            print(f"qwen_native_tts_request=yes index={number} frames={stats['frames']} samples={len(pcm)} "
+                  f"rate=24000 elapsed_ms={stats['total_ms']:.3f} first_code_ms={stats['first_code_ms']:.3f} "
+                  f"codec_ms={stats['codec_ms']:.3f} rtf={rtf:.4f} stop={stats['stop']}",flush=True)
+        if a.interactive:
+            for i,line in enumerate(sys.stdin,1):
+                if line.strip(): request(line.strip(),i)
+        else:
+            for i in range(1,a.repeat+1):
+                request(a.text if i%2 else "Peace be with you.",i)
+        print("qwen_native_tts_session_complete=yes",flush=True)
 
 if __name__=="__main__":
     main()
