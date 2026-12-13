@@ -60,8 +60,31 @@ int main(){
         m=cache.stats().get();CHECK(m.ram_bytes==0&&m.device_bytes==0);
         failed=false;try{use("a",1);}catch(const std::out_of_range&){failed=true;}
         CHECK(failed);
-        cache.register_source("model:v2",64,loader).get();
-        cache.register_region("a","model:v2",0,64).get();use("a",1);
+        cache.register_source("model:v2",192,loader).get();
+        cache.register_region("a","model:v2",0,64).get();
+        cache.register_region("b","model:v2",64,64).get();
+        cache.register_region("c","model:v2",128,64).get();
+        use("a",1);use("b",2);
+        auto batch=[&](std::vector<std::string> keys,std::vector<unsigned char> expected){
+            cache.use_many(std::move(keys),tier::device,[expected](fabric& f,const std::vector<tiered_residency::region_view>& v){
+                CHECK(v.size()==expected.size());
+                for(size_t i=0;i<v.size();++i){
+                    std::vector<unsigned char> b(host_size(v[i].length));f.download(v[i].location,b.data(),b.size());
+                    CHECK(std::all_of(b.begin(),b.end(),[&](auto x){return x==expected[i];}));
+                }
+            }).get();
+        };
+        batch({"a","c"},{1,3});batch({"c","a"},{3,1});
+        auto before=cache.stats().get();
+        failed=false;try{batch({"a","b","c"},{1,2,3});}catch(const std::length_error&){failed=true;}
+        CHECK(failed&&cache.stats().get().promotions==before.promotions);
+        failed=false;try{batch({"a","a"},{1,1});}catch(const std::invalid_argument&){failed=true;}
+        CHECK(failed&&cache.stats().get().promotions==before.promotions);
+        cache.trim(tier::device).get();*fail=true;
+        failed=false;try{batch({"a","c"},{1,3});}catch(const std::runtime_error&){failed=true;}
+        CHECK(failed&&cache.stats().get().device_bytes==0);
+        *fail=false;batch({"a","c"},{1,3});
+        CHECK(cache.stats().get().source_bytes==before.source_bytes);
         std::cout<<"tiered immutable residency contract passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

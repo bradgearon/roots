@@ -52,3 +52,22 @@ bytes, cache hit rates, exposed wait, actual decode throughput and token
 parity. Keep the fully resident model as the control. A small stock llama
 callback wrapper and high-performance generic batch loading extension are
 separate follow-on integrations.
+
+## Multi-input graph residency and real GGUF execution
+
+`use_many` preflights a unique input set against the selected tier budget,
+protects acquired copies during later promotions and invokes a scoped consumer
+only after all inputs are visible. Failed acquisition may leave valid cache
+copies but never calls the consumer. The owner queue still serializes work.
+
+Run `roots-gguf-ffn-check layer.rffn --tiered` using the independent GGUF
+fixture exporter. It reads exact packed input ranges into bounded pinned RAM,
+promotes via native CUDA, executes the FFN, repeats against hot device copies,
+then trims device memory and executes again from retained RAM. All stages
+are checked against the same oracle. Source/promotion counters are cumulative;
+execution payload counters exclude ingress and validation transfers. Scratch
+and graph executors are scoped per phase, with budget headroom included.
+The fixture file must remain immutable throughout. No launch cap is raised.
+This is a standalone integration proof, not a live llama.cpp backend hook.
+Next connect the RootsMap loader, GGML bridge and existing llama readiness
+ledger, with event-backed prefetch and eviction leases.

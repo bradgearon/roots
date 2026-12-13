@@ -26,12 +26,14 @@ struct reader {
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        if(argc!=2&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
-            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR]");
+        const bool tiered=argc==3&&std::string(argv[2])=="--tiered";
+        if(argc!=2&&!tiered&&!(argc==4&&(std::string(argv[2])=="--profile"||std::string(argv[2])=="--tune")))
+            throw std::invalid_argument("usage: roots-gguf-ffn-check fixture.rffn [--profile DIR|--tune DIR|--tiered]");
         const bool persistent=argc==4,retune=persistent&&std::string(argv[2])=="--tune";
         if(persistent&&std::string(ROOTS_TENSOR_PROFILE_REVISION)=="unversioned")
             throw std::runtime_error("persistent tuning requires versioned CMake build");
-        reader r(std::filesystem::u8path(argv[1]));char magic[8];r.read(magic,8);
+        const auto path=std::filesystem::u8path(argv[1]);
+        reader r(path);char magic[8];r.read(magic,8);
         if(std::memcmp(magic,"RFFN001",8))throw std::invalid_argument("fixture magic");
         uint64_t m=r.u32(),h=r.u32(),f=r.u32();
         auto gt=t::ggml_dtype(r.u32()),ut=t::ggml_dtype(r.u32()),dt=t::ggml_dtype(r.u32());
@@ -57,13 +59,18 @@ int main(int argc,char** argv){
         t::append_feed_forward(p,{x,z,wg,wu,wd,g,u,d,y,nw},epsilon);
         uint64_t expected=0;for(auto& i:items)expected+=i.bytes;
         if(expected!=r.remaining)throw std::invalid_argument("fixture byte extent");
-        mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
+        if(!tiered)mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
         std::vector<t::cuda_binding> bindings;
         std::vector<std::vector<float>> oracle;
         for(size_t j=0;j<items.size();++j){
-            auto& i=items[j];i.a=mem.allocate("gpu",i.bytes);
-            bindings.push_back({j+1,i.a,i.bytes,i.writable});
+            auto& i=items[j];
+            if(!tiered){i.a=mem.allocate("gpu",i.bytes);bindings.push_back({j+1,i.a,i.bytes,i.writable});}
             if(!i.writable){
+                if(tiered){
+                    if(i.bytes>r.remaining||!r.in.seekg(static_cast<std::streamoff>(i.bytes),std::ios::cur))
+                        throw std::runtime_error("fixture weight extent");
+                    r.remaining-=i.bytes;continue;
+                }
                 // Bound host staging memory; exact packed bytes retained.
                 std::vector<unsigned char> chunk(host_size(std::min<uint64_t>(i.bytes,16ull<<20)));
                 for(uint64_t offset=0;offset<i.bytes;offset+=chunk.size()){
@@ -75,6 +82,7 @@ int main(int argc,char** argv){
                 for(float v:oracle.back())if(!std::isfinite(v))throw std::invalid_argument("nonfinite fixture oracle");
             }
         }
+        auto run=[&](fabric& mem,const std::vector<t::cuda_binding>& bindings,const char* phase){
         t::cuda_executor exec(ctx);
         const char* names[]={"norm","gate_product","up","down","residual"};
         auto scheduled=t::schedule_subgraph(p);
@@ -118,7 +126,7 @@ int main(int argc,char** argv){
                         <<" max_abs="<<max_abs<<" relative_l2="<<std::sqrt(sse/std::max(denom,1e-30))<<" mismatches="<<bad<<std::endl;
                     if(bad)throw std::runtime_error("GGUF FFN reference mismatch");
                 }
-                std::cout<<"gguf_ffn graph="<<graph<<" trial="<<trial<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
+                std::cout<<"gguf_ffn phase="<<phase<<" graph="<<graph<<" trial="<<trial<<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
                     <<" strategy="<<t::profile_graph_name(choice.graph)<<" projection="<<t::profile_projection_name(choice.projection)
                     <<" launches="<<stats.launches<<" graph_hits="<<stats.graph_hits<<" fused_groups="<<stats.graph_fused_groups
                     <<" tile4="<<stats.tile4<<" tile8="<<stats.tile8<<" tile16="<<stats.tile16
@@ -169,6 +177,62 @@ int main(int argc,char** argv){
                     <<" strategy="<<t::profile_graph_name(best->graph)<<" median_wall_ms="<<best->median_wall_ms<<std::endl;
             }
         }
-        for(auto& i:items)mem.release(i.a);return 0;
+        };
+        if(!tiered){run(mem,bindings,"resident");for(auto& i:items)mem.release(i.a);return 0;}
+        uint64_t input_bytes=0;for(size_t j=0;j<5;++j)input_bytes+=items[j].bytes;
+        const auto file_bytes=std::filesystem::file_size(path);
+        auto engine=std::make_shared<native_cuda_engine>(ctx);
+        using tier=tiered_residency::tier;
+        tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),input_bytes,
+            "gpu",std::make_shared<native_cuda_provider>(ctx,false),budget,32,
+            [engine](fabric& f,const address& a,const address& b,bytes n){return engine->promote(f,a,b,n);});
+        cache.register_source("fixture:v1",file_bytes,[path,file_bytes](fabric& f,const std::string& hw,bytes off,bytes n){
+            if(std::filesystem::file_size(path)!=file_bytes)throw std::runtime_error("fixture changed");
+            std::ifstream in(path,std::ios::binary);
+            if(!in||!in.seekg(static_cast<std::streamoff>(off)))throw std::runtime_error("fixture seek");
+            auto a=f.allocate(hw,n);
+            try{
+                f.with_allocation(a,n,[&](allocation& b,bytes o,bytes k){
+                    auto* dst=static_cast<char*>(b.mapped_write(o,k));
+                    if(!dst||!in.read(dst,static_cast<std::streamsize>(k)))throw std::runtime_error("fixture pinned read");
+                    b.finish_mapped_write();
+                });return a;
+            }catch(...){f.release(a);throw;}
+        }).get();
+        std::vector<std::string> keys;uint64_t offset=36;
+        for(size_t j=0;j<5;++j){
+            keys.push_back("input:"+std::to_string(j));
+            cache.register_region(keys.back(),"fixture:v1",offset,items[j].bytes,j).get();offset+=items[j].bytes;
+        }
+        auto phase=[&](const char* label){
+            cache.use_many(keys,tier::device,[&](fabric& f,const std::vector<tiered_residency::region_view>& v){
+                std::vector<t::cuda_binding> b;std::vector<address> scratch;
+                b.reserve(items.size());scratch.reserve(items.size()-v.size());
+                try{
+                    for(size_t j=0;j<items.size();++j){
+                        if(j<v.size())items[j].a=v[j].location;
+                        else{items[j].a=f.allocate("gpu",items[j].bytes);scratch.push_back(items[j].a);}
+                        b.push_back({j+1,items[j].a,items[j].bytes,items[j].writable});
+                    }
+                    run(f,b,label);
+                }catch(...){for(auto a:scratch)f.release(a);throw;}
+                for(auto a:scratch)f.release(a);
+            }).get();
+            auto m=cache.stats().get();
+            std::cout<<"gguf_residency phase="<<label<<" source_bytes="<<m.source_bytes
+                <<" promoted_bytes="<<m.promoted_bytes<<" ram_bytes="<<m.ram_bytes
+                <<" device_bytes="<<m.device_bytes<<" device_hits="<<m.device_hits
+                <<" provider_copy_bytes="<<m.provider_copy_bytes<<std::endl;
+            return m;
+        };
+        auto cold=phase("cold"),hot=phase("hot");
+        if(cold.source_bytes!=input_bytes||cold.promoted_bytes!=input_bytes||
+            hot.source_bytes!=cold.source_bytes||hot.promoted_bytes!=cold.promoted_bytes||
+            hot.device_hits!=cold.device_hits+keys.size())throw std::runtime_error("hot residency contract");
+        cache.trim(tier::device).get();
+        auto warm=phase("ram_repromotion");
+        if(warm.source_bytes!=cold.source_bytes||warm.promoted_bytes!=2*input_bytes||
+            warm.provider_copy_bytes!=2*input_bytes)throw std::runtime_error("RAM repromotion contract");
+        std::cout<<"gguf tiered residency validated=yes"<<std::endl;return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

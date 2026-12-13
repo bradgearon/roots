@@ -68,13 +68,13 @@ private:
         // Speculative prefetch cannot evict demanded data in either tier.
         // Prefer speculative copies, then least recently used, then cold
         // rank/frequency for ties. The current operation protects its region.
-        bool room(fabric& f,entry& target,tier t,bool speculative){
+        bool room(fabric& f,entry& target,tier t,bool speculative,const std::vector<entry*>& held={}){
             if(target.length>budget(t))return false;
             while(target.length>budget(t)-used(t)){
                 entry* victim=nullptr;
                 for(auto& pair:entries){
                     auto& e=pair.second;auto& c=at(e,t);
-                    if(&e==&target||!c.location||(speculative&&!c.speculative))continue;
+                    if(&e==&target||!c.location||(speculative&&!c.speculative)||std::find(held.begin(),held.end(),&e)!=held.end())continue;
                     if(!victim){victim=&e;continue;}
                     auto& v=at(*victim,t);
                     if(c.speculative!=v.speculative){if(c.speculative)victim=&e;continue;}
@@ -86,9 +86,9 @@ private:
             }
             return true;
         }
-        bool ensure_ram(fabric& f,entry& e,bool speculative){
+        bool ensure_ram(fabric& f,entry& e,bool speculative,const std::vector<entry*>& held={}){
             if(e.ram.location)return true;
-            if(!room(f,e,tier::ram,speculative))return false;
+            if(!room(f,e,tier::ram,speculative,held))return false;
             auto a=sources.at(e.version).read(f,ram_id,e.offset,e.length);
             // Loader contract: ownership of a fresh base allocation.
             try{
@@ -99,13 +99,13 @@ private:
             m.ram_bytes+=e.length;inc(m.source_loads);inc(m.source_bytes,e.length);
             return true;
         }
-        bool ensure(fabric& f,entry& e,tier t,bool speculative){
+        bool ensure(fabric& f,entry& e,tier t,bool speculative,const std::vector<entry*>& held={}){
             if(at(e,t).location)return true;
-            if(t==tier::ram)return ensure_ram(f,e,speculative);
+            if(t==tier::ram)return ensure_ram(f,e,speculative,held);
             if(e.length>device_budget)return false;
             // Load missing RAM backing before making room on the device.
             // An evicted device copy is clean; no readback/writeback needed.
-            if(!ensure_ram(f,e,speculative)||!room(f,e,tier::device,speculative))return false;
+            if(!ensure_ram(f,e,speculative)||!room(f,e,tier::device,speculative,held))return false;
             auto dst=f.allocate(device_id,e.length);
             transfer_result result{};
             try{
@@ -118,9 +118,9 @@ private:
             if(result.provider_copy)inc(m.provider_copy_bytes,e.length);
             return true;
         }
-        void demand(fabric& f,entry& e,tier t){
+        void demand(fabric& f,entry& e,tier t,const std::vector<entry*>& held={}){
             auto& c=at(e,t);const bool hit=bool(c.location),predicted=c.speculative;
-            if(!ensure(f,e,t,false))throw std::length_error("region residency budget");
+            if(!ensure(f,e,t,false,held))throw std::length_error("region residency budget");
             if(hit){inc(t==tier::ram?m.ram_hits:m.device_hits);if(predicted)inc(m.prefetch_hits);}
             c.speculative=false;touch(c);inc(e.demands);
             // A device demand also protects its retained backing against
@@ -166,6 +166,31 @@ public:
         return queue_.submit([s=s_,key=std::move(key),t,fn=std::forward<F>(fn)](fabric& f)mutable{
             auto& e=s->entries.at(key);s->demand(f,e,t);
             fn(f,static_cast<const address&>(*state::at(e,t).location),e.length);
+        });
+    }
+    struct region_view {address location;bytes length;};
+    // Entire unique input set is preflighted before residency changes.
+    // Already acquired copies cannot be evicted during later promotions.
+    // The owner job holds all inputs until the synchronous consumer returns.
+    template<class F> auto use_many(std::vector<std::string> keys,tier t,F&& fn){
+        return queue_.submit([s=s_,keys=std::move(keys),t,fn=std::forward<F>(fn)](fabric& f)mutable{
+            if(keys.empty()||keys.size()>s->limit)throw std::invalid_argument("region batch size");
+            std::vector<entry*> entries;entries.reserve(keys.size());
+            bytes total=0;
+            for(const auto& key:keys){
+                auto& e=s->entries.at(key);
+                if(std::find(entries.begin(),entries.end(),&e)!=entries.end())
+                    throw std::invalid_argument("duplicate region in batch");
+                if(e.length>s->budget(t)-total)throw std::length_error("region batch exceeds tier budget");
+                total+=e.length;entries.push_back(&e);
+            }
+            std::vector<entry*> held;held.reserve(entries.size());
+            std::vector<region_view> views;views.reserve(entries.size());
+            for(auto* e:entries){
+                s->demand(f,*e,t,held);held.push_back(e);
+                views.push_back({*state::at(*e,t).location,e->length});
+            }
+            fn(f,static_cast<const std::vector<region_view>&>(views));
         });
     }
     // Explicit lookahead. Prefetch doesn't evict demand-resident copies;
