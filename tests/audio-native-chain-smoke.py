@@ -87,11 +87,15 @@ def main():
             (["--decoder-step","--token-id","1"], ["whisper_decoder_raw_logits_validated=yes layers=2 vocab=16 input_token=1"]),
             (["--decoder-prompt","1,2,3"], ["whisper_causal_prefill_validated=yes prompt_rows=3",
                                           "whisper_decoder_raw_logits_validated=yes layers=2 vocab=16 input_token=1"]),
+            (["--decoder-prompt","1,2,3","--decode-steps","2","--full-context"],
+             ["whisper_causal_prefill_validated=yes prompt_rows=3",
+              "whisper_resident_decode_validated=yes steps=2 encoder_runs=1 cross_kv_reused=yes self_kv_appended=yes"]),
         ]:
             subprocess.run([sys.executable,str(root/"tests/prepare-audio-native-fixture.py"),
                             "--reference",str(audio),"--whisper-model",str(model),"--offset","0","--frames","8",
                             "--encoder-blocks","2",*flags,"--output",str(fixture)],check=True)
-            result=subprocess.run([str(a.exe.resolve()),"--fixture",str(fixture),"--repeat","2"],
+            gpu_flags = ["--gpu-only"] if "cuda" in a.exe.name.lower() and "--decode-steps" in flags else []
+            result=subprocess.run([str(a.exe.resolve()),"--fixture",str(fixture),"--repeat","2",*gpu_flags],
                                   stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
             print(result.stdout,end="")
             if result.returncode:
