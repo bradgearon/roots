@@ -160,3 +160,62 @@ writes wait for prior readers/writers. Lifecycle operations are kept in
 source order to preserve the memory budget. The runner still executes
 serially, preserving assertion and failure order. Wave width is an
 opportunity for future parallel dispatch, not measured concurrency.
+
+## Persistent objects across jobs (v0.4)
+
+The shared owner can retain a completed allocation under a symbolic name
+without copying it. Run the provided programs in separate client containers
+against the same owner, with a budget of at least 64 MiB:
+
+    persistent-publish.rfa
+    persistent-read.rfa
+    persistent-reject.rfa
+    persistent-failure.rfa
+    persistent-read.rfa
+    persistent-destroy.rfa
+
+Producer:
+
+    alloc x 64
+    fill x 7
+    publish x shared_data
+
+Reader:
+
+    acquire x shared_data
+    sum x 117440512
+    sum.range x 4 8 14
+    release x
+
+Explicit reclamation:
+
+    destroy shared_data
+
+Publication is a final instruction and requires the last initialized owned
+object. It transfers the exact existing Fabric allocation to the owner
+registry. No other live local names may remain. Duplicate names are rejected.
+Acquire borrows an immutable address; release removes the local borrow, not
+the backing. Fill, affine mutation, free, publication and matrix output
+through borrowed names are rejected by the compiler. Matrix inputs may be
+borrowed. Destroy is a standalone job. All requests execute serially;
+borrow lifetimes end with their job even on failure. Retained bytes count
+against the same budget as temporary allocations. The registry has a
+64-object cap. Job summary allocated_bytes counts unretained allocations;
+retained_bytes separately reports persistent payload. Per-command
+allocated_bytes still reports total Fabric allocation. Persistent data is
+volatile and disappears on owner termination.
+
+These commands require the live owner's catalog; standalone --validate
+and --graph cannot resolve published names. Source admission checks
+names, ranges and the combined memory budget before execution. This remains
+a trusted same-UID local service: publication names are not secrets, not
+generation-stamped capabilities, and not separate tenant authorization.
+No automatic eviction, durability, shared mutation, network exposure, or
+live Axon routing. A lost reply may leave publication/destruction committed;
+do not blindly retry. The next step is capability-based immutable leases
+and completion-gated exclusive mutation/version publication.
+
+Hardware baseline from the RTX 5080 WSL Docker v0.3 test: six successful
+smoke jobs, then an intentional failed assertion with zero job bytes and
+a successful recovery job on the same owner. Actual WMMA route and
+address-range checks passed. v0.4 requires a new image and owner for testing.
