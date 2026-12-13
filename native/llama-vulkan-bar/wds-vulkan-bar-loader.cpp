@@ -188,6 +188,26 @@ early_embedding_result roots_compute_embedding(ggml_tensor* weight,const std::ve
     for(float v:result.values)if(!std::isfinite(v))throw std::runtime_error("early embedding nonfinite");
     return result;
 }
+// Opt-in thread count for independent early CPU graphs. The live context
+// configures its own backend separately; leave its settings untouched.
+void roots_configure_early_cpu_threads(ggml_backend_t backend,const char* graph) {
+    const char* value=std::getenv("WDS_NVME_EARLY_CPU_THREADS");
+    if(!value||!*value||std::strcmp(value,"0")==0)return;
+    char* end=nullptr;
+    errno=0;
+    const long n=std::strtol(value,&end,10);
+    if(errno||end==value||*end||n<1||n>64)
+        throw std::runtime_error("early CPU thread count invalid");
+    auto* dev=ggml_backend_get_device(backend);
+    if(!dev||ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_CPU)
+        throw std::runtime_error("early CPU thread backend invalid");
+    auto* reg=ggml_backend_dev_backend_reg(dev);
+    auto set_threads=reg?reinterpret_cast<ggml_backend_set_n_threads_t>(
+        ggml_backend_reg_get_proc_address(reg,"ggml_backend_set_n_threads")):nullptr;
+    if(!set_threads)throw std::runtime_error("early CPU thread setter unavailable");
+    set_threads(backend,int(n));
+    std::fprintf(stderr,"roots early CPU threads: graph=%s threads=%ld\n",graph,n);
+}
 // CPU-only, separate Q/K/V Mistral3 projection, using the actual loaded
 // model weights and early prompt activation. No RoPE, KV writes or FFN yet.
 early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weights,float eps,
@@ -204,6 +224,7 @@ early_embedding_result roots_compute_qkv(const std::vector<ggml_tensor*>& weight
     if(!dev)throw std::runtime_error("early QKV backend unavailable");
     ggml_backend_ptr backend(ggml_backend_dev_init(dev,nullptr));
     if(!backend)throw std::runtime_error("early QKV CPU backend init");
+    if(!destination)roots_configure_early_cpu_threads(backend.get(),"qkv");
     for(auto* w:weights){
         if(!w||!w->buffer||!w->data||w->view_src||w->op!=GGML_OP_NONE||
            !ggml_is_contiguous(w)||
@@ -305,6 +326,7 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     auto* backend=resident?resident->backend.get():ingress_backend?ingress_backend:owned_backend.get();
     if(!backend||ggml_backend_get_device(backend)!=dev)
         throw std::runtime_error("early layer backend init/device");
+    if(!destination)roots_configure_early_cpu_threads(backend,"layer");
     for(auto* t:w){
         if(!t||!t->buffer||!t->data||t->view_src||t->op!=GGML_OP_NONE||
            !ggml_is_contiguous(t)||
