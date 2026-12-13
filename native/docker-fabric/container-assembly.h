@@ -10,13 +10,20 @@ namespace a = assembly;
 inline constexpr uint64_t mib=1024*1024;
 inline constexpr size_t max_source=1024*1024, max_commands=4096, max_live=64, max_expanded=65536;
 enum class op { alloc, fill, exec, gemm, check, sum, free, publish, acquire, release, destroy, acquire_write, commit };
-struct publication_info {uint64_t length;std::string generation;};
+struct publication_info {uint64_t length;std::string generation;uint64_t segment=0;};
+inline constexpr uint64_t max_segments=1024;
+inline uint64_t dirty_capacity(uint64_t length,uint64_t segment,uint64_t offset,uint64_t count){
+    if(!segment||!count||offset>=length||count>length-offset)throw std::invalid_argument("segmented write geometry");
+    const auto first=offset/segment*segment;
+    const auto last=std::min(length,((offset+count-1)/segment+1)*segment);
+    return last-first;
+}
 using catalog=std::unordered_map<std::string,publication_info>;
 inline bool valid_generation(std::string_view s){return s.size()==32&&s.find_first_not_of("0123456789abcdef")==std::string_view::npos;}
 struct command {
     op code;
     std::string x,y,z,generation;
-    uint64_t value=0, size=0, offset=0;
+    uint64_t value=0, size=0, offset=0, segment=0, copy_bytes=0, write_length=0;
     std::vector<a::instruction> instructions;
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
@@ -41,7 +48,7 @@ inline bool valid_name(std::string_view s) {
 inline plan compile(std::string_view source,uint64_t budget,const catalog* published=nullptr) {
     if(source.size()>max_source||!budget||source.find('\0')!=std::string_view::npos)
         throw std::invalid_argument("invalid source or budget");
-    struct object {uint64_t bytes;bool initialized=false,borrowed=false;std::string write_target;std::string generation;};
+    struct object {uint64_t bytes;bool initialized=false,borrowed=false;std::string write_target;std::string generation;uint64_t segment=0,charge=0,write_offset=0,write_length=0;};
     uint64_t reserved=0;
     if(published){for(const auto& entry:*published){if(entry.second.length>budget-reserved)throw std::invalid_argument("retained budget");reserved+=entry.second.length;}}
     bool terminal=false;
@@ -73,13 +80,24 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 c.offset=number(t[2],total);c.size=number(t[3],total-c.offset);
                 if(!c.size||c.offset%4||c.size%4)throw std::invalid_argument("unaligned or empty u32 address range");
             };
-            if(t[0]=="alloc"){
-                exact(3);c.code=op::alloc;auto count=number(t[2],1024);c.size=count*mib;
+            auto check_write=[&](const object& o,uint64_t offset,uint64_t n){
+                if(o.write_length&&(offset<o.write_offset||offset-o.write_offset>o.write_length||n>o.write_length-(offset-o.write_offset)))
+                    throw std::invalid_argument("outside declared writable range");
+            };
+            if(t[0]=="alloc"||t[0]=="alloc.segmented"){
+                const bool segmented=t[0]=="alloc.segmented";
+                exact(segmented?4:3);c.code=op::alloc;auto count=number(t[2],1024);c.size=count*mib;
+                if(segmented){
+                    const auto kib=number(t[3],2048);
+                    if(kib<64||(kib&(kib-1)))throw std::invalid_argument("segment KiB must be power of two in 64..2048");
+                    c.segment=kib*1024;
+                    if(!c.size||1+(c.size-1)/c.segment>max_segments)throw std::length_error("segment count limit");
+                }
                 if(!count||c.size>budget-reserved-used||live.size()==max_live||live.contains(c.x))
                     throw std::invalid_argument("allocation size, budget, count or duplicate name");
-                live.emplace(c.x,object{c.size,false,false,{},{}});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
+                live.emplace(c.x,object{c.size,false,false,{},{},c.segment,c.size,0,0});used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
             }else if(t[0]=="fill"){
-                exact(3);c.code=op::fill;c.value=number(t[2],UINT32_MAX);c.size=writable(c.x).bytes;get(c.x).initialized=true;
+                exact(3);c.code=op::fill;c.value=number(t[2],UINT32_MAX);c.size=writable(c.x).bytes;check_write(get(c.x),0,c.size);get(c.x).initialized=true;
             }else if(t[0]=="exec"||t[0]=="repeat"||t[0]=="exec.range"){
                 c.code=op::exec;c.size=initialized(c.x).bytes;(void)writable(c.x);
                 if(t[0]=="repeat"){
@@ -92,6 +110,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                     if(first==4)range(c.size);
                     for(size_t i=first;i<t.size();++i)c.instructions.push_back(a::parse(t[i]));
                 }
+                check_write(get(c.x),c.offset,c.size);
                 (void)a::compile(c.instructions);
                 if(c.instructions.size()>max_expanded-out.expanded)throw std::length_error("expanded program limit");
                 out.expanded+=c.instructions.size();
@@ -100,6 +119,8 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 auto& x=initialized(c.x);auto& y=initialized(c.y);auto& z=initialized(c.z);(void)writable(c.z);
                 c.shape={static_cast<uint32_t>(number(t[4],16384)),static_cast<uint32_t>(number(t[5],16384)),static_cast<uint32_t>(number(t[6],16384))};
                 c.shape.validate();c.route=a::parse_route(t[7]);
+                if(x.segment||y.segment||z.segment)throw std::invalid_argument("GEMM requires contiguous objects");
+                check_write(z,0,c.shape.c_bytes());
                 if(c.x==c.y||c.x==c.z||c.y==c.z||x.bytes<c.shape.a_bytes()||y.bytes<c.shape.b_bytes()||z.bytes<c.shape.c_bytes())
                     throw std::invalid_argument("aliased or undersized matrix objects");
                 if(c.route==a::matrix_route::tensor&&!c.shape.tensor_aligned())throw std::invalid_argument("tensor tile geometry");
@@ -109,29 +130,34 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 if(ranged)range(c.size);
                 c.value=number(t[ranged?4:2],c.code==op::check?UINT32_MAX:UINT64_MAX);
             }else if(t[0]=="free"){
-                exact(2);c.code=op::free;used-=writable(c.x).bytes;live.erase(c.x);
+                exact(2);c.code=op::free;used-=writable(c.x).charge;live.erase(c.x);
             }else if(t[0]=="publish"){
                 exact(3);c.code=op::publish;c.y=t[2];
                 if(!published||!valid_name(c.y)||published->contains(c.y)||published->size()>=max_live||live.size()!=1)
                     throw std::invalid_argument("publication requires owner, unused name and final owned object");
-                c.size=initialized(c.x).bytes;if(!writable(c.x).write_target.empty())throw std::invalid_argument("write lease requires commit or free");live.erase(c.x);terminal=true;
-            }else if(t[0]=="acquire"||t[0]=="acquire.write"){
-                const bool write=t[0]=="acquire.write";
-                if((write&&t.size()!=4)||(!write&&t.size()!=3&&t.size()!=4))throw std::invalid_argument("acquire operand count");
+                c.size=initialized(c.x).bytes;c.segment=get(c.x).segment;if(!writable(c.x).write_target.empty())throw std::invalid_argument("write lease requires commit or free");live.erase(c.x);terminal=true;
+            }else if(t[0]=="acquire"||t[0]=="acquire.write"||t[0]=="acquire.write.range"){
+                const bool ranged=t[0]=="acquire.write.range",write=t[0]!="acquire";
+                if((ranged&&t.size()!=6)||(write&&!ranged&&t.size()!=4)||(!write&&t.size()!=3&&t.size()!=4))throw std::invalid_argument("acquire operand count");
                 c.code=write?op::acquire_write:op::acquire;c.y=t[2];
                 if(!published||!published->contains(c.y)||live.contains(c.x)||live.size()==max_live)
                     throw std::invalid_argument("unknown publication or duplicate local name");
-                const auto& item=published->at(c.y);c.size=item.length;c.generation=item.generation;
-                if(t.size()==4&&(!valid_generation(t[3])||t[3]!=item.generation))throw std::invalid_argument("stale publication generation");
+                const auto& item=published->at(c.y);c.size=item.length;c.generation=item.generation;c.segment=item.segment;
+                if(t.size()>=4&&(!valid_generation(t[3])||t[3]!=item.generation))throw std::invalid_argument("stale publication generation");
                 if(write){
-                    if(c.size>budget-reserved-used)throw std::length_error("working copy exceeds budget");
-                    used+=c.size;out.peak_bytes=std::max(out.peak_bytes,used);
-                    live.emplace(c.x,object{c.size,true,false,c.y,c.generation});
-                }else live.emplace(c.x,object{c.size,true,true,{},{}});
+                    if(ranged){
+                        c.offset=number(t[4],c.size);c.write_length=number(t[5],c.size-c.offset);
+                        if(c.offset%4||!c.write_length||c.write_length%4)throw std::invalid_argument("unaligned or empty writable range");
+                        c.copy_bytes=dirty_capacity(c.size,c.segment,c.offset,c.write_length);
+                    }else c.copy_bytes=c.size;
+                    if(c.copy_bytes>budget-reserved-used)throw std::length_error("working copy exceeds budget");
+                    used+=c.copy_bytes;out.peak_bytes=std::max(out.peak_bytes,used);
+                    live.emplace(c.x,object{c.size,true,false,c.y,c.generation,c.segment,c.copy_bytes,c.offset,c.write_length});
+                }else live.emplace(c.x,object{c.size,true,true,{},{},c.segment,0,0,0});
             }else if(t[0]=="commit"){
                 exact(2);c.code=op::commit;auto& o=writable(c.x);
                 if(o.write_target.empty()||live.size()!=1)throw std::invalid_argument("commit requires final write lease");
-                c.y=o.write_target;c.generation=o.generation;c.size=o.bytes;live.erase(c.x);terminal=true;
+                c.y=o.write_target;c.generation=o.generation;c.size=o.bytes;c.segment=o.segment;c.copy_bytes=o.charge;live.erase(c.x);terminal=true;
             }else if(t[0]=="release"){
                 exact(2);c.code=op::release;
                 if(!get(c.x).borrowed)throw std::invalid_argument("release requires borrowed object");
@@ -141,7 +167,7 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 c.code=op::destroy;
                 if(!published||!published->contains(c.x)||!out.commands.empty())
                     throw std::invalid_argument("destroy requires a standalone owner job and existing name");
-                const auto& item=published->at(c.x);c.size=item.length;c.generation=item.generation;
+                const auto& item=published->at(c.x);c.size=item.length;c.generation=item.generation;c.segment=item.segment;
                 if(t.size()==3&&(!valid_generation(t[2])||t[2]!=c.generation))throw std::invalid_argument("stale publication generation");
                 terminal=true;
             }else throw std::invalid_argument("unknown command "+t[0]);
