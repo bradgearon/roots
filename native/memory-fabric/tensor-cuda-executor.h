@@ -8,6 +8,7 @@
 #include "quantized-cuda-gemv.h"
 #include "tensor-cuda-graph.h"
 #include "tensor-aot-loader.h"
+#include "tensor-attention-ptx.h"
 #include <map>
 #include <tuple>
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
@@ -23,7 +24,7 @@ struct cuda_stats {
     double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
     size_t graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0,graph_fused_groups=0;
-    size_t tile4=0,tile8=0,tile16=0;
+    size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0;
@@ -36,7 +37,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,rms_parallel_,soft_parallel_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,rms_parallel_,soft_parallel_,attention_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -50,13 +51,13 @@ class cuda_executor {
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
     std::mutex mutex_;bool failed_=false;
-    static constexpr size_t max_cache=32,max_jit_ops=64,max_seen=64;
+    static constexpr size_t max_cache=256,max_jit_ops=64,max_seen=256;
     static constexpr uint64_t max_ordered_sum=65536;
     void cleanup() noexcept {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&rms_parallel_,&soft_parallel_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&rms_parallel_,&soft_parallel_,&attention_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -155,6 +156,20 @@ class cuda_executor {
         // A pair must commute: no read/write or write/write byte-range hazards.
         for(auto u:accesses(p,a))for(auto v:accesses(p,b))
             if((u.mode!=access::read||v.mode!=access::read)&&overlaps(u.address,v.address))return false;
+        return true;
+    }
+    static bool short_attention(const program& p,const instruction& x,const instruction& y,const instruction& z){
+        if(x.code!=op::matmul_f32_t||y.code!=op::softmax||z.code!=op::matmul_f32||
+           x.dst!=y.a||y.dst!=z.a)return false;
+        auto q=f32_geometry(p,x),v=f32_geometry(p,z);
+        if(q.m!=1||v.m!=1||q.n>32||q.k>2048||q.n!=v.k||q.k!=v.n)return false;
+        // Preserve all three distinct output views. No fusion across alias
+        // hazards even when the individual instructions allow in-place use.
+        const std::vector<uint16_t> reads{x.a,x.b,z.b},writes{x.dst,y.dst,z.dst};
+        for(size_t j=0;j<writes.size();++j){
+            for(auto a:reads)if(overlaps(reg(p,writes[j]).address,reg(p,a).address))return false;
+            for(size_t k=0;k<j;++k)if(overlaps(reg(p,writes[j]).address,reg(p,writes[k]).address))return false;
+        }
         return true;
     }
     static bool swiglu_pair(const program& p,const instruction& a,const instruction& b){
@@ -385,6 +400,14 @@ public:
                         paired[index]=2;paired[index+1]=3;kernels.push_back(fn);continue;
                     }
                 }
+                if(fuse&&options.fuse_attention&&major>=7&&(!options.graph||options.fuse_graph)&&pass.count==1&&index+2<plan.passes.size()&&
+                   plan.passes[index+1].count==1&&plan.passes[index+2].count==1){
+                    const auto& y=p.code[plan.passes[index+1].first];const auto& z=p.code[plan.passes[index+2].first];
+                    if(short_attention(p,i,y,z)&&transformer_work(p,i)+transformer_work(p,y)+transformer_work(p,z)<=options.launch_mac_budget){
+                        paired[index]=6;paired[index+1]=paired[index+2]=3;
+                        kernels.push_back(load_matrix(attention_,cuda_detail::short_attention_ptx,"short_attention"));continue;
+                    }
+                }
                 if(i.code==op::matmul_f32||i.code==op::matmul_f32_t){
                     auto s=f32_geometry(p,i);
                     if(s.k>options.launch_mac_budget)throw std::length_error("F32 dot exceeds launch budget");
@@ -424,7 +447,7 @@ public:
                 if(i.code==op::copy&&pass.count==1){kernels.push_back(nullptr);continue;}
                 if(route!=cuda_route::interpreter&&pass.count<=max_jit_ops){
                     auto source=cuda_detail::compiled_ptx(encoded,pass.first,pass.count);
-                    bool hot=route==cuda_route::compiled||cache_.count(source)>0;
+                    bool hot=route==cuda_route::compiled||cache_.count(source)>0||module_loader_.available(source);
                     if(!hot){
                         auto seen=seen_.find(source);
                         if(seen!=seen_.end()){hot=true;}
@@ -449,7 +472,7 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);
                 key(p.work_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -480,11 +503,21 @@ public:
                 for(size_t j=0;j<plan.passes.size();++j){
                     if(paired[j]==3)continue;
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
-                    size_t members=paired[j]==5?4:paired[j]?2:1;
+                    size_t members=paired[j]==5?4:paired[j]==6?3:paired[j]?2:1;
                     if(options.graph&&members>1)++out.graph_fused_groups;
                     if(builder)builder->begin(j,i.code==op::sum_parallel,members);
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
+                    if(paired[j]==6){
+                        const auto& y=p.code[plan.passes[j+1].first];const auto& z=p.code[plan.passes[j+2].first];
+                        auto value=ptr[z.b],prob=ptr[y.dst],output=ptr[z.dst];
+                        auto shape=f32_geometry(p,i);
+                        void* args[]={&a,&b,&value,&d,&prob,&output,&shape.n,&shape.k};
+                        enqueue(kernels[j],1,128,args);
+                        ++out.launches;++out.fused_attention_heads;out.transformer_passes+=3;
+                        for(auto id:{i.a,i.b,i.dst,y.dst,z.b,z.dst})out.logical_bytes+=reg(p,id).address.bytes;
+                        continue;
+                    }
                     if(paired[j]==1||paired[j]==5){
                         const auto& next=p.code[plan.passes[j+1].first];
                         auto d2=ptr[next.dst],b2=ptr[next.b];

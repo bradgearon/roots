@@ -1,4 +1,5 @@
 #include "tensor-source-id.h"
+#include "tensor-attention-ptx.h"
 #include "tensor-cuda-ptx.h"
 #include "tensor-optimized-ptx.h"
 #include "quantized-cuda-gemv.h"
@@ -19,7 +20,7 @@ int main(int argc,char** argv){
             if(it!=modules.end()){if(it->second!=source)throw std::runtime_error("PTX filename collision");return;}
             modules.emplace(id,std::move(source));
         };
-        add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
+        add(cd::short_attention_ptx);add(cd::interpreter_ptx());add(cd::parallel_rows_ptx());
         add(roots::memory::assembly::matrix_tensor_ptx);add(roots::memory::assembly::matrix_scalar_ptx);
         add(roots::memory::quantized::q4_ptx);add(roots::memory::quantized::q6_ptx);
         const std::vector<t::dtype> types{t::dtype::q2_k,t::dtype::q3_k,t::dtype::q4_k,t::dtype::q5_k,t::dtype::q6_k,

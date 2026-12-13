@@ -171,6 +171,13 @@ static std::vector<object> run(fixture& f,const char* label,t::execution_options
         }
         if(std::string(label)=="fused_graph_external_edge"&&fuse)
             check(stats.graph_fused_groups==1&&stats.fused_residual==1,"fused graph external dependency");
+        if(std::string(label)=="short_attention"){
+            int cap=0;{native_cuda_context::scope scope(*ctx);CUdevice device;
+                native_cuda_check(cuCtxGetDevice(&device),"attention test device");
+                native_cuda_check(cuDeviceGetAttribute(&cap,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,device),"attention test capability");}
+            bool eligible=fuse&&cap>=7;
+            check(stats.fused_attention_heads==(eligible?1u:0u)&&stats.launches==(eligible?1u:3u),"short attention fusion");
+        }
         check(stats.payload_h2d==0&&stats.payload_d2h==0,"resident compute transfers");
         for(size_t r=0;r<ref.size();++r){
             std::vector<unsigned char> actual(ref[r].data.size());mem.download(addresses[r],actual.data(),actual.size());
@@ -471,6 +478,17 @@ int main(int argc,char** argv){
         check(hg.nodes[1].wave==1&&hg.nodes[1].predecessors==std::vector<size_t>{0},"WAW overlapping views");
         // Large prefill admission and complete, bounded dispatch coverage.
         t::q4_geometry large{128,11008,4096};
+        for(unsigned len:{1u,3u,32u}){
+            fixture short_att;
+            auto aq=short_att.add(t::dtype::f32,1,96,false),ak=short_att.add(t::dtype::f32,len,96,false),av=short_att.add(t::dtype::f32,len,96,false);
+            auto as=short_att.add(t::dtype::f32,1,len,true),ap=short_att.add(t::dtype::f32,1,len,true),ao=short_att.add(t::dtype::f32,1,96,true);
+            for(unsigned k=0;k<96;++k)short_att.f32(aq,k,float(int(k%11)-5)/16);
+            for(unsigned k=0;k<len*96;++k){short_att.f32(ak,k,float(int(k%17)-8)/32);short_att.f32(av,k,float(int(k%13)-6)/16);}
+            short_att.p.code={{op::matmul_f32_t,as,aq,ak},{op::softmax,ap,as},{op::matmul_f32,ao,ap,av}};
+            (void)run(short_att,"short_attention");
+            t::execution_options att_graph;att_graph.graph=true;att_graph.fuse_graph=true;
+            (void)run(short_att,"short_attention",att_graph);
+        }
         fixture gemma_math;
         auto gx=gemma_math.add(t::dtype::f32,2,4,false),gt=gemma_math.add(t::dtype::f32,2,4,false);
         auto gr=gemma_math.add(t::dtype::f32,2,4,true),gg=gemma_math.add(t::dtype::f32,2,4,true),gh=gemma_math.add(t::dtype::f32,2,4,true);

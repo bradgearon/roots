@@ -18,37 +18,46 @@ LIMIT = 1 << 28
 NONE = 65535
 
 class Export:
-    def __init__(self, folder, reference):
+    def __init__(self, folder, reference, direct=False):
         self.folder = folder
         self.reference = reference
         self.objects = []
         self.values = {}
         self.weights = {}
         self.stages = 0
+        self.direct = direct
+        self.ranges = {}
+        self.row_sources = {}
+        self.steps = []
         self.begin()
 
     def begin(self):
         self.views, self.code, self.checks, self.logits = [], [], [], []
 
-    def obj(self, rows, cols, *, data=None, typ=0, rank=2, writable=False):
+    def obj(self, rows, cols, *, data=None, typ=0, rank=2, writable=False, source=None):
         assert 0 < rows * cols <= LIMIT
         block, size = FORMATS.get(typ, (1,4))
         assert cols % block == 0
         n = rows * cols // block * size
         ident = len(self.objects) + 1
-        self.objects.append((ident,n,int(writable),int(data is not None)))
+        self.objects.append((ident,n,int(writable),int(data is not None or source is not None)))
         if data is not None:
             path = self.folder / f"object-{ident}.bin"
             if typ == 0:
                 data = np.asarray(data, dtype="<f4").reshape(rows,cols)
             else:
                 data = np.asarray(data, dtype=np.uint8).reshape(rows,cols//block*size)
-            with path.open("wb") as out:
-                data.tofile(out)
+            if source is None:
+                with path.open("wb") as out:
+                    data.tofile(out)
             if self.reference:
                 self.values[ident] = data.copy()
         elif self.reference:
+            if source is not None: raise ValueError("reference source requires known data")
             self.values[ident] = np.full((rows,cols),np.nan,np.float32)
+        if source is not None:
+            kind, record = source
+            (self.ranges if kind=="range" else self.row_sources)[ident] = record
         return (ident,0,n,typ,rank,cols if rank==1 else rows,0 if rank==1 else cols)
 
     def const(self, data, rank=2):
@@ -133,7 +142,22 @@ class Export:
             np.asarray(data,dtype="<f4").tofile(self.folder/f"ref-{j}-{r}.bin")
         self.stages+=1;self.begin()
 
-    def finalize(self):
+    def finalize(self, model):
+        if self.direct:
+            # Fingerprint metadata prefix for accidental wrong-model detection;
+            # the caller must still supply the same immutable trusted GGUF.
+            with model.open("rb") as src:
+                prefix=src.read(65536)
+            h=14695981039346656037
+            for byte in prefix: h=((h^byte)*1099511628211)&0xffffffffffffffff
+            with (self.folder/"gguf-source.txt").open("w",encoding="ascii") as out:
+                out.write(f"ROOTS_GGUF_RANGES_V1 {model.stat().st_size} {h:016x} {len(self.ranges)} {len(self.row_sources)}\n")
+                for ident,record in self.ranges.items(): out.write(str(ident)+" "+" ".join(map(str,record))+"\n")
+                for ident,record in self.row_sources.items(): out.write(str(ident)+" "+" ".join(map(str,record))+"\n")
+        if self.steps:
+            with (self.folder/"steps.txt").open("w",encoding="ascii") as out:
+                out.write(f"ROOTS_GENERATE_V1 {len(self.steps)}\n")
+                for step in self.steps: out.write(" ".join(map(str,step))+"\n")
         with (self.folder/"model.txt").open("w",encoding="ascii") as out:
             out.write(f"ROOTS_GEMMA_V1 {len(self.objects)} {self.stages}\n")
             for o in self.objects: out.write(" ".join(map(str,o))+"\n")
@@ -144,8 +168,17 @@ def main():
     p.add_argument("--tokens",type=int,nargs="+",required=True,help="actual input token IDs, in sequence order")
     p.add_argument("--all",action="store_true",help="all dense layers and final logits")
     p.add_argument("--reference",action="store_true",help="also generate full-model mathematical reference (slow)")
+    p.add_argument("--gguf-direct",action="store_true",help="reference original packed GGUF ranges instead of copying weights")
+    p.add_argument("--generate",type=int,default=0,help="bounded native autoregressive predictions, implies --all and --gguf-direct")
     a=p.parse_args()
-    if not 1<=len(a.tokens)<=32: p.error("bounded single sequence: 1..32 tokens")
+    if a.generate<0 or a.generate>32: p.error("generate must be 0..32")
+    if a.generate:
+        if a.reference: p.error("generated token IDs are not known to the offline oracle; compare with llama.cpp")
+        a.all=True;a.gguf_direct=True
+    prompt_count=len(a.tokens)
+    if not 1<=prompt_count<=32 or prompt_count+max(0,a.generate-1)>32:
+        p.error("bounded single sequence: prompt plus generated inputs <=32")
+    a.tokens=list(a.tokens)+[-1]*max(0,a.generate-1)
     if a.directory.exists() and any(a.directory.iterdir()): p.error("choose an empty export directory")
     a.directory.mkdir(parents=True,exist_ok=True)
     reader=GGUFReader(str(a.model));ts={t.name:t for t in reader.tensors}
@@ -169,7 +202,7 @@ def main():
     def per(key,l,default=None):
         value=m(key,default)
         return int(value[l] if isinstance(value,(list,tuple,np.ndarray)) else value)
-    ex=Export(a.directory,not a.all or a.reference);ex.weight_type={}
+    ex=Export(a.directory,not a.all or a.reference,a.gguf_direct);ex.weight_type={}
     def tensor(name): return ts[name]
     def dense_rows(name,start=0,count=None):
         t=tensor(name);shape=list(map(int,t.shape))
@@ -191,8 +224,13 @@ def main():
         if typ in FORMATS:
             block,bs=FORMATS[typ]
             if k%block:raise ValueError("packed row "+name)
-            raw=np.asarray(t.data[start:start+count]).view(np.uint8).reshape(count,k//block*bs)
-            v=ex.obj(count,k,data=raw,typ=typ);ex.weight_type[v[0]]=t.tensor_type
+            row_bytes=k//block*bs
+            raw=np.asarray(t.data[start:start+count]).view(np.uint8).reshape(count,row_bytes)
+            source=("range",(int(t.data_offset)+start*row_bytes,count*row_bytes)) if ex.direct else None
+            v=ex.obj(count,k,data=raw,typ=typ,source=source);ex.weight_type[v[0]]=t.tensor_type
+        elif typ==0 and ex.direct:
+            v=ex.obj(count,k,data=dense_rows(name,start,count) if ex.reference else None,
+                     source=("range",(int(t.data_offset)+start*k*4,count*k*4)))
         elif typ in (0,1,30):
             v=ex.const(dense_rows(name,start,count))
         else:raise ValueError(f"unsupported weight {name} type {typ}")
@@ -208,11 +246,22 @@ def main():
         if name.endswith((".scale",".weight_scale",".input_scale",".bias")) and (name.startswith("blk.") or name.startswith("output.")):
             raise ValueError("unsupported projection scale or bias "+name)
     vocab=int(tensor("token_embd.weight").shape[1])
-    if any(i<0 or i>=vocab for i in a.tokens):raise ValueError("token ID outside vocab")
+    if any(i<0 or i>=vocab for i in a.tokens[:prompt_count]):raise ValueError("token ID outside vocab")
+    def token_row(name,tid,start,count,scale):
+        if not ex.direct:
+            return ex.const(dense_rows(name,tid,1).reshape(-1)[start:start+count]*np.float32(scale))
+        t=tensor(name);width,rows=map(int,t.shape);typ=int(t.tensor_type)
+        if typ in FORMATS: block,bs=FORMATS[typ]
+        elif typ in (0,1,30): block,bs=1,4 if typ==0 else 2
+        else:raise ValueError(f"unsupported token embedding type {typ}")
+        if width%block or rows!=vocab or not 0<=start<width or count<=0 or start+count>width:
+            raise ValueError("token row geometry")
+        data=dense_rows(name,tid,1).reshape(-1)[start:start+count]*np.float32(scale) if ex.reference else None
+        return ex.obj(1,count,data=data,source=("row",(int(t.data_offset),width//block*bs,rows,width,typ,start,count,float(scale),tid)))
     layers=L if a.all else 1
     caches={}
     for pos,tid in enumerate(a.tokens):
-        x0=ex.const(dense_rows("token_embd.weight",tid,1)*np.float32(math.sqrt(H)))
+        x0=token_row("token_embd.weight",tid,0,H,math.sqrt(H))
         x=x0
         for l in range(layers):
             prefix=f"blk.{l}."
@@ -286,8 +335,7 @@ def main():
                 pweight=weight("per_layer_model_proj.weight",l*P,P)
                 pe=ex.project(x0,pweight);pe=ex.unary("scale",pe,1/math.sqrt(H))
                 pe=ex.norm(pe,norm_weight("per_layer_proj_norm.weight"),eps)
-                row=dense_rows("per_layer_token_embd.weight",tid,1).reshape(-1)[l*P:(l+1)*P]
-                pe=ex.binary("add",pe,ex.const(row*np.float32(math.sqrt(P))))
+                pe=ex.binary("add",pe,token_row("per_layer_token_embd.weight",tid,l*P,P,math.sqrt(P)))
                 pe=ex.unary("scale",pe,1/math.sqrt(2))
                 pg=ex.unary("gelu",ex.project(x,w("inp_gate")))
                 pe=ex.binary("mul",pg,pe);pe=ex.project(pe,w("proj"))
@@ -298,7 +346,7 @@ def main():
                 if scalar.size!=1:raise ValueError("layer scale")
                 x=ex.unary("scale",x,float(scalar[0]))
             ex.check(x);ex.finish()
-        if a.all and pos==len(a.tokens)-1:
+        if a.all and (pos==len(a.tokens)-1 or a.generate and pos>=prompt_count-1):
             x=ex.norm(x,norm_weight("output_norm.weight"),eps)
             ex.check(x);ex.finish()
             name="output.weight" if "output.weight" in ts else "token_embd.weight"
@@ -308,8 +356,10 @@ def main():
                 if cap:
                     logits=ex.unary("scale",logits,1/cap);logits=ex.unary("tanh",logits);logits=ex.unary("scale",logits,cap)
                 ex.check(logits);ex.logits.append(ex.reg(logits));ex.finish()
+            eos=int(meta("tokenizer.ggml.eos_token_id",-1))
+            ex.steps.append((ex.stages-1,pos,tid,eos,vocab))
         print(f"exported token_position={pos} token_id={tid} layers={layers} stages={ex.stages}",flush=True)
-    ex.finalize()
+    ex.finalize(a.model)
     print(f"fixture={a.directory} mode={'full' if a.all else 'layer0'} reference={ex.reference} objects={len(ex.objects)} stages={ex.stages}")
 
 if __name__=="__main__":

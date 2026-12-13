@@ -11,6 +11,7 @@ def main():
     p.add_argument("--directory", required=True, type=Path)
     p.add_argument("--ptxas", required=True)
     p.add_argument("--arch", required=True)
+    p.add_argument('--incremental',action='store_true',help='skip existing trusted same-architecture images')
     a = p.parse_args()
     if not re.fullmatch(r"sm_[0-9]{2,3}", a.arch):
         p.error("expected one exact sm_NN target")
@@ -22,6 +23,9 @@ def main():
         for ident in ids:
             src = a.directory / (ident + ".ptx")
             dest = a.directory / (ident + "-" + a.arch + ".cubin")
+            if a.incremental and dest.is_file():
+                with dest.open('rb') as f:
+                    if f.read(4)==b'\x7fELF': continue
             target = temp / dest.name
             subprocess.run([a.ptxas, "-arch=" + a.arch, "-O3", str(src), "-o", str(target)], check=True)
             with target.open("rb") as f:

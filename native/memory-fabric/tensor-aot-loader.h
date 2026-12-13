@@ -23,6 +23,15 @@ public:
     tensor_module_loader(){
         if(auto* p=std::getenv("ROOTS_TENSOR_AOT_DIR");p&&*p)directory_=std::filesystem::u8path(p);
     }
+    bool available(std::string_view source)const{
+        if(directory_.empty())return false;
+        CUdevice dev;int major=0,minor=0;
+        native_cuda_check(cuCtxGetDevice(&dev),"AOT device");
+        native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,dev),"AOT major");
+        native_cuda_check(cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,dev),"AOT minor");
+        auto id=tensor_source_id(source);std::error_code error;
+        return std::filesystem::is_regular_file(directory_/(id+"-sm_"+std::to_string(major*10+minor)+".cubin"),error);
+    }
     void load(CUmodule* module,std::string_view source){
         if(!directory_.empty()){
             CUdevice dev;int major=0,minor=0;

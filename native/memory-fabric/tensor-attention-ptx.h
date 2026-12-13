@@ -1,0 +1,139 @@
+#pragma once
+#include "tensor-assembly.h"
+namespace roots::memory::compute::tensor::cuda_detail {
+// One query head, causal history already selected by the owner. Four warps
+// cooperatively evaluate scores, one lane normalizes, all lanes accumulate V.
+// Preserve raw scores and normalized probabilities as observable outputs.
+inline constexpr const char* short_attention_ptx=R"PTX(
+.version 7.0
+.target sm_70
+.address_size 64
+.visible .entry short_attention(
+.param .u64 q,.param .u64 k,.param .u64 v,.param .u64 score,
+.param .u64 prob,.param .u64 dst,.param .u32 length,.param .u32 width){
+.reg .pred %p<8>;
+.reg .b32 %r<16>;
+.reg .b64 %d<20>;
+.reg .f32 %f<12>;
+.shared .align 4 .b8 scores[128];
+ld.param.u64 %d0,[q];
+ld.param.u64 %d1,[k];
+ld.param.u64 %d2,[v];
+ld.param.u64 %d3,[score];
+ld.param.u64 %d4,[prob];
+ld.param.u64 %d5,[dst];
+ld.param.u32 %r0,[length];
+ld.param.u32 %r1,[width];
+mov.u32 %r2,%tid.x;
+and.b32 %r3,%r2,31;
+shr.u32 %r4,%r2,5;
+mov.u64 %d6,scores;
+SCORE:
+setp.ge.u32 %p0,%r4,%r0;
+@%p0 bra SCORE_DONE;
+mov.u32 %r5,%r3;
+mov.f32 %f0,0f00000000;
+DOT:
+setp.ge.u32 %p1,%r5,%r1;
+@%p1 bra REDUCE;
+mul.wide.u32 %d7,%r5,4;
+add.u64 %d8,%d0,%d7;
+mad.lo.u32 %r6,%r4,%r1,%r5;
+mul.wide.u32 %d9,%r6,4;
+add.u64 %d10,%d1,%d9;
+ld.global.f32 %f1,[%d8];
+ld.global.f32 %f2,[%d10];
+fma.rn.f32 %f0,%f1,%f2,%f0;
+add.u32 %r5,%r5,32;
+bra DOT;
+REDUCE:
+shfl.sync.bfly.b32 %f1,%f0,16,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,8,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,4,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,2,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+shfl.sync.bfly.b32 %f1,%f0,1,31,0xffffffff;
+add.rn.f32 %f0,%f0,%f1;
+setp.ne.u32 %p2,%r3,0;
+@%p2 bra NEXT_SCORE;
+mul.wide.u32 %d11,%r4,4;
+add.u64 %d12,%d6,%d11;
+add.u64 %d13,%d3,%d11;
+st.shared.f32 [%d12],%f0;
+st.global.f32 [%d13],%f0;
+NEXT_SCORE:
+add.u32 %r4,%r4,4;
+bra SCORE;
+SCORE_DONE:
+bar.sync 0;
+setp.ne.u32 %p3,%r2,0;
+@%p3 bra NORMALIZED;
+mov.u32 %r7,0;
+mov.f32 %f3,0fff800000;
+MAX_LOOP:
+mul.wide.u32 %d11,%r7,4;
+add.u64 %d12,%d6,%d11;
+ld.shared.f32 %f4,[%d12];
+max.f32 %f3,%f3,%f4;
+add.u32 %r7,%r7,1;
+setp.lt.u32 %p4,%r7,%r0;
+@%p4 bra MAX_LOOP;
+mov.u32 %r7,0;
+mov.f32 %f5,0f00000000;
+EXP_LOOP:
+mul.wide.u32 %d11,%r7,4;
+add.u64 %d12,%d6,%d11;
+ld.shared.f32 %f4,[%d12];
+sub.rn.f32 %f4,%f4,%f3;
+mul.rn.f32 %f4,%f4,0f3fb8aa3b;
+ex2.approx.f32 %f4,%f4;
+st.shared.f32 [%d12],%f4;
+add.rn.f32 %f5,%f5,%f4;
+add.u32 %r7,%r7,1;
+setp.lt.u32 %p4,%r7,%r0;
+@%p4 bra EXP_LOOP;
+mov.u32 %r7,0;
+PROB_LOOP:
+mul.wide.u32 %d11,%r7,4;
+add.u64 %d12,%d6,%d11;
+add.u64 %d13,%d4,%d11;
+ld.shared.f32 %f4,[%d12];
+div.rn.f32 %f4,%f4,%f5;
+st.shared.f32 [%d12],%f4;
+st.global.f32 [%d13],%f4;
+add.u32 %r7,%r7,1;
+setp.lt.u32 %p4,%r7,%r0;
+@%p4 bra PROB_LOOP;
+NORMALIZED:
+bar.sync 0;
+mov.u32 %r8,%r2;
+COL:
+setp.ge.u32 %p5,%r8,%r1;
+@%p5 bra DONE;
+mov.u32 %r7,0;
+mov.f32 %f6,0f00000000;
+VALUE_LOOP:
+mul.wide.u32 %d11,%r7,4;
+add.u64 %d12,%d6,%d11;
+ld.shared.f32 %f4,[%d12];
+mad.lo.u32 %r9,%r7,%r1,%r8;
+mul.wide.u32 %d14,%r9,4;
+add.u64 %d15,%d2,%d14;
+ld.global.f32 %f7,[%d15];
+fma.rn.f32 %f6,%f4,%f7,%f6;
+add.u32 %r7,%r7,1;
+setp.lt.u32 %p4,%r7,%r0;
+@%p4 bra VALUE_LOOP;
+mul.wide.u32 %d16,%r8,4;
+add.u64 %d17,%d5,%d16;
+st.global.f32 [%d17],%f6;
+add.u32 %r8,%r8,128;
+bra COL;
+DONE:
+ret;
+}
+)PTX";
+}

@@ -11,6 +11,7 @@ struct execution_options {
     bool parallel_rows=true;
     bool graph=false;
     bool fuse_graph=false;
+    bool fuse_attention=true;
     bool wide_auto=true;
     bool fuse_projection_activation=true;
     bool grouped_warp_reduction=false;

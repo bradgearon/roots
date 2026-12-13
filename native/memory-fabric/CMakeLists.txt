@@ -233,7 +233,7 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   set(tensor_profile_material "")
   foreach(source tensor-assembly.h tensor-matrix-plan.h tensor-cuda-executor.h
       tensor-cuda-graph.h tensor-subgraph.h tensor-optimized-ptx.h tensor-transformer-ptx.h
-      tensor-cuda-ptx.h tensor-tuning-profile.h tensor-aot-loader.h quantized-cuda-gemv.h
+      tensor-cuda-ptx.h tensor-tuning-profile.h tensor-aot-loader.h tensor-attention-ptx.h quantized-cuda-gemv.h
       gguf-ffn-check.cpp ../linux-fabric-pager/runtime-matrix-ptx.h)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
@@ -248,3 +248,7 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   add_executable(roots-gemma-native-check gemma-native-check.cpp)
   target_link_libraries(roots-gemma-native-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
 endif()
+
+add_executable(roots-tensor-program-aot-check tensor-program-aot-check.cpp)
+target_link_libraries(roots-tensor-program-aot-check PRIVATE roots-memory-fabric)
+add_test(NAME memory-fabric-tensor-program-aot COMMAND roots-tensor-program-aot-check "${CMAKE_CURRENT_BINARY_DIR}/tensor-program-aot-test")
