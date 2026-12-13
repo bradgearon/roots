@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -141,6 +141,13 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
     const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);
     if(i.matrix!=assembly::matrix_route::automatic||d.type!=dtype::f32||d.rank!=2)
         throw std::invalid_argument("transformer output/policy");
+    if(i.code==op::attention_window){
+        if(i.b!=none||a.type!=dtype::f32||a.rank!=2||a.shape[0]!=3*d.shape[0]||
+           a.shape[1]!=d.shape[1]||d.shape[0]>2048||!std::isfinite(i.imm)||i.imm<1||
+           i.imm>64||std::floor(i.imm)!=i.imm||d.shape[1]%uint64_t(i.imm)!=0||
+           overlaps(d.address,a.address))throw std::invalid_argument("window attention geometry");
+        return 2*d.shape[0]*d.shape[0]*d.shape[1];
+    }
     if(i.code==op::kv_store){
         const auto& pos=reg(p,i.b);
         if(i.imm!=0||a.type!=dtype::f32||a.rank!=2||a.shape[0]!=1||a.shape[1]!=d.shape[1]||
@@ -373,6 +380,28 @@ inline float read_quantized(dtype type,const unsigned char* src,uint64_t index){
 }
 inline void transformer_reference(const program& p,const instruction& i,const std::vector<unsigned char*>& ptr){
     const auto& v=reg(p,i.dst);auto* d=ptr[i.dst];auto* a=ptr[i.a];
+    if(i.code==op::attention_window){
+        const uint64_t rows=v.shape[0],width=v.shape[1],heads=uint64_t(i.imm),dh=width/heads,plane=rows*width;
+        std::vector<float> prob(rows);
+        const float scale=1.f/std::sqrt(float(dh));
+        for(uint64_t r=0;r<rows;++r)for(uint64_t h=0;h<heads;++h){
+            const auto off=h*dh;
+            float mx=-std::numeric_limits<float>::infinity();
+            for(uint64_t k=0;k<rows;++k){
+                float dot=0;
+                for(uint64_t c=0;c<dh;++c)dot=std::fma(read_f32(a,r*width+off+c),read_f32(a,plane+k*width+off+c),dot);
+                prob[k]=dot*scale;mx=std::max(mx,prob[k]);
+            }
+            float sum=0;for(auto& x:prob){x=std::exp(x-mx);sum+=x;}
+            for(auto& x:prob)x/=sum;
+            for(uint64_t c=0;c<dh;++c){
+                float value=0;
+                for(uint64_t k=0;k<rows;++k)value=std::fma(prob[k],read_f32(a,2*plane+k*width+off+c),value);
+                write_f32(d,r*width+off+c,value);
+            }
+        }
+        return;
+    }
     if(i.code==op::kv_store){
         float pos=read_f32(ptr[i.b],0);
         if(!std::isfinite(pos)||pos<0||pos>=v.shape[0]||std::floor(pos)!=pos)throw std::invalid_argument("dynamic KV position");
