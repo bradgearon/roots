@@ -2878,3 +2878,32 @@ Edit-Source 'src/llama-context.cpp' 'roots_early_chain_attention_trace_v2' {
                     compare("kqv_out-1",attention.data(),attention.size());
 '@
 }
+
+# Record the scheduled backend and the actual flash attention operation
+# shape after graph execution, not the backend of the reshaped output view.
+Edit-Source 'src/llama-context.cpp' 'roots_early_chain_attention_geometry_v3' {
+    param($s)
+    Replace-One $s @'
+                    compare("kqv_out-1",attention.data(),attention.size());
+'@ @'
+                    // roots_early_chain_attention_geometry_v3
+                    for(int il=0;il<=1;++il){
+                        const auto name=std::string("kqv_out-")+std::to_string(il);
+                        auto* fa=ggml_graph_get_tensor(res->get_gf(),name.c_str());
+                        while(fa && fa->op!=GGML_OP_FLASH_ATTN_EXT &&
+                              (fa->op==GGML_OP_RESHAPE||fa->op==GGML_OP_VIEW||fa->op==GGML_OP_PERMUTE||fa->op==GGML_OP_CONT))
+                            fa=fa->src[0];
+                        if(fa&&fa->op==GGML_OP_FLASH_ATTN_EXT&&fa->src[0]&&fa->src[1]&&fa->src[2]){
+                            auto* be=ggml_backend_sched_get_tensor_backend(sched.get(),fa);
+                            float scale=0;
+                            memcpy(&scale,fa->op_params,sizeof(scale));
+                            std::fprintf(stderr,"roots live attention geometry: layer=%d backend=%s tokens=%lld kv=%lld q_stride=%zu k_stride=%zu v_stride=%zu scale=%.9g\n",
+                                il,be?ggml_backend_name(be):"unknown",(long long)fa->src[0]->ne[1],
+                                (long long)fa->src[1]->ne[1],fa->src[0]->nb[1],fa->src[1]->nb[1],fa->src[2]->nb[1],double(scale));
+                        }else{
+                            std::fprintf(stderr,"roots live attention geometry unavailable: layer=%d\n",il);
+                        }
+                    }
+                    compare("kqv_out-1",attention.data(),attention.size());
+'@
+}

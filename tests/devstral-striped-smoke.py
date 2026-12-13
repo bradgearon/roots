@@ -768,6 +768,8 @@ def main():
     report["early_chain_trace_rows"]=[
         dict(tensor=t,elements=int(e),exact=int(x),nonfinite=int(f),exact_rows=int(r),first_bad=int(b),max_abs=float(m),rel_l2=float(l))
         for t,e,x,f,r,b,m,l in re.findall(r"roots early chain trace: tensor=(\S+) elements=(\d+) exact=(\d+) nonfinite=(\d+) exact_rows=(\d+) first_bad=(\d+) max_abs=([\d.eE+-]+) rel_l2=([\d.eE+-]+)",text)]
+    report["early_attention_geometry_rows"]=re.findall(r"roots early attention geometry: ([^\r\n]+)",text)
+    report["live_attention_geometry_rows"]=re.findall(r"roots live attention geometry: ([^\r\n]+)",text)
     report["early_chain_mask_rows"]=[
         dict(tokens=int(n),kv=int(k),visible=int(v),mismatches=int(m),first_bad=int(b))
         for n,k,v,m,b in re.findall(r"roots early chain mask: tokens=(\d+) kv=(\d+) visible=(\d+) mismatches=(\d+) first_bad=(\d+)",text)]

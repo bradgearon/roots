@@ -224,3 +224,15 @@ the padded causal mask. Cache comparison requires single-stream packed
 rows and assumes fresh consecutive slots (the smoke request). Mask
 comparison checks all rows, including padding. No model weight readback
 or unqualified activation substitution is introduced.
+
+### Attention geometry parity
+
+The extended trace confirmed exact raw Q/K/V, post-RoPE Q/K, valid F16
+cache rows and all 378 causal mask pairs. The ordinary KV-backed graph
+uses 256 positions and n_kv_max=0, while the independent graph previously
+used 27 and n_kv_max=27. Pad the early K/V tensors with zero rows and mask
+all padding with negative infinity; use the same n_kv_max setting. Retain
+unpadded trace sizes. Report actual scheduled live flash-attention backend,
+shape, strides and scale for layers zero and one. This is a geometry parity
+experiment, not a confirmed root-cause fix. Keep exact qualification and
+all existing reuse restrictions.

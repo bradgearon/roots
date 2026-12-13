@@ -276,7 +276,10 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     auto* k0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
     auto* v0=ggml_new_tensor_3d(c,GGML_TYPE_F32,d,hk,n);
     auto* pos=ggml_new_tensor_1d(c,GGML_TYPE_I32,n);
-    auto* mask32=ggml_new_tensor_2d(c,GGML_TYPE_F32,n,n);
+    // Match llama_kv_cache::get_n_kv for a fresh single sequence.
+    // The probe admits at most 128 tokens; live KV views pad to 256.
+    const size_t nk=GGML_PAD(n,256);
+    auto* mask32=ggml_new_tensor_2d(c,GGML_TYPE_F32,nk,n);
     auto* factors=w.size()==6?w[5]:nullptr;
     auto rotate=[&](ggml_tensor* t){
         return ggml_rope_ext(c,t,pos,factors,int(d),GGML_ROPE_TYPE_NORMAL,spec.ctx_orig,
@@ -291,14 +294,18 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     }
     auto* q=ggml_permute(c,q_rot,0,2,1,3);
     auto* k_rot=rotate(k0);
-    auto* k16=ggml_cast(c,k_rot,GGML_TYPE_F16);
-    auto* v16=ggml_cast(c,v0,GGML_TYPE_F16);
-    auto* k=ggml_permute(c,k16,0,2,1,3);
-    auto* v=ggml_permute(c,v16,0,2,1,3);
+    // Pad in F32 before the cast (CPU pad supports F32). Preserve the
+    // original unpadded projections for diagnostics. All added rows are
+    // zero, and masked with -infinity below.
+    auto* k_padded=ggml_cast(c,ggml_pad(c,k_rot,0,0,nk-n,0),GGML_TYPE_F16);
+    auto* v_padded=ggml_cast(c,ggml_pad(c,v0,0,0,nk-n,0),GGML_TYPE_F16);
+    auto* k=ggml_permute(c,k_padded,0,2,1,3);
+    auto* v=ggml_permute(c,v_padded,0,2,1,3);
     auto* mask=ggml_cast(c,mask32,GGML_TYPE_F16);
     auto* attn=ggml_flash_attn_ext(c,q,k,v,mask,spec.kq_scale,0.0f,0.0f);
     ggml_prec_set_acc(attn,GGML_PREC_F32);
-    ggml_flash_attn_ext_set_n_kv_max(attn,int32_t(n));
+    // Ordinary KV-backed build_attn_mha passes zero for n_kv_max.
+    ggml_flash_attn_ext_set_n_kv_max(attn,0);
     auto* attn_out=ggml_mul_mat(c,w[0],ggml_reshape_2d(c,attn,d*h,n));
     auto* residual=ggml_add(c,x,attn_out);
     auto* norm=ggml_mul(c,ggml_rms_norm(c,residual,spec.eps),w[1]);
@@ -319,10 +326,10 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         offset+=ggml_nbytes(t)/sizeof(float);
     }
     std::vector<int32_t> positions(n);
-    std::vector<float> masks(n*n);
+    std::vector<float> masks(n*nk,-INFINITY);
     for(size_t i=0;i<n;++i){
         positions[i]=int32_t(i);
-        for(size_t j=0;j<n;++j)masks[i*n+j]=j>i?-INFINITY:0.0f;
+        for(size_t j=0;j<=i;++j)masks[i*nk+j]=0.0f;
     }
     ggml_backend_tensor_set(pos,positions.data(),0,ggml_nbytes(pos));
     ggml_backend_tensor_set(mask32,masks.data(),0,ggml_nbytes(mask32));
@@ -346,18 +353,21 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     result.values.resize(size_t(width)*n);
     ggml_backend_tensor_get(out,result.values.data(),0,ggml_nbytes(out));
     if(trace){
+        std::fprintf(stderr,"roots early attention geometry: backend=%s tokens=%zu kv=%zu kv_max=0 q_stride=%zu k_stride=%zu v_stride=%zu scale=%.9g\n",
+            ggml_backend_name(backend.get()),n,nk,q->nb[1],k->nb[1],v->nb[1],double(spec.kq_scale));
         result.trace_qkv=qkv;
         result.trace_attention.resize(size_t(ggml_nelements(attn)));
         ggml_backend_tensor_get(attn,result.trace_attention.data(),0,ggml_nbytes(attn));
         // Q after temperature scaling, K after RoPE, then cache-rounded K/V.
-        for(auto* t:{q_rot,k_rot,k16,v16}){
-            const size_t count=size_t(ggml_nelements(t)),off=result.trace_rope.size();
+        for(auto* t:{q_rot,k_rot,k_padded,v_padded}){
+            const size_t count=t->type==GGML_TYPE_F16?size_t(d*hk)*n:size_t(ggml_nelements(t));
+            const size_t off=result.trace_rope.size();
             result.trace_rope.resize(off+count);
             if(t->type==GGML_TYPE_F32){
                 ggml_backend_tensor_get(t,result.trace_rope.data()+off,0,ggml_nbytes(t));
             }else{
                 std::vector<ggml_fp16_t> half(count);
-                ggml_backend_tensor_get(t,half.data(),0,ggml_nbytes(t));
+                ggml_backend_tensor_get(t,half.data(),0,count*sizeof(ggml_fp16_t));
                 for(size_t i=0;i<count;++i)result.trace_rope[off+i]=ggml_fp16_to_fp32(half[i]);
             }
         }
