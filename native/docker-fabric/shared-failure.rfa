@@ -1,0 +1,5 @@
+# A valid plan with an intentionally wrong assertion after allocation.
+alloc x 1
+fill x 7
+check.range x 0 4 8
+free x
