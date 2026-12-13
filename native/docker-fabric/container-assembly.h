@@ -9,7 +9,8 @@ namespace roots::memory::container_assembly {
 namespace a = assembly;
 inline constexpr uint64_t mib=1024*1024;
 inline constexpr size_t max_source=1024*1024, max_commands=4096, max_live=64, max_expanded=65536;
-enum class op { alloc, fill, exec, gemm, check, sum, free, publish, acquire, release, destroy, acquire_write, commit };
+enum class op { alloc, fill, exec, gemm, check, sum, free, publish, acquire, release, destroy, acquire_write, commit, reduce_reg, reg_add, exec_reg, return_reg, check_reg };
+inline constexpr size_t register_count=64,register_bytes=register_count*8;
 struct publication_info {uint64_t length;std::string generation;uint64_t segment=0;};
 inline constexpr uint64_t max_segments=1024;
 inline uint64_t dirty_capacity(uint64_t length,uint64_t segment,uint64_t offset,uint64_t count){
@@ -28,6 +29,7 @@ struct command {
     a::matrix_shape shape{};
     a::matrix_route route=a::matrix_route::automatic;
     size_t line=0,batch=0;
+    size_t rd=0,ra=0,rb=0;
 };
 struct plan {std::vector<command> commands;uint64_t peak_bytes=0;size_t expanded=0;};
 inline uint64_t number(std::string_view s,uint64_t limit=UINT64_MAX) {
@@ -55,6 +57,16 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
     size_t batch_id=0,batch_start=0,batch_descriptors=0,block_start=0;
     std::unordered_map<std::string,object> live;
     plan out;uint64_t used=0;size_t line_no=0;
+    std::unordered_map<std::string,size_t> registers;
+    auto reg_get=[&](const std::string& name){auto i=registers.find(name);if(i==registers.end())throw std::invalid_argument("undefined register");return i->second;};
+    auto reg_new=[&](const std::string& name){
+        if(!valid_name(name)||registers.contains(name)||registers.size()==register_count)throw std::invalid_argument("invalid, duplicate or excess register");
+        if(registers.empty()){
+            if(register_bytes>budget-reserved-used)throw std::length_error("register bank exceeds budget");
+            used+=register_bytes;out.peak_bytes=std::max(out.peak_bytes,used);
+        }
+        auto slot=registers.size();registers.emplace(name,slot);return slot;
+    };
     std::istringstream input{std::string(source)};
     for(std::string line;std::getline(input,line);){
         ++line_no;
@@ -128,6 +140,26 @@ inline plan compile(std::string_view source,uint64_t budget,const catalog* publi
                 (void)a::compile(c.instructions);
                 if(c.instructions.size()>max_expanded-out.expanded)throw std::length_error("expanded program limit");
                 out.expanded+=c.instructions.size();
+            }else if(t[0]=="reduce"||t[0]=="reduce.range"){
+                const bool ranged=t[0]=="reduce.range";exact(ranged?5:3);
+                c.code=op::reduce_reg;c.size=initialized(c.x).bytes;
+                if(ranged)range(c.size);
+                c.y=t[ranged?4:2];c.rd=reg_new(c.y);
+            }else if(t[0]=="reg.add"){
+                exact(4);c.code=op::reg_add;c.y=t[2];c.z=t[3];
+                c.ra=reg_get(c.y);c.rb=reg_get(c.z);c.rd=reg_new(c.x);
+            }else if(t[0]=="exec.reg"||t[0]=="exec.reg.range"){
+                const bool ranged=t[0]=="exec.reg.range";exact(ranged?6:4);
+                c.code=op::exec_reg;c.size=initialized(c.x).bytes;(void)writable(c.x);
+                if(ranged)range(c.size);
+                check_write(get(c.x),c.offset,c.size);
+                const auto& kind=t[ranged?4:2];
+                if(kind!="add"&&kind!="mul")throw std::invalid_argument("register affine operation");
+                c.value=kind=="add"?1:2;c.y=t[ranged?5:3];c.ra=reg_get(c.y);
+            }else if(t[0]=="return"||t[0]=="reg.check"){
+                const bool check=t[0]=="reg.check";exact(check?3:2);
+                c.code=check?op::check_reg:op::return_reg;c.ra=reg_get(c.x);
+                if(check)c.value=number(t[2]);
             }else if(t[0]=="gemm"){
                 exact(8);c.code=op::gemm;c.y=t[2];c.z=t[3];
                 auto& x=initialized(c.x);auto& y=initialized(c.y);auto& z=initialized(c.z);(void)writable(c.z);
