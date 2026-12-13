@@ -68,7 +68,55 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
     } guard{memory,objects};
     auto get=[&](const std::string& name)->const rv::view&{auto i=objects.find(name);return i!=objects.end()?i->second:borrowed.at(name);};
     using router=linux_execution_router;
-    for(const auto& c:p.commands){
+    for(size_t index=0;index<p.commands.size();++index){
+        const auto& c=p.commands[index];
+        const auto* serial_mode=std::getenv("ROOTS_FABRIC_SERIAL_SEGMENTS");
+        if(c.batch&&!ram&&!(serial_mode&&std::string_view(serial_mode)=="1")){
+            const auto start=clock_type::now();
+            size_t end=index;
+            std::vector<fabric::native_binding> bindings;
+            std::vector<cuda_allocation::mixed_op> operations;
+            std::vector<const ca::command*> reads;
+            for(;end<p.commands.size()&&p.commands[end].batch==c.batch;++end){
+                const auto& item=p.commands[end];
+                const bool write=item.code==ca::op::exec||item.code==ca::op::fill;
+                cuda_allocation::mixed_op op{};
+                if(item.code==ca::op::exec){
+                    auto f=assembly::compile(item.instructions);op={0,f.mul,f.add,0};
+                }else if(item.code==ca::op::fill)op={1,0,static_cast<uint32_t>(item.value),0};
+                else if(item.code==ca::op::sum||item.code==ca::op::check){
+                    op={item.code==ca::op::sum?2u:3u,0,static_cast<uint32_t>(item.value),static_cast<uint32_t>(reads.size())};
+                    reads.push_back(&item);
+                }else throw std::logic_error("invalid mixed batch command");
+                rv::visit(get(item.x),item.offset,item.size,write,[&](const address& h,bytes n){
+                    bindings.push_back({h,n,write});operations.push_back(op);
+                });
+            }
+            cuda_allocation::mixed_execution result;
+            memory.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
+                result=cuda_allocation::execute_mixed(spans,bindings,operations,reads.size());
+            });
+            // Assertions retire before any later batch or publication. On
+            // failure the job cleanup drops all private working allocations.
+            for(size_t i=0;i<reads.size();++i){
+                const auto& item=*reads[i];
+                const bool sum=item.code==ca::op::sum;
+                if(result.results[i]!=(sum?item.value:0))
+                    throw std::runtime_error("line "+std::to_string(item.line)+
+                        (sum?": sum mismatch":": word mismatch count="+std::to_string(result.results[i])));
+                log<<"line="<<item.line<<" object="<<item.x<<" batch="<<c.batch
+                   <<(sum?" result=":" mismatch_count=")<<result.results[i]<<" validated=yes\n";
+            }
+            log<<"batch="<<c.batch<<" dispatch=mixed_table commands="<<end-index
+               <<" descriptors="<<bindings.size()<<" kernel_launches="<<result.launches
+               <<" result_slots="<<reads.size()<<" scalar_readback_bytes="<<result.scalar_readback_bytes
+               <<" descriptor_upload_bytes="<<result.descriptor_upload_bytes<<" grid_blocks="<<result.blocks
+               <<" cache_hit="<<(result.cache_hit?"yes":"no")<<" setup_ms="<<result.setup_ms
+               <<" kernel_ms="<<result.execution_ms<<" elapsed_ms="
+               <<std::chrono::duration<double,std::milli>(clock_type::now()-start).count()
+               <<" allocated_bytes="<<memory.stats(hw).allocated<<'\n';
+            index=end-1;continue;
+        }
         try{
             auto start=clock_type::now();std::ostringstream metrics;
             switch(c.code){
