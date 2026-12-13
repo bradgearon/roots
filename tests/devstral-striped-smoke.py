@@ -114,6 +114,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-gpu-chain-reuse",action="store_true",help="Consume the contiguous retired CPU/GPU prefix and install its ordinary KV cache rows")
     p.add_argument("--early-gpu-chain",action="store_true",help="Probe the contiguous GPU suffix during storage ingress; compare against normal graph")
     p.add_argument("--early-gpu-layer",action="store_true",help="Probe first contiguous GPU layer during ingress; compare against normal live graph, no GPU reuse")
     p.add_argument("--early-layer-chain-reuse",action="store_true",help="Reuse the retired host prefix and install its cached K/V via ordinary cache writes")
@@ -183,12 +184,15 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_gpu_chain_reuse:
+        a.early_gpu_chain=True
+        a.early_layer_chain_reuse=True
     if a.early_layer_chain_reuse and (a.early_layer_chain_trace or a.early_layer_compare or a.early_layer_reuse):
         p.error("prefix reuse and comparison/individual layer reuse are separate experiments")
     if a.early_gpu_chain: a.early_gpu_layer=True
     if a.early_gpu_layer:
-        if a.early_layer_chain_reuse or a.early_layer_reuse:
-            p.error("GPU ingress probe is diagnostic only; cannot combine with layer reuse")
+        if (a.early_layer_chain_reuse and not a.early_gpu_chain_reuse) or a.early_layer_reuse:
+            p.error("Use --early-gpu-chain-reuse for combined CPU/GPU prefix reuse")
         a.early_layer_chain=True
     if a.early_layer_chain_trace: a.early_layer_chain=True
     if a.early_layer_chain_reuse:
@@ -350,6 +354,8 @@ def main():
     if a.early_gpu_layer: env["WDS_NVME_EARLY_GPU_LAYER"]="1"
     env.pop("WDS_NVME_EARLY_GPU_CHAIN",None)
     if a.early_gpu_chain: env["WDS_NVME_EARLY_GPU_CHAIN"]="1"
+    env.pop("WDS_NVME_EARLY_GPU_CHAIN_REUSE",None)
+    if a.early_gpu_chain_reuse: env["WDS_NVME_EARLY_GPU_CHAIN_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_PREFIX_REUSE",None)
     if a.early_layer_chain_reuse: env["WDS_NVME_EARLY_PREFIX_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
@@ -863,10 +869,10 @@ def main():
         next_layer+=1
     report["early_total_exact_layers"]=next_layer
     report["early_gpu_chain_observed"]=bool(report.get("request_completed") and report["early_gpu_chain_exact_layers"]>1)
-    if a.early_gpu_chain and not report["early_gpu_chain_observed"]:
+    if a.early_gpu_chain and not a.early_gpu_chain_reuse and not report["early_gpu_chain_observed"]:
         report["fast_observed"]=False
         report["early_gpu_chain_warning"]="Multiple contiguous GPU layers did not retire and match exactly."
-    if a.early_gpu_layer and not report["early_gpu_layer_observed"]:
+    if a.early_gpu_layer and not a.early_gpu_chain_reuse and not report["early_gpu_layer_observed"]:
         report["fast_observed"]=False
         report["early_gpu_layer_warning"]="First GPU layer did not retire and match the live graph exactly."
     report["early_prefix_reuse_requested"]=a.early_layer_chain_reuse
@@ -878,8 +884,20 @@ def main():
     report["early_prefix_reuse_observed"]=bool(report.get("request_completed") and report["early_layer_observed"] and
         len(prefix)>1 and [r["layer"] for r in prefix]==list(range(len(prefix))) and
         all(r["elements"]>0 and r["kv_elements"]>0 and
-            (r["layer"]==0 or any(x["layer"]==r["layer"] and x["retired"] for x in report["early_chain_rows"]))
+            (r["layer"]==0 or any(x["layer"]==r["layer"] and x["retired"] and
+                x["tokens"]==r["tokens"] and x["elements"]==r["elements"]
+                for x in report["early_chain_rows"]+report["early_gpu_layer_rows"]))
             for r in prefix))
+    report["early_gpu_chain_reuse_requested"]=a.early_gpu_chain_reuse
+    report["early_gpu_prefix_reused_layers"]=sum(
+        any(g["layer"]==row["layer"] and g["retired"] and g["tokens"]==row["tokens"] and
+            g["elements"]==row["elements"] for g in report["early_gpu_layer_rows"])
+        for row in prefix)
+    report["early_gpu_prefix_reuse_observed"]=bool(report["early_prefix_reuse_observed"] and
+        report["early_gpu_prefix_reused_layers"]>0)
+    if a.early_gpu_chain_reuse and not report["early_gpu_prefix_reuse_observed"]:
+        report["fast_observed"]=False
+        report["early_gpu_prefix_warning"]="No retired GPU layer was consumed by the request graph."
     if a.early_layer_chain_reuse and not report["early_prefix_reuse_observed"]:
         report["fast_observed"]=False
         if not report["early_prefix_graph_entry_rows"]:

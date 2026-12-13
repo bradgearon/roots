@@ -314,3 +314,21 @@ and exactly matching contiguous GPU layer counts separately. This still
 runs synchronously on the ingress callback thread and still uses small
 activation readbacks; it is not proof of independent queue overlap or
 end-to-end latency reduction. No GPU reuse or relaxed tolerances.
+
+## Combined CPU/Vulkan prefix reuse
+
+The 27-token Devstral chain comparison qualified layers 0–38: ten CPU
+and twenty-nine Vulkan layers, 5,391,360 exact finite activation values.
+Layer 38 finished at 2414.343 ms, before ingress ended at 2471.029 ms.
+The final transformer layer remains on the ordinary graph. The new
+`--early-gpu-chain-reuse` mode enables both the GPU chain and existing
+prefix consumer. Retain post-RoPE F32 K and raw V for each eligible GPU
+stage, publish only a contiguous KV prefix, and let ordinary graph cache
+writes perform F16 conversion at the actual destination slots. All
+existing model identity, runtime attention, prompt and fresh-cache
+admission restrictions remain. Report actual GPU reuse separately from
+live comparison; require matching reference output tokens in hardware
+qualification. The mode still transfers small activations and KV rows
+through host memory and runs inside the ingress callback; it is not a
+zero-copy activation path or independent GPU scheduling. A partial prefix
+is safe to consume if later layers fail or are not ready.

@@ -1626,7 +1626,15 @@ struct wds_vulkan_bar_loader::impl {
                                     stage.dispatch_ms,stage.result.start_ms,stage.result.end_ms,stage.finish_ms,ingress_end,int(retired));
                                 prefix_ok=prefix_ok&&retired;
                                 if(prefix_ok){
-                                    // Diagnostic only. Do not publish GPU K/V for reuse.
+                                    // GPU reuse is explicitly enabled separately from
+                                    // the comparison probe; preserve a gap-free KV prefix.
+                                    if(enabled("WDS_NVME_EARLY_GPU_CHAIN_REUSE")&&
+                                       enabled("WDS_NVME_EARLY_PREFIX_REUSE")&&
+                                       scope->early_prefix_kv.size()==il&&
+                                       stage.result.prefix_kv.size()==2*observer.embedding_tokens.size()*
+                                           size_t(stage.spec.layer.head_dim)*size_t(stage.spec.layer.kv_heads)){
+                                        scope->early_prefix_kv.push_back(std::move(stage.result.prefix_kv));
+                                    }
                                     scope->early_chain_rows.push_back(std::move(stage.result.values));
                                     ++retained;
                                 }
