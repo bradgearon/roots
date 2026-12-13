@@ -272,7 +272,8 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                             s.data->read(s.offset+at,chunk.data(),host_size(n));
                             if(c.code==ca::op::sum){for(size_t i=0;i<n/4;++i)r.scalar+=chunk[i];}
                             else{
-                                for(size_t i=0;i<n/4;++i)chunk[i]=chunk[i]*req.multiplier+req.addend;
+                                if(c.cpu_affine)c.cpu_affine(chunk.data(),host_size(n/4));
+                                else for(size_t i=0;i<n/4;++i)chunk[i]=chunk[i]*req.multiplier+req.addend;
                                 s.data->write(s.offset+at,chunk.data(),host_size(n));
                             }
                             at+=n;
@@ -289,6 +290,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 metrics<<" route="<<(ram?"ram":"native")<<" instructions="<<ca::instruction_count(c)<<" kernel_launches="<<r.launches
                        <<" segments_dispatched="<<dispatched<<" cache_hit="<<(r.cache_hit?"yes":"no")<<" setup_ms="<<r.setup_ms<<" kernel_ms="<<r.execution_ms;
                 metrics<<" dispatch="<<(batched?"address_table":"per_span");
+                if(ram&&c.cpu_affine)metrics<<" cpu_lowering=x64_aot";
                 if(batched)metrics<<" descriptor_cache_hit="<<(table.descriptor_hit?"yes":"no")
                                   <<" descriptor_upload_bytes="<<table.descriptor_upload_bytes
                                   <<" grid_blocks="<<table.blocks;
@@ -529,6 +531,7 @@ int main(int argc,char** argv){
                  <<" stored_instructions="<<roots_embedded_stored<<" dependency_waves="<<roots_embedded_waves
                  <<" source_commands="<<roots_embedded_source_commands<<" graph_commands_removed="<<roots_embedded_graph_removed
                  <<" graph_stages_removed="<<roots_embedded_stages_removed<<" parameters="<<roots_embedded_parameters
+                 <<" dead_commands_removed="<<roots_embedded_dead_removed<<" cpu_native_kernels="<<roots_embedded_cpu_kernels
 #ifdef ROOTS_EMBEDDED_CUBIN
                  <<" gpu_architectures="<<roots::rfc_images::architectures<<" gpu_images="<<roots::rfc_images::count
                  <<" gpu_image_bytes="<<roots::rfc_images::total_bytes()<<" specialized_kernels="<<roots::rfc_images::specialization_count<<" portable="<<ROOTS_CUBIN_PORTABLE
