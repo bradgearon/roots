@@ -6,6 +6,7 @@ COPY native/peer-dma/ native/peer-dma/
 COPY native/linux-fabric-pager/ native/linux-fabric-pager/
 COPY native/docker-fabric/ native/docker-fabric/
 RUN g++ -std=c++20 -O2 -Wall -Wextra -Werror native/docker-fabric/assembly-check.cpp -o /tmp/assembly-check && /tmp/assembly-check
+RUN g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror native/docker-fabric/resident-version-check.cpp -o /tmp/resident-version-check && /tmp/resident-version-check
 RUN g++ -std=c++20 -O3 -pthread -Wall -Wextra -Werror native/docker-fabric/fabric-run.cpp -ldl -o /tmp/fabric-run && /tmp/fabric-run --validate native/docker-fabric/smoke.rfa && /tmp/fabric-run --validate native/docker-fabric/tensor.rfa
 
 RUN g++ -std=c++20 -O2 -Wall -Wextra -Werror native/docker-fabric/fabric-submit.cpp -o /tmp/fabric-submit
