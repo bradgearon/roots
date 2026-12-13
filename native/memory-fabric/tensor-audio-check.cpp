@@ -668,11 +668,86 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
              <<" normalization=window_global\n";
 }
 
+
+// Complete DAC waveform synthesis from a small deterministic latent input.
+// Time-major layout; dilated conv lowered as tap projections and accumulation
+// rather than creating thousands of per-frame slice operations.
+static void dac_fixture(const char* path,unsigned repeat,bool graph){
+    std::ifstream file(path,std::ios::binary);char magic[8]{};uint32_t rows=0;
+    file.read(magic,8);file.read(reinterpret_cast<char*>(&rows),4);
+    check(bool(file)&&!std::memcmp(magic,"RFQDAC1",8)&&rows>=1&&rows<=2,"invalid DAC fixture");
+    auto read=[&](uint64_t n){
+        check(n<=t::max_work,"DAC fixture extent");std::vector<float> v(size_t(n),0.f);
+        file.read(reinterpret_cast<char*>(v.data()),std::streamsize(n*4));
+        check(bool(file),"truncated DAC fixture");
+        for(float x:v)check(std::isfinite(x),"nonfinite DAC fixture");
+        return v;
+    };
+    fixture f;f.p.register_budget=t::max_batch_registers;f.p.work_budget=t::max_program_work;
+    std::vector<uint16_t> taps;std::vector<std::vector<float>> expected;
+    auto capture=[&](uint16_t reg){taps.push_back(reg);expected.push_back(read(t::reg(f.p,reg).elements()));};
+    auto bias=[&](uint16_t input,std::vector<float> b){
+        auto v=t::reg(f.p,input);auto nr=v.shape[0],nc=v.shape[1];
+        auto gain=f.add(1,nc,std::move(b)),ones=f.add(nr,1,std::vector<float>(nr,1)),tmp=f.add(nr,nc);
+        a::emit(f.p,t::op::matmul_f32,tmp,ones,gain);a::emit(f.p,t::op::add,input,input,tmp);
+        return input;
+    };
+    auto conv=[&](uint16_t input,uint64_t oc,uint64_t k,uint64_t dilation=1){
+        auto shape=t::reg(f.p,input).shape;auto nr=shape[0],ic=shape[1],pad=(k-1)*dilation;
+        auto padded=f.add(nr+pad,ic),dest=f.add(nr,oc),tmp=f.add(nr,oc);
+        a::emit(f.p,t::op::fill,padded);
+        auto interior=a::slice(f.p,padded,pad*ic,nr*ic,nr,ic);a::emit(f.p,t::op::copy,interior,input);
+        a::emit(f.p,t::op::fill,dest);
+        for(uint64_t tap=0;tap<k;++tap){
+            auto weight=f.add(oc,ic,read(oc*ic));
+            auto src=a::slice(f.p,padded,tap*dilation*ic,nr*ic,nr,ic);
+            a::emit(f.p,t::op::matmul_f32_t,tmp,src,weight);a::emit(f.p,t::op::add,dest,dest,tmp);
+        }
+        return bias(dest,read(oc));
+    };
+    auto snake=[&](uint16_t input){
+        auto shape=t::reg(f.p,input).shape;auto nr=shape[0],nc=shape[1];
+        auto alpha=f.add(1,nc,read(nc)),beta=f.add(1,nc,read(nc));
+        auto dest=f.add(nr,nc),ones=f.add(nr,1,std::vector<float>(nr,1)),at=f.add(nr,nc),bt=f.add(nr,nc);
+        a::snake_beta(f.p,{input,dest,alpha,beta,ones,at,bt});return dest;
+    };
+    auto transconv=[&](uint16_t input,uint64_t oc,uint64_t stride){
+        auto shape=t::reg(f.p,input).shape;auto nr=shape[0],ic=shape[1],k=2*stride;
+        auto w=f.add(ic,k*oc,read(ic*k*oc));auto b=read(oc);
+        auto tmp=f.add(nr,k*oc),raw=f.add((nr-1)*stride+k,oc);
+        a::convtranspose1d(f.p,{input,w,tmp,raw},k,stride);
+        auto cropped=f.add(nr*stride,oc),src=a::slice(f.p,raw,0,nr*stride*oc,nr*stride,oc);
+        a::emit(f.p,t::op::copy,cropped,src);return bias(cropped,std::move(b));
+    };
+    auto x=f.add(rows,1024,read(uint64_t(rows)*1024));x=conv(x,1536,7);capture(x);
+    const uint64_t channels[]={768,384,192,96},strides[]={8,5,4,3};
+    for(unsigned i=0;i<4;++i){
+        auto oc=channels[i];x=transconv(snake(x),oc,strides[i]);
+        for(uint64_t dilation:{1ull,3ull,9ull}){
+            auto h=conv(snake(x),oc,7,dilation);h=conv(snake(h),oc,1);
+            auto nr=t::reg(f.p,x).shape[0];auto dest=f.add(nr,oc);
+            a::emit(f.p,t::op::add,dest,x,h);x=dest;
+        }
+        capture(x);
+    }
+    x=conv(snake(x),1,7);capture(x);
+    check(file.peek()==std::char_traits<char>::eof(),"trailing DAC fixture bytes");
+    std::vector<fixture::output_check> checks;
+    for(size_t i=0;i<taps.size();++i)checks.push_back({taps[i],&expected[i],.015f,.01f});
+    f.run(repeat,true,graph,true,checks);
+    for(size_t i=0;i<taps.size();++i)f.expect(taps[i],expected[i],.015f,.01f);
+    std::cout<<"qwen_dac_waveform_validated=yes blocks=4 residual_units=12 samples="<<t::reg(f.p,x).elements()<<" rate=24000\n";
+}
+
 int main(int argc,char** argv){
 #ifdef ROOTS_AUDIO_CUDA
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
 #endif
     try{
+        if(argc==4&&std::string(argv[1])=="--dac-fixture"){
+            auto repeat=std::stoul(argv[3]);check(repeat>=1&&repeat<=20,"DAC repeat must be 1..20");
+            dac_fixture(argv[2],unsigned(repeat),true);return 0;
+        }
         if(argc>=3&&std::string(argv[1])=="--fixture"){
             unsigned repeat=1,generate=0;bool graph=false,gpu_only=false;std::string checkpoint;
             for(int arg=3;arg<argc;++arg){
