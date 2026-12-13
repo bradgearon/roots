@@ -113,3 +113,24 @@ nonzero promotion, no source reloads and no RAM eviction rather than forcing
 full reloads. Equal-size fixtures retain the strict original eviction test.
 Executors remain scoped to each phase; this does not establish full-model
 session persistence, stable graph pointers or asynchronous promotion.
+
+## Batch-aware admission and persistent executor
+
+Batch admission reserves space for the complete missing set, protecting all
+requested hits, not just the already visited members. Prefer speculative
+victims, then a smallest sufficient allocation or the largest allocation
+when no single victim suffices; recency breaks size ties. This avoids
+scattering evictions across tiny regions when large regions must be removed
+anyway. It is a greedy byte-fit policy, not an optimal packing algorithm.
+Admission may evict clean regions before a source read fails, but no
+consumer runs on failure. Single-region demand retains its previous LRU
+policy. A deterministic uneven-size test checks that a late requested hit
+survives and that only the necessary large region is repromoted.
+
+The GGUF benchmark now retains one CUDA executor across all phases and
+fixtures, preserving compiled modules and executor-owned scratch. CUDA
+Graph instances are explicitly retired while their external allocations
+are still live, before releasing phase scratch or permitting eviction.
+Hot phases therefore still rebuild graphs on first use, but should avoid
+reloading already compiled modules. This is not persistent KV state,
+per-model graph rebinding, or asynchronous transfer/compute overlap.

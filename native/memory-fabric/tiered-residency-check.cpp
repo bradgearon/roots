@@ -99,6 +99,26 @@ int main(){
         }
         auto rm=reserved.stats().get();
         CHECK(rm.device_bytes==64&&rm.device_evictions==2&&rm.source_bytes==128&&rm.promoted_bytes==192);
+        // Uneven working sets: A fills the cache with tiny + large regions.
+        // B needs exactly the large region's bytes. Retain A's tiny region,
+        // even though it is the oldest. Then exercise a hit late in a batch.
+        tiered_residency uneven("ram",std::make_shared<ram_provider>(),256,
+            "gpu",std::make_shared<fake_device>(),128,16);
+        uneven.register_source("uneven:v1",256,loader).get();
+        uneven.register_region("tiny","uneven:v1",0,16).get();
+        uneven.register_region("large","uneven:v1",64,112).get();
+        uneven.register_region("other","uneven:v1",128,112).get();
+        auto acquire=[&](std::vector<std::string> keys){
+            uneven.use_many(std::move(keys),tier::device,[](fabric& f,const std::vector<tiered_residency::region_view>& views){
+                for(auto& v:views)CHECK(f.remaining(v.location)==v.length);
+            }).get();
+        };
+        acquire({"tiny","large"});acquire({"other"});
+        auto um=uneven.stats().get();
+        CHECK(um.device_bytes==128&&um.device_evictions==1&&um.promoted_bytes==240);
+        acquire({"large","tiny"});um=uneven.stats().get();
+        CHECK(um.device_bytes==128&&um.device_evictions==2&&um.device_hits==1&&
+              um.promoted_bytes==352&&um.source_bytes==240&&um.ram_evictions==0);
         std::cout<<"tiered immutable residency contract passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

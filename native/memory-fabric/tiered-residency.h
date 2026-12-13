@@ -86,6 +86,31 @@ private:
             }
             return true;
         }
+        // Batch admission sees the complete missing byte count. Prefer
+        // speculative victims, then a smallest sufficient region, otherwise
+        // the largest available region. Recency breaks size ties. Never
+        // evict a requested resident region (including later batch members).
+        bool room_batch(fabric& f,bytes missing,tier t,const std::vector<entry*>& requested){
+            while(missing>budget(t)-used(t)){
+                const bytes deficit=missing-(budget(t)-used(t));
+                entry* victim=nullptr;
+                for(auto& pair:entries){
+                    auto& e=pair.second;auto& c=at(e,t);
+                    if(!c.location||std::find(requested.begin(),requested.end(),&e)!=requested.end())continue;
+                    if(!victim){victim=&e;continue;}
+                    auto& v=at(*victim,t);
+                    if(c.speculative!=v.speculative){if(c.speculative)victim=&e;continue;}
+                    const bool fits=e.length>=deficit,vfits=victim->length>=deficit;
+                    if(fits!=vfits){if(fits)victim=&e;continue;}
+                    if(e.length!=victim->length){
+                        if(fits?e.length<victim->length:e.length>victim->length)victim=&e;
+                    }else if(c.last<v.last)victim=&e;
+                }
+                if(!victim)return false;
+                evict(f,*victim,t);
+            }
+            return true;
+        }
         bool ensure_ram(fabric& f,entry& e,bool speculative,const std::vector<entry*>& held={}){
             if(e.ram.location)return true;
             if(!room(f,e,tier::ram,speculative,held))return false;
@@ -186,10 +211,12 @@ public:
                 if(e.length>s->budget(t)-total)throw std::length_error("region batch exceeds tier budget");
                 total+=e.length;entries.push_back(&e);
             }
-            std::vector<entry*> held;held.reserve(entries.size());
+            bytes missing=0;
+            for(auto* e:entries)if(!state::at(*e,t).location)missing+=e->length;
+            if(!s->room_batch(f,missing,t,entries))throw std::length_error("region batch admission");
             std::vector<region_view> views;views.reserve(entries.size());
             for(auto* e:entries){
-                s->demand(f,*e,t,held);held.push_back(e);
+                s->demand(f,*e,t,entries);
                 views.push_back({*state::at(*e,t).location,e->length});
             }
             fn(f,static_cast<const std::vector<region_view>&>(views));

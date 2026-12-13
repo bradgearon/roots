@@ -105,11 +105,13 @@ int main(int argc,char** argv){
             if(std::filesystem::equivalent(a.path,second))throw std::invalid_argument("switch requires distinct fixtures");
             other.emplace(load_fixture(second));
         }
+        // One executor for the entire benchmark lifetime. Module caches,
+        // instruction storage and reduction scratch survive model switches.
+        t::cuda_executor exec(ctx);
         auto run=[&](fixture& model,fabric& mem,const std::vector<t::cuda_binding>& bindings,const char* phase){
         const auto m=model.m,h=model.h,f=model.f;
         const auto gt=model.gt,ut=model.ut,dt=model.dt;
         auto& items=model.items;auto& oracle=model.oracle;auto& p=model.p;
-        t::cuda_executor exec(ctx);
         const char* names[]={"norm","gate_product","up","down","residual"};
         auto scheduled=t::schedule_subgraph(p);
         int major=0,minor=0,driver=0;CUdevice device;CUuuid uuid{};
@@ -213,14 +215,15 @@ int main(int argc,char** argv){
             }
         }
         };
-        if(!tiered){run(a,mem,a.bindings,"resident");for(auto& i:a.items)mem.release(i.a);return 0;}
+        if(!tiered){run(a,mem,a.bindings,"resident");exec.clear_graphs();for(auto& i:a.items)mem.release(i.a);return 0;}
         const auto input_bytes=a.input_bytes;
         const auto other_bytes=other?other->input_bytes:0;
         const auto ram_budget=input_bytes+other_bytes;
         const auto weight_budget=std::max(input_bytes,other_bytes);
         const auto scratch_reserve=std::max(a.budget-input_bytes,other?other->budget-other_bytes:uint64_t(0));
         std::cout<<"gguf_cache ram_budget="<<ram_budget<<" weight_budget="<<weight_budget
-            <<" scratch_reserve="<<scratch_reserve<<" a_bytes="<<input_bytes<<" b_bytes="<<other_bytes<<std::endl;
+            <<" scratch_reserve="<<scratch_reserve<<" a_bytes="<<input_bytes<<" b_bytes="<<other_bytes
+            <<" persistent_executor=yes"<<std::endl;
         auto engine=std::make_shared<native_cuda_engine>(ctx);
         using tier=tiered_residency::tier;
         tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),ram_budget,
@@ -269,7 +272,14 @@ int main(int argc,char** argv){
                         b.push_back({j+1,items[j].a,items[j].bytes,items[j].writable});
                     }
                     run(model,f,b,label);
-                }catch(...){for(auto a:scratch)f.release(a);throw;}
+                }catch(...){
+                    // If synchronization fails, do not release scratch
+                    // explicitly while native work may still reference it.
+                    exec.clear_graphs();
+                    for(auto a:scratch)f.release(a);
+                    throw;
+                }
+                exec.clear_graphs();
                 for(auto a:scratch)f.release(a);
             }).get();
             const double phase_ms=std::chrono::duration<double,std::milli>(clock::now()-begin).count();

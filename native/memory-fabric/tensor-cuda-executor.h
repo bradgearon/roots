@@ -290,6 +290,15 @@ public:
     }
     ~cuda_executor(){try{native_cuda_context::scope scope(*ctx_);cleanup();}catch(...){std::abort();}}
     cuda_executor(const cuda_executor&)=delete;cuda_executor& operator=(const cuda_executor&)=delete;
+    // Retain compiled modules and executor scratch, but retire graph
+    // instances before their external bound allocations are released.
+    void clear_graphs(){
+        std::lock_guard<std::mutex> lock(mutex_);
+        native_cuda_context::scope scope(*ctx_);
+        native_cuda_check(cuStreamSynchronize(stream_),"retire tensor graphs");
+        for(auto& g:graph_cache_)(void)cuGraphExecDestroy(g.second);
+        graph_cache_.clear();
+    }
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
                        cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={}){
         const auto begin=clock::now();
