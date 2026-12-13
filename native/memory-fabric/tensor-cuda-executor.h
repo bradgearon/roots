@@ -104,7 +104,7 @@ class cuda_executor {
                     {op::dequant_quantized,"dequant_q4"},{op::matmul_q4_k,"project_q4"},
                     {op::matmul_quantized,"project_q4"},
                     {op::matmul_f32,"project_f32"},{op::matmul_f32_t,"project_f32"},
-                    {op::rope,"rope_pairs"},{op::rmsnorm,"rmsnorm_rows"},{op::softmax,"softmax_rows"}}){
+                    {op::rope,"rope_pairs"},{op::rope_split,"rope_split_pairs"},{op::rmsnorm,"rmsnorm_rows"},{op::softmax,"softmax_rows"}}){
                     CUfunction fn=nullptr;native_cuda_check(cuModuleGetFunction(&fn,next.module,item.second),"resolve transformer kernel");
                     next.functions.emplace(item.first,fn);
                 }
@@ -539,8 +539,8 @@ public:
                         }else if(quantized_dequant(i.code)){
                             void* args[]={&d,&a,&n};
                             enqueue(fn,(n+255)/256,256,args);
-                        }else if(i.code==op::rope){
-                            auto pairs=n/2;void* args[]={&d,&a,&b,&pairs};
+                        }else if(i.code==op::rope||i.code==op::rope_split){
+                            auto pairs=n/2,width=uint32_t(v.shape[1]);void* args[]={&d,&a,&b,&pairs,&width};
                             enqueue(fn,(pairs+255)/256,256,args);
                         }else{
                             auto rows=uint32_t(v.shape[0]),width=uint32_t(v.shape[1]);auto epsilon=i.imm;

@@ -5,6 +5,7 @@
 namespace t=roots::memory::compute::tensor;
 int main(){
     auto interp=t::cuda_detail::interpreter_ptx();
+    if(interp.find("OP28:")==std::string::npos||interp.find("OP29:")==std::string::npos)return 1;
     if(interp.find("sum_ordered")==std::string::npos||interp.find("OP10:")==std::string::npos)return 1;
     std::vector<t::cuda_detail::encoded> code;
     code.push_back(t::cuda_detail::encode({t::op::add,0,1,2}));

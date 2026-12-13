@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -82,7 +82,7 @@ struct instruction {
 inline constexpr uint64_t max_program_work=uint64_t(1)<<38;
 struct program { std::vector<view> registers;std::vector<instruction> code;uint64_t work_budget=max_work; };
 inline bool unary(op o) noexcept {
-    return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu;
+    return o==op::scale||o==op::exp||o==op::log||o==op::rsqrt||o==op::relu||o==op::silu||o==op::gelu||o==op::tanh;
 }
 inline bool binary(op o) noexcept {return o==op::add||o==op::sub||o==op::mul||o==op::div;}
 inline const view& reg(const program& p,uint16_t r) {
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::rmsnorm||o==op::softmax||o==op::rope||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -165,7 +165,7 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
             if(w.type!=dtype::f32||w.rank!=1||w.shape[0]!=d.shape[1]||overlaps(d.address,w.address))
                 throw std::invalid_argument("RMSNorm weights");
         }
-    }else if(i.code==op::rope){
+    }else if(i.code==op::rope||i.code==op::rope_split){
         const auto& table=reg(p,i.b);
         if(d.shape[1]%2||!same_shape(d,table)||overlaps(d.address,table.address))
             throw std::invalid_argument("RoPE requires disjoint per-row interleaved cos/sin table");
@@ -298,6 +298,8 @@ inline float evaluate(op o,float a,float b,float imm) {
     case op::rsqrt:return rounded(1.0f/std::sqrt(a));
     case op::relu:return a<0.0f?0.0f:a;
     case op::silu:return rounded(a/(1.0f+std::exp(-a)));
+    case op::gelu:return rounded(0.5f*a*(1.0f+std::tanh(0.7978845608028654f*a*(1.0f+0.044715f*a*a))));
+    case op::tanh:return rounded(std::tanh(a));
     default:throw std::invalid_argument("not a pointwise opcode");
     }
 }
@@ -388,12 +390,14 @@ inline void transformer_reference(const program& p,const instruction& i,const st
     const auto width=v.shape[1];
     for(uint64_t row=0;row<v.shape[0];++row){
         auto base=row*width;
-        if(i.code==op::rope){
-            for(uint64_t k=0;k<width;k+=2){
-                auto x=read_f32(a,base+k),y=read_f32(a,base+k+1);
-                auto c=read_f32(ptr[i.b],base+k),s=read_f32(ptr[i.b],base+k+1);
-                write_f32(d,base+k,rounded(rounded(x*c)-rounded(y*s)));
-                write_f32(d,base+k+1,rounded(rounded(x*s)+rounded(y*c)));
+        if(i.code==op::rope||i.code==op::rope_split){
+            for(uint64_t k=0;k<width/2;++k){
+                auto j=i.code==op::rope?2*k:k;
+                auto l=i.code==op::rope?2*k+1:k+width/2;
+                auto x=read_f32(a,base+j),y=read_f32(a,base+l);
+                auto c=read_f32(ptr[i.b],base+2*k),s=read_f32(ptr[i.b],base+2*k+1);
+                write_f32(d,base+j,rounded(rounded(x*c)-rounded(y*s)));
+                write_f32(d,base+l,rounded(rounded(x*s)+rounded(y*c)));
             }
         }else if(i.code==op::rmsnorm){
             float sum=0;for(uint64_t k=0;k<width;++k){auto x=read_f32(a,base+k);sum=rounded(sum+rounded(x*x));}

@@ -43,7 +43,7 @@ int main(int argc,char** argv){
         }
         // Known fixed epilogues; arbitrary immediate-specialized programs
         // still use the existing bounded runtime compiler.
-        for(auto code:{t::op::add,t::op::mul,t::op::silu,t::op::relu}){
+        for(auto code:{t::op::add,t::op::mul,t::op::silu,t::op::relu,t::op::gelu,t::op::tanh}){
             std::vector<cd::encoded> words{cd::encode({code,0,0,0})};
             add(cd::compiled_ptx(words,0,1));
         }

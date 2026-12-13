@@ -49,6 +49,8 @@ template<class Resolve> program lower_native_ggml_nodes(const std::vector<const 
             n.kind=ggml_node_kind::softmax;break;
         case GGML_OP_UNARY:
             if(t->op_params[0]==GGML_UNARY_OP_SILU)n.kind=ggml_node_kind::silu;
+            else if(t->op_params[0]==GGML_UNARY_OP_GELU)n.kind=ggml_node_kind::gelu;
+            else if(t->op_params[0]==GGML_UNARY_OP_TANH)n.kind=ggml_node_kind::tanh;
             else if(t->op_params[0]==GGML_UNARY_OP_RELU)n.kind=ggml_node_kind::relu;
             else throw std::invalid_argument("GGML unary unsupported");
             break;

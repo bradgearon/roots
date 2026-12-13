@@ -25,7 +25,7 @@ inline view lower_ggml_view(const ggml_tensor_metadata& x){
         throw std::invalid_argument("GGML padded or strided view unsupported");
     view v{x.resident,type,2,{rows,cols,0,0}};(void)v.elements();return v;
 }
-enum class ggml_node_kind {mul_mat,add,mul,sub,div,scale,rms_norm,softmax,silu,relu,copy};
+enum class ggml_node_kind {mul_mat,add,mul,sub,div,scale,rms_norm,softmax,silu,relu,copy,gelu,tanh};
 struct ggml_node {ggml_node_kind kind;uint16_t dst,src0,src1=none;float param=0;};
 inline instruction lower_ggml_node(const program& p,const ggml_node& n){
     switch(n.kind){
@@ -43,6 +43,8 @@ inline instruction lower_ggml_node(const program& p,const ggml_node& n){
     case ggml_node_kind::scale:return {op::scale,n.dst,n.src0,none,n.param};
     case ggml_node_kind::rms_norm:return {op::rmsnorm,n.dst,n.src0,none,n.param};
     case ggml_node_kind::softmax:return {op::softmax,n.dst,n.src0};
+    case ggml_node_kind::gelu:return {op::gelu,n.dst,n.src0};
+    case ggml_node_kind::tanh:return {op::tanh,n.dst,n.src0};
     case ggml_node_kind::silu:return {op::silu,n.dst,n.src0};
     case ggml_node_kind::relu:return {op::relu,n.dst,n.src0};
     case ggml_node_kind::copy:return {op::copy,n.dst,n.src0};

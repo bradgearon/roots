@@ -734,6 +734,48 @@ QDONE:
 RDONE:
     ret;
 }
+.visible .entry rope_split_pairs(.param .u64 dst,.param .u64 src,.param .u64 table,.param .u32 pairs,.param .u32 width){
+    .reg .pred %p;
+    .reg .b32 %r<10>;
+    .reg .b64 %d<12>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %d0,[dst];
+    ld.param.u64 %d1,[src];
+    ld.param.u64 %d2,[table];
+    ld.param.u32 %r0,[pairs];
+    mov.u32 %r1,%ctaid.x;
+    mov.u32 %r2,%tid.x;
+    mad.lo.u32 %r3,%r1,256,%r2;
+    setp.ge.u32 %p,%r3,%r0;
+    @%p bra RDONE;
+    mul.wide.u32 %d3,%r3,8;
+    add.u64 %d5,%d2,%d3;
+    ld.param.u32 %r4,[width];
+    shr.u32 %r5,%r4,1;
+    div.u32 %r6,%r3,%r5;
+    rem.u32 %r7,%r3,%r5;
+    mad.lo.u32 %r8,%r6,%r4,%r7;
+    mul.wide.u32 %d8,%r8,4;
+    mul.wide.u32 %d9,%r5,4;
+    add.u64 %d4,%d1,%d8;
+    add.u64 %d6,%d0,%d8;
+    add.u64 %d10,%d4,%d9;
+    add.u64 %d11,%d6,%d9;
+    ld.global.f32 %f0,[%d4];
+    ld.global.f32 %f1,[%d10];
+    ld.global.f32 %f2,[%d5];
+    ld.global.f32 %f3,[%d5+4];
+    mul.rn.f32 %f4,%f0,%f2;
+    mul.rn.f32 %f5,%f1,%f3;
+    sub.rn.f32 %f4,%f4,%f5;
+    mul.rn.f32 %f6,%f0,%f3;
+    mul.rn.f32 %f7,%f1,%f2;
+    add.rn.f32 %f6,%f6,%f7;
+    st.global.f32 [%d6],%f4;
+    st.global.f32 [%d11],%f6;
+RDONE:
+    ret;
+}
 )PTX";
     s<<R"PTX(
 .visible .entry project_f32(.param .u64 dst,.param .u64 src,.param .u64 rhs,

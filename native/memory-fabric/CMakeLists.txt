@@ -243,3 +243,8 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   string(SHA256 tensor_profile_revision "${tensor_profile_material}")
   target_compile_definitions(roots-gguf-ffn-check PRIVATE ROOTS_TENSOR_PROFILE_REVISION="${tensor_profile_revision}")
 endif()
+
+if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
+  add_executable(roots-gemma-native-check gemma-native-check.cpp)
+  target_link_libraries(roots-gemma-native-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
+endif()

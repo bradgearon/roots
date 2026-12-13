@@ -471,6 +471,13 @@ int main(int argc,char** argv){
         check(hg.nodes[1].wave==1&&hg.nodes[1].predecessors==std::vector<size_t>{0},"WAW overlapping views");
         // Large prefill admission and complete, bounded dispatch coverage.
         t::q4_geometry large{128,11008,4096};
+        fixture gemma_math;
+        auto gx=gemma_math.add(t::dtype::f32,2,4,false),gt=gemma_math.add(t::dtype::f32,2,4,false);
+        auto gr=gemma_math.add(t::dtype::f32,2,4,true),gg=gemma_math.add(t::dtype::f32,2,4,true),gh=gemma_math.add(t::dtype::f32,2,4,true);
+        for(unsigned k=0;k<8;++k){gemma_math.f32(gx,k,float(int(k)-4));gemma_math.f32(gt,k,k%2?1.f:0.f);}
+        gemma_math.p.code={{op::rope_split,gr,gx,gt},{op::gelu,gg,gr},{op::tanh,gh,gg}};
+        auto gm=run(gemma_math,"gemma_math");
+        check(t::read_f32(gm[gr].data.data(),0)==2.f&&t::read_f32(gm[gr].data.data(),2)==-4.f,"split-half quarter turn");
         auto large_plan=t::plan_projection(large,t::dtype::q4_k);
         check(large_plan.route==t::projection_route::tiled&&large_plan.chunks.size()>1,"large prefill partition");
         uint64_t blocks=0;
