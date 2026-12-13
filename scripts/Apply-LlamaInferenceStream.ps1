@@ -628,3 +628,338 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-group-v1' @'
             }
         };
 '@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-field-v1' @'
+    bool roots_prefetch; // roots-lookahead-split-v1
+'@ @'
+    bool roots_prefetch; // roots-lookahead-split-v1
+    int roots_prefetch_from; // roots-lookahead-horizon-field-v1
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-plan-v1' @'
+    // roots-lookahead-plan-v1: each selected group is at most one split
+    // ahead. A bounded additional live interval, not an all-weight cache.
+    const size_t roots_budget = roots_lookahead_budget();
+    for (int i = 0; i < sched->n_splits; ++i) {
+        auto & target = sched->splits[i];
+        target.roots_prefetch = false;
+        if (!roots_budget || i == 0 || sched->n_copies != 1 || sched->callback_eval ||
+            !roots_lookahead_proc(sched->backends[target.backend_id])) continue;
+        // roots-cross-cpu-plan-v1: CPU graph execution can overlap independent
+        // immutable weights for the next Vulkan split. Opt-in, single copy.
+        const int prev = sched->splits[i-1].backend_id;
+        const char * cross = getenv("WDS_NVME_LOOKAHEAD_CPU");
+        if (target.backend_id != prev &&
+            !(cross && !strcmp(cross, "1") && prev == sched->n_backends-1)) continue;
+        size_t total = 0;
+        bool has = false, valid = true;
+        for (int j = 0; j < target.n_inputs; ++j) {
+            auto * src = target.inputs[j];
+            if (!src->buffer || !ggml_backend_buffer_is_host(src->buffer) ||
+                ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+            if (!roots_lookahead_weight(src)) { valid = false; break; }
+            auto * dst = tensor_copy(src, target.backend_id, sched->cur_copy);
+            auto * buft = sched->bufts[target.backend_id];
+            const size_t n = ggml_backend_buft_get_alloc_size(buft, dst);
+            const size_t align = ggml_backend_buft_get_alignment(buft);
+            if (!n || !align || n > roots_budget-total ||
+                align-1 > roots_budget-total-n) { valid = false; break; }
+            total += (n+align-1)/align*align;
+            has = true;
+        }
+        target.roots_prefetch = valid && has;
+    }
+'@ @'
+    // roots-lookahead-plan-v1: each selected group is at most one split
+    // ahead. A bounded additional live interval, not an all-weight cache.
+    const size_t roots_budget = roots_lookahead_budget();
+    // roots-lookahead-horizon-plan-v1: bound simultaneous early live
+    // intervals, rather than multiplying the per-split budget.
+    const char * horizon_value=getenv("WDS_NVME_LOOKAHEAD_SPLITS");
+    char * horizon_end=nullptr;
+    const long requested=horizon_value?strtol(horizon_value,&horizon_end,10):1;
+    const int horizon=horizon_end&&!*horizon_end&&requested>=1&&requested<=4?int(requested):1;
+    std::vector<size_t> roots_live(sched->n_splits,0);
+    for (int i = 0; i < sched->n_splits; ++i) {
+        auto & target = sched->splits[i];
+        target.roots_prefetch = false;
+        target.roots_prefetch_from = -1;
+        if (!roots_budget || i == 0 || sched->n_copies != 1 || sched->callback_eval ||
+            !roots_lookahead_proc(sched->backends[target.backend_id])) continue;
+        // roots-cross-cpu-plan-v1: CPU graph execution can overlap independent
+        // immutable weights for the next Vulkan split. Opt-in, single copy.
+        const int prev = sched->splits[i-1].backend_id;
+        const char * cross = getenv("WDS_NVME_LOOKAHEAD_CPU");
+        if (target.backend_id != prev &&
+            !(cross && !strcmp(cross, "1") && prev == sched->n_backends-1)) continue;
+        size_t total = 0;
+        bool has = false, valid = true;
+        for (int j = 0; j < target.n_inputs; ++j) {
+            auto * src = target.inputs[j];
+            if (!src->buffer || !ggml_backend_buffer_is_host(src->buffer) ||
+                ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+            if (!roots_lookahead_weight(src)) { valid = false; break; }
+            auto * dst = tensor_copy(src, target.backend_id, sched->cur_copy);
+            auto * buft = sched->bufts[target.backend_id];
+            const size_t n = ggml_backend_buft_get_alloc_size(buft, dst);
+            const size_t align = ggml_backend_buft_get_alignment(buft);
+            if (!n || !align || n > roots_budget-total ||
+                align-1 > roots_budget-total-n) { valid = false; break; }
+            total += (n+align-1)/align*align;
+            has = true;
+        }
+        if (!valid || !has) continue;
+        // A copy shared by two splits may already have an allocation
+        // dependency elsewhere. Keep its original one-split policy.
+        bool unique=true;
+        if (horizon>1) for (int j=0;unique && j<target.n_inputs;++j) {
+            auto * src=target.inputs[j];
+            if (!roots_lookahead_weight(src)) continue;
+            for (int k=0;unique && k<sched->n_splits;++k) {
+                if (k==i || sched->splits[k].backend_id!=target.backend_id) continue;
+                for (int z=0;z<sched->splits[k].n_inputs;++z)
+                    if (sched->splits[k].inputs[z]==src) { unique=false; break; }
+            }
+        }
+        for (int producer=std::max(0,i-(unique?horizon:1));producer<i;++producer) {
+            const int pb=sched->splits[producer].backend_id;
+            if (pb!=target.backend_id && !(cross && !strcmp(cross,"1") && pb==sched->n_backends-1)) continue;
+            bool fits=true;
+            for (int k=producer;k<i;++k) {
+                // Do not prefetch across an intervening backend boundary.
+                if ((k!=producer && sched->splits[k].backend_id!=target.backend_id) ||
+                    total>roots_budget-roots_live[k]) { fits=false; break; }
+            }
+            if (!fits) continue;
+            for (int k=producer;k<i;++k) roots_live[k]+=total;
+            target.roots_prefetch=true;target.roots_prefetch_from=producer;
+            break;
+        }
+    }
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-alloc-v1' @'
+        // roots-lookahead-early-allocation-v1: reserve upcoming copy
+        // destinations BEFORE this split's allocator live interval.
+        if (i+1 < sched->n_splits && sched->splits[i+1].roots_prefetch) {
+            auto & next = sched->splits[i+1];
+            for (int j = 0; j < next.n_inputs; ++j) {
+                auto * src = next.inputs[j];
+                if (!roots_lookahead_weight(src)) continue;
+                assert(graph_copy->size > graph_copy->n_nodes);
+                sched->node_backend_ids[graph_copy->n_nodes] = next.backend_id;
+                graph_copy->nodes[graph_copy->n_nodes++] = tensor_copy(src, next.backend_id, sched->cur_copy);
+            }
+        }
+'@ @'
+        // roots-lookahead-early-allocation-v1: reserve upcoming copy
+        // destinations BEFORE this split's allocator live interval.
+        // roots-lookahead-horizon-alloc-v1
+        for (int target_id=i+1;target_id<sched->n_splits && target_id<=i+4;++target_id) {
+            auto & next=sched->splits[target_id];
+            if (!next.roots_prefetch || next.roots_prefetch_from!=i) continue;
+            for (int j = 0; j < next.n_inputs; ++j) {
+                auto * src = next.inputs[j];
+                if (!roots_lookahead_weight(src)) continue;
+                assert(graph_copy->size > graph_copy->n_nodes);
+                sched->node_backend_ids[graph_copy->n_nodes] = next.backend_id;
+                graph_copy->nodes[graph_copy->n_nodes++] = tensor_copy(src, next.backend_id, sched->cur_copy);
+            }
+        }
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-ready-v1' @'
+    std::vector<ggml_tensor *> roots_ready;
+    size_t roots_issued = 0, roots_bytes = 0, roots_cpu_issued = 0; // roots-cross-cpu-counter-v1
+'@ @'
+    // roots-lookahead-horizon-ready-v1: ready state is per consumer split.
+    std::vector<std::vector<ggml_tensor *>> roots_ready_by_split(sched->n_splits);
+    std::vector<std::vector<int>> roots_targets(sched->n_splits);
+    for (int k=0;k<sched->n_splits;++k) {
+        const auto & target=sched->splits[k];
+        if (target.roots_prefetch && target.roots_prefetch_from>=0 && target.roots_prefetch_from<k)
+            roots_targets[target.roots_prefetch_from].push_back(k);
+    }
+    size_t roots_issued = 0, roots_bytes = 0, roots_cpu_issued = 0; // roots-cross-cpu-counter-v1
+    int roots_max_distance=0;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-retire-v1' @'
+        const bool roots_next = !sched->callback_eval && split_id+1 < sched->n_splits &&
+            sched->splits[split_id+1].roots_prefetch;
+        if (roots_next || !roots_ready.empty()) ggml_backend_sched_synchronize(sched);
+'@ @'
+        // roots-lookahead-horizon-retire-v1: keep conservative retirement
+        // fences; no outstanding writes may cross an unsafe lifetime.
+        auto & roots_ready=roots_ready_by_split[split_id];
+        const bool roots_next=!sched->callback_eval && !roots_targets[split_id].empty();
+        if (roots_next || !roots_ready.empty()) ggml_backend_sched_synchronize(sched);
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-execute-v1' @'
+        const bool roots_cpu_producer = split_backend_id == sched->n_backends-1;
+        auto roots_issue_next = [&]() {
+            // roots-cross-cpu-lookahead-v1: selected next split's immutable weights.
+            // Its allocation interval overlaps next weight destinations by
+            // construction, so they cannot alias. The Vulkan callback also
+            // checks real buffer sharing and submits immediately.
+            if (roots_next) {
+                auto & next = sched->splits[split_id+1];
+                auto * target_backend = sched->backends[next.backend_id];
+                auto issue = roots_lookahead_proc(target_backend);
+                // roots-lookahead-group-v1
+                std::vector<ggml_backend_t> sources;
+                std::vector<const ggml_tensor *> srcs;
+                std::vector<ggml_tensor *> dsts;
+                if (issue) for (int j = 0; j < next.n_inputs; ++j) {
+                    auto * src = next.inputs[j];
+                    if (!roots_lookahead_weight(src)) continue;
+                    auto * dst = tensor_copy(src, next.backend_id, sched->cur_copy);
+                    // Additional actual-range guard for current graph nodes
+                    // and their sources; allocator owns longer-lived ranges.
+                    auto overlaps = [&](const ggml_tensor * other) {
+                        if (!other || !other->buffer || other->buffer != dst->buffer) return false;
+                        const uintptr_t a = reinterpret_cast<uintptr_t>(dst->data);
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                        const size_t an = ggml_nbytes(dst), bn = ggml_nbytes(other);
+                        return a <= b ? b-a < an : a-b < bn;
+                    };
+                    bool alias = !dst->buffer || !dst->data;
+                    for (int k = 0; !alias && k < split->graph.n_nodes; ++k) {
+                        const auto * node = split->graph.nodes[k];
+                        alias = overlaps(node);
+                        for (int q = 0; !alias && q < GGML_MAX_SRC; ++q) alias = overlaps(node->src[q]);
+                    }
+                    for (auto * prior : dsts) if (overlaps(prior)) { alias=true; break; }
+                    if (!alias) {
+                        sources.push_back(ggml_backend_sched_get_tensor_backend(sched,src));
+                        srcs.push_back(src);dsts.push_back(dst);
+                    }
+                }
+                using roots_group_fn = size_t (*)(ggml_backend_t, ggml_backend_t *, const ggml_tensor * const *,
+                                                   ggml_tensor * const *,size_t);
+                roots_group_fn group=nullptr;
+                const char * grouped=getenv("WDS_NVME_LOOKAHEAD_GROUP");
+                if (grouped && !strcmp(grouped,"1") && srcs.size()>1) {
+                    auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(target_backend));
+                    if (reg) group=reinterpret_cast<roots_group_fn>(
+                        ggml_backend_reg_get_proc_address(reg,"wds_vk_inference_prefetch_group_v1"));
+                }
+                size_t accepted=group?group(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size()):0;
+                GGML_ASSERT(accepted<=srcs.size());
+                if (accepted>1) fprintf(stderr,"roots inference grouped submission: copies=%zu\n",accepted);
+                for (size_t j=0;j<srcs.size();++j) {
+                    const auto * src=srcs[j];
+                    if (j>=accepted && !issue(target_backend,sources[j],src,dsts[j])) continue;
+                    roots_ready.push_back(const_cast<ggml_tensor *>(src));
+                    roots_issued++;
+                    if (roots_cpu_producer) roots_cpu_issued++;
+                    roots_bytes+=ggml_nbytes(src);
+                    const char * trace=getenv("WDS_NVME_INFERENCE_TRACE");
+                    if (trace && !strcmp(trace,"1"))
+                        fprintf(stderr,"roots inference weight copy: bytes=%zu async=1 tensor=%s dst=%s\n",
+                                ggml_nbytes(src),src->name,ggml_backend_name(target_backend));
+                }
+            }
+        };
+'@ @'
+        const bool roots_cpu_producer = split_backend_id == sched->n_backends-1;
+        auto roots_issue_next = [&]() {
+            // roots-cross-cpu-lookahead-v1: selected next split's immutable weights.
+            // Its allocation interval overlaps next weight destinations by
+            // construction, so they cannot alias. The Vulkan callback also
+            // checks real buffer sharing and submits immediately.
+            // roots-lookahead-horizon-execute-v1
+            if (roots_next) for (int target_id:roots_targets[split_id]) {
+                auto & next = sched->splits[target_id];
+                auto * target_backend = sched->backends[next.backend_id];
+                auto issue = roots_lookahead_proc(target_backend);
+                // roots-lookahead-group-v1
+                std::vector<ggml_backend_t> sources;
+                std::vector<const ggml_tensor *> srcs;
+                std::vector<ggml_tensor *> dsts;
+                if (issue) for (int j = 0; j < next.n_inputs; ++j) {
+                    auto * src = next.inputs[j];
+                    if (!roots_lookahead_weight(src)) continue;
+                    auto * dst = tensor_copy(src, next.backend_id, sched->cur_copy);
+                    // Additional actual-range guard for current graph nodes
+                    // and their sources; allocator owns longer-lived ranges.
+                    auto overlaps = [&](const ggml_tensor * other) {
+                        if (!other || !other->buffer || other->buffer != dst->buffer) return false;
+                        const uintptr_t a = reinterpret_cast<uintptr_t>(dst->data);
+                        const uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                        const size_t an = ggml_nbytes(dst), bn = ggml_nbytes(other);
+                        return a <= b ? b-a < an : a-b < bn;
+                    };
+                    bool alias = !dst->buffer || !dst->data;
+                    // Check every earlier live graph range, not only the
+                    // immediate producer, before publishing a distant copy.
+                    for (int g=split_id;!alias && g<target_id;++g) {
+                        const auto & graph=sched->splits[g].graph;
+                        for (int k=0;!alias && k<graph.n_nodes;++k) {
+                            const auto * node=graph.nodes[k];
+                            alias=overlaps(node);
+                            for (int q=0;!alias && q<GGML_MAX_SRC;++q) alias=overlaps(node->src[q]);
+                        }
+                        for (int q=0;!alias && q<sched->splits[g].n_inputs;++q) {
+                            auto & earlier=sched->splits[g];
+                            alias=overlaps(tensor_copy(earlier.inputs[q],earlier.backend_id,sched->cur_copy));
+                        }
+                    }
+                    // Also guard outstanding future weights admitted by
+                    // earlier producers; no cross-target writes may alias.
+                    for (int g=split_id+1;!alias && g<sched->n_splits;++g)
+                        for (auto * ready:roots_ready_by_split[g]) {
+                            if (overlaps(tensor_copy(ready,sched->splits[g].backend_id,sched->cur_copy))) { alias=true; break; }
+                        }
+                    for (auto * prior : dsts) if (overlaps(prior)) { alias=true; break; }
+                    if (!alias) {
+                        sources.push_back(ggml_backend_sched_get_tensor_backend(sched,src));
+                        srcs.push_back(src);dsts.push_back(dst);
+                    }
+                }
+                using roots_group_fn = size_t (*)(ggml_backend_t, ggml_backend_t *, const ggml_tensor * const *,
+                                                   ggml_tensor * const *,size_t);
+                roots_group_fn group=nullptr;
+                const char * grouped=getenv("WDS_NVME_LOOKAHEAD_GROUP");
+                if (grouped && !strcmp(grouped,"1") && srcs.size()>1) {
+                    auto * reg=ggml_backend_dev_backend_reg(ggml_backend_get_device(target_backend));
+                    if (reg) group=reinterpret_cast<roots_group_fn>(
+                        ggml_backend_reg_get_proc_address(reg,"wds_vk_inference_prefetch_group_v1"));
+                }
+                size_t accepted=group?group(target_backend,sources.data(),srcs.data(),dsts.data(),srcs.size()):0;
+                GGML_ASSERT(accepted<=srcs.size());
+                if (accepted>1) fprintf(stderr,"roots inference grouped submission: copies=%zu\n",accepted);
+                for (size_t j=0;j<srcs.size();++j) {
+                    const auto * src=srcs[j];
+                    if (j>=accepted && !issue(target_backend,sources[j],src,dsts[j])) continue;
+                    roots_ready_by_split[target_id].push_back(const_cast<ggml_tensor *>(src));
+                    roots_max_distance=std::max(roots_max_distance,target_id-split_id);
+                    roots_issued++;
+                    if (roots_cpu_producer) roots_cpu_issued++;
+                    roots_bytes+=ggml_nbytes(src);
+                    const char * trace=getenv("WDS_NVME_INFERENCE_TRACE");
+                    if (trace && !strcmp(trace,"1"))
+                        fprintf(stderr,"roots inference weight copy: bytes=%zu async=1 tensor=%s dst=%s\n",
+                                ggml_nbytes(src),src->name,ggml_backend_name(target_backend));
+                }
+            }
+        };
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-error-v1' @'
+                if (!roots_ready.empty()) ggml_backend_sched_synchronize(sched);
+                return ec;
+'@ @'
+                // roots-lookahead-horizon-error-v1: retire any future consumer's writes.
+                if (roots_issued) ggml_backend_sched_synchronize(sched);
+                return ec;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-lookahead-horizon-report-v1' @'
+        fprintf(stderr, "roots inference cpu overlap submissions: copies=%zu\n", roots_cpu_issued);
+'@ @'
+        fprintf(stderr, "roots inference cpu overlap submissions: copies=%zu\n", roots_cpu_issued);
+        // roots-lookahead-horizon-report-v1
+        fprintf(stderr, "roots inference lookahead horizon: max_splits=%d\n", roots_max_distance);
+'@

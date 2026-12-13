@@ -229,3 +229,16 @@ Inspect device_local_observed, striped_host_bytes, grouped_submissions,
 grouped_copies, copy bytes, tokens and timings. Deeper-than-one-split
 prefetch and persistent independent device-local execution slots remain
 separate allocator-lifetime work. Hardware qualification pending.
+
+### Bounded multi-split lookahead
+
+--lookahead-splits 2..4 advances eligible unique dense FFN copy
+allocations up to that many graph splits, only through contiguous
+same-device intermediate splits. A shared immutable input retains
+the previous one-split policy. The total additional live allocation
+budget is shared across overlapping intervals, not per split. Ready
+records are keyed by consumer, with actual-address guards over all
+intervening graphs and outstanding prefetched destinations. Existing
+conservative fences remain. The default is still one split. Compare
+lookahead_max_splits and actual throughput, not the requested horizon.
+This is not a persistent cross-graph weight cache. No model readback.

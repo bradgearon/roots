@@ -22,6 +22,7 @@ def main():
     p.add_argument("--map",type=Path,required=True)
     p.add_argument("--host-layers",type=int,default=16)
     p.add_argument("--lookahead-mib",type=int,default=512)
+    p.add_argument("--lookahead-splits",type=int,choices=range(1,5),default=1)
     p.add_argument("--cpu-layers",default="",help="Comma-separated subset of host FFN layers to compute on CPU, e.g. 0,2,4,6")
     p.add_argument("--threads",type=int,default=0)
     p.add_argument("--host-matrices",choices=("all","gate-up","down"),default="all")
@@ -80,7 +81,8 @@ def main():
                WDS_NVME_CPU_FFN_LAYERS=",".join(map(str,cpu_layers)),
                WDS_NVME_DEVICE_LOCAL="0" if a.mapped_gpu else "1",
                WDS_NVME_ROOTSMAP_HOST="0" if a.original_host else "1",
-               WDS_NVME_LOOKAHEAD_GROUP="0" if a.ungrouped else "1")
+               WDS_NVME_LOOKAHEAD_GROUP="0" if a.ungrouped else "1",
+               WDS_NVME_LOOKAHEAD_SPLITS=str(a.lookahead_splits))
     if not a.mapped_gpu: env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]="1"
     cmd=[str(a.engine),"-m",str(a.model),"--device","Vulkan0","-ngl","all",
          "--split-mode","none","--main-gpu","0","--fit","off","--load-mode","mmap",
@@ -104,7 +106,7 @@ def main():
             headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"})
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"rootsmap_gpu_original_host" if a.original_host else "rootsmap_gpu_and_host","map":str(a.map),"spec":a.spec,"draft":str(a.draft) if a.draft else None,"native_device_local_requested":not a.mapped_gpu,"grouped_requested":not a.ungrouped,
-            "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
+            "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"lookahead_splits":a.lookahead_splits,"cpu_layers":cpu_layers,"host_matrices":a.host_matrices,"threads":a.threads,"log":str(log),
             "fast_observed":False,"host_stream_observed":False}
     print("Devstral native log:",log,flush=True)
     with log.open("wb") as output:
@@ -194,6 +196,7 @@ def main():
         report["lookahead_bytes"]=sum(int(b) for n,b in ahead)
         report["cpu_overlap_submissions"]=sum(int(n) for n in re.findall(r"roots inference cpu overlap submissions: copies=(\d+)",later))
         report["lookahead_observed"]=bool(report["lookahead_copies"])
+        report["lookahead_max_splits"]=max((int(n) for n in re.findall(r"roots inference lookahead horizon: max_splits=(\d+)",later)),default=0)
         report["no_weight_reload"]=initial==mod.storage(raw.decode("utf-8",errors="replace"))
         report["fast_observed"]=(bool(report.get("stream_completed")) and report["rootsmap_used"] and
              report["no_weight_reload"] and (report["host_stream_observed"] or len(cpu_layers)==a.host_layers)
