@@ -13,6 +13,7 @@ struct execution_options {
     bool fuse_projection_activation=true;
     bool grouped_warp_reduction=false;
     bool grouped_compact_decode=false;
+    bool grouped_pair_values=false;
     bool tune_gemv=false;
 };
 struct projection_chunk {uint32_t first,blocks;};

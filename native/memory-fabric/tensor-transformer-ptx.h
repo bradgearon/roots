@@ -265,7 +265,8 @@ inline std::string packed_decoder(dtype type){
  // Two equal-geometry packed projections share one activation load per lane.
  // Each output retains the original 128-thread reduction order; weights may
  // use different trusted block formats. No intermediate or host payload copy.
-inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false,bool warp_reduce=false,bool compact_decode=false){
+inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false,bool warp_reduce=false,bool compact_decode=false,bool pair_values=false){
+    if(pair_values&&(left!=dtype::q6_k||right!=dtype::q6_k||compact_decode))throw std::invalid_argument("paired Q6 decoder requires two Q6_K projections without compact decode");
     auto a=format_of(left),b=format_of(right);
     auto decoder=[compact_decode](dtype type,const std::string& suffix){
         auto d=packed_decoder(type);
@@ -361,8 +362,60 @@ GLOOP:
          <<"    and.b32 %r8,%r7,"<<fmt.values-1<<";\n"
          <<"    mul.wide.u32 %rd3,%r21,"<<fmt.bytes<<";\n"
          <<"    add.u64 %rd4,"<<weights<<",%rd3;\n"
-         <<decoder(type,suffix)
-         <<"    fma.rn.f32 "<<acc<<",%f1,%f2,"<<acc<<";\n";
+         ;
+        if(pair_values){
+            // A lane owns indices i and i+64 in one 256-value block.
+            // Both share ql, qh and the FP16 block scale; subscales differ.
+            s<<R"PTX(
+    and.b32 %r9,%r8,128;
+    shr.u32 %r12,%r9,1;
+    and.b32 %r11,%r8,63;
+    add.u32 %r12,%r12,%r11;
+    cvt.u64.u32 %rd5,%r12;
+    add.u64 %rd5,%rd4,%rd5;
+    ld.global.u8 %r16,[%rd5];
+    shr.u32 %r12,%r9,2;
+    and.b32 %r11,%r8,31;
+    add.u32 %r12,%r12,%r11;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.u8 %r17,[%rd6+128];
+    and.b32 %r13,%r8,32;
+    shr.u32 %r13,%r13,4;
+    shr.u32 %r17,%r17,%r13;
+    shr.u32 %r12,%r8,4;
+    cvt.u64.u32 %rd6,%r12;
+    add.u64 %rd6,%rd4,%rd6;
+    ld.global.s8 %r14,[%rd6+192];
+    ld.global.b16 %h0,[%rd4+208];
+    cvt.f32.f16 %f9,%h0;
+    and.b32 %r18,%r16,15;
+    and.b32 %r15,%r17,3;
+    shl.b32 %r15,%r15,4;
+    or.b32 %r18,%r18,%r15;
+    sub.s32 %r18,%r18,32;
+    cvt.rn.f32.s32 %f4,%r14;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f9,%f4;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX"
+             <<"    fma.rn.f32 "<<acc<<",%f1,%f2,"<<acc<<";\n"
+             <<R"PTX(
+    ld.global.s8 %r14,[%rd6+196];
+    shr.u32 %r18,%r16,4;
+    shr.u32 %r15,%r17,4;
+    and.b32 %r15,%r15,3;
+    shl.b32 %r15,%r15,4;
+    or.b32 %r18,%r18,%r15;
+    sub.s32 %r18,%r18,32;
+    cvt.rn.f32.s32 %f4,%r14;
+    cvt.rn.f32.s32 %f6,%r18;
+    mul.rn.f32 %f2,%f9,%f4;
+    mul.rn.f32 %f2,%f2,%f6;
+)PTX"
+             <<"    fma.rn.f32 "<<acc<<",%f8,%f2,"<<acc<<";\n";
+        }else s<<decoder(type,suffix)
+              <<"    fma.rn.f32 "<<acc<<",%f1,%f2,"<<acc<<";\n";
     };
     projection(left,a,"%rd2","%f0","_A");
     projection(right,b,"%rd12","%f7","_B");
@@ -410,6 +463,17 @@ GDONE:
 }
 )PTX";
     auto source=s.str();
+    if(pair_values){
+        replace_quant_template(source,"    mov.u32 %r7,%r4;",R"PTX(
+    and.b32 %r7,%r4,63;
+    and.b32 %r28,%r4,64;
+    shl.b32 %r28,%r28,1;
+    or.b32 %r7,%r7,%r28;)PTX");
+        replace_quant_template(source,"    ld.global.f32 %f1,[%rd7];",R"PTX(
+    ld.global.f32 %f1,[%rd7];
+    ld.global.f32 %f8,[%rd7+256];)PTX");
+        replace_quant_template(source,"    add.u32 %r7,%r7,128;","    add.u32 %r7,%r7,256;");
+    }
     if(compact_decode){
         // Two private loop-invariant row offsets, untouched by all decoders.
         std::ostringstream hoist;
