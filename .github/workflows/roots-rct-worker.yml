@@ -1,0 +1,45 @@
+name: Roots compressed tensor worker
+on:
+  push:
+    branches: [feature/compressed-tensor-executable]
+    paths:
+      - 'native/computational-tensor/**'
+      - '.github/workflows/roots-rct-worker.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-rct-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    # Never execute fork or pull-request code on the personal machine.
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/compressed-tensor-executable' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Confirm intended runner
+        run: if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Compile and qualify compressed executable
+        run: |
+          set "RCT_BUILD=%RUNNER_TEMP%\roots-rct-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "RCT_CMAKE=cmake"
+          set "RCT_CTEST=ctest"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "RCT_CMAKE=C:\Program Files\CMake\bin\cmake.exe"
+          if exist "C:\Program Files\CMake\bin\ctest.exe" set "RCT_CTEST=C:\Program Files\CMake\bin\ctest.exe"
+          "%RCT_CMAKE%" -S native/computational-tensor -B "%RCT_BUILD%" -G "Visual Studio 17 2022" -A x64 || exit /b 1
+          "%RCT_CMAKE%" --build "%RCT_BUILD%" --config Release --parallel 4 || exit /b 1
+          "%RCT_CTEST%" --test-dir "%RCT_BUILD%" -C Release --output-on-failure || exit /b 1
+          "%RCT_BUILD%\Release\rct-program.exe" --info || exit /b 1
+          for %%P in (2 3 4 5 6 7 8) do (
+            echo precision=%%P
+            "%RCT_BUILD%\Release\rct-program.exe" %%P 1 -2 3 -4 5 || exit /b 1
+          )
+          echo rct_worker_validated=yes
