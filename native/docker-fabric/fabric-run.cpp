@@ -1,17 +1,24 @@
 #include "execution-graph.h"
 #include "resident-version.h"
+#if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 #include "local-job-wire.h"
+#endif
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
 #include <fstream>
 #include <iomanip>
 #include <cstdlib>
 #include <optional>
+#ifdef _WIN32
+#include <bcrypt.h>
+#else
 #include <sys/random.h>
+#endif
 #include <type_traits>
 using namespace roots::memory;
 namespace ca=roots::memory::container_assembly;
 namespace rv=roots::memory::resident_version;
 using clock_type=std::chrono::steady_clock;
+#ifndef ROOTS_EMBEDDED_PLAN
 static std::string source(const char* path){
     std::ifstream f(path,std::ios::binary|std::ios::ate);
     const auto n=f.tellg();
@@ -20,7 +27,10 @@ static std::string source(const char* path){
     if(!f.read(s.data(),static_cast<std::streamsize>(s.size())))throw std::runtime_error("source read failed");
     return s;
 }
+#endif
+#if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 namespace job=roots::memory::local_job;
+#endif
 static void add_backend(fabric& memory,bool ram,uint64_t budget){
     if(ram)memory.add_device("ram",std::make_shared<ram_provider>(),budget);
     else memory.add_device("cuda0",std::make_shared<cuda_provider>(),budget);
@@ -40,13 +50,19 @@ static void admit(const ca::plan& p,bool ram,bool shared){
 // Opaque version stamp, generated independently of the published name and
 // process-local registration ID. Stamps are freshness checks, not auth.
 static std::string new_generation(){
-    unsigned char raw[16];size_t at=0;
+    unsigned char raw[16];
+#ifdef _WIN32
+    if(BCryptGenRandom(nullptr,raw,static_cast<ULONG>(sizeof(raw)),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0)
+        throw std::runtime_error("generation entropy unavailable");
+#else
+    size_t at=0;
     while(at<sizeof(raw)){
         auto n=getrandom(raw+at,sizeof(raw)-at,0);
         if(n<0&&errno==EINTR)continue;
         if(n<=0)throw std::runtime_error("generation entropy unavailable");
         at+=static_cast<size_t>(n);
     }
+#endif
     const char* hex="0123456789abcdef";std::string out;out.reserve(32);
     for(auto b:raw){out.push_back(hex[b>>4]);out.push_back(hex[b&15]);}
     return out;
@@ -411,6 +427,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
     if(!objects.empty()||!borrowed.empty()||memory.stats(hw).allocated!=retained(registry))throw std::runtime_error("allocation leak");
     log<<"validated=yes allocated_bytes=0 retained_bytes="<<retained(registry)<<'\n';
 }
+#if !defined(_WIN32) && !defined(ROOTS_EMBEDDED_PLAN)
 static int serve(const std::string& path,uint64_t budget,bool ram){
     job::endpoint ep(path);job::private_directory(path);
     fabric memory;add_backend(memory,ram,budget);
@@ -465,13 +482,31 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
         }
     }
 }
+#endif
+#ifdef ROOTS_EMBEDDED_PLAN
+#include "rfc-embedded-plan.h"
 int main(int argc,char** argv){
     try{
+        if(argc>2||(argc==2&&std::string_view(argv[1])!="--info"))throw std::invalid_argument("usage: program [--info]");
+        auto p=roots_embedded_plan();
+        std::cout<<"format=RFA-AOT1 commands="<<p.commands.size()<<" expanded_instructions="<<p.expanded<<" peak_bytes="<<p.peak_bytes<<" backend="<<(roots_embedded_ram?"ram":"cuda0")<<'\n';
+        if(argc==2)return 0;
+        admit(p,roots_embedded_ram,false);
+        fabric memory;add_backend(memory,roots_embedded_ram,roots_embedded_budget);
+        publications registry;execute(memory,p,roots_embedded_ram,std::cout,registry);
+        return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}
+#else
+int main(int argc,char** argv){
+    try{
+#ifndef _WIN32
         if(argc>1&&std::string_view(argv[1])=="--serve"){
             if(argc<4||argc>5||(argc==5&&std::string_view(argv[4])!="--ram"))throw std::invalid_argument("usage: fabric-run --serve SOCKET BUDGET_MIB [--ram]");
             auto cap=ca::number(argv[3],4096);if(!cap)throw std::invalid_argument("zero budget");
             return serve(argv[2],cap*ca::mib,argc==5);
         }
+#endif
         const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
         bool validate=mode=="--validate"||mode=="--graph",ram=mode=="--ram";
         int at=validate||ram?2:1;
@@ -489,3 +524,5 @@ int main(int argc,char** argv){
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
+
+#endif // ROOTS_EMBEDDED_PLAN
