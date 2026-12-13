@@ -109,3 +109,26 @@ resident control. Counters require observed early submissions. They do
 not prove measured overlap or improved speed; hardware test pending.
 RootsMap still supplies a separate storage layer; no map-aware llama
 loader in this change.
+
+### Matched resident control
+
+The subsequent 32-token Spark sweep (128 MiB lookahead on streamed
+runs) produced identical tokens in all five runs. 0/4/8/16/28 host
+layers yielded 8.446/48.682/33.063/20.019/11.516 t/s. All admitted
+GPU weight transfers were fast with zero readback. All streamed
+copies were issued ahead of demand (396/792/1584/2772), zero sync
+fallbacks, no disk reload. The resident run is anomalously slower.
+The original harness also changes two scheduler settings between the
+resident and host-weight cases: async transfer queue and explicit op
+offload with minimum batch 1. Neither is a proven cause.
+
+Use --host-layers 0 --resident-profile default|transfer|offload|matched
+with the same original GGUF and 32 tokens. 'matched' sets both queue and
+offload options as in the host-stream test while retaining all weights
+on GPU; 'transfer' and 'offload' isolate each option. This does not
+match graph splits or Vulkan allocation sharing, which still differ
+with host placement/lookahead. Settings and memory log rows appear in
+the report. No native build changes, no byte readback. Run repeated
+controls in reverse order to reduce run-order effects. Do not claim
+that streaming intrinsically accelerates a fully resident model until
+these controls identify the cause.

@@ -23,11 +23,13 @@ def main():
     p.add_argument("--host-layers",type=int,default=1,help="First N FFN layers in Vulkan_Host; 0 keeps all weights GPU-resident.")
     p.add_argument("--prompt",default="Question: What is 2 + 3?\nAnswer:")
     p.add_argument("--lookahead-mib",type=int,default=0,help="One-split graph lookahead budget (0 disables).")
+    p.add_argument("--resident-profile",choices=("default","transfer","offload","matched"),default="default",help="For --host-layers 0, isolate streaming queue and offload settings without moving weights to host.")
     p.add_argument("--tokens",type=int,default=16)
     p.add_argument("--context",type=int,default=2048)
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--out",type=Path)
     a=p.parse_args()
+    if a.host_layers and a.resident_profile!="default": p.error("--resident-profile is for --host-layers 0 only")
     if not 0<=a.lookahead_mib<=1024 or (a.lookahead_mib and not a.host_layers): p.error("lookahead requires host layers and 0..1024 MiB")
     if not 0<=a.host_layers<=28 or not 512<=a.context<=32768 or not 1<=a.tokens<a.context or a.timeout<=0:
         p.error("invalid host layer, context, token or timeout limit")
@@ -64,8 +66,13 @@ def main():
          "--api-key",secret,"--no-webui"]
     if a.host_layers:
         pattern=r"^blk\.("+"|".join(map(str,range(a.host_layers)))+r")\.ffn_(gate|up|down)\.weight$=Vulkan_Host"
-        cmd+=["--override-tensor",pattern,"--op-offload"]
-        env.update(GGML_VK_ASYNC_USE_TRANSFER_QUEUE="1",GGML_OP_OFFLOAD_MIN_BATCH="1")
+        cmd+=["--override-tensor",pattern]
+    use_transfer=bool(a.host_layers or a.resident_profile in ("transfer","matched"))
+    use_offload=bool(a.host_layers or a.resident_profile in ("offload","matched"))
+    if use_transfer: env["GGML_VK_ASYNC_USE_TRANSFER_QUEUE"]="1"
+    if use_offload:
+        cmd.append("--op-offload")
+        env["GGML_OP_OFFLOAD_MIN_BATCH"]="1"
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def request(path,body=None,timeout=2):
         req=urllib.request.Request(f"http://127.0.0.1:{port}{path}",
@@ -74,6 +81,8 @@ def main():
         return opener.open(req,timeout=timeout)
     report={"model":str(a.model),"engine":str(a.engine),"source":"original_gguf",
             "rootsmap_used":False,"host_layers":a.host_layers,"lookahead_mib":a.lookahead_mib,"log":str(log),
+            "resident_profile":a.resident_profile,"async_transfer_queue_requested":use_transfer,
+            "explicit_op_offload_requested":use_offload,"offload_min_batch":env.get("GGML_OP_OFFLOAD_MIN_BATCH"),
             "fast_observed":False,"host_stream_observed":False}
     print("Spark native log:",log,flush=True)
     with log.open("wb") as output:
@@ -156,6 +165,8 @@ def main():
     report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]
     report["route_rows"]=list(dict.fromkeys(re.findall(r"roots inference route: ([^\r\n]+)",text)))[:100]
     report["offload_rows"]=list(dict.fromkeys(re.findall(r"roots inference offload: ([^\r\n]+)",text)))[:100]
+    report["backend_memory_rows"]=[line.strip() for line in text.splitlines()
+        if re.search(r"(model|compute|KV|output).*buffer size|offload(ed|ing).*layers|Vulkan.*memory|Vulkan device limits",line,re.I)][:100]
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:
