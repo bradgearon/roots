@@ -143,6 +143,15 @@ def main():
         report["fast_observed"]=(bool(report.get("stream_completed")) and
              mod.good_storage(initial,False,budget=256*2**20) and initial["gpu_publication_bytes"]>0 and
              report["no_weight_reload"] and (not a.host_layers or report["host_stream_observed"]))
+    # Keep diagnostic output bounded; the original log retains all rows.
+    text=raw.decode("utf-8",errors="replace")
+    report["override_rows"]=list(dict.fromkeys(re.findall(r"roots inference override: ([^\r\n]+)",text)))[:100]
+    report["route_rows"]=list(dict.fromkeys(re.findall(r"roots inference route: ([^\r\n]+)",text)))[:100]
+    report["offload_rows"]=list(dict.fromkeys(re.findall(r"roots inference offload: ([^\r\n]+)",text)))[:100]
+    report["allocation_rows"]=[line.strip() for line in text.splitlines()
+        if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
+    if a.host_layers and not report["host_stream_observed"]:
+        report["diagnostic"]="No async host-weight copy observed. Inspect override, actual buffer and scheduling rows; this does not by itself prove CPU execution."
     report["note"]="Async host-weight copy acceptance is not proof of physical DMA overlap. No byte qualification; no RootsMap interception."
     (folder/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))

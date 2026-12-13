@@ -65,3 +65,58 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-inference-copy-trace-v1' @'
     if (!copied_async) {
 '@
 Write-Host 'Applied opt-in pinned Vulkan inference weight streaming and copy telemetry.'
+
+# Observe the real selected buffer and scheduler decision rather than
+# assuming that a requested override implies pinned placement or GPU work.
+Edit-Exact 'src/llama-model-loader.cpp' 'roots-inference-placement-trace-v2' @'
+                    LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
+'@ @'
+                    // roots-inference-placement-trace-v2
+                    const char * roots_trace = getenv("WDS_NVME_INFERENCE_TRACE");
+                    if (roots_trace && strcmp(roots_trace, "1") == 0) {
+                        fprintf(stderr, "roots inference override: tensor=%s buft=%s bytes=%zu\n",
+                            tensor_name.c_str(), ggml_backend_buft_name(buft), ggml_nbytes(t_meta));
+                        fflush(stderr);
+                    }
+                    LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
+'@
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-inference-route-trace-v2' @'
+                // check if a backend with higher prio wants to offload the op
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+'@ @'
+                // roots-inference-route-trace-v2
+                const char * roots_trace = getenv("WDS_NVME_INFERENCE_TRACE");
+                const bool trace_weight = roots_trace && strcmp(roots_trace, "1") == 0 &&
+                    ggml_backend_buffer_is_host(src->buffer) && strstr(src->name, ".ffn_");
+                if (trace_weight) {
+                    fprintf(stderr, "roots inference route: tensor=%s buft=%s op=%s source=%s offload=%d\n",
+                        src->name, ggml_backend_buffer_name(src->buffer), ggml_op_name(tensor->op),
+                        src_backend_id >= 0 ? ggml_backend_name(sched->backends[src_backend_id]) : "none", int(sched->op_offload));
+                    fflush(stderr);
+                }
+                // check if a backend with higher prio wants to offload the op
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+'@
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-inference-offload-trace-v2' @'
+                        if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                            SET_CAUSE(tensor, "1.off");
+'@ @'
+                        // roots-inference-offload-trace-v2
+                        const bool supported = ggml_backend_supports_op(sched->backends[b], tensor);
+                        const bool wanted = supported && ggml_backend_offload_op(sched->backends[b], tensor);
+                        if (trace_weight) {
+                            fprintf(stderr, "roots inference offload: tensor=%s backend=%s supported=%d selected=%d\n",
+                                src->name, ggml_backend_name(sched->backends[b]), int(supported), int(wanted));
+                            fflush(stderr);
+                        }
+                        if (wanted) {
+                            SET_CAUSE(tensor, "1.off");
+'@
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-inference-copy-stderr-v2' @'
+        GGML_LOG_INFO("roots inference weight copy: bytes=%zu async=%d%c", ggml_nbytes(input), int(copied_async), 10);
+'@ @'
+        // roots-inference-copy-stderr-v2
+        fprintf(stderr, "roots inference weight copy: bytes=%zu async=%d tensor=%s dst=%s\n",
+            ggml_nbytes(input), int(copied_async), input->name, ggml_backend_name(split_backend));
+        fflush(stderr);
+'@

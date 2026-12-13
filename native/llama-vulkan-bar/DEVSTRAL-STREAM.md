@@ -68,3 +68,14 @@ reader. A .rootsmap is rejected rather than silently claiming a
 multi-disk run. Future integration must translate logical ranges into
 shard offsets, preserve tensor binding and fence completion, and report
 per-lane storage accounting separately from inference host copies.
+
+### Spark first streaming result
+
+Spark-X2.6-4B-Q8_0 answered 2+3 correctly, generated 16 tokens at
+7.662 t/s, first token 926.653 ms, ready 4656.339 ms. All 4,286,074,880
+admitted GPU bytes completed without readback or fallback. No host
+copy events were observed, so the streaming route is not demonstrated.
+The new trace records requested override, actual scheduler source
+buffer, backend support/offload decision and direct stderr copy events.
+This is a diagnostic change only; it does not force unsupported ops
+or change allocation lifetime. Compare against --host-layers 0.
