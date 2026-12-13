@@ -3863,3 +3863,75 @@ Edit-Source 'src/llama-graph.cpp' 'roots_qwen2_qkv_consumer_v1' {
             return out;
 '@
 }
+
+# First full Qwen2 layer is a CPU diagnostic only. Reuse raw QKV in the
+# ordinary graph and compare its complete layer-zero output before allowing
+# any activation or KV substitution. Biases participate in readiness.
+Edit-Source 'src/llama-model.cpp' 'roots_qwen2_layer_compare_admission_v1' {
+    param($s)
+    $s=Replace-One $s '        !std::getenv("WDS_NVME_EARLY_LAYER") && // roots_qwen2_raw_qkv_reuse_v1' @'
+        (!std::getenv("WDS_NVME_EARLY_LAYER") ||
+         (std::getenv("WDS_NVME_EARLY_LAYER_COMPARE") &&
+          !std::getenv("WDS_NVME_EARLY_LAYER_REUSE") &&
+          !std::getenv("WDS_NVME_EARLY_CHAIN") &&
+          !std::getenv("WDS_NVME_EARLY_GPU_LAYER") &&
+          !std::getenv("WDS_NVME_EARLY_PREFIX_REUSE"))) && // roots_qwen2_raw_qkv_reuse_v1
+'@
+    Replace-One $s @'
+            roots_parallel_host_scope_v1.early_qkv_eps=hparams.f_norm_rms_eps;
+        }
+    }
+    // roots_early_qkv_v1: raw Mistral3 first-layer projections only.
+'@ @'
+            roots_parallel_host_scope_v1.early_qkv_eps=hparams.f_norm_rms_eps;
+            // roots_qwen2_layer_compare_admission_v1
+            if(std::getenv("WDS_NVME_EARLY_LAYER_COMPARE")){
+                const bool rope_ok=hparams.rope_type==LLAMA_ROPE_TYPE_NEOX &&
+                    (hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_NONE ||
+                     hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_LINEAR) &&
+                    hparams.yarn_ext_factor<=0.0f && !l.rope_long && !l.rope_short &&
+                    std::isfinite(hparams.rope_freq_base_train) && hparams.rope_freq_base_train>0 &&
+                    std::isfinite(hparams.rope_freq_scale_train) && hparams.rope_freq_scale_train>0;
+                const bool dense_ok=l.wo && l.ffn_norm && l.ffn_up && l.ffn_gate && l.ffn_down &&
+                    l.wq_b && l.wk_b && l.wv_b &&
+                    !l.wo_b && !l.wo_s && !l.ffn_gate_inp && !l.ffn_norm_ada_down &&
+                    !l.ffn_up_b && !l.ffn_gate_b && !l.ffn_down_b &&
+                    !l.ffn_up_s && !l.ffn_gate_s && !l.ffn_down_s &&
+                    hparams.swiglu_clamp_shexp[0]<=1e-6f;
+                const bool attention_ok=hparams.causal_attn && hparams.n_swa==0 &&
+                    hparams.f_attn_temp_scale==0.0f && hparams.f_max_alibi_bias==0.0f &&
+                    !hparams.attn_soft_cap && hparams.n_embd_head_k()==hparams.n_embd_head_v() &&
+                    hparams.n_rot()==hparams.n_embd_head_k();
+                if(rope_ok && dense_ok && attention_ok){
+                    auto& spec=roots_parallel_host_scope_v1.early_layer;
+                    spec.weights={l.wo,l.ffn_norm,l.ffn_up,l.ffn_gate,l.ffn_down,l.wq_b,l.wk_b,l.wv_b};
+                    spec.qwen2_biases=true;
+                    spec.head_dim=hparams.n_embd_head_k();
+                    spec.heads=hparams.n_head();
+                    spec.kv_heads=hparams.n_head_kv();
+                    spec.ctx_orig=hparams.n_ctx_orig_yarn?hparams.n_ctx_orig_yarn:hparams.n_ctx_train;
+                    spec.eps=hparams.f_norm_rms_eps;
+                    spec.base=hparams.rope_freq_base_train;
+                    spec.scale=hparams.rope_scaling_type_train==LLAMA_ROPE_SCALING_TYPE_NONE?1.0f:hparams.rope_freq_scale_train;
+                    spec.ext_factor=0.0f;
+                    spec.attn_factor=hparams.yarn_attn_factor*hparams.rope_attn_factor;
+                    spec.beta_fast=hparams.yarn_beta_fast;
+                    spec.beta_slow=hparams.yarn_beta_slow;
+                    spec.kq_scale=1.0f/std::sqrt(float(spec.head_dim));
+                }else{
+                    std::fprintf(stderr,"roots early layer unsupported: rope=%d dense=%d attention=%d\n",
+                        int(rope_ok),int(dense_ok),int(attention_ok));
+                }
+            }
+        }
+    }
+    // roots_early_qkv_v1: raw Mistral3 first-layer projections only.
+'@
+}
+Edit-Source 'src/llama-context.cpp' 'roots_qwen2_layer_live_compare_v1' {
+    param($s)
+    Replace-One $s '    if(!std::getenv("WDS_NVME_EARLY_LAYER_COMPARE") || model.arch!=LLM_ARCH_MISTRAL3 ||' @'
+    if(!std::getenv("WDS_NVME_EARLY_LAYER_COMPARE") ||
+       (model.arch!=LLM_ARCH_MISTRAL3 && model.arch!=LLM_ARCH_QWEN2) || // roots_qwen2_layer_live_compare_v1
+'@
+}
