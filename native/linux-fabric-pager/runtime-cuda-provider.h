@@ -311,12 +311,30 @@ DONE:
             throw;
         }
     }
-    struct graph_op {size_t binding;uint32_t opcode,mul,add,slot;};
+    struct graph_op {size_t binding;uint32_t opcode,mul,add,slot;bool operator==(const graph_op&)const=default;};
+    // Only trusted callers may retain this validation object. It stores
+    // device address values, not host allocation pointers, and is rechecked
+    // against the fabric-resolved bindings before use.
+    class graph_prevalidation {
+        friend class cuda_allocation;
+        struct descriptor {deviceptr pointer;uint32_t words,op,mul,add,slot,reserved;};
+        struct dispatch {size_t offset;unsigned regions,blocks;};
+        static_assert(sizeof(descriptor)==32);
+        bool valid=false,has_bank=false;
+        context owner=nullptr;
+        std::vector<std::array<uint64_t,6>> identities;
+        std::vector<std::vector<graph_op>> stages;
+        std::vector<descriptor> table;
+        std::vector<dispatch> dispatches;
+        std::array<bool,64> zero{},defined{};
+    public:
+        graph_prevalidation()=default;
+    };
     struct graph_execution {
         double setup_ms=0,enqueue_ms=0,wait_ms=0;
         unsigned launches=0,zero_operations=0,completion_waits=0;
         bytes descriptor_upload_bytes=0;
-        bool cache_hit=false,descriptor_hit=false,replayed=false,captured=false;
+        bool cache_hit=false,descriptor_hit=false,replayed=false,captured=false,host_validation_hit=false;
         unsigned graph_launches=0;
         uint64_t readback_mask=0;
         bytes scalar_readback_bytes=0;
@@ -326,12 +344,11 @@ DONE:
     // private bank, remain under the Fabric lock through the terminal event.
     static graph_execution execute_graph(const std::vector<fabric::native_span>& spans,
             const std::vector<fabric::native_binding>& bindings,
-            const std::vector<std::vector<graph_op>>& stages,bool has_bank,bool stable=false,uint64_t readback_mask=0){
+            const std::vector<std::vector<graph_op>>& stages,bool has_bank,bool stable=false,uint64_t readback_mask=0,graph_prevalidation* prepared=nullptr){
         constexpr size_t limit=8192,slots=64;
         if(spans.empty()||spans.size()!=bindings.size()||stages.empty()||stages.size()>limit)
             throw std::invalid_argument("graph bindings");
-        struct descriptor {deviceptr pointer;uint32_t words,op,mul,add,slot,reserved;};
-        static_assert(sizeof(descriptor)==32);
+        using descriptor=graph_prevalidation::descriptor;
         constexpr size_t capacity=limit*sizeof(descriptor);
         auto& api=*dynamic_cast<cuda_allocation&>(*spans.front().data).api_;
         const size_t payload=spans.size()-(has_bank?1:0);
@@ -347,10 +364,24 @@ DONE:
             bank=bank_allocation->ptr_;
         }
         if(readback_mask&&!has_bank)throw std::invalid_argument("graph result requires bank");
-        struct dispatch {size_t offset;unsigned regions,blocks;};
-        std::vector<descriptor> table;table.reserve(std::min(limit,payload+slots));
-        std::vector<dispatch> dispatches;dispatches.reserve(stages.size());
-        std::array<bool,slots> zero{},defined{};
+        graph_prevalidation local;
+        auto& validation=prepared?*prepared:local;
+        auto identity=[&](size_t i){
+            const auto& s=spans[i];const auto& b=bindings[i];
+            auto& a=dynamic_cast<cuda_allocation&>(*s.data);
+            check_range(a.n_,s.offset,s.length);
+            if(a.api_.get()!=&api||b.base.offset!=s.offset||b.length!=s.length)
+                throw std::invalid_argument("prepared graph binding changed");
+            return std::array<uint64_t,6>{a.ptr_,b.base.registration_id,b.base.generation,s.offset,s.length,b.writable?1ull:0ull};
+        };
+        bool host_hit=prepared&&validation.valid&&validation.owner==api.ctx&&validation.has_bank==has_bank&&
+            validation.stages==stages&&validation.identities.size()==spans.size();
+        if(host_hit)for(size_t i=0;i<spans.size();++i)if(validation.identities[i]!=identity(i)){host_hit=false;break;}
+        auto& table=validation.table;auto& dispatches=validation.dispatches;
+        auto& zero=validation.zero;auto& defined=validation.defined;
+        if(!host_hit){
+        validation.valid=false;table.clear();dispatches.clear();zero.fill(false);defined.fill(false);
+        table.reserve(std::min(limit,payload+slots));dispatches.reserve(stages.size());
         uint64_t total=0;
         for(const auto& stage:stages){
             if(stage.empty()||stage.size()>1024||stage.size()>limit-table.size())
@@ -408,6 +439,12 @@ DONE:
                 std::max<uint64_t>(1,std::min<uint64_t>(128,2048/stage.size()))));
             dispatches.push_back({first*sizeof(descriptor),static_cast<unsigned>(stage.size()),blocks});
         }
+        if(prepared){
+            validation.identities.clear();validation.identities.reserve(spans.size());
+            for(size_t i=0;i<spans.size();++i)validation.identities.push_back(identity(i));
+            validation.stages=stages;validation.owner=api.ctx;validation.has_bank=has_bank;validation.valid=true;
+        }
+        }
         for(size_t i=0;i<slots;++i)if((readback_mask&(uint64_t(1)<<i))&&!defined[i])
             throw std::invalid_argument("graph result must be defined by this graph");
         using clock=std::chrono::steady_clock;
@@ -429,7 +466,7 @@ DONE:
         auto upload=api.symbol<result(*)(deviceptr,const void*,size_t,void*)>("cuMemcpyHtoDAsync_v2");
         auto memset=api.symbol<result(*)(deviceptr,unsigned char,size_t,void*)>("cuMemsetD8Async");
         auto download=readback_mask?api.symbol<result(*)(void*,deviceptr,size_t,void*)>("cuMemcpyDtoHAsync_v2"):nullptr;
-        graph_execution out;auto begin=clock::now();
+        graph_execution out;out.host_validation_hit=host_hit;auto begin=clock::now();
         out.cache_hit=api.graph_module!=nullptr;
         if(!api.graph_module){
             void* mod=nullptr;void* fn=nullptr;void* stream=nullptr;void* event=nullptr;void* host=nullptr;
