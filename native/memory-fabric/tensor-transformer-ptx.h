@@ -265,7 +265,7 @@ inline std::string packed_decoder(dtype type){
  // Two equal-geometry packed projections share one activation load per lane.
  // Each output retains the original 128-thread reduction order; weights may
  // use different trusted block formats. No intermediate or host payload copy.
-inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false){
+inline std::string grouped_projection_ptx(dtype left,dtype right,bool swiglu=false,bool warp_reduce=false){
     auto a=format_of(left),b=format_of(right);
     auto decoder=[](dtype type,const std::string& suffix){
         auto d=packed_decoder(type);
@@ -371,6 +371,93 @@ GDONE:
 }
 )PTX";
     auto source=s.str();
+    if(warp_reduce){
+        replace_quant_template(source,R"PTX(    mov.u32 %r22,64;
+GREDUCE:
+    setp.ge.u32 %p3,%r4,%r22;
+    @%p3 bra GSYNC;
+    add.u32 %r23,%r4,%r22;
+    mul.wide.u32 %rd10,%r23,4;
+    add.u64 %rd10,%rd8,%rd10;
+    ld.shared.f32 %f0,[%rd9];
+    ld.shared.f32 %f1,[%rd10];
+    add.rn.f32 %f0,%f0,%f1;
+    st.shared.f32 [%rd9],%f0;
+    ld.shared.f32 %f7,[%rd9+512];
+    ld.shared.f32 %f1,[%rd10+512];
+    add.rn.f32 %f7,%f7,%f1;
+    st.shared.f32 [%rd9+512],%f7;
+GSYNC:
+    bar.sync 0;
+    shr.u32 %r22,%r22,1;
+    setp.ne.u32 %p4,%r22,0;
+    @%p4 bra GREDUCE;
+    setp.ne.u32 %p3,%r4,0;
+    @%p3 bra GDONE;
+    ld.shared.f32 %f0,[%rd9];
+    ld.shared.f32 %f7,[%rd9+512];
+)PTX",R"PTX(    // Cross-warp offsets 64 and 32 preserve the original reduction tree.
+    // Only warp zero remains for the five warp-local reduction stages.
+    setp.ge.u32 %p3,%r4,64;
+    @%p3 bra GWARP_SYNC;
+    ld.shared.f32 %f1,[%rd9+256];
+    add.rn.f32 %f0,%f0,%f1;
+    st.shared.f32 [%rd9],%f0;
+    ld.shared.f32 %f1,[%rd9+768];
+    add.rn.f32 %f7,%f7,%f1;
+    st.shared.f32 [%rd9+512],%f7;
+GWARP_SYNC:
+    bar.sync 0;
+    setp.ge.u32 %p3,%r4,32;
+    @%p3 bra GDONE;
+    ld.shared.f32 %f1,[%rd9+128];
+    add.rn.f32 %f0,%f0,%f1;
+    ld.shared.f32 %f1,[%rd9+640];
+    add.rn.f32 %f7,%f7,%f1;
+    mov.b32 %r24,%f0;
+    shfl.sync.bfly.b32 %r25,%r24,16,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f0,%f0,%f1;
+    mov.b32 %r24,%f7;
+    shfl.sync.bfly.b32 %r25,%r24,16,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f7,%f7,%f1;
+    mov.b32 %r24,%f0;
+    shfl.sync.bfly.b32 %r25,%r24,8,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f0,%f0,%f1;
+    mov.b32 %r24,%f7;
+    shfl.sync.bfly.b32 %r25,%r24,8,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f7,%f7,%f1;
+    mov.b32 %r24,%f0;
+    shfl.sync.bfly.b32 %r25,%r24,4,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f0,%f0,%f1;
+    mov.b32 %r24,%f7;
+    shfl.sync.bfly.b32 %r25,%r24,4,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f7,%f7,%f1;
+    mov.b32 %r24,%f0;
+    shfl.sync.bfly.b32 %r25,%r24,2,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f0,%f0,%f1;
+    mov.b32 %r24,%f7;
+    shfl.sync.bfly.b32 %r25,%r24,2,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f7,%f7,%f1;
+    mov.b32 %r24,%f0;
+    shfl.sync.bfly.b32 %r25,%r24,1,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f0,%f0,%f1;
+    mov.b32 %r24,%f7;
+    shfl.sync.bfly.b32 %r25,%r24,1,31,0xffffffff;
+    mov.b32 %f1,%r25;
+    add.rn.f32 %f7,%f7,%f1;
+    setp.ne.u32 %p3,%r4,0;
+    @%p3 bra GDONE;
+)PTX");
+    }
     if(swiglu){
         // Preserve the up output and the final in-place gate value.
         replace_quant_template(source,"    st.global.f32 [%rd14],%f0;",R"PTX(

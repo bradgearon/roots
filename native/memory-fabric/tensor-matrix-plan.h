@@ -11,6 +11,7 @@ struct execution_options {
     bool parallel_rows=true;
     bool graph=false;
     bool fuse_projection_activation=true;
+    bool grouped_warp_reduction=false;
     bool tune_gemv=false;
 };
 struct projection_chunk {uint32_t first,blocks;};

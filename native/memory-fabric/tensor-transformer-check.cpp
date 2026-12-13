@@ -249,7 +249,8 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
     std::vector<float> actual(uint64_t(tokens)*rows);
     std::cout<<std::fixed<<std::setprecision(6);
     struct mode_config {const char* name;t::execution_options opts;bool fuse;};
-    t::execution_options generic,automatic,tiled,graph;
+    t::execution_options generic,automatic,tiled,graph,warp;
+    warp.grouped_warp_reduction=true;
     generic.projection=t::projection_policy::generic;
     tiled.projection=t::projection_policy::tiled;
     graph.graph=true;
@@ -258,7 +259,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
         modes.push_back({"generic",generic,false});
         modes.push_back({tokens==1?"specialized":"automatic",automatic,false});
         if(!grouped)modes.push_back({"tiled",tiled,false});
-        if(grouped)modes.push_back({"grouped",automatic,true});
+        if(grouped){modes.push_back({"grouped",automatic,true});modes.push_back({"grouped_warp",warp,true});}
         modes.push_back({"graph",graph,false});
     }else{
         modes.push_back({"automatic",automatic,false});
@@ -285,6 +286,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
             check(stats.launches==expected_launches,"model projection launches");
             if(!fuse)check(stats.projection_chunks==expected_launches,"model projection chunks");
             check(stats.grouped_projections==(fuse?1u:0u),"model projection grouping");
+            check(stats.grouped_warp_reductions==(mode.opts.grouped_warp_reduction?1u:0u),"model grouped warp route");
             check(stats.payload_h2d==0&&stats.payload_d2h==0,"model resident payload transfers");
             double max_error=0;
             for(size_t p=0;p<outputs.size();++p){
@@ -301,7 +303,7 @@ static void model_projection(t::dtype type,const char* label,uint32_t rows,uint3
                 <<" tokens="<<tokens<<" rows="<<rows<<" cols="<<cols<<" projections="<<outputs.size()
                 <<" route="<<mode.name<<" fuse="<<fuse<<" trial="<<trial<<" launches="<<stats.launches<<" chunks="<<stats.projection_chunks
                 <<" specialized_gemv="<<stats.specialized_gemv<<" tiled_gemm="<<stats.tiled_gemm
-                <<" graph_hits="<<stats.graph_hits<<" graph_launches="<<stats.graph_launches
+                <<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" graph_hits="<<stats.graph_hits<<" graph_launches="<<stats.graph_launches
                 <<" packed_bytes="<<packed_bytes<<" work="<<work
                 <<" kernel_ms="<<stats.kernel_ms<<" wall_ms="<<stats.wall_ms
                 <<" packed_GBps="<<(stats.kernel_ms?packed_bytes/stats.kernel_ms/1e6:0)
@@ -347,8 +349,12 @@ int main(int argc,char** argv){
 #ifdef ROOTS_TENSOR_TRANSFORMER_CUDA
         if(argc==2&&std::string(argv[1])=="--model-sized"){model_benchmark();return 0;}
         if(argc==2&&std::string(argv[1])=="--model-routes"){model_benchmark(true);return 0;}
+        if(argc==2&&std::string(argv[1])=="--model-grouped"){
+            for(auto type:{t::dtype::q4_k,t::dtype::q6_k})model_projection(type,"ffn_gate_up_half_tile",16384,5120,true,true);
+            std::cout<<"model grouped benchmark validated=yes\n";return 0;
+        }
 #endif
-        if(argc!=1)throw std::invalid_argument("usage: transformer-check [--model-sized | --model-routes on CUDA build]");
+        if(argc!=1)throw std::invalid_argument("usage: transformer-check [--model-sized | --model-routes | --model-grouped on CUDA build]");
         // Independent fixture covers high scale/min bits, all 8 groups,
         // both nibble halves, block and row boundaries, multi-token projection.
         fixture q;

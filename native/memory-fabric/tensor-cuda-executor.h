@@ -17,7 +17,7 @@ enum class cuda_route { interpreter, compiled, automatic };
 struct cuda_stats {
     size_t instructions=0,passes=0,launches=0,interpreted=0,compiled=0,jit_misses=0,jit_hits=0;
     size_t matrix_tensor=0,matrix_scalar=0,parallel_reductions=0,quantized_projections=0,transformer_passes=0;
-    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0;
+    size_t grouped_projections=0,fused_swiglu=0,fused_residual=0,fused_projection_activation=0,grouped_warp_reductions=0;
     size_t tune_hits=0,tune_misses=0;
     double tune_ms=0;
     size_t specialized_gemv=0,tiled_gemm=0,packed_tensor=0,projection_chunks=0,parallel_row_ops=0;
@@ -38,7 +38,7 @@ class cuda_executor {
     std::map<std::string,CUgraphExec> graph_cache_;
     struct transformer_module {CUmodule module=nullptr;std::map<op,CUfunction> functions;};
     std::map<dtype,transformer_module> transformer_modules_;
-    std::map<std::pair<dtype,dtype>,kernel> grouped_modules_,gated_modules_;
+    std::map<std::pair<dtype,dtype>,kernel> grouped_modules_,gated_modules_,grouped_warp_modules_,gated_warp_modules_;
     std::map<dtype,kernel> residual_modules_;
     CUdeviceptr code_=0,scratch_=0;
     std::map<std::string,kernel> cache_;
@@ -57,6 +57,8 @@ class cuda_executor {
         if(scratch_)(void)cuMemFree(scratch_);
         for(auto& item:residual_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:gated_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
+        for(auto& item:grouped_warp_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
+        for(auto& item:gated_warp_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:grouped_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:transformer_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         if(interpreter_)(void)cuModuleUnload(interpreter_);
@@ -97,13 +99,13 @@ class cuda_executor {
         }
         return found->second.functions.at(code);
     }
-    CUfunction grouped_kernel(dtype a,dtype b,bool gated=false){
-        auto& modules=gated?gated_modules_:grouped_modules_;
+    CUfunction grouped_kernel(dtype a,dtype b,bool gated=false,bool warp=false){
+        auto& modules=warp?(gated?gated_warp_modules_:grouped_warp_modules_):(gated?gated_modules_:grouped_modules_);
         auto key=std::make_pair(a,b);
         auto found=modules.find(key);
         if(found!=modules.end())return found->second.function;
         kernel next;
-        auto source=cuda_detail::grouped_projection_ptx(a,b,gated);
+        auto source=cuda_detail::grouped_projection_ptx(a,b,gated,warp);
         native_cuda_check(cuModuleLoadData(&next.module,source.c_str()),"load grouped projection PTX");
         try{
             native_cuda_check(cuModuleGetFunction(&next.function,next.module,"grouped_project"),"resolve grouped projection");
@@ -337,7 +339,7 @@ public:
                            plan.passes[index+2].count==1&&plan.passes[index+3].count==1){
                             gated=gated_group(p,i,next,p.code[plan.passes[index+2].first],p.code[plan.passes[index+3].first]);
                         }
-                        fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated);
+                        fn=grouped_kernel(reg(p,i.b).type,reg(p,next.b).type,gated,options.grouped_warp_reduction);
                         paired[index]=gated?5:1;paired[index+1]=3;
                         if(gated){paired[index+2]=3;paired[index+3]=3;}
                         kernels.push_back(fn);continue;
@@ -420,7 +422,7 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_projection_activation);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);
                 key(p.work_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -461,6 +463,7 @@ public:
                         enqueue(kernels[j],shape.m*shape.n,128,args);
                         ++out.launches;out.quantized_projections+=2;++out.grouped_projections;out.transformer_passes+=2;
                         if(paired[j]==5){++out.fused_swiglu;++out.fused_projection_activation;}
+                        if(options.grouped_warp_reduction)++out.grouped_warp_reductions;
                         out.logical_bytes+=reg(p,i.dst).address.bytes+reg(p,next.dst).address.bytes+
                             reg(p,i.a).address.bytes+reg(p,i.b).address.bytes+reg(p,next.b).address.bytes;
                         continue;
