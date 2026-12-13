@@ -1065,3 +1065,50 @@ available (it remains published after Ctrl-C):
 Actual external video requires a producer publishing a decoded frame or
 a coherent compressed video buffer. GUI and decoder hardware qualification
 remain separate from the headless protocol test.
+
+
+### Native Windows video window
+
+No WSL, Docker, Python, OpenCV or FFmpeg is required for the basic
+Windows viewer. Build the owner, submit client and Win32 GDI viewer
+with Visual Studio 2022 and CMake:
+
+    cmake -S native/docker-fabric -B build/fabric-video -G "Visual Studio 17 2022" -A x64
+    cmake --build build/fabric-video --config Release --target fabric-run fabric-submit fabric-video
+
+In a first PowerShell terminal, start a native owner. The pipe name
+is a short identifier, not a filesystem path:
+
+    $env:ROOTS_FABRIC_WATCH = "1"
+    .\build\fabric-video\Release\fabric-run.exe --serve video 1024
+
+Add --ram for the CPU reference. In another terminal:
+
+    .\build\fabric-video\Release\fabric-video.exe video
+
+Use Left/Right to tune channels, Up/Down to try alternative layouts,
+R to rescan, Space to pause and Q to quit. The optional --scan-only
+argument prints candidate descriptions. Scanning and snapshot reads
+run on a worker thread; the native window paints decoded pixels using
+GDI. Windows Imaging Component decodes JPEG/PNG images. Linear BGRA,
+RGBA, RGB/BGR, NV12, I420 and grayscale are rendered directly.
+The Windows implementation does not yet decode H.264/H.265 or
+container streams. It scans up to 64 probes, ranks candidate layouts
+and uses committed write hints to prioritize active publications;
+format guesses are not authoritative. Polling skips unchanged versions.
+
+To test without an external producer, run in another PowerShell:
+
+    .\native\docker-fabric\video-demo.ps1 -SubmitExe .\build\fabric-video\Release\fabric-submit.exe
+
+This publishes a synthetic 512x512 BGRA test card and updates its first
+stripe. Press R to rescan. The buffer stays published when updates stop.
+The tuner only accesses initialized, committed Fabric publications from
+the explicitly selected owner. It does not enumerate arbitrary Windows
+application memory, physical VRAM or unregistered graphics surfaces.
+
+Windows IPC uses a current-user-only local named pipe with remote
+clients rejected and client-side owner SID verification. Bounded
+overlapped reads/writes and an acknowledgment before disconnect protect
+the serial owner from incomplete replies. This is not a cross-tenant
+security boundary. As on Linux, watch is opt-in.

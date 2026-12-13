@@ -86,7 +86,7 @@ static double raw_score(const std::vector<unsigned char>& data,format f,unsigned
 static std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>& stop){
     auto regions=list(pipe);
     std::sort(regions.begin(),regions.end(),[](const auto&a,const auto&b){return a.commits>b.commits;});
-    const std::array<std::pair<unsigned,unsigned>,13> dims={{{1920,1080},{1280,720},{2560,1440},{3840,2160},{1024,768},{800,600},{640,480},{720,480},{720,576},{854,480},{960,540},{1366,768},{256,256}}};
+    const std::array<std::pair<unsigned,unsigned>,14> dims={{{1920,1080},{1280,720},{2560,1440},{3840,2160},{1024,768},{800,600},{640,480},{720,480},{720,576},{854,480},{960,540},{1366,768},{512,512},{256,256}}};
     std::vector<candidate> found;unsigned budget=64;
     for(const auto& r:regions){
         std::set<uint64_t> visited;
