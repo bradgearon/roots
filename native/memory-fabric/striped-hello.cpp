@@ -7,6 +7,7 @@
 #include "vulkan-transfer-queue.h"
 #ifdef _WIN32
 #include "striped-vulkan-ingress.h"
+#include "striped-native-map.h"
 #endif
 #endif
 #include <iostream>
@@ -193,6 +194,56 @@ static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slot
         f.release(dest);
     },policy);
 }
+static void gpu_shared_hello(const fs::path& root){
+    fixture tmp(root);
+    fs::create_directory(tmp.path/"lane0");fs::create_directory(tmp.path/"lane1");
+    auto src=tmp.path/"mixed.bin",manifest=tmp.path/"mixed.rootsmap";
+    std::vector<unsigned char> data(8*ss::mib);
+    for(size_t i=0;i<data.size();++i)data[i]=static_cast<unsigned char>((i*17+(i>>12)*31+(i>>20)*7)%251);
+    {std::ofstream out(src,std::ios::binary);out.write(reinterpret_cast<const char*>(data.data()),data.size());
+        out.close();if(!out)throw std::runtime_error("mixed fixture write");}
+    ss::prepare(src,manifest,{{tmp.path/"lane0",1},{tmp.path/"lane1",1}},ss::mib,2*ss::mib);
+    with_gpu([&](VkPhysicalDevice physical,VkDevice device,uint32_t family){
+        VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,family,0,&queue);
+        vulkan_host_ingress ring(physical,device,queue,family,ss::mib,4,256*ss::mib,false,true);
+        fabric f;f.add_device("gpu",std::make_shared<vulkan_provider>(physical,device),8*ss::mib);
+        auto target=f.allocate("gpu",4*ss::mib);
+        const size_t host_len=3*ss::mib-7;
+        std::vector<unsigned char> host(host_len+2,0xa5),gpu(4*ss::mib);
+        file_detail::handle original;original.value=CreateFileW(src.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(original.value==INVALID_HANDLE_VALUE)throw std::runtime_error("mixed fixture open");
+        try{
+            f.with_allocation(target,4*ss::mib,[&](allocation& owner,bytes offset,bytes n){
+                auto* v=dynamic_cast<vulkan_allocation*>(&backing_allocation(owner,offset));
+                if(!v||n!=4*ss::mib)throw std::runtime_error("mixed fixture GPU buffer");
+                std::vector<vulkan_host_ingress::native_range> plan{
+                    {3,VK_NULL_HANDLE,0,host_len,host.data()+1,0},
+                    {4*ss::mib,v->buffer(),offset,n,nullptr,1}};
+                auto r=ss::publish_map(ring,manifest,original.value,plan,ss::mib);
+                if(r.host_bytes!=host_len||r.gpu_bytes!=n||r.published_ranges!=2||
+                   r.host_unbuffered+r.host_buffered!=host_len||
+                   r.unbuffered+r.buffered!=host_len+n||!r.host_requests||!r.gpu_submissions)
+                    throw std::runtime_error("mixed fixture publication accounting");
+            });
+            // Readback is deliberately limited to the synthetic fixture.
+            f.download(target,gpu.data(),gpu.size());
+            if(host.front()!=0xa5||host.back()!=0xa5||
+               !std::equal(host.begin()+1,host.end()-1,data.begin()+3)||
+               !std::equal(gpu.begin(),gpu.end(),data.begin()+4*ss::mib))
+                throw std::runtime_error("mixed fixture bytes");
+            auto m=ss::read_map(manifest);
+            fs::resize_file(m.files[0],fs::file_size(m.files[0])-1);
+            bool rejected=false;
+            try{
+                std::vector<vulkan_host_ingress::native_range> plan{{3,VK_NULL_HANDLE,0,host_len,host.data()+1,0}};
+                (void)ss::publish_map(ring,manifest,original.value,plan,ss::mib);
+            }catch(const std::exception&){rejected=true;}
+            if(!rejected)throw std::runtime_error("mixed fixture truncated shard admitted");
+        }catch(...){f.release(target);throw;}
+        f.release(target);
+        std::cout<<"PASS: shared CPU/GPU striped publication, unaligned host edges, range completion, truncated shard rejection\n";
+    });
+}
 static void gpu_native_hello(const fs::path& root){
     fixture tmp(root);
     fs::create_directory(tmp.path/"lane0");fs::create_directory(tmp.path/"lane1");
@@ -258,6 +309,7 @@ int main(int argc,char** argv){
 
 #if defined(_WIN32) && defined(ROOTS_STRIPED_VULKAN)
         if(argc==3&&std::string(argv[1])=="hello-gpu-native"){gpu_native_hello(argv[2]);return 0;}
+        if(argc==3&&std::string(argv[1])=="hello-gpu-shared"){gpu_shared_hello(argv[2]);return 0;}
         if(argc>=5&&argc<=10&&std::string(argv[1])=="load-gpu-native"){
             auto m=ss::read_map(argv[2]);auto offset=std::stoull(argv[3]),length=std::stoull(argv[4]);
             auto slots=argc>5?std::stoull(argv[5]):24,chunk=argc>6?std::stoull(argv[6]):8,repeats=argc>7?std::stoull(argv[7]):3;
@@ -304,6 +356,7 @@ int main(int argc,char** argv){
                  <<"       roots-striped-hello hello-io <workspace> [channel0 channel1]"<<std::endl
                  <<"       roots-striped-hello hello-gpu <existing-directory> (Vulkan build)"<<std::endl
                  <<"       roots-striped-hello hello-gpu-native <workspace> (Windows Vulkan)"<<std::endl
+                 <<"       roots-striped-hello hello-gpu-shared <workspace> (Windows Vulkan synthetic fixture)"<<std::endl
                  <<"       roots-striped-hello load-gpu-native <manifest> <offset> <length> [total-slots chunk-MiB repeats queue prewarm]"<<std::endl
                  <<"       roots-striped-hello probe-saturation <manifest> <sample-bytes> <lane|all> <depth> <chunk-KiB> <direct|staged|batched>"<<std::endl
                  <<"       roots-striped-hello prepare <source> <manifest> <directory> <weight> [directory weight ...]"<<std::endl

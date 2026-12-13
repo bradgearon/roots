@@ -522,6 +522,7 @@ def main():
     report["load_order_rows"]=re.findall(r"roots startup order: ([^\r\n]+)",text)
     report["shared_storage_requested"]=a.shared_storage
     report["shared_storage_rows"]=re.findall(r"roots shared storage: ([^\r\n]+)",text)
+    report["shared_readiness_timing_rows"]=re.findall(r"roots shared readiness timing: ([^\r\n]+)",text)
     report["shared_storage_fallback_rows"]=re.findall(r"roots shared storage fallback: ([^\r\n]+)",text)
     report["tensor_readiness_rows"]=[dict(zip(("tracked","ready","shared"),map(int,row))) for row in
         re.findall(r"roots tensor readiness: tracked=(\d+) ready=(\d+) shared=([01])",text)]

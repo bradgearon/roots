@@ -287,6 +287,8 @@ static int wds_vk_gpu_publish_impl(void * file,size_t alignment,const wds_vk_gpu
                 (unsigned long long)result.host_bytes,(unsigned long long)result.gpu_bytes,
                 (unsigned long long)result.published_ranges,(unsigned long long)result.requests,
                 (unsigned long long)result.staging_capacity,result.ingress_ms);
+            std::fprintf(stderr,"roots shared readiness timing: first_host_range_ms=%.3f last_host_range_ms=%.3f last_gpu_transfer_range_ms=%.3f compute_acquired=1\n",
+                result.first_host_range_ms,result.last_host_range_ms,result.last_gpu_range_ms);
             std::fprintf(stderr,"WDS Vulkan RootsMap host: bytes=%llu unbuffered=%llu buffered=%llu requests=%llu elapsed_ms=%.3f\n",
                 (unsigned long long)result.host_bytes,(unsigned long long)result.host_unbuffered,
                 (unsigned long long)result.host_buffered,(unsigned long long)result.host_requests,result.ingress_ms);

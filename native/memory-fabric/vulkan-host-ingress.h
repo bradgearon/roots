@@ -14,6 +14,7 @@ namespace roots::memory {
 struct gpu_ingress_result : file_ingress_result {
     bytes gpu_bytes=0,gpu_submissions=0;
     bytes host_bytes=0,host_unbuffered=0,host_buffered=0,host_requests=0,published_ranges=0;
+    double first_host_range_ms=0,last_host_range_ms=0,last_gpu_range_ms=0;
     std::size_t peak_gpu_pending=0,peak_slots_busy=0,peak_io_bytes=0;
     bytes fence_timeouts=0;
     double diagnostic_ms=0,storage_only_ms=0,gpu_only_ms=0;
@@ -193,6 +194,7 @@ class vulkan_host_ingress {
         }
         // Track destination publication, not merely completion of ReadFile.
         // A range can span several shards and several independently retiring slots.
+        const auto publication_start=clock::now();
         std::vector<bytes> expected,completed;
         for(const auto& p:pieces)if(p.publication_id!=SIZE_MAX){
             if(p.publication_id>=1048576)throw std::length_error("publication id");
@@ -206,7 +208,14 @@ class vulkan_host_ingress {
             auto& n=completed.at(p.publication_id);
             if(p.length>expected[p.publication_id]-n)throw std::runtime_error("duplicate publication");
             n+=p.length;
-            if(n==expected[p.publication_id])++r.published_ranges;
+            if(n==expected[p.publication_id]){
+                ++r.published_ranges;
+                const auto elapsed=ms(publication_start);
+                if(p.host_dest){
+                    if(!r.first_host_range_ms)r.first_host_range_ms=elapsed;
+                    r.last_host_range_ms=elapsed;
+                }else r.last_gpu_range_ms=elapsed; // transfer retirement; compute acquire follows
+            }
         };
         auto occupancy=[&]{
             r.peak_pending=std::max(r.peak_pending,reading);
