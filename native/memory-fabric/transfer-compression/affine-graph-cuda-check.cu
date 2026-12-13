@@ -1,6 +1,7 @@
 #include "affine-cuda.cuh"
 #include "affine-graph-fixture.h"
 #include "affine-output-fixture.h"
+#include "affine-bounded-fixture.h"
 #include <chrono>
 #include <iostream>
 using namespace roots::memory::affine;
@@ -170,6 +171,41 @@ int main()try{
                  <<" legacy_bytes="<<legacy.resident_bytes()
                  <<" all_widths=1_to_8 split_fused_parity=yes chained_matvec=yes"
                  <<" fused_dense_global_accumulator_bytes=0 validated=yes\n";
+    }
+    {
+        namespace b=bounded_fixture;
+        const auto a=b::matrix(),x=b::activation(),w=b::second();
+        const auto acc=matvec(a,b::rows,b::k,x);
+        const double first_error=matvec_error_bound(a,b::rows,b::k,x);
+        const auto h_ref=repack_bounded(acc,b::first_op,first_error,b::first_budget);
+        const auto second_ref=matvec(w,1,b::rows,h_ref);
+        const double second_error=matvec_error_bound(w,1,b::rows,h_ref);
+        const auto y_ref=repack_bounded(second_ref,b::second_op,second_error,b::second_budget);
+        device_tensor da(a,stream),dx(x,stream),dw(w,stream);
+        auto dacc=da.matvec(b::rows,b::k,dx,stream);
+        require(!dacc.exact&&dacc.absolute_error==first_error,"GPU first error metadata");
+        reject([&]{(void)device_tensor::repack_exact(dacc,b::first_op,stream);});
+        reject([&]{(void)device_tensor::repack_bounded(dacc,b::first_op,0.001,stream);});
+        reject([&]{(void)da.matvec_packed_bounded(b::rows,b::k,dx,b::first_op,0.001,stream);});
+        auto split=device_tensor::repack_bounded(dacc,b::first_op,b::first_budget,stream);
+        auto fused=da.matvec_packed_bounded(b::rows,b::k,dx,b::first_op,b::first_budget,stream);
+        require(split.matches_encoding(h_ref,stream)&&fused.matches_encoding(h_ref,stream),"GPU bounded split/fused reference parity");
+        require(split.error_bound()==h_ref.transform().error_bound(),"GPU propagated bound parity");
+        auto y=dw.matvec(1,b::rows,fused,stream);
+        require(!y.exact&&y.absolute_error==second_error,"GPU chained bound metadata");
+        auto output=device_tensor::repack_bounded(y,b::second_op,b::second_budget,stream);
+        auto fused_output=dw.matvec_packed_bounded(1,b::rows,fused,b::second_op,b::second_budget,stream);
+        require(output.matches_encoding(y_ref,stream)&&fused_output.matches_encoding(y_ref,stream),"GPU bounded final reference parity");
+        const double observed=std::fabs(y_ref.at(0).real()-b::reference());
+        require(observed<=output.error_bound()&&output.error_bound()<=b::second_budget,"GPU bounded original reference");
+        // Also exercise approximate dot and batched result metadata.
+        auto d=dx.dot(dx,stream);
+        require(!d.exact&&d.absolute_error==dot_error_bound(x,x),"GPU dot propagated error");
+        auto batch=da.matmul_batch(b::rows,b::k,1,dx,batch_backend::dp4a,stream);
+        require(!batch.exact&&batch.absolute_error==first_error,"GPU batch propagated error");
+        std::cout<<"rac_bounded_graph_gpu_observed="<<observed<<" certified="<<output.error_bound()
+                 <<" hidden_error="<<fused.error_bound()<<" hidden_bytes="<<fused.resident_bytes()
+                 <<" intermediate_payload_d2h_bytes=0 split_fused_parity=yes validated=yes\n";
     }
     std::cout<<"RAC1 CUDA exact graph passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

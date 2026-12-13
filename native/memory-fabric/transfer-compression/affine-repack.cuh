@@ -17,7 +17,7 @@ static __global__ void analyze(const integer* src,word n,word nb,int delta,repac
     bool valid=true;
     for(word j=lane;j<len;j+=32){
         std::int32_t v=0;
-        if(!regrid(src[start+j],delta,op.bias,op.relu,v))valid=false;
+        if(!regrid(src[start+j],delta,op.bias,op.relu,v,op.round_grid))valid=false;
         values[j/32]=v;lo=v<lo?v:lo;hi=v>hi?v:hi;
     }
     if(!valid)atomicOr(&stats->invalid,1u);
@@ -55,7 +55,7 @@ static __global__ void pack(const integer* src,word n,word nb,int delta,repack_o
         for(word k=j*32/bits;k<len&&k*bits<(j+1)*32;++k){
             std::int32_t x=0;
             // Previous analyze pass validated the same immutable input.
-            (void)regrid(src[start+k],delta,op.bias,op.relu,x);
+            (void)regrid(src[start+k],delta,op.bias,op.relu,x,op.round_grid);
             const word q=word((integer(x)-base)/stride);
             v|=word_contribution(q,k,bits,j);
         }
@@ -72,8 +72,8 @@ struct repacked_device {
 // Only 12 bytes of size/bound/validation metadata are read on the host.
 // Source is a device-resident signed accumulator, retained and immutable
 // through completion. No dense float or int32 intermediate is allocated.
-inline repacked_device repack_accumulator(const integer* source,word n,int exponent,repack_op op,cudaStream_t stream){
-    validate_repack(exponent,op);
+inline repacked_device repack_accumulator(const integer* source,word n,int exponent,repack_op op,cudaStream_t stream,double inherited=0,double budget=0){
+    const double total_error=bounded_output_error(exponent,op,inherited,budget);
     const word nb=blocks(n);if(!source)throw std::invalid_argument("RAC1 null accumulator");
     gpu::buffer<descriptor> desc(nb);gpu::buffer<word> sizes(nb+1),offset(nb+1),payload;
     gpu::buffer<repack_kernels::summary> info(1);gpu::buffer<unsigned char> scratch;
@@ -98,6 +98,6 @@ inline repacked_device repack_accumulator(const integer* source,word n,int expon
         gpu::check(cudaGetLastError(),"RAC1 repack");
         gpu::check(cudaStreamSynchronize(stream),"RAC1 repack retired");
     }catch(...){gpu::retire_on_error(stream);throw;}
-    return {std::move(desc),std::move(payload),data_words,state(summary.bound,op.exponent)};
+    return {std::move(desc),std::move(payload),data_words,state(summary.bound,op.exponent,total_error)};
 }
 }

@@ -77,7 +77,7 @@ static __global__ void matrix_pack_tiles(const descriptor* ad,const word* ap,met
         }
         if(!lane){
             std::int32_t v=0;
-            if(!regrid(sum,delta,op.bias,op.relu,v))atomicOr(&bad,1u);
+            if(!regrid(sum,delta,op.bias,op.relu,v,op.round_grid))atomicOr(&bad,1u);
             values[j]=v;
         }
     }
@@ -219,7 +219,7 @@ static __global__ void batch_tensor_core(const descriptor* ad,const word* ap,met
 }
 using batch_backend=kernels::batch_backend;
 struct device_result {
-    gpu::buffer<integer> grid;word count;int exponent;int device=-1;bool exact=false;
+    gpu::buffer<integer> grid;word count;int exponent;int device=-1;bool exact=false;double absolute_error=0;
 };
 // CPU reference packing + one upload; all subsequent math is GPU-resident.
 // Owner serializes calls, keeps current device/stream alive, and retains
@@ -252,9 +252,17 @@ public:
     device_tensor& operator=(const device_tensor&)=delete;
     static device_tensor repack_exact(const device_result& r,repack_op op,cudaStream_t stream){
         int d=-1;gpu::check(cudaGetDevice(&d),"RAC1 graph device");
-        if(d!=r.device||!r.exact)throw std::invalid_argument("RAC1 exact result provenance or device");
+        if(d!=r.device||!r.exact||r.absolute_error!=0||op.round_grid)throw std::invalid_argument("RAC1 exact result provenance or device");
         return device_tensor(r.count,d,repack_accumulator(r.grid.get(),r.count,r.exponent,op,stream));
     }
+    static device_tensor repack_bounded(const device_result& r,repack_op op,double budget,cudaStream_t stream){
+        int d=-1;gpu::check(cudaGetDevice(&d),"RAC1 bounded graph device");
+        if(d!=r.device||r.exact!=(r.absolute_error==0))
+            throw std::invalid_argument("RAC1 bounded result provenance or device");
+        op.round_grid=true;
+        return device_tensor(r.count,d,repack_accumulator(r.grid.get(),r.count,r.exponent,op,stream,r.absolute_error,budget));
+    }
+    double error_bound()const{return state_.error_bound();}
     word count()const{return n_;}
     u64 resident_bytes()const{return bytes_;}
     // No device writes, kernel launches, or payload copies for these operations.
@@ -270,7 +278,8 @@ public:
         dot_bound(astate,bstate,n_);
         const word nb=blocks(n_);
         gpu::buffer<integer> partial(nb);
-        device_result out{gpu::buffer<integer>(1),1,astate.exponent+bstate.exponent,device_,state_.error_bound()==0&&b.state_.error_bound()==0};
+        const double error=product_error_bound(state_,b.state_,n_);
+        device_result out{gpu::buffer<integer>(1),1,astate.exponent+bstate.exponent,device_,error==0,error};
         gpu::buffer<unsigned char> scratch;
         try{
             kernels::dot_partials<<<(nb+kernels::warps-1)/kernels::warps,kernels::threads,0,stream>>>(desc_.get(),data_.get(),astate,b.desc_.get(),b.data_.get(),bstate,n_,nb,partial.get());
@@ -287,7 +296,8 @@ public:
         current();x.current();matrix_geometry(n_,rows,k,x.n_);
         const auto ma=state_.get(),mx=x.state_.get();
         dot_bound(ma,mx,k);
-        device_result out{gpu::buffer<integer>(rows),rows,ma.exponent+mx.exponent,device_,state_.error_bound()==0&&x.state_.error_bound()==0};
+        const double error=product_error_bound(state_,x.state_,k);
+        device_result out{gpu::buffer<integer>(rows),rows,ma.exponent+mx.exponent,device_,error==0,error};
         try{
             kernels::matrix<<<rows,kernels::threads,0,stream>>>(desc_.get(),data_.get(),ma,x.desc_.get(),x.data_.get(),mx,k,blocks(k),out.grid.get());
             gpu::check(cudaGetLastError(),"RAC1 matvec");
@@ -312,8 +322,8 @@ public:
             if(prop.major*10+prop.minor<75)throw std::invalid_argument("RAC1 U8 WMMA requires SM75+");
         }
         const word count=rows*batch,nb=blocks(k);
-        device_result out{gpu::buffer<integer>(count),count,ma.exponent+mx.exponent,device_,
-                          state_.error_bound()==0&&x.state_.error_bound()==0};
+        const double error=product_error_bound(state_,x.state_,k);
+        device_result out{gpu::buffer<integer>(count),count,ma.exponent+mx.exponent,device_,error==0,error};
         try{
             if(backend==batch_backend::tensor_core){
                 const word bt=(batch+15)/16,tiles=((rows+15)/16)*bt;
@@ -331,12 +341,20 @@ public:
     // by one packed byte per row rounded to a codec block. No int64
     // accumulator array or dense float intermediate crosses kernel boundaries.
     device_tensor matvec_packed(word rows,word k,const device_tensor& x,repack_op op,cudaStream_t stream)const{
-        current();x.current();matrix_geometry(n_,rows,k,x.n_);
-        if(state_.error_bound()!=0||x.state_.error_bound()!=0)
+        if(state_.error_bound()!=0||x.state_.error_bound()!=0||op.round_grid)
             throw std::invalid_argument("RAC1 exact fused provenance");
+        return matvec_packed_impl(rows,k,x,op,0,stream);
+    }
+    device_tensor matvec_packed_bounded(word rows,word k,const device_tensor& x,repack_op op,double budget,cudaStream_t stream)const{
+        op.round_grid=true;
+        return matvec_packed_impl(rows,k,x,op,budget,stream);
+    }
+private:
+    device_tensor matvec_packed_impl(word rows,word k,const device_tensor& x,repack_op op,double budget,cudaStream_t stream)const{
+        current();x.current();matrix_geometry(n_,rows,k,x.n_);
         const auto ma=state_.get(),mx=x.state_.get();
         dot_bound(ma,mx,k);const int exponent=ma.exponent+mx.exponent;
-        validate_repack(exponent,op);
+        const double total_error=bounded_output_error(exponent,op,product_error_bound(state_,x.state_,k),budget);
         const word nb=blocks(rows);
         gpu::buffer<descriptor> desc(nb);
         gpu::buffer<word> sizes(nb+1),offset(nb+1),provisional(size_t(nb)*kernels::slot_words),payload;
@@ -362,8 +380,9 @@ public:
             gpu::check(cudaGetLastError(),"RAC1 fused compact");
             gpu::check(cudaStreamSynchronize(stream),"RAC1 fused compact retired");
         }catch(...){gpu::retire_on_error(stream);throw;}
-        return device_tensor(rows,device_,repacked_device{std::move(desc),std::move(payload),data_words,state(summary.bound,op.exponent)});
+        return device_tensor(rows,device_,repacked_device{std::move(desc),std::move(payload),data_words,state(summary.bound,op.exponent,total_error)});
     }
+public:
     // Explicit diagnostic readback, never used in the timed graph. Compares
     // every encoded descriptor and payload word against the CPU oracle.
     bool matches_encoding(const image& ref,cudaStream_t stream)const{

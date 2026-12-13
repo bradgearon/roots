@@ -215,3 +215,28 @@ second matrix-vector operation directly on the fused result. It compares
 resident bytes with the original 0/4/8 output format. Approximate output
 graph propagation, scheduler lowering, and real model activation
 qualification are still separate gates.
+
+## Bounded approximate graph execution
+
+DOT, MATVEC and MATMUL.BATCH now carry a conservative absolute per-output
+error bound derived from both operand state errors and represented-value
+envelopes: K*(Ea*Vb + Eb*Va + Ea*Eb). Nonnegative bound operations round
+up, including nonzero underflow. The bound concerns ideal real arithmetic,
+not the rounding of a final diagnostic binary64 conversion.
+
+REPACK.BOUNDED and MATVEC.PACKED.BOUNDED accept an explicit target exponent,
+bias, optional ReLU and a maximum absolute output error. Regrid rounds
+nearest with ties away from zero. It adds at most half a target grid step
+when coarsening; bias and ReLU are nonexpansive. The inherited bound is
+retained in the packed result and used by later layers. Nonfinite or
+excessive budgets/ranges reject; no clipping beyond requested ReLU.
+The exact path remains strict. Fused output does not allocate a global
+dense accumulator. Host error metadata is not a tensor readback.
+
+This is a conservative scalar envelope, not a per-row statistical estimate,
+automatically selected exponent, full transformer operator coverage, or
+proof of model-level quality. A two-layer synthetic fixture compares the
+encoded outputs with an independent reference using original non-dyadic
+FP32 weights/activations, tests budget rejection and exact provenance,
+and compares split/fused packed output and propagated bounds. CPU
+reference inputs and device_result metadata are trusted internal values.

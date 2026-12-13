@@ -234,19 +234,33 @@ inline std::vector<result> matvec(const image& a,word rows,word k,const image& x
     }
     return out;
 }
-// Absolute bound relative to original values (and ideal real transforms).
-// Excludes the final binary64 conversion rounding.
+// Upward-rounded, nonnegative binary64 bounds, including underflow.
+// Exact zero stays zero; any nonzero underflow rounds to denorm_min.
+// These bounds apply to ideal real-valued linear operations and exclude
+// a final conversion of the exact dyadic result to binary64.
+inline double error_add_up(double a,double b){
+    if(a==0)return b;
+    if(b==0)return a;
+    return std::nextafter(a+b,(std::numeric_limits<double>::infinity)());
+}
+inline double error_mul_up(double a,double b){
+    if(a==0||b==0)return 0;
+    return std::nextafter(a*b,(std::numeric_limits<double>::infinity)());
+}
+inline double product_error_bound(const state& a,const state& b,word k){
+    const auto ma=a.get(),mb=b.get();
+    const double ea=a.error_bound(),eb=b.error_bound();
+    const double va=std::ldexp(double(ma.bound),ma.exponent);
+    const double vb=std::ldexp(double(mb.bound),mb.exponent);
+    const double terms=error_add_up(error_add_up(error_mul_up(ea,vb),error_mul_up(eb,va)),error_mul_up(ea,eb));
+    return error_mul_up(terms,double(k));
+}
 inline double dot_error_bound(const image& a,const image& b){
     if(a.count()!=b.count())throw std::invalid_argument("RAC1 dot extent");
-    const auto ma=a.transform().get(),mb=b.transform().get();
-    const long double ea=a.transform().error_bound(),eb=b.transform().error_bound();
-    const long double va=std::ldexp(static_cast<long double>(ma.bound),ma.exponent);
-    const long double vb=std::ldexp(static_cast<long double>(mb.bound),mb.exponent);
-    // Round each positive operation upward, including on MSVC where
-    // long double is binary64. Exact zero error stays zero.
-    const auto up=[](long double v){return v==0?0:std::nextafter(v,(std::numeric_limits<long double>::infinity)());};
-    const long double terms=up(up(up(ea*vb)+up(eb*va))+up(ea*eb));
-    const double converted=static_cast<double>(up(terms*a.count()));
-    return converted==0?0:std::nextafter(converted,(std::numeric_limits<double>::infinity)());
+    return product_error_bound(a.transform(),b.transform(),a.count());
+}
+inline double matvec_error_bound(const image& a,word rows,word k,const image& x){
+    matrix_geometry(a.count(),rows,k,x.count());
+    return product_error_bound(a.transform(),x.transform(),k);
 }
 }

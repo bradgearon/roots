@@ -1,5 +1,6 @@
 #include "affine-graph-fixture.h"
 #include "affine-output-fixture.h"
+#include "affine-bounded-fixture.h"
 #include <iostream>
 using namespace roots::memory::affine;
 namespace f=graph_fixture;
@@ -39,6 +40,32 @@ int main()try{
         const auto legacy=repack_exact(matvec(a,v::rows,v::k,x),{-5,2,false,false});
         require(h.resident_bytes()<legacy.resident_bytes(),"CPU variable graph storage reduction");
         std::cout<<"rac_variable_output_cpu_bytes="<<h.resident_bytes()<<" legacy_bytes="<<legacy.resident_bytes()<<" validated=yes\n";
+    }
+    {
+        namespace b=bounded_fixture;
+        std::int32_t rounded=0;
+        require(regrid(3,-1,0,false,rounded,true)&&rounded==2,"positive rounding tie");
+        require(regrid(-3,-1,0,false,rounded,true)&&rounded==-2,"negative rounding tie");
+        require(!regrid(3,-1,0,false,rounded),"exact path still rejects remainder");
+        require(regrid((std::numeric_limits<integer>::min)(),-64,0,false,rounded,true)&&rounded==-1,"extreme shift tie");
+        require(regrid((std::numeric_limits<integer>::min)(),-65,0,false,rounded,true)&&rounded==0,"extreme shift zero");
+        require(error_mul_up((std::numeric_limits<double>::denorm_min)(),0.5)>0,"nonzero underflow bound");
+        const auto a=b::matrix(),x=b::activation(),w=b::second();
+        const auto acc=matvec(a,b::rows,b::k,x);
+        const double first_error=matvec_error_bound(a,b::rows,b::k,x);
+        reject([&]{(void)repack_bounded(acc,b::first_op,first_error,0.001);});
+        auto h=repack_bounded(acc,b::first_op,first_error,b::first_budget);
+        require(h.transform().error_bound()>first_error,"CPU propagated rounding bound");
+        for(word r=0;r<b::rows;++r)
+            require(std::fabs(h.at(r).real()-b::first_reference(r))<=h.transform().error_bound(),"CPU first layer error certificate");
+        const auto second=matvec(w,1,b::rows,h);
+        const double next_error=matvec_error_bound(w,1,b::rows,h);
+        auto y=repack_bounded(second,b::second_op,next_error,b::second_budget);
+        const double observed=std::fabs(y.at(0).real()-b::reference());
+        require(observed<=y.transform().error_bound()&&y.transform().error_bound()<=b::second_budget,"CPU two-layer bound");
+        reject([&]{(void)repack_exact(second,{-5,0,false,true,true});});
+        std::cout<<"rac_bounded_graph_cpu_observed="<<observed<<" certified="<<y.transform().error_bound()
+                 <<" hidden_error="<<h.transform().error_bound()<<" validated=yes\n";
     }
     std::cout<<"RAC1 CPU exact graph and repack validated\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
