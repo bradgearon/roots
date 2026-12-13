@@ -133,6 +133,25 @@ int main(){
         require(size_t(9+code[8])==code.size()-1);
         require(static_cast<int>(code.size()-1)+static_cast<int8_t>(code[code.size()-2])==9);
     }
+    // Regression: long AVX2 functions must not exceed MASM DB limits.
+    // Reconstruct the byte stream to prove chunking adds no padding.
+    for(bool win:{false,true}){
+        const auto code=x64_avx2_bytes({565473185u,4126639792u},win,true,true);
+        std::ostringstream encoded;write_x64_code(encoded,"test_avx2",code,win);
+        std::istringstream lines(encoded.str());std::string line;
+        std::vector<uint8_t> decoded;size_t directives=0;
+        const std::string prefix=win?"DB ":".byte ";
+        while(std::getline(lines,line)){
+            if(!line.starts_with(prefix))continue;
+            std::istringstream fields(line.substr(prefix.size()));std::string value;
+            size_t n=0;
+            while(std::getline(fields,value,',')){
+                auto byte=number(value,255);decoded.push_back(static_cast<uint8_t>(byte));++n;
+            }
+            require(n>0&&n<=16&&line.size()<80);++directives;
+        }
+        require(directives>1&&decoded==code);
+    }
     auto resident=compile("param x 1\ngraph.begin\nexec x add:3\nexec x mul:2\nexec x add:1\nreduce x total\ngraph.submit\nfree x\nreturn total",2*mib,nullptr,true);
     require(resident.peak_bytes==mib+register_bytes&&resident.expanded==3);
     const auto fused=fuse_graphs(resident);
