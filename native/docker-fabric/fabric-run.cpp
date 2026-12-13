@@ -3,6 +3,8 @@
 #include "../linux-fabric-pager/runtime-cuda-provider.h"
 #include <fstream>
 #include <iomanip>
+#include <sys/random.h>
+#include <type_traits>
 using namespace roots::memory;
 namespace ca=roots::memory::container_assembly;
 using clock_type=std::chrono::steady_clock;
@@ -30,7 +32,22 @@ static void admit(const ca::plan& p,bool ram,bool shared){
     if(shared&&(work>8ull*1024*1024*1024||macs>(1ull<<34)||(ram&&work>512*ca::mib)))
         throw std::length_error("shared job work limit");
 }
-struct publication {address base;bytes length;};
+// Opaque version stamp, generated independently of the published name and
+// process-local registration ID. Stamps are freshness checks, not auth.
+static std::string new_generation(){
+    unsigned char raw[16];size_t at=0;
+    while(at<sizeof(raw)){
+        auto n=getrandom(raw+at,sizeof(raw)-at,0);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0)throw std::runtime_error("generation entropy unavailable");
+        at+=static_cast<size_t>(n);
+    }
+    const char* hex="0123456789abcdef";std::string out;out.reserve(32);
+    for(auto b:raw){out.push_back(hex[b>>4]);out.push_back(hex[b&15]);}
+    return out;
+}
+struct publication {address base;bytes length;std::string generation;};
+static_assert(std::is_nothrow_swappable_v<address>);
 using publications=std::unordered_map<std::string,publication>;
 static bytes retained(const publications& registry){
     bytes total=0;for(const auto& e:registry)total+=e.second.length;return total;
@@ -120,14 +137,43 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             }
             case ca::op::publish:{
                 auto h=objects.at(c.x);
-                if(!registry.emplace(c.y,publication{h,c.size}).second)throw std::runtime_error("publication exists");
+                auto generation=new_generation();
+                if(!registry.emplace(c.y,publication{h,c.size,generation}).second)throw std::runtime_error("publication exists");
                 objects.erase(c.x);
-                metrics<<" published="<<c.y<<" retained_bytes="<<c.size;break;
+                metrics<<" published="<<c.y<<" generation="<<generation<<" retained_bytes="<<c.size;break;
             }
             case ca::op::acquire:{
                 const auto& item=registry.at(c.y);
-                if(item.length!=c.size||!borrowed.emplace(c.x,item.base).second)throw std::runtime_error("acquire mismatch");
-                metrics<<" acquired="<<c.y<<" borrowed_bytes="<<c.size;break;
+                if(item.length!=c.size||item.generation!=c.generation||!borrowed.emplace(c.x,item.base).second)throw std::runtime_error("acquire mismatch");
+                metrics<<" acquired="<<c.y<<" generation="<<item.generation<<" borrowed_bytes="<<c.size;break;
+            }
+            case ca::op::acquire_write:{
+                const auto& item=registry.at(c.y);
+                if(item.length!=c.size||item.generation!=c.generation)throw std::runtime_error("stale write lease");
+                replication_metrics copy{};
+                auto h=memory.replicate(item.base,hw,c.size,&copy);
+                try{
+                    if(!copy.provider_copy)throw std::runtime_error("native working copy required");
+                    if(!objects.emplace(c.x,h).second)throw std::runtime_error("duplicate write lease");
+                }catch(...){memory.release(h);throw;}
+                metrics<<" write_lease="<<c.y<<" generation="<<item.generation
+                       <<" copy_bytes="<<c.size<<" provider_copy=yes staged_bytes="<<copy.staged_bytes
+                       <<" copy_ms="<<copy.transfer_ms;
+                break;
+            }
+            case ca::op::commit:{
+                auto& item=registry.at(c.y);
+                auto i=objects.find(c.x);
+                if(i==objects.end()||objects.size()!=1||!borrowed.empty()||item.generation!=c.generation||
+                   item.length!=c.size)throw std::runtime_error("stale or nonquiescent commit");
+                auto next=new_generation();
+                // All kernels have retired. No allocation, copy or throwing
+                // metadata operation is needed after releasing the old version.
+                memory.release(item.base);
+                using std::swap;swap(item.base,i->second);swap(item.generation,next);
+                objects.erase(i);
+                metrics<<" committed="<<c.y<<" generation="<<item.generation<<" replaced_bytes="<<c.size;
+                break;
             }
             case ca::op::release:{
                 if(borrowed.erase(c.x)!=1)throw std::runtime_error("unknown borrow");
@@ -135,7 +181,7 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
             }
             case ca::op::destroy:{
                 auto i=registry.find(c.x);
-                if(i==registry.end()||!borrowed.empty()||!objects.empty())throw std::runtime_error("destroy requires quiescent publication");
+                if(i==registry.end()||i->second.generation!=c.generation||!borrowed.empty()||!objects.empty())throw std::runtime_error("destroy requires quiescent publication");
                 auto r=memory.release_and_trim(i->second.base);registry.erase(i);
                 metrics<<" destroyed=yes logical_released="<<r.logical_released;break;
             }
@@ -179,13 +225,17 @@ static int serve(const std::string& path,uint64_t budget,bool ram){
             std::string reply;auto id=++job_id;
             try{
                 ca::catalog catalog;
-                for(const auto& e:registry)catalog.emplace(e.first,e.second.length);
+                for(const auto& e:registry)catalog.emplace(e.first,ca::publication_info{e.second.length,e.second.generation});
                 auto p=ca::compile(std::string_view(packet).substr(job::magic.size()),budget,&catalog);
                 admit(p,ram,true);
                 auto g=ca::graph(p);std::ostringstream log;
                 execute(memory,p,ram,log,registry);
                 reply="OK job="+std::to_string(id)+" backend="+hw+" owner_pid="+std::to_string(getpid())+
                       " waves="+std::to_string(g.waves)+" max_width="+std::to_string(g.max_width)+" allocated_bytes=0 validated=yes retained_bytes="+std::to_string(retained(registry))+"\n";
+                const auto& last=p.commands.back();
+                if(last.code==ca::op::publish||last.code==ca::op::commit){
+                    reply.pop_back();reply+=" generation="+registry.at(last.y).generation+"\n";
+                }
                 auto detail=log.str();
                 if(detail.size()<=job::packet_limit-reply.size())reply+=detail;
                 else reply+="detail_omitted=yes\n";
