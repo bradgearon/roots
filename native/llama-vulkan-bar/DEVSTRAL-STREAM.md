@@ -302,3 +302,7 @@ are not guaranteed to fit. No verification or warmup is introduced.
     python tests/devstral-striped-smoke.py --engine <server> --model <gguf> --map <map> --host-layers 18 --lookahead-mib 1536 --lookahead-splits 12 --execution-slots-mib 2048 --cross-split-group --independent-dma --threads 8
 
 The request above is illustrative, not a hardware-qualified setting.
+
+### Dense-model slot admission fix
+
+The pinned engine installs an expert callback even for dense models. The slot guard rejected it. Opt-in slots now omit the callback only for dense models without an MoE cache. Ordinary and MoE paths retain the callback. Reports distinguish requested slots, actual admission, independent DMA use and stale native tuning telemetry. Native rebuild and hardware qualification required.

@@ -259,6 +259,16 @@ def main():
     tuning=re.findall(r"roots inference tuning: lookahead_mib=(\d+) execution_mib=(\d+) requested_splits=(\d+) effective_splits=(\d+) graph_splits=(\d+)",text)
     report["lookahead_effective_splits_max"]=max((int(row[3]) for row in tuning),default=0)
     report["graph_splits_max"]=max((int(row[4]) for row in tuning),default=0)
+    report["native_tuning_observed"]=bool(tuning)
+    report["slot_gate_rows"]=list(dict.fromkeys(re.findall(r"roots inference slot gate: ([^\r\n]+)",text)))[:20]
+    report["slot_admission_rows"]=list(dict.fromkeys(re.findall(r"roots inference slot admission: ([^\r\n]+)",text)))[:20]
+    report["slot_allocation_rejections"]=list(dict.fromkeys(re.findall(r"roots inference slot allocation rejected: ([^\r\n]+)",text)))[:20]
+    report["dense_slot_callback_omitted"]="roots inference dense slot mode: expert callback omitted" in text
+    if a.lookahead_mib and not tuning:
+        report["native_tuning_warning"]="No configurable native scheduler tuning record. Rebuild engine and confirm engine path."
+    if a.execution_slots_mib and not report.get("execution_pool_slots"):
+        report["execution_slots_warning"]="Requested execution pool was not admitted. Inspect slot gate/admission rows; fast_observed describes storage and ordinary inference, not slot DMA."
+    report["independent_dma_observed"]=bool(report.get("slot_dma_copies") and report.get("slot_dma_consumer_waits"))
     report["allocation_rows"]=[line.strip() for line in text.splitlines()
         if "model buffer size" in line or "Failed to allocate pinned memory" in line][:50]
     if a.host_layers and not report["host_stream_observed"]:

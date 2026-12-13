@@ -1580,3 +1580,68 @@ Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-configurable-slot-count-v1' @'
         // roots-configurable-slot-count-v1: byte budget and allocator decide.
         if (needed>pool.budget-pool.bytes) return false;
 '@
+
+Edit-Exact 'src/llama-context.cpp' 'roots-dense-slot-copy-callback-v1' @'
+    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+'@ @'
+    // roots-dense-slot-copy-callback-v1: only omit the expert-only
+    // callback for opt-in slots on dense models without an MoE cache.
+    const char * roots_slots=getenv("WDS_NVME_EXECUTION_SLOTS_MIB");
+    const bool roots_dense_slots=roots_slots && *roots_slots &&
+        strspn(roots_slots,"0")!=strlen(roots_slots) &&
+        model.hparams.n_expert==0 && !moe_cache;
+    if (!roots_dense_slots) {
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    } else {
+        LLAMA_LOG_INFO("roots inference dense slot mode: expert callback omitted\n");
+    }
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-admission-diagnostics-v1' @'
+    if (roots_execution_budget() && sched->n_copies==1 && !sched->callback_eval && !sched->callback_copy) {
+        size_t bound=0;
+'@ @'
+    // roots-slot-admission-diagnostics-v1
+    if (roots_execution_budget()) {
+        fprintf(stderr,"roots inference slot gate: budget_bytes=%zu copies=%d eval_callback=%d copy_callback=%d\n",
+            roots_execution_budget(),sched->n_copies,int(sched->callback_eval!=nullptr),int(sched->callback_copy!=nullptr));
+    }
+    if (roots_execution_budget() && sched->n_copies==1 && !sched->callback_eval && !sched->callback_copy) {
+        size_t bound=0,candidates=0,use_rejected=0,bind_rejected=0;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-candidate-diagnostics-v1' @'
+                    if (valid && used && roots_slot_bind(sched,dst,target.backend_id,producer,consumer)) bound++;
+'@ @'
+                    // roots-slot-candidate-diagnostics-v1
+                    candidates++;
+                    if (!valid || !used) use_rejected++;
+                    else if (roots_slot_bind(sched,dst,target.backend_id,producer,consumer)) bound++;
+                    else bind_rejected++;
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-binding-diagnostics-v1' @'
+        if (bound) fprintf(stderr,"roots inference execution bindings: copies=%zu\n",bound);
+'@ @'
+        // roots-slot-binding-diagnostics-v1
+        fprintf(stderr,"roots inference execution bindings: copies=%zu\n",bound);
+        fprintf(stderr,"roots inference slot admission: candidates=%zu bound=%zu use_rejected=%zu bind_rejected=%zu\n",
+            candidates,bound,use_rejected,bind_rejected);
+'@
+
+Edit-Exact 'ggml/src/ggml-backend.cpp' 'roots-slot-alloc-diagnostics-v1' @'
+            if (buffer) ggml_backend_buffer_free(buffer);
+            ggml_backend_event_free(event);
+            return false;
+        }
+        pool.slots.push_back
+'@ @'
+            // roots-slot-alloc-diagnostics-v1
+            fprintf(stderr,"roots inference slot allocation rejected: requested=%zu allocated=%d local_capacity=%zu remaining=%zu\n",
+                needed,int(buffer!=nullptr),capacity,pool.budget-pool.bytes);
+            if (buffer) ggml_backend_buffer_free(buffer);
+            ggml_backend_event_free(event);
+            return false;
+        }
+        pool.slots.push_back
+'@
