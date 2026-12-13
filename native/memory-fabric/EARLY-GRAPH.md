@@ -99,3 +99,9 @@ The report must show a completed request, early compute retirement, and
 matching prepared/reused row sizes. Compare generated token IDs against
 a normal control as an additional end-to-end check. No transformer
 execution is moved into ingress by this patch.
+
+The prompt reuse architecture allowlist includes mistral3 as well as llama:
+both pinned model graph builders call the shared unscaled build_inp_embd.
+The semantic gates (no transforms, scales or LoRA) are unchanged. Model
+and graph admission rows identify unsupported architectures, inactive
+scope, prompt length/token count, and exact-match selection failures.

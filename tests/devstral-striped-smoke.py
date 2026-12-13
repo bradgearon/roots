@@ -608,6 +608,14 @@ def main():
     if a.early_embedding and not report["early_embedding_observed"]:
         report["fast_observed"]=False
         report["early_embedding_warning"]="Actual embedding execution before ingress completion not qualified."
+    report["early_prompt_admission_rows"]=[
+        dict(arch=arch,active=bool(int(active)),tokens=int(n),reason=reason)
+        for arch,active,n,reason in re.findall(
+            r"roots early prompt admission: arch=(\S+) active=([01]) tokens=(\d+) reason=(\S+)",text)]
+    report["early_prompt_graph_admission_rows"]=[
+        dict(arch=arch,tokens=int(n),eligible=bool(int(eligible)),selected=bool(int(selected)))
+        for arch,n,eligible,selected in re.findall(
+            r"roots early prompt graph admission: arch=(\S+) tokens=(\d+) eligible=([01]) selected=([01])",text)]
     report["early_prompt_reuse_requested"]=a.early_prompt_reuse
     report["early_prompt_prepared_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
         re.findall(r"roots early prompt prepared: tokens=(\d+) elements=(\d+)",text)]

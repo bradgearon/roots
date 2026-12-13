@@ -1485,3 +1485,61 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
 #endif
 '@
 }
+
+# Devstral Small 2 may use the mistral3 architecture rather than llama.
+# Upgrade already-patched sources too; retain strict graph semantic gates.
+Edit-Source 'src/llama-model.cpp' 'roots_early_prompt_admission_v2' {
+    param($s)
+    Replace-One $s @'
+    if (arch == LLM_ARCH_LLAMA && roots_parallel_host_scope_v1.active()) {
+        if (const char* prompt=std::getenv("WDS_NVME_EARLY_PROMPT")) {
+            if (*prompt && std::strlen(prompt)<=16384) {
+                auto roots_early_prompt_tokens_v1=vocab.tokenize(std::string(prompt),true,true);
+                if (!roots_early_prompt_tokens_v1.empty() && roots_early_prompt_tokens_v1.size()<=128)
+                    roots_parallel_host_scope_v1.early_prompt_tokens=std::move(roots_early_prompt_tokens_v1);
+            }
+        }
+    }
+'@ @'
+    if (const char* prompt=std::getenv("WDS_NVME_EARLY_PROMPT")) {
+        const bool supported=arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3;
+        const char* reason="accepted";
+        if (!supported) reason="architecture";
+        else if (!roots_parallel_host_scope_v1.active()) reason="inactive_scope";
+        else if (!*prompt || std::strlen(prompt)>16384) reason="prompt_length";
+        else {
+            auto roots_early_prompt_tokens_v1=vocab.tokenize(std::string(prompt),true,true);
+            if (!roots_early_prompt_tokens_v1.empty() && roots_early_prompt_tokens_v1.size()<=128)
+                roots_parallel_host_scope_v1.early_prompt_tokens=std::move(roots_early_prompt_tokens_v1);
+            else reason="token_count";
+        }
+        std::fprintf(stderr,"roots early prompt admission: arch=%s active=%d tokens=%zu reason=%s\n",
+            llm_arch_name(arch),int(roots_parallel_host_scope_v1.active()),
+            roots_parallel_host_scope_v1.early_prompt_tokens.size(),reason); // roots_early_prompt_admission_v2
+    }
+'@
+}
+Edit-Source 'src/llama-graph.cpp' 'roots_early_prompt_graph_v2' {
+    param($s)
+    Replace-One $s @'
+    if (arch==LLM_ARCH_LLAMA && n_embd_inp==n_embd && tok_scale==1.0f &&
+        hparams.f_embedding_scale==0.0f && loras && loras->empty() &&
+        (!hdmd || hdmd->inv.find(tok_embd)==hdmd->inv.end())) {
+        inp->roots_early_prompt_weight=tok_embd;
+        inp->roots_early_prompt_selected_v1=!ubatch.embd && !ubatch.is_mixed() &&
+            wds_early_prompt_lookup(tok_embd,ubatch.token,ubatch.n_tokens,nullptr);
+    }
+'@ @'
+    const bool roots_early_prompt_graph_v2=(arch==LLM_ARCH_LLAMA || arch==LLM_ARCH_MISTRAL3) &&
+        n_embd_inp==n_embd && tok_scale==1.0f && hparams.f_embedding_scale==0.0f &&
+        loras && loras->empty() && (!hdmd || hdmd->inv.find(tok_embd)==hdmd->inv.end());
+    if (roots_early_prompt_graph_v2) {
+        inp->roots_early_prompt_weight=tok_embd;
+        inp->roots_early_prompt_selected_v1=!ubatch.embd && !ubatch.is_mixed() &&
+            wds_early_prompt_lookup(tok_embd,ubatch.token,ubatch.n_tokens,nullptr);
+    }
+    if (std::getenv("WDS_NVME_EARLY_PROMPT") && ubatch.token && ubatch.n_tokens>1)
+        std::fprintf(stderr,"roots early prompt graph admission: arch=%s tokens=%u eligible=%d selected=%d\n",
+            llm_arch_name(arch),ubatch.n_tokens,int(roots_early_prompt_graph_v2),int(inp->roots_early_prompt_selected_v1));
+'@
+}
