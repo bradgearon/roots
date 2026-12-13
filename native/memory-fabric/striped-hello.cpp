@@ -150,13 +150,17 @@ static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slot
         auto ms=[](clock::time_point t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         VkQueue queue=VK_NULL_HANDLE;vkGetDeviceQueue(device,family,0,&queue);
         fabric f;
-        f.add_device("gpu",std::make_shared<segmented_provider>(std::make_shared<vulkan_provider>(physical,device),256*ss::mib),length);
+        const char* mode=std::getenv("WDS_NVME_GPU_DESTINATION");
+        const bool local=!verify_fixture&&mode&&!std::strcmp(mode,"local");
+        f.add_device("gpu",std::make_shared<segmented_provider>(
+            std::make_shared<vulkan_provider>(physical,device,std::shared_ptr<vulkan_readback_context>{},local),256*ss::mib),length);
         auto t=clock::now();auto dest=f.allocate("gpu",length);const auto allocation_ms=ms(t);
         t=clock::now();
         ss::vulkan_striped_ingress ingress(m,physical,device,queue,family,chunk,slots);
         const auto ring_ms=ms(t);
         std::cout<<"route=vulkan_native_queue slots_total="<<slots<<" chunk_bytes="<<chunk
             <<" allocation_ms="<<allocation_ms<<" ring_setup_ms="<<ring_ms
+            <<" destination="<<(local?"unmapped_device_local":"mapped_device_local")
             <<" host_committed_bytes="<<ingress.host_committed_bytes()
             <<" native_p2p_qualified=false"<<std::endl;
         if(prewarm){
@@ -173,7 +177,12 @@ static void gpu_native(const ss::layout& m,bytes offset,bytes length,size_t slot
                 <<" staging_capacity_bytes="<<r.staging_capacity<<" gpu_submit_ms="<<r.gpu_submit_ms
                 <<" gpu_fence_wait_ms="<<r.gpu_fence_wait_ms<<" fence_timeouts="<<r.fence_timeouts
                 <<" elapsed_ms="<<r.ingress_ms<<" wall_ms="<<wall
-                <<" GBps="<<(wall?length/wall/1e6:0)<<std::endl;
+                <<" GBps="<<(wall?length/wall/1e6:0)
+                <<" timestamp_enabled="<<r.gpu_timestamp_enabled<<" timestamp_samples="<<r.gpu_timestamp_samples
+                <<" gpu_copy_sum_ms="<<r.gpu_copy_sum_ms<<" gpu_copy_max_ms="<<r.gpu_copy_max_ms
+                <<" gpu_first_retired_copy_ms="<<r.gpu_first_copy_ms
+                <<" gpu_submit_to_retire_sum_ms="<<r.gpu_submit_to_retire_sum_ms
+                <<" gpu_submit_to_retire_max_ms="<<r.gpu_submit_to_retire_max_ms<<std::endl;
         }
         if(verify_fixture){
             std::string out(host_size(length),' ');f.download(dest,out.data(),out.size());

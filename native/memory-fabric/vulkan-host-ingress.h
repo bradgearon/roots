@@ -18,6 +18,10 @@ struct gpu_ingress_result : file_ingress_result {
     double diagnostic_ms=0,storage_only_ms=0,gpu_only_ms=0;
     bytes storage_only_bytes=0,gpu_only_bytes=0,storage_only_unbuffered=0;
     double gpu_submit_ms=0,gpu_fence_wait_ms=0,ring_reset_ms=0;
+    bool gpu_timestamp_enabled=false;
+    bytes gpu_timestamp_samples=0;
+    double gpu_copy_sum_ms=0,gpu_copy_max_ms=0,gpu_first_copy_ms=0;
+    double gpu_submit_to_retire_sum_ms=0,gpu_submit_to_retire_max_ms=0;
     explicit gpu_ingress_result(address a):file_ingress_result{std::move(a)}{}
 };
 class vulkan_host_ingress {
@@ -29,6 +33,9 @@ class vulkan_host_ingress {
     VkBuffer buffer_=VK_NULL_HANDLE;
     VkDeviceMemory memory_=VK_NULL_HANDLE;
     VkCommandPool pool_=VK_NULL_HANDLE;
+    VkQueryPool timestamps_=VK_NULL_HANDLE;
+    uint32_t timestamp_bits_=0;
+    double timestamp_period_=0;
     void* raw_=nullptr;
     unsigned char* host_=nullptr;
     bytes capacity_,imported_=0,committed_=0,buffer_base_=0;
@@ -50,6 +57,7 @@ class vulkan_host_ingress {
         HANDLE event=nullptr,file=INVALID_HANDLE_VALUE;
         OVERLAPPED ov{};
         std::size_t piece_index=0;
+        clock::time_point submitted{};
         slot_state state=slot_state::free;
     };
     std::array<rolling_slot,wds_nvme::max_depth> rolling_slots_{};
@@ -64,6 +72,7 @@ class vulkan_host_ingress {
         if(device_&&(waves_[0].busy||waves_[1].busy))(void)vkDeviceWaitIdle(device_);
         for(auto& w:waves_)if(w.fence)vkDestroyFence(device_,w.fence,nullptr);
         for(auto& s:rolling_slots_){if(s.gpu.fence)vkDestroyFence(device_,s.gpu.fence,nullptr);if(s.event)CloseHandle(s.event);}
+        if(timestamps_)vkDestroyQueryPool(device_,timestamps_,nullptr);
         if(pool_)vkDestroyCommandPool(device_,pool_,nullptr);
         if(mapped_)vkUnmapMemory(device_,memory_);
         if(buffer_)vkDestroyBuffer(device_,buffer_,nullptr);
@@ -167,6 +176,7 @@ class vulkan_host_ingress {
     enum class pass {combined,storage_only,gpu_only,gpu_fill};
     void rolling_read(HANDLE normal,HANDLE raw,const std::vector<piece>& pieces,gpu_ingress_result& r,pass mode=pass::combined){
         const auto depth=lanes_*2;
+        r.gpu_timestamp_enabled=timestamps_!=VK_NULL_HANDLE;
         std::size_t next=0,reading=0,copying=0;
         const char* policy=std::getenv("WDS_NVME_STRIPED_SCHEDULE");
         size_t lane_count=0;
@@ -197,6 +207,10 @@ class vulkan_host_ingress {
             vk_check(vkResetCommandBuffer(s.gpu.cmd,0));
             VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(s.gpu.cmd,&begin));
+            if(timestamps_){
+                vkCmdResetQueryPool(s.gpu.cmd,timestamps_,uint32_t(2*j),2);
+                vkCmdWriteTimestamp(s.gpu.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamps_,uint32_t(2*j));
+            }
             VkBufferMemoryBarrier barriers[2]{};
             for(auto& z:barriers){z.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;z.srcQueueFamilyIndex=z.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;}
             barriers[0].srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;barriers[0].dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
@@ -219,8 +233,10 @@ class vulkan_host_ingress {
             done.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;done.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_HOST_READ_BIT;
             done.buffer=p.dest;done.offset=p.dest_offset;done.size=p.length;
             vkCmdPipelineBarrier(s.gpu.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&done,0,nullptr);
+            if(timestamps_)vkCmdWriteTimestamp(s.gpu.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamps_,uint32_t(2*j+1));
             vk_check(vkEndCommandBuffer(s.gpu.cmd));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount=1;si.pCommandBuffers=&s.gpu.cmd;
+            s.submitted=clock::now();
             if(submit_hook_)submit_hook_(s.gpu.cmd,s.gpu.fence);
             else vk_check(vkQueueSubmit(queue_,1,&si,s.gpu.fence));
             s.state=slot_state::copying;++copying;++r.gpu_submissions;
@@ -255,6 +271,21 @@ class vulkan_host_ingress {
                     if(s.state==slot_state::copying){
                         const auto status=vkGetFenceStatus(device_,s.gpu.fence);
                         if(status==VK_SUCCESS){
+                            if(timestamps_){
+                                uint64_t q[2]{};
+                                // Fence is already signaled. Never wait for profiling.
+                                const auto query=vkGetQueryPoolResults(device_,timestamps_,uint32_t(2*j),2,sizeof(q),q,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);
+                                if(query==VK_SUCCESS){
+                                    const uint64_t mask=timestamp_bits_==64?UINT64_MAX:((uint64_t(1)<<timestamp_bits_)-1);
+                                    const double duration=double((q[1]-q[0])&mask)*timestamp_period_/1e6;
+                                    if(!r.gpu_timestamp_samples)r.gpu_first_copy_ms=duration;
+                                    ++r.gpu_timestamp_samples;r.gpu_copy_sum_ms+=duration;
+                                    r.gpu_copy_max_ms=std::max(r.gpu_copy_max_ms,duration);
+                                }else if(query!=VK_NOT_READY)vk_check(query);
+                                const double age=ms(s.submitted);
+                                r.gpu_submit_to_retire_sum_ms+=age;
+                                r.gpu_submit_to_retire_max_ms=std::max(r.gpu_submit_to_retire_max_ms,age);
+                            }
                             r.gpu_bytes+=pieces[s.piece_index].length;
                             s.state=slot_state::free;--copying;progress=true;
                         }else if(status!=VK_NOT_READY)vk_check(status);
@@ -318,6 +349,20 @@ class vulkan_host_ingress {
         VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;pi.queueFamilyIndex=family;pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         vk_check(vkCreateCommandPool(device_,&pi,nullptr,&pool_));
         const auto count=rolling_?lanes_*2:2;
+        const char* profile=std::getenv("WDS_NVME_GPU_TIMESTAMPS");
+        if(rolling_&&profile&&!std::strcmp(profile,"1")){
+            uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(physical_,&n,nullptr);
+            std::vector<VkQueueFamilyProperties> q(n);
+            vkGetPhysicalDeviceQueueFamilyProperties(physical_,&n,q.data());
+            if(family<n&&q[family].timestampValidBits&&q[family].timestampValidBits<=64){
+                timestamp_bits_=q[family].timestampValidBits;
+                VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical_,&props);
+                timestamp_period_=props.limits.timestampPeriod;
+                VkQueryPoolCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=uint32_t(2*count);
+                vk_check(vkCreateQueryPool(device_,&qi,nullptr,&timestamps_));
+            }
+        }
         VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=static_cast<uint32_t>(count);
         std::array<VkCommandBuffer,wds_nvme::max_depth> cmds{};vk_check(vkAllocateCommandBuffers(device_,&ca,cmds.data()));
         for(size_t j=0;j<count;++j){

@@ -173,3 +173,22 @@ default. Per-lane peak pending and completed bytes are logged to stderr.
 This assumes the caller's destination extents are disjoint, as in the
 existing striped publication paths. No extra storage reads, readback,
 or prewarm. Hardware qualification pending.
+
+### First-use GPU destination experiment
+
+For the standalone native striped benchmark set WDS_NVME_GPU_DESTINATION=local
+to allocate non-host-visible, device-local buffers without mapping them.
+Default remains the original mapped device-local allocation. This is a
+benchmark A/B, not a change to the production llama allocator, which already
+has a separate local-memory route. Native-only buffers reject CPU reads and
+writes; fixture readback continues using the original mapped provider.
+
+WDS_NVME_GPU_TIMESTAMPS=1 adds per-slot GPU timestamps if the selected
+queue family supports them. Query results are collected only after the
+existing retirement fence signals, without an extra wait. Sum of timestamp
+intervals and submit-to-retirement ages are not exclusive GPU busy time;
+they may overlap and include scheduling delays. The first-retired copy
+is not necessarily the first submitted copy. Zero samples means timing
+unavailable. Use the same map/slots/chunk for both destination modes and
+separate processes, compare actual first transfers including allocation
+and ring setup. No synthetic prewarm or weight readback.

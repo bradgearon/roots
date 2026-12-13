@@ -23,7 +23,7 @@ class vulkan_allocation final : public allocation {
         if(memory_) vkFreeMemory(device_,memory_,nullptr);
     }
 public:
-    vulkan_allocation(VkPhysicalDevice physical,VkDevice device,bytes n,std::shared_ptr<vulkan_readback_context> readback={})
+    vulkan_allocation(VkPhysicalDevice physical,VkDevice device,bytes n,std::shared_ptr<vulkan_readback_context> readback={},bool unmapped_local=false)
         :device_(device),size_(n),readback_(std::move(readback)) {
         host_size(n);
         if(!physical || !device || !n || (readback_&&readback_->device()!=device)) throw std::invalid_argument("invalid Vulkan allocation");
@@ -36,13 +36,20 @@ public:
             VkPhysicalDeviceMemoryProperties props{};vkGetPhysicalDeviceMemoryProperties(physical,&props);
             const auto flags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             uint32_t type=props.memoryTypeCount;
-            for(uint32_t i=0;i<props.memoryTypeCount;++i)
-                if((req.memoryTypeBits&(uint32_t(1)<<i)) && (props.memoryTypes[i].propertyFlags&flags)==flags) {type=i;break;}
-            if(type==props.memoryTypeCount) throw std::runtime_error("no coherent host-visible device-local Vulkan memory");
+            for(uint32_t i=0;i<props.memoryTypeCount;++i) {
+                if(!(req.memoryTypeBits&(uint32_t(1)<<i)))continue;
+                const auto f=props.memoryTypes[i].propertyFlags;
+                if(unmapped_local) {
+                    if((f&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)&&!(f&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)&&
+                       (props.memoryHeaps[props.memoryTypes[i].heapIndex].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)){type=i;break;}
+                } else if((f&flags)==flags){type=i;break;}
+            }
+            if(type==props.memoryTypeCount) throw std::runtime_error(unmapped_local?
+                "no non-host-visible device-local Vulkan memory":"no coherent host-visible device-local Vulkan memory");
             VkMemoryAllocateInfo a{};a.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;a.allocationSize=req.size;a.memoryTypeIndex=type;
             vk_check(vkAllocateMemory(device_,&a,nullptr,&memory_));
             vk_check(vkBindBufferMemory(device_,buffer_,memory_,0));
-            vk_check(vkMapMemory(device_,memory_,0,n,0,&mapping_));
+            if(!unmapped_local)vk_check(vkMapMemory(device_,memory_,0,n,0,&mapping_));
         } catch(...) {cleanup();throw;}
     }
     vulkan_allocation(const vulkan_allocation&)=delete;
@@ -50,7 +57,7 @@ public:
     ~vulkan_allocation() override {cleanup();}
     VkBuffer buffer() const noexcept {return buffer_;}
     VkDevice device() const noexcept {return device_;}
-    void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return static_cast<unsigned char*>(mapping_)+host_size(o);}
+    void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return mapping_?static_cast<unsigned char*>(mapping_)+host_size(o):nullptr;}
     void finish_mapped_write() noexcept override {
 #if defined(_M_X64) || defined(__x86_64__)
         _mm_sfence();
@@ -58,6 +65,7 @@ public:
     }
     void read(bytes o,void* p,std::size_t n) override {
         check_range(size_,o,n);if(!n)return;
+        if(!mapping_)throw std::runtime_error("native-only Vulkan allocation does not support host reads");
         auto* out=static_cast<unsigned char*>(p);
         const auto* mapped=static_cast<const unsigned char*>(mapping_);
         if(!readback_){std::memcpy(out,mapped+host_size(o),n);return;}
@@ -72,7 +80,8 @@ public:
         if(tail)std::memcpy(out+head+middle,mapped+host_size(o)+head+middle,tail);
     }
     void write(bytes o,const void* p,std::size_t n) override {
-        check_range(size_,o,n);if(n)std::memcpy(static_cast<unsigned char*>(mapping_)+host_size(o),p,n);
+        check_range(size_,o,n);if(n&&!mapping_)throw std::runtime_error("native-only Vulkan allocation does not support host writes");
+        if(n)std::memcpy(static_cast<unsigned char*>(mapping_)+host_size(o),p,n);
 #if defined(_M_X64) || defined(__x86_64__)
         _mm_sfence();
 #endif
@@ -82,11 +91,12 @@ class vulkan_provider final : public provider {
     VkPhysicalDevice physical_;
     VkDevice device_;
     std::shared_ptr<vulkan_readback_context> readback_;
+    bool unmapped_local_;
 public:
-    vulkan_provider(VkPhysicalDevice physical,VkDevice device,std::shared_ptr<vulkan_readback_context> readback={}):physical_(physical),device_(device),readback_(std::move(readback)) {
+    vulkan_provider(VkPhysicalDevice physical,VkDevice device,std::shared_ptr<vulkan_readback_context> readback={},bool unmapped_local=false):physical_(physical),device_(device),readback_(std::move(readback)),unmapped_local_(unmapped_local) {
         if(!physical || !device || (readback_&&readback_->device()!=device)) throw std::invalid_argument("invalid Vulkan device");
     }
     address_space space() const noexcept override {return address_space::device_memory;}
-    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<vulkan_allocation>(physical_,device_,n,readback_);}
+    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<vulkan_allocation>(physical_,device_,n,readback_,unmapped_local_);}
 };
 }
