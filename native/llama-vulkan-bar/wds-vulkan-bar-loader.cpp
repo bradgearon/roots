@@ -428,15 +428,18 @@ struct raw_tensor_observer {
     size_t layer_pending_at_submit=0;
     std::shared_future<early_embedding_result> layer_task;
     std::vector<roots_chain_stage> chain;
-    // One optional GPU stage. Executed on the ingress owner thread, not an
-    // async worker blocked by the ingress-wide recursive device mutex.
-    wds_early_chain_spec gpu_stage;
-    ggml_backend_dev_t gpu_device=nullptr;
-    std::vector<size_t> gpu_pending;
-    early_embedding_result gpu_result;
-    bool gpu_attempted=false;
-    size_t gpu_pending_at_submit=0;
-    double gpu_dispatch_ms=0,gpu_finish_ms=0;
+    // Run GPU stages on the ingress owner thread while the recursive
+    // device mutex is held. Never dispatch a worker that waits on that lock.
+    struct gpu_stage_state {
+        wds_early_chain_spec spec;
+        ggml_backend_dev_t device=nullptr;
+        std::vector<size_t> pending;
+        early_embedding_result result;
+        bool attempted=false;
+        size_t pending_at_submit=0;
+        double dispatch_ms=0,finish_ms=0;
+    };
+    std::vector<gpu_stage_state> gpu_chain;
     explicit raw_tensor_observer(size_t n):dependencies(n){}
     static bool publish(void* opaque,size_t id) noexcept {
         try {
@@ -504,25 +507,41 @@ struct raw_tensor_observer {
                 }
                 previous=stage.task;
             }
-            self.gpu_pending.erase(std::remove(self.gpu_pending.begin(),self.gpu_pending.end(),id),self.gpu_pending.end());
-            // Do not wait for CPU futures in the storage callback. Only
-            // dispatch if all preceding work is complete and I/O remains.
-            if(self.gpu_device&&!self.gpu_attempted&&self.gpu_pending.empty()&&
-               previous.valid()&&previous.wait_for(std::chrono::seconds(0))==std::future_status::ready&&
+            for(auto& stage:self.gpu_chain)
+                stage.pending.erase(std::remove(stage.pending.begin(),stage.pending.end(),id),stage.pending.end());
+            // A stage may use only its fully acquired weights and the
+            // immediately preceding completed activation. Do not wait for
+            // CPU work, and never jump a failed or unready stage.
+            if(!self.gpu_chain.empty()&&previous.valid()&&
+               previous.wait_for(std::chrono::seconds(0))==std::future_status::ready&&
                self.dependencies.ranges_pending()>0){
-                self.gpu_attempted=true;
-                self.gpu_pending_at_submit=self.dependencies.ranges_pending();
                 const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-self.started).count();};
-                self.gpu_dispatch_ms=now();
-                try{
-                    const auto& x=previous.get().values;
-                    const auto n=self.embedding_tokens.size();
-                    const auto q=roots_compute_qkv(self.gpu_stage.qkv,self.gpu_stage.layer.eps,x,n,self.started,self.gpu_device);
-                    self.gpu_result=roots_compute_layer(self.gpu_stage.layer,x,q.values,n,self.started,false,self.gpu_device);
-                    self.gpu_result.start_ms=q.start_ms;
-                    self.gpu_finish_ms=now();
-                }catch(const std::exception& e){
-                    std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=%s\n",self.chain.size()+1,e.what());
+                for(size_t i=0;i<self.gpu_chain.size();++i){
+                    auto& stage=self.gpu_chain[i];
+                    if(stage.attempted){
+                        if(stage.result.values.empty())break;
+                        continue;
+                    }
+                    if(!stage.pending.empty()||!self.dependencies.ranges_pending())break;
+                    stage.attempted=true;
+                    stage.pending_at_submit=self.dependencies.ranges_pending();
+                    stage.dispatch_ms=now();
+                    try{
+                        const auto& x=i?self.gpu_chain[i-1].result.values:previous.get().values;
+                        const auto n=self.embedding_tokens.size();
+                        const auto q=roots_compute_qkv(stage.spec.qkv,stage.spec.layer.eps,x,n,self.started,stage.device);
+                        stage.result=roots_compute_layer(stage.spec.layer,x,q.values,n,self.started,false,stage.device);
+                        stage.result.start_ms=q.start_ms;
+                        stage.finish_ms=now();
+                    }catch(const std::exception& ex){
+                        stage.result={};
+                        std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=%s\n",self.chain.size()+1+i,ex.what());
+                        break;
+                    }catch(...){
+                        stage.result={};
+                        std::fprintf(stderr,"roots early GPU layer failure: layer=%zu reason=unknown\n",self.chain.size()+1+i);
+                        break;
+                    }
                 }
             }
             return true;
@@ -1447,12 +1466,16 @@ struct wds_vulkan_bar_loader::impl {
                                 observer.chain.size()+1,observer.embedding_tokens.size());
                         }
                         if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&!observer.layer.weights.empty()){
-                            const size_t next=observer.chain.size();
-                            if(next<scope->early_chain.size()){
+                            const size_t first=observer.chain.size();
+                            const bool chain_gpu=enabled("WDS_NVME_EARLY_GPU_CHAIN");
+                            ggml_backend_dev_t chain_device=nullptr;
+                            for(size_t next=first;next<scope->early_chain.size();++next){
+                                if(next!=first&&!chain_gpu)break;
                                 const auto& spec=scope->early_chain[next];
+                                raw_tensor_observer::gpu_stage_state stage;
+                                stage.spec=spec;
                                 auto weights=spec.qkv;
                                 weights.insert(weights.end(),spec.layer.weights.begin(),spec.layer.weights.end());
-                                ggml_backend_dev_t device=nullptr;
                                 bool eligible=true;
                                 for(auto* w:weights){
                                     const auto it=gpu_dependencies.find(w);
@@ -1462,23 +1485,25 @@ struct wds_vulkan_bar_loader::impl {
                                             next+1,w?ggml_get_name(w):"null");
                                         eligible=false;break;
                                     }
-                                    auto* d=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
-                                    if(!d||ggml_backend_dev_type(d)!=GGML_BACKEND_DEVICE_TYPE_GPU||(device&&device!=d)){
+                                    auto* dev=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+                                    if(!dev||ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_GPU||
+                                       (stage.device&&stage.device!=dev)||(chain_device&&chain_device!=dev)){
                                         std::fprintf(stderr,"roots early GPU layer rejected: layer=%zu reason=device_mismatch\n",next+1);
                                         eligible=false;break;
                                     }
-                                    device=d;
-                                    observer.gpu_pending.insert(observer.gpu_pending.end(),it->second.begin(),it->second.end());
+                                    stage.device=dev;
+                                    stage.pending.insert(stage.pending.end(),it->second.begin(),it->second.end());
                                 }
-                                if(eligible&&device){
-                                    observer.gpu_stage=spec;
-                                    observer.gpu_device=device;
-                                    std::sort(observer.gpu_pending.begin(),observer.gpu_pending.end());
-                                    observer.gpu_pending.erase(std::unique(observer.gpu_pending.begin(),observer.gpu_pending.end()),observer.gpu_pending.end());
-                                    std::fprintf(stderr,"roots early GPU layer admission: layer=%zu ranges=%zu backend=%s\n",
-                                        next+1,observer.gpu_pending.size(),ggml_backend_dev_name(device));
-                                }
+                                if(!eligible||!stage.device)break;
+                                chain_device=stage.device;
+                                std::sort(stage.pending.begin(),stage.pending.end());
+                                stage.pending.erase(std::unique(stage.pending.begin(),stage.pending.end()),stage.pending.end());
+                                std::fprintf(stderr,"roots early GPU layer admission: layer=%zu ranges=%zu backend=%s\n",
+                                    next+1,stage.pending.size(),ggml_backend_dev_name(stage.device));
+                                observer.gpu_chain.push_back(std::move(stage));
                             }
+                            std::fprintf(stderr,"roots early GPU chain admitted: first=%zu layers=%zu\n",
+                                first+1,observer.gpu_chain.size());
                         }
                         observer.started=std::chrono::steady_clock::now();
                         status=observed(source.h,alignment,merged.data(),merged.size(),config.chunk,config.depth,config.budget,&got,
@@ -1587,16 +1612,26 @@ struct wds_vulkan_bar_loader::impl {
                             std::fprintf(stderr,"roots early chain retained: layers=%zu\n",
                                 scope->early_layer_rows.empty()?size_t(0):scope->early_chain_rows.size()+1);
                         }
-                        if(observer.gpu_device){
-                            const size_t il=observer.chain.size()+1;
-                            const bool retired=status==1&&observer.gpu_attempted&&!observer.gpu_result.values.empty()&&
-                                observer.gpu_pending_at_submit>0&&observer.gpu_finish_ms<=ingress_end;
-                            std::fprintf(stderr,"roots early GPU layer graph: layer=%zu tokens=%zu elements=%zu pending_at_submit=%zu dispatch_ms=%.3f start_ms=%.3f end_ms=%.3f finish_ms=%.3f ingress_end_ms=%.3f retired=%d\n",
-                                il,observer.embedding_tokens.size(),observer.gpu_result.values.size(),observer.gpu_pending_at_submit,
-                                observer.gpu_dispatch_ms,observer.gpu_result.start_ms,observer.gpu_result.end_ms,observer.gpu_finish_ms,ingress_end,int(retired));
-                            // Only publish for diagnostic comparison, never for reuse.
-                            if(retired&&!scope->early_layer_rows.empty()&&scope->early_chain_rows.size()==observer.chain.size())
-                                scope->early_chain_rows.push_back(std::move(observer.gpu_result.values));
+                        if(!observer.gpu_chain.empty()){
+                            bool prefix_ok=status==1&&!scope->early_layer_rows.empty()&&
+                                scope->early_chain_rows.size()==observer.chain.size();
+                            size_t retained=0;
+                            for(size_t i=0;i<observer.gpu_chain.size();++i){
+                                auto& stage=observer.gpu_chain[i];
+                                const size_t il=observer.chain.size()+1+i;
+                                const bool retired=status==1&&stage.attempted&&!stage.result.values.empty()&&
+                                    stage.pending_at_submit>0&&stage.finish_ms<=ingress_end;
+                                std::fprintf(stderr,"roots early GPU layer graph: layer=%zu tokens=%zu elements=%zu pending_at_submit=%zu dispatch_ms=%.3f start_ms=%.3f end_ms=%.3f finish_ms=%.3f ingress_end_ms=%.3f retired=%d\n",
+                                    il,observer.embedding_tokens.size(),stage.result.values.size(),stage.pending_at_submit,
+                                    stage.dispatch_ms,stage.result.start_ms,stage.result.end_ms,stage.finish_ms,ingress_end,int(retired));
+                                prefix_ok=prefix_ok&&retired;
+                                if(prefix_ok){
+                                    // Diagnostic only. Do not publish GPU K/V for reuse.
+                                    scope->early_chain_rows.push_back(std::move(stage.result.values));
+                                    ++retained;
+                                }
+                            }
+                            std::fprintf(stderr,"roots early GPU chain retained: layers=%zu\n",retained);
                         }
                         if(status==1){
                             const auto& d=observer.dependencies;

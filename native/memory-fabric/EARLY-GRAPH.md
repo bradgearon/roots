@@ -298,3 +298,19 @@ dispatch/compute/finish timestamps and compare the retained GPU boundary
 against the normal live graph. No GPU activation reuse. Unsupported ops,
 mixed placement, missing dependencies or insufficient device memory must
 fall back to ordinary inference; exact live equality is required to qualify.
+
+## Contiguous Vulkan suffix probe
+
+Layer 10 qualified on Vulkan0 for the 27-token Devstral smoke request:
+138240/138240 exact, zero error, dispatch 1496.284 ms with 36 ranges
+pending, completion 1543.717 ms, ingress completion 2542.037 ms.
+`--early-gpu-chain` extends the same diagnostic to a contiguous sequence
+of fully acquired same-device layers. Stop at an unsupported layer,
+missing or tail-blocked weight, device change, failure, or the final
+storage publication. Each stage uses the preceding activation and
+retains results only for live comparison. Existing single-layer flag
+continues to limit the probe to one GPU layer. Report admitted, retired,
+and exactly matching contiguous GPU layer counts separately. This still
+runs synchronously on the ingress callback thread and still uses small
+activation readbacks; it is not proof of independent queue overlap or
+end-to-end latency reduction. No GPU reuse or relaxed tolerances.
