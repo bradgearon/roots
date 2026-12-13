@@ -69,3 +69,21 @@ A two-layer 256 -> 768 -> 64 synthetic network tests independent integer
 parity, mixed lane modes, biased ReLU, invalid conversions and tail cases.
 This is a synchronous typed API, not yet generic graph IR/AOT, fully fused
 matvec/repack, arbitrary nonlinear inference or a real model benchmark.
+
+## Fused tile output (MATVEC.PACKED)
+
+The alternative `device_tensor::matvec_packed` path performs row dot
+products, exact regrid, bias/ReLU, min/max, GCD and output packing within
+a CTA owning one 256-value output codec block. Int64 accumulators remain
+in registers; a bounded 1 KiB shared int32 tile is used for analysis.
+The kernel writes provisional packed slots (at most 256 bytes per tile)
+and descriptors; a scan and compaction allocate the exact-size resident
+payload. Only 12 metadata bytes return to the host before publication.
+No global dense output accumulator or FP32 tensor is allocated. This still
+uses temporary packed slots, scan buffers and synchronous retirement.
+The alternative split path is retained: fewer CTAs in fused execution
+can reduce GPU utilization, so fusion is not assumed to be faster.
+Qualification compares both paths, including every packed descriptor and
+lane against an independent CPU oracle on a 4099x1024 nonconstant
+dyadic fixture with a partial tail block. Explicit diagnostic readback
+is outside timed execution. This is not yet a generic scheduler lowering.

@@ -49,6 +49,91 @@ static __global__ void matrix(const descriptor* ad,const word* ap,metadata ma,
         integer total=0;for(word i=0;i<warps;++i)total+=shared[i];out[r]=total;
     }
 }
+// One CTA owns one output codec block. Each warp computes complete rows,
+// converts their int64 accumulator in registers, and publishes only a
+// bounded shared int32 tile. No global dense accumulator is allocated.
+inline constexpr word fused_threads=256,fused_warps=fused_threads/32,slot_words=block_words/4;
+static_assert(block_words==fused_threads);
+static __global__ void matrix_pack_tiles(const descriptor* ad,const word* ap,metadata ma,
+        const descriptor* xd,const word* xp,metadata mx,word rows,word k,word nb,
+        int delta,repack_op op,descriptor* desc,word* sizes,word* provisional,
+        repack_kernels::summary* stats){
+    const word tile=blockIdx.x,first=tile*block_words,t=threadIdx.x;
+    const word len=rows-first<block_words?rows-first:block_words;
+    const word w=t/32,lane=t%32;
+    __shared__ std::int32_t values[block_words];
+    __shared__ int mins[fused_warps],maxs[fused_warps];
+    __shared__ word gcds[fused_warps],bad;
+    __shared__ int base;
+    __shared__ word stride,bits,used;
+    if(!t)bad=0;
+    __syncthreads();
+    for(word j=w;j<len;j+=fused_warps){
+        integer sum=0;
+        for(word b=0;b<nb;++b){
+            const word remain=k-b*block_words,n=remain<block_words?remain:block_words;
+            sum+=warp_dot(ad,ap,(first+j)*nb+b,ma,xd,xp,b,mx,n);
+        }
+        if(!lane){
+            std::int32_t v=0;
+            if(!regrid(sum,delta,op.bias,op.relu,v))atomicOr(&bad,1u);
+            values[j]=v;
+        }
+    }
+    __syncthreads();
+    const int v=t<len?values[t]:0;
+    int lo=t<len?v:int(grid_limit),hi=t<len?v:-int(grid_limit);
+    for(int j=16;j;j/=2){
+        const int l=__shfl_down_sync(0xffffffffu,lo,j),h=__shfl_down_sync(0xffffffffu,hi,j);
+        lo=l<lo?l:lo;hi=h>hi?h:hi;
+    }
+    if(!lane){mins[w]=lo;maxs[w]=hi;}
+    __syncthreads();
+    if(!t){
+        lo=mins[0];hi=maxs[0];
+        for(word i=1;i<fused_warps;++i){lo=mins[i]<lo?mins[i]:lo;hi=maxs[i]>hi?maxs[i]:hi;}
+        base=lo;const u64 envelope=u64(lo<0?-integer(lo):integer(lo))+u64(integer(hi)-lo);
+        if(envelope>u64(grid_limit))bad|=2u;
+        if(!bad)atomicMax(&stats->bound,word(envelope));
+    }
+    __syncthreads();
+    // Use unsigned differences (their maximum is below UINT32_MAX).
+    word g=t<len?word(integer(v)-base):0;
+    for(int j=16;j;j/=2)g=gcd_word(g,__shfl_down_sync(0xffffffffu,g,j));
+    if(!lane)gcds[w]=g;
+    __syncthreads();
+    if(!t){
+        g=0;hi=maxs[0];
+        for(word i=0;i<fused_warps;++i){g=gcd_word(g,gcds[i]);hi=maxs[i]>hi?maxs[i]:hi;}
+        stride=g;
+        const word high=g?word(integer(hi)-base)/g:0;
+        if(high>255)bad|=2u;
+        bits=bad?0:high==0?0:high<=15?4:8;
+        used=(len*bits+31)/32;
+        desc[tile]={base,stride,0,bits};
+        sizes[tile]=used;
+        if(bad)atomicOr(&stats->invalid,bad);
+    }
+    __syncthreads();
+    if(t<used){
+        const word per=32/bits;
+        word payload=0;
+        for(word j=0;j<per&&t*per+j<len;++j)
+            payload|=word((integer(values[t*per+j])-base)/stride)<<(j*bits);
+        provisional[tile*slot_words+t]=payload;
+    }
+}
+// Compact only packed slots, not full accumulator values. Constant blocks
+// copy zero bytes. Each tile updates its own descriptor offset.
+static __global__ void compact_tiles(descriptor* desc,const word* sizes,const word* offsets,
+                                    const word* provisional,word* out,word nb){
+    const word b=blockIdx.x*warps+threadIdx.x/32,lane=threadIdx.x%32;
+    if(b>=nb)return;
+    const word offset=offsets[b],size=sizes[b];
+    if(!lane)desc[b].offset=offset;
+    for(word i=lane;i<size;i+=32)out[offset+i]=provisional[b*slot_words+i];
+}
+
 }
 struct device_result {
     gpu::buffer<integer> grid;word count;int exponent;int device=-1;bool exact=false;
@@ -127,5 +212,64 @@ public:
         }catch(...){gpu::retire_on_error(stream);throw;}
         return out;
     }
+    // Fused exact MATVEC -> grid shift -> bias/ReLU -> pack. The output
+    // tile is shared memory only; global provisional storage is bounded
+    // by one packed byte per row rounded to a codec block. No int64
+    // accumulator array or dense float intermediate crosses kernel boundaries.
+    device_tensor matvec_packed(word rows,word k,const device_tensor& x,repack_op op,cudaStream_t stream)const{
+        current();x.current();matrix_geometry(n_,rows,k,x.n_);
+        if(state_.error_bound()!=0||x.state_.error_bound()!=0)
+            throw std::invalid_argument("RAC1 exact fused provenance");
+        const auto ma=state_.get(),mx=x.state_.get();
+        dot_bound(ma,mx,k);const int exponent=ma.exponent+mx.exponent;
+        validate_repack(exponent,op);
+        const word nb=blocks(rows);
+        gpu::buffer<descriptor> desc(nb);
+        gpu::buffer<word> sizes(nb+1),offset(nb+1),provisional(size_t(nb)*kernels::slot_words),payload;
+        gpu::buffer<repack_kernels::summary> info(1);
+        gpu::buffer<unsigned char> scratch;
+        repack_kernels::summary summary{};word data_words=0;
+        try{
+            gpu::check(cudaMemsetAsync(info.get(),0,sizeof(summary),stream),"RAC1 fused status");
+            kernels::matrix_pack_tiles<<<nb,kernels::fused_threads,0,stream>>>(desc_.get(),data_.get(),ma,x.desc_.get(),x.data_.get(),mx,rows,k,blocks(k),exponent-op.exponent,op,desc.get(),sizes.get(),provisional.get(),info.get());
+            gpu::check(cudaGetLastError(),"RAC1 fused tile matvec");
+            gpu::check(cudaMemsetAsync(sizes.get()+nb,0,sizeof(word),stream),"RAC1 fused scan sentinel");
+            size_t temp=0;
+            gpu::check(cub::DeviceScan::ExclusiveSum(nullptr,temp,sizes.get(),offset.get(),int(nb+1),stream),"RAC1 fused scan size");
+            scratch=gpu::buffer<unsigned char>(temp);
+            gpu::check(cub::DeviceScan::ExclusiveSum(scratch.get(),temp,sizes.get(),offset.get(),int(nb+1),stream),"RAC1 fused scan");
+            gpu::check(cudaMemcpyAsync(&summary,info.get(),sizeof(summary),cudaMemcpyDeviceToHost,stream),"RAC1 fused read status");
+            gpu::check(cudaMemcpyAsync(&data_words,offset.get()+nb,sizeof(word),cudaMemcpyDeviceToHost,stream),"RAC1 fused read size");
+            gpu::check(cudaStreamSynchronize(stream),"RAC1 fused analyze retired");
+            if(summary.invalid)throw std::invalid_argument("RAC1 fused exact output rejected");
+            if(summary.bound>u64(grid_limit)||data_words>(rows+3)/4)throw std::runtime_error("RAC1 fused metadata invalid");
+            payload=gpu::buffer<word>(data_words);
+            kernels::compact_tiles<<<(nb+kernels::warps-1)/kernels::warps,kernels::threads,0,stream>>>(desc.get(),sizes.get(),offset.get(),provisional.get(),payload.get(),nb);
+            gpu::check(cudaGetLastError(),"RAC1 fused compact");
+            gpu::check(cudaStreamSynchronize(stream),"RAC1 fused compact retired");
+        }catch(...){gpu::retire_on_error(stream);throw;}
+        return device_tensor(rows,device_,repacked_device{std::move(desc),std::move(payload),data_words,state(summary.bound,op.exponent)});
+    }
+    // Explicit diagnostic readback, never used in the timed graph. Compares
+    // every encoded descriptor and payload word against the CPU oracle.
+    bool matches_encoding(const image& ref,cudaStream_t stream)const{
+        current();
+        const auto a=state_.get(),b=ref.transform().get();
+        if(n_!=ref.count()||bytes_!=ref.resident_bytes()||a.gain!=b.gain||a.bias!=b.bias||
+           a.bound!=b.bound||a.exponent!=b.exponent||state_.error_bound()!=ref.transform().error_bound())return false;
+        std::vector<descriptor> d(ref.descriptors().size());
+        std::vector<word> p(ref.payload().size());
+        try{
+            gpu::check(cudaMemcpyAsync(d.data(),desc_.get(),d.size()*sizeof(descriptor),cudaMemcpyDeviceToHost,stream),"RAC1 diagnostic descriptor read");
+            if(!p.empty())gpu::check(cudaMemcpyAsync(p.data(),data_.get(),p.size()*sizeof(word),cudaMemcpyDeviceToHost,stream),"RAC1 diagnostic lane read");
+            gpu::check(cudaStreamSynchronize(stream),"RAC1 diagnostic retired");
+        }catch(...){gpu::retire_on_error(stream);throw;}
+        for(size_t i=0;i<d.size();++i){
+            const auto x=d[i],y=ref.descriptors()[i];
+            if(x.base!=y.base||x.stride!=y.stride||x.offset!=y.offset||x.bits!=y.bits)return false;
+        }
+        return p==ref.payload();
+    }
+
 };
 }

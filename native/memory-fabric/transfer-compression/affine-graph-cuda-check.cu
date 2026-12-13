@@ -26,7 +26,7 @@ int main()try{
     auto a=f::first_matrix(),x=f::activation(),b=f::second_matrix();
     const auto oracle=repack_exact(matvec(a,f::hidden,f::input,x),f::activation_op);
     device_tensor da(a,stream),dx(x,stream),db(b,stream);
-    std::vector<double> times;
+    std::vector<double> times,fused_times;
     u64 hidden_bytes=0;
     for(int iteration=0;iteration<10;++iteration){
         auto start=std::chrono::steady_clock::now();
@@ -64,6 +64,67 @@ int main()try{
     auto sum=packed.dot(ones,stream);require(sum.exponent==-3&&download(sum,stream)[0]==6,"tail exact graph");
     auto wide=make_fixture_result({0,1,256},0);
     reject([&]{(void)device_tensor::repack_exact(wide,{0,0,false},stream);});
+    // Measure the fused graph after warming, excluding diagnostic readback.
+    for(int iteration=0;iteration<10;++iteration){
+        auto start=std::chrono::steady_clock::now();
+        auto h=da.matvec_packed(f::hidden,f::input,dx,f::activation_op,stream);
+        auto out=db.matvec(f::output,f::hidden,h,stream);
+        if(iteration)fused_times.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        auto got=download(out,stream);
+        require(out.exponent==-9&&h.resident_bytes()==oracle.resident_bytes(),"fused graph extent");
+        for(word r=0;r<f::output;++r)require(got[r]==f::expected(r),"fused graph parity");
+        if(!iteration)require(h.matches_encoding(oracle,stream),"fused graph exact encoding");
+    }
+    reject([&]{(void)da.matvec_packed(f::hidden,f::input,dx,{-3,0,false},stream);});
+    require(da.matvec_packed(f::hidden,f::input,dx,f::activation_op,stream).matches_encoding(oracle,stream),"fused rejection preserves inputs");
+    std::sort(fused_times.begin(),fused_times.end());
+    // Larger nonconstant fixture: 4099 rows (tail tile), 1024 columns.
+    // Every row varies by [-3,-1,1,3], whose sum is exactly zero.
+    // The activation sums to one so the independently known result is base.
+    constexpr word large_rows=4099,large_k=1024;
+    std::vector<std::int32_t> large_w(size_t(large_rows)*large_k),large_out(large_rows);
+    for(word r=0;r<large_rows;++r){
+        const word block=r/256,j=r%256;
+        const int b=block%3==0?-2:block%3==1?int(j%16)-7:int(j%256)-120;
+        for(word c=0;c<large_k;++c)large_w[size_t(r)*large_k+c]=b+2*int(c%4)-3;
+        large_out[r]=std::max(0,b+1);
+    }
+    auto big_a=image::pack(large_w,-4),big_x=image::pack(std::vector<std::int32_t>(large_k,1),-10);
+    auto big_ref=image::pack(large_out,-4);
+    device_tensor big_da(big_a,stream),big_dx(big_x,stream);
+    std::vector<double> big_split,big_fused;
+    for(int i=0;i<10;++i){
+        auto t=std::chrono::steady_clock::now();
+        auto acc=big_da.matvec(large_rows,large_k,big_dx,stream);
+        auto split=device_tensor::repack_exact(acc,{-4,1,true},stream);
+        acc.grid=gpu::buffer<integer>();
+        if(i)big_split.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());
+        require(split.matches_encoding(big_ref,stream),"large split parity");
+        t=std::chrono::steady_clock::now();
+        auto fused=big_da.matvec_packed(large_rows,large_k,big_dx,{-4,1,true},stream);
+        if(i)big_fused.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());
+        require(fused.matches_encoding(big_ref,stream),"large fused every encoded word parity");
+    }
+    {
+        // Rows > 1 require complete codec blocks, so use a full-width fixture.
+        std::vector<std::int32_t> wide_w(3*256);
+        for(word r=0;r<3;++r)std::fill_n(wide_w.begin()+r*256,256,r==0?0:r==1?1:256);
+        auto wide_m=image::pack(wide_w,0),unit_x=image::pack(std::vector<std::int32_t>(256,1),-8);
+        device_tensor wm(wide_m,stream),ux(unit_x,stream);
+        reject([&]{(void)wm.matvec_packed(3,256,ux,{0,0,false},stream);});
+        auto single=image::pack(std::vector<std::int32_t>(256,-2),0);
+        device_tensor sd(single,stream);
+        auto constant=sd.matvec_packed(1,256,ux,{0,0,true},stream);
+        require(constant.matches_encoding(image::pack({0},0),stream),"fused constant zero payload");
+    }
+    std::sort(big_split.begin(),big_split.end());std::sort(big_fused.begin(),big_fused.end());
+    std::cout<<"rac_fused_rows="<<large_rows<<" rac_k="<<large_k<<" output_packed_bytes="<<big_ref.resident_bytes()
+             <<" split_accumulator_bytes="<<u64(large_rows)*8<<" fused_accumulator_bytes=0"
+             <<" fused_provisional_capacity_bytes="<<u64(blocks(large_rows))*256
+             <<" split_median_ms="<<big_split[big_split.size()/2]<<" fused_median_ms="<<big_fused[big_fused.size()/2]
+             <<" validated=yes\n";
+    std::cout<<"rac_fused_graph_median_ms="<<fused_times[fused_times.size()/2]
+             <<" intermediate_dense_accumulator_bytes=0 repack_metadata_d2h_bytes=12 validated=yes\n";
     std::sort(times.begin(),times.end());
     std::cout<<"rac_graph_layers=2 hidden_elements="<<f::hidden<<" hidden_fp32_bytes="<<u64(f::hidden)*4
              <<" hidden_packed_bytes="<<hidden_bytes<<" repack_metadata_d2h_bytes=12 intermediate_payload_d2h_bytes=0"
