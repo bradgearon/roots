@@ -196,17 +196,20 @@ def raw_score(data, fmt, w, h, np):
     return score
 
 
-def scan(path, np, preferred=None, manual=None):
+def scan(path, np, preferred=None, manual=None, explicit_offset=None):
     current=regions(path)
     # Recently committed writable ranges are hints, not proof of changes.
     current.sort(key=lambda r:(r.name==preferred,r.commits,r.hot_length),reverse=True)
     candidates=[]
+    probes={}
     remaining=64
     for r in current[:16]:
         offsets=list(dict.fromkeys([r.hot,0]+
             [min(r.length-1,r.length*i//4) for i in (1,2,3)]))
         if r.segment and r.hot:
             offsets.insert(1,r.hot//r.segment*r.segment)
+        if explicit_offset is not None and r.name==preferred:
+            offsets.insert(0,explicit_offset)
         for at in dict.fromkeys(offsets):
             if remaining<=0:
                 break
@@ -214,7 +217,8 @@ def scan(path, np, preferred=None, manual=None):
             if not 0<=at<r.length:
                 continue
             try:
-                data,_=snapshot(path,r,at,min(PROBE,r.length-at))
+                data,gen=snapshot(path,r,at,min(PROBE,r.length-at))
+                probes[(r.name,at)]=(r,gen,data)
             except (ValueError,OSError):
                 continue
             bonus=min(8,math.log2(1+r.commits)*2)
@@ -233,6 +237,22 @@ def scan(path, np, preferred=None, manual=None):
                 if exact:
                     score=(score or 25)+12
                 candidates.append(Candidate(r,at,n,fmt,w,h,(score or 15)+bonus))
+    # Resample only the leading candidate chunks. Reward observed byte
+    # changes, rather than trusting write hints as evidence of activity.
+    activity={}
+    keys=list(dict.fromkeys((c.region.name,c.offset) for c in sorted(candidates,key=lambda c:c.score,reverse=True)))
+    for key in keys[:16]:
+        if key not in probes:
+            continue
+        r,old_gen,old=probes[key]
+        try:
+            new,new_gen=snapshot(path,r,key[1],len(old))
+            if new_gen!=old_gen and new!=old:
+                fraction=float(np.mean(np.frombuffer(old,dtype=np.uint8)!=np.frombuffer(new,dtype=np.uint8)))
+                activity[key]=10+20*min(1,fraction*4)
+        except (ValueError,OSError):
+            pass
+    candidates=[dataclasses.replace(c,score=c.score+activity.get((c.region.name,c.offset),0)) for c in candidates]
     # Limit similar raw interpretations while retaining alternate formats.
     ordered=sorted(candidates,key=lambda c:c.score,reverse=True)
     out=[];counts={}
@@ -283,11 +303,12 @@ def decode(data,c,cv,np,ffmpeg):
         try:
             p=subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-nostdin",
                 "-max_alloc","67108864","-threads","1","-f",c.fmt,"-i","pipe:0",
-                "-an","-sn","-frames:v","1","-vf","scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                "-an","-sn","-frames:v","12","-vf","scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
                 "-pix_fmt","bgr24","-f","rawvideo","pipe:1"],input=data,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=2,check=False)
-            if len(p.stdout)==640*360*3:
-                return np.frombuffer(p.stdout,dtype=np.uint8).reshape(360,640,3).copy()
+            frame_bytes=640*360*3
+            if len(p.stdout)>=frame_bytes and len(p.stdout)%frame_bytes==0:
+                return np.frombuffer(p.stdout[-frame_bytes:],dtype=np.uint8).reshape(360,640,3).copy()
         except (OSError,subprocess.TimeoutExpired):
             pass
         return None
@@ -309,9 +330,12 @@ def main():
     ap.add_argument("--fps",type=float,default=5,help="snapshot rate (1..15)")
     ap.add_argument("--layout",help="optional WIDTHxHEIGHT:FORMAT override")
     ap.add_argument("--scan-only",action="store_true")
+    ap.add_argument("--offset",type=lambda s:int(s,0),help="prioritize an explicit byte offset in --name")
     args=ap.parse_args()
     if not 1<=args.fps<=15:
         ap.error("fps must be 1..15")
+    if args.offset is not None and (not args.name or args.offset<0):
+        ap.error("--offset requires --name and a nonnegative value")
     manual=None
     if args.layout:
         m=re.fullmatch(r"([0-9]+)x([0-9]+):([a-z0-9]+)",args.layout)
@@ -324,12 +348,12 @@ def main():
     import numpy as np
     import cv2 as cv
     ffmpeg=shutil.which("ffmpeg")
-    candidates=scan(args.socket,np,args.name,manual)
+    candidates=scan(args.socket,np,args.name,manual,args.offset)
     if args.scan_only:
         for c in candidates:
             print(f"{c.region.name} +0x{c.offset:x} {c.fmt} {c.width}x{c.height} score={c.score:.1f}")
         return
-    window="Roots Video Tuner | Left/Right: tune | R: rescan | Space: pause | Q: quit"
+    window="Roots Video Tuner | Left/Right: channel | Up/Down: format | R: rescan | Q: quit"
     cv.namedWindow(window,cv.WINDOW_NORMAL)
     cv.resizeWindow(window,960,600)
     index=0;paused=False;previous=None;frame=None;next_read=0;next_scan=0
@@ -338,7 +362,7 @@ def main():
         while True:
             now=time.monotonic()
             if not candidates and now>=next_scan:
-                candidates=scan(args.socket,np,args.name,manual)
+                candidates=scan(args.socket,np,args.name,manual,args.offset)
                 index=0;next_scan=now+2
             if candidates and not paused and now>=next_read:
                 c=candidates[index]
@@ -358,6 +382,7 @@ def main():
                         frame=decode(data,c,cv,np,ffmpeg)
                         last_gen=gen
                     note=f"{index+1}/{len(candidates)} {c.region.name} +0x{c.offset:x} {c.fmt} {c.width}x{c.height} | changed snapshots: {changes}"
+                    if c.width: note+=" | inferred layout" if manual is None else " | manual layout"
                     if frame is None:
                         note+=" | no decodable frame; try next"
                 except (ValueError,OSError,cv.error) as e:
@@ -379,9 +404,19 @@ def main():
                 break
             if key in (81,2424832,65361,ord("a"),83,2555904,65363,ord("d")) and candidates:
                 direction=-1 if key in (81,2424832,65361,ord("a")) else 1
-                index=(index+direction)%len(candidates);previous=None;next_read=0;paused=False
+                channels=list(dict.fromkeys((c.region.name,c.offset) for c in candidates))
+                here=(candidates[index].region.name,candidates[index].offset)
+                target=channels[(channels.index(here)+direction)%len(channels)]
+                index=next(i for i,c in enumerate(candidates) if (c.region.name,c.offset)==target)
+                previous=None;next_read=0;paused=False
+            elif key in (82,2490368,65362,84,2621440,65364,ord("w"),ord("s")) and candidates:
+                here=(candidates[index].region.name,candidates[index].offset)
+                same=[i for i,c in enumerate(candidates) if (c.region.name,c.offset)==here]
+                direction=-1 if key in (82,2490368,65362,ord("w")) else 1
+                index=same[(same.index(index)+direction)%len(same)]
+                previous=None;next_read=0;paused=False
             elif key in (ord("r"),ord("R")):
-                candidates=scan(args.socket,np,args.name,manual)
+                candidates=scan(args.socket,np,args.name,manual,args.offset)
                 index=0;previous=None;next_read=0;paused=False
             elif key==32:
                 paused=not paused
