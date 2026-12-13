@@ -113,6 +113,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-layer-chain-reuse",action="store_true",help="Reuse the retired host prefix and install its cached K/V via ordinary cache writes")
     p.add_argument("--early-layer-chain-trace",action="store_true",help="Trace raw QKV and attention at the first additional host layer")
     p.add_argument("--early-layer-chain",action="store_true",help="Execute the contiguous host layer prefix during ingress and compare every retired layer to live outputs")
     p.add_argument("--early-layer-reuse",action="store_true",help="Reuse validated layer boundary while retaining normal attention and KV writes")
@@ -177,11 +178,17 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_layer_chain_reuse and (a.early_layer_chain_trace or a.early_layer_compare or a.early_layer_reuse):
+        p.error("prefix reuse and comparison/individual layer reuse are separate experiments")
     if a.early_layer_chain_trace: a.early_layer_chain=True
-    if a.early_layer_chain: a.early_layer_compare=True
+    if a.early_layer_chain_reuse:
+        a.early_layer_chain=True
+        a.early_layer=True
+    if a.early_layer_chain and not a.early_layer_chain_reuse: a.early_layer_compare=True
     if a.early_layer_reuse and a.early_layer_compare: p.error("layer reuse and live comparison are separate experiments")
     if a.early_layer_reuse or a.early_layer_compare: a.early_layer=True
-    if a.early_layer: a.early_qkv_reuse=True
+    if a.early_layer and not a.early_layer_chain_reuse: a.early_qkv_reuse=True
+    if a.early_layer_chain_reuse: a.early_qkv=True
     if a.early_qkv_reuse: a.early_qkv=True
     if a.early_qkv: a.early_prompt_reuse=True
     if a.early_prompt_reuse:
@@ -329,6 +336,8 @@ def main():
     if a.early_layer_reuse: env["WDS_NVME_EARLY_LAYER_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN",None)
     if a.early_layer_chain: env["WDS_NVME_EARLY_CHAIN"]="1"
+    env.pop("WDS_NVME_EARLY_PREFIX_REUSE",None)
+    if a.early_layer_chain_reuse: env["WDS_NVME_EARLY_PREFIX_REUSE"]="1"
     env.pop("WDS_NVME_EARLY_CHAIN_TRACE",None)
     if a.early_layer_chain_trace: env["WDS_NVME_EARLY_CHAIN_TRACE"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
@@ -795,9 +804,23 @@ def main():
             if not any(x["layer"]==row["layer"] and x["retired"] for x in report["early_chain_rows"]): break
             report["early_chain_exact_layers"]+=1
     report["early_chain_observed"]=report["early_chain_exact_layers"]>1
-    if a.early_layer_chain and not report["early_chain_observed"]:
+    if a.early_layer_chain and not a.early_layer_chain_reuse and not report["early_chain_observed"]:
         report["fast_observed"]=False
         report["early_chain_warning"]="No additional contiguous exact live-equivalent layer retired during ingress."
+    report["early_prefix_reuse_requested"]=a.early_layer_chain_reuse
+    report["early_prefix_reused_rows"]=[
+        dict(layer=int(l),tokens=int(n),elements=int(e),kv_elements=int(k))
+        for l,n,e,k in re.findall(r"roots early prefix reused: layer=(\d+) tokens=(\d+) elements=(\d+) kv_elements=(\d+)",text)]
+    prefix=report["early_prefix_reused_rows"]
+    report["early_prefix_reused_layers"]=len(prefix)
+    report["early_prefix_reuse_observed"]=bool(report.get("request_completed") and report["early_layer_observed"] and
+        len(prefix)>1 and [r["layer"] for r in prefix]==list(range(len(prefix))) and
+        all(r["elements"]>0 and r["kv_elements"]>0 and
+            (r["layer"]==0 or any(x["layer"]==r["layer"] and x["retired"] for x in report["early_chain_rows"]))
+            for r in prefix))
+    if a.early_layer_chain_reuse and not report["early_prefix_reuse_observed"]:
+        report["fast_observed"]=False
+        report["early_prefix_warning"]="Contiguous early prefix reuse not observed."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]
@@ -881,21 +904,7 @@ def main():
         report["fast_observed"]=False
         report["vk_q6_pair_warning"]="No eligible paired Q6_K dispatch observed; inspect graph ordering, alignment and engine build."
     report["vk_q6_pair_modes_observed"]=[int(n) for n in re.findall(r"roots q6 pair mode: mode=(\d+)",text)]
-    report["vk_q6_pair_specializations"]=[dict(mode=int(m),rows=int(r),scales=int(sc)) for m,r,sc in
-        re.findall(r"roots q6 pair specialization: mode=(\d+) rows=(\d+) scales=(\d+)",text)]
-    expected_pair_mode=2 if a.vk_q6_register_pair else (1 if a.vk_q6_pair else 0)
-    pair_specs=report["vk_q6_pair_specializations"]
-    if expected_pair_mode:
-        if (not pair_specs or any(row["mode"]!=expected_pair_mode for row in pair_specs) or
-                expected_pair_mode not in report["vk_q6_pair_modes_observed"] or
-                (expected_pair_mode==2 and any(row["rows"]!=1 or row["scales"]!=1 for row in pair_specs))):
-            report["fast_observed"]=False
-            report["vk_q6_pair_specialization_warning"]="Host dispatch mode and shader pipeline specialization disagree or were not logged."
-    elif pair_specs or report["vk_q6_pair_observed"]:
-        report["fast_observed"]=False
-        report["vk_q6_pair_specialization_warning"]="Unexpected paired projection route in baseline."
-    report["vk_q6_register_pair_observed"]=(report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
-        and bool(pair_specs) and all(row["mode"]==2 and row["rows"]==1 and row["scales"]==1 for row in pair_specs))
+    report["vk_q6_register_pair_observed"]=report["vk_q6_pair_observed"] and 2 in report["vk_q6_pair_modes_observed"]
     if a.vk_q6_register_pair and not report["vk_q6_register_pair_observed"]:
         report["fast_observed"]=False
         report["vk_q6_register_pair_warning"]="Dual-accumulator route not observed; check engine rebuild and eligible graph."

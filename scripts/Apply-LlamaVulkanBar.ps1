@@ -3020,3 +3020,149 @@ Edit-Source 'src/llama-model.cpp' 'roots_early_chain_initialized_v2' {
                     }
 '@
 }
+
+
+# Actual request only: do not select a cached prefix for sizing/warmup graphs.
+Edit-Source 'src/llama-context.cpp' 'roots_early_prefix_request_v1' {
+    param($s)
+    Replace-One $s '        gf = model.build_graph(gparams);' @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+        {
+            struct roots_early_prefix_request_v1 {
+                bool previous=wds_early_prefix_request_graph;
+                roots_early_prefix_request_v1(){wds_early_prefix_request_graph=true;}
+                ~roots_early_prefix_request_v1(){wds_early_prefix_request_graph=previous;}
+            } guard;
+            gf = model.build_graph(gparams);
+        }
+#else
+        gf = model.build_graph(gparams);
+#endif
+'@
+}
+# Reuse full Mistral3 layer boundaries and install the corresponding K/V
+# using the normal cache operations, not a private cache representation.
+Edit-Source 'src/models/mistral3.cpp' 'roots_early_prefix_reuse_v1' {
+    param($s)
+    $s=Replace-One $s '#include "models.h"' @'
+#include "models.h"
+#ifdef WDS_LLAMA_VULKAN_BAR
+#include "wds-vulkan-bar-loader.h"
+#include "llama-kv-cache.h"
+#include "llama-adapter.h"
+#include "llama-batch.h"
+#include "ggml-cpu.h"
+#include <cstdlib>
+#include <cstdio>
+#include <algorithm>
+namespace {
+class roots_early_prefix_reuse_v1 final : public llm_graph_input_i {
+public:
+    std::vector<int32_t> tokens;
+    std::vector<float> rows,kv;
+    ggml_tensor * out=nullptr,*k=nullptr,*v=nullptr;
+    int layer=0;
+    void set_input(const llama_ubatch* b) override {
+        if(!b->token||!b->pos||b->embd||b->is_mixed()||b->n_seqs_unq!=1||
+           tokens.size()!=b->n_tokens||!std::equal(tokens.begin(),tokens.end(),b->token)||
+           rows.size()*sizeof(float)!=ggml_nbytes(out)||kv.size()*sizeof(float)!=ggml_nbytes(k)+ggml_nbytes(v))
+            throw std::runtime_error("early prefix input mismatch");
+        for(size_t i=0;i<tokens.size();++i)
+            if(b->pos[i]!=int32_t(i))throw std::runtime_error("early prefix position mismatch");
+        ggml_backend_tensor_set(k,kv.data(),0,ggml_nbytes(k));
+        ggml_backend_tensor_set(v,kv.data()+ggml_nbytes(k)/sizeof(float),0,ggml_nbytes(v));
+        ggml_backend_tensor_set(out,rows.data(),0,ggml_nbytes(out));
+        std::fprintf(stderr,"roots early prefix reused: layer=%d tokens=%u elements=%zu kv_elements=%zu\n",
+            layer,b->n_tokens,rows.size(),kv.size());
+    }
+    bool can_reuse(const llm_graph_params&) override {return false;}
+};
+// Confirm the real applied cache has exactly the prompt's causal visibility
+// and consecutive destination slots. This avoids stale-prefix reuse.
+bool roots_prefix_fresh_mask(const llama_kv_cache_context* kv,const llama_ubatch& b){
+    if(!kv||kv->get_n_kv()!=256||!b.n_tokens||b.n_tokens>128)return false;
+    ggml_context_ptr ctx(ggml_init({4*ggml_tensor_overhead()+1024,nullptr,true}));
+    if(!ctx)return false;
+    auto* mask=ggml_new_tensor_4d(ctx.get(),GGML_TYPE_F32,256,b.n_tokens,1,1);
+    auto* idx=ggml_new_tensor_1d(ctx.get(),GGML_TYPE_I64,b.n_tokens);
+    auto* vi=ggml_new_tensor_1d(ctx.get(),GGML_TYPE_I64,b.n_tokens);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(),ggml_backend_cpu_buffer_type()));
+    if(!buffer)return false;
+    kv->set_input_kq_mask(mask,&b,true);
+    kv->set_input_k_idxs(idx,&b);
+    kv->set_input_v_idxs(vi,&b);
+    const auto* m=static_cast<const float*>(mask->data);
+    const auto* k=static_cast<const int64_t*>(idx->data);
+    const auto* v=static_cast<const int64_t*>(vi->data);
+    for(size_t i=0;i<b.n_tokens;++i){
+        if(k[i]!=int64_t(i)||v[i]!=int64_t(i))return false;
+        for(size_t j=0;j<256;++j)
+            if(m[i*256+j]!=(j<=i?0.0f:-INFINITY))return false;
+    }
+    return true;
+}
+}
+#endif
+'@
+    Replace-One $s @'
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_tensor * inpSA = inpL;
+'@ @'
+#ifdef WDS_LLAMA_VULKAN_BAR
+    bool roots_prefix_active=wds_early_prefix_request_graph&&std::getenv("WDS_NVME_EARLY_PREFIX_REUSE")&&
+        ubatch.token&&!ubatch.embd&&!ubatch.is_mixed()&&ubatch.pos&&ubatch.n_seqs_unq==1&&
+        ubatch.n_tokens>1&&ubatch.n_tokens<=128&&cparams.n_seq_max==1&&cparams.causal_attn&&
+        cparams.flash_attn&&!cparams.training&&!cparams.warmup&&!cparams.cb_eval&&
+        !t_cond&&loras&&loras->empty()&&!hdmd&&
+        (!prec_policy||(prec_policy->prec_acc.empty()&&prec_policy->prec_src1.empty()))&&
+        !inp_attn->self_k_rot&&!inp_attn->self_v_rot&&
+        inp_attn->mctx->type_k()==GGML_TYPE_F16&&inp_attn->mctx->type_v()==GGML_TYPE_F16&&
+        res->t_inp_embd&&res->t_inp_embd->op==GGML_OP_NONE&&
+        (res->t_inp_embd->flags&GGML_TENSOR_FLAG_INPUT)&&
+        hparams.f_embedding_scale==0.0f&&hparams.n_embd_inp()==n_embd;
+    if(roots_prefix_active){
+        for(uint32_t i=0;i<ubatch.n_tokens;++i)
+            if(ubatch.pos[i]!=int32_t(i))roots_prefix_active=false;
+        if(roots_prefix_active)roots_prefix_active=roots_prefix_fresh_mask(inp_attn->mctx,ubatch);
+    }
+#endif
+    for (int il = 0; il < n_layer; ++il) {
+#ifdef WDS_LLAMA_VULKAN_BAR
+        if(roots_prefix_active&&il+1<n_layer){
+            const auto& l=model.layers[il];
+            wds_early_chain_spec actual;
+            actual.qkv={l.attn_norm,l.wq,l.wk,l.wv};
+            auto& a=actual.layer;
+            a.weights={l.wo,l.ffn_norm,l.ffn_up,l.ffn_gate,l.ffn_down};
+            if(auto* factors=model.get_rope_factors(cparams,il))a.weights.push_back(factors);
+            a.head_dim=int(n_embd_head);a.heads=int(n_head);a.kv_heads=int(n_head_kv);
+            a.ctx_orig=int(n_ctx_orig);a.eps=norm_rms_eps;a.base=freq_base;a.scale=freq_scale;
+            a.ext_factor=ext_factor;a.attn_factor=attn_factor;a.beta_fast=beta_fast;a.beta_slow=beta_slow;
+            a.kq_scale=kq_scale;a.temp_scale=hparams.f_attn_temp_scale;a.temp_offset=hparams.f_attn_temp_offset;
+            a.temp_length=hparams.n_attn_temp_floor_scale;a.temp_pow=hparams.attn_temp_pow;
+            auto input=std::make_unique<roots_early_prefix_reuse_v1>();
+            if(cvec->tensor_for(il)==nullptr&&
+               wds_early_prefix_lookup(model.tok_embd,ubatch.token,ubatch.n_tokens,size_t(il),actual,&input->rows,&input->kv)){
+                input->layer=il;
+                input->tokens.assign(ubatch.token,ubatch.token+ubatch.n_tokens);
+                input->k=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
+                input->v=ggml_new_tensor_3d(ctx0,GGML_TYPE_F32,n_embd_head,n_head_kv,n_tokens);
+                input->out=ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,n_embd,n_tokens);
+                for(auto* t:{input->k,input->v,input->out})ggml_set_input(t);
+                if(il==0)ggml_build_forward_expand(gf,res->t_inp_embd);
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_k(ctx0,input->k,inp_attn->get_k_idxs(),il));
+                ggml_build_forward_expand(gf,inp_attn->mctx->cpy_v(ctx0,input->v,inp_attn->get_v_idxs(),il));
+                // Each supplied input must be allocated, even if the next layer
+                // also uses a precomputed boundary.
+                ggml_build_forward_expand(gf,input->out);
+                inpL=input->out;
+                cb(inpL,"l_out",il);
+                res->add_input(std::move(input));
+                continue;
+            }
+            roots_prefix_active=false; // no gaps in the prefix
+        }
+#endif
+        ggml_tensor * inpSA = inpL;
+'@
+}

@@ -248,3 +248,18 @@ construction after all of those assignments; retain the original patch
 marker for already-patched source trees. Reject zero or nonfinite resolved
 attention scales at execution rather than allowing uniform attention.
 Exact live qualification of the complete prefix is still required.
+
+## Full host-prefix reuse (opt-in)
+
+The scale initialization fix qualified all ten host layers exactly for the
+27-token Devstral smoke prompt. `--early-layer-chain-reuse` retains each
+retired layer's output and F32 post-RoPE K / raw V. The real request checks
+exact tokens, model-weight identities, resolved runtime parameters, fresh
+causal mask, consecutive K/V slots and no adapters or KV rotations. It
+replaces only the contiguous eligible prefix, using ordinary cache
+set_rows operations and the cached layer boundary. No prompt attention,
+QKV or FFN is rebuilt for reused layers. The last layer stays ordinary.
+A separate comparison run is required for numerical qualification; a
+reuse run reports actual supplied graph inputs and completed request,
+not new live-equivalence measurements. Compare generated tokens to the
+ordinary control. No GPU-prefix execution or general prefix caching.

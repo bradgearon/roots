@@ -64,6 +64,7 @@ struct wds_rootsmap_host_scope {
     wds_early_layer_spec early_layer;
     std::vector<wds_early_chain_spec> early_chain;
     std::vector<std::vector<float>> early_chain_rows;
+    std::vector<std::vector<float>> early_prefix_kv;
     std::vector<float> early_chain_trace_qkv,early_chain_trace_attention,early_chain_trace_rope;
     std::vector<float> early_qkv_rows;
     std::vector<float> early_layer_rows;
@@ -84,6 +85,9 @@ const ggml_tensor* wds_early_qkv_find_weight(const int32_t*,size_t,const ggml_te
 bool wds_early_qkv_lookup(const ggml_tensor*,const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,const ggml_tensor*,std::vector<float>*);
 const ggml_tensor* wds_early_layer_find_weight(const int32_t*,size_t,const ggml_tensor*,const ggml_tensor*,const wds_early_layer_spec&);
 bool wds_early_chain_trace_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*,std::vector<float>*,std::vector<float>* rope=nullptr);
+// Only true while constructing an actual applied request graph, never reserve graphs.
+inline thread_local bool wds_early_prefix_request_graph=false;
+bool wds_early_prefix_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,const wds_early_chain_spec&,std::vector<float>*,std::vector<float>*);
 bool wds_early_chain_lookup(const ggml_tensor*,const int32_t*,size_t,size_t,std::vector<float>*);
 bool wds_early_layer_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
 bool wds_early_prompt_lookup(const ggml_tensor*,const int32_t*,size_t,std::vector<float>*);
