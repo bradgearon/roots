@@ -21,13 +21,29 @@ def main():
         if not path.is_file():
             raise SystemExit(f"{label} is not visible to the worker account; check repository path variables")
     cmake = shutil.which("cmake") or r"C:\Program Files\CMake\bin\cmake.exe"
+    # Git's ownership exception is scoped to this one trusted upstream
+    # checkout and the child build processes, not global service config.
+    # The adapter still enforces the exact pinned HEAD and clean tree.
+    build_env = dict(os.environ)
+    count = int(build_env.get("GIT_CONFIG_COUNT", "0"))
+    build_env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+    build_env[f"GIT_CONFIG_VALUE_{count}"] = UPSTREAM.resolve().as_posix()
+    build_env["GIT_CONFIG_COUNT"] = str(count + 1)
+    git = shutil.which("git") or r"C:\Program Files\Git\cmd\git.exe"
+    pin = subprocess.check_output([git, "-C", str(UPSTREAM), "rev-parse", "HEAD"],
+                                  env=build_env, text=True).strip()
+    if pin != "8642541b255bfb5dc39cd351a178be09013a55d6":
+        raise SystemExit("Worker upstream checkout is not pinned to b11960")
+    subprocess.run([git, "-C", str(UPSTREAM), "diff", "--quiet", "HEAD", "--"],
+                   env=build_env, check=True)
+    print("pinned_source_validated=yes", flush=True)
     subprocess.run([cmake, "-S", str(ROOT / "native/roots-llama"), "-B", str(BUILD),
                     "-G", "Visual Studio 17 2022", "-A", "x64",
                     f"-DROOTS_LLAMA_SOURCE={UPSTREAM}", "-DROOTS_LLAMA_CUDA=ON",
                     "-DROOTS_LLAMA_VMM=ON", "-DROOTS_LLAMA_LIVE_GRAPH=ON",
-                    "-DCMAKE_CUDA_ARCHITECTURES=120"], cwd=ROOT, check=True)
+                    "-DCMAKE_CUDA_ARCHITECTURES=120"], cwd=ROOT, env=build_env, check=True)
     subprocess.run([cmake, "--build", str(BUILD), "--config", "Release",
-                    "--target", "roots-llama", "--parallel", "12"], cwd=ROOT, check=True)
+                    "--target", "roots-llama", "--parallel", "12"], cwd=ROOT, env=build_env, check=True)
     exe = BUILD / "Release" / "roots-llama.exe"
     env = dict(os.environ, GGML_OP_OFFLOAD_MIN_BATCH="1")
     common = ["--device","CUDA0","--gpu-layers","256","--gpu-layers-b","256",
