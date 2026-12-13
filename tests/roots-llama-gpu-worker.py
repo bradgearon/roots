@@ -20,6 +20,7 @@ def main():
     if sys.platform != "win32" or os.environ.get("RUNNER_NAME", "").upper() != "GRASSHOPPAH":
         raise SystemExit("Only the authorized GRASSHOPPAH Windows worker may run")
     print("worker_identity_validated=yes", flush=True)
+    subprocess.run([sys.executable,str(ROOT/"scripts/roots-model-ranges.py"),"self-test"],check=True)
     # Fail fast on Python syntax or route configuration before compiling CUDA.
     subprocess.run([sys.executable,str(ROOT/"scripts/roots-optimize.py"),"self-test"],check=True)
     for label, path in (("pinned source", UPSTREAM / "include" / "llama.h"),
@@ -51,6 +52,7 @@ def main():
     subprocess.run([cmake, "--build", str(BUILD), "--config", "Release",
                     "--target", "roots-llama", "roots-llama-map-check", "--parallel", "12"], cwd=ROOT, env=build_env, check=True)
     exe = BUILD / "Release" / "roots-llama.exe"
+    subprocess.run([str(exe),"probe-shift",str(SPARK)],check=True)
     with tempfile.TemporaryDirectory(prefix="roots-map-check-") as tmp:
         subprocess.run([str(BUILD / "Release" / "roots-llama-map-check.exe"),str(pathlib.Path(tmp)/"fixture")],check=True)
     env = dict(os.environ, GGML_OP_OFFLOAD_MIN_BATCH="1")

@@ -9,6 +9,8 @@ on:
       - 'native/memory-fabric/rootsmap-reader.h'
       - 'native/memory-fabric/rootsmap-reader-check.cpp'
       - 'scripts/roots-optimize.py'
+      - 'scripts/roots-model-ranges.py'
+      - 'native/memory-fabric/transfer-compression/compression-assembly.h'
   workflow_dispatch:
     inputs:
       suite:

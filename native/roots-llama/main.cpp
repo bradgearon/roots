@@ -3,6 +3,7 @@
 #include "live-host-ffn.h"
 #include "live-paged-weights.h"
 #include "live-placement-fit.h"
+#include "roots-shift-probe.h"
 #include <iostream>
 #include <iomanip>
 #include <limits>
@@ -56,7 +57,8 @@ int number(const std::string& s,int low,int high){
     return static_cast<int>(n);
 }
 void help(){
-    std::cout<<"roots-llama prepare-map ORIGINAL.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
+    std::cout<<"roots-llama probe-shift ORIGINAL.gguf\n"
+             <<"roots-llama prepare-map ORIGINAL.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
              <<"roots-llama inspect --map model.rootsmap\n"
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
@@ -916,6 +918,10 @@ void interleave(const options& o){
 int main(int argc,char** argv){
     if(argc<2||std::string(argv[1])=="--help"||std::string(argv[1])=="help"){help();return 0;}
     try{
+        if(std::string(argv[1])=="probe-shift"){
+            if(argc!=3)throw std::invalid_argument("probe-shift requires one file");
+            probe_shift_storage(std::filesystem::u8path(argv[2]));return 0;
+        }
         if(std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
                 throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");

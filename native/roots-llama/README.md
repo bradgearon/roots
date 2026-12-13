@@ -796,3 +796,26 @@ Use `--no-build-map` to prohibit cache creation. Calibration is serialized
 with preparation so first-run disk writes do not contaminate read tests.
 The first run needs extra disk space approximately equal to the source.
 The worker prepares Spark only if needed; larger existing maps are reused.
+
+### Exact shift-compression and mesh range boundary
+
+The RCP1 CPU oracle is reused from feature/gpu-transfer-compression at
+9d5860ef6cd910c6a60814e9b7fca8b3269b1dd0. `roots-optimize.py probe-shift
+--engine <exe> --model <gguf>` samples up to five 4 MiB ranges, packs
+opaque words using base/delta shifts, verifies exact round trips, reports
+payload+directory size and encode/decode rates, and counts raw fallback.
+Already quantized bytes may be incompressible. This does not yet create
+an encoded RootsMap, reduce H2D bytes, or execute RCT/RAC1 operations.
+
+`roots-optimize.py mesh -- index --model <gguf> --output model-ranges.json`
+creates a path-independent 64 MiB range directory with per-range and full
+model SHA-256 in one bounded streaming pass. Optional --store explicitly
+exports immutable content-addressed range files. The reciprocal
+`mesh -- materialize --index model-ranges.json --store <range-directory>
+--output received.gguf` verifies every range and the full digest before
+exclusive local publication. It does not create a network endpoint or
+send model data. Existing Axon TLS and grants must authorize any range
+transport; a trusted manifest is necessary. The receiving CLI can then
+prepare its own parallel RootsMap. This is a local mesh data boundary,
+not yet direct remote reads, peer scheduling or a compressed executable
+loader. RCT/RAC1 execution needs its own graph and model-quality gates.

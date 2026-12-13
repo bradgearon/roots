@@ -760,12 +760,22 @@ def main():
     r.add_argument("--profile",required=True,type=Path)
     r.add_argument("--print-command",action="store_true")
     # Keep the qualified Vulkan startup tuner separate from CUDA.
+    mesh=sub.add_parser("mesh",help="Index and verify local model range packages")
+    mesh.add_argument("args",nargs=argparse.REMAINDER)
+    shift=sub.add_parser("probe-shift",help="Sample exact RCP1 shift compression on model bytes")
+    shift.add_argument("--engine",required=True,type=Path)
+    shift.add_argument("--model",required=True,type=Path)
     v=sub.add_parser("startup")
     v.add_argument("args",nargs=argparse.REMAINDER)
     a=p.parse_args()
     if a.action=="self-test":return self_test()
     if a.action=="optimize":return optimize_single(a)
     if a.action=="run-profile":return run_single_profile(a)
+    if a.action=="probe-shift":
+        return subprocess.run([str(a.engine.resolve(strict=True)),"probe-shift",str(a.model.resolve(strict=True))]).returncode
+    if a.action=="mesh":
+        args=a.args[1:] if a.args and a.args[0]=="--" else a.args
+        return subprocess.run([sys.executable,str(ROOT/"scripts/roots-model-ranges.py"),*args]).returncode
     if a.action=="startup":
         args=a.args[1:] if a.args and a.args[0]=="--" else a.args
         return subprocess.run([sys.executable,str(ROOT/"tests/tune-roots-startup-profile.py"),*args]).returncode
