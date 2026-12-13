@@ -55,6 +55,14 @@ inline view working(fabric& f,const std::string& hw,const view& old,bytes offset
 template<class F>void visit(const view& v,bytes offset,bytes count,bool write,F&& fn){
     check_range(v.length,offset,count);
     if(!count)throw std::invalid_argument("empty resident span");
+    if(write){
+        bytes at=0;
+        for(const auto& p:v.parts){
+            if(at<offset+count&&offset<at+p.length&&!p.owned)
+                throw std::invalid_argument("write to shared segment");
+            at+=p.length;
+        }
+    }
     bytes at=0,left=count;
     for(const auto& p:v.parts){
         if(offset<at+p.length&&left){
