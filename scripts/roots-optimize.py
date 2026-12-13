@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import bisect
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Write a short C++ hello world."
@@ -64,7 +65,127 @@ def map_identity(path):
                 raise ValueError("Expected absolute shard path")
             shards.append(identity(shard))
     m["shards"]=shards
+    m["logical_bytes"]=int(header[1])
     return m
+
+def find_maps(roots, limit=256):
+    """Bounded inventory: model directories only, no drive-wide search."""
+    seen=set(); maps=[]
+    for root in roots:
+        root=Path(root)
+        if not root.is_dir():
+            continue
+        root=root.resolve()
+        for folder, dirs, names in os.walk(root,followlinks=False):
+            folder=Path(folder)
+            key=os.path.normcase(str(folder))
+            if key in seen:
+                dirs[:]=[]
+                continue
+            if len(seen)>=limit:
+                return sorted(set(maps))
+            seen.add(key)
+            dirs[:]=sorted(n for n in dirs if len(folder.relative_to(root).parts)<3
+                           and not (folder/n).is_symlink()
+                           and not getattr(folder/n,"is_junction",lambda:False)())
+            for name in sorted(names):
+                candidate=folder/name
+                if candidate.suffix.lower()==".rootsmap" and candidate.is_file() and not candidate.is_symlink():
+                    maps.append(candidate.resolve())
+                    if len(maps)>=1024:
+                        return sorted(set(maps))
+    return sorted(set(maps))
+
+def matching_map(model, candidate):
+    """Validate complete map geometry, then compare deterministic samples.
+    This is a discovery check, not a full cryptographic model comparison.
+    """
+    model=Path(model)
+    candidate=Path(candidate)
+    size=model.stat().st_size
+    if candidate.stat().st_size>128*1024*1024:
+        return False
+    with candidate.open(encoding="utf-8") as f:
+        header=f.readline().split()
+        if len(header)!=5 or header[0]!="ROOTS_STRIPE_1":
+            return False
+        logical,stripe,lanes,count=map(int,header[1:])
+        if logical!=size or not 0<stripe<=64*1024*1024 or not 1<=lanes<=16 or not 1<=count<=1000000:
+            return False
+        if count!=(size+stripe-1)//stripe:
+            return False
+        paths=[]
+        for _ in range(lanes):
+            line=f.readline().strip()
+            if not re.fullmatch(r'"(?:[^"\\]|\\["\\])*"',line):
+                return False
+            path=Path(re.sub(r'\\(["\\])',r'\1',line[1:-1]))
+            if not path.is_absolute() or not path.is_file():
+                return False
+            paths.append(path)
+        if len(set(paths))!=lanes:
+            return False
+        sample_size=min(size,65536)
+        offsets=sorted({(size-sample_size)*i//8 for i in range(9)})
+        wanted={j for off in offsets for j in range(off//stripe,(off+sample_size-1)//stripe+1)}
+        selected={}
+        totals=[0]*lanes
+        at=0
+        for j in range(count):
+            vals=f.readline().split()
+            if len(vals)!=4:
+                return False
+            logical_off,physical,n,lane=map(int,vals)
+            if not 0<=lane<lanes or logical_off!=at or physical!=totals[lane] or n!=min(stripe,size-at) or n<=0:
+                return False
+            if j in wanted:
+                selected[j]=(physical,n,lane)
+            totals[lane]+=n
+            at+=n
+        if at!=size or f.read(1) or any(path.stat().st_size!=n for path,n in zip(paths,totals)):
+            return False
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        original=stack.enter_context(model.open("rb"))
+        shards=[stack.enter_context(path.open("rb")) for path in paths]
+        for off in offsets:
+            original.seek(off); expected=original.read(sample_size)
+            pos=off; parts=[]; left=sample_size
+            while left:
+                physical,n,lane=selected[pos//stripe]
+                rel=pos%stripe
+                take=min(left,n-rel)
+                shards[lane].seek(physical+rel)
+                data=shards[lane].read(take)
+                if len(data)!=take:
+                    return False
+                parts.append(data);pos+=take;left-=take
+            if b"".join(parts)!=expected:
+                return False
+    return True
+
+def discover_map(model, roots, explicit=None, inventory=None):
+    model=Path(model).resolve(strict=True)
+    if explicit:
+        candidate=Path(explicit).resolve(strict=True)
+        if not matching_map(model,candidate):
+            raise ValueError("Explicit RootsMap failed model geometry/sample verification")
+        return candidate
+    adjacent=model.with_suffix(".rootsmap")
+    if adjacent.is_file() and matching_map(model,adjacent):
+        return adjacent
+    matches=[]
+    for candidate in inventory if inventory is not None else find_maps([model.parent,*roots]):
+        try:
+            if matching_map(model,candidate):
+                matches.append(candidate)
+        except (OSError,ValueError,UnicodeError):
+            continue
+    if len(matches)>1:
+        # Exact byte samples can match multiple cache layouts. Do not
+        # silently choose a different generation; require explicit map.
+        raise ValueError("Multiple matching RootsMaps: "+", ".join(str(x) for x in matches[:8])+"; specify --map")
+    return matches[0] if matches else None
 
 def hardware():
     exe=shutil.which("nvidia-smi")
@@ -264,6 +385,166 @@ def replay(a):
         return 0
     return subprocess.run(args,env=dict(os.environ,GGML_OP_OFFLOAD_MIN_BATCH="1")).returncode
 
+# Single-model calibration. It uses ordinary stock GPU placement for
+# both original and striped sources, not interleaved paging. The selected
+# model stays resident for every request in that process.
+def single_command(c,route,prompt=None,tokens=None,repeat=1):
+    if route!="stock" and route not in STRIPED_ROUTES:
+        raise ValueError("Unknown single-model route")
+    args=[c["engine"]["path"],"run","--device",c["device"],
+          "--gpu-layers",str(c["layers"]),"--context",str(c["context"]),
+          "--threads",str(c["threads"]),"--threads-batch",str(c["threads_batch"]),
+          "--tokens",str(c["tokens"] if tokens is None else tokens),"--repeat",str(repeat),
+          "--quiet","1","--prompt",c["prompt"] if prompt is None else prompt]
+    if route=="stock":
+        return args+["--model",c["model"]["path"]]
+    if not c["map"]:
+        raise ValueError("Mapped route requires verified map")
+    chunk,parallel,pipeline,workers=STRIPED_ROUTES[route]
+    args+=["--map",c["map"]["path"],"--map-read-mib",str(chunk),"--map-parallel",str(int(parallel))]
+    if pipeline:args+=["--map-pipeline","1"]
+    if workers:args+=["--map-workers","1"]
+    if route in QUEUE_ROUTES:
+        depth,io_chunk=QUEUE_ROUTES[route]
+        args+=["--map-queue-depth",str(depth),"--map-io-chunk-kib",str(io_chunk)]
+    return args
+
+def single_result(lines,route,code):
+    source="stock" if route=="stock" else "rootsmap"
+    load=None;req=None;passed=False
+    for line in lines:
+        if line.startswith("source="+source+" "):
+            f=fields(line)
+            if "model_load_ms" in f:load=f
+            if f.get("request")=="1":req=f
+        elif line=="resident_requests_validated=yes":passed=True
+    if code or not passed or not load or not req or not req.get("tokens"):
+        raise ValueError("Single model inference failed")
+    row=dict(route=route,load_ms=float(load["model_load_ms"]),context_ms=float(load["context_ms"]),
+        first_token_ms=float(req["first_token_ms"]),decode_ms=float(req["decode_ms"]),
+        tps=float(req["decode_tps"]),generated=int(req["generated"]),
+        token_digest=hashlib.sha256(req["tokens"].encode()).hexdigest(),
+        source_read_GBps=float(load.get("source_read_GBps","0")),
+        raw_read_bytes=int(load.get("raw_read_bytes","0")),
+        source_read_bytes=int(load.get("source_read_bytes","0")),
+        queue_requests=int(load.get("queue_requests","0")))
+    if any(not math.isfinite(row[k]) or row[k]<=0 for k in ("load_ms","context_ms","first_token_ms","decode_ms","tps")) or row["generated"]<2:
+        raise ValueError("Invalid single-model timing or too few tokens")
+    if route!="stock":
+        chunk,parallel,pipeline,workers=STRIPED_ROUTES[route]
+        if req.get("rootsmap_reload_bytes")!="0" or row["source_read_bytes"]<=0 or row["source_read_GBps"]<=0:
+            raise ValueError("Mapped source not exercised")
+        if parallel and int(load.get("parallel_reads","0"))<=0:
+            raise ValueError("Parallel reads not exercised")
+        if pipeline and (int(load.get("read_ahead_bytes","0"))<=0 or not 0<int(load.get("staging_peak_bytes","0"))<=256*1024*1024):
+            raise ValueError("Pipeline not exercised")
+        if workers and (int(load.get("disk_worker_jobs","0"))<=0 or int(load.get("pipeline_worker_jobs","0"))<=0):
+            raise ValueError("Persistent workers not exercised")
+        if route in QUEUE_ROUTES and row["queue_requests"]<=0:
+            raise ValueError("Queue not exercised")
+    row["startup_ms"]=row["load_ms"]+row["context_ms"]+row["first_token_ms"]
+    row["total_ms"]=row["startup_ms"]+row["decode_ms"]
+    return row
+
+def single_attempt(c,route,logdir):
+    for n in (1,2):
+        path=logdir/f"{route}-attempt{n}.log"
+        with path.open("w",encoding="utf-8") as log:
+            try:
+                proc=subprocess.run(single_command(c,route),stdout=log,stderr=subprocess.STDOUT,
+                    env=dict(os.environ,GGML_OP_OFFLOAD_MIN_BATCH="1"),timeout=600)
+            except subprocess.TimeoutExpired:
+                print(f"single_candidate={route} qualified=no attempt={n} reason=timeout",flush=True)
+                continue
+        try:
+            row=single_result(path.read_text(encoding="utf-8",errors="replace").splitlines(),route,proc.returncode)
+            row["attempts"]=n
+            print(f"single_candidate={route} qualified=yes attempts={n} tps={row['tps']:.3f} startup_ms={row['startup_ms']:.3f} source_read_GBps={row['source_read_GBps']:.3f} raw_read_bytes={row['raw_read_bytes']}",flush=True)
+            return row
+        except (ValueError,KeyError) as e:
+            print(f"single_candidate={route} qualified=no attempt={n} reason={e}",flush=True)
+    return None
+
+def check_single_profile(profile):
+    if profile.get("version")!=2 or profile.get("kind")!="single-model":
+        raise ValueError("Expected single-model profile")
+    c=profile["config"]
+    if identity(c["engine"]["path"],True)!=c["engine"] or identity(c["model"]["path"])!=c["model"]:
+        raise ValueError("Stale engine or model identity")
+    if c["map"] and map_identity(c["map"]["path"])!=c["map"]:
+        raise ValueError("Stale RootsMap or shard identity")
+    if hardware()!=c["hardware"]:
+        raise ValueError("Stale hardware profile")
+    if profile["selected"] not in [r["route"] for r in profile["candidates"]]:
+        raise ValueError("Unqualified profile route")
+    return c
+
+def optimize_single(a):
+    if not (1<=a.layers<=256 and 2<=a.tokens<=1024 and 256<=a.context<=32768
+            and 1<=a.threads<=128 and 1<=a.threads_batch<=128 and 0<=a.minimum_win_pct<100):
+        raise ValueError("Invalid optimization bounds")
+    out=Path(a.output).resolve()
+    if out.is_file():
+        profile=json.loads(out.read_text(encoding="utf-8"))
+        c=check_single_profile(profile)
+        if (c["engine"]!=identity(a.engine,True) or c["model"]!=identity(a.model)
+            or c["layers"]!=a.layers or c["context"]!=a.context or c["tokens"]!=a.tokens
+            or c["threads"]!=a.threads or c["threads_batch"]!=a.threads_batch or c["prompt"]!=a.prompt
+            or profile["goal"]!=a.goal or profile["minimum_win_pct"]!=a.minimum_win_pct
+            or profile["requested_routes"]!=list(a.routes) or (a.require_map and not c["map"])
+            or (a.map and (not c["map"] or Path(a.map).resolve()!=Path(c["map"]["path"])))):
+            raise ValueError("Existing profile has different settings; choose a new output")
+        print(f"single_optimizer_reused=yes selected={profile['selected']}",flush=True)
+        return 0
+    roots=a.search_root or [Path("R:/models"),Path("U:/models"),Path("C:/models")]
+    chosen=discover_map(a.model,roots,a.map)
+    if chosen:
+        print(f"single_map_discovered=yes path={chosen}",flush=True)
+    elif a.require_map:
+        raise ValueError("No matching RootsMap found")
+    else:
+        print("single_map_discovered=no; qualifying original GGUF only",flush=True)
+    c=dict(engine=identity(a.engine,True),model=identity(a.model),
+           map=map_identity(chosen) if chosen else None,hardware=hardware(),device="CUDA0",
+           layers=a.layers,context=a.context,tokens=a.tokens,threads=a.threads,
+           threads_batch=a.threads_batch,prompt=a.prompt)
+    routes=["stock",*(a.routes if chosen else [])]
+    logdir=Path(tempfile.mkdtemp(prefix="roots-single-",dir=a.logs))
+    rows=[];failed=[]
+    for route in routes:
+        row=single_attempt(c,route,logdir)
+        if row and (not rows or row["token_digest"]==rows[0]["token_digest"]):
+            rows.append(row)
+        else:
+            failed.append(route)
+        if route=="stock" and not rows:
+            raise ValueError("Stock reference failed")
+    if a.require_map and not any(r["route"]!="stock" for r in rows):
+        raise ValueError("No mapped route passed parity")
+    key={"startup":"startup_ms","decode":"decode_ms","total":"total_ms"}[a.goal]
+    best=rows[0]
+    for row in rows[1:]:
+        if row[key]<best[key]*(1-a.minimum_win_pct/100):
+            best=row
+    profile=dict(version=2,kind="single-model",config=c,goal=a.goal,selected=best["route"],
+        minimum_win_pct=a.minimum_win_pct,requested_routes=list(a.routes),
+        candidates=rows,failed=failed,measurement="one inference round per candidate; uncontrolled OS cache; read rate is reader call throughput")
+    check_single_profile(profile)
+    with out.open("x",encoding="utf-8") as f:
+        json.dump(profile,f,indent=2);f.write("\n")
+    print(f"single_optimizer_validated=yes selected={best['route']} candidates={len(rows)} failed={len(failed)} tps={best['tps']:.3f} source_read_GBps={best['source_read_GBps']:.3f}",flush=True)
+    return 0
+
+def run_single_profile(a):
+    profile=json.loads(Path(a.profile).read_text(encoding="utf-8"))
+    c=check_single_profile(profile)
+    if not 1<=a.repeat<=20 or (a.tokens is not None and not 1<=a.tokens<=1024):
+        raise ValueError("Invalid run bounds")
+    args=single_command(c,profile["selected"],a.prompt,a.tokens,a.repeat)
+    if a.print_command:
+        print(json.dumps(args));return 0
+    return subprocess.run(args,env=dict(os.environ,GGML_OP_OFFLOAD_MIN_BATCH="1")).returncode
+
 def self_test():
     sample=["live_session model=b source=stock load_ms=50 context_ms=10",
         "live_generation mode=interleaved round=1 model=b prefill_ms=5 decode_active_ms=10 active_generated_tps=100 tokens=1,2,",
@@ -327,13 +608,54 @@ def self_test():
         pass
     else:
         raise AssertionError("Missing queue coverage should fail")
-    print(f"optimizer_self_test validated=yes routes={len(ROUTES)}")
+    single_fixture=dict(engine={"path":"engine.exe"},model={"path":"A.gguf"},
+        map={"path":"A.rootsmap"},device="CUDA0",layers=256,context=1024,
+        tokens=16,threads=20,threads_batch=24,prompt=PROMPT)
+    for route in ("stock",*STRIPED_ROUTES):
+        args=single_command(single_fixture,route)
+        assert args[1]=="run" and "--model-b" not in args
+        assert ("--map" in args)==(route!="stock")
+    with tempfile.TemporaryDirectory() as folder:
+        root=Path(folder)
+        model=root/"fixture.gguf"; data=bytes(range(256))*33;model.write_bytes(data)
+        shard=root/"fixture.bin";shard.write_bytes(data)
+        mp=root/"different-name.rootsmap"
+        # Native quoted paths escape backslashes.
+        quoted=str(shard.resolve()).replace("\\","\\\\").replace('"','\\"')
+        mp.write_text(f'ROOTS_STRIPE_1 {len(data)} 65536 1 1\n"{quoted}"\n0 0 {len(data)} 0\n',encoding="utf-8")
+        assert matching_map(model,mp)
+        assert discover_map(model,[root])==mp.resolve()
+        shard.write_bytes(b"x"*len(data))
+        assert not matching_map(model,mp)
+    print(f"optimizer_self_test validated=yes routes={len(ROUTES)} single_routes={1+len(STRIPED_ROUTES)}")
     return 0
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest="action",required=True)
     sub.add_parser("self-test")
+    one=sub.add_parser("optimize",help="Calibrate one model and reuse a saved profile")
+    for name in ("engine","model","output"):
+        one.add_argument("--"+name,required=True,type=Path)
+    one.add_argument("--map",type=Path)
+    one.add_argument("--search-root",type=Path,action="append")
+    one.add_argument("--layers",type=int,default=256)
+    one.add_argument("--context",type=int,default=1024)
+    one.add_argument("--tokens",type=int,default=32)
+    one.add_argument("--threads",type=int,default=20)
+    one.add_argument("--threads-batch",type=int,default=24)
+    one.add_argument("--prompt",default=PROMPT)
+    one.add_argument("--goal",choices=("startup","decode","total"),default="total")
+    one.add_argument("--minimum-win-pct",type=float,default=5)
+    one.add_argument("--routes",nargs="+",choices=tuple(STRIPED_ROUTES),default=["striped-pipe-workers-64","striped-pipe-q4","striped-pipe-q8"])
+    one.add_argument("--logs",type=Path)
+    one.add_argument("--require-map",action="store_true")
+    run=sub.add_parser("run-profile",help="Run the selected single-model route without tuning again")
+    run.add_argument("--profile",required=True,type=Path)
+    run.add_argument("--prompt")
+    run.add_argument("--tokens",type=int)
+    run.add_argument("--repeat",type=int,default=1)
+    run.add_argument("--print-command",action="store_true")
     t=sub.add_parser("tune")
     for name in ("engine","model-a","model-b","output"):
         t.add_argument("--"+name,required=True,type=Path)
@@ -361,6 +683,8 @@ def main():
     v.add_argument("args",nargs=argparse.REMAINDER)
     a=p.parse_args()
     if a.action=="self-test":return self_test()
+    if a.action=="optimize":return optimize_single(a)
+    if a.action=="run-profile":return run_single_profile(a)
     if a.action=="startup":
         args=a.args[1:] if a.args and a.args[0]=="--" else a.args
         return subprocess.run([sys.executable,str(ROOT/"tests/tune-roots-startup-profile.py"),*args]).returncode

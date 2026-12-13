@@ -746,3 +746,37 @@ and depth 8/8 MiB queue routes. Each must pass exact token parity and
 actual queue/worker coverage. Fixtures test exact aligned and unaligned
 reads, guard bytes and depth bounds; real model qualification still
 requires an existing trusted RootsMap. No automatic cache creation.
+
+### Optimize a single model once
+
+`python scripts/roots-optimize.py optimize --engine <roots-llama.exe> --model <original.gguf> --layers 256 --output spark-profile.json`
+
+The single-model route uses stock native kernels and the same explicit
+CPU/GPU placement across original GGUF and mapped loading candidates.
+It does not launch Spark as a second resident model or use interleaved
+paging. The optimizer searches the model parent and bounded model
+folders on R:, U:, C: for existing maps (or explicit --search-root / --map).
+It checks complete map geometry and nine deterministic byte samples
+against the original model, then exact generated token parity before
+promotion. Sampling is not a full-file cryptographic verification;
+trusted immutable caches are required. Multiple matches require an
+explicit map. Nothing is automatically created, deleted or moved.
+
+Calibration runs one request per candidate and at most one failure retry.
+Default candidates are stock, persistent pipeline, q4 and q8 when a map
+exists. Repeating the exact command reuses a valid existing profile;
+changed settings or file/hardware identity require a new profile.
+`python scripts/roots-optimize.py run-profile --profile spark-profile.json --prompt "Hello" --tokens 64`
+uses the selected source directly without benchmark/reference reloads.
+Each process loads once, and --repeat retains that model for requests.
+This is a local command, not a persistent HTTP server. Profile schema 2
+is separate from existing interleave schema 1.
+
+Single-model metrics include decode-only tokens/sec after the first
+sample, startup time, reader completed bytes and aggregate logical
+read-call GB/s. OS cache is uncontrolled; the latter is not verified
+physical disk bandwidth. Stock file reads lack this instrumentation.
+160 t/s Spark and approximately 12 GB/s multi-disk are targets, not
+promised speeds, and the old Vulkan startup profile stays separate.
+The worker inventories existing maps and tests Spark, plus the first
+matching larger-model map if necessary, retaining quick GPU regressions.

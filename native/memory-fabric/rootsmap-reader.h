@@ -52,6 +52,7 @@ class rootsmap_reader {
     bool parallel_=false;
     std::vector<std::unique_ptr<rootsmap_worker<bytes>>> workers_;
     bytes worker_jobs_=0,queue_requests_=0,queue_fallback_bytes_=0,queue_pending_=0;
+    double read_ms_=0;
     size_t queue_depth_=1,queue_chunk_=4*striped::mib;
 #ifdef _WIN32
     std::vector<std::unique_ptr<wds_nvme::queue>> queues_;
@@ -98,6 +99,7 @@ public:
     bytes queue_requests()const{std::lock_guard<std::mutex> lock(mutex_);return queue_requests_;}
     bytes queue_fallback_bytes()const{std::lock_guard<std::mutex> lock(mutex_);return queue_fallback_bytes_;}
     bytes queue_pending()const{std::lock_guard<std::mutex> lock(mutex_);return queue_pending_;}
+    double read_ms()const{std::lock_guard<std::mutex> lock(mutex_);return read_ms_;}
     // Exact read; on failure the destination may be partly written and
     // must not be published. Each piece is bounded by the stripe size.
     void read_at(bytes offset,void* destination,size_t count){
@@ -105,6 +107,7 @@ public:
         if(!count)return;
         if(!destination)throw std::invalid_argument("RootsMap destination");
         std::lock_guard<std::mutex> lock(mutex_);
+        const auto read_start=std::chrono::steady_clock::now();
         auto* out=static_cast<unsigned char*>(destination);
         struct part {bytes physical;size_t n;unsigned char* dest;};
         std::vector<std::vector<part>> lanes(parallel_?files_.size():0);
@@ -191,6 +194,7 @@ public:
             raw_bytes_+=raw;
             read_bytes_=count>UINT64_MAX-read_bytes_?UINT64_MAX:read_bytes_+count;
         }
+        read_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-read_start).count();
     }
 };
 

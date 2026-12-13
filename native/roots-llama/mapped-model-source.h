@@ -143,6 +143,7 @@ public:
     bytes source_bytes()const{return reader_.read_bytes();}
     bytes parallel_reads()const{return reader_.parallel_reads();}
     bytes raw_bytes()const{return reader_.raw_bytes();}
+    double source_read_ms()const{return reader_.read_ms();}
     bytes queue_requests()const{return reader_.queue_requests();}
     bytes queue_fallback_bytes()const{return reader_.queue_fallback_bytes();}
     bytes queue_pending()const{return reader_.queue_pending();}

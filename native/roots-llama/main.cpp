@@ -276,7 +276,9 @@ std::vector<sequence> run(const options& o,bool mapped){
                        <<" tensor_callbacks="<<source->tensors()<<" parallel_reads="<<source->parallel_reads()<<" raw_read_bytes="<<source->raw_bytes()<<" read_ahead_bytes="<<source->ahead_bytes()
                        <<" queue_requests="<<source->queue_requests()<<" queue_fallback_bytes="<<source->queue_fallback_bytes()<<" queue_peak_pending="<<source->queue_pending()
                        <<" disk_worker_jobs="<<source->worker_jobs()<<" disk_workers="<<source->worker_count()<<" pipeline_worker_jobs="<<source->pipeline_jobs()
-                       <<" staging_peak_bytes="<<source->staging_peak()<<" read_publish_overlap_ms="<<source->overlap_ms();
+                       <<" staging_peak_bytes="<<source->staging_peak()<<" read_publish_overlap_ms="<<source->overlap_ms()
+                       <<" source_read_ms="<<source->source_read_ms()<<" source_read_bytes="<<source->source_bytes()
+                       <<" source_read_GBps="<<(source->source_read_ms()>0?source->source_bytes()/source->source_read_ms()/1e6:0);
     std::cout<<"\n";
     const auto baseline=source?source->source_bytes():0;
     std::vector<sequence> outputs;
@@ -304,7 +306,10 @@ std::vector<sequence> run(const options& o,bool mapped){
         llama_synchronize(ctx.get());const auto elapsed=ms(start);
         if(source&&source->source_bytes()!=baseline)throw std::runtime_error("unexpected RootsMap reload during inference");
         if(!outputs.empty()&&outputs.front()!=output)throw std::runtime_error("resident greedy token mismatch");
+        const double decode_ms=std::max(0.0,elapsed-first);
+        const double decode_tps=output.size()>1&&decode_ms>0?(output.size()-1)*1000.0/decode_ms:0;
         std::cout<<"source="<<label<<" request="<<req+1<<" first_token_ms="<<first<<" total_ms="<<elapsed
+                 <<" decode_ms="<<decode_ms<<" decode_tps="<<decode_tps
                  <<" generated="<<output.size()<<" rootsmap_reload_bytes="<<(source?"0":"n/a")<<" tokens=";
         for(auto t:output)std::cout<<t<<",";
         std::cout<<"\n"<<text<<"\n";outputs.push_back(std::move(output));

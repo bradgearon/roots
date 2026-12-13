@@ -6,6 +6,7 @@ import subprocess
 import sys
 import re
 import tempfile
+import importlib.util
 
 ROOT = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
 BUILD = pathlib.Path(os.environ["RUNNER_WORKSPACE"]) / "roots-llama-worker-build"
@@ -225,23 +226,53 @@ def main():
     print(f"qualification_summary cases={len(cases)} recovered_after_retry={len(recovered)} failed={len(failures)}", flush=True)
     if failures:
         raise SystemExit("Failed qualification(s): "+", ".join(failures)+"; raw logs retained locally")
-    # Use existing immutable cache only. Never create or relocate shards
-    # on the worker without an explicit preparation request.
-    map_path=pathlib.Path(os.environ.get("ROOTS_LLAMA_GEMMA_MAP") or GEMMA.with_suffix(".rootsmap"))
-    tune_args=[sys.executable,str(ROOT/"scripts/roots-optimize.py"),"tune","--engine",str(exe),
-               "--model-a",str(SPARK),"--model-b",str(GEMMA),"--architecture","gemma4",
-               "--layers-b","256","--budget-mib","5120","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-optimizer.json")),"--logs",str(local)]
-    deepseek_map=pathlib.Path(os.environ.get("ROOTS_LLAMA_DEEPSEEK_MAP") or DEEPSEEK.with_suffix(".rootsmap"))
-    if not map_path.is_file() and deepseek_map.is_file():
-        map_path=deepseek_map
-        for key,value in (("--model-b",str(DEEPSEEK)),("--architecture","qwen2"),("--layers-b","26"),("--budget-mib","8192")):
-            tune_args[tune_args.index(key)+1]=value
-    if map_path.is_file():
-        tune_args+=["--map-b",str(map_path),"--require-map","--require-pipeline",
-                    "--striped-routes","striped-pipe-workers-64","striped-pipe-q4","striped-pipe-q8"]
-    else:
-        print("optimizer_striped_qualification=skipped reason=no_existing_gemma_or_deepseek_rootsmap",flush=True)
-    subprocess.run(tune_args,cwd=ROOT,check=True)
+    # Find existing maps beyond the exact adjacent filename. Prefer Spark
+    # for the high-throughput decode target; if another model owns the
+    # available cache, measure that model separately.
+    spec=importlib.util.spec_from_file_location("roots_optimizer",ROOT/"scripts/roots-optimize.py")
+    optimizer=importlib.util.module_from_spec(spec);spec.loader.exec_module(optimizer)
+    devstral=pathlib.Path(os.environ.get("ROOTS_LLAMA_DEVSTRAL") or r"R:\models\llm\mistralai_Devstral-Small-2-24B-Instruct-2512-Q6_K.gguf")
+    roots=[SPARK.parent,GEMMA.parent,DEEPSEEK.parent,pathlib.Path("R:/models"),pathlib.Path("U:/models"),pathlib.Path("C:/models")]
+    inventory=optimizer.find_maps(roots)
+    print(f"optimizer_map_inventory count={len(inventory)}",flush=True)
+    for candidate in inventory[:32]:
+        print(f"optimizer_map_found path={candidate}",flush=True)
+    matches=[]
+    for name,model,layers,var in (
+            ("spark",SPARK,256,"ROOTS_LLAMA_SPARK_MAP"),
+            ("gemma",GEMMA,256,"ROOTS_LLAMA_GEMMA_MAP"),
+            ("deepseek",DEEPSEEK,26,"ROOTS_LLAMA_DEEPSEEK_MAP"),
+            ("devstral",devstral,24,"ROOTS_LLAMA_DEVSTRAL_MAP")):
+        if not model.is_file():continue
+        explicit=os.environ.get(var)
+        try:
+            found=optimizer.discover_map(model,roots,explicit,inventory)
+        except (ValueError,OSError) as e:
+            if explicit:raise
+            print(f"optimizer_map_unresolved model={name} reason={e}",flush=True)
+            continue
+        if found:
+            print(f"optimizer_map_matched model={name} path={found}",flush=True)
+            matches.append((name,model,layers,found))
+    chosen=matches[0] if matches else None
+    # Spark decode qualification without a second model. If only a larger
+    # model has a map, benchmark that map in a separate single-model run.
+    targets=[chosen] if chosen and chosen[0]=="spark" else [("spark",SPARK,256,None)]
+    if chosen and chosen[0]!="spark":targets.append(chosen)
+    if not chosen:print("optimizer_striped_qualification=skipped reason=no_matching_rootsmap_in_model_directories",flush=True)
+    for name,model,layers,found in targets:
+        profile=local/(os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]+"-"+name+"-single.json")
+        args=[sys.executable,str(ROOT/"scripts/roots-optimize.py"),"optimize","--engine",str(exe),
+              "--model",str(model),"--layers",str(layers),"--tokens","32","--goal","total",
+              "--output",str(profile),"--logs",str(local)]
+        if found:
+            args+=["--map",str(found),"--require-map","--routes","striped-pipe-q4","striped-pipe-q8"]
+        else:
+            # No implicit rediscovery after the worker inventory.
+            args+=["--search-root",str(model.parent)]
+        subprocess.run(args,cwd=ROOT,check=True)
+        # Prove that the same optimization invocation reuses its profile.
+        subprocess.run(args,cwd=ROOT,check=True)
     print("grasshoppah_live_llama_validated=yes", flush=True)
 
 if __name__ == "__main__":
