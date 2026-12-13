@@ -118,3 +118,17 @@ on the worker until ingress ends. Output comparison is against the same
 post-ingress graph. No RoPE, attention, KV cache or FFN is performed and
 QKV output is not reused yet. Unsupported placement fails qualification
 without reading unavailable weights. Ordinary inference is unchanged.
+
+## Real QKV graph input reuse
+
+`--early-qkv-reuse` implies the earlier QKV probe. The cache is populated
+only on exact post-ingress comparison and retirement before ingress ends.
+It is keyed by embedding tensor, all four layer-zero weight identities,
+and exact token IDs, and erased with the existing model-lifetime cache.
+The Mistral3 graph substitutes three F32 inputs before its original RoPE,
+attention, KV and FFN nodes, skipping RMS norm and QKV matmuls. It rejects
+LoRA, Hadamard, precision overrides, scales, biases, clamps and incompatible
+shapes. Cached graphs cannot be reused; nonmatching inputs follow the
+ordinary graph. Verify generated token IDs against a normal control;
+CPU kernel selection and numeric precision can vary. This is not a full
+attention or layer overlap implementation.

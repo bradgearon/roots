@@ -108,6 +108,7 @@ def main():
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
+    p.add_argument("--early-qkv-reuse",action="store_true",help="Reuse qualified layer-zero QKV projections in ordinary Mistral3 attention")
     p.add_argument("--early-qkv",action="store_true",help="Qualify early first-layer host RMS norm and Q/K/V projections; not reused")
     p.add_argument("--early-prompt-reuse",action="store_true",help="Precompute exact completion prompt embeddings during ingress and select cached graph input")
     p.add_argument("--early-embedding-token",type=int,default=1,help="Token ID for the experimental embedding graph")
@@ -162,6 +163,7 @@ def main():
         p.error("--shared-storage requires resident Vulkan placement, striped CPU, and device-local GPU weights")
     if a.load_order=="layer-fine" and not a.shared_storage:
         p.error("layer-fine requires --shared-storage")
+    if a.early_qkv_reuse: a.early_qkv=True
     if a.early_qkv: a.early_prompt_reuse=True
     if a.early_prompt_reuse:
         if chat_body is not None or a.normal_engine or not a.prompt or len(a.prompt.encode("utf-8"))>16384:
@@ -298,6 +300,8 @@ def main():
     if a.early_prompt_reuse: env["WDS_NVME_EARLY_PROMPT"]=a.prompt
     env.pop("WDS_NVME_EARLY_QKV",None)
     if a.early_qkv: env["WDS_NVME_EARLY_QKV"]="1"
+    env.pop("WDS_NVME_EARLY_QKV_REUSE",None)
+    if a.early_qkv_reuse: env["WDS_NVME_EARLY_QKV_REUSE"]="1"
     env.update(WDS_NVME_HOST_QUEUE_DEPTH=str(a.host_storage_depth),
                WDS_NVME_HOST_CHUNK_KIB=str(a.host_storage_chunk_kib),
                WDS_NVME_HOST_INFLIGHT_MIB=str(a.host_storage_inflight_mib),
@@ -653,6 +657,16 @@ def main():
     if a.early_qkv and not report["early_qkv_observed"]:
         report["fast_observed"]=False
         report["early_qkv_warning"]="First-layer QKV execution before ingress completion not qualified."
+    report["early_qkv_reuse_requested"]=a.early_qkv_reuse
+    report["early_qkv_reused_rows"]=[dict(tokens=int(n),elements=int(e)) for n,e in
+        re.findall(r"roots early QKV reused: tokens=(\d+) elements=(\d+)",text)]
+    report["early_qkv_reuse_observed"]=bool(report["request_completed"] and report["early_prompt_reuse_observed"] and
+        any(r["retired_before_end"] and r["match"] and r["elements"]>0 and
+            dict(tokens=r["tokens"],elements=r["elements"]) in report["early_qkv_reused_rows"]
+            for r in report["early_qkv_rows"]))
+    if a.early_qkv_reuse and not report["early_qkv_reuse_observed"]:
+        report["fast_observed"]=False
+        report["early_qkv_reuse_warning"]="Actual layer-zero QKV input reuse not qualified."
     report["early_range_acquire_requested"]=a.early_range_acquire
     report["range_dependency_rows"]=[dict(zip(("host_visible","gpu_retired","compute_visible","early_graph"),map(int,row))) for row in
         re.findall(r"roots range dependencies: host_visible=(\d+) gpu_retired=(\d+) compute_visible=(\d+) early_graph=([01])",text)]

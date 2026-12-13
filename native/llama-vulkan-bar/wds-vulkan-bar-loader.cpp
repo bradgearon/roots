@@ -1204,6 +1204,8 @@ struct wds_vulkan_bar_loader::impl {
                                     observer.embedding_tokens.size(),early.values.size(),observer.qkv_pending_at_submit,
                                     early.start_ms,early.end_ms,ingress_end,int(overlap),int(retired),int(match));
                                 if(!match)throw std::runtime_error("early QKV output mismatch");
+                                if(retired&&enabled("WDS_NVME_EARLY_QKV_REUSE"))
+                                    scope->early_qkv_rows=early.values;
                             }
                         }
                         if(status==1){
@@ -1708,7 +1710,7 @@ wds_rootsmap_host_scope::~wds_rootsmap_host_scope(){
     roots_host_scope=previous;
 }
 namespace {
-struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; };
+struct roots_prompt_entry { std::vector<int32_t> tokens; std::vector<float> rows; std::vector<ggml_tensor*> qkv_weights; std::vector<float> qkv_rows; };
 struct roots_prompt_registry {
     std::mutex mutex;
     std::unordered_map<const ggml_tensor*,roots_prompt_entry> entries;
@@ -1719,7 +1721,7 @@ void wds_rootsmap_host_scope::publish_early_prompt(const ggml_tensor* weight){
     if(!weight||weight!=early_prompt_weight||early_prompt_tokens.empty()||
        early_prompt_rows.size()!=early_prompt_tokens.size()*static_cast<size_t>(weight->ne[0]))return;
     auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
-    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows)};
+    r.entries[weight]={std::move(early_prompt_tokens),std::move(early_prompt_rows),std::move(early_qkv_weights),std::move(early_qkv_rows)};
 }
 bool wds_early_prompt_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,std::vector<float>* rows){
     if(!weight||!tokens||!n||n>128)return false;
@@ -1728,6 +1730,20 @@ bool wds_early_prompt_lookup(const ggml_tensor* weight,const int32_t* tokens,siz
     if(it==r.entries.end()||it->second.tokens.size()!=n||
        !std::equal(it->second.tokens.begin(),it->second.tokens.end(),tokens))return false;
     if(rows)*rows=it->second.rows;
+    return true;
+}
+bool wds_early_qkv_lookup(const ggml_tensor* weight,const int32_t* tokens,size_t n,
+        const ggml_tensor* norm,const ggml_tensor* q,const ggml_tensor* k,const ggml_tensor* v,std::vector<float>* rows){
+    if(!weight||!tokens||!n||n>128||!norm||!q||!k||!v)return false;
+    auto& r=prompt_registry();std::lock_guard<std::mutex> lock(r.mutex);
+    const auto it=r.entries.find(weight);
+    if(it==r.entries.end())return false;
+    const auto& e=it->second;
+    if(e.tokens.size()!=n||!std::equal(e.tokens.begin(),e.tokens.end(),tokens)||
+       e.qkv_weights.size()!=4||e.qkv_weights[0]!=norm||e.qkv_weights[1]!=q||
+       e.qkv_weights[2]!=k||e.qkv_weights[3]!=v||e.qkv_rows.empty()||
+       e.qkv_rows.size()!=n*size_t(q->ne[1]+k->ne[1]+v->ne[1]))return false;
+    if(rows)*rows=e.qkv_rows;
     return true;
 }
 void wds_early_prompt_forget(const ggml_tensor* weight) noexcept {
