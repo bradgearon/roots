@@ -106,6 +106,34 @@ def main():
              "--rows","1","--upsample","--output",dac_fixture])
         run([exe,"--dac-fixture",dac_fixture,"3"])
         print("grasshoppah_qwen_dac_validated=yes",flush=True)
+        reference=pathlib.Path(os.environ.get("ROOTS_AUDIO_REFERENCE") or r"U:\roots-vulkan\elusiaa_clone.wav")
+        if reference.is_file():
+            speaker=pathlib.Path(temp)/"speaker.bin"
+            speaker_log=log.with_suffix(".speaker.log")
+            # Personal audio, embeddings and parity mismatch values remain on
+            # GRASSHOPPAH. Never print the raw preparation or execution logs.
+            with log.with_suffix(".speaker-prepare.log").open("w",encoding="utf-8") as prep:
+                result=subprocess.run([sys.executable,str(ROOT/"tests/prepare-qwen-native-speaker.py"),
+                    "--model",str(talker),"--reference",str(reference),"--output",str(speaker)],
+                    cwd=ROOT,stdout=prep,stderr=subprocess.STDOUT)
+            if result.returncode:
+                raise SystemExit("Speaker fixture preparation failed; private local log retained")
+            with speaker_log.open("w",encoding="utf-8") as private:
+                result=subprocess.run([str(exe),"--speaker-fixture",str(speaker),"3"],
+                    cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
+            qualified=False
+            for line in speaker_log.read_text(encoding="utf-8",errors="replace").splitlines():
+                if re.fullmatch(r"resident_voice_route=(interpreter|compiled) warm_ms_per_prompt=[\d.eE+-]+ prompt_replays=\d+",line):
+                    print(line,flush=True)
+                if re.fullmatch(r"qwen_speaker_conditioning_validated=yes frames=\d+ embedding_width=\d+ extraction_runs_per_trial=1 resident_prompt_replays=3",line):
+                    qualified=True
+                    print(line,flush=True)
+            if result.returncode or not qualified:
+                raise SystemExit("Native speaker conditioning failed; private local log retained")
+            print("grasshoppah_qwen_speaker_validated=yes",flush=True)
+        else:
+            print("grasshoppah_qwen_speaker_skipped=reference_not_visible",flush=True)
+
 
     print("full_context_checkpoint_qualification_started=yes",flush=True)
     qualify_fixture(exe,FIXTURE,log.with_suffix(".checkpoint.log"),whisper)
