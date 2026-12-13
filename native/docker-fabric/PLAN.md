@@ -136,3 +136,19 @@ objects to independently authenticated peers. Then connect immutable
 leases to RX1/Axon and use completion events to manage exclusive mutation
 or copy-on-write versions. Do not treat local symbolic names as mesh
 authorization. GPU qualification for v0.4 remains pending.
+
+## Writable version milestone (v0.5)
+
+Implemented generation-aware acquisition, private full-buffer working
+copies, terminal commit and explicit/failed-job abort. Same-context CUDA
+copies use the provider-native synchronous D2D path; peak update budget
+includes both versions. Read-only and writable objects never alias.
+Generation freshness does not replace tenant authentication. Existing
+local same-UID name-only reads/destroy are preserved for compatibility.
+Acceptance: run qualify-versions.sh with RAM and CUDA owners; check the
+original remains intact after failed mutation, successful replacement
+changes the stamp, stale reads/writes/destroy reject, name reuse cannot
+revive an old stamp, and retained and job byte accounting returns to zero.
+The next step is identity-bound, expiring read/execute capabilities at
+the Axon boundary; then completion-gated concurrent dispatch and
+range-granular working versions to reduce full-copy overhead.
