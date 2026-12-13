@@ -15,8 +15,14 @@ def run(exe, count, mode, settings):
                 "ROOTS_RFC_DISABLE_CAPTURE", "ROOTS_RFC_DISABLE_PERSISTENT_BANK",
                 "ROOTS_RFC_REQUIRE_REPLAY", "ROOTS_RFC_REQUIRE_CPU",
                 "ROOTS_RFC_REQUIRE_AVX2", "ROOTS_RFC_REQUIRE_FUSION",
-                "ROOTS_RFC_REQUIRE_UNFUSED", "ROOTS_FABRIC_SERIAL_SEGMENTS"):
+                "ROOTS_RFC_REQUIRE_UNFUSED", "ROOTS_FABRIC_SERIAL_SEGMENTS",
+                "ROOTS_RFC_DISABLE_PREPARED_PLAN", "ROOTS_RFC_DISABLE_ASYNC_READBACK",
+                "ROOTS_RFC_REQUIRE_PREPARED", "ROOTS_RFC_REQUIRE_INTERPRETED",
+                "ROOTS_RFC_REQUIRE_ASYNC_READBACK", "ROOTS_RFC_REQUIRE_SYNC_READBACK",
+                "ROOTS_RFC_REQUIRE_HOST_VALIDATION"):
         env.pop(key, None)
+    # Preserve RFC 0.4 baselines even on a newer executable.
+    env.update(ROOTS_RFC_DISABLE_PREPARED_PLAN="1", ROOTS_RFC_DISABLE_ASYNC_READBACK="1")
     env.update(settings)
     p = subprocess.run([str(exe), "resident", str(count)], env=env,
                        capture_output=True, text=True)
@@ -33,9 +39,10 @@ def run(exe, count, mode, settings):
     record = dict(mode=mode, cold_us=result["cold_ms"],
                   warm_median_us=result["warm_median_ms"], warm_p95_us=result["warm_p95_ms"],
                   warm_min_us=result["warm_min_ms"],
-                  **{k: int(fields[k]) for k in
+                  **{k: int(fields.get(k, "0")) for k in
                      ("cpu_native_hits", "cpu_avx2_hits", "cpu_direct_hits",
-                      "affine_reduce_hits", "graph_replay_hits", "descriptor_cache_hits")})
+                      "affine_reduce_hits", "graph_replay_hits", "descriptor_cache_hits",
+                      "prepared_plan_hits", "async_readback_hits", "host_validation_hits")})
     print(json.dumps(record), flush=True)
     return record
 
