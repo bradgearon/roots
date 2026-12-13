@@ -1580,6 +1580,8 @@ struct wds_vulkan_bar_loader::impl {
         const auto start=std::chrono::steady_clock::now();
         ++batch_count;peak_batch=std::max(peak_batch,pending.size());
         std::vector<wds_vk_gpu_range> plan;
+        std::vector<const ggml_tensor*> early_tails;
+        early_tails.reserve(pending.size());
         for(const auto &r:pending) {
             const auto &e=r.extent;
             const size_t bulk=e.valid&~(alignment-1);
@@ -1719,9 +1721,40 @@ struct wds_vulkan_bar_loader::impl {
                                 if(a<b){ids.push_back(i);covered+=b-a;}
                             }
                             if(covered!=n)throw std::runtime_error("tensor range coverage mismatch");
-                            if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&n==r.bytes)
+                            bool tail_ready=n==r.bytes;
+                            // A short EOF sector can leave real tensor bytes outside the
+                            // aligned bulk. Publish only the exact missing suffix, before
+                            // any transfer submissions, through the existing synchronous
+                            // tensor_set path. Never allow an overlapping DMA write.
+                            if(!tail_ready&&n&&r.reference&&enabled("WDS_NVME_STARTUP_INGRESS_LOGITS")&&
+                               enabled("WDS_NVME_EARLY_GPU_LAYER")){
+                                const auto& f=scope->early_first_logits;
+                                const bool required=r.tensor==f.norm_weight||r.tensor==f.output_weight||
+                                    std::find(f.spec.qkv.begin(),f.spec.qkv.end(),r.tensor)!=f.spec.qkv.end()||
+                                    std::find(f.spec.layer.weights.begin(),f.spec.layer.weights.end(),r.tensor)!=f.spec.layer.weights.end();
+                                const auto tail=r.bytes-n;
+                                const auto tail_end=hi+tail;
+                                const bool disjoint=std::none_of(merged.begin(),merged.end(),[&](const auto& m){
+                                    return m.owner==e.owner&&hi<m.buffer_offset+m.bytes&&m.buffer_offset<tail_end;
+                                });
+                                if(required&&tail<alignment&&!(hi%4)&&!(tail%4)&&disjoint&&
+                                   r.tensor->buffer==e.owner&&!r.tensor->view_src&&ggml_is_contiguous(r.tensor)){
+                                    const auto edge_start=std::chrono::steady_clock::now();
+                                    ggml_backend_tensor_set(r.tensor,r.reference+n,n,tail);
+                                    const auto duration=std::chrono::steady_clock::now()-edge_start;
+                                    edge_elapsed+=duration;
+                                    early_tails.push_back(r.tensor);
+                                    tail_ready=true;
+                                    std::fprintf(stderr,"roots ingress tail prepared: tensor=%s offset=%zu bytes=%zu ms=%.3f\n",
+                                        ggml_get_name(r.tensor),n,tail,std::chrono::duration<double,std::milli>(duration).count());
+                                }else if(required){
+                                    std::fprintf(stderr,"roots ingress tail rejected: tensor=%s offset=%zu bytes=%zu disjoint=%d alignment=%zu\n",
+                                        ggml_get_name(r.tensor),n,tail,int(disjoint),alignment);
+                                }
+                            }
+                            if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&tail_ready)
                                 gpu_dependencies.emplace(r.tensor,ids);
-                            observer.dependencies.add(std::move(ids),n!=r.bytes);
+                            observer.dependencies.add(std::move(ids),!tail_ready);
                         }
                         for(size_t i=0;i<hosts.size();++i)
                             observer.dependencies.add({merged.size()+i},false);
@@ -2081,7 +2114,9 @@ struct wds_vulkan_bar_loader::impl {
             const size_t bulk=e.valid&~(alignment-1);
             const size_t n=status==1&&bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
             // Only a CPU source pointer is used here, never a GPU pointer.
-            if(n<r.bytes){
+            const bool tail_already_published=status==1&&
+                std::find(early_tails.begin(),early_tails.end(),r.tensor)!=early_tails.end();
+            if(n<r.bytes&&!tail_already_published){
                 const auto edge_start=std::chrono::steady_clock::now();
                 ggml_backend_tensor_set(r.tensor,r.reference+n,n,r.bytes-n);
                 if(status==1)edge_elapsed+=std::chrono::steady_clock::now()-edge_start;

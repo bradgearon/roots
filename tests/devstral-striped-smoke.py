@@ -835,6 +835,9 @@ def main():
         any(r["queries"]>0 and 0<=r["hits"]<=r["queries"] for r in report["startup_plan_cache_rows"]))
     report["startup_ingress_logits_rows"]=[dict(dispatch_ms=float(d),finish_ms=float(f),ingress_end_ms=float(e))
         for d,f,e in re.findall(r"roots ingress logits completed: dispatch_ms=([\d.]+) finish_ms=([\d.]+) ingress_end_ms=([\d.]+)",text)]
+    report["startup_ingress_tail_rows"]=[dict(tensor=t,offset=int(o),bytes=int(b),ms=float(m))
+        for t,o,b,m in re.findall(r"roots ingress tail prepared: tensor=(\S+) offset=(\d+) bytes=(\d+) ms=([\d.]+)",text)]
+    report["startup_ingress_tail_rejections"]=re.findall(r"roots ingress tail rejected: ([^\r\n]+)",text)
     report["startup_ingress_logits_fallbacks"]=re.findall(r"roots ingress logits fallback: ([^\r\n]+)",text)
     report["startup_ingress_logits_prepared"]=bool(a.startup_ingress_logits and report["startup_ingress_logits_rows"])
     report["startup_ingress_logits_overlapped"]=bool(report["startup_ingress_logits_prepared"] and
