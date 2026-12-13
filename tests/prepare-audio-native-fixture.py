@@ -28,7 +28,12 @@ def main():
     p.add_argument("--frames", type=int, default=32)
     p.add_argument("--encoder-convs", action="store_true", help="include actual Whisper convolution weights and parity outputs")
     p.add_argument("--encoder-block", action="store_true", help="include encoder block zero and positional embeddings; implies --encoder-convs")
+    p.add_argument("--encoder-blocks", type=int, default=0, help="qualify consecutive encoder blocks starting at zero, 1..32")
     a = p.parse_args()
+    if not 0 <= a.encoder_blocks <= 32:
+        p.error("encoder-blocks must be 1..32 (or 0 to disable)")
+    if a.encoder_blocks:
+        a.encoder_block = True
     if a.encoder_block:
         a.encoder_convs = True
     if not (1 <= a.frames <= 64 and 0 <= a.offset):
@@ -99,7 +104,11 @@ def main():
             rows = len(y2)
             hidden = width * 4
             positions = weight("encoder.positional_embedding", (manifest["hparams"]["n_audio_ctx"],width))[:rows].copy()
-            prefix = "encoder.blocks.0."
+            count = a.encoder_blocks or 1
+            if count > manifest["hparams"]["n_audio_layer"]:
+                p.error("requested blocks exceed checkpoint depth")
+            final_norm = bool(a.encoder_blocks and count == manifest["hparams"]["n_audio_layer"])
+            prefix = ""
             def w(name, shape):
                 value = weight(prefix+name, shape)
                 extra.append(value)
@@ -119,32 +128,41 @@ def main():
                 return (0.5*z*(1+np.tanh(np.sqrt(2/np.pi)*(z+0.044715*z**3)))).astype(np.float32)
             extra.append(positions)
             x = y2 + positions
-            z = norm(x,"attn_ln")
-            q = linear(z,"attn.query",width)
-            k = linear(z,"attn.key",width,False)
-            v = linear(z,"attn.value",width)
-            dh = width//heads
-            qh,kh,vh = [p.reshape(rows,heads,dh).transpose(1,0,2).astype(np.float64) for p in (q,k,v)]
-            scores = (qh @ kh.transpose(0,2,1))/np.sqrt(dh)
-            scores -= scores.max(axis=-1,keepdims=True)
-            scores = np.exp(scores)
-            scores /= scores.sum(axis=-1,keepdims=True)
-            attended = (scores @ vh).transpose(1,0,2).reshape(rows,width).astype(np.float32)
-            x = x + linear(attended,"attn.out",width)
-            z = norm(x,"mlp_ln")
-            z = gelu(linear(z,"mlp.0",hidden))
-            x = x + linear(z,"mlp.2",width)
-            extra.append(x)
-            print(f"actual_encoder_block=0 heads={heads} head_width={dh} mlp_width={hidden} attention=unmasked_window")
+            for block in range(count):
+                prefix = f"encoder.blocks.{block}."
+                z = norm(x,"attn_ln")
+                q = linear(z,"attn.query",width)
+                k = linear(z,"attn.key",width,False)
+                v = linear(z,"attn.value",width)
+                dh = width//heads
+                qh,kh,vh = [p.reshape(rows,heads,dh).transpose(1,0,2).astype(np.float64) for p in (q,k,v)]
+                scores = (qh @ kh.transpose(0,2,1))/np.sqrt(dh)
+                scores -= scores.max(axis=-1,keepdims=True)
+                scores = np.exp(scores)
+                scores /= scores.sum(axis=-1,keepdims=True)
+                attended = (scores @ vh).transpose(1,0,2).reshape(rows,width).astype(np.float32)
+                x = x + linear(attended,"attn.out",width)
+                z = norm(x,"mlp_ln")
+                z = gelu(linear(z,"mlp.0",hidden))
+                x = x + linear(z,"mlp.2",width)
+                extra.append(x)
+                print(f"actual_encoder_block={block} heads={heads} head_width={dh} mlp_width={hidden} attention=unmasked_window")
+            if final_norm:
+                prefix = "encoder."
+                x = norm(x,"ln_post")
+                extra.append(x)
+                print("encoder_final_norm_reference=yes")
     a.output.parent.mkdir(parents=True,exist_ok=True)
     if a.output.resolve() in (a.reference.resolve(),a.whisper_model.resolve()):
         p.error("output would overwrite source")
     with a.output.open("wb") as f:
-        f.write(struct.pack("<8sIII",b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0"),a.frames,mels,n))
+        f.write(struct.pack("<8sIII",b"RFAUD4\0\0" if a.encoder_blocks else (b"RFAUD3\0\0" if a.encoder_block else (b"RFAUD2\0\0" if a.encoder_convs else b"RFAUD1\0\0")),a.frames,mels,n))
         if a.encoder_convs:
             f.write(struct.pack("<I",width))
         if a.encoder_block:
             f.write(struct.pack("<I",heads))
+        if a.encoder_blocks:
+            f.write(struct.pack("<II",count,int(final_norm)))
         for v in (pcm,filters,power,logmel,*extra):
             f.write(np.asarray(v,dtype="<f4",order="C").tobytes())
     print(f"native_audio_fixture={a.output} frames={a.frames} mels={mels} offset={a.offset}s samples={n}")
