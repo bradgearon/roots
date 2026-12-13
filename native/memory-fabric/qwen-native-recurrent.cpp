@@ -145,10 +145,10 @@ int main(int argc,char** argv){
                 stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
         };
-        auto step=[&](const std::vector<float>& value,uint32_t head){
-            require(position<capacity&&head<heads,"session context or head limit");
+        auto step=[&](const std::vector<float>& value,uint32_t head,bool project=true){
+            require(position<capacity&&(!project||head<heads),"session context or head limit");
             float pf=float(position++);mem.upload(ptr(input),value.data(),d*4);mem.upload(ptr(pos),&pf,4);
-            launch(0);launch(head+1);
+            launch(0);if(project)launch(head+1);
         };
         // Warm every head graph twice, with actual model weights and dynamic KV.
         const auto warm_start=std::chrono::steady_clock::now();
@@ -169,14 +169,21 @@ int main(int argc,char** argv){
             if(command=='R'){position=0;prefix=0;std::cout.put('K').flush();continue;}
             if(command=='M'){require(position>0,"empty session prefix");prefix=position;std::cout.put('K').flush();continue;}
             if(command=='B'){require(prefix>0,"session prefix not initialized");position=prefix;std::cout.put('K').flush();continue;}
-            require(command=='S',"session command");
+            // P advances KV without a projection/readback. L returns logits
+            // only; the predictor does not consume its final hidden state.
+            require(command=='S'||command=='P'||command=='L',"session command");
             uint32_t head=0;require(bool(std::cin.read(reinterpret_cast<char*>(&head),4))&&bool(std::cin.read(reinterpret_cast<char*>(value.data()),d*4)),"truncated session input");
             for(float f:value)require(std::isfinite(f),"nonfinite session input");
-            step(value,head);
-            mem.download(ptr(hidden),h.data(),d*4);mem.download(ptr(logits[head]),scores.data(),vocab*4);
-            for(float f:h)require(std::isfinite(f),"nonfinite session hidden");
+            step(value,head,command!='P');
+            if(command=='P'){std::cout.put('K').flush();continue;}
+            if(command=='S'){
+                mem.download(ptr(hidden),h.data(),d*4);
+                for(float f:h)require(std::isfinite(f),"nonfinite session hidden");
+            }
+            mem.download(ptr(logits[head]),scores.data(),vocab*4);
             for(float f:scores)require(std::isfinite(f),"nonfinite session logits");
-            std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(h.data()),d*4);
+            std::cout.put('K');
+            if(command=='S')std::cout.write(reinterpret_cast<const char*>(h.data()),d*4);
             std::cout.write(reinterpret_cast<const char*>(scores.data()),vocab*4).flush();
         }
         return 0;
