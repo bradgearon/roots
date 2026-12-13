@@ -43,8 +43,8 @@ it is not yet managed by the existing Fabric object table or residency budget.
 
 Reported resident bytes count payload plus directory, not driver allocation
 granularity or temporary source, scan buffers, and output. Pack timings include
-allocation and size synchronization; the first timing in the test also includes
-the queued ingress. Unpack timings exclude D2H. Synthetic fixtures are not a
+allocation and size synchronization; timings in the test can also include
+queued ingress. Unpack timings exclude D2H. Synthetic fixtures are not a
 claim of model compression or sustained throughput. Already quantized and
 high-entropy weights may not compress; floating point is treated as raw bits.
 
