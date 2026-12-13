@@ -106,12 +106,16 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 auto& stage=stages.back();
                 if(item.code==ca::op::reg_add){
                     uses_bank=true;
-                    stage.push_back({SIZE_MAX,6,static_cast<uint32_t>(item.ra),static_cast<uint32_t>(item.rb),static_cast<uint32_t>(item.rd)});
+                    stage.push_back({SIZE_MAX,6,item.aot_graph?item.graph_mul:static_cast<uint32_t>(item.ra),item.aot_graph?item.graph_add:static_cast<uint32_t>(item.rb),item.aot_graph?item.graph_slot:static_cast<uint32_t>(item.rd)});
                     ++descriptors;continue;
                 }
                 const bool write=item.code!=ca::op::reduce_reg;
                 uint32_t opcode=0,mul=0,add=0,slot=0;
-                if(item.code==ca::op::exec){
+                if(item.aot_graph){
+                    opcode=item.graph_opcode;mul=item.graph_mul;add=item.graph_add;slot=item.graph_slot;
+                    if(item.code==ca::op::reduce_reg)uses_bank=defines_bank=true;
+                    if(item.code==ca::op::exec_reg)uses_bank=true;
+                }else if(item.code==ca::op::exec){
                     auto f=ca::affine_coefficients(item);mul=f.mul;add=f.add;
                 }else if(item.code==ca::op::fill){
                     opcode=1;add=static_cast<uint32_t>(item.value);
@@ -120,10 +124,13 @@ static void execute(fabric& memory,const ca::plan& p,bool ram,std::ostream& log,
                 }else if(item.code==ca::op::exec_reg){
                     uses_bank=true;opcode=item.value==1?4:5;slot=static_cast<uint32_t>(item.ra);
                 }else throw std::logic_error("invalid graph command");
+                const auto before=descriptors;
                 rv::visit(get(item.x),item.offset,item.size,write,[&](const address& h,bytes n){
                     stage.push_back({bindings.size(),opcode,mul,add,slot});
                     bindings.push_back({h,n,write});++descriptors;
                 });
+                if(item.descriptor_count&&descriptors-before!=item.descriptor_count)
+                    throw std::logic_error("graph descriptor template mismatch");
             }
             if(uses_bank&&!bank){
                 if(!defines_bank)throw std::logic_error("missing graph register bank");
