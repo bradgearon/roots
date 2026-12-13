@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack, matmul_f16_weight };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack, matmul_f16_weight, transpose_f32, channel_store };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::matmul_f16_weight||o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::transpose_f32||o==op::channel_store||o==op::matmul_f16_weight||o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -141,6 +141,19 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
     const auto& d=reg(p,i.dst);const auto& a=reg(p,i.a);
     if(i.matrix!=assembly::matrix_route::automatic||d.type!=dtype::f32||d.rank!=2)
         throw std::invalid_argument("transformer output/policy");
+    if(i.code==op::transpose_f32){
+        if(i.b!=none||i.imm!=0||a.type!=dtype::f32||a.rank!=2||
+           a.shape[0]!=d.shape[1]||a.shape[1]!=d.shape[0]||overlaps(a.address,d.address))
+            throw std::invalid_argument("transpose geometry");
+        return d.elements();
+    }
+    if(i.code==op::channel_store){
+        if(i.b!=none||a.type!=dtype::f32||a.rank!=2||a.shape[0]!=d.shape[0]||
+           !std::isfinite(i.imm)||i.imm<0||i.imm>16777216||std::floor(i.imm)!=i.imm||
+           a.shape[1]>d.shape[1]||uint64_t(i.imm)>d.shape[1]-a.shape[1]||overlaps(a.address,d.address))
+            throw std::invalid_argument("channel store geometry");
+        return a.elements();
+    }
     if(i.code==op::window_pack){
         const auto count=a.elements();
         if(i.b!=none||a.type!=dtype::f32||!std::isfinite(i.imm)||i.imm<1||
@@ -407,6 +420,18 @@ inline float read_quantized(dtype type,const unsigned char* src,uint64_t index){
 }
 inline void transformer_reference(const program& p,const instruction& i,const std::vector<unsigned char*>& ptr){
     const auto& v=reg(p,i.dst);auto* d=ptr[i.dst];auto* a=ptr[i.a];
+    if(i.code==op::transpose_f32){
+        const auto& src=reg(p,i.a);
+        for(uint64_t row=0;row<src.shape[0];++row)for(uint64_t col=0;col<src.shape[1];++col)
+            write_f32(d,col*src.shape[0]+row,read_f32(a,row*src.shape[1]+col));
+        return;
+    }
+    if(i.code==op::channel_store){
+        const auto& src=reg(p,i.a);
+        for(uint64_t row=0;row<src.shape[0];++row)
+            std::memcpy(d+(row*v.shape[1]+uint64_t(i.imm))*4,a+row*src.shape[1]*4,src.shape[1]*4);
+        return;
+    }
     if(i.code==op::window_pack){
         const uint64_t stride=uint64_t(i.imm),width=v.shape[1];
         for(uint64_t row=0;row<v.shape[0];++row)
