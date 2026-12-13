@@ -278,7 +278,10 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         throw std::runtime_error("early fused GPU QKV eligibility");
     const auto& w=spec.weights;
     const int64_t d=spec.head_dim,h=spec.heads,hk=spec.kv_heads;
-    if((w.size()!=5&&w.size()!=6)||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
+    if(spec.qwen2_biases&&(destination||fused_qkv||resident||first_logits||trace||
+       enabled("WDS_NVME_EARLY_PREFIX_REUSE")))
+        throw std::runtime_error("Qwen2 early layer is CPU comparison only");
+    if((spec.qwen2_biases?w.size()!=8:(w.size()!=5&&w.size()!=6))||!n||n>128||d<=0||h<=0||hk<=0||h%hk||
        d>1024||h>256||!w[1]||!std::isfinite(spec.eps)||spec.eps<=0)
         throw std::runtime_error("early layer eligibility");
     // Mistral3 resolves the default (zero metadata scale) to 1/sqrt(d)
@@ -309,6 +312,14 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
                          !ggml_backend_buffer_is_host(t->buffer))||
            !ggml_backend_supports_buft(backend,ggml_backend_buffer_get_type(t->buffer)))
             throw std::runtime_error("early layer weight buffer unsupported");
+    }
+    if(spec.qwen2_biases){
+        for(size_t i=5;i<8;++i){
+            const auto* b=w[i];
+            if(b->type!=GGML_TYPE_F32||b->ne[0]!=d*(i==5?h:hk)||
+               b->ne[1]!=1||b->ne[2]!=1||b->ne[3]!=1)
+                throw std::runtime_error("Qwen2 early layer bias shape");
+        }
     }
     if(fused_qkv){
         for(size_t i=0;i<4;++i){
@@ -355,12 +366,22 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
     // The probe admits at most 128 tokens; live KV views pad to 256.
     const size_t nk=GGML_PAD(n,256);
     auto* mask32=ggml_new_tensor_2d(c,GGML_TYPE_F32,nk,n);
-    auto* factors=w.size()==6?w[5]:nullptr;
+    auto* factors=!spec.qwen2_biases&&w.size()==6?w[5]:nullptr;
+    auto* q_live=q0; auto* k_live=k0; auto* v_live=v0;
+    if(spec.qwen2_biases){
+        auto add_bias=[&](ggml_tensor* raw,ggml_tensor* bias,int64_t heads){
+            auto* flat=ggml_reshape_2d(c,raw,d*heads,n);
+            return ggml_reshape_3d(c,ggml_add(c,flat,bias),d,heads,n);
+        };
+        q_live=add_bias(q0,w[5],h);
+        k_live=add_bias(k0,w[6],hk);
+        v_live=add_bias(v0,w[7],hk);
+    }
     auto rotate=[&](ggml_tensor* t){
-        return ggml_rope_ext(c,t,pos,factors,int(d),GGML_ROPE_TYPE_NORMAL,spec.ctx_orig,
+        return ggml_rope_ext(c,t,pos,factors,int(d),spec.qwen2_biases?GGML_ROPE_TYPE_NEOX:GGML_ROPE_TYPE_NORMAL,spec.ctx_orig,
             spec.base,spec.scale,spec.ext_factor,spec.attn_factor,spec.beta_fast,spec.beta_slow);
     };
-    auto* q_rot=rotate(q0);
+    auto* q_rot=rotate(q_live);
     ggml_tensor* temp=nullptr;
     if(spec.temp_scale!=0.0f){
         if(!spec.temp_length)throw std::runtime_error("early layer attention temperature length");
@@ -368,12 +389,12 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         q_rot=ggml_mul(c,q_rot,temp);
     }
     auto* q=ggml_permute(c,q_rot,0,2,1,3);
-    auto* k_rot=rotate(k0);
+    auto* k_rot=rotate(k_live);
     // Pad in F32 before the cast (CPU pad supports F32). Preserve the
     // original unpadded projections for diagnostics. All added rows are
     // zero, and masked with -infinity below.
     auto* k_padded=ggml_cast(c,ggml_pad(c,k_rot,0,0,nk-n,0),GGML_TYPE_F16);
-    auto* v_padded=ggml_cast(c,ggml_pad(c,v0,0,0,nk-n,0),GGML_TYPE_F16);
+    auto* v_padded=ggml_cast(c,ggml_pad(c,v_live,0,0,nk-n,0),GGML_TYPE_F16);
     auto* k=ggml_permute(c,k_padded,0,2,1,3);
     auto* v=ggml_permute(c,v_padded,0,2,1,3);
     auto* mask=ggml_cast(c,mask32,GGML_TYPE_F16);
@@ -390,12 +411,12 @@ early_embedding_result roots_compute_layer(const wds_early_layer_spec& spec,
         attn_out=ggml_get_rows(c,attn_out,selected);
         residual_input=ggml_get_rows(c,x,selected);
     }
-    auto* residual=first_logits?ggml_add(c,attn_out,residual_input):ggml_add(c,x,attn_out);
+    auto* residual=(first_logits||spec.qwen2_biases)?ggml_add(c,attn_out,residual_input):ggml_add(c,x,attn_out);
     auto* norm=ggml_mul(c,ggml_rms_norm(c,residual,spec.eps),w[1]);
     auto* up=ggml_mul_mat(c,w[2],norm);
     auto* gate=ggml_mul_mat(c,w[3],norm);
     auto* ffn=ggml_mul_mat(c,w[4],ggml_swiglu_split(c,gate,up));
-    auto* out=first_logits?ggml_add(c,ffn,residual):ggml_add(c,residual,ffn);
+    auto* out=(first_logits||spec.qwen2_biases)?ggml_add(c,ffn,residual):ggml_add(c,residual,ffn);
     ggml_tensor* logits=nullptr;
     if(first_logits){
         auto* nw=first_logits->norm_weight;
