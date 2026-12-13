@@ -99,6 +99,46 @@ Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp' 'buf->wds_concurrent_
     vk::ExternalMemoryBufferCreateInfo external_memory_bci;
 '@
 }
+# Opt-in strict memory selection only while the existing sector-weight
+# allocator holds its thread-local scope. Ordinary KV/scratch allocations
+# keep upstream ReBAR preference. Never mutate the device-wide policy.
+Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp' 'static bool wds_vk_weight_local_only()' {
+    param($s)
+    $s=Replace-One $s 'static std::vector<uint32_t> ggml_vk_find_memory_properties(' @'
+#ifdef _WIN32
+static bool wds_vk_weight_local_only() {
+    const char * value = std::getenv("WDS_NVME_WEIGHT_LOCAL_ONLY");
+    return wds_concurrent_weight_scope && value && value[0] == '1' && value[1] == '\0';
+}
+#endif
+static std::vector<uint32_t> ggml_vk_find_memory_properties(
+'@
+    # The preceding replacement ends at the opening parenthesis. Keep
+    # the remainder of the original parameter list intact.
+    $s=Replace-One $s '        vk::MemoryType memory_type = mem_props->memoryTypes[i];' @'
+        vk::MemoryType memory_type = mem_props->memoryTypes[i];
+#ifdef _WIN32
+        if (wds_vk_weight_local_only() &&
+            (!(memory_type.propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal) ||
+             (memory_type.propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible))) {
+            continue;
+        }
+#endif
+'@
+    $s=Replace-One $s '        if (device->prefer_host_memory) {' @'
+#ifdef _WIN32
+        if (wds_vk_weight_local_only()) {
+            if (device->uma) {
+                throw vk::OutOfDeviceMemoryError("Roots strict local weight allocation requires discrete GPU memory");
+            }
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal});
+            GGML_LOG_INFO("roots scoped weight allocation: bytes=%zu device_local=1 host_visible=0\n", size);
+        } else
+#endif
+        if (device->prefer_host_memory) {
+'@
+    $s
+}
 Edit-Source 'ggml/src/ggml-vulkan/ggml-vulkan.cpp' '// WDS_VULKAN_GPU_PUBLICATION_V1' {
     param($s)
     Replace-One $s '#include "wds-vulkan-bar-backend.inc"' @'
