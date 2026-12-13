@@ -318,12 +318,15 @@ DONE:
         bytes descriptor_upload_bytes=0;
         bool cache_hit=false,descriptor_hit=false,replayed=false,captured=false;
         unsigned graph_launches=0;
+        uint64_t readback_mask=0;
+        bytes scalar_readback_bytes=0;
+        std::array<uint64_t,64> scalar_values{};
     };
     // One ordered nonblocking stream. All graph bindings, including the
     // private bank, remain under the Fabric lock through the terminal event.
     static graph_execution execute_graph(const std::vector<fabric::native_span>& spans,
             const std::vector<fabric::native_binding>& bindings,
-            const std::vector<std::vector<graph_op>>& stages,bool has_bank,bool stable=false){
+            const std::vector<std::vector<graph_op>>& stages,bool has_bank,bool stable=false,uint64_t readback_mask=0){
         constexpr size_t limit=8192,slots=64;
         if(spans.empty()||spans.size()!=bindings.size()||stages.empty()||stages.size()>limit)
             throw std::invalid_argument("graph bindings");
@@ -343,6 +346,7 @@ DONE:
                 throw std::invalid_argument("graph register bank");
             bank=bank_allocation->ptr_;
         }
+        if(readback_mask&&!has_bank)throw std::invalid_argument("graph result requires bank");
         struct dispatch {size_t offset;unsigned regions,blocks;};
         std::vector<descriptor> table;table.reserve(std::min(limit,payload+slots));
         std::vector<dispatch> dispatches;dispatches.reserve(stages.size());
@@ -404,6 +408,8 @@ DONE:
                 std::max<uint64_t>(1,std::min<uint64_t>(128,2048/stage.size()))));
             dispatches.push_back({first*sizeof(descriptor),static_cast<unsigned>(stage.size()),blocks});
         }
+        for(size_t i=0;i<slots;++i)if((readback_mask&(uint64_t(1)<<i))&&!defined[i])
+            throw std::invalid_argument("graph result must be defined by this graph");
         using clock=std::chrono::steady_clock;
         auto ms=[](auto t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         cuda_api::scope scope(api);
@@ -422,6 +428,7 @@ DONE:
         auto host_free=api.symbol<result(*)(void*)>("cuMemFreeHost");
         auto upload=api.symbol<result(*)(deviceptr,const void*,size_t,void*)>("cuMemcpyHtoDAsync_v2");
         auto memset=api.symbol<result(*)(deviceptr,unsigned char,size_t,void*)>("cuMemsetD8Async");
+        auto download=readback_mask?api.symbol<result(*)(void*,deviceptr,size_t,void*)>("cuMemcpyDtoHAsync_v2"):nullptr;
         graph_execution out;auto begin=clock::now();
         out.cache_hit=api.graph_module!=nullptr;
         if(!api.graph_module){
@@ -432,7 +439,7 @@ DONE:
                 cuda_check(get(&fn,mod,"graph_stage"));
                 cuda_check(stream_create(&stream,1)); // CU_STREAM_NON_BLOCKING
                 cuda_check(event_create(&event,2)); // CU_EVENT_DISABLE_TIMING
-                cuda_check(host_alloc(&host,capacity,0));
+                cuda_check(host_alloc(&host,capacity+slots*sizeof(uint64_t),0));
                 cuda_check(api.alloc(&device_table,capacity));
             }catch(...){
                 if(device_table&&api.free_mem(device_table)!=0)std::abort();
@@ -455,7 +462,7 @@ DONE:
             for(const auto& b:bindings){key.push_back(b.base.registration_id);key.push_back(b.base.generation);key.push_back(b.base.offset);key.push_back(b.length);key.push_back(b.writable);}
             for(const auto& d:dispatches){key.push_back(d.offset);key.push_back(d.regions);key.push_back(d.blocks);}
             uint64_t mask=0;for(size_t i=0;i<slots;++i)if(zero[i])mask|=uint64_t(1)<<i;
-            key.push_back(mask);
+            key.push_back(mask);key.push_back(readback_mask);
         }
         const bool hit=stable&&api.graph_cached_key==key&&api.graph_cached_table.size()==table_bytes&&
             std::memcmp(api.graph_cached_table.data(),table.data(),table_bytes)==0;
@@ -480,6 +487,7 @@ DONE:
                 api.graph_exec_destroy=api.symbol<graph_destroy_t>("cuGraphExecDestroy");
             }catch(const std::exception&){begin_capture=nullptr;}
         }
+        auto* host_results=static_cast<unsigned char*>(api.graph_host)+capacity;
         auto enqueue_stages=[&](){
             for(size_t i=0;i<slots;++i)if(zero[i]){
                 cuda_check(memset(bank+i*8,0,8,stream));
@@ -488,6 +496,14 @@ DONE:
                 auto device_table=api.graph_table+d.offset;
                 void* args[]={&device_table,&bank};
                 cuda_check(launch(api.graph_kernel,d.blocks,d.regions,1,256,1,1,0,stream,args,nullptr));
+            }
+            // Copy only requested, graph-defined slots into context-owned
+            // pinned storage, on the same stream and before the terminal event.
+            for(size_t i=0;i<slots;){
+                if(!(readback_mask&(uint64_t(1)<<i))){++i;continue;}
+                const auto first=i++;
+                while(i<slots&&(readback_mask&(uint64_t(1)<<i)))++i;
+                cuda_check(download(host_results+first*8,bank+first*8,(i-first)*8,stream));
             }
         };
         out.launches=static_cast<unsigned>(dispatches.size());
@@ -507,7 +523,7 @@ DONE:
                 }
             }
             if(stable&&begin_capture&&!api.graph_exec){
-                // Thread-local capture; only GPU resets and kernel nodes.
+                // Thread-local capture; resets, kernels and optional pinned DtoH nodes.
                 cuda_check(begin_capture(stream,1));
                 void* captured=nullptr;
                 try{enqueue_stages();}
@@ -532,6 +548,10 @@ DONE:
             cuda_check(event_record(api.graph_event,stream));out.enqueue_ms=ms(begin);
             begin=clock::now();
             cuda_check(event_sync(api.graph_event));out.wait_ms=ms(begin);out.completion_waits=1;
+            out.readback_mask=readback_mask;
+            for(size_t i=0;i<slots;++i)if(readback_mask&(uint64_t(1)<<i)){
+                std::memcpy(&out.scalar_values[i],host_results+i*8,8);out.scalar_readback_bytes+=8;
+            }
             return out;
         }catch(...){
             if(stream_sync(stream)!=0)std::abort();
