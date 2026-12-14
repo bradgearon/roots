@@ -1390,6 +1390,69 @@ static unsigned number(const char* s,unsigned lo,unsigned hi){
     require(pos==std::strlen(s)&&v>=lo&&v<=hi,"invalid integer option");return unsigned(v);
 }
 static Options options(int argc,char** argv){
+    // The local plan is data, not a command or executable path. Expand
+    // only the qualified route's native storage options; explicit CLI
+    // overrides are parsed last. No Python or external process.
+    for(int i=1;i<argc;++i)if(std::string(argv[i])=="--plan"){
+        require(i+1<argc,"missing --plan value");
+        const auto plan_path=fs::absolute(fs::u8path(argv[i+1]));
+        require(fs::file_size(plan_path)<=4ull*1024*1024,"model plan extent");
+        std::ifstream in(plan_path,std::ios::binary);
+        auto p=nlohmann::json::parse(in);const auto& c=p.at("config");
+        require(c.at("schema")==1&&c.at("format")=="rct","native plan must be RCT schema 1");
+        const auto package=fs::u8path(p.at("package").get<std::string>());
+        require(package.is_absolute()&&digest(package/"package.rct")==p.at("package_sha256").get<std::string>(),"model plan package identity");
+        unsigned chosen=0;
+        for(const auto& candidate:p.at("candidates"))
+            if(candidate.at("label")==p.at("route")&&!candidate.value("benchmark_only",false)&&
+                candidate.at("args")==p.at("args")&&candidate.at("package")==p.at("package"))++chosen;
+        require(chosen==1,"model plan route contract");
+        // This loader validates package integrity itself, and RAX
+        // admission re-audits the arithmetic. A new binary cannot
+        // claim the prior measured speed qualification.
+        auto gpu=c.at("device_uuid").get<std::string>();
+        require(gpu.size()==40&&gpu.substr(0,4)=="GPU-"&&
+            gpu.find_first_not_of("0123456789abcdefABCDEF-",4)==std::string::npos,"model plan GPU UUID");
+        if(auto* current=std::getenv("CUDA_VISIBLE_DEVICES");current&&*current)
+            require(gpu==current,"model plan conflicts with CUDA_VISIBLE_DEVICES");
+        require(_putenv_s("CUDA_VISIBLE_DEVICES",gpu.c_str())==0,"model plan device selection");
+        auto qualification=c.value("qualification",std::string("full"));
+        for(const auto& candidate:p.at("candidates"))if(candidate.at("label")==p.at("route"))
+            qualification=candidate.value("qualification",qualification);
+        require(qualification=="quick"||qualification=="full","model plan qualification");
+        require(_putenv_s("ROOTS_RCT_QUALIFICATION",qualification.c_str())==0,"model plan qualification policy");
+        std::vector<std::string> args{argv[0],"--package",package.u8string(),
+            "--gpu-layers",std::to_string(c.value("rct_layers",256)),
+            "--ctx",std::to_string(c.at("context").get<unsigned>())};
+        const auto& flags=p.at("args");
+        require(flags.is_array()&&flags.size()%2==0&&flags.size()<=128,"model plan flag extent");
+        const std::set<std::string> allowed={"--startup-route","--startup-direct","--overlap-native",
+            "--startup-overlap-slots","--progressive-first-wave","--progressive-first-hash",
+            "--compact-zero-blocks","--packed-map","--prefix-route","--deferred-window-retire",
+            "--map","--map-read-mib","--lookahead-mib","--verify-workers","--audit-workers",
+            "--native-batch","--audit-split","--shared-batch-workspace","--map-parallel",
+            "--map-workers","--map-pipeline","--map-queue-depth","--map-readers","--map-io-chunk-kib",
+            "--upload-depth","--upload-chunk-mib","--threads","--threads-batch","--rax-live",
+            "--rax-backend-filter","--cuda-streaming"};
+        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve";
+        for(std::size_t j=0;j<flags.size();j+=2){
+            auto flag=flags[j].get<std::string>(),value=flags[j+1].get<std::string>();
+            require(allowed.count(flag)&&value.find('\0')==std::string::npos,"unsupported model plan option");
+            // First-prompt streaming cannot be used in a resident HTTP
+            // server; fail rather than silently change the qualified route.
+            require(!server||flag!="--cuda-streaming"||value=="0","select a non-streaming RCT plan for server mode");
+            args.push_back(std::move(flag));args.push_back(std::move(value));
+        }
+        for(int j=1;j<argc;++j){
+            if(j==i){++j;continue;}
+            require(std::string(argv[j])!="--plan","multiple model plans");
+            args.emplace_back(argv[j]);
+        }
+        std::vector<char*> av;for(auto& arg:args)av.push_back(arg.data());
+        std::cerr<<"rct_native_plan=yes route="<<p.at("route").get<std::string>()
+            <<" native_package_integrity=yes previous_performance_not_assumed=yes\n";
+        return options(int(av.size()),av.data());
+    }
     Options o;o.package=fs::absolute(argv[0]).parent_path();
     for(int i=1;i<argc;++i){
         std::string a=argv[i];
@@ -1478,7 +1541,7 @@ static Options options(int argc,char** argv){
         o.temperature=0;
     }
     require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic","RCT selection supports gpu@auto+elastic+workers");
-    if(o.serve){require(o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");o.speed=true;}
+    if(o.serve){require(o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");o.speed=true;require(roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path()).cap==UINT64_MAX,"fixed RCT placement cannot honor finite elastic pool cap");}
     if(o.prompt.empty()&&!o.smoke&&!o.serve)o.interactive=true;
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
         "CUDA streaming requires a known prompt, no isolated/RAX routes or legacy loader");
@@ -1486,7 +1549,7 @@ static Options options(int argc,char** argv){
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
-        <<"              [--serve --port N --selection gpu@auto+elastic+workers --gpu-layers N]\n"
+        <<"              [--plan model.plan.json] [--serve --port N --selection gpu@auto+elastic+workers --gpu-layers N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
@@ -1902,7 +1965,8 @@ static int serve(Generator& run,Options o){
             // Never silently continue when the fixed RCT placement
             // violates the owner floor. Elastic expert paging is a
             // distinct backend capability, not implied by this alias.
-            if(free_gpu()<roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path()).floor){
+            const auto limits=roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path());
+            if(limits.cap!=UINT64_MAX||free_gpu()<limits.floor){
                 reply(res,503,{{"error","GPU residency headroom unavailable"}});return;
             }
             const auto before=run.memo?run.memo->lookups():0,hit=run.memo?run.memo->hits():0;
