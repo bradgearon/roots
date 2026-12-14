@@ -8,6 +8,7 @@ are private. Codec integration uses separately warmed native programs.
 import argparse
 import contextlib
 import concurrent.futures
+from collections import OrderedDict
 import hashlib
 import json
 import importlib.util
@@ -309,6 +310,8 @@ class Acoustic:
             self.capacity=capacity
             self.prefix_language=None;self.prefix_count=0
             self.prefix_embeddings={}
+            # Session-only bounded cache of immutable projected text tails.
+            self.prompt_cache=OrderedDict();self.prompt_cache_bytes=0
             self.projected_role=self.project([int(model.scalar("qwen3-tts.text.im_start_id"))]+self.bpe.encode("assistant\n"))
             if self.projected_role.shape[0]!=3: raise ValueError("unexpected Qwen role tokenization")
             self.native_predictor=native_predictor
@@ -336,8 +339,20 @@ class Acoustic:
             rows.extend((t["pad"]+self.voice,t["bos"]+table[c["pad"]]))
             self.prefix_embeddings[language]=tuple(rows)
         rows=self.prefix_embeddings[language]
-        tail=list(self.project(ids)+table[c["pad"]])
-        tail.extend((t["eos"]+table[c["pad"]],t["pad"]+table[c["bos"]]))
+        key=tuple(ids)
+        self.prompt_cache_hit=key in self.prompt_cache
+        if self.prompt_cache_hit:
+            tail=self.prompt_cache[key];self.prompt_cache.move_to_end(key)
+        else:
+            tail=list(self.project(ids)+table[c["pad"]])
+            tail.extend((t["eos"]+table[c["pad"]],t["pad"]+table[c["bos"]]))
+            tail=np.asarray(tail,dtype=np.float32);tail.flags.writeable=False
+            size=tail.nbytes+len(key)*40
+            if size<=8*1024*1024:
+                while self.prompt_cache and (len(self.prompt_cache)>=128 or self.prompt_cache_bytes+size>8*1024*1024):
+                    old_key,old=self.prompt_cache.popitem(last=False)
+                    self.prompt_cache_bytes-=old.nbytes+len(old_key)*40
+                self.prompt_cache[key]=tail;self.prompt_cache_bytes+=size
         return rows,tail
     def bridge(self,x):
         return x if self.mtp is None else (x@self.mtp.T+self.mtpb).astype(np.float32)
@@ -416,7 +431,7 @@ class Acoustic:
             h,scores=self.talker.step(next_x)
             talker_ms+=(time.perf_counter()-talker_start)*1000
         return np.asarray(frames,dtype=np.int32).reshape(-1,16),dict(first_code_ms=first or 0,
-            acoustic_ms=(time.perf_counter()-start)*1000,prompt_build_ms=prompt_build_ms,
+            acoustic_ms=(time.perf_counter()-start)*1000,prompt_build_ms=prompt_build_ms,prompt_cache_hit=self.prompt_cache_hit,
             prefill_ms=prefill_ms,predictor_ms=predictor_ms,talker_ms=talker_ms,delivery_ms=delivery_ms,stop=stop)
     def close(self): self.stack.close()
     def __enter__(self): return self
@@ -714,11 +729,11 @@ def cached_voice(a,fingerprints=None):
     print("qwen_voice_cache_hit=no extraction_runs=1",flush=True)
     return v
 
-def native_channel(engine,output):
+def native_channel(engine,output,shared_pcm=None):
     # Only this private pipe carries audio, never diagnostics. Header:
     # RQA1, then S + <u32 text bytes,u32 language bytes,u32 seed,u8 stream>
     # and UTF-8 payload; replies P + u32 samples + f32le, D, or E.
-    output.write(b"RQA1");output.flush()
+    output.write(b"RQA2" if shared_pcm is not None else b"RQA1");output.flush()
     source=sys.stdin.buffer
     while True:
         command=source.read(1)
@@ -736,11 +751,14 @@ def native_channel(engine,output):
         prefix_count=8 if language=="auto" else 9
         if not tokens or prefix_count+len(tokens)+2+engine.frames>acoustic.capacity:
             output.write(b"I");output.flush();continue
+        if shared_pcm is not None: shared_pcm.begin()
         def sink(samples):
             pcm=np.asarray(samples,dtype="<f4").reshape(-1)
             if not len(pcm) or len(pcm)>engine.frames*1920 or not np.isfinite(pcm).all():
                 raise RuntimeError("native channel PCM bounds")
-            output.write(b"P"+struct.pack("<I",len(pcm)));output.write(pcm.tobytes());output.flush()
+            if shared_pcm is not None: shared_pcm.publish(output,pcm.tobytes())
+            else:
+                output.write(b"P"+struct.pack("<I",len(pcm)));output.write(pcm.tobytes());output.flush()
         try:
             if stream: _,stats=engine.synthesize_stream(text,sink,seed=seed,language=language)
             else:
@@ -749,7 +767,7 @@ def native_channel(engine,output):
             # Write a single stage record before releasing the request to the HTTP host.
             # Timings include native channel waits; overlapping stages are not additive.
             fields=' '.join(f'{k}={v:.3f}' for k,v in stats.items() if k.endswith('_ms'))
-            print(f"roots_native_channel_complete=yes format={'pcm' if stream else 'wav'} frames={stats['frames']} codec_calls={stats['codec_calls']} dac_rows={stats['dac_rows']} elapsed_ms={stats['total_ms']:.3f} {fields} stop={stats['stop']}",flush=True)
+            print(f"roots_native_channel_complete=yes format={'pcm' if stream else 'wav'} frames={stats['frames']} codec_calls={stats['codec_calls']} prompt_cache_hit={'yes' if stats['prompt_cache_hit'] else 'no'} dac_rows={stats['dac_rows']} elapsed_ms={stats['total_ms']:.3f} {fields} stop={stats['stop']}",flush=True)
             output.write(b"D");output.flush()
         except (BrokenPipeError,EOFError): return
         except Exception as exc:
@@ -772,6 +790,7 @@ def main():
     p.add_argument("--output",type=pathlib.Path,help="private WAV output (required outside server mode)")
     p.add_argument("--repeat",type=int,default=2)
     p.add_argument("--native-channel",action="store_true",help=argparse.SUPPRESS)
+    p.add_argument("--pcm-map-handle",type=int,help=argparse.SUPPRESS)
     p.add_argument("--serve",action="store_true",help="persistent local HTTP and WebSocket speech server")
     p.add_argument("--port",type=int,default=8086)
     p.add_argument("--stream-chunk-frames",type=int,default=4)
@@ -792,6 +811,7 @@ def main():
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
     a=p.parse_args()
     if a.native_channel and (a.serve or a.stream_test or a.interactive): p.error("native channel is exclusive")
+    if a.pcm_map_handle is not None and (not a.native_channel or os.name!="nt" or a.pcm_map_handle<=0): p.error("shared PCM requires private Windows native channel")
     channel_output=None
     if a.native_channel:
         channel_output=sys.stdout.buffer
@@ -826,7 +846,11 @@ def main():
         if a.serve or a.stream_test or a.native_channel:
             engine.qualify_stream(a.stream_chunk_frames,a.stream_first_frames,a.stream_overlap)
         if a.native_channel:
-            native_channel(engine,channel_output)
+            if a.pcm_map_handle is not None:
+                from roots_pcm_channel import SharedPCM
+                with SharedPCM(a.pcm_map_handle) as shared_pcm:
+                    native_channel(engine,channel_output,shared_pcm)
+            else: native_channel(engine,channel_output)
             return
         if a.serve:
             import roots_audio_server

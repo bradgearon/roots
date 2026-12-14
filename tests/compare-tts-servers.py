@@ -108,6 +108,7 @@ def compare_one(a,kind,exe,work):
              "--storage-threads","8","--map-read-mib","128","--map-queue-depth","8",
              "--map-io-chunk-kib","8192","--frames","32","--native-predictor",
              "--stream-first-frames",str(a.stream_first_frames),"--stream-chunk-frames",str(a.stream_chunk_frames)]
+        if a.shared_pcm: cmd.insert(cmd.index("--"),"--roots-shared-pcm")
         if kind=="roots-overlap": cmd+=["--stream-overlap"]
         if kind=="roots-shared": cmd+=["--shared-stream"]
         for stripe in a.stripe_dir: cmd+=["--stripe-dir",str(stripe)]
@@ -178,6 +179,9 @@ def compare_one(a,kind,exe,work):
                 if calls: record["codec_calls"]=int(calls[1])
                 dac_rows_match=re.search(r"\bdac_rows=(\d+)\b",line)
                 if dac_rows_match: record["dac_rows"]=int(dac_rows_match[1])
+                for key in ("prompt_cache_hit","pcm_transport","shared_pcm_bytes"):
+                    match=re.search(r"\b"+key+r"=(\w+)",line)
+                    if match: record[key]=int(match[1]) if key=="shared_pcm_bytes" else match[1]
                 stage_rows.append(record);print(json.dumps(record),flush=True)
     pred=cache/"code_pred.log"
     graph_active=bool(native and pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace"))
@@ -199,6 +203,8 @@ def compare_one(a,kind,exe,work):
         if not shared_verified: raise RuntimeError("shared codec/DAC storage was not verified")
     if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active,
                                 "warp_reduction_verified":warp_verified,"grouped_warp_reductions":warp_counts}),flush=True)
+    pcm_transport_verified=bool(native and any(x.get("pcm_transport")=="shared" and x.get("shared_pcm_bytes",0)>0 for x in stage_rows))
+    if native and a.shared_pcm and not pcm_transport_verified: raise RuntimeError("shared PCM transport not verified")
     summaries={}
     for fmt in ("pcm","wav"):
         selected=[r for r in rows if r["format"]==fmt]
@@ -208,7 +214,7 @@ def compare_one(a,kind,exe,work):
             summaries[fmt].update({k:statistics.mean(r[k] for r in selected) for k in
                 ("playback_underrun_ms","playback_max_gap_ms","playback_min_initial_buffer_ms","http_reads")})
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
-            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"formats":summaries,
+            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"shared_pcm_transport_verified":pcm_transport_verified if native else None,"formats":summaries,
             "stages":stage_rows,"format_parity":format_parity,"reference_parity":parity,
             "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
 
@@ -226,6 +232,7 @@ def main():
     p.add_argument("--compare-warp",action="store_true",help="test grouped warp-reduction kernel route in a separate serial Roots session")
     p.add_argument("--compare-shared",action="store_true",help="compare the combined codec/DAC shared-storage route")
     p.add_argument("--only-shared",action="store_true",help="run only the shared route; no live baseline comparison")
+    p.add_argument("--shared-pcm",action="store_true",help="use RQA2 shared PCM publication with updated standard server")
     p.add_argument("--stream-first-frames",type=int,default=1)
     p.add_argument("--stream-chunk-frames",type=int,default=8)
     p.add_argument("--repeat",type=int,default=10)
