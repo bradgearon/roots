@@ -3,6 +3,7 @@
 #include "../memory-fabric/rootsmap-reader.h"
 #include "../memory-fabric/transfer-compression/compression-assembly.h"
 #include "rax-runtime.h"
+#include "qk-ingress.h"
 #include "gguf.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -18,6 +19,8 @@ namespace mem=roots::memory;
 namespace ss=mem::striped;
 namespace rcp=mem::compression;
 namespace rt=roots::rax2::runtime;
+namespace qk=roots::rax2::qk_ingress;
+extern "C" cudaError_t roots_qk_unpack_device(const void*,void*,unsigned,unsigned,cudaStream_t);
 using clock_type=std::chrono::steady_clock;
 static void need(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
@@ -142,6 +145,49 @@ static void qualify(const Matrix& m,const unsigned char* bytes,const char* label
         <<" raw_dma_ms="<<raw_ms/repeat<<" forced_rcp1_dma_unpack_ms="<<compressed_ms/repeat
         <<" ordered_projection_ms="<<ordered_ms/projections<<" paired_projection_ms="<<paired_ms/projections
         <<" gpu_byte_parity=yes projection_bitwise=yes dense_fp32_weights=no live_decoder=no\n";
+    const auto qbegin=clock_type::now();
+    const auto qi=qk::pack(m.type,bytes,n);
+    const double qpack_ms=ms(qbegin);
+    const auto host=qk::unpack(qi);
+    need(host.size()==n&&!std::memcmp(host.data(),bytes,n),"RQK1 CPU byte parity");
+    Pinned qhost(qi.bytes());Device qdevice(qi.bytes());
+    std::memcpy(qhost.p,qi.words.data(),qi.bytes());
+    auto raw_copy=[&](){
+        ck(cudaMemcpyAsync(raw_device.p,raw.p,n,cudaMemcpyHostToDevice,stream.p));
+        ck(cudaStreamSynchronize(stream.p));
+    };
+    auto qcopy=[&](){
+        ck(cudaMemcpyAsync(qdevice.p,qhost.p,qi.bytes(),cudaMemcpyHostToDevice,stream.p));
+        ck(roots_qk_unpack_device(qdevice.p,restored.p,m.type,qi.blocks,stream.p));
+        ck(cudaStreamSynchronize(stream.p));
+    };
+    raw_copy();qcopy();
+    std::vector<double> raw_samples,q_samples;
+    for(unsigned i=0;i<9;++i){
+        auto measure=[&](auto&& copy,std::vector<double>& samples){
+            const auto t=clock_type::now();copy();samples.push_back(ms(t));
+        };
+        if(i%2){measure(qcopy,q_samples);measure(raw_copy,raw_samples);}
+        else{measure(raw_copy,raw_samples);measure(qcopy,q_samples);}
+    }
+    std::sort(raw_samples.begin(),raw_samples.end());std::sort(q_samples.begin(),q_samples.end());
+    ck(cudaMemcpy(roundtrip.data(),restored.p,n,cudaMemcpyDeviceToHost));
+    need(!std::memcmp(roundtrip.data(),bytes,n),"RQK1 GPU byte parity");
+    project(m.paired,raw_device,out1);project(m.paired,restored,out2);
+    ck(cudaStreamSynchronize(stream.p));
+    ck(cudaMemcpy(a.data(),out1.p,a.size()*4,cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(b.data(),out2.p,b.size()*4,cudaMemcpyDeviceToHost));
+    need(!std::memcmp(a.data(),b.data(),a.size()*4),"RQK1 RAX projection parity");
+    const auto raw_med=raw_samples[4],q_med=q_samples[4];
+    std::cout<<"rax_qk_ingress_qualified=yes fixture="<<label<<" tensor="<<m.name
+        <<" type="<<m.type<<" original_bytes="<<n<<" rqk1_bytes="<<qi.bytes()
+        <<" rcp1_bytes="<<stored<<" quant_code_bytes="<<size_t(qi.blocks)*(qk::block_bytes(m.type)-16)
+        <<" saving_pct="<<(100.0*(1.0-double(qi.bytes())/n))
+        <<" cpu_pack_ms="<<qpack_ms<<" raw_dma_median_ms="<<raw_med
+        <<" rqk1_dma_unpack_median_ms="<<q_med<<" transfer_speedup="<<raw_med/q_med
+        <<" size_preferred="<<(qi.bytes()<n?"rqk1":"raw")
+        <<" latency_preferred="<<(q_med<raw_med?"rqk1":"raw")
+        <<" samples=9 cpu_byte_parity=yes gpu_byte_parity=yes projection_bitwise=yes live_decoder=no\n";
 }
 int main(int argc,char** argv)try{
     need(argc==3||argc==4,"usage: rax-ingress-check PACKED_MAP COMPACT_BASE.gguf [TENSOR]");
