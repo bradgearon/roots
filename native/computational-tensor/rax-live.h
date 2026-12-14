@@ -268,7 +268,7 @@ public:
         std::size_t stride=0;
         if(mode_==4&&!auditing_)for(const auto& kv:records_){
             const auto& r=kv.second;
-            if(r.audited==3&&r.exact==3&&filter_accepts(backend_filter_,r))
+            if(qualified(r)&&filter_accepts(backend_filter_,r))
                 stride=std::max(stride,roots::rax2::generic_memo::extent(r.plan.cols,r.plan.rows));
         }
         return stride;

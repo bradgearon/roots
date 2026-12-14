@@ -21,6 +21,11 @@
 #include "../memory-fabric/publication-gate.h"
 #include "rax-live.h"
 #include "rct-worker-runtime.h"
+#include "general-memo.h"
+#include <nlohmann/json.hpp>
+#include "httplib.h"
+#include <mutex>
+#include <condition_variable>
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -1377,7 +1382,7 @@ struct Options{
     unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
     bool limit_explicit=false,ctx_explicit=false;
     unsigned rax_live=0;
-    bool cuda_streaming=false,workers=false,serve=false;
+    bool cuda_streaming=false,workers=false,workers_explicit=false,native_wire=false;
     std::string rax_backend_filter="all";
     float temperature=0;
     bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
@@ -1507,8 +1512,8 @@ static Options options(int argc,char** argv){
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--rax-live")o.rax_live=number(val(),0,4);
         else if(a=="--cuda-streaming")o.cuda_streaming=number(val(),0,1)!=0;
-        else if(a=="--workers-auto")o.workers=number(val(),0,1)!=0;
-        else if(a=="--serve-native"){o.serve=true;o.speed=true;}
+        else if(a=="--workers-auto"){o.workers=number(val(),0,1)!=0;o.workers_explicit=true;}
+        else if(a=="--serve-native"){o.native_wire=true;o.speed=true;}
         else if(a=="--rax-backend-filter")o.rax_backend_filter=val();
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
@@ -1540,15 +1545,20 @@ static Options options(int argc,char** argv){
         o.temperature=0;
     }
     require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic","RCT selection supports gpu@auto+elastic+workers");
-    if(o.serve){require(o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");o.speed=true;require(roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path()).cap==UINT64_MAX,"fixed RCT placement cannot honor finite elastic pool cap");}
-    if(o.prompt.empty()&&!o.smoke&&!o.serve)o.interactive=true;
+    if(o.serve||o.native_wire){
+        require(!(o.serve&&o.native_wire)&&o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");
+        o.speed=true;
+        if(!o.workers_explicit)o.workers=true; // owner policy and DMA workers by default
+    }
+    if(o.prompt.empty()&&!o.smoke&&!o.serve&&!o.native_wire)o.interactive=true;
+    require(!o.workers||!o.cuda_streaming,"dense worker paging and first-prompt streaming are distinct ingress modes");
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
         "CUDA streaming requires a known prompt, no isolated/RAX routes or legacy loader");
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
-        <<"              [--plan model.plan.json] [--serve --port N --selection gpu@auto+elastic+workers --gpu-layers N]\n"
+        <<"              [--plan model.plan.json] [--serve --port N | --serve-native] [--selection gpu@auto+elastic+workers --workers-auto 0|1 --gpu-layers N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
@@ -1600,7 +1610,7 @@ struct Generator{
     std::string last_text;
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
-    unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0;
+    unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg,bool stream=false,bool workers=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
@@ -1634,15 +1644,26 @@ struct Generator{
         {
             auto prev=roots_rct_omit_set(&state);
             struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
+            std::vector<std::string> catalog;
             if(workers){
-                auto catalog=dense_page_catalog(p.base,state);
+                // Capability detection occurs before allocating or mutating
+                // a model. Unsupported architectures retain the verified
+                // fixed placement path rather than guessing a page layout.
+                try{catalog=dense_page_catalog(p.base,state);}
+                catch(const std::exception& e){std::cerr<<"rct_worker_fallback=yes reason="<<e.what()<<"\n";}
+            }
+            if(!catalog.empty()){
                 const auto budget=worker_budget(free_gpu(),0,1024ull*1024*1024);
                 require(budget>0,"RCT worker initial VRAM headroom");
                 pager=std::make_unique<DensePager>("weights",0,0,budget,false,catalog,"next-use",
                     false,true,true,0,false,0,true,false,std::shared_ptr<roots::llama_adapter::live_global_pool>{},
                     "generic",false,true,false,"block",true,false,false,false,false);
                 pager->enable_rct_catalog();model=open_worker_model(p.base,*pager);
-            }else{auto path=p.base.string();model=open_model(path.c_str());}
+            }else{
+                if(workers)require(roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path()).cap==UINT64_MAX,
+                    "fixed RCT fallback cannot honor finite pool cap");
+                auto path=p.base.string();model=open_model(path.c_str());
+            }
         }
         const auto base_end=Clock::now();
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
@@ -1717,7 +1738,8 @@ struct Generator{
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
             <<" physical_io_measured=no original_q8_required=no\n";
     }
-    unsigned generate(const Options& opt,const std::string& prompt,bool emit=true){
+    unsigned generate(const Options& opt,const std::string& prompt,bool emit=true,
+                      const std::function<void(const float*,unsigned)>& observe={}){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
         auto input=prompt_tokens(model.get(),prompt,opt.chat);last_prompt_tokens=unsigned(input.size());
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
@@ -1784,9 +1806,12 @@ struct Generator{
             }
         };
         auto start=Clock::now();
-        for(std::size_t i=0;i<input.size();i+=128){
+        last_reused=memo&&!streaming?unsigned(memo->restore_prompt(ctx,input)):0;
+        for(std::size_t i=last_reused;i<input.size();i+=128){
             auto n=std::min<std::size_t>(128,input.size()-i);
             std::vector<Token> batch(input.begin()+i,input.begin()+i+n);decode(batch);
+            if(memo&&!streaming&&i+n<input.size()&&input.size()-i-n<=128)
+                memo->capture_prompt(ctx,input,i+n);
         }
         if(streaming){
             // Do not expose a token until every original and archive range
@@ -1813,6 +1838,7 @@ struct Generator{
         for(unsigned j=0;j<opt.limit;++j){
             auto* logits=llama_get_logits_ith(ctx,-1);require(logits,"generation logits");
             for(unsigned k=0;k<nv;++k)require(std::isfinite(logits[k]),"generation nonfinite logits");
+            if(observe)observe(logits,nv);
             Token id=llama_sampler_sample(sampler.get(),ctx,-1);
             require(id>=0&&unsigned(id)<nv,"generation token ID");
             last_tokens.push_back(id);
@@ -1830,7 +1856,7 @@ struct Generator{
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
         last_prefill_ms=prefill;last_ttft_ms=ttft_ms;last_prompt_tokens=unsigned(input.size());last_generated=generated;
-        if(memo)memo->flush();
+        if(memo)try{memo->flush();}catch(const std::exception& e){std::cerr<<"rct_memo_flush_deferred="<<e.what()<<"\n";}
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -1867,6 +1893,260 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
         <<" admission_ms="<<ms(start)<<" scope=per_loaded_model prefill_stock=yes rct_archives_native=yes\n";
 }
 
+// Same retained C++ executor; HTTP is only a transport. No Python child.
+using Json=nlohmann::json;
+static void enable_general_memo(Generator& run,const Options& o){
+    if(run.memo)return;
+    auto budget=256ull*1024*1024;
+    if(const auto* v=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB"))
+        budget=roots::rax2::policy::parse_memo_mib(v);
+    std::uint64_t kv_budget=1024ull*1024*1024;
+    if(const auto* v=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB"))kv_budget=roots::rax2::policy::parse_memo_mib(v);
+    if((!budget&&!kv_budget)||kv_budget>SIZE_MAX)return;
+    try{
+        // The verified RPK manifest binds every model and compressed
+        // tensor byte; bind the executable, placement and arithmetic route.
+        roots::rax2::persist::Sha h;
+        std::ostringstream key;
+        int driver=0,runtime=0;cudaDeviceProp prop{};
+        require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
+            cudaGetDeviceProperties(&prop,0)==cudaSuccess,"memo device identity");
+        key<<"RCT-MEMO-3|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
+           <<'|'<<o.rax_live<<'|'<<o.rax_backend_filter<<'|'<<run.p.mode<<'|'<<budget<<'|'<<kv_budget
+           <<'|'<<driver<<'|'<<runtime<<'|'<<run.p.startup.native_batch<<'|'<<run.p.startup.shared_batch
+           <<'|'<<bool(run.pager);
+        if(auto* layers=std::getenv("ROOTS_RCT_GPU_LAYERS"))key<<'|'<<layers;
+        const auto k=key.str();h.add(k.data(),k.size());h.add(&prop.uuid,sizeof(prop.uuid));
+        std::wstring path(32768,L'\0');auto n=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));
+        require(n&&n<path.size(),"memo executable identity");path.resize(n);
+        auto size=fs::file_size(path);roots::rax2::fixture::Source binary(fs::path(path),size);h.source(binary,size);
+        fs::path dir;
+        if(auto* value=std::getenv("ROOTS_RAX_PERSIST_DIR");value&&*value)dir=fs::u8path(value);
+        else if(auto* local=std::getenv("LOCALAPPDATA");local&&*local)dir=fs::u8path(local)/"Roots"/"RaxCache";
+        // Stable tensor IDs are the immutable GGUF directory positions,
+        // not the set/order of projections visited during startup audit.
+        std::map<std::string,unsigned> identities;
+        if(run.rax_live){
+            gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
+            const auto base=run.p.base.string();
+            std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(base.c_str(),params),gguf_free);
+            require(g&&gguf_get_n_tensors(g.get())<0x7fffffffull,"memo tensor directory");
+            for(int64_t t=0;t<gguf_get_n_tensors(g.get());++t){
+                const auto* name=gguf_get_tensor_name(g.get(),t);
+                require(name&&identities.emplace(name,0x80000000u+unsigned(t)).second,"memo tensor identity");
+            }
+        }
+        // Retire captured nonmemo graphs before binding the mapped table.
+        if(run.resident_ctx){llama_synchronize(run.resident_ctx.get());run.resident_ctx.reset();run.resident_context_size=0;}
+        if(run.rax_live)run.rax_live->reset_backend_stream();
+        run.memo=std::make_unique<GeneralMemo>(*run.native,run.rax_live.get(),identities,dir,h.finish(),run.p.file_bytes,budget,
+            std::size_t(kv_budget),o.ctx,llama_vocab_n_tokens(llama_model_get_vocab(run.model.get())));
+    }catch(const std::exception& e){(void)cudaGetLastError();std::cerr<<"rct_operation_memo=no reason="<<e.what()<<"\n";}
+}
+static void qualify_general_memo(Generator& run,Options o){
+    if(run.memo)return;
+    auto check=o;check.speed=true;check.limit=8;check.temperature=0;
+    const std::string prompt="Explain why light travels through a vacuum.";
+    std::vector<std::vector<float>> reference;
+    run.generate(check,prompt,false,[&](const float* l,unsigned n){reference.emplace_back(l,l+n);});
+    auto tokens=run.last_tokens;
+    enable_general_memo(run,o);
+    if(!run.memo)return;
+    bool exact=true;
+    for(unsigned pass=0;pass<2;++pass){
+        std::size_t i=0;
+        run.generate(check,prompt,false,[&](const float* l,unsigned n){
+            if(i>=reference.size()||reference[i].size()!=n||std::memcmp(l,reference[i].data(),n*sizeof(float)))exact=false;
+            ++i;
+        });
+        exact=exact&&i==reference.size()&&tokens==run.last_tokens;
+    }
+    if(!exact){
+        llama_synchronize(run.resident_ctx.get());run.resident_ctx.reset();run.resident_context_size=0;
+        run.memo.reset();if(run.rax_live)run.rax_live->reset_backend_stream();
+        std::cerr<<"rct_operation_memo_qualification=disabled reason=logit_mismatch\n";return;
+    }
+    run.memo->admit();
+    std::cerr<<"rct_operation_memo_qualification=exact replay_hits="<<run.memo->hits()<<" full_logits=yes\n";
+    auto seed=prompt_tokens(run.model.get(),prompt,false);
+    run.memo->qualify_kv(run.resident_ctx.get(),seed,llama_vocab_n_tokens(llama_model_get_vocab(run.model.get())),
+        [&](std::vector<Token>& batch){
+            if(run.pager)worker_decode(*run.native,*run.pager,run.resident_ctx.get(),batch);
+            else run.native->decode(run.resident_ctx.get(),batch);
+        });
+    run.memo->flush();
+}
+static std::atomic<httplib::Server*> active_server{nullptr};
+static BOOL WINAPI stop_server(DWORD event){
+    if(event!=CTRL_C_EVENT&&event!=CTRL_BREAK_EVENT)return FALSE;
+    if(auto* s=active_server.load()){s->stop();return TRUE;}
+    return FALSE;
+}
+// Network threads never borrow the model, CUDA context, graph hooks or
+// mapped memo table. All tasks run on the original native owner thread.
+class ModelOwnerQueue {
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::packaged_task<void()>> jobs_;
+    bool closed_=false;
+public:
+    template<class F> void invoke(F&& f){
+        std::packaged_task<void()> job(std::forward<F>(f));auto result=job.get_future();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(closed_)throw std::runtime_error("native model owner stopping");
+            jobs_.push_back(std::move(job));
+        }
+        cv_.notify_one();result.get();
+    }
+    void close(){
+        {std::lock_guard<std::mutex> lock(mutex_);closed_=true;}
+        cv_.notify_all();
+    }
+    void run(){
+        for(;;){
+            std::packaged_task<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock,[&]{return closed_||!jobs_.empty();});
+                if(jobs_.empty())return;
+                job=std::move(jobs_.front());jobs_.pop_front();
+            }
+            job();
+        }
+    }
+};
+static int serve(Generator& run,Options o){
+    const auto* env=std::getenv("ROOTS_RESIDENT_API_KEY");
+    require(env&&*env,"ROOTS_RESIDENT_API_KEY is required");
+    const std::string auth="Bearer "+std::string(env);
+    ModelOwnerQueue owner;bool healthy=true;
+    // Qualify the existing route before attaching memo hooks. Keep
+    // the first audited output independent of cache contents.
+    if(o.rax_live==4){
+        admit_rax(run,o,"Explain why light travels through a vacuum.");
+    }else{
+        auto warm=o;warm.limit=1;warm.temperature=0;
+        run.generate(warm,"Explain why light travels through a vacuum.",false);
+    }
+    qualify_general_memo(run,o);
+    auto telemetry=[&](){
+        Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
+            {"storage_workers",run.p.startup.workers},{"elastic_pool",bool(run.pager)},
+            {"residency_mode",run.pager?"dense_dma_next_use":"fixed_rct_placement"},{"context_capacity",o.ctx},
+            {"workers_auto",run.pager?"yes":"no"},{"worker_catalog_bytes",run.pager?run.pager->catalog_bytes():0},
+            {"worker_resident_bytes",run.pager?run.pager->backing():0},{"worker_budget_bytes",run.pager?run.pager->budget():0},
+            {"operation_memo_lookups",0},{"operation_memo_hits",0},{"operation_memo_bytes",0},
+            {"persistent_cache","no"},{"persistent_write_failed","no"},
+            {"persistent_operation_records_saved",0},{"persistent_operation_records_restored",0},
+            {"persistent_operation_records_flushed",0},{"persistent_archive_bytes",0},
+            {"persistent_kv_restored",0},{"persistent_kv_saved",0},{"persistent_kv_flushed",0},
+            {"prompt_memo_enabled","no"},{"prompt_memo_bytes",0},{"prompt_memo_entries",0},{"prompt_memo_reused_tokens",0}};
+        if(auto* m=run.memo.get()){
+            j["operation_memo_lookups"]=m->lookups();j["operation_memo_hits"]=m->hits();
+            j["operation_memo_bytes"]=m->bytes();j["operation_memo_host_copy_bytes"]=m->copy_bytes();
+            j["operation_memo_skipped"]=m->skipped();
+            j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_bytes"]=m->kv_bytes();
+            j["prompt_memo_entries"]=m->kv_entries();j["prompt_memo_hits"]=m->kv_hits();j["prompt_memo_reused_tokens"]=m->kv_tokens();
+            if(auto* p=m->store()){
+                j["persistent_cache"]="yes";j["persistent_write_failed"]=p->failed()?"yes":"no";
+                j["persistent_operation_records_saved"]=p->op_saved();j["persistent_operation_records_restored"]=p->op_restored();
+                j["persistent_operation_records_flushed"]=p->op_flushed();j["persistent_archive_bytes"]=p->archive_bytes();
+                j["persistent_kv_restored"]=p->kv_restored();j["persistent_kv_saved"]=p->kv_saved();j["persistent_kv_flushed"]=p->kv_flushed();
+            }
+        }
+        return j;
+    };
+    httplib::Server server;
+    server.set_payload_max_length(65536);server.set_read_timeout(30);server.set_write_timeout(120);
+    auto reply=[](httplib::Response& res,int status,const Json& body){
+        res.status=status;res.set_content(body.dump(-1,' ',false,Json::error_handler_t::replace),"application/json");
+    };
+    server.set_pre_routing_handler([&](const httplib::Request& req,httplib::Response& res){
+        const auto host=req.get_header_value("Host");
+        if(req.has_header("Origin")||(host!="localhost:"+std::to_string(o.port)&&host!="127.0.0.1:"+std::to_string(o.port))){
+            reply(res,403,{{"error","local clients only"}});return httplib::Server::HandlerResponse::Handled;
+        }
+        const auto value=req.get_header_value("Authorization");
+        unsigned diff=unsigned(value.size()!=auth.size());
+        for(std::size_t i=0;i<auth.size();++i)diff|=unsigned(static_cast<unsigned char>(auth[i])^
+            (i<value.size()?static_cast<unsigned char>(value[i]):0));
+        if(diff){reply(res,401,{{"error","authentication required"}});return httplib::Server::HandlerResponse::Handled;}
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+    auto health=[&](const httplib::Request&,httplib::Response& res){
+        owner.invoke([&]{
+            if(healthy&&run.pager)try{
+                if(run.resident_ctx)llama_synchronize(run.resident_ctx.get());
+                run.pager->resize_rct_budget(worker_budget(free_gpu(),run.pager->backing(),512ull*1024*1024));
+            }catch(const std::exception& e){healthy=false;std::cerr<<"rct_worker_status_error="<<e.what()<<"\n";}
+            auto j=telemetry();j["status"]=healthy?"ready":"failed";reply(res,healthy?200:503,j);
+        });
+    };
+    server.Get("/health",health);server.Get("/props",health);
+    server.Get("/v1/models",[&](const httplib::Request&,httplib::Response& res){
+        reply(res,200,{{"object","list"},{"data",Json::array({{{"id","roots-rct"},{"object","model"}}})}});
+    });
+    auto complete=[&](const httplib::Request& req,httplib::Response& res){
+        owner.invoke([&]{
+        if(!healthy){reply(res,503,{{"error","runtime unavailable"}});return;}
+        Options request=o;std::string prompt;
+        try{
+            const auto j=Json::parse(req.body);
+            if(!j.is_object()||!j.contains("prompt")||!j["prompt"].is_string())throw std::invalid_argument("string prompt required");
+            prompt=j["prompt"].get<std::string>();
+            if(prompt.empty()||prompt.find('\0')!=std::string::npos)throw std::invalid_argument("invalid prompt");
+            if(j.value("stream",false))throw std::invalid_argument("streaming HTTP not implemented");
+            const auto count=j.contains("n_predict")?j["n_predict"]:j.value("max_tokens",Json(32));
+            if(!count.is_number_integer()||count.get<std::int64_t>()<1||count.get<std::int64_t>()>2048)throw std::invalid_argument("invalid token limit");
+            request.limit=count.get<unsigned>();
+            if(j.value("temperature",0.0)!=0)throw std::invalid_argument("temperature fixed at zero");
+            const auto mode=j.value("prompt_mode",std::string("raw"));
+            if(mode!="raw"&&mode!="chat"&&mode!="formatted")throw std::invalid_argument("invalid prompt_mode");
+            request.chat=mode=="chat";request.temperature=0;
+            if(prompt_tokens(run.model.get(),prompt,request.chat).size()+request.limit>request.ctx)throw std::invalid_argument("context limit");
+        }catch(const std::exception& e){reply(res,400,{{"error",e.what()}});return;}
+        try{
+            // The dense pager applies the shared owner cap/floor
+            // at request boundaries. Fixed placement cannot do so.
+            const auto limits=roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path());
+            if(!run.pager&&(limits.cap!=UINT64_MAX||free_gpu()<limits.floor)){
+                reply(res,503,{{"error","GPU residency headroom unavailable"}});return;
+            }
+            const auto before=run.memo?run.memo->lookups():0,hit=run.memo?run.memo->hits():0;
+            run.generate(request,prompt,false);
+            auto metrics=telemetry();metrics["operation_memo_lookups"]=(run.memo?run.memo->lookups():0)-before;
+            metrics["operation_memo_hits"]=(run.memo?run.memo->hits():0)-hit;
+            metrics["tokens_per_second"]=run.last_tps;metrics["prefill_ms"]=run.last_prefill_ms;
+            metrics["decode_ms"]=run.last_tps>0?run.last_decoded*1000/run.last_tps:0;
+            metrics["decoded_tokens"]=run.last_decoded;metrics["prefill_tokens_reused"]=run.last_reused;
+            Json result={{"content",run.last_text},{"tokens_evaluated",run.last_prompt_tokens},
+                {"tokens_predicted",run.last_generated},{"stop",run.last_eog},{"telemetry",metrics}};
+            if(req.path=="/v1/completions")result={{"object","text_completion"},{"model","roots-rct"},
+                {"choices",Json::array({{{"index",0},{"text",run.last_text},{"finish_reason",run.last_eog?"stop":"length"}}})},
+                {"usage",{{"prompt_tokens",run.last_prompt_tokens},{"completion_tokens",run.last_generated},
+                    {"total_tokens",run.last_prompt_tokens+run.last_generated}}},{"telemetry",metrics}};
+            reply(res,200,result);
+        }catch(const std::exception& e){healthy=false;reply(res,503,{{"error",e.what()}});}
+        });
+    };
+    server.Post("/completion",complete);server.Post("/v1/completions",complete);
+    require(server.bind_to_port("127.0.0.1",int(o.port)),"native RCT HTTP bind failed");
+    bool success=false;std::exception_ptr network_error;
+    active_server=&server;SetConsoleCtrlHandler(stop_server,TRUE);
+    std::thread network([&]{
+        try{success=server.listen_after_bind();}
+        catch(...){network_error=std::current_exception();}
+        owner.close();
+    });
+    std::cerr<<"roots_rct_http_ready=yes port="<<o.port<<" backend=rct native_cpp=yes selection="<<o.selection<<" single_model_owner=yes\n";
+    owner.run();network.join();
+    active_server=nullptr;SetConsoleCtrlHandler(stop_server,FALSE);
+    if(network_error)std::rethrow_exception(network_error);
+    return success?0:1;
+}
+
+
 // Same bounded text protocol as the retained RAX server. The adapter
 // validates dense status separately from expert-slot accounting.
 static std::string wire_hex(std::string_view input){
@@ -1888,6 +2168,8 @@ static std::string wire_unhex(const std::string& h){
     return out;
 }
 static void serve_native(Generator& run,Options& opt){
+    admit_rax(run,opt,"Explain why light travels through a vacuum.");
+    qualify_general_memo(run,opt);
     std::uint64_t requests=0;
     const auto vocab=llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()));
     auto status=[&](const char* tag){
@@ -2053,7 +2335,8 @@ int main(int argc,char** argv)try{
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
-    if(o.serve){runnable::serve_native(run,o);return 0;}
+    if(o.serve)return runnable::serve(run,o);
+    if(o.native_wire){runnable::serve_native(run,o);return 0;}
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
         // Warmup retains the native audit. Every timed request clears its KV
@@ -2119,10 +2402,10 @@ int main(int argc,char** argv)try{
             <<" prefill_median_ms="<<median(prefill)<<" ttft_median_ms="<<median(ttft)<<"\n";
     }else if(o.interactive){
         std::cerr<<"Enter a prompt (independent generations); /quit exits.\n";
-        std::string prompt;
+        std::string prompt;bool memo_attempted=false;o.speed=true;
         while(std::cerr<<"> "&&std::getline(std::cin,prompt)){
             if(prompt=="/quit")break;
-            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);run.generate(o,prompt);if(!run.memo)runnable::enable_general_memo(run,o);}
+            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);if(!memo_attempted){runnable::qualify_general_memo(run,o);memo_attempted=true;}run.generate(o,prompt);}
         }
     }else{runnable::admit_rax(run,o,o.prompt);run.generate(o,o.prompt);}
     if(!o.speed_test&&run.rax_live)run.rax_live->report_backend();

@@ -118,7 +118,7 @@ public:
         if(state_)cudaFree(state_);
     }
     void flush(bool drain=false){
-        if(!store_||!admitted_||!slots_)return;
+        if(!store_||store_->failed()||!admitted_||!slots_)return;
         // Caller has synchronized all graph work (Whole::decode).
         auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
         auto* records=static_cast<std::uint8_t*>(records_.host);
@@ -136,7 +136,7 @@ public:
     std::size_t kv_limit()const{return kv_?kv_->limit():0;}
     std::uint64_t kv_hits()const{return kv_hits_;}
     std::uint64_t kv_tokens()const{return kv_tokens_;}
-    void qualify_kv(llama_context* ctx,const std::vector<Token>& seed,unsigned vocab){
+    template<class Decode> void qualify_kv(llama_context* ctx,const std::vector<Token>& seed,unsigned vocab,Decode&& decode){
         if(!kv_||!ctx||seed.empty())return;
         auto reset=[&]{llama_synchronize(ctx);llama_memory_clear(llama_get_memory(ctx),false);};
         try{
@@ -144,12 +144,12 @@ public:
             std::vector<Token> prefix;prefix.reserve(128);
             for(unsigned i=0;i<128;++i)prefix.push_back(seed[i%seed.size()]);
             std::vector<Token> next{seed.back()};
-            owner_.decode(ctx,prefix);
+            decode(prefix);
             const auto n=llama_state_seq_get_size(ctx,0);
             if(n&&n<=kv_->limit()){
                 std::vector<std::uint8_t> state(n);
                 if(llama_state_seq_get_data(ctx,state.data(),n,0)==n){
-                    owner_.decode(ctx,next);
+                    decode(next);
                     const auto* logits=llama_get_logits_ith(ctx,-1);
                     if(logits){
                         std::vector<float> reference(logits,logits+vocab);
@@ -157,7 +157,7 @@ public:
                         auto restored=llama_state_seq_set_data(ctx,state.data(),n,0);
                         llama_synchronize(ctx);
                         if(restored==n&&llama_memory_seq_pos_max(llama_get_memory(ctx),0)==127){
-                            owner_.decode(ctx,next);logits=llama_get_logits_ith(ctx,-1);
+                            decode(next);logits=llama_get_logits_ith(ctx,-1);
                             kv_qualified_=logits&&!std::memcmp(logits,reference.data(),vocab*sizeof(float));
                         }
                     }
