@@ -547,14 +547,28 @@ def main_prepare(a):
 def validate(p,verify_source=False):
     c=p["config"]
     select_gpu(c["device_uuid"])
-    require(c["schema"]==1 and c["planner"]==sha(Path(__file__)) and c["optimizer"]==sha(ROOT/"scripts/roots-optimize.py"),"model plan schema or planner changed; replan")
+    require(c["schema"]==1 and c["format"] in ("gguf","rct"),"unsupported model plan schema or format")
+    # Planner source hashes are cache/provenance identities, not a native
+    # RCT execution ABI. A compatible saved plan is self-contained.
+    planner_changed=c["planner"]!=sha(Path(__file__)) or c["optimizer"]!=sha(ROOT/"scripts/roots-optimize.py")
+    if c["format"]=="gguf":
+        require(not planner_changed,"GGUF planner or optimizer changed; replan")
+    else:
+        chosen=[x for x in p["candidates"] if x["label"]==p["route"]]
+        require(len(chosen)==1 and not chosen[0].get("benchmark_only") and
+            chosen[0]["args"]==p["args"] and chosen[0]["package"]==p["package"] and
+            chosen[0].get("qualification","full") in ("quick","full"),
+            "RCT plan route contract changed; use roots requalify --plan PLAN")
+        if planner_changed:
+            print("roots_plan_compatibility=yes schema=1 planner_changed=yes native_integrity_required=yes",file=sys.stderr,flush=True)
     if c["format"]=="gguf" or verify_source:
         current=opt.identity(c["source"]["path"],verify_source)
         expected=c["source"] if verify_source else {k:v for k,v in c["source"].items() if k!="sha256"}
         require(current==expected,"source model identity changed")
     # The native RCT package is self-contained; the original GGUF is not
     # a runtime dependency. Its digest remains in the preparation provenance.
-    require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],"runtime or hardware changed; replan")
+    require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],
+        "runtime or hardware changed; "+("use roots requalify --plan PLAN (no reencoding)" if c["format"]=="rct" else "replan"))
     if c["format"]=="gguf":
         require(sha(Path(p["profile"]))==p["profile_sha256"],"stock profile changed")
         opt.check_single_profile(json.loads(Path(p["profile"]).read_text(encoding="utf-8")))
