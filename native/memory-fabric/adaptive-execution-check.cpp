@@ -1,5 +1,7 @@
 #include "adaptive-rootsmap.h"
 #include "tensor-projection-group.h"
+#include "tensor-residency-plan.h"
+#include "adaptive-device-plan.h"
 #include <iostream>
 #include <array>
 using namespace roots::memory;
@@ -25,6 +27,11 @@ static void grouping(){
     auto g=t::lower_contiguous_q8_groups(p);
     CHECK(g.groups==1&&g.removed==2&&g.graph.code.size()==1);
     CHECK(t::validate(g.graph)==t::validate(p));
+    auto resident=t::compile_residency(p,{{2,"weight",136}});
+    auto hints=t::residency_lookahead(resident,0,3,136);
+    CHECK(hints.size()==1&&hints[0].key=="weight"&&hints[0].first==0&&hints[0].last==2);
+    CHECK(t::residency_lookahead(resident,0,3,135).empty());
+
     std::array<float,32> x{};for(size_t i=0;i<x.size();++i)x[i]=float(i+1)/32;
     std::array<unsigned char,136> w{};for(size_t i=0;i<4;++i){
         w[i*34]=0;w[i*34+1]=0x3c;
@@ -72,6 +79,29 @@ int main(int argc,char** argv)try{
     CHECK(selected=="gpu"&&reader->read_bytes()==128);
     cache.invalidate("immutable:v1").get();
     CHECK(cache.stats().get().ram_bytes==0&&cache.stats().get().device_bytes==0);
+    // Independently exercise two endpoints on the same owner fabric.
+    fabric f;
+    f.add_device("ram",std::make_shared<ram_provider>(),128);
+    f.add_device("gpu0",std::make_shared<fake_gpu>(),128);
+    f.add_device("gpu1",std::make_shared<fake_gpu>(),128);
+    auto source=f.allocate("gpu1",64);std::array<unsigned char,64> data{};data.fill(7);
+    f.upload(source,data.data(),data.size());
+    std::vector<ad::device_input> inputs{{"immutable",64,{source}}};
+    auto consume=[](fabric& m,const std::vector<address>& v){
+        std::array<unsigned char,64> bytes{};m.download(v.at(0),bytes.data(),bytes.size());CHECK(bytes[0]==7&&bytes.back()==7);
+    };
+    std::vector<ad::device_link> links{{"gpu1","gpu0",{1,1},{}}};
+    std::vector<ad::device_route> routes{{"gpu0","fast",1,0,0,0,true,0,consume},{"gpu1","resident",10,0,0,0,true,0,consume}};
+    auto result=ad::execute_device(f,inputs,routes,links);CHECK(result.route_index==1&&result.move_bytes==0);
+    routes[1].compute_us=100;
+    result=ad::execute_device(f,inputs,routes,links);CHECK(result.route_index==0&&result.move_bytes==64);
+    CHECK(f.stats("gpu0").allocated==0&&f.stats("gpu1").allocated==64);
+    // An incomplete copy must never invoke the consumer or leak its destination.
+    links[0].transfer=[](fabric&,const address&,const address&,bytes){return transfer_result{0,false};};
+    bool failed=false;try{ad::execute_device(f,inputs,routes,links);}catch(const std::runtime_error&){failed=true;}
+    CHECK(failed&&f.stats("gpu0").allocated==0);
+    f.release(source);
+    std::cout<<"adaptive_device_contract=yes residency_compiler=yes simulated_endpoints=yes\n";
     std::cout<<"adaptive_execution_contract=yes grouping_reference_parity=yes rootsmap_ram_reuse=yes qualified_route_selection=yes simulated_device=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
