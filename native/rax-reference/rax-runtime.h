@@ -3,27 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include "generic-operation-memo.h"
+#include "rax-plan.h"
 
 // Prepared, borrowed-buffer CUDA executor. No model loading, allocation,
 // synchronization, or host activation copy inside submit. This is a C++
 // API, not a serialized plan or stable binary ABI.
 namespace roots::rax2::runtime {
-enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4, q8_1_shared=5, q8_1_paired=6 };
-struct Plan {
-    std::uint32_t type{}, rows{}, cols{}, experts{};
-    Route route{};
-    std::uint32_t group_width{}, group_count{}, packed_words{};
-    std::size_t expert_bytes{}, weight_bytes{}, workspace_bytes{};
-    std::size_t high_offset{}, low_offset{}, scale_offset{};
-    bool operator==(const Plan& p) const noexcept {
-        return type==p.type&&rows==p.rows&&cols==p.cols&&experts==p.experts&&
-            route==p.route&&group_width==p.group_width&&group_count==p.group_count&&
-            packed_words==p.packed_words&&expert_bytes==p.expert_bytes&&
-            weight_bytes==p.weight_bytes&&workspace_bytes==p.workspace_bytes&&
-            high_offset==p.high_offset&&low_offset==p.low_offset&&scale_offset==p.scale_offset;
-    }
-    bool operator!=(const Plan& p) const noexcept {return !(*this==p);}
-};
 // Supported GGML types: 2,3,6,7,8,12,13,14. Contiguous rows and experts.
 // q8_1_compat is a separately qualified numerical policy for types
 // 6,8,12,13,14; 32 activation codes plus half-rounded scale and sum.
