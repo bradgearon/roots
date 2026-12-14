@@ -1,5 +1,6 @@
 // Real packed expert regions through the existing immutable memory fabric.
-// This standalone fixture is not live decoder paging. No new CUDA kernels.
+// This standalone fixture is not live decoder paging. It borrows the
+// existing fabric regions and executes the indirect routed primitive.
 #include "rax-runtime.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include <bit>
@@ -62,6 +63,9 @@ struct Scratch {
     cudaStream_t stream=nullptr;
     float* input=nullptr,*output=nullptr;
     void* workspace=nullptr,*reference_weight=nullptr;
+    rt::ExpertRegion* table=nullptr;
+    std::int32_t* ids=nullptr;
+    std::uint32_t* status=nullptr;
     Scratch(std::shared_ptr<native_cuda_context> c,const Fixture& a,unsigned slots):context(std::move(c)){
         native_cuda_context::scope scope(*context);
         try{
@@ -70,11 +74,15 @@ struct Scratch {
             ck(cudaMalloc(reinterpret_cast<void**>(&output),std::size_t(a.rows)*slots*4));
             ck(cudaMalloc(&workspace,a.shared.workspace_bytes));
             ck(cudaMalloc(&reference_weight,host_size(a.expert_bytes)));
+            ck(cudaMalloc(reinterpret_cast<void**>(&table),std::size_t(a.experts)*sizeof(rt::ExpertRegion)));
+            ck(cudaMalloc(reinterpret_cast<void**>(&ids),std::size_t(slots)*sizeof(std::int32_t)));
+            ck(cudaMalloc(reinterpret_cast<void**>(&status),std::size_t(slots)*sizeof(std::uint32_t)));
         }catch(...){cleanup();throw;}
     }
     void retire()noexcept{if(stream&&cudaStreamSynchronize(stream)!=cudaSuccess)std::abort();}
     void cleanup()noexcept{
-        retire();if(reference_weight)(void)cudaFree(reference_weight);
+        retire();if(status)(void)cudaFree(status);if(ids)(void)cudaFree(ids);if(table)(void)cudaFree(table);
+        if(reference_weight)(void)cudaFree(reference_weight);
         if(workspace)(void)cudaFree(workspace);if(output)(void)cudaFree(output);
         if(input)(void)cudaFree(input);if(stream)(void)cudaStreamDestroy(stream);
     }
@@ -141,8 +149,9 @@ int main(int argc,char** argv)try{
         }catch(...){scratch.retire();throw;}
     }
     std::uint64_t comparisons=0;
-    auto phase=[&](const char* name){
-        auto before=cache.stats().get();auto begin=clock_type::now();std::uint64_t launches=0,reuses=0;
+    auto phase=[&](const char* name,bool indirect=true){
+        auto before=cache.stats().get();auto begin=clock_type::now();
+        std::uint64_t launches=0,preparations=0,slots_total=0,metadata_upload=0,table_clear=0;
         for(unsigned g=0;g<a.groups.size();++g){
             fill_input(g);std::vector<std::string> keys;
             for(auto id:a.groups[g])keys.push_back(key(id));
@@ -152,20 +161,56 @@ int main(int argc,char** argv)try{
                 for(const auto& v:regions)bindings.push_back({v.location,v.length,false});
                 f.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
                     native_cuda_context::scope scope(*ctx);
+                    // Keep host upload buffers alive even when a submission
+                    // fails and the catch path must retire outstanding work.
+                    std::vector<rt::ExpertRegion> table(indirect?a.experts:0);
+                    std::vector<std::int32_t> ids;
+                    ids.reserve(indirect?spans.size():0);
                     try{
                         native_cuda_upload_retired(reinterpret_cast<CUdeviceptr>(scratch.input),input.data(),input.size()*4);
+                        slots_total+=spans.size();
                         for(unsigned slot=0;slot<spans.size();++slot){
                             const auto& v=spans[slot];auto* gpu=dynamic_cast<native_cuda_buffer*>(v.data);
                             need(gpu&&gpu->context()==ctx.get()&&v.length==a.expert_bytes,"expert lease");
-                            auto* ptr=reinterpret_cast<const void*>(gpu->native_range(v.offset,v.length));
+                            auto address=gpu->native_range(v.offset,v.length);
+                            if(indirect){
+                                auto id=a.groups[g][slot];
+                                table.at(id)={std::uint64_t(address),v.length};
+                                ids.push_back(static_cast<std::int32_t>(id));
+                                continue;
+                            }
+                            auto* ptr=reinterpret_cast<const void*>(address);
                             auto fn=slot?rt::submit_prepared:rt::submit;
                             ck(fn(a.shared,0,ptr,host_size(v.length),scratch.input,input.size()*4,
                                 scratch.output+std::size_t(slot)*a.rows,std::size_t(a.rows)*4,
                                 scratch.workspace,a.shared.workspace_bytes,scratch.stream));
-                            ++launches;if(slot)++reuses;
+                            ++launches;if(!slot)++preparations;
+                        }
+                        if(indirect){
+                            rt::RoutedPlan routed;
+                            need(rt::prepare_routed(routed,a.type,a.rows,a.cols,a.experts,
+                                unsigned(ids.size()),1,rt::Route::q8_1_shared),"indirect fabric plan");
+                            need(routed.workspace_bytes==a.shared.workspace_bytes,"broadcast workspace");
+                            const auto tb=table.size()*sizeof(rt::ExpertRegion),ib=ids.size()*sizeof(std::int32_t);
+                            // Host data and leased native addresses live through
+                            // synchronization. No expert payload is repacked.
+                            ck(cudaMemcpyAsync(scratch.table,table.data(),tb,cudaMemcpyHostToDevice,scratch.stream));
+                            ck(cudaMemcpyAsync(scratch.ids,ids.data(),ib,cudaMemcpyHostToDevice,scratch.stream));
+                            ck(rt::submit_routed_indirect(routed,scratch.table,tb,scratch.input,input.size()*4,
+                                scratch.ids,ib,scratch.output,got.size()*4,scratch.status,routed.status_bytes,
+                                scratch.workspace,a.shared.workspace_bytes,scratch.stream));
+                            ++launches;++preparations;metadata_upload+=tb+ib;
+                            // Invalidate all borrowed addresses before returning
+                            // the lease. The clear is ordered after the kernel.
+                            ck(cudaMemsetAsync(scratch.table,0,tb,scratch.stream));table_clear+=tb;
                         }
                         // Retire before the read lease ends, even on failure.
                         ck(cudaStreamSynchronize(scratch.stream));
+                        if(indirect){
+                            std::vector<std::uint32_t> flags(ids.size());
+                            ck(cudaMemcpy(flags.data(),scratch.status,flags.size()*sizeof(std::uint32_t),cudaMemcpyDeviceToHost));
+                            for(auto flag:flags)need(flag==0,"indirect fabric region status");
+                        }
                         ck(cudaMemcpy(got.data(),scratch.output,got.size()*4,cudaMemcpyDeviceToHost));
                     }catch(...){scratch.retire();throw;}
                 });
@@ -179,14 +224,18 @@ int main(int argc,char** argv)try{
             <<" provider_copy_bytes="<<after.provider_copy_bytes-before.provider_copy_bytes
             <<" gpu_hits="<<after.device_hits-before.device_hits
             <<" gpu_resident_bytes="<<after.device_bytes<<" ram_resident_bytes="<<after.ram_bytes
-            <<" preparation_launches="<<launches-reuses<<" preparation_reuses="<<reuses
-            <<" projection_launches="<<launches<<" wall_ms="<<ms(begin)<<" exact=yes\n";
+            <<" route="<<(indirect?"indirect":"loop")<<" preparation_launches="<<preparations
+            <<" preparation_reuses="<<slots_total-preparations<<" selected_slots="<<slots_total
+            <<" projection_launches="<<launches<<" metadata_upload_bytes="<<metadata_upload
+            <<" table_clear_bytes="<<table_clear<<" wall_ms="<<ms(begin)<<" exact=yes\n";
         return after;
     };
     auto cold=phase("cold");
     need(cold.source_bytes==payload&&cold.promoted_bytes==payload&&cold.provider_copy_bytes==payload,"cold byte accounting");
     auto hot=phase("hot");
     need(hot.source_bytes==cold.source_bytes&&hot.promoted_bytes==cold.promoted_bytes,"hot reread or upload");
+    auto control=phase("hot_loop_control",false);
+    need(control.source_bytes==hot.source_bytes&&control.promoted_bytes==hot.promoted_bytes,"loop control reread or upload");
     cache.trim(tier::device).get();
     auto warm=phase("ram_repromotion");
     need(warm.source_bytes==cold.source_bytes&&warm.promoted_bytes==2*payload&&warm.provider_copy_bytes==2*payload,"RAM repromotion accounting");
@@ -194,6 +243,6 @@ int main(int argc,char** argv)try{
     std::cout<<"rax_fabric_validated=yes type="<<a.type<<" groups="<<a.groups.size()
         <<" unique_experts="<<unique.size()<<" expert_payload_bytes="<<payload<<" exact_values="<<comparisons
         <<" original_gguf=yes actual_cuda_promotions=yes direct_nvme_to_gpu=no serialized_leases=yes"
-        <<" synthetic_activations=yes production_enabled=no\n";
+        <<" synthetic_activations=yes indirect_routed=yes matched_hot_loop=yes production_enabled=no\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<"rax-fabric-check: "<<e.what()<<'\n';return 1;}

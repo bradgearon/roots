@@ -381,8 +381,8 @@ template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_o
 // One block per output row and routed slot. All threads in a block
 // observe the same immutable ID, including the invalid-ID branch.
 // Preserve the verified single-vector ordered reduction schedule.
-template<int T,bool PAIRED> __global__ void projection_routed(
-        const std::uint8_t* weights,const float* inputs,const std::int32_t* ids,
+template<int T,bool PAIRED,bool INDIRECT> __global__ void projection_routed(
+        const std::uint8_t* weights,const ExpertRegion* table,const float* inputs,const std::int32_t* ids,
         float* outputs,std::uint32_t* status,const std::uint8_t* scratch,
         unsigned rows,unsigned cols,unsigned experts,unsigned input_vectors,
         std::size_t expert_bytes,std::size_t scratch_stride){
@@ -391,10 +391,21 @@ template<int T,bool PAIRED> __global__ void projection_routed(
     constexpr unsigned PARTS=16,STEP=8;
     unsigned row=blockIdx.x,slot=blockIdx.y,tid=threadIdx.x,lane=tid%32,part=tid%PARTS;
     const int id=ids[slot];
-    const bool valid=id>=0&&unsigned(id)<experts;
-    if(!tid&&!row)status[slot]=valid?0u:1u;
+    unsigned error=(id>=0&&unsigned(id)<experts)?0u:1u;
+    const std::uint8_t* w=nullptr;
+    if(!error){
+        if constexpr(INDIRECT){
+            const auto region=table[unsigned(id)];
+            // Arithmetic guards only. The fabric owner proves that
+            // nonzero published addresses refer to live allocations.
+            if(!region.address||region.address%4||region.length<expert_bytes||
+               region.length>~std::uint64_t(0)-region.address)error=2;
+            else w=reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(region.address));
+        }else w=weights+std::size_t(id)*expert_bytes;
+    }
+    if(!tid&&!row)status[slot]=error;
     float* y=outputs+std::size_t(slot)*rows;
-    if(!valid){
+    if(error){
         if(!tid)y[row]=__int_as_float(0x7fc00000);
         return;
     }
@@ -404,7 +415,6 @@ template<int T,bool PAIRED> __global__ void projection_routed(
     const auto* q=reinterpret_cast<const std::uint32_t*>(s);
     const auto* ds=reinterpret_cast<const float2*>(s+cols);
     const auto* sums=reinterpret_cast<const std::int16_t*>(ds+cols/32);
-    const auto* w=weights+std::size_t(id)*expert_bytes;
     const unsigned blocks=cols/S::n;
     float v=0;
     for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
@@ -423,8 +433,8 @@ template<int T,bool PAIRED> __global__ void projection_routed(
     for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
     if(!lane)y[row]=v;
 }
-template<int T> cudaError_t launch_routed(const RoutedPlan& p,const std::uint8_t* w,
-        const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
+template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,const std::uint8_t* w,
+        const ExpertRegion* table,const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
         std::uint8_t* scratch,cudaStream_t stream){
     const auto& m=p.matrix;
     auto* q=reinterpret_cast<std::uint32_t*>(scratch+m.high_offset);
@@ -435,9 +445,9 @@ template<int T> cudaError_t launch_routed(const RoutedPlan& p,const std::uint8_t
     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     dim3 grid(m.rows,p.slots);
     if(m.route==Route::q8_1_paired)
-        projection_routed<T,true><<<grid,128,0,stream>>>(w,x,ids,y,status,scratch,
+        projection_routed<T,true,INDIRECT><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
             m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes);
-    else projection_routed<T,false><<<grid,128,0,stream>>>(w,x,ids,y,status,scratch,
+    else projection_routed<T,false,INDIRECT><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
             m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes);
     return cudaPeekAtLastError();
 }
@@ -525,8 +535,8 @@ cudaError_t submit_prepared(const Plan& p,unsigned expert,const void* weights,st
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     return submit_impl(p,expert,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,true);
 }
-cudaError_t submit_routed(const RoutedPlan& p,
-        const void* weights,std::size_t weight_bytes,
+template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& p,
+        const void* weights_or_table,std::size_t supplied_bytes,
         const float* x,std::size_t input_bytes,
         const std::int32_t* ids,std::size_t id_bytes,
         float* y,std::size_t output_bytes,
@@ -534,11 +544,13 @@ cudaError_t submit_routed(const RoutedPlan& p,
         void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||
-       !(canonical==p)||weight_bytes<m.weight_bytes||input_bytes<p.input_bytes||
+       !(canonical==p)||input_bytes<p.input_bytes||
        id_bytes<p.id_bytes||output_bytes<p.output_bytes||status_bytes<p.status_bytes||
        scratch_bytes<p.workspace_bytes)return cudaErrorInvalidValue;
+    const std::size_t source_bytes=INDIRECT?std::size_t(m.experts)*sizeof(ExpertRegion):m.weight_bytes;
+    if(supplied_bytes<source_bytes)return cudaErrorInvalidValue;
     struct Span{const void* data;std::size_t size,alignment;};
-    const Span a[]={{weights,m.weight_bytes,m.route==Route::q8_1_paired?alignof(unsigned):1},
+    const Span a[]={{weights_or_table,source_bytes,INDIRECT?alignof(ExpertRegion):(m.route==Route::q8_1_paired?alignof(unsigned):1)},
         {x,p.input_bytes,alignof(float)},{ids,p.id_bytes,alignof(std::int32_t)},
         {y,p.output_bytes,alignof(float)},{status,p.status_bytes,alignof(std::uint32_t)},
         {scratch,p.workspace_bytes,alignof(float2)}};
@@ -549,10 +561,27 @@ cudaError_t submit_routed(const RoutedPlan& p,
         for(unsigned j=0;j<i;++j)if(i>=3&&overlaps(a[i].data,a[i].size,a[j].data,a[j].size))
             return cudaErrorInvalidValue;
     }
-    const auto* w=static_cast<const std::uint8_t*>(weights);
+    const auto* w=INDIRECT?nullptr:static_cast<const std::uint8_t*>(weights_or_table);
+    const auto* table=INDIRECT?static_cast<const ExpertRegion*>(weights_or_table):nullptr;
     auto* s=static_cast<std::uint8_t*>(scratch);
-    if(m.type==12)return launch_routed<12>(p,w,x,ids,y,status,s,stream);
-    if(m.type==13)return launch_routed<13>(p,w,x,ids,y,status,s,stream);
+    if(m.type==12)return launch_routed<12,INDIRECT>(p,w,table,x,ids,y,status,s,stream);
+    if(m.type==13)return launch_routed<13,INDIRECT>(p,w,table,x,ids,y,status,s,stream);
     return cudaErrorInvalidValue;
+}
+cudaError_t submit_routed(const RoutedPlan& p,
+        const void* weights,std::size_t weight_bytes,
+        const float* x,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
+        float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
+        void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
+    return submit_routed_impl<false>(p,weights,weight_bytes,x,input_bytes,ids,id_bytes,
+        y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream);
+}
+cudaError_t submit_routed_indirect(const RoutedPlan& p,
+        const ExpertRegion* table,std::size_t table_bytes,
+        const float* x,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
+        float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
+        void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
+    return submit_routed_impl<true>(p,table,table_bytes,x,input_bytes,ids,id_bytes,
+        y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream);
 }
 } // namespace roots::rax2::runtime

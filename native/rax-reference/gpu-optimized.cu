@@ -2,6 +2,7 @@
 #include "rax-packed.cuh"
 #include "rax-runtime.h"
 #include <array>
+#include <memory>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <fstream>
@@ -619,6 +620,16 @@ template<int T> void routed_fixture(){
     rt::Plan dense;
     need(rt::prepare(dense,T,rows,cols,experts,rt::Route::q8_1_shared),"routed dense plan");
     Dev<std::uint8_t> scratch(dense.workspace_bytes*slots),ref_scratch(dense.workspace_bytes);
+    std::vector<std::unique_ptr<Dev<std::uint8_t>>> independent;
+    std::vector<rt::ExpertRegion> regions(experts);
+    for(unsigned e=0;e<experts;++e){
+        const auto off=std::size_t(e)*dense.expert_bytes;
+        auto ptr=std::make_unique<Dev<std::uint8_t>>(dense.expert_bytes);
+        ptr->upload(std::vector<std::uint8_t>(raw.begin()+off,raw.begin()+off+dense.expert_bytes));
+        regions[e]={std::uint64_t(reinterpret_cast<std::uintptr_t>(ptr->p)),dense.expert_bytes};
+        independent.push_back(std::move(ptr));
+    }
+    Dev<rt::ExpertRegion> table(experts);table.upload(regions);
     Stream stream;
     rt::RoutedPlan rejected;
     need(!rt::prepare_routed(rejected,T,rows,cols,experts,0,1,rt::Route::q8_1_shared),"zero routes");
@@ -634,8 +645,18 @@ template<int T> void routed_fixture(){
             return rt::submit_routed(plan,weights.p,weights.n,input.p,input.n*4,
                 ids.p,ids.n*4,out.p,out.n*4,status.p,status.n*4,scratch.p,scratch_size,stream.s);
         };
+        auto indirect=[&](const rt::RoutedPlan& plan,std::size_t table_size){
+            return rt::submit_routed_indirect(plan,table.p,table_size,input.p,input.n*4,
+                ids.p,ids.n*4,out.p,out.n*4,status.p,status.n*4,scratch.p,scratch.n,stream.s);
+        };
+        const auto table_bytes=table.n*sizeof(rt::ExpertRegion);
         auto bad=p;++bad.matrix.rows;
         need(call(bad,scratch.n)==cudaErrorInvalidValue,"tampered route");
+        need(indirect(bad,table_bytes)==cudaErrorInvalidValue,"indirect tampered route");
+        need(indirect(p,table_bytes-1)==cudaErrorInvalidValue,"indirect short table");
+        need(rt::submit_routed_indirect(p,reinterpret_cast<const rt::ExpertRegion*>(scratch.p),table_bytes,
+            input.p,input.n*4,ids.p,ids.n*4,out.p,out.n*4,status.p,status.n*4,
+            scratch.p,scratch.n,stream.s)==cudaErrorInvalidValue,"indirect table/scratch overlap");
         need(call(p,p.workspace_bytes-1)==cudaErrorInvalidValue,"routed short scratch");
         need(rt::submit_routed(p,weights.p,weights.n,input.p,input.n*4,ids.p,ids.n*4,
             out.p,out.n*4,reinterpret_cast<std::uint32_t*>(out.p),status.n*4,
@@ -668,7 +689,31 @@ template<int T> void routed_fixture(){
                     need(std::bit_cast<std::uint32_t>(got[slot*rows+r])==
                          std::bit_cast<std::uint32_t>(ref[r]),"routed bitwise dense parity");
             }
+            ck(indirect(p,table_bytes));ck(cudaStreamSynchronize(stream.s));
+            auto scattered=out.read();auto scatter_flags=status.read();
+            need(scatter_flags==flags,"indirect routing status");
+            for(std::size_t i=0;i<got.size();++i)
+                need(std::bit_cast<std::uint32_t>(got[i])==std::bit_cast<std::uint32_t>(scattered[i]),"indirect bitwise contiguous parity");
         }
+        // Only the deliberately selected malformed regions are tested;
+        // the unselected entries need not be populated.
+        auto broken=regions;broken[0]={};--broken[1].length;++broken[2].address;
+        table.upload(broken);ids.upload({0,1,2});
+        ck(indirect(p,table_bytes));ck(cudaStreamSynchronize(stream.s));
+        auto verify_missing=[&]{
+            auto flags=status.read();auto got=out.read();
+            for(unsigned slot=0;slot<slots;++slot){
+                need(flags[slot]==2,"missing/malformed region status");
+                for(unsigned r=0;r<rows;++r)need(std::isnan(got[slot*rows+r]),"invalid region output");
+            }
+        };
+        verify_missing();
+        broken[0]={~std::uint64_t(3),dense.expert_bytes};
+        table.upload(broken);ck(indirect(p,table_bytes));ck(cudaStreamSynchronize(stream.s));
+        verify_missing();table.upload(regions);
+        std::cout<<"rax_indirect type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":"paired")
+            <<" input_vectors="<<vectors<<" independent_allocations=yes bitwise_contiguous=yes missing_region_guard=yes"
+            <<" table_extent_guard=yes projection_launches=1 preparation_launches=1\n";
         std::cout<<"rax_routed type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":"paired")
             <<" resident_experts="<<experts<<" selected_slots="<<slots<<" input_vectors="<<vectors
             <<" projection_launches=1 preparation_launches=1 workspace_bytes="<<p.workspace_bytes
@@ -700,7 +745,7 @@ int main(int argc,char**argv){
         if(argc==3&&std::string(argv[1])=="--runtime-sample"){sample(argv[2],true);return 0;}
         if(argc==2&&std::string(argv[1])=="--routed-self-test"){
             routed_fixture<12>();routed_fixture<13>();
-            std::cout<<"rax_routed_validated=yes production_enabled=no\n";return 0;
+            std::cout<<"rax_routed_validated=yes indirect_validated=yes production_enabled=no\n";return 0;
         }
         if(argc==2&&std::string(argv[1])=="--runtime-self-test"){
             runtime_fixture<2>();runtime_fixture<3>();runtime_fixture<6>();runtime_fixture<7>();
