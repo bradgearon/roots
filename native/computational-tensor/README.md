@@ -859,3 +859,41 @@ bytes. Unsupported pin registration rejects only the direct variant.
 RSP2 records the selected route and overlap flags. Existing RSP1
 profiles remain readable. No full-model re-encoding, general
 early transformer layer execution or RAC1 transport-format change.
+
+## RPK2 slot pipeline v3 — earlier reads and deferred transfer retirement
+
+Run 49207885981 published the direct-window executable from c9aa878.
+Local traces showed 674–678 ms startup, zero repeated reads, about
+2.266 GB direct uploads and only 275 MB host copies. The subsequent
+window sweep measured 920, 771, 706 and 909 ms for 96,128,192 and
+256 MiB windows respectively. Keep 192 MiB / 768 MiB lookahead.
+
+The opt-in --startup-overlap-slots 1 path starts a bounded first
+wave of read-ahead before authenticating the local metadata prefix.
+The prefix still must pass before GGUF parsing. A window is verified
+then registered with CUDA on its load worker the first time that
+slot is used. Subsequent windows reuse the same registered storage.
+The caller does not wait for all slots to register before reading.
+A separate event retirement task releases each GPU source lease
+only after the existing GGML event completes. The next prefetch
+is submitted when a slot is actually free. No extra pinned payload
+buffers or asynchronous upload from unverified data. On capacity
+pressure wait for a retired lease before evicting shared weights.
+
+All original bounds, canonical archive integrity, full base-block
+coverage and upload accounting remain. The new logs separate slot
+setup, initial vs lazy pin durations, metadata hash duration, early
+read count, deferred retirement count and time actually blocked
+on events. Worker durations overlap; do not sum them as wall time.
+
+The worker compares the exact previously published direct runtime
+against this candidate, with explicit identical direct/overlap and
+192/768 parameters, in three alternating trials. Require at least
+5% median startup improvement, zero duplicate reads, exact byte
+accounting, and all three functional answers plus identical
+generated token SHA-256 hashes between candidate flags 0 and 1.
+Only then publish RSP3; otherwise preserve the current launcher.
+--version prints RPK2-slot-pipeline-v3 so test binaries are
+distinguishable. RSP1/RSP2 remain supported; explicit flags
+override a profile. No RAX integration, early decoder execution,
+new model encoding, or physical 12 GB/s claim in this pass.

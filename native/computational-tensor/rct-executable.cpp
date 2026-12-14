@@ -123,7 +123,7 @@ struct StartupOptions {
     unsigned map_depth=8,map_chunk_kib=8192;
     unsigned upload_depth=8,upload_chunk_mib=16;
     bool parallel=true,workers=true,pipeline=true;
-    int direct=-1,overlap_native=-1;
+    int direct=-1,overlap_native=-1,overlap_slots=-1;
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -133,26 +133,31 @@ struct StartupOptions {
         require(map_depth==1||(parallel&&workers),"RootsMap queue requires persistent parallel workers");
         require(!workers||parallel,"RootsMap workers require parallel reads");
         require(direct==0||(direct==1&&route=="rootsmap"),"direct upload requires RootsMap");
+        require(overlap_slots==0||(overlap_slots==1&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
             std::uint64_t(upload_depth)*upload_chunk_mib<=2048,"pinned upload staging budget");
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;return o;}
+    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
             std::ifstream f(dir/"startup.profile");
             if(f){
                 std::string magic,path;
-                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2")&&
+                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3")&&
                     (o.route=="mapped"||o.route=="prefetch"||o.route=="rootsmap"),"startup profile");
-                if(magic=="RSP2"){
+                if(magic=="RSP2"||magic=="RSP3"){
                     int direct=0,overlap=0;
                     require(bool(f>>direct>>overlap)&&(direct==0||direct==1)&&(overlap==0||overlap==1),"startup profile flags");
                     if(o.direct<0)o.direct=direct;
                     if(o.overlap_native<0)o.overlap_native=overlap;
+                }
+                if(magic=="RSP3"){
+                    int slots=0;require(bool(f>>slots)&&(slots==0||slots==1),"startup slot profile");
+                    if(o.overlap_slots<0)o.overlap_slots=o.direct==1&&o.pipeline?slots:0;
                 }
                 require(!(f>>magic),"startup profile trailing data");
                 o.map=fs::u8path(path);
@@ -162,6 +167,7 @@ static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool 
     require(o.route!="rootsmap"||!o.map.empty(),"RootsMap route requires --map or a prepared profile");
     if(o.direct<0)o.direct=0;
     if(o.overlap_native<0)o.overlap_native=0;
+    if(o.overlap_slots<0)o.overlap_slots=0;
     o.validate();return o;
 }
 
@@ -179,19 +185,23 @@ class VerifiedAhead {
     std::unique_ptr<Reader> reader_;
     struct Slot{
         Scratch storage;bool pinned=false,used=false;
-        Slot(std::uint64_t n,bool pin):storage(n){
-            if(pin){
-                auto st=cudaHostRegister(storage.data(),std::size_t(n),cudaHostRegisterPortable);
-                if(st!=cudaSuccess)throw std::runtime_error(std::string("RCT pinned window registration: ")+cudaGetErrorString(st));
-                pinned=true;
-            }
+        std::uint64_t bytes;
+        explicit Slot(std::uint64_t n):storage(n),bytes(n){}
+        double pin(){
+            if(pinned)return 0;
+            auto t=Clock::now();
+            require(cudaSetDevice(0)==cudaSuccess,"RCT pin CUDA device");
+            auto st=cudaHostRegister(storage.data(),std::size_t(bytes),cudaHostRegisterPortable);
+            if(st!=cudaSuccess)throw std::runtime_error(std::string("RCT pinned window registration: ")+cudaGetErrorString(st));
+            pinned=true;
+            return ms(t);
         }
         ~Slot(){if(pinned)(void)cudaHostUnregister(storage.data());}
     };
     struct Window{
         const unsigned char* data=nullptr;
         std::uint64_t n=0;
-        double io_ms=0,hash_ms=0;
+        double io_ms=0,hash_ms=0,pin_ms=0;
         ggml_backend_event_t event=nullptr;
         ~Window(){if(event){ggml_backend_event_synchronize(event);ggml_backend_event_free(event);}}
     };
@@ -208,10 +218,12 @@ class VerifiedAhead {
     std::size_t cursor_=0,capacity_=1,peak_slots_=0;
     std::uint64_t verified_bytes_=0,read_ahead_bytes_=0,loaded_windows_=0,loaded_bytes_=0,
         cache_hits_=0,demand_windows_=0,planned_ranges_=0,forced_evictions_=0,
-        direct_bytes_=0,direct_calls_=0,host_copy_bytes_=0,repeat_bytes_=0;
-    double wait_ms_=0,copy_ms_=0,read_ms_=0,hash_ms_=0,event_wait_ms_=0;
+        direct_bytes_=0,direct_calls_=0,host_copy_bytes_=0,repeat_bytes_=0,deferred_retires_=0,early_windows_=0;
+    double wait_ms_=0,copy_ms_=0,read_ms_=0,hash_ms_=0,event_wait_ms_=0,
+        slot_setup_ms_=0,initial_pin_ms_=0,lazy_pin_ms_=0,prefix_ms_=0,event_worker_ms_=0;
     // Futures and events must die before the pinned storage and reader.
     std::map<std::uint64_t,Pending> pending_;
+    std::vector<std::future<double>> retiring_;
     void check_hashes(const unsigned char* data,std::uint64_t start,std::uint64_t n)const{
         require(start%block_==0&&start<=base_.bytes&&n<=base_.bytes-start&&n>0,"startup hash window geometry");
         const auto count=(n+block_-1)/block_;
@@ -238,10 +250,35 @@ class VerifiedAhead {
             auto* p=slots_[slot]->storage.data();reader_->read_at(at,p,std::size_t(w->n));w->data=p;
         }else w->data=base_.data+std::size_t(at);
         w->io_ms=ms(t);t=Clock::now();check_hashes(w->data,at,w->n);w->hash_ms=ms(t);
+        // Register only the now-authenticated slot, once per lease pool.
+        // No disk writer or GPU reader owns it during registration.
+        if(reader_&&options_.direct&&options_.overlap_slots)w->pin_ms=slots_[slot]->pin();
         return w;
     }
+    bool can_submit()const{
+        if(pending_.size()>=capacity_)return false;
+        if(!reader_)return true;
+        return std::any_of(slots_.begin(),slots_.end(),[](const auto& s){return !s->used;});
+    }
+    // Retire on a separate host worker. The slot remains leased until
+    // the exact same GGML upload event completes. No unchecked event
+    // query or assumption about the CUDA backend's private stream.
+    bool reap(bool wait){
+        bool progress=false;
+        auto collect=[&](std::size_t slot){
+            auto t=Clock::now();event_worker_ms_+=retiring_[slot].get();event_wait_ms_+=ms(t);
+            require(slots_[slot]->used,"retired slot lease");
+            slots_[slot]->used=false;progress=true;
+        };
+        for(std::size_t slot=0;slot<retiring_.size();++slot)
+            if(retiring_[slot].valid()&&retiring_[slot].wait_for(std::chrono::seconds(0))==std::future_status::ready)collect(slot);
+        if(wait&&!progress){
+            for(std::size_t slot=0;slot<retiring_.size();++slot)if(retiring_[slot].valid()){collect(slot);break;}
+        }
+        return progress;
+    }
     void submit(std::uint64_t index,bool ahead){
-        require(index<windows_&&!pending_.count(index)&&pending_.size()<capacity_,"startup window admission");
+        require(index<windows_&&!pending_.count(index)&&can_submit(),"startup window admission");
         Pending p;p.ahead=ahead;
         if(reader_){
             for(std::size_t i=0;i<slots_.size();++i)if(!slots_[i]->used){p.slot=i;break;}
@@ -264,19 +301,30 @@ class VerifiedAhead {
             if(!verified_[std::size_t(it->first)]){verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;}
             else repeat_bytes_+=w.n;
             if(p.ahead)read_ahead_bytes_+=w.n;
-            ++loaded_windows_;loaded_bytes_+=w.n;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;
+            ++loaded_windows_;loaded_bytes_+=w.n;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;lazy_pin_ms_+=w.pin_ms;
         }
         return *p.ready;
     }
     void remove(std::map<std::uint64_t,Pending>::iterator it){
         (void)retire(it);auto slot=it->second.slot;
-        auto t=Clock::now();it->second.ready.reset();event_wait_ms_+=ms(t);
-        pending_.erase(it);
-        if(slot!=SIZE_MAX)slots_[slot]->used=false;
+        if(options_.overlap_slots&&slot!=SIZE_MAX&&it->second.ready->event){
+            require(!retiring_[slot].valid(),"duplicate deferred retirement");
+            auto window=std::move(it->second.ready);
+            retiring_[slot]=std::async(std::launch::async,[w=std::move(window)]()mutable{
+                require(cudaSetDevice(0)==cudaSuccess,"RCT retire CUDA device");
+                auto t=Clock::now();w.reset();return ms(t);
+            });
+            ++deferred_retires_;pending_.erase(it);
+        }else{
+            auto t=Clock::now();it->second.ready.reset();event_wait_ms_+=ms(t);
+            pending_.erase(it);
+            if(slot!=SIZE_MAX)slots_[slot]->used=false;
+        }
     }
     void fill(){
         if(!options_.pipeline)return;
-        while(cursor_<plan_.size()&&pending_.size()<capacity_){
+        reap(false);
+        while(cursor_<plan_.size()&&can_submit()){
             auto i=plan_[cursor_++];
             if(!pending_.count(i)&&(!planned_||remaining_[std::size_t(i)]))submit(i,true);
         }
@@ -287,7 +335,11 @@ class VerifiedAhead {
         if(it==pending_.end()){
             // A bounded fallback for a working set larger than the pool.
             // The victim is reauthenticated if requested again; report it.
-            while(pending_.size()>=capacity_){
+            while(!can_submit()){
+                // Prefer a retired GPU lease to evicting a verified
+                // window which still has future tensor consumers.
+                if(reap(true))continue;
+                require(!pending_.empty(),"startup slot retirement stalled");
                 auto victim=std::prev(pending_.end());++forced_evictions_;remove(victim);
             }
             submit(index,false);it=pending_.find(index);
@@ -316,16 +368,31 @@ public:
                 options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
             require(reader_->size()==base.bytes,"RootsMap logical model size");
             if(options_.direct)require(cudaSetDevice(0)==cudaSuccess,"RCT pinned window CUDA device");
-            for(std::size_t i=0;i<capacity_;++i)slots_.push_back(std::make_unique<Slot>(window_,options_.direct!=0));
+            auto t=Clock::now();
+            for(std::size_t i=0;i<capacity_;++i){
+                auto slot=std::make_unique<Slot>(window_);
+                if(options_.direct&&!options_.overlap_slots)initial_pin_ms_+=slot->pin();
+                slots_.push_back(std::move(slot));
+            }
+            retiring_.resize(capacity_);
+            slot_setup_ms_=ms(t);
+        }
+        // Start the first read-ahead wave before parsing metadata. The
+        // immutable local prefix must still pass before any GGUF parsing.
+        // The global schedule subsequently discards only unused windows.
+        if(options_.overlap_slots){
+            for(std::uint64_t k=0;k<std::min<std::uint64_t>(windows_,capacity_);++k)plan_.push_back(k);
+            fill();early_windows_=pending_.size();
         }
         const auto prefix=std::min<std::uint64_t>(base.bytes,((64ull*1024*1024+block_-1)/block_)*block_);
-        check_hashes(base_.data,0,prefix);
-        // Only the first logical window is speculatively read before the
-        // exact global consumer schedule is known.
-        plan_.push_back(0);fill();
+        auto t=Clock::now();check_hashes(base_.data,0,prefix);prefix_ms_=ms(t);
+        if(!options_.overlap_slots){plan_.push_back(0);fill();early_windows_=pending_.size();}
     }
     VerifiedAhead(const VerifiedAhead&)=delete;VerifiedAhead& operator=(const VerifiedAhead&)=delete;
-    ~VerifiedAhead(){for(auto& kv:pending_)if(kv.second.job.valid())kv.second.job.wait();}
+    ~VerifiedAhead(){
+        for(auto& kv:pending_)if(kv.second.job.valid())kv.second.job.wait();
+        for(auto& job:retiring_)if(job.valid())job.wait();
+    }
     void prepare(const roots_rct_load_range* ranges,std::size_t n){
         require(!planned_&&ranges&&n&&n<=100000,"startup global tensor plan extent");
         std::vector<unsigned char> seen(std::size_t(windows_),0);plan_.clear();cursor_=0;
@@ -377,9 +444,11 @@ public:
         require(planned_&&std::all_of(remaining_.begin(),remaining_.end(),[](auto n){return n==0;}),"startup global consumer coverage");
         plan_.clear();cursor_=0;
         while(!pending_.empty())remove(pending_.begin());
+        while(reap(true)){}
         for(std::uint64_t i=0;i<windows_;){
-            while(i<windows_&&pending_.size()<capacity_){if(!verified_[std::size_t(i)])submit(i,false);++i;}
+            while(i<windows_&&can_submit()){if(!verified_[std::size_t(i)])submit(i,false);++i;}
             while(!pending_.empty())remove(pending_.begin());
+            while(reap(true)){}
         }
         require(verified_bytes_==base_.bytes&&loaded_bytes_==verified_bytes_+repeat_bytes_,"startup whole-base verification coverage");
         std::cerr<<"rct_startup_pipeline=yes source="<<(reader_?"rootsmap":"mapped")
@@ -392,6 +461,10 @@ public:
             <<" direct_upload_bytes="<<direct_bytes_<<" direct_upload_calls="<<direct_calls_
             <<" host_copy_bytes="<<host_copy_bytes_<<" host_copy_ms="<<copy_ms_
             <<" wait_ms="<<wait_ms_<<" event_wait_ms="<<event_wait_ms_
+            <<" overlap_slots="<<options_.overlap_slots<<" slot_setup_ms="<<slot_setup_ms_
+            <<" initial_pin_ms="<<initial_pin_ms_<<" lazy_pin_ms_sum="<<lazy_pin_ms_
+            <<" metadata_verify_ms="<<prefix_ms_<<" early_windows="<<early_windows_
+            <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
             <<" worker_io_ms_sum="<<read_ms_<<" worker_hash_ms_sum="<<hash_ms_;
         if(reader_)std::cerr<<" rootsmap_read_bytes="<<reader_->read_bytes()<<" raw_read_bytes="<<reader_->raw_bytes()
             <<" parallel_reads="<<reader_->parallel_reads()<<" disk_workers="<<reader_->worker_count()
@@ -552,6 +625,7 @@ static Options options(int argc,char** argv){
         else if(a=="--startup-route")o.startup.route=val();
         else if(a=="--startup-direct")o.startup.direct=int(number(val(),0,1));
         else if(a=="--overlap-native")o.startup.overlap_native=int(number(val(),0,1));
+        else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,1));
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -580,12 +654,13 @@ static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"              [--version]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
         <<"Startup: --startup-route auto|mapped|prefetch|rootsmap --map FILE --map-read-mib N --lookahead-mib N\n"
         <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
         <<"         --verify-workers N --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
-        <<"         --startup-direct 0|1 --overlap-native 0|1\n"
+        <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
@@ -745,7 +820,8 @@ struct Generator{
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
-            <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0\n";
+            <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0"
+            <<" token_sha256="<<hash_span(reinterpret_cast<const unsigned char*>(last_tokens.data()),last_tokens.size()*sizeof(Token))<<"\n";
         if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
         return generated;
     }
@@ -799,6 +875,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-slot-pipeline-v3\n";return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
                 throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");

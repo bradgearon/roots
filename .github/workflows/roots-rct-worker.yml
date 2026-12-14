@@ -165,7 +165,7 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/load-worker.py || exit /b 1
-      - name: Qualify global RootsMap consumer plan and direct pinned window upload
+      - name: Qualify overlapped RootsMap slot preparation and GPU retirement
         if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused' || inputs.suite == 'preemptive'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
@@ -173,7 +173,7 @@ jobs:
         run: |
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
-          "%ROOTS_PYTHON%" -u native/computational-tensor/direct-window-worker.py || exit /b 1
+          "%ROOTS_PYTHON%" -u native/computational-tensor/slot-pipeline-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |
