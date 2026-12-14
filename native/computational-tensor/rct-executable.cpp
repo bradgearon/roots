@@ -131,7 +131,7 @@ struct StartupOptions {
     int direct=-1,overlap_native=-1,overlap_slots=-1;
     bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
     bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
-    bool compact_zero_blocks=false;
+    bool compact_zero_blocks=false,packed_map=false;
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -153,6 +153,7 @@ struct StartupOptions {
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
         require(!compact_zero_blocks||(route=="rootsmap"&&overlap_slots==4),"compact zero blocks require direct RootsMap mode 4");
+        require(!packed_map||compact_zero_blocks,"packed map requires compact zero blocks");
         require(!progressive_first_hash||(overlap_slots==4&&!progressive_first_wave),
             "progressive first hash requires mode 4 and first-wave pin disabled");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
@@ -160,7 +161,7 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(!o.packed_map,"packed map incompatible with legacy load");require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -681,12 +682,20 @@ public:
         capacity_=options_.pipeline?std::min<std::size_t>(8,options_.lookahead_mib/options_.window_mib):1;
         require(capacity_>=1,"startup lookahead capacity");
         if(options_.route=="rootsmap"){
-            reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
-                options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
+            auto make_reader=[&]()->std::unique_ptr<Reader>{
+                const auto chunk=std::size_t(options_.map_chunk_kib)*1024;
+                if(options_.packed_map){
+                    auto packed=roots::memory::striped::read_packed_map(options_.map);
+                    require(packed.block==block_&&packed.zeros==zero_blocks_&&packed.logical.size==base.bytes,
+                        "packed RootsMap/package geometry mismatch");
+                    return std::make_unique<Reader>(std::move(packed),options_.parallel,options_.workers,options_.map_depth,chunk);
+                }
+                return std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,options_.map_depth,chunk);
+            };
+            reader_=make_reader();
             require(reader_->size()==base.bytes,"RootsMap logical model size");
             if(options_.map_readers==2){
-                second_reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
-                    options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
+                second_reader_=make_reader();
                 require(second_reader_->size()==base.bytes,"second RootsMap logical model size");
             }
             if(options_.direct)require(cudaSetDevice(0)==cudaSuccess,"RCT pinned window CUDA device");
@@ -786,7 +795,7 @@ public:
             <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<verified_bytes_
             <<" loaded_windows="<<loaded_windows_<<" read_ahead_bytes="<<read_ahead_bytes_
             <<" repeat_read_bytes="<<repeat_bytes_<<" forced_evictions="<<forced_evictions_
-            <<" compact_zero_blocks="<<(options_.compact_zero_blocks?"yes":"no")<<" synthetic_zero_bytes="<<synthetic_bytes_
+            <<" compact_zero_blocks="<<(options_.compact_zero_blocks?"yes":"no")<<" packed_map="<<(options_.packed_map?"yes":"no")<<" synthetic_zero_bytes="<<synthetic_bytes_
             <<" integrity_scope="<<(options_.compact_zero_blocks?"logical_compact":"full_base")
             <<" demand_windows="<<demand_windows_<<" cache_hits="<<cache_hits_
             <<" peak_slots="<<peak_slots_<<" staging_bound_bytes="<<(reader_?slots_.size()*window_:0)
@@ -1104,6 +1113,54 @@ static void prepare_compact(const fs::path& source,const fs::path& destination,u
             <<" rootsmap_shards_compacted=no physical_allocation_measured=no\n";
     }catch(...){std::error_code ec;fs::remove_all(out,ec);throw;}
 }
+// Offline packed-map preparation from a verified compact package. Reuse
+// lane geometry, not the original physical weight payload or launcher.
+static void prepare_packed_map(const fs::path& package,const fs::path& original_map,const fs::path& output){
+    namespace ss=roots::memory::striped;
+    const auto dir=fs::absolute(package);
+    std::ifstream in(dir/"package.rct");
+    std::string magic,mode,digest_base,digest_selection,extra;
+    std::uint64_t bytes=0,selection_bytes=0,block=0,blocks=0;
+    unsigned matrices=0;
+    require(bool(in>>magic>>mode>>bytes>>digest_base>>selection_bytes>>digest_selection>>matrices)&&
+        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=16ull*1024*1024*1024&&matrices>0&&matrices<=217&&selection_bytes<=1024*1024,
+        "packed source package header");
+    check_digest(dir/"selection.txt",selection_bytes,digest_selection);
+    const auto list=specs(dir/"selection.txt");
+    require(list.size()==matrices,"packed source selection count");
+    for(unsigned j=0;j<matrices;++j){
+        unsigned id=0;std::uint64_t n=0;std::string digest_archive;
+        require(bool(in>>id>>n>>digest_archive)&&id==list[j].id&&n>0&&n<=256ull*1024*1024,"packed source archive record");
+        check_digest(image_path(dir/"weights",id),n,digest_archive);
+    }
+    require(bool(in>>block>>blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
+        !(block&(block-1))&&blocks==(bytes-1)/block+1&&blocks<=16384,"packed source block table");
+    std::vector<std::string> hashes(std::size_t(blocks),std::string{});
+    for(auto& h:hashes)require(bool(in>>h)&&h.size()==64,"packed source block hash");
+    require(!(in>>extra),"packed source trailing data");
+    std::ifstream z(dir/"compact.zero-blocks");std::uint64_t b=0,count=0;
+    require(bool(z>>magic>>b>>count)&&magic=="RCZ1"&&b==block&&count>0&&count<=blocks,"packed source mask");
+    std::vector<unsigned char> mask(std::size_t(blocks),0),zero(std::size_t(block),0);
+    const auto zero_hash=hash_span(zero.data(),zero.size());
+    for(std::uint64_t j=0;j<count;++j){
+        std::uint64_t i=0;
+        require(bool(z>>i)&&i<blocks&&i*block>=64ull*1024*1024&&(i+1)*block<=bytes&&
+            !mask[std::size_t(i)]&&hashes[std::size_t(i)]==zero_hash,"packed mask block binding");
+        mask[std::size_t(i)]=1;
+    }
+    require(!(z>>extra),"packed mask trailing data");
+    VerifiedMapping base(dir/"base.gguf",bytes);
+    check_digest(dir/"base.gguf",bytes,digest_base);
+    verify_blocks(base,block,hashes);
+    auto logical=ss::read_map(original_map);
+    require(logical.size==bytes,"packed source original map size");
+    auto p=ss::bind_packed(std::move(logical),block,std::move(mask));
+    const auto stats=ss::prepare_packed(base.data,std::move(p),output);
+    require(stats.written==bytes-count*block,"packed output extent");
+    std::cout<<"rct_packed_map_prepared=yes logical_bytes="<<bytes<<" stored_shard_bytes="<<stats.written
+        <<" omitted_bytes="<<count*block<<" elapsed_ms="<<stats.ms
+        <<" source_integrity=yes original_map_unchanged=yes launcher_changed=no\n";
+}
 struct Options{
     fs::path package;
     StartupOptions startup;
@@ -1146,6 +1203,7 @@ static Options options(int argc,char** argv){
         else if(a=="--progressive-first-wave")o.startup.progressive_first_wave=number(val(),0,1)!=0;
         else if(a=="--progressive-first-hash")o.startup.progressive_first_hash=number(val(),0,1)!=0;
         else if(a=="--compact-zero-blocks")o.startup.compact_zero_blocks=number(val(),0,1)!=0;
+        else if(a=="--packed-map")o.startup.packed_map=number(val(),0,1)!=0;
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -1198,9 +1256,10 @@ static void help(){
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
         <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
-        <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only)\n"
+        <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only) --packed-map 0|1\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
-        <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n";
+        <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n"
+        <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -1454,12 +1513,16 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-compact-granular-v15\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-packed-map-v16\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
         runnable::prepare_compact(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),
             argc==5?runnable::number(argv[4],1,8):0);return 0;
+    }
+    if(argc>1&&std::string(argv[1])=="prepare-packed-map"){
+        if(argc!=5)throw std::invalid_argument("prepare-packed-map requires compact package, original map, output map");
+        runnable::prepare_packed_map(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]));return 0;
     }
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
