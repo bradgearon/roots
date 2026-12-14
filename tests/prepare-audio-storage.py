@@ -36,7 +36,13 @@ def prepare(exe,cache,models,dirs):
     sources=[{"name":p.name,"size":p.stat().st_size,"sha256":digest(p)} for p in models]
     profile={"version":1,"sources":sources,"dirs":[str(p) for p in dirs]}
     key=hashlib.sha256(json.dumps(profile,sort_keys=True).encode()).hexdigest()
-    folder=cache/key;folder.mkdir(parents=True,exist_ok=True)
+    cache.mkdir(parents=True,exist_ok=True)
+    folder=cache/key
+    current=cache/(key+".current")
+    if current.is_file():
+        name=current.read_text(encoding="ascii").strip()
+        if name.startswith(key) and pathlib.Path(name).name==name: folder=cache/name
+    folder.mkdir(parents=True,exist_ok=True)
     # Existing caches are reused only if both source identity and the owned
     # manifest/shard metadata match. The initial native build creates private
     # stripe generations; never overwrite an existing unrelated manifest.
@@ -61,6 +67,8 @@ def prepare(exe,cache,models,dirs):
         if digest(p)!=identity["sha256"]:
             raise RuntimeError("source changed during stripe preparation")
         m.with_suffix(".identity.json").write_text(json.dumps({"manifest_sha256":digest(m),"shards":shard_inventory(m)}))
+    pending=current.with_name(current.name+"."+uuid.uuid4().hex+".tmp")
+    pending.write_text(folder.name,encoding="ascii");pending.replace(current)
     print("audio_rootsmap_cache=prepared",flush=True)
     return folder
 
