@@ -17,6 +17,7 @@
 #include <bit>
 #include <chrono>
 #include <algorithm>
+#include <string_view>
 #ifdef _WIN32
 #include <bcrypt.h>
 #include <winioctl.h>
@@ -134,8 +135,11 @@ public:
 #ifdef _WIN32
             LARGE_INTEGER at{};at.QuadPart=static_cast<LONGLONG>(off);
             DWORD got=0;
-            if(!SetFilePointerEx(file_,at,nullptr,FILE_BEGIN)||
-                !ReadFile(file_,p,DWORD(chunk),&got,nullptr))throw std::runtime_error("RAX archive read");
+            if(!SetFilePointerEx(file_,at,nullptr,FILE_BEGIN))throw std::runtime_error("RAX archive seek");
+            if(!ReadFile(file_,p,DWORD(chunk),&got,nullptr)){
+                if(GetLastError()==ERROR_HANDLE_EOF)return false;
+                throw std::runtime_error("RAX archive read");
+            }
 #else
             const auto got=::pread(file_,p,chunk,static_cast<off_t>(off));
             if(got<0)throw std::runtime_error("RAX archive read");
@@ -182,8 +186,9 @@ public:
     static constexpr std::size_t max_payload=64ull*1024*1024;
     // [magic,version,records,stride,kv budget,profile capacity,
     //  operation index,operation payload,profile 0,profile 1,
-    //  KV bank 0,KV bank 1,logical bound,checksum]
-    using Header=std::array<std::uint64_t,14>;
+    //  KV bank 0,KV bank 1,logical bound,source GGUF bytes,
+    //  64 ASCII bytes of compatibility SHA256,header checksum]
+    using Header=std::array<std::uint64_t,23>;
     using Bank=std::array<std::uint64_t,3>; // magic,generation,checksum
     using Entry=std::array<std::uint64_t,6>; // magic,generation,key,size,payload checksum,header checksum
 private:
@@ -262,8 +267,12 @@ private:
         }
     }
 public:
-    IndexedArchive(const fs::path& path,std::uint64_t records,std::uint64_t stride,std::uint64_t kv_cap,std::uint64_t profile_cap):
+    IndexedArchive(const fs::path& path,std::uint64_t records,std::uint64_t stride,std::uint64_t kv_cap,std::uint64_t profile_cap,
+                   std::string_view identity={},std::uint64_t source_bytes=0):
         file_(path){
+        if(!identity.empty()&&(identity.size()!=64||
+            !std::all_of(identity.begin(),identity.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})))
+            throw std::invalid_argument("RAX archive fingerprint");
         if((records&&(!stride||stride>max_payload))||profile_cap>max_payload)
             throw std::invalid_argument("RAX archive geometry");
         h_={magic,1,records,stride,kv_cap,profile_cap,header_bytes,0,0,0,0,0,0,0};
@@ -273,7 +282,9 @@ public:
         h_[10]=align(add(h_[9],add(sizeof(Entry),profile_cap)));
         h_[11]=align(add(h_[10],add(sizeof(Bank),kv_cap)));
         h_[12]=add(h_[11],add(sizeof(Bank),kv_cap));
-        h_[13]=seal(h_);
+        h_[13]=source_bytes;
+        if(!identity.empty())std::memcpy(h_.data()+14,identity.data(),identity.size());
+        h_[22]=seal(h_);
         if(file_.size()==0){put(0,h_);file_.flush();}
         else{
             Header actual{};
@@ -420,12 +431,12 @@ class Store {
     }
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
-          std::uint64_t profile_cap=queue_limit):
+          std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0):
         records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap){
         static_assert(std::endian::native==std::endian::little,"RAX archive v1 is little endian");
         fs::create_directories(dir);
         path_=dir/"model.rax";
-        archive_=std::make_unique<IndexedArchive>(path_,records_,record_bytes_,kv_cap_,profile_cap_);
+        archive_=std::make_unique<IndexedArchive>(path_,records_,record_bytes_,kv_cap_,profile_cap_,identity,source_bytes);
         archive_bytes_=archive_->size();kv_index_entries_=archive_->kv_entries();
         worker_=std::thread([this]{run();});
     }

@@ -1617,3 +1617,9 @@ execution graph, ABI and entry-point metadata. No GGUF or compiled
 kernel is embedded yet. Old multi-file caches are left untouched:
 the existing full host binary compatibility fingerprint intentionally
 changes on rebuild, so there is no unsafe automatic import.
+
+The v1 header embeds the 64-character compatibility SHA256 and original
+GGUF byte length. The identity must match even if the archive was
+renamed or copied into another directory. The identity is still
+computed against an externally supplied GGUF and host executable;
+this does not make the cache executable without those dependencies.

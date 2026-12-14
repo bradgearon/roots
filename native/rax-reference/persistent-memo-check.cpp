@@ -68,18 +68,22 @@ int main()try{
     {
         auto path=dir/"rollover.rax";
         {
-            persist::IndexedArchive a(path,0,0,256,32);
+            persist::IndexedArchive a(path,0,0,256,32,std::string(64,'a'),1234);
             for(unsigned i=1;i<=20;++i)a.kv(i,persist::Bytes(48,std::uint8_t(i)));
             a.profile(persist::Bytes(12,9));a.profile(persist::Bytes(12,10));a.flush();
             need(a.size()<=a.bound()&&a.kv_entries()==2);
         }
         {
-            persist::IndexedArchive a(path,0,0,256,32);
+            persist::IndexedArchive a(path,0,0,256,32,std::string(64,'a'),1234);
             std::vector<unsigned> values;
             a.visit_kv([&](const auto& x){values.push_back(x[0]);});
             need(values==std::vector<unsigned>({19,20}));
             need(a.restore_profile(32)==persist::Bytes(12,10));
         }
+        bool rejected=false;
+        try{persist::IndexedArchive wrong(path,0,0,256,32,std::string(64,'b'),1234);}
+        catch(const std::runtime_error&){rejected=true;}
+        need(rejected);
     }
     std::size_t files=0;
     for(const auto& entry:fs::directory_iterator(dir))if(entry.is_regular_file())++files;

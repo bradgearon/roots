@@ -298,7 +298,7 @@ public:
                 const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
                 persistent_=std::make_unique<roots::rax2::persist::Store>(std::filesystem::path(dir)/id,records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
-                    ready_?ready_->profile_bytes():0);
+                    ready_?ready_->profile_bytes():0,id,catalog_.file_bytes);
                 if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes"<<std::endl;
             }catch(const std::exception&){persistent_.reset();std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";}
