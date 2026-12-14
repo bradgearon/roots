@@ -114,3 +114,34 @@ reference demonstration of RCP unpack -> Fabric move -> tensor execution
 alongside independent RCT dot. Add --aot-dir DIR for the existing tensor
 module inventory. The separate mixed contract test exercises actual
 RootsMap ingress and alias/permission preflight. Neither is a GPU benchmark.
+
+## LLM intent and weight-group movement
+
+The bounded intent language compiles through the existing mixed ISA:
+
+    ensure weightA
+    run modelA.group1 input weightA hidden
+    ensure weightB
+    run modelB.group2 hidden weightB output
+
+The trusted host supplies the named buffers, stage templates, semantic
+interface IDs, immutable weight-generation IDs, qualified link costs and
+authenticated peer leases. The LLM cannot supply a URL, native pointer,
+arbitrary code, model file path or lease. `move source destination` copies
+an identical contract; `fetch remote destination` pulls a whole immutable
+weight group into owned RAM via the existing RM protocol. `ensure` reuses
+an initialized destination or chooses the lowest estimated qualified local
+or peer copy route. It does not discover or reserve remote devices.
+`run` accepts only registered pure three-port tensor stages, on one endpoint,
+with explicit matching activation contracts, immutable weight inputs and
+fully initialized output. Arbitrary hidden states from different models
+are not assumed compatible; adapters need separately qualified contracts.
+
+Runtime::compile_intent lowers to mixed::Program; execute_mixed accepts
+trusted PeerSource sessions. Network transfer is bounded, windowed, staged
+and completion-gated; it is not physical peer DMA. The caller owns session
+authentication, generation/content attestation, revocation and deadlines.
+No network exposure, arbitrary remote execution, live Axon transport
+binding, implicit GPU promotion, or whole-model orchestration is enabled.
+The contract test uses an in-process authenticated RM service and two
+registered toy stages, not real models or a physical network.
