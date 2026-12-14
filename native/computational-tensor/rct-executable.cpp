@@ -1918,6 +1918,13 @@ struct Generator{
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
         auto input=prompt_tokens(model.get(),prompt,opt.chat,opt.formatted);last_prompt_tokens=unsigned(input.size());
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
+        if(memo&&memo->growth_due()){
+            // Captured graphs retain the mapped memo device pointers.
+            // Growth is exclusively between requests, never during decode.
+            if(resident_ctx){llama_synchronize(resident_ctx.get());resident_ctx.reset();resident_context_size=0;}
+            if(rax_live)rax_live->reset_backend_stream();
+            memo->grow();
+        }
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
         const auto request_start=context_start;
@@ -2038,7 +2045,7 @@ struct Generator{
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
         last_prefill_ms=prefill;last_ttft_ms=ttft_ms;last_prompt_tokens=unsigned(input.size());last_generated=generated;
-        if(memo)try{memo->flush();}catch(const std::exception& e){std::cerr<<"rct_memo_flush_deferred="<<e.what()<<"\n";}
+        if(memo)try{llama_synchronize(ctx);memo->note_request();memo->flush();}catch(const std::exception& e){std::cerr<<"rct_memo_flush_deferred="<<e.what()<<"\n";}
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -2102,7 +2109,7 @@ static void enable_general_memo(Generator& run,const Options& o){
         int driver=0,runtime=0;cudaDeviceProp prop{};
         require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
             cudaGetDeviceProperties(&prop,0)==cudaSuccess,"memo device identity");
-        key<<"RCT-MEMO-3|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
+        key<<"RCT-MEMO-4|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
            <<'|'<<o.rax_live<<'|'<<o.rax_backend_filter<<'|'<<run.p.mode<<'|'<<budget<<'|'<<kv_budget
            <<'|'<<driver<<'|'<<runtime<<'|'<<run.p.startup.native_batch<<'|'<<run.p.startup.shared_batch
            <<'|'<<bool(run.pager);
@@ -2238,6 +2245,7 @@ static int serve(Generator& run,Options o){
             {"worker_prefetch_bytes",run.pager?run.pager->rct_prefetch_bytes():0},
             {"worker_evictions",run.pager?run.pager->rct_evictions():0},
             {"operation_memo_lookups",0},{"operation_memo_hits",0},{"operation_memo_bytes",0},
+            {"operation_memo_used_records",0},{"operation_memo_used_bytes",0},{"operation_memo_capacity_limit_bytes",0},
             {"persistent_cache","no"},{"persistent_write_failed","no"},
             {"persistent_operation_records_saved",0},{"persistent_operation_records_restored",0},
             {"persistent_operation_records_flushed",0},{"persistent_archive_bytes",0},
@@ -2246,6 +2254,8 @@ static int serve(Generator& run,Options o){
         if(auto* m=run.memo.get()){
             j["operation_memo_lookups"]=m->lookups();j["operation_memo_hits"]=m->hits();
             j["operation_memo_bytes"]=m->bytes();j["operation_memo_host_copy_bytes"]=m->copy_bytes();
+            j["operation_memo_used_records"]=m->used_records();j["operation_memo_used_bytes"]=m->used_bytes();
+            j["operation_memo_capacity_limit_bytes"]=m->capacity_limit_bytes();
             j["operation_memo_skipped"]=m->skipped();
             j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_qualification"]=m->kv_pending()?"pending":m->kv_enabled()?"exact":"disabled";j["prompt_memo_bytes"]=m->kv_bytes();
             j["prompt_memo_entries"]=m->kv_entries();j["prompt_memo_hits"]=m->kv_hits();j["prompt_memo_reused_tokens"]=m->kv_tokens();
