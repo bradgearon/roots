@@ -1732,7 +1732,7 @@ struct Generator{
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
-    std::uint64_t logical_bytes=0;
+    std::uint64_t logical_bytes=0,compression_source_bytes=0,compression_device_bytes=0,compression_scratch_bytes=0;
     // The llama loader normally visits one allocation context at a time.
     // For elastic RCT, CPU backing and GPU destinations interleave in the
     // GGUF, so that traversal rereads/evicts the same RootsMap windows.
@@ -1894,6 +1894,20 @@ struct Generator{
             <<" process_owned_delta_measured=no\n";
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
         logical_bytes=base_bytes-p.omitted+p.archive_bytes;
+        compression_source_bytes=base_bytes;compression_device_bytes=packed_bytes;compression_scratch_bytes=native_scratch;
+        // Distinguish encoded weight coverage from the size reduction of
+        // the entire hybrid model. A small, fast encoded subset cannot
+        // justify claiming the whole model is compressed.
+        const double coverage=base_bytes?100.0*double(p.omitted)/double(base_bytes):0.0;
+        const double savings=base_bytes?100.0*(1.0-double(logical_bytes)/double(base_bytes)):0.0;
+        std::cerr<<"rct_compression_coverage=yes matrices="<<p.list.size()
+            <<" original_weight_bytes="<<base_bytes<<" encoded_original_bytes="<<p.omitted
+            <<" remaining_stock_bytes="<<base_bytes-p.omitted<<" archive_bytes="<<p.archive_bytes
+            <<" device_packed_bytes="<<packed_bytes<<" native_scratch_bytes="<<native_scratch
+            <<" logical_hybrid_bytes="<<logical_bytes<<" coverage_pct="<<coverage
+            <<" total_savings_pct="<<savings
+            <<" subset_ratio="<<(p.archive_bytes?double(p.omitted)/double(p.archive_bytes):0.0)
+            <<" physical_vram_measured=no"<<std::endl;
         const double load_ms=ms(start);
         if(stream){
             streaming=std::make_unique<StreamingIngress>(*p.ahead,state.deferred);
@@ -2241,6 +2255,14 @@ static int serve(Generator& run,Options o){
             {"worker_direct_gpu_sources",run.pager?run.pager->rct_direct_gpu_nodes():0},
             {"worker_direct_mapped_sources",run.pager?run.pager->rct_direct_host_nodes():0},
             {"worker_ordered_graphs",run.pager?run.pager->rct_ordered_graphs():0},
+            {"compression_matrices",run.p.list.size()},{"compression_original_weight_bytes",run.compression_source_bytes},
+            {"compression_encoded_original_bytes",run.p.omitted},
+            {"compression_remaining_stock_bytes",run.compression_source_bytes-run.p.omitted},
+            {"compression_archive_bytes",run.p.archive_bytes},{"compression_device_packed_bytes",run.compression_device_bytes},
+            {"compression_native_scratch_bytes",run.compression_scratch_bytes},{"compression_logical_hybrid_bytes",run.logical_bytes},
+            {"compression_coverage_pct",run.compression_source_bytes?100.0*double(run.p.omitted)/double(run.compression_source_bytes):0.0},
+            {"compression_total_savings_pct",run.compression_source_bytes?100.0*(1.0-double(run.logical_bytes)/double(run.compression_source_bytes)):0.0},
+            {"compression_subset_ratio",run.p.archive_bytes?double(run.p.omitted)/double(run.p.archive_bytes):0.0},
             {"worker_dma_bytes",run.pager?run.pager->rct_dma_bytes():0},
             {"worker_prefetch_bytes",run.pager?run.pager->rct_prefetch_bytes():0},
             {"worker_evictions",run.pager?run.pager->rct_evictions():0},
