@@ -10,6 +10,8 @@
 #include <string>
 #include <cstdlib>
 namespace roots::rct::assembly {
+static thread_local std::uint64_t rwm_direct_batches=0,rwm_direct_tokens=0;
+extern "C" void roots_rct_batch_counters(std::uint64_t* launches,std::uint64_t* tokens){if(launches)*launches=rwm_direct_batches;if(tokens)*tokens=rwm_direct_tokens;}
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 template<class T>struct Device {
     T* p=nullptr;
@@ -855,7 +857,8 @@ __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,u
     if(shift+B>32)v|=p.get(idx+1)<<(32-shift);
     return v&((1u<<B)-1);
 }
-__global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table){
+__global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table,unsigned cols,std::size_t table_stride){
+    x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
     const auto t=plan[blockIdx.y];
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
@@ -866,7 +869,8 @@ __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* ta
     table[t.lut_offset+i]=v;
 }
 __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
-                             float* out,unsigned rows,unsigned column_tiles){
+                             float* out,unsigned rows,unsigned column_tiles,std::size_t table_stride){
+    table+=std::size_t(blockIdx.y)*table_stride;out+=std::size_t(blockIdx.y)*rows;
     unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
     if(row>=rows)return;
     unsigned first=(row/2048)*column_tiles,local=row%2048;
@@ -914,7 +918,8 @@ static MatrixMode rwm_mode(){
 struct ResidentMatrix::Impl{
     unsigned rows,cols,ops;int device;Metrics m;
     MatrixMode mode=MatrixMode::legacy;
-    unsigned column_tiles=0,max_groups=0;
+    unsigned column_tiles=0,max_groups=0,batch_tokens=1;
+    std::size_t table_stride=0;
     StreamOwner stream;
     struct Entry{unsigned row,col;std::unique_ptr<ResidentWeights> w;};
     std::vector<Entry> tiles;
@@ -932,12 +937,24 @@ struct ResidentMatrix::Impl{
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
             max_groups=std::max(max_groups,s.groups());fast_entries+=std::size_t(s.groups())*48;
         }
+        if(mode==MatrixMode::fused_direct){
+            const char* value=std::getenv("ROOTS_RCT_BATCH_TOKENS");
+            if(value){
+                std::string text(value);std::size_t end=0;auto count=std::stoul(text,&end);
+                ffn_require(end==text.size()&&count>=1&&count<=16,"RWM1 native batch extent");
+                batch_tokens=unsigned(count);
+            }
+        }
+        // Bound each additional token LUT to a 32 MiB per-matrix budget.
+        // Fall back to fewer tokens rather than inflating large-model VRAM.
+        table_stride=fast_entries;
+        if(fast_entries)batch_tokens=unsigned(std::min<std::size_t>(batch_tokens,std::max<std::size_t>(1,(32ull*1024*1024)/(fast_entries*sizeof(float)))));
         if(ops&1){
             m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols);
             if(mode==MatrixMode::legacy)m.scratch_bytes+=sizeof(float)*std::size_t(mr+nl+nr);
             else{
                 ffn_require(fast_entries<=UINT32_MAX&&p.tiles.size()<=65535,"RWM1 fused plan extent");
-                m.scratch_bytes+=fast_entries*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+                m.scratch_bytes+=fast_entries*batch_tokens*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
             }
         }
         if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
@@ -962,7 +979,7 @@ struct ResidentMatrix::Impl{
                 offset+=sh.groups()*48;
             }
             ffn_require(offset==fast_entries,"RWM1 fused LUT extent");
-            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);fast_table.alloc(fast_entries);
+            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);fast_table.alloc(fast_entries*batch_tokens);
         }
         bool capturing=false;
         try{
@@ -977,10 +994,12 @@ struct ResidentMatrix::Impl{
             if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
         }
     }
-    void fused(const float* x,float* y,cudaStream_t s){
-        dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
-        rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p);
-        rwm_fast_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
+    void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1){
+        ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
+        dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
+        rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p,cols,table_stride);
+        dim3 output_grid(rows,tokens);
+        rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles,table_stride);
     }
     void submit(cudaStream_t s){
         if(mode!=MatrixMode::legacy){fused(input.p,output.p,s);return;}
@@ -1008,7 +1027,12 @@ void ResidentMatrix::matmul(const float* input,float* output,unsigned tokens,voi
     auto& g=*p_;ffn_require((g.ops&1)&&tokens&&tokens<=128&&stream&&input&&output,"RWM1 matmul request");
     ck(cudaSetDevice(g.device));g.ptr(input);g.ptr(output);auto s=reinterpret_cast<cudaStream_t>(stream);
     if(g.mode==MatrixMode::fused_direct){
-        for(unsigned j=0;j<tokens;++j)g.fused(input+std::size_t(j)*g.cols,output+std::size_t(j)*g.rows,s);
+        for(unsigned j=0;j<tokens;){
+            auto n=std::min(g.batch_tokens,tokens-j);
+            g.fused(input+std::size_t(j)*g.cols,output+std::size_t(j)*g.rows,s,n);
+            ++rwm_direct_batches;rwm_direct_tokens+=n;
+            j+=n;
+        }
         ck(cudaGetLastError());
     }else{
         for(unsigned j=0;j<tokens;++j){

@@ -128,12 +128,12 @@ struct Whole{]=])
     explicit Whole(]=])
   set(new [=[    roots_live_graph_hook hook;
     std::unique_ptr<roots::rct::runtime_audit::Batch> parallel_audit;
-    void configure_audit(unsigned workers){
+    void configure_audit(unsigned workers,bool split=false){
         if(!workers)return;
         require(!parallel_audit&&requests==0,"audit already configured");
         std::vector<const ra::MatrixProgram*> programs;
         for(auto& e:entries)programs.push_back(&e.program);
-        parallel_audit=std::make_unique<roots::rct::runtime_audit::Batch>(programs,workers);
+        parallel_audit=std::make_unique<roots::rct::runtime_audit::Batch>(programs,workers,split);
     }
     explicit Whole(]=])
   string(FIND "${rct_whole_text}" "${old}" pos)

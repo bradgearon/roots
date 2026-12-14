@@ -41,6 +41,8 @@ class Batch {
         cudaStream_t stream=nullptr;
         bool submitted=false,recorded=false;
         std::future<Result> result;
+        std::vector<std::future<Result>> bands;
+        std::vector<double> reference;
         ~Sample(){
             if(submitted){
                 // Error paths can interrupt capture between the two copies
@@ -59,7 +61,8 @@ class Batch {
     std::condition_variable cv_;
     std::deque<std::packaged_task<Result()>> jobs_;
     std::vector<std::thread> workers_;
-    bool stopping_=false;
+    bool stopping_=false,split_=false;
+    std::size_t queue_limit_=0,band_jobs_=0;
     std::size_t captured_=0,retired_=0;
     std::uint64_t bytes_=0;
     double max_rel_=0,cpu_ms_=0,join_ms_=0;
@@ -94,8 +97,52 @@ class Batch {
         check(std::isfinite(rel)&&rel<2e-4,"async native audit parity");
         return {rel,elapsed(start),s.input_bytes+s.output_bytes};
     }
+
+    // Canonical matrix_project accumulates column tiles in their serialized
+    // order. Partition only the disjoint row bands; each task preserves
+    // this order and writes an exclusive reference slice. No nested pool.
+    Result verify_band(Sample& s,unsigned row){
+        cuda_check(cudaSetDevice(0));cuda_check(cudaEventSynchronize(s.event));
+        auto start=Clock::now();
+        auto* x=reinterpret_cast<const float*>(slab_->data+s.input_offset);
+        const auto cols=(s.program->cols+4095)/4096;
+        const std::size_t first=std::size_t(row/2048)*cols;
+        check(row<s.program->rows&&first+cols<=s.program->tiles.size(),"audit band geometry");
+        auto n=std::min(2048u,s.program->rows-row);
+        for(unsigned c=0;c<cols;++c){
+            const auto& tile=s.program->tiles[first+c];auto sh=tile.object.shape;
+            check(tile.row==row&&sh.rows==n&&tile.col+sh.cols<=s.program->cols,"audit band binding");
+            std::vector<double> input(x+tile.col,x+tile.col+sh.cols);
+            auto values=ra::project_float(tile.object,input,false);
+            check(values.size()==n,"audit band result");
+            for(unsigned r=0;r<n;++r)s.reference[row+r]+=values[r];
+        }
+        return {0,elapsed(start),0};
+    }
+    Result reduce_bands(Sample& s){
+        double cpu=0;std::exception_ptr failure;
+        for(auto& f:s.bands)try{cpu+=f.get().cpu_ms;}catch(...){if(!failure)failure=std::current_exception();}
+        if(failure)std::rethrow_exception(failure);
+        auto* y=reinterpret_cast<const float*>(slab_->data+s.output_offset);
+        double err=0,norm=0;
+        for(std::size_t i=0;i<s.reference.size();++i){
+            const auto v=s.reference[i];
+            check(std::isfinite(y[i])&&std::isfinite(v),"split audit finite");
+            double d=y[i]-v;err+=d*d;norm+=v*v;
+        }
+        auto rel=std::sqrt(err/std::max(norm,1e-30));
+        check(std::isfinite(rel)&&rel<2e-4,"split native audit parity");
+        return {rel,cpu,s.input_bytes+s.output_bytes};
+    }
+    void enqueue(std::packaged_task<Result()> job){
+        {std::lock_guard<std::mutex> lock(mutex_);
+         check(!stopping_&&jobs_.size()<queue_limit_,"async audit queue bound");
+         jobs_.push_back(std::move(job));}
+        cv_.notify_one();
+    }
+
 public:
-    explicit Batch(const std::vector<const ra::MatrixProgram*>& programs,unsigned workers){
+    explicit Batch(const std::vector<const ra::MatrixProgram*>& programs,unsigned workers,bool split=false):split_(split){
         check(!programs.empty()&&workers>=1&&workers<=8,"async audit worker extent");
         std::size_t bytes=0;
         for(auto* p:programs){
@@ -108,13 +155,19 @@ public:
                 bytes=(bytes+63)&~std::size_t(63);s->input_offset=bytes;bytes+=s->input_bytes;
                 bytes=(bytes+63)&~std::size_t(63);s->output_offset=bytes;bytes+=s->output_bytes;
                 check(bytes<=64*1024*1024,"async audit pinned budget");
+                if(split_&&op==1&&p->rows>2048){
+                    s->reference.resize(p->rows,0.0);
+                    s->bands.reserve((p->rows+2047)/2048);
+                    queue_limit_+=(p->rows+2047)/2048;
+                }else ++queue_limit_;
+                check(queue_limit_<=65536,"async audit total task budget");
                 cuda_check(cudaEventCreateWithFlags(&s->event,cudaEventDisableTiming));
                 samples_.push_back(std::move(s));
             }
         }
         slab_=std::make_unique<Pinned>(bytes);
         try{
-            for(unsigned i=0;i<std::min<std::size_t>(workers,samples_.size());++i)workers_.emplace_back([this]{
+            for(unsigned i=0;i<std::min<std::size_t>(workers,queue_limit_);++i)workers_.emplace_back([this]{
                 for(;;){
                     std::packaged_task<Result()> job;
                     {std::unique_lock<std::mutex> lock(mutex_);
@@ -139,23 +192,28 @@ public:
         cuda_check(cudaMemcpyAsync(slab_->data+s.output_offset,y,s.output_bytes,cudaMemcpyDeviceToHost,stream));
         cuda_check(cudaEventRecord(s.event,stream));s.recorded=true;
         auto* sample=&s;
-        std::packaged_task<Result()> job([this,sample]{return verify(*sample);});
-        s.result=job.get_future();
-        {std::lock_guard<std::mutex> lock(mutex_);
-         check(!stopping_&&jobs_.size()<samples_.size(),"async audit queue bound");
-         jobs_.push_back(std::move(job));}
-        ++captured_;cv_.notify_one();
+        if(!s.reference.empty()){
+            for(unsigned row=0;row<s.program->rows;row+=2048){
+                std::packaged_task<Result()> job([this,sample,row]{return verify_band(*sample,row);});
+                s.bands.push_back(job.get_future());enqueue(std::move(job));++band_jobs_;
+            }
+        }else{
+            std::packaged_task<Result()> job([this,sample]{return verify(*sample);});
+            s.result=job.get_future();enqueue(std::move(job));
+        }
+        ++captured_;
     }
     void finish(){
         auto start=Clock::now();
         std::exception_ptr failure;
-        for(auto& s:samples_)if(s->result.valid()){
-            try{auto r=s->result.get();max_rel_=std::max(max_rel_,r.relative_l2);bytes_+=r.bytes;cpu_ms_+=r.cpu_ms;++retired_;}
+        for(auto& s:samples_)if(s->result.valid()||(!s->bands.empty()&&s->bands.front().valid())){
+            try{auto r=s->result.valid()?s->result.get():reduce_bands(*s);max_rel_=std::max(max_rel_,r.relative_l2);bytes_+=r.bytes;cpu_ms_+=r.cpu_ms;++retired_;}
             catch(...){if(!failure)failure=std::current_exception();}
         }
         join_ms_+=elapsed(start);
         if(failure)std::rethrow_exception(failure);
     }
+    std::size_t band_jobs()const{return band_jobs_;}
     std::size_t captured()const{return captured_;}
     std::size_t retired()const{return retired_;}
     std::uint64_t bytes()const{return bytes_;}

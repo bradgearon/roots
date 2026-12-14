@@ -1026,3 +1026,41 @@ answers and exact token parity with the stored auto profile.
 RSP7 extends RSP6 with audit worker count. Full early transformer
 execution and multi-GPU placement remain separate. No 2x result
 claimed until measured.
+
+## RPK2 batched native v8
+
+The local v7 audit passed all 20 projections with unchanged relative
+L2 1.4244e-7. A 17-token test measured 534.633 ms startup, 106.281 ms
+first prefill and 114.086 ms request TTFT, then 32.19 ms warm prefill.
+The 27-token comparison improved first prefill from 499.055 to
+129.234 ms. Warm decode remains approximately 155–166 TPS.
+
+The fused-direct CUDA path previously issued two kernels for every
+projection token, even during prompt prefill. --native-batch 1..16
+(default 1) gives each token a disjoint LUT/output slice and uses
+CUDA grid token dimensions. Same packed code indices, FMA order,
+warp reduction, scales and per-column accumulation for each token.
+Each matrix caps its expanded LUT allocation at 32 MiB or the
+one-token requirement, whichever is larger; the existing aggregate
+resident budget and actual free VRAM check remain authoritative.
+Single-token decode still uses the original two-kernel sequence.
+Counters report projection tokens, dispatched kernel pairs and
+actual pairs avoided. RAX kernels/encoders are not imported.
+
+--audit-split 1 partitions the canonical CPU reference at 2048-row
+tile boundaries. Each task waits for the same recorded GPU snapshot
+event, reads the same input, and accumulates all column tiles in
+original order into an exclusive row band. Reduce in original row
+order after every task passes. No nested worker pools, no relaxed
+tolerance, no unverified token output. Mode 0 retains v7 behavior.
+
+Compare installed auto profile, v8 batch1/split0, batch1/split1,
+batch4/split1 and batch8/split1 in three rotated fresh-process
+speed tests. Compare actual first prefill and warm prefill, launch
+pairs, identical generated token hash, audit coverage and warmed
+decode TPS. Require >=5% gain against installed and matched
+controls, >=160 warmed decode TPS and >=95% matched decode rate,
+then all three functional answers with exact token parity. RSP8
+stores the selected batch and audit split. Earlier profiles remain
+readable. No actual pre-residency transformer execution, new
+accelerator placement, or demonstrated 2x steady-state decode.
