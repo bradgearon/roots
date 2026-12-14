@@ -142,6 +142,8 @@ int main(int argc,char** argv){
         std::cerr<<"qwen_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes
             <<" bytes="<<loader.uploaded<<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
             <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
+        std::cerr<<"qwen_filesystem_array="<<(loader.array_reader?"yes":"no")<<" queue_requests="<<loader.queue_requests
+            <<" worker_jobs="<<loader.worker_jobs<<" read_ahead_bytes="<<loader.read_ahead<<" fallback_bytes="<<loader.queue_fallback<<"\n";
         // All model loads may overlap; the controller releases graph warmup
         // only after every resident model has completed ingress.
         if(std::getenv("ROOTS_AUDIO_DEFER_WARMUP")){
