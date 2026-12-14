@@ -1,0 +1,46 @@
+name: Compare installed and Roots TTS
+on:
+  push:
+    branches: [feature/windows-native-gds]
+    paths: ['.github/workflows/compare-tts-servers.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-native-audio-grasshoppah
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/windows-native-gds' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Confirm worker and avoid competing with existing speech services
+        run: |
+          if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+          if exist "C:\Python312\python.exe" (set "ROOTS_PYTHON=C:\Python312\python.exe") else (set "ROOTS_PYTHON=python")
+          "%ROOTS_PYTHON%" -c "import socket; active=[p for p in (8086,8101) if socket.socket().connect_ex(('127.0.0.1',p))==0]; print('Active speech service ports:',active); raise SystemExit(bool(active))"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build lightweight Qwen transport
+        run: |
+          set "SRC=%RUNNER_TEMP%\qwen-transport-${{ github.run_id }}-${{ github.run_attempt }}"
+          git clone --no-checkout https://github.com/bradgearon/qwentts.cpp.git "%SRC%" || exit /b 1
+          git -C "%SRC%" checkout --detach 8303b85a6f2a89e4d6459540b50f9952e2c2fbb4 || exit /b 1
+          cmake -S "%SRC%" -B "%SRC%\build" -DQWEN_ROOTS_TRANSPORT_ONLY=ON || exit /b 1
+          cmake --build "%SRC%\build" --config Release --target tts-server --parallel 8 || exit /b 1
+          echo ROOTS_COMPARE_SERVER=%SRC%\build\Release\tts-server.exe>>"%GITHUB_ENV%"
+      - name: Verify transport and compare using installed engine
+        env:
+          ROOTS_AUDIO_MODEL_DIR: ${{ vars.ROOTS_AUDIO_MODEL_DIR }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if exist "C:\Python312\python.exe" (set "ROOTS_PYTHON=C:\Python312\python.exe") else (set "ROOTS_PYTHON=python")
+          "%ROOTS_PYTHON%" tests/rct-audio-host-check.py --upstream --exe "%ROOTS_COMPARE_SERVER%" || exit /b 1
+          "%ROOTS_PYTHON%" tests/compare-tts-servers.py --roots-server "%ROOTS_COMPARE_SERVER%" --stripe-dir R:/roots-audio-cache --stripe-dir U:/roots-audio-cache --repeat 10
+          exit /b %errorlevel%

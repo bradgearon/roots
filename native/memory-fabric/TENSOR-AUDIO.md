@@ -212,3 +212,9 @@ python tests/rct-audio-host-check.py --upstream --exe $ttsServer
 Then run the existing real model `rct-audio-http-bench.py` against port 8086.
 Compare first PCM, total stream time, buffered time and cross-build PCM parity
 with frame graph disabled and enabled in separate fresh server processes.
+
+### Lightweight transport build and comparison
+
+Configure a separate build with `-DQWEN_ROOTS_TRANSPORT_ONLY=ON` in qwentts.cpp commit `8303b85a6f2a89e4d6459540b50f9952e2c2fbb4`. It omits all GGML and CUDA targets. Use `tests/compare-tts-servers.py` to compare the installed Six Stars executable and transport-only server sequentially. Raw voice and generated audio stay local. The comparison workflow uses the existing GRASSHOPPAH worker and refuses to interrupt active speech services.
+
+The current Speech Axon resolves local speech needs and reserves Astro capacity before streaming provider responses. Its TTS provider expects loopback port 8101. A future Lotus adapter can replace the local provider transport with authenticated typed speech invocations and bounded streaming buffers; DMA remains an endpoint-local allocation/transfer mechanism, not an internet protocol.
