@@ -90,3 +90,29 @@ inline void verify(const Packed& q,const std::vector<float>& x){
         <<" relative_l2="<<relative<<" elapsed_ms="<<ms(start)<<std::endl;
 }
 }
+static int rct_encoder_check(){
+    constexpr unsigned rows=64,cols=256;
+    std::vector<float> w(rows*cols);
+    for(unsigned i=0;i<w.size();++i)w[i]=float(std::sin(i*.031)+.25*std::cos(i*.117));
+    std::vector<std::vector<float>> inputs(16,std::vector<float>(cols));
+    for(unsigned j=0;j<inputs.size();++j)for(unsigned c=0;c<cols;++c)
+        inputs[j][c]=float(std::cos((c+1)*(j+1)*.017));
+    calibrate(inputs,cols);
+    std::vector<I8> dict(128);
+    for(unsigned i=4;i<dict.size();++i)dict[i]=I8((i*37)%121-60);
+    std::vector<U16> initial(rows,encode(.025)),actual(rows),expected=initial;
+    std::vector<U8> codes(rows*64),reference(codes.size());
+    roots::rct::encode_gpu::assign(w.data(),rows,unsigned(hessian.size()),dict.data(),32,
+        hessian.front().data(),initial.data(),actual.data(),codes.data());
+    for(unsigned b=0;b<rows;++b)rct_cpu_assign_block(w,dict,b,expected[b],reference.data()+b*64);
+    require(actual==expected&&codes==reference,"GPU encoder exact fixture assignment");
+    auto variants=compress(w,{rows,cols,5,0},2);
+    require(variants.size()==1,"GPU encoder fixture variant");
+    const auto& q=variants.front();
+    rct_encode_verify::verify(q,inputs.front());
+    double cpu=calibrated_error(q,w,inputs),gpu=rct_encode_verify::score(q,w,inputs);
+    require(std::isfinite(gpu)&&std::abs(cpu-gpu)<2e-4,"GPU encoder calibration score");
+    std::cout<<"rct_gpu_encoder_check=yes blocks="<<rows<<" exact_assignment=yes assembly_audit=yes score_parity=yes cpu_score="
+        <<cpu<<" gpu_score="<<gpu<<std::endl;
+    return 0;
+}
