@@ -258,7 +258,8 @@ int main(int argc,char** argv){
         std::cerr<<"qwen_projection_warp_reduction="<<(opts.grouped_warp_reduction?"yes":"no")<<"\n";
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
-        uint64_t position=0,prefix=0;
+        uint64_t position=0,prefix=0,rax_replays=0;
+        size_t last_rax_projections=0,last_rax_preparations=0,last_rax_reuses=0;
         auto launch=[&](size_t i){
             t::cuda_stats stats{};
             if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats)){
@@ -266,6 +267,14 @@ int main(int argc,char** argv){
                 std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
+            last_rax_projections=stats.rax_projections;last_rax_preparations=stats.rax_preparations;last_rax_reuses=stats.rax_prepared_reuses;
+            if(stats.rax_projections){
+                ++rax_replays;
+                if(rax_replays<=3||rax_replays%64==0)
+                    std::cerr<<"qwen_rax_replay=yes index="<<i<<" policy="<<t::rax_projection_name(opts.rax_projection)
+                             <<" projections="<<stats.rax_projections<<" preparations="<<stats.rax_preparations
+                             <<" reused="<<stats.rax_prepared_reuses<<" replays="<<rax_replays<<"\n";
+            }
             return stats.kernel_ms;
         };
         auto step=[&](const std::vector<float>& value,uint32_t head,bool project=true){
@@ -376,7 +385,7 @@ int main(int argc,char** argv){
                                  <<" graph_wait_ms="<<ms(uploaded,executed)<<" gpu_ms="<<kernel_ms
                                  <<" readback_ms="<<ms(executed,end)<<" total_ms="<<ms(start,end)<<"\n";
                     }
-                    if(frame_graph_calls<=3||frame_graph_calls%64==0)std::cerr<<"qwen_frame_graph_complete=yes codes=15 graph_launches=1 call="<<frame_graph_calls<<" ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+                    if(frame_graph_calls<=3||frame_graph_calls%64==0)std::cerr<<"qwen_frame_graph_complete=yes codes=15 graph_launches=1 call="<<frame_graph_calls<<" rax_projections="<<last_rax_projections<<" rax_preparations="<<last_rax_preparations<<" rax_prepared_reuses="<<last_rax_reuses<<" ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
                     std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(result.data()),sizeof(result)).flush();continue;
                 }
                 position=0;prefix=0;step(value,0,false);
