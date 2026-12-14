@@ -37,22 +37,27 @@ inline double score(const Packed& q,const std::vector<float>& w,const std::vecto
         require(sample.size()==q.s.cols,"GPU score sample");
         x.insert(x.end(),sample.begin(),sample.end());
     }
+    Pinned<float> hw(w.size()),hx(x.size()),hy(y.size());Pinned<double> hr(ref.size());
+    std::copy(w.begin(),w.end(),hw.data);std::copy(x.begin(),x.end(),hx.data);
     Buffer<float> dw(w.size()),dx(x.size()),dy(y.size());Buffer<double> dr(ref.size());
-    Stream s;auto st=s.stream;
-    check(cudaMemcpyAsync(dw.data,w.data(),w.size()*sizeof(float),cudaMemcpyHostToDevice,st));
-    check(cudaMemcpyAsync(dx.data,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice,st));
+    Stream transfer,s;auto st=s.stream;
+    roots::memory::cuda_destination weights(dw.data,w.size()*sizeof(float),transfer.stream),
+        activations(dx.data,x.size()*sizeof(float),transfer.stream);
+    weights.append(hw.data,0,w.size()*sizeof(float));weights.seal();weights.wait_on(st);
+    activations.append(hx.data,0,x.size()*sizeof(float));activations.seal();activations.wait_on(st);
     native.matmul(dx.data,dy.data,unsigned(count),st);
     gpu::dense_reference(dw.data,dx.data,dr.data,q.s.rows,q.s.cols,unsigned(count),st);
-    check(cudaMemcpyAsync(y.data(),dy.data,y.size()*sizeof(float),cudaMemcpyDeviceToHost,st));
-    check(cudaMemcpyAsync(ref.data(),dr.data,ref.size()*sizeof(double),cudaMemcpyDeviceToHost,st));
+    check(cudaMemcpyAsync(hy.data,dy.data,y.size()*sizeof(float),cudaMemcpyDeviceToHost,st));
+    check(cudaMemcpyAsync(hr.data,dr.data,ref.size()*sizeof(double),cudaMemcpyDeviceToHost,st));
     check(cudaStreamSynchronize(st));
+    std::copy_n(hy.data,y.size(),y.data());std::copy_n(hr.data,ref.size(),ref.data());
     double err=0,norm=0;
     for(std::size_t i=0;i<ref.size();++i){
         require(std::isfinite(y[i])&&std::isfinite(ref[i]),"GPU calibration finite");
         double d=ref[i]-y[i];err+=d*d;norm+=ref[i]*ref[i];
     }
     require(norm>0&&std::isfinite(err)&&std::isfinite(norm),"GPU calibration norm");
-    std::cout<<"rct_gpu_score=yes samples="<<count<<" rows="<<q.s.rows<<" elapsed_ms="<<ms(start)<<std::endl;
+    std::cout<<"rct_gpu_score=yes samples="<<count<<" rows="<<q.s.rows<<" elapsed_ms="<<ms(start)<<" dma_acquired=yes"<<std::endl;
     return std::sqrt(err/norm);
 }
 inline bool enabled(){
@@ -106,7 +111,7 @@ inline void verify(const Packed& q,const std::vector<float>& x){
 }
 }
 static int rct_encoder_check(){
-    constexpr unsigned rows=64,cols=256;
+    constexpr unsigned rows=256,cols=256;
     std::vector<float> w(rows*cols);
     for(unsigned i=0;i<w.size();++i)w[i]=float(std::sin(i*.031)+.25*std::cos(i*.117));
     std::vector<std::vector<float>> inputs(16,std::vector<float>(cols));
@@ -121,13 +126,16 @@ static int rct_encoder_check(){
         hessian.front().data(),initial.data(),actual.data(),codes.data());
     for(unsigned b=0;b<rows;++b)rct_cpu_assign_block(w,dict,b,expected[b],reference.data()+b*64);
     require(actual==expected&&codes==reference,"GPU encoder exact fixture assignment");
+    auto hybrid_scales=initial;std::vector<U8> hybrid_codes(codes.size());
+    require(rct_gpu_assign(w,dict,hybrid_scales,hybrid_codes)&&hybrid_scales==expected&&hybrid_codes==reference,
+        "CPU/GPU hybrid exact fixture assignment");
     auto variants=compress(w,{rows,cols,5,0},2);
     require(variants.size()==1,"GPU encoder fixture variant");
     const auto& q=variants.front();
     rct_encode_verify::verify(q,inputs.front());
     double cpu=calibrated_error(q,w,inputs),gpu=rct_encode_verify::score(q,w,inputs);
     require(std::isfinite(gpu)&&std::abs(cpu-gpu)<2e-4,"GPU encoder calibration score");
-    std::cout<<"rct_gpu_encoder_check=yes blocks="<<rows<<" exact_assignment=yes assembly_audit=yes score_parity=yes cpu_score="
+    std::cout<<"rct_gpu_encoder_check=yes blocks="<<rows<<" exact_assignment=yes hybrid_assignment=yes assembly_audit=yes score_parity=yes cpu_score="
         <<cpu<<" gpu_score="<<gpu<<std::endl;
     return 0;
 }
