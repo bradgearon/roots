@@ -247,3 +247,11 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   target_compile_definitions(rax-ingress-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(rax-ingress-check PRIVATE ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
 endif()
+
+# Native CUDA consumer contract using the same pinned backend as RCT.
+if(WIN32 AND ROOTS_LLAMA_VMM AND ROOTS_LLAMA_CUDA)
+  add_executable(roots-array-graph-check array-graph-check.cpp)
+  target_compile_features(roots-array-graph-check PRIVATE cxx_std_17)
+  target_compile_definitions(roots-array-graph-check PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+  target_link_libraries(roots-array-graph-check PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
+endif()
