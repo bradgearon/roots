@@ -126,15 +126,17 @@ def safetensors(path):
 
 
 
-def gguf(path):
+def gguf(path, reader=None):
     # GGUFReader maps the file read-only; only tensor descriptors are visited.
     # Never access tensor.data or dequantize the weights here.
     try:
         from gguf import GGUFReader
     except ImportError as exc:
         raise RuntimeError("GGUF inventory requires the gguf Python package (python -m pip install gguf)") from exc
-    reader = GGUFReader(str(path), mode="r")
+    if reader is None:
+        reader = GGUFReader(str(path), mode="r")
     size = path.stat().st_size
+    resolved = str(path.resolve())
     tensors = []
     seen = set()
     ranges = []
@@ -147,7 +149,7 @@ def gguf(path):
         need(1 <= len(shape) <= 4 and all(d > 0 for d in shape), "invalid GGUF dimensions")
         need(0 <= offset <= size and 0 < length <= size-offset, "GGUF tensor outside source")
         dtype = tensor.tensor_type.name
-        entry = item(name, path, offset, length, dtype, shape)
+        entry = {"name":name,"file":resolved,"offset":offset,"bytes":length,"dtype":dtype,"shape":shape,"layout":"row-major"}
         if dtype.startswith(("Q", "IQ", "TQ", "MXFP", "NVFP")):
             entry["layout"] = "ggml-block-packed-row-major"
         ranges.append((offset, offset+length))
