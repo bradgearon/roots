@@ -1655,3 +1655,27 @@ code; never run a package from an untrusted source. This is not direct
 GGUF loading from an offset, does not embed compiled CUBINs or a runtime,
 and requires the compatible installed host. Staging temporarily needs
 space for the entire GGUF. The original archive is not deleted or migrated.
+
+
+Example launch recipe for the existing Gemma benchmark (all values,
+including native-cache/fusion switches, must match the cache's original
+configuration):
+
+    {"selection":"gpu@auto+elastic+workers","gpu_layers":30,"context":512,
+     "threads":20,"threads_batch":24,"operation_memo_mib":8192,
+     "prompt_memo_mib":1024,"prediction":true,"native_cache":true,"native_fusion":true}
+
+Save it as recipe.json. After graceful shutdown:
+
+    python native/rax-reference/rax-package.py pack --cache CACHE/model.rax --gguf MODEL.gguf --output MODEL.rax --recipe recipe.json
+    python native/rax-reference/rax-package.py inspect MODEL.rax
+    python native/rax-reference/rax-package.py run MODEL.rax --exe build/rax-live/Release/roots-rax-host.exe --staging-dir R:/
+
+The pack command does not overwrite existing output or migrate incompatible
+archives. An archive produced by an older whole-host identity is not
+compatible with the new stable numerical identity. Verify the same
+model/configuration on an ordinary restart before packaging. A launch
+recipe's switches must have been explicitly set to 0 or 1 on the source
+server (default/unset has a distinct key). Use a trusted local package.
+Test the binary packaging path with python native/rax-reference/rax-package-check.py
+or ctest -R rax-package. The synthetic test is not inference qualification.
