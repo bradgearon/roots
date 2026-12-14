@@ -897,3 +897,40 @@ Only then publish RSP3; otherwise preserve the current launcher.
 distinguishable. RSP1/RSP2 remain supported; explicit flags
 override a profile. No RAX integration, early decoder execution,
 new model encoding, or physical 12 GB/s claim in this pass.
+
+## RPK2 ordered ingress v4
+
+The v3 slot experiment was not published: worker median 745.909 ms
+versus 675.178 ms for the previous direct executable. Local v3
+results were 702.194 ms versus 697.9 ms, despite package preparation
+falling from 208.813 to 102.408 ms. Local lazy registration was only
+4.1315 ms against 82.3633 ms of initial registration for the new
+eager control; prepared-window waiting grew from 233 to 369 ms.
+All complete-base integrity and direct upload accounting passed.
+Three repeated local greedy requests produced the same token hash
+at 162–169 TPS with a 4096-token context.
+
+RootsMap serializes window reads under an internal mutex. Multiple
+asynchronous submitters need not acquire that mutex in consumer
+order, and deferred retirement can leave the next disk submission
+waiting for the loader thread. Separate these mechanisms instead
+of increasing lookahead blindly. Keep the original window geometry
+and independent per-window hash lanes. Modes of --startup-overlap-slots:
+0 = eager registration and synchronous retirement, unchanged;
+1 = prior lazy registration, full early wave, deferred retirement;
+2 = lazy registration, one early window, FIFO read admission and
+synchronous retirement; 3 = as mode 2 with a full early wave.
+The FIFO ticket is advanced even if reading throws. Authentication
+and pinning occur outside the ordered I/O section; a source is never
+uploaded before its authenticated window is ready. Deferred event
+retirement is disabled for modes 2/3. Same bounded slots, full
+integrity, no new compressed model data or RAX changes.
+
+Worker: three balanced serial trials per route (-1 previous binary,
+0 eager control, 2 and 3), same direct DMA and 192/768 MiB settings.
+Require zero repeated bytes, direct upload accounting and observed
+FIFO/registration behavior. Only a >=5% median gain against the
+published executable plus exact generated token parity and three
+functional answers admits the best of modes 2/3. RSP4 stores the
+chosen mode. On rejection preserve the launcher. No automatic
+retry; --version reports RPK2-ordered-ingress-v4.
