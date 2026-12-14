@@ -863,6 +863,28 @@ def self_test():
     mapped=dict(baseline,args=[]);array=dict(candidate,args=array_flags("fixture.rootsmap"))
     assert storage_candidates([mapped,array],"auto")==[array]
     assert storage_candidates([mapped,array],"mapped")==[mapped]
+    # Regression: the new service and CLI must retain the archive package
+    # even when the explicitly requested worker mode changes placement.
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp:
+        folder=Path(tmp);mp=folder/"tuned.rootsmap";mp.touch()
+        package=folder/"archive";package.mkdir()
+        plan=folder/"model.plan.json"
+        plan.write_text(json.dumps(dict(config=dict(format="rct",engine=dict(path="roots-rct.exe"),
+            context=512,tokens=16,prompt=PROMPT),package=str(package),args=[],route="mapped",
+            candidates=[dict(label="mapped",qualification="quick")])),encoding="utf-8")
+        req=argparse.Namespace(plan=plan,host=None,selection="gpu@auto+elastic+workers",
+            map=mp,rax="all",verify_source=False,full_audit=False,gpu_layers=None,context=None,tokens=16,
+            threads=20,threads_batch=24,interactive=False,benchmark=None,prompt_mode="chat",prompt=None)
+        with patch(__name__+".validate"):
+            cli,_=rct_launch(req);service,_=rct_launch(req,serve=True)
+        for cmd in (cli,service):
+            assert cmd[cmd.index("--package")+1]==str(package)
+            assert cmd[cmd.index("--workers-auto")+1]=="1"
+            assert cmd[cmd.index("--map")+1]==str(mp.resolve())
+            assert cmd[cmd.index("--rax-live")+1]=="4"
+            assert "--gguf" not in cmd
+        assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
     print("roots_model_plan_self_test=yes")
     return 0
 
