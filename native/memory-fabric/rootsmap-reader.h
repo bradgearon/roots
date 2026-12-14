@@ -46,6 +46,9 @@ public:
 // direct-to-GPU transfer API. No llama/GGML/accelerator dependency.
 class rootsmap_reader {
     striped::layout map_;
+    bytes packed_block_=0;
+    std::vector<unsigned char> packed_zeros_;
+    std::vector<bytes> packed_offsets_;
     std::vector<std::unique_ptr<striped::file>> files_;
     mutable std::mutex mutex_;
     bytes read_bytes_=0,parallel_reads_=0,raw_bytes_=0;
@@ -58,14 +61,17 @@ class rootsmap_reader {
     std::vector<std::unique_ptr<wds_nvme::queue>> queues_;
 #endif
 public:
-    explicit rootsmap_reader(striped::layout map,bool parallel=false,bool persistent=false,size_t depth=1,size_t chunk=4*striped::mib):map_(std::move(map)),parallel_(parallel),queue_depth_(depth),queue_chunk_(chunk){
+    explicit rootsmap_reader(striped::layout map,bool parallel=false,bool persistent=false,size_t depth=1,size_t chunk=4*striped::mib,bytes packed_block=0,std::vector<unsigned char> packed_zeros={}):map_(std::move(map)),parallel_(parallel),queue_depth_(depth),queue_chunk_(chunk){
         if(!depth||depth>32||chunk<4096||chunk>64*striped::mib||chunk%4096||depth>256*striped::mib/chunk)
             throw std::invalid_argument("RootsMap queue bounds");
         if(depth>1&&(!parallel||!persistent))throw std::invalid_argument("queued RootsMap requires persistent parallel readers");
 #ifndef _WIN32
         if(depth>1)throw std::invalid_argument("RootsMap completion queues require Windows");
 #endif
-        const auto lengths=striped::validate(map_);
+        auto lengths=striped::validate(map_);
+        if(packed_block){auto p=striped::bind_packed(map_,packed_block,std::move(packed_zeros));
+            packed_block_=p.block;packed_zeros_=std::move(p.zeros);packed_offsets_=std::move(p.offsets);lengths=std::move(p.lengths);}
+        else if(!packed_zeros.empty())throw std::invalid_argument("packed reader mask without block size");
         files_.reserve(map_.files.size());
         for(size_t i=0;i<map_.files.size();++i){
             const auto& p=map_.files[i];
@@ -88,6 +94,7 @@ public:
 #endif
     }
     explicit rootsmap_reader(const std::filesystem::path& manifest,bool parallel=false,bool persistent=false,size_t depth=1,size_t chunk=4*striped::mib):rootsmap_reader(striped::read_map(manifest),parallel,persistent,depth,chunk){}
+    explicit rootsmap_reader(striped::packed_layout p,bool parallel=false,bool persistent=false,size_t depth=1,size_t chunk=4*striped::mib):rootsmap_reader(std::move(p.logical),parallel,persistent,depth,chunk,p.block,std::move(p.zeros)){}
     rootsmap_reader(const rootsmap_reader&)=delete;
     rootsmap_reader& operator=(const rootsmap_reader&)=delete;
     bytes size()const noexcept{return map_.size;}
@@ -116,6 +123,8 @@ public:
         if(!destination)throw std::invalid_argument("RootsMap destination");
         if(skip_mask&&(!mask_block||mask_size!=(map_.size-1)/mask_block+1))throw std::invalid_argument("RootsMap skip mask geometry");
         if(!skip_mask&&(mask_block||mask_size))throw std::invalid_argument("RootsMap missing skip mask");
+        if(packed_block_&&(!skip_mask||mask_block!=packed_block_||mask_size!=packed_zeros_.size()||
+            !std::equal(packed_zeros_.begin(),packed_zeros_.end(),skip_mask)))throw std::invalid_argument("packed RootsMap mask mismatch");
         std::lock_guard<std::mutex> lock(mutex_);
         const auto read_start=std::chrono::steady_clock::now();
         auto* out=static_cast<unsigned char*>(destination);
@@ -136,9 +145,10 @@ public:
                 if(skip){at+=n;out+=host_size(n);left-=n;continue;}
             }
             live_count+=n;
-            if(parallel_)lanes[r.lane].push_back({r.physical+rel,host_size(n),out});
+            const auto physical=packed_block_?packed_offsets_.at(host_size(at/packed_block_))+at%packed_block_:r.physical+rel;
+            if(parallel_)lanes[r.lane].push_back({physical,host_size(n),out});
             else{
-                if(files_[r.lane]->read(r.physical+rel,out,host_size(n)))raw_bytes_+=n;
+                if(files_[r.lane]->read(physical,out,host_size(n)))raw_bytes_+=n;
                 if(observer&&!observer(user,out,host_size(n)))throw std::runtime_error("RootsMap completion rejected span");
                 read_bytes_=n>UINT64_MAX-read_bytes_?UINT64_MAX:read_bytes_+n;
             }
