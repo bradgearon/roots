@@ -1081,3 +1081,25 @@ separate adapters; they do not yet share this native session,
 and an RCT-compressed expert source has not been qualified. No
 whole-model production qualification is implied by the startup
 stock projection comparison.
+
+
+### RAX 4.3.1 — stable runtime pool admission
+
+The first 24-layer retained API run passed independent stock CUDA
+projection qualification (2,621,440 exact logits), but subsequent
+VRAM reconciliation repeatedly allocated the original maximum after
+requesting a smaller pool. The replacement epoch now takes the
+requested target as a binding upper bound and intersects it with a
+fresh free-memory plan. Recheck pressure after qualification and
+before readiness. A shrink leaves additional headroom if free
+memory, rather than an explicit cap, is the limiting constraint.
+Repeated reductions for a pending command reach zero-pool mapped
+execution instead of exiting. A zero pool retains the immutable
+packed RAM slabs, model and context. The host still returns pressure
+and refuses inference if the core model violates the owner floor.
+Growth requires a 60-second post-resize cooldown and five seconds
+of sustained sufficient headroom; ordinary small changes are
+ignored. These heuristics mitigate variable driver free-memory
+estimates; they are not a hard system-wide VRAM reservation.
+Python cleanup no longer masks native exit with a Windows pipe
+close error. No CUDA kernel or RAX archive changes.
