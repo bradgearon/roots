@@ -571,3 +571,47 @@ mandatory. It resolves known CPU/CUDA0 copy names and rejects unknown
 or mismatched geometry. The trace describes hypothetical placement,
 not actual GPU residency or DMA. No need to raise GPU layers or compile
 any CUDA files. A missing trace now yields an actionable CLI error.
+
+
+## RAX 3.5 — warm backing and real fabric-backed expert projection
+
+The full mixed-backend routing capture passed 3840 observations and
+16,777,216 identical stock logits. At 10 GiB of GPU expert payload
+and 16 GiB of RAM, continuous LRU reported 124.423 MB/token of
+uploads and source reads; cold held-out LRU reported 188.644 MB.
+Trained pins did not help. The complete 15.13 GB expert catalog fits
+the assumed RAM budget. Preloading it before decoding eliminates
+modeled source misses; report its full startup payload separately.
+These scenarios do not assert that RAM is physically pinned or that
+the complete model can achieve 160 tokens/s.
+
+The existing expert-cache-plan.py now reports warm-RAM scenarios if
+the full catalog fits, and optionally exports an RFX1 bounded fixture:
+
+    python native/rax-reference/expert-cache-plan.py model.gguf gemma.rmt --fabric-fixture gemma.rfx
+
+The fixture uses original GGUF byte ranges and observed unique expert
+IDs for one Q4_K/Q5_K tensor (default eight groups). No weight data is
+copied by the exporter. It is a geometry-only local fixture, not a
+content-authenticated source manifest.
+
+    cmake --build build/rax-reference --config Release --target rax-fabric-check --parallel 4
+    build/rax-reference/Release/rax-fabric-check.exe model.gguf gemma.rfx
+
+The host-only executable connects the existing tiered_residency,
+native_cuda_provider and native_cuda_engine to RAX. The primary CUDA
+context is shared. Every selected region is admitted before execution,
+borrowed only inside the scoped fabric callback, and retired before
+lease release. Each group prepares one broadcast activation and
+reuses it across separately allocated experts via submit_prepared.
+No concatenation or device-to-device repacking. Compare all output
+bits to separate original-file ordered dense execution on synthetic
+activations. Cold, hot and clean-device-trim/RAM-repromotion phases
+check source and actual provider-copy payloads; reference ingress is
+excluded from these counters. The fixture's bounded working set fits
+both tiers by design; no claim of full-model cache behavior or physical
+disk bandwidth. Ordinary file reads into pinned RAM, then CUDA
+promotion, not direct NVMe DMA. The owner queue is serialized.
+The compiled CUDA runtime is unchanged; only a new C++ consumer is
+built. A single address-table projection dispatch, live decode paging,
+asynchronous promotion, and compressed sources remain follow-ons.
