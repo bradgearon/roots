@@ -14,8 +14,8 @@ inline ggml_backend_dev_t gpu_device(){
 // Retain GGUF's native quantization and tokenizer; never substitute a base
 // GGUF for a requested RCT package.
 inline llama_model* load_gguf(const std::string& filename,llama_model_params params){
-    params.use_mmap=true;
-    params.use_mlock=false;
+    // b11960 uses load_mode; preserve AUTO placement for GGUF/Vulkan.
+    // A caller may explicitly select MMAP for the CPU RCT route.
     return llama_model_load_from_file(filename.c_str(),params);
 }
 }
