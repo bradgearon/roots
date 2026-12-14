@@ -1,5 +1,7 @@
 #pragma once
 // Included after the canonical encoder and assembly declarations.
+#include "../memory-fabric/cuda-destination.h"
+#include <future>
 namespace rct_encode_verify {
 namespace gpu=roots::rct::encode_gpu;
 inline void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
@@ -7,6 +9,12 @@ template<class T> struct Buffer{
     T* data=nullptr;
     explicit Buffer(std::size_t n){check(cudaMalloc(reinterpret_cast<void**>(&data),n*sizeof(T)));}
     ~Buffer(){if(data)(void)cudaFree(data);}
+};
+template<class T> struct Pinned{
+    T* data=nullptr;
+    explicit Pinned(std::size_t n){check(cudaMallocHost(reinterpret_cast<void**>(&data),n*sizeof(T)));}
+    ~Pinned(){if(data)(void)cudaFreeHost(data);}
+    Pinned(const Pinned&)=delete;
 };
 struct Stream{
     cudaStream_t stream=nullptr;
@@ -57,37 +65,44 @@ inline void verify(const Packed& q,const std::vector<float>& x){
     const auto sh=q.s;require(x.size()==sh.cols,"GPU tile audit input");
     auto start=Clock::now();check(cudaSetDevice(0));
     auto p=program(q);ra::ResidentMatrix native(p,256ull*1024*1024);
-    std::vector<float> y(sh.rows);Buffer<float> dx(x.size()),dy(y.size());
-    Stream s;auto st=s.stream;
-    check(cudaMemcpyAsync(dx.data,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice,st));
+    Pinned<float> input(x.size()),output(sh.rows);
+    std::copy(x.begin(),x.end(),input.data);
+    Buffer<float> dx(x.size()),dy(sh.rows);
+    Stream upload,compute;auto st=compute.stream;
+    roots::memory::cuda_destination incoming(dx.data,x.size()*sizeof(float),upload.stream);
+    const unsigned n=std::min(16u,sh.rows);
+    // Independent CPU reference: copy only the sampled packed row spans,
+    // then evaluate the canonical instructions while the GPU runs all rows.
+    auto cpu=std::async(std::launch::async,[&]{
+        Packed sample{};sample.s=sh;sample.s.rows=n;
+        sample.dict=q.dict;sample.residual=q.residual;
+        sample.scales.resize(std::size_t(n)*sh.tiles());
+        sample.codes.resize(std::size_t(n)*sh.tiles()*sh.base_bytes());
+        sample.extra.resize(std::size_t(n)*sh.tiles()*sh.extra_bytes());
+        for(unsigned i=0;i<n;++i){
+            unsigned r=n==1?0:i*(sh.rows-1)/(n-1);
+            auto from=std::size_t(r)*sh.tiles(),to=std::size_t(i)*sh.tiles();
+            std::copy_n(q.scales.data()+from,sh.tiles(),sample.scales.data()+to);
+            std::copy_n(q.codes.data()+from*sh.base_bytes(),sh.tiles()*sh.base_bytes(),sample.codes.data()+to*sh.base_bytes());
+            if(sh.extra_bytes())std::copy_n(q.extra.data()+from*sh.extra_bytes(),sh.tiles()*sh.extra_bytes(),sample.extra.data()+to*sh.extra_bytes());
+        }
+        return execute_float(sample,x.data());
+    });
+    incoming.append(input.data,0,x.size()*sizeof(float));incoming.seal();incoming.wait_on(st);
     native.matmul(dx.data,dy.data,1,st);
-    check(cudaMemcpyAsync(y.data(),dy.data,y.size()*sizeof(float),cudaMemcpyDeviceToHost,st));
+    check(cudaMemcpyAsync(output.data,dy.data,sh.rows*sizeof(float),cudaMemcpyDeviceToHost,st));
     check(cudaStreamSynchronize(st));
-    for(float v:y)require(std::isfinite(v),"GPU tile audit finite");
-    // Reference uses the original independent packed encoder evaluator on
-    // a small row slice, not another invocation of the same CUDA kernel.
-    unsigned n=std::min(16u,sh.rows);
-    Packed sample=q;sample.s.rows=n;
-    sample.scales.resize(std::size_t(n)*sh.tiles());
-    sample.codes.resize(std::size_t(n)*sh.tiles()*sh.base_bytes());
-    sample.extra.resize(std::size_t(n)*sh.tiles()*sh.extra_bytes());
-    for(unsigned i=0;i<n;++i){
-        unsigned r=n==1?0:i*(sh.rows-1)/(n-1);
-        auto from=std::size_t(r)*sh.tiles(),to=std::size_t(i)*sh.tiles();
-        std::copy_n(q.scales.data()+from,sh.tiles(),sample.scales.data()+to);
-        std::copy_n(q.codes.data()+from*sh.base_bytes(),sh.tiles()*sh.base_bytes(),sample.codes.data()+to*sh.base_bytes());
-        if(sh.extra_bytes())std::copy_n(q.extra.data()+from*sh.extra_bytes(),sh.tiles()*sh.extra_bytes(),sample.extra.data()+to*sh.extra_bytes());
-    }
-    const auto ref=execute_float(sample,x.data());double err=0,norm=0;
+    for(unsigned i=0;i<sh.rows;++i)require(std::isfinite(output.data[i]),"GPU tile audit finite");
+    const auto ref=cpu.get();double err=0,norm=0;
     for(unsigned i=0;i<n;++i){
         auto r=n==1?0:i*(sh.rows-1)/(n-1);
         require(std::isfinite(ref[i]),"GPU tile reference finite");
-        double d=ref[i]-y[r];err+=d*d;norm+=ref[i]*ref[i];
+        double d=ref[i]-output.data[r];err+=d*d;norm+=ref[i]*ref[i];
     }
     auto relative=std::sqrt(err/std::max(norm,1e-30));
     require(std::isfinite(relative)&&relative<2e-4,"GPU tile assembly parity");
     std::cout<<"rct_gpu_tile_audit=yes executed_rows="<<sh.rows<<" reference_rows="<<n
-        <<" relative_l2="<<relative<<" elapsed_ms="<<ms(start)<<std::endl;
+        <<" relative_l2="<<relative<<" elapsed_ms="<<ms(start)<<" parallel_cpu_reference=yes dma_acquired=yes"<<std::endl;
 }
 }
 static int rct_encoder_check(){
