@@ -1,6 +1,7 @@
 // Real packed expert regions through the existing immutable memory fabric.
 // This standalone fixture is not live decoder paging. It borrows the
 // existing fabric regions and executes the indirect routed primitive.
+#include "fixture-source.h"
 #include "rax-runtime.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include <bit>
@@ -39,23 +40,7 @@ static Fixture read_fixture(const std::filesystem::path& path){
     need(bool(in>>magic)&&magic=="END"&&!(in>>magic),"fixture footer");
     return a;
 }
-struct Source {
-    std::filesystem::path path;
-    bytes length;
-    std::filesystem::file_time_type stamp;
-    Source(std::filesystem::path p,bytes n):path(std::move(p)),length(n),stamp(std::filesystem::last_write_time(path)){check();}
-    void check()const{
-        need(std::filesystem::file_size(path)==length&&std::filesystem::last_write_time(path)==stamp,"model changed during fixture");
-    }
-    void read(bytes off,void* dst,bytes n)const{
-        check_range(length,off,n);check();
-        std::ifstream f(path,std::ios::binary);
-        need(off<=std::uint64_t((std::numeric_limits<std::streamoff>::max)())&&
-            n<=std::uint64_t((std::numeric_limits<std::streamsize>::max)()),"file range");
-        need(bool(f.seekg(static_cast<std::streamoff>(off)))&&bool(f.read(static_cast<char*>(dst),static_cast<std::streamsize>(n))),"packed expert read");
-        check();
-    }
-};
+using roots::rax2::fixture::Source;
 // Device scratch is separate from cache budget, retained across phases.
 // Allocations use the same retained primary context as the fabric.
 struct Scratch {
@@ -98,6 +83,8 @@ static bool same(const std::vector<float>& a,const std::vector<float>& b){
 int main(int argc,char** argv)try{
     need(argc==3,"usage: rax-fabric-check model.gguf fixture.rfx");
     const auto a=read_fixture(argv[2]);auto source=std::make_shared<Source>(argv[1],a.file_bytes);
+    std::cout<<"rax_fabric_source_validated=yes expected_model_bytes="<<a.file_bytes
+        <<" persistent_read_handle=yes"<<std::endl;
     std::set<unsigned> unique;unsigned max_slots=0;
     for(const auto& ids:a.groups){unique.insert(ids.begin(),ids.end());max_slots=std::max(max_slots,unsigned(ids.size()));}
     const bytes payload=a.expert_bytes*unique.size();

@@ -662,3 +662,20 @@ publication and retirement; no inference throughput claim.
 One RAX CUDA library rebuild is necessary to add the indirect address
 operation. No upstream CUDA shaders, live scheduler, RootsMap or
 production decoder paths changed. Reuse existing gemma.rfx.
+
+
+### RAX 3.6.1 — stable fixture source handle
+
+The previous generic "model changed during fixture" combined initial
+RFX/GGUF size mismatch and subsequent file modification checks. Keep
+the extent and last-write checks, but report the exact failure.
+On Windows use one persistent buffered read-only handle with read-only
+sharing (deny ordinary write/delete opens); query size and last-write
+time on that handle, not a freshly reopened pathname. Conflicting
+writers fail with an OS sharing error. No direct IO into device memory.
+The CPU-only source regression covers wrong extent, range bounds,
+persistent seeks and Windows writer denial (or changed size detection
+on the portable fallback). This is not a cryptographic content check;
+the caller must still provide the original immutable model. No
+CUDA, runtime ABI, or RFX format changes. Reuse the original fixture
+and rebuild only rax-fabric-check and optionally the source test.
