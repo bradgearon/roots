@@ -76,8 +76,8 @@ inline device_decision execute_device(fabric& f,const std::vector<device_input>&
         for(auto& a:inputs[i].copies)if(a.hardware_id==route.endpoint){views[i]=a;break;}
     for(auto& move:d.moves){
         auto& input=inputs[move.input];auto& edge=links[move.link_index];
-        auto dest=f.allocate(route.endpoint,input.length);owned.push_back(dest);
-        auto src=input.copies[move.copy];
+        owned.push_back(f.allocate(route.endpoint,input.length));
+        const auto& dest=owned.back();const auto& src=input.copies[move.copy];
         auto result=edge.transfer?edge.transfer(f,src,dest,input.length):f.transfer(src,dest,input.length);
         if(result.moved!=input.length)throw std::runtime_error("incomplete device promotion");
         views[move.input]=dest;
