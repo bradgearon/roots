@@ -465,7 +465,6 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     dim3 grid(m.rows,p.slots);
 #if defined(ROOTS_RAX_NATIVE_CACHE)
-    auto* executable=native_cache::find(p,INDIRECT);
     if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream))
         return cudaSuccess;
 #endif

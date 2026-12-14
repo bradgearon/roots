@@ -35,6 +35,24 @@ inline std::vector<Replacement> choose(const std::vector<std::uint64_t>& heat,
     }
     return result;
 }
+// Hybrid scheduling: short-window executed demand complements the
+// retained request-level profile. Require repeated current demand for
+// new admissions; a single miss cannot displace a resident expert.
+// Saturating arithmetic also handles adversarially large observations.
+inline std::uint64_t worker_score(std::uint64_t historical,std::uint64_t recent){
+    const auto base=historical/8;
+    return recent>(UINT64_MAX-base)/8?UINT64_MAX:base+recent*8;
+}
+inline std::vector<Replacement> choose_workers(const std::vector<std::uint64_t>& historical,
+        const std::vector<std::uint64_t>& recent,const std::vector<unsigned char>& resident,
+        std::size_t limit=8){
+    if(historical.size()!=recent.size()||recent.size()!=resident.size())
+        throw std::invalid_argument("elastic worker ranking geometry");
+    std::vector<std::uint64_t> scores(recent.size());
+    for(std::size_t i=0;i<scores.size();++i)
+        if(resident[i]||recent[i]>=2)scores[i]=worker_score(historical[i],recent[i]);
+    return choose(scores,resident,limit,8);
+}
 // A claim is an allocated or in-flight slot, not proof that its
 // address has been published. The caller must retire the old table
 // before releasing a slot, and both copy lanes before publishing it.
