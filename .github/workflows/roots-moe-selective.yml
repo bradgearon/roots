@@ -4,6 +4,7 @@ on:
     branches: [feature/gpu-transfer-compression]
     paths:
       - 'native/computational-tensor/moe-selective-probe.cpp'
+      - 'native/computational-tensor/moe-q8-cpu-order.*'
       - 'native/computational-tensor/moe-selective-worker.py'
       - 'native/compressed-interleave/packed-float-gpu.*'
       - '.github/workflows/roots-moe-selective.yml'

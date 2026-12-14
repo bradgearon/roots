@@ -153,3 +153,36 @@ even when a CPU mask fails. A successful held-out route must have an
 exact calibrated cold path, actual resident GPU substitutions, no
 repeat weight uploads, and the original decoder-quality gate.
 No compressed outputs are published in this repair.
+
+## CPU-order native Q8 GPU qualification
+
+The repaired mask passed 22 exact full/partial audits. Six resident
+RIX1 FP32 requests also passed (GPU vs packed CPU NRMSE below 1e-7).
+The ordinary native CUDA down projection nevertheless failed the
+44-token decoder gate (86.36% top1, 0.12231 KL, 0.27158 NLL delta).
+Do not assume the approximately 1e-7 calibration NRMSE establishes
+decoder equivalence.
+
+The new native Q8 candidate uses the pinned CPU type trait to quantize
+each original activation into Q8_0 exactly as the stock x86 kernel.
+The resident weight allocation separates the original half scales and
+signed bytes without changing any bits. Eight lanes per row reproduce
+the CPU AVX2 four-product grouping, ordered per-block float FMA and
+horizontal reduction using CUDA DP4A and explicit round-to-nearest
+arithmetic. Require AVX2/FMA, exact native geometry and bit-identical
+stock projection output on every calibration activation; reject any
+expert with a failed audit. This is not the approximate RIX1 path.
+GPU weight cache accounting includes actual split scales/codes and
+input/output buffers; activation byte counts now reflect Q8 transfers.
+
+Before measuring the original 44 held-out decode tokens, run a bounded
+teacher-forced control on the same first prompt: repeat unhooked stock,
+segmented passthrough, exact original-node republication, then the
+actual concurrent CPU/GPU worker with a full stock audit. Report
+initial prefill and each control's first differing logit step, max
+step KL and top1 agreement. Require exact mixed projection parity
+in the worker control, and near-identical decoder distributions in
+all controls. If a control diverges, fail with its name instead of
+continuing to misattribute the issue. The separate RIX1 diagnostic
+still uses original FP32 activation. No relaxed held-out quality
+gate, compressed-output publication, or speed claim before passing.

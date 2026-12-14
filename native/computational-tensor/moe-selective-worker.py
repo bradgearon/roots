@@ -41,7 +41,9 @@ def main():
     print(result.stdout,end="",flush=True)
     result.check_returncode()
     for marker in ("moe_selective_entrypoint=yes","selective_mask_audit=yes",
-                   "selective_rix_gpu_real_activation=yes","moe_selective_observed=yes","moe_selective_validated=yes"):
+                   "selective_rix_gpu_real_activation=yes","selective_q8_order_calibration=yes",
+                   "mode=stock_repeat","mode=segmented_passthrough","mode=original_republish",
+                   "selective_worker_control=yes","moe_selective_observed=yes","moe_selective_validated=yes"):
         if marker not in result.stdout:
             raise RuntimeError("selective qualification missing required marker: "+marker)
 if __name__=="__main__":main()

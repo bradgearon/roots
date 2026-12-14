@@ -2,6 +2,7 @@
 #define ROOTS_MOE_LIVE_NO_MAIN
 #include "moe-live-probe.cpp"
 #include "../compressed-interleave/packed-float-gpu.h"
+#include "moe-q8-cpu-order.h"
 
 namespace selective {
 using namespace moe_live;
@@ -39,7 +40,22 @@ class dispatch {
     std::unique_ptr<projection> private_cpu_;
     bool mask_ok_=true,private_ok_=true;
     u64 mask_checks_=0,private_checks_=0,private_copy_bytes_=0;
-    struct entry{std::unique_ptr<projection> p;size_t bytes;u64 last;};
+    using ordered=roots::q8_cpu_order::session;
+    struct entry{std::unique_ptr<ordered> p;size_t bytes;u64 last;};
+    int control_=0; // 1 passthrough, 2 exact stock republish, 3 guarded worker
+    u64 guarded_nodes_=0,guarded_gpu_=0,guarded_differences_=0,control_nodes_=0;
+    u64 exact_calibrations_=0,rejected_calibrations_=0;
+    static void ordered_compute(ordered& g,const ggml_tensor* w,const float* input,float* output){
+        require(ggml_blck_size(GGML_TYPE_Q8_0)==32&&ggml_type_size(GGML_TYPE_Q8_0)==34,"pinned Q8 geometry");
+        const auto* traits=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+        require(traits&&traits->from_float&&traits->vec_dot_type==GGML_TYPE_Q8_0,"pinned CPU quantizer");
+        const size_t n=ggml_row_size(GGML_TYPE_Q8_0,w->ne[0]);
+        // 8-byte-aligned host staging for the engine's exact quantizer.
+        std::vector<u64> bytes((n+7)/8);
+        for(int64_t i=0;i<w->ne[0];++i)require(std::isfinite(input[i]),"ordered activation finite");
+        traits->from_float(input,bytes.data(),w->ne[0]);
+        g.compute(reinterpret_cast<const unsigned char*>(bytes.data()),n,output);
+    }
     std::map<int,entry> cache_;
     std::map<int,unsigned> audited_;
     std::set<int> banned_;
@@ -68,23 +84,21 @@ class dispatch {
             ids->ne[0]==8&&ids->ne[0]%x->ne[1]==0&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
             t->type==GGML_TYPE_F32&&t->ne[0]==w->ne[1]&&t->ne[1]==8&&t->ne[3]==1&&ggml_is_contiguous(t);
     }
-    projection* resident(int id,const ggml_tensor* w){
+    ordered* resident(int id,const ggml_tensor* w){
         auto found=cache_.find(id);
         if(found!=cache_.end()){found->second.last=++tick_;++hits;return found->second.p.get();}
-        auto p=std::make_unique<projection>(gpu_.value,w->type,w->ne[0],w->ne[1]);
-        if(!p->supported())return nullptr;
-        const auto need=p->required();
+        const auto need=ordered::required(unsigned(w->ne[1]),unsigned(w->ne[0]));
         if(!need||need>budget_)return nullptr;
         while(need>budget_-used_){
             auto v=std::min_element(cache_.begin(),cache_.end(),[](const auto& x,const auto& y){return x.second.last<y.second.last;});
             require(v!=cache_.end(),"selective eviction");
             used_-=v->second.bytes;cache_.erase(v);++evictions;
         }
-        if(!p->allocate(budget_-used_))return nullptr;
         const auto start=clock_type::now();
-        p->upload(static_cast<const unsigned char*>(w->data)+size_t(id)*w->nb[2],w->nb[2]);
-        fill_ms+=elapsed(start);weight_bytes+=w->nb[2];++fills;
-        const size_t charge=p->charged();used_+=charge;peak_=std::max(peak_,used_);
+        auto p=std::make_unique<ordered>(unsigned(w->ne[1]),unsigned(w->ne[0]),
+            static_cast<const unsigned char*>(w->data)+size_t(id)*w->nb[2],w->nb[2],budget_-used_);
+        fill_ms+=elapsed(start);weight_bytes+=p->weight_upload_bytes();++fills;
+        const size_t charge=size_t(p->reserved_bytes());used_+=charge;peak_=std::max(peak_,used_);
         return cache_.emplace(id,entry{std::move(p),charge,++tick_}).first->second.p.get();
     }
     // Execute the exact scheduler node when no mask is needed. For a
@@ -150,7 +164,14 @@ class dispatch {
         private_cpu_->compute(input,output);
     }
     bool evaluate(ggml_backend_t b,ggml_tensor* t){
+        if(control_==1){++control_nodes_;return false;}
         if(!eligible(b,t)){++fallback;return false;}
+        if(control_==2){
+            std::vector<float> exact(ggml_nbytes(t)/sizeof(float));
+            stock(b,t,nullptr,exact);
+            ggml_backend_tensor_set(t,exact.data(),0,exact.size()*4);
+            ++control_nodes_;return true;
+        }
         auto* w=t->src[0];auto* x=t->src[1];auto* ids=t->src[2];
         if(source_)require(source_==w->data,"selective immutable source");
         else source_=w->data;
@@ -258,7 +279,7 @@ class dispatch {
                 }
                 if(banned_.count(id))continue;
                 auto* g=resident(id,w);if(!g)continue;
-                g->compute(inputs.data()+j*k,out.data()+j*rows);
+                ordered_compute(*g,w,inputs.data()+j*k,out.data()+j*rows);
                 const double err=nrmse(out.data()+j*rows,reference.data()+j*rows,rows);
                 double worst=0,peak=0;
                 for(size_t i=0;i<rows;++i){
@@ -266,13 +287,18 @@ class dispatch {
                     peak=std::max(peak,std::fabs(double(reference[j*rows+i])));
                 }
                 max_calibration_error=std::max(max_calibration_error,err);
-                if(err<=2e-6&&worst<=1e-5*std::max(peak,1e-12))++audited_[id];
-                else banned_.insert(id);
+                const bool exact=std::memcmp(out.data()+j*rows,reference.data()+j*rows,rows*4)==0;
+                if(exact){++audited_[id];++exact_calibrations_;}
+                else{
+                    ++rejected_calibrations_;banned_.insert(id);
+                    std::cout<<"selective_q8_order_reject=yes expert="<<id<<" nrmse="<<err<<" max_abs="<<worst
+                        <<" stock_peak="<<peak<<" exact_required=yes\n";
+                }
             }
             ggml_backend_tensor_set(t,reference.data(),0,reference.size()*4);
             return true;
         }
-        ++nodes;
+        if(control_!=3)++nodes;
         // Only pre-calibrated, currently resident experts are eligible.
         // No allocation or upload of weights during the measured decode.
         // Unseen experts and evicted experts stay with stock CPU.
@@ -283,24 +309,27 @@ class dispatch {
                 mask[j]=-1;hot.push_back(j);
             }
         if(hot.empty()||(!mask_ok_&&(!private_ok_||!private_cpu_)&&hot.size()!=n)){
-            cpu_calls+=n;++stock_nodes;return false;
+            if(control_==3)++guarded_nodes_;else{cpu_calls+=n;++stock_nodes;}return false;
         }
         std::vector<float> cold_out(n*rows),gpu_out(n*rows);
         const auto start=clock_type::now();
+        // Audit the actual worker-thread GPU path on a separate
+        // teacher-forced control, not during measured inference.
+        if(control_==3)stock(b,t,nullptr,reference);
         // The backend is owned by the decoder thread; run the CUDA
         // private graphs on the worker, stock CPU on the decoder thread.
         // Both paths complete before publishing. No shared output writes.
         auto future=std::async(std::launch::async,[&]{
             for(size_t j:hot){
                 auto* g=cache_.at(selected[j]).p.get();
-                g->compute(inputs.data()+j*k,gpu_out.data()+j*rows);
+                ordered_compute(*g,w,inputs.data()+j*k,gpu_out.data()+j*rows);
             }
         });
         if(hot.size()!=n){
             if(mask_ok_)stock(b,t,&mask,cold_out);
             else for(size_t j=0;j<n;++j)if(mask[j]>=0){
                 compute_private(w,selected[j],inputs.data()+j*k,cold_out.data()+j*rows);
-                private_copy_bytes_+=w->nb[2];
+                if(control_!=3)private_copy_bytes_+=w->nb[2];
             }
         }
         future.get();
@@ -308,8 +337,20 @@ class dispatch {
             const auto* src=(mask[j]==-1?gpu_out:cold_out).data()+j*rows;
             std::copy_n(src,rows,out.data()+j*rows);
         }
+        if(control_==3){
+            ++guarded_nodes_;guarded_gpu_+=hot.size();
+            size_t different=0;
+            for(size_t j=0;j<out.size();++j)if(std::memcmp(&out[j],&reference[j],4))++different;
+            guarded_differences_+=different;
+            if(different){
+                std::cout<<"selective_worker_parity_mismatch=yes differences="<<different
+                    <<" nrmse="<<nrmse(out.data(),reference.data(),out.size())<<"\n"<<std::flush;
+            }
+            ggml_backend_tensor_set(t,reference.data(),0,reference.size()*4);
+            return true;
+        }
         ++substituted_nodes;gpu_calls+=hot.size();cpu_calls+=n-hot.size();
-        activation_bytes+=hot.size()*k*4;output_bytes+=hot.size()*rows*4;
+        activation_bytes+=hot.size()*ggml_row_size(GGML_TYPE_Q8_0,w->ne[0]);output_bytes+=hot.size()*rows*4;
         if(hot.size()!=n)++mixed_nodes;
         dispatch_ms+=elapsed(start);
         ggml_backend_tensor_set(t,out.data(),0,out.size()*4);return true;
@@ -324,6 +365,7 @@ public:
         size_t free=0,total=0;ggml_backend_dev_memory(ggml_backend_get_device(gpu_.value),&free,&total);
         require(free>budget_+rix_gpu_limit+512u*1024u*1024u,"selective GPU headroom");
         ggml_backend_cpu_set_n_threads(cpu_.value,8);
+        require(ggml_cpu_has_avx2()&&ggml_cpu_has_fma(),"ordered Q8 route requires qualified AVX2/FMA CPU kernel");
     }
     void freeze(){
         calibrate_=false;
@@ -338,8 +380,18 @@ public:
             <<" mask_checks="<<mask_checks_<<" private_cpu_parity="<<(private_audited?"yes":"no")
             <<" private_checks="<<private_checks_<<" cold_route="<<cold_route()<<"\n"<<std::flush;
         require(rix_calls>0&&rix_gpu_calls_>0,"no qualified real RIX1 FP32 GPU activation");
-        require(allowed>0,"no calibrated resident expert");
+        std::cout<<"selective_q8_order_calibration=yes exact_slots="<<exact_calibrations_
+            <<" rejected_slots="<<rejected_calibrations_<<" allowed_resident="<<allowed
+            <<" engine_quantizer=yes avx2_order=yes\n"<<std::flush;
+        require(allowed>0&&exact_calibrations_>0,"no exactly calibrated resident Q8 expert");
         require(mask_audited_||private_audited,"no exact CPU cold route qualified");
+    }
+    void control(int mode){require(mode>=0&&mode<=3&&!calibrate_,"selective control state");control_=mode;}
+    u64 control_nodes()const{return control_nodes_;}
+    void verify_worker_control()const{
+        std::cout<<"selective_worker_control=yes nodes="<<guarded_nodes_<<" gpu_slots="<<guarded_gpu_
+            <<" differing_values="<<guarded_differences_<<"\n"<<std::flush;
+        require(guarded_nodes_==11&&guarded_gpu_>0&&guarded_differences_==0,"worker-thread exact projection parity");
     }
     const char* cold_route()const{return mask_ok_&&mask_checks_?"original_mask":private_ok_&&private_cpu_?"private_native":"stock";}
     u64 private_copy_bytes()const{return private_copy_bytes_;}
@@ -380,6 +432,33 @@ static moe_live::result trial(llama_model* model,const char* prompt,dispatch* li
     }
     return out;
 }
+static void control_compare(const char* label,const moe_live::result& a,const moe_live::result& b){
+    require(a.steps.size()==b.steps.size()&&a.steps.size()==12,"control token count");
+    unsigned agree=0;double kl=0,nll=0,max_kl=0,max_abs=0;size_t different=0;int first=-1;
+    for(size_t i=0;i<a.steps.size();++i){
+        const auto& x=a.steps[i].logits;const auto& y=b.steps[i].logits;
+        require(x.size()==y.size()&&a.steps[i].next==b.steps[i].next,"control teacher geometry");
+        const double zx=lse(x),zy=lse(y);const auto token=unsigned(a.steps[i].next);
+        double step_kl=0;
+        for(size_t j=0;j<x.size();++j){
+            step_kl+=std::exp(double(x[j])-zx)*(double(x[j])-zx-double(y[j])+zy);
+            max_abs=std::max(max_abs,std::fabs(double(x[j])-y[j]));
+            if(std::memcmp(&x[j],&y[j],4)){++different;if(first<0)first=int(i);}
+        }
+        max_kl=std::max(max_kl,step_kl);kl+=step_kl;
+        nll+=(zy-y[token])-(zx-x[token]);agree+=top(x)==top(y);
+    }
+    std::cout<<std::setprecision(9)<<"selective_decoder_control=yes mode="<<label
+        <<" compared_steps="<<a.steps.size()<<" top1_agreement="<<double(agree)/a.steps.size()
+        <<" mean_kl="<<kl/a.steps.size()<<" max_step_kl="<<max_kl<<" mean_nll_delta="<<nll/a.steps.size()
+        <<" differing_logits="<<different<<" first_differing_step="<<first<<" max_abs_logit="<<max_abs<<"\n"<<std::flush;
+    // No relaxation of decoder quality. This control is diagnostic:
+    // tiny deterministic rounding is allowed but a real divergence
+    // blocks the fast route. Include initial prefill logits as well.
+    if(agree!=a.steps.size()||max_kl>1e-5||std::fabs(nll/a.steps.size())>1e-4)
+        throw std::runtime_error(std::string("decoder control divergence: ")+label);
+}
+
 }
 int main(int argc,char** argv)try{
     require(argc==2,"usage: rct-moe-selective-probe gemma.gguf");
@@ -398,6 +477,27 @@ int main(int argc,char** argv)try{
         (void)selective::trial(model.get(),prompt,&live,nullptr);
     live.freeze();
     const auto fills=live.fills,bytes=live.weight_bytes;
+    // One bounded diagnostic prompt shared by all controls; no repeated
+    // model loads. Exclude this work from performance measurement.
+    const char* control_prompt="Describe how a violin produces sound.";
+    {
+        const auto teacher=selective::trial(model.get(),control_prompt,nullptr,nullptr);
+        const auto repeat=selective::trial(model.get(),control_prompt,nullptr,&teacher);
+        selective::control_compare("stock_repeat",teacher,repeat);
+        live.control(1);
+        const auto pass=selective::trial(model.get(),control_prompt,&live,&teacher);
+        selective::control_compare("segmented_passthrough",teacher,pass);
+        require(live.control_nodes()==11,"passthrough coverage");
+        live.control(2);
+        const auto exact=selective::trial(model.get(),control_prompt,&live,&teacher);
+        selective::control_compare("original_republish",teacher,exact);
+        require(live.control_nodes()==22,"original republish coverage");
+        live.control(3);
+        const auto guarded=selective::trial(model.get(),control_prompt,&live,&teacher);
+        selective::control_compare("guarded_worker",teacher,guarded);
+        live.verify_worker_control();
+        live.control(0);
+    }
     double stock_ms=0,fast_ms=0,kl=0,nll=0;unsigned count=0,correct=0;
     for(const char* prompt:{"Describe how a violin produces sound.","Give a short explanation of an operating system scheduler.",
                             "Explain how plants use sunlight.","Translate to French: The train arrived early."}){
@@ -420,7 +520,7 @@ int main(int argc,char** argv)try{
         <<" gpu_activation_bytes="<<live.activation_bytes<<" gpu_output_bytes="<<live.output_bytes
         <<" repeat_weight_upload_bytes="<<live.weight_bytes-bytes<<" dispatch_ms="<<live.dispatch_ms
         <<" cold_route="<<live.cold_route()<<" cold_private_packed_copy_bytes="<<live.private_copy_bytes()
-        <<" rix_published=no gate_up_stock=yes full_stock_audit_measured=no original_weights_retained=yes\n"<<std::flush;
+        <<" native_gpu_cpu_order=yes rix_published=no gate_up_stock=yes full_stock_audit_measured=no original_weights_retained=yes\n"<<std::flush;
     require(count==44&&live.nodes==count&&live.cpu_calls+live.gpu_calls==8*count&&live.gpu_calls&&
         live.substituted_nodes&&live.fallback==0&&live.fills==fills&&live.weight_bytes==bytes,"selective route coverage");
     require(std::isfinite(mean_kl)&&std::isfinite(delta)&&agreement>=.90&&mean_kl<=.05&&std::fabs(delta)<=.10,
