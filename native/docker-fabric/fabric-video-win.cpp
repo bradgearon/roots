@@ -97,7 +97,7 @@ struct app{
                 if(std::find(pending.begin(),pending.end(),5)!=pending.end())rescan=true;
                 if(!pending.empty())paused=false;
                 if(rescan||(channels.empty()&&std::chrono::steady_clock::now()>=next_scan)){
-                    show({},"Scanning for video candidates...");
+                    show({},cuda_test?"Initializing owned CUDA preview channels...":"Scanning for video candidates...");
                     if(cuda_test){
 #ifdef ROOTS_VIDEO_CUDA_PREVIEW
                         if(!demo)demo=std::make_unique<roots::memory::video_preview::cuda_demo>(cuda_device);
@@ -121,7 +121,7 @@ struct app{
                     if(demo){
                         auto data=demo->next(c);auto im=decode(data.data,c,factory.Get());
                         std::ostringstream text;
-                        text<<"SYNTHETIC CUDA | "<<c.r.name<<" | VA 0x"<<std::hex<<demo->address(c)<<std::dec
+                        text<<"SYNTHETIC CUDA | Channel "<<(index/2+1)<<"/"<<(channels.size()/2)<<" | "<<c.r.name<<" | VA 0x"<<std::hex<<demo->address(c)<<std::dec
                             <<" | "<<label(c.f)<<" "<<im.w<<"x"<<im.h<<" | frame "<<data.gen;
                         show(std::move(im),text.str());
                         std::this_thread::sleep_for(50ms);

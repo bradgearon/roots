@@ -641,3 +641,33 @@ This is a synthetic qualification fixture, not a scanner of existing
 third-party VRAM. The generic scanner can accept another authorized
 resource backend in the future. Neither the fixture nor named-pipe
 backend assumes permission to read an unregistered native address.
+
+
+### Native preview window for CUDA readback
+
+With ROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON, the Windows memory-fabric
+project also builds the native fabric-video target:
+
+    cmake --build build/memory-fabric --config Release --target fabric-video video-navigation-check
+    .\build\memory-fabric\Release\fabric-video.exe --cuda-test
+
+Optional --cuda-device N selects the CUDA ordinal. No separate owner,
+pipe, Python or OpenCV is necessary for this qualification mode.
+The window opens three initialized synthetic GPU allocations (512x512,
+640x480, 1280x720), updates the selected test card on the CPU, uploads
+it, and displays the actual validated CUDA readback, not the CPU source.
+Known test-card dimensions are used rather than guessing pixel layouts.
+The status line identifies the synthetic source, channel, live GPU
+virtual address, resolution, format and frame sequence.
+
+Left/Right move between allocation/offset groups with wraparound.
+Up/Down change the selected group's pixel interpretation. R refreshes
+the catalog; Space pauses; Q/Escape closes. Navigation requests are
+queued (bounded at 128) rather than overwritten by the most recent key.
+The portable video-navigation-contract tests group selection, alternate
+layouts, wraparound and successive commands.
+
+The normal fabric-video PIPE_NAME mode continues to use published
+Fabric memory and the heuristic scanner. The owned CUDA fixture is
+not a scan of existing third-party allocations. No raw address or
+process selection is accepted by the fixture.
