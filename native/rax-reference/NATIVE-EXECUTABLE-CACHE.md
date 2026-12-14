@@ -16,9 +16,9 @@ used; the checksum detects corruption, not malicious modification.
 
 On Windows the cache is under %LOCALAPPDATA%/Roots/RaxExecutableCache/v1.
 On Linux it is under XDG_CACHE_HOME/roots/rax-executable/v1 or ~/.cache.
-Every fresh context must qualify the executable on a real non-memoized
-projection: reference output and status are compared bit for bit before using
-the new kernel. Qualification adds a one-time stream wait and bounded scratch.
+Every fresh context must qualify the executable on two real non-memoized
+projections: reference output and status are compared bit for bit before using
+the new kernel. Qualification adds two one-time stream waits and bounded scratch.
 Compile/disk work is asynchronous. Failed or unavailable optional paths keep
 the original reference projection. Set ROOTS_RAX_NATIVE_CACHE=0 to disable
 runtime discovery and dispatch. Rebuild both the standalone static archive
