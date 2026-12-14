@@ -81,3 +81,15 @@ RCP1 transport for authenticated reference pages. Variable-length entropy
 coding, learned predictors, tensor cores, cross-matrix reuse, KV compression,
 remote execution and model-level scheduling are not implemented by this
 standalone milestone.
+
+## RAX 2.1 — format-specific planning and warp execution
+
+The first qualification measured 5.27x scalar CPU speedup for eight-value references, but the original CUDA LUT route was slower than dense DP4A. Real Gemma Q4_K patterns were nearly all unique. Therefore storage and execution are separate choices. `weight-plan.py` tests exact whole-value dictionaries, base/delta, split sign/exponent/mantissa fields, and quant-block field layouts for 18 GGML types. RSP1 serializes the smallest candidate, includes field metadata and SHA-256 checksum, and verifies complete sampled byte equality. Literal fallback is always available; the SHA-256 checksum is not authentication. zlib is reported as an archive-only comparison, never selected as an executable layout. Samples are bounded, not whole-model estimates. RSP1 is a Python reference format; the CUDA kernels do not yet read RSP1 fields directly.
+
+CUDA tests compare warp-per-row native DP4A to transposed lookup tables and fused shared-bank DP4A, with packed or byte-addressable IDs, for 4/8-value vectors. Timing includes per-activation LUT creation, excludes load/compilation, and accounts for resident weight bytes and scratch separately. Byte IDs are an intentional speed/space trade-off. Exact integer parity is required for every route, including odd tails and changing activations. No benchmark forces a speed win.
+
+New Q8_0, Q4_K and Q6_K kernels consume the original GGUF packed bytes with signed int8 inputs, without dense weight expansion. Q4_K/Q6_K factor input sums into a shared preparation kernel. Synthetic and actual-model samples compare FP32 GPU outputs against independent scalar double accumulation with a cancellation-aware tolerance. The new kernels are not yet GGML backend replacements or measured token throughput. Q2_K/Q3_K/Q5_K and other listed types have tested byte-preserving storage planning and proposed native routes, not new GPU kernels. Unknown types are reported, not guessed.
+
+    python native/rax-reference/weight-plan.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --gpu-exe build/rax-reference/Release/rax-optimized-gpu.exe
+
+Run this once after the same configure/build/CTest commands above. The worker runs it on each available local model without modifying or uploading weights.

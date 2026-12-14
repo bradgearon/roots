@@ -58,8 +58,22 @@ void method_tests(){
     Id h2=b.compile_method(Op::add,a,c);I check=0;
     double direct_ms=time_ms([&](unsigned i){check+=b.execute_method(i%2?h2:handle);},100000);
     need(check==50000*(I(sq)+I(sum)),"direct dispatch parity");
+    // Randomized precompiled dispatch (many values, runtime-dependent handles)
+    // avoids interpreting a two-handle, compiler-friendly loop as real latency.
+    MethodBank dynamic;
+    std::vector<Id> handles,expected_ids;
+    for(unsigned i=0;i<4096;++i){
+        Id a0=dynamic.intern(I(i)*131071),a1=dynamic.intern(I(i)+17);
+        handles.push_back(dynamic.compile_method(Op::add,a0,a1));
+        expected_ids.push_back(dynamic.intern(I(i)*131072+17));
+    }
+    std::mt19937 dispatch_rng(551);std::vector<unsigned> sequence(262144);
+    I expected_checksum=0;for(auto& i:sequence){i=dispatch_rng()%unsigned(handles.size());expected_checksum+=expected_ids[i];}
+    I actual_checksum=0;
+    double dynamic_ms=time_ms([&](unsigned i){actual_checksum+=dynamic.execute_method(handles[sequence[i]]);},unsigned(sequence.size()));
+    need(actual_checksum==expected_checksum,"random method dispatch parity");
     std::cout<<"reference_methods=yes cached_methods="<<b.method_count()<<" mean_lookup_ns="<<ms*1e6
-      <<" compiled_handle_ns="<<direct_ms*1e6<<"\n";
+      <<" compiled_handle_ns="<<direct_ms*1e6<<" randomized_handle_ns="<<dynamic_ms*1e6<<"\n";
 }
 std::vector<std::int8_t> fixture(unsigned rows,unsigned cols,unsigned lanes,unsigned d,unsigned seed){
     std::mt19937 rng(seed);std::vector<std::int8_t> dict(d*lanes),w(std::size_t(rows)*cols);

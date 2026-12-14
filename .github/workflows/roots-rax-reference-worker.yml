@@ -45,10 +45,13 @@ jobs:
         run: |
           $build = Join-Path $env:RUNNER_TEMP "roots-rax-ref-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $exe = Join-Path $build 'Release/rax-reference-check.exe'
+          $gpu = Join-Path $build 'Release/rax-optimized-gpu.exe'
           $models = @($env:ROOTS_LLAMA_SPARK, $env:ROOTS_LLAMA_MOE, 'R:\models\llm\Spark-X2.6-4B-Q8_0.gguf', 'R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf') | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
           if (-not $models) { throw 'No local Spark or Gemma GGUF found; synthetic suite alone is not the full qualification' }
           $python = if (Test-Path 'C:\Python312\python.exe') { 'C:\Python312\python.exe' } else { 'python' }
           foreach ($model in $models) {
+            & $python -u native/rax-reference/weight-plan.py $model --gpu-exe $gpu
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
             & $python -u native/rax-reference/gguf-sample.py $model --exe $exe
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
