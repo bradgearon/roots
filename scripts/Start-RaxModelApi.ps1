@@ -1,23 +1,32 @@
 param(
     [string]$Model=$env:ROOTS_RAX_MODEL,
-    [string]$Selection='26-29@auto+workers',
+    [string]$Plan,
+    [string]$Map,
+    [ValidateSet('all','off','q6','plan')][string]$Rax='all',
+    [string]$Selection,
     [ValidateRange(1,256)][int]$GpuLayers=20,
     [ValidateRange(128,131072)][int]$ContextSize=512,
     [ValidateRange(1,128)][int]$Threads=20,
     [ValidateRange(1,128)][int]$ThreadsBatch=24,
     [ValidateRange(1024,65535)][int]$Port=18083,
-    [string]$HostExe=(Join-Path $PSScriptRoot '..\build\rax-live\Release\roots-rax-host.exe'),
+    [string]$HostExe,
     [string]$Python='python',
     [switch]$EnvironmentKey,
     [switch]$RotateKey
 )
 $ErrorActionPreference='Stop'
-if([string]::IsNullOrWhiteSpace($Model)){
-    throw 'Specify -Model with the GGUF path, or configure ROOTS_RAX_MODEL. PowerShell variables are session-local.'
-}
+$rct=-not [string]::IsNullOrWhiteSpace($Plan)
+if($rct -and $PSBoundParameters.ContainsKey('Model')){throw 'Choose -Plan for RCT or -Model for raw GGUF, not both.'}
+if(-not $rct -and [string]::IsNullOrWhiteSpace($Model)){throw 'Specify -Plan or -Model (or ROOTS_RAX_MODEL).'}
+if($rct -and $PSBoundParameters.ContainsKey('GpuLayers')){throw 'RCT worker mode owns logical GPU placement; omit -GpuLayers.'}
+if(-not $rct -and $Map){throw '-Map applies to RCT package ingress.'}
+if(-not $Selection){$Selection=if($rct){'gpu@auto+elastic+workers'}else{'26-29@auto+workers'}}
+if(-not $HostExe){$HostExe=if($rct){Join-Path $PSScriptRoot '..\build\rct\Release\roots-rct.exe'}else{Join-Path $PSScriptRoot '..\build\rax-live\Release\roots-rax-host.exe'}}
 if($EnvironmentKey -and $RotateKey){throw '-RotateKey applies only to local DPAPI credentials.'}
 $exe=(Resolve-Path -LiteralPath $HostExe).Path
-$gguf=(Resolve-Path -LiteralPath $Model).Path
+$gguf=$null
+if($rct){$Plan=(Resolve-Path -LiteralPath $Plan).Path;if($Map){$Map=(Resolve-Path -LiteralPath $Map).Path}}
+else{$gguf=(Resolve-Path -LiteralPath $Model).Path}
 $adapter=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\native\memory-fabric\serve-gemma-native.py')).Path
 # Serialize standalone launches of this user/port, including credential
 # creation. Also check the port before allocating model memory.
@@ -42,9 +51,16 @@ try{
     }else{
         $env:ROOTS_RESIDENT_API_KEY=& (Join-Path $PSScriptRoot 'Get-RaxModelApiKey.ps1') -Port $Port -Initialize -Rotate:$RotateKey
     }
-    $env:ROOTS_RAX_MODEL=$gguf
-    Write-Host "RAX API port $Port; credential mode: $(if($EnvironmentKey){'environment'}else{'local Windows user'})."
-    & $Python $adapter --backend rax --exe $exe --gguf $gguf --selection $Selection --gpu-layers $GpuLayers --context $ContextSize --threads $Threads --threads-batch $ThreadsBatch --port $Port
+    $common=@('--exe',$exe,'--selection',$Selection,'--context',$ContextSize,'--threads',$Threads,'--threads-batch',$ThreadsBatch,'--port',$Port)
+    if($rct){
+        $launch=@('--backend','rct','--plan',$Plan,'--rax',$Rax)+$common
+        if($Map){$launch+=@('--map',$Map)}
+    }else{
+        $env:ROOTS_RAX_MODEL=$gguf
+        $launch=@('--backend','rax','--gguf',$gguf,'--gpu-layers',$GpuLayers)+$common
+    }
+    Write-Host "Roots API port $Port; RCT package mode: $rct; credential mode: $(if($EnvironmentKey){'environment'}else{'local Windows user'})."
+    & $Python $adapter @launch
     if($LASTEXITCODE -ne 0){throw "RAX model API exited with code $LASTEXITCODE"}
 }finally{
     $env:ROOTS_RESIDENT_API_KEY=$oldKey
