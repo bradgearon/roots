@@ -62,6 +62,12 @@ struct fixture{
             mem.upload(addr,data[i].data(),n);bindings.push_back({i+1,addr,n,writable[i]});
         }
         auto addr=[&](uint16_t id){auto v=t::reg(p,id);return fabric::offset(addresses.at(size_t(v.address.object-1)),v.address.offset);};
+        // All model loads may overlap; the controller releases graph warmup
+        // only after every resident model has completed ingress.
+        if(std::getenv("ROOTS_AUDIO_DEFER_WARMUP")){
+            std::cout.write("RQL1",4).flush();
+            char go=0;check(bool(std::cin.get(go))&&go=='G',"audio warmup gate");
+        }
         auto scheduled=t::schedule_subgraph(p);t::cuda_executor exec(ctx);
         t::execution_options opts;opts.graph=true;
         t::cuda_executor::prepared_graph graphs[2];
