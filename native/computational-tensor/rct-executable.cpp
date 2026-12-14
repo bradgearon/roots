@@ -1226,7 +1226,7 @@ static Options options(int argc,char** argv){
         else if(a=="--threads-batch")o.threads_batch=number(val(),1,128);
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
-        else if(a=="--rax-live")o.rax_live=number(val(),0,3);
+        else if(a=="--rax-live")o.rax_live=number(val(),0,4);
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
@@ -1248,7 +1248,7 @@ static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
-        <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3 (off|isolated RAX|isolated stock control|grouped RAX).\n"
+        <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX).\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
@@ -1518,7 +1518,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-rax-grouped-v18\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-rax-backend-v19\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -1582,6 +1582,19 @@ int main(int argc,char** argv)try{
             run.generate(o,o.prompt);
             require(reference==run.last_tokens,"RAX stock shadow request token parity");
             run.rax_live->finish_audit();
+            if(o.rax_live==4){
+                // Retire the stock context and all its captured graphs before
+                // changing backend dispatch. The new context remains on the
+                // same route until destruction, including graph replays.
+                llama_synchronize(run.resident_ctx.get());
+                run.resident_ctx.reset();run.resident_context_size=0;
+                run.rax_live->activate_backend();
+                run.generate(o,o.prompt);
+                require(reference==run.last_tokens,"RAX backend warmup token parity");
+                require(run.rax_live->launches()>0,"RAX backend warmup has no native submissions");
+                std::cerr<<"rax_backend_warmup=yes host_submissions="<<run.rax_live->launches()
+                    <<" fresh_context=yes stock_fusion_preserved=yes token_parity=yes\n";
+            }
         }
         std::vector<double> decode,wall,prefill,ttft;
         unsigned passed=0;
@@ -1599,6 +1612,7 @@ int main(int argc,char** argv)try{
                 <<" decode_tps="<<run.last_tps<<" generation_wall_tps="<<run.last_wall_tps
                 <<" prefill_ms="<<run.last_prefill_ms<<" request_ttft_ms="<<run.last_ttft_ms<<" token_parity=yes"
                 <<" rax_launches="<<(run.rax_live?run.rax_live->launches()-before:0)
+                <<" rax_count_scope="<<(o.rax_live==4?"host_submissions_excludes_graph_replay":"projection_dispatches")
                 <<" rax_prepared_reuses="<<(run.rax_live?run.rax_live->prepared_reuses()-reuse_before:0)
                 <<" rax_groups="<<(run.rax_live?run.rax_live->groups()-groups_before:0)
                 <<" isolated_stock_windows="<<(run.rax_live?run.rax_live->stock_windows()-stock_before:0)<<"\n";
@@ -1606,7 +1620,8 @@ int main(int argc,char** argv)try{
         if(run.rax_live)std::cerr<<"rax_live_execution=yes launches="<<run.rax_live->launches()
             <<" isolated_stock_fallbacks="<<run.rax_live->fallbacks()
             <<" prepared_reuses="<<run.rax_live->prepared_reuses()<<" groups="<<run.rax_live->groups()
-            <<" isolated_stock_windows="<<run.rax_live->stock_windows()<<" mode="<<o.rax_live<<" token_parity=yes\n";
+            <<" isolated_stock_windows="<<run.rax_live->stock_windows()<<" mode="<<o.rax_live
+            <<" count_scope="<<(o.rax_live==4?"host_submissions_includes_warmup_excludes_graph_replay":"projection_dispatches")<<" token_parity=yes\n";
         auto median=[](std::vector<double> v){std::sort(v.begin(),v.end());const auto n=v.size();return (v[(n-1)/2]+v[n/2])*0.5;};
         const auto d=median(decode),w=median(wall);
         std::cerr<<"rct_exec_speed_test=yes token_parity=yes context_reused=yes decode_tps="<<d
