@@ -268,7 +268,7 @@ int main(int argc,char** argv){
         // Optional native predictor controller: keep projected embedding
         // tables in this process, execute a complete acoustic frame per IPC.
         // Sampling uses a deterministic score-descending top-k ordering.
-        std::vector<float> predictor_tables;
+        std::vector<float> predictor_tables;uint64_t frame_graph_calls=0;
         auto pick=[&](double uniform,double temp){
             require(std::isfinite(uniform)&&uniform>=0&&uniform<1&&std::isfinite(temp)&&temp>=0&&temp<=10,"predictor sampling input");
             std::vector<uint32_t> ids(vocab);std::iota(ids.begin(),ids.end(),0u);
@@ -321,7 +321,8 @@ int main(int argc,char** argv){
                     std::array<uint32_t,15> result{};
                     for(size_t g=0;g<heads;++g){float v=codes[g+1];require(std::isfinite(v)&&v>=0&&v<vocab&&std::floor(v)==v,"frame graph invalid token");result[g]=uint32_t(v);}
                     position=heads+1;prefix=0;
-                    std::cerr<<"qwen_frame_graph_complete=yes codes=15 graph_launches=1 ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+                    ++frame_graph_calls;
+                    if(frame_graph_calls<=3||frame_graph_calls%64==0)std::cerr<<"qwen_frame_graph_complete=yes codes=15 graph_launches=1 call="<<frame_graph_calls<<" ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
                     std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(result.data()),sizeof(result)).flush();continue;
                 }
                 position=0;prefix=0;step(value,0,false);
