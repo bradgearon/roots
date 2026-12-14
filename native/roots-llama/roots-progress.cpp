@@ -126,7 +126,7 @@ int run(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i)args.push_back(argv[i]);args.push_back(nullptr);
     HANDLE console=GetStdHandle(STD_OUTPUT_HANDLE);DWORD mode=0;
     bool interactive=GetConsoleMode(console,&mode)!=0;
-    bool compile=argc>=3&&(std::wstring(argv[2])==L"compile"||std::wstring(argv[2])==L"prepare"||std::wstring(argv[2])==L"optimize");
+    bool compile=argc>=3&&(std::wstring(argv[2])==L"compile"||std::wstring(argv[2])==L"prepare"||std::wstring(argv[2])==L"optimize"||std::wstring(argv[2])==L"requalify");
     for(int i=2;i<argc;++i)if(std::wstring(argv[i])==L"--help"||std::wstring(argv[i])==L"-h")compile=false;
     if(!interactive||!compile||GetEnvironmentVariableW(L"ROOTS_NO_PROGRESS",nullptr,0)){
         auto code=_wspawnvp(_P_WAIT,L"python",args.data());return code==-1?1:static_cast<int>(code);
