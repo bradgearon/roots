@@ -105,21 +105,37 @@ public:
     using completion_observer=bool (*)(void*,const unsigned char*,size_t) noexcept;
     // Once a completion is observed it may already have a DMA consumer.
     // A failed observed batch must abort, never replay published RAM.
-    void read_at(bytes offset,void* destination,size_t count,completion_observer observer=nullptr,void* user=nullptr){
+    // Optional immutable logical block mask. A nonzero entry means that
+    // the caller has supplied that block separately; this reader must not
+    // touch it or report completion for it. Queue all remaining ranges by
+    // shard as one batch, preserving multi-disk parallelism.
+    void read_at(bytes offset,void* destination,size_t count,completion_observer observer=nullptr,void* user=nullptr,
+                 const unsigned char* skip_mask=nullptr,bytes mask_block=0,size_t mask_size=0){
         check_range(map_.size,offset,count);
         if(!count)return;
         if(!destination)throw std::invalid_argument("RootsMap destination");
+        if(skip_mask&&(!mask_block||mask_size!=(map_.size-1)/mask_block+1))throw std::invalid_argument("RootsMap skip mask geometry");
+        if(!skip_mask&&(mask_block||mask_size))throw std::invalid_argument("RootsMap missing skip mask");
         std::lock_guard<std::mutex> lock(mutex_);
         const auto read_start=std::chrono::steady_clock::now();
         auto* out=static_cast<unsigned char*>(destination);
         struct part {bytes physical;size_t n;unsigned char* dest;};
         std::vector<std::vector<part>> lanes(parallel_?files_.size():0);
-        bytes at=offset,left=count;
+        bytes at=offset,left=count,live_count=0;
         while(left){
             const auto& r=map_.regions.at(host_size(at/map_.stripe));
             if(at<r.logical||at-r.logical>=r.length)throw std::logic_error("RootsMap lookup");
             const auto rel=at-r.logical;
-            const auto n=std::min(left,r.length-rel);
+            auto n=std::min(left,r.length-rel);
+            if(skip_mask){
+                const bool skip=skip_mask[host_size(at/mask_block)]!=0;
+                bytes run=std::min(n,mask_block-at%mask_block);
+                while(run<n&&(skip_mask[host_size((at+run)/mask_block)]!=0)==skip)
+                    run+=std::min(n-run,mask_block);
+                n=run;
+                if(skip){at+=n;out+=host_size(n);left-=n;continue;}
+            }
+            live_count+=n;
             if(parallel_)lanes[r.lane].push_back({r.physical+rel,host_size(n),out});
             else{
                 if(files_[r.lane]->read(r.physical+rel,out,host_size(n)))raw_bytes_+=n;
@@ -199,7 +215,7 @@ public:
             }else for(size_t i=0;i<lanes.size();++i)if(!lanes[i].empty())raw+=read_lane(i);
             for(const auto& st:measured){queue_requests_+=st.requests;queue_fallback_bytes_+=st.fallback;queue_pending_=std::max(queue_pending_,st.pending);}
             raw_bytes_+=raw;
-            read_bytes_=count>UINT64_MAX-read_bytes_?UINT64_MAX:read_bytes_+count;
+            read_bytes_=live_count>UINT64_MAX-read_bytes_?UINT64_MAX:read_bytes_+live_count;
         }
         read_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-read_start).count();
     }
