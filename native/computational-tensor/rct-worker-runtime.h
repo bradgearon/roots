@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdlib>
+#include <string_view>
 // Dense RCT adapter: reuse the existing graph pager, owner residency
 // policy and immutable DMA publication. No raw-model substitution.
 #include "../roots-llama/live-paged-weights.h"
@@ -78,7 +80,12 @@ struct RctWorkerHooks {
 };
 inline void worker_decode(Whole& native,DensePager& page,llama_context* ctx,std::vector<Token>& batch,RaxLive* rax=nullptr){
     DensePager::scope scope(&page);
-    if(rax)page.set_rct_direct([rax](auto buft,const auto* node){return rax->mapped_eligible(buft,node);});
+    // A/B the mapped-host bypass against staged, GPU-resident packed weights.
+    // RAX backend interception remains enabled: only the pager bypass changes.
+    // Keep the established route by default until the staged route is measured.
+    const auto* mapped_direct=std::getenv("ROOTS_RCT_MAPPED_DIRECT");
+    if(rax&&(!mapped_direct||std::string_view(mapped_direct)!="0"))
+        page.set_rct_direct([rax](auto buft,const auto* node){return rax->mapped_eligible(buft,node);});
     struct ClearDirect{DensePager& p;~ClearDirect(){p.set_rct_direct({});}} clear{page};
     RctWorkerHooks mux(native,page,rax);
     struct Restore{Whole& n;roots_live_graph_hook old;~Restore(){n.hook=old;}} restore{native,native.hook};
