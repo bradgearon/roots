@@ -47,6 +47,30 @@ Separate the independent axes:
   prevents automatically switching for tiny timing differences. An unsuccessful
   candidate is recorded, not silently selected.
 
+## Short CLI (Windows)
+
+Use the repository's roots.cmd (or add its directory to PATH). The verbs
+are adapters to the same model planner, not model-specific launchers.
+
+    roots treemap MODEL.gguf
+    roots compile MODEL.gguf --cache CACHE
+    roots optimize MODEL.gguf --cache CACHE
+    roots run --plan CACHE/.../model.plan.json
+
+Treemap prefers an existing MODEL.gguf.tuned.rootsmap that passes geometry
+and deterministic sample checks. If absent, it discovers another matching
+map or creates an array with the native writer. Explicit --map overrides
+discovery. Explicit --cache-channel DIRECTORY WEIGHT pairs configure new
+arrays; compile also uses them for packed placement when the volume roots
+match the source array. Existing arrays are not rewritten by treemap.
+
+Compile selects RCT conversion, which attempts compact/packed placement
+after conversion and quality admission. The existing mapped RCT route
+remains a fallback if packing or streaming fails. Optimize defaults to
+preserving the GGUF representation. Neither verb bypasses native admission.
+Set ROOTS_MODEL_CACHE to configure a shared default cache location.
+Treemap is independent of RCT's quantization and GPU admission limitations.
+
 ## Preparation and replay
 
 From the pinned native build, build roots-llama, roots-rct and rct-whole-probe.
