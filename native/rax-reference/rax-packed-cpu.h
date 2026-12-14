@@ -1,5 +1,6 @@
 #pragma once
 #include "rax-reference.hpp"
+#include "rax-plan.h"
 #include "fixture-source.h"
 #include "../memory-fabric/row-workers.h"
 #include <cmath>
@@ -73,26 +74,29 @@ inline void rax_packed_project(std::span<const uint8_t> raw,unsigned rows,unsign
     ++ws.calls;
 }
 class RaxPackedMatrix {
-    unsigned rows_,cols_;
+    runtime::Plan plan_{};
     bool q4k_;
     std::vector<uint8_t> raw_;
     RaxPackedWorkspace workspace_;
     RowWorkers workers_;
 public:
     RaxPackedMatrix(const fs::path& path,uint64_t offset,unsigned rows,unsigned cols,bool q4k,unsigned threads):
-        rows_(rows),cols_(cols),q4k_(q4k),workers_(std::min(threads,16u)){
-        unsigned block=q4k?256:32,stride=q4k?144:18;
-        need(rows&&rows<=65536&&cols>=block&&cols<=65536&&cols%block==0,"RAX packed geometry");
-        const uint64_t n=uint64_t(rows)*(cols/block)*stride;
+        q4k_(q4k),workers_(std::min(threads,16u)){
+        // Use the exact current runner's geometry contract. The CPU int8
+        // arithmetic takes explicit signed codes; it does not claim CUDA
+        // fp32/digit8 workspace compatibility.
+        need(runtime::prepare_plan(plan_,q4k?12:2,rows,cols,1,runtime::Route::fp32),"RAX packed geometry");
+        const uint64_t n=plan_.weight_bytes;
         need(n<=256ull*1024*1024,"RAX packed matrix budget");
         // Same current native fixture source: exact range and extent checks.
         rax::fixture::Source source(path,fs::file_size(path));
         raw_.resize(size_t(n));source.read(offset,raw_.data(),n);
     }
-    unsigned rows()const{return rows_;}unsigned cols()const{return cols_;}
+    unsigned rows()const{return plan_.rows;}unsigned cols()const{return plan_.cols;}
+    const runtime::Plan& plan()const{return plan_;}
     std::vector<double> project(const std::vector<int8_t>& x){
-        std::vector<double> y(rows_);
-        rax_packed_project(raw_,rows_,cols_,q4k_,x,y,workspace_,workers_);
+        std::vector<double> y(plan_.rows);
+        rax_packed_project(raw_,plan_.rows,plan_.cols,q4k_,x,y,workspace_,workers_);
         return y;
     }
     static const char* kernel()noexcept{
