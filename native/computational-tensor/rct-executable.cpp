@@ -460,9 +460,12 @@ class VerifiedAhead {
                         auto* dst=p+std::size_t(rel);const auto n=std::size_t(end-rel);
                         if(zero){std::memset(dst,0,n);w->synthetic_bytes+=n;
                             if(progress)require(progress->complete(dst,n),"compact synthetic completion rejected");}
-                        else reader.read_at(at+rel,dst,n,progress?Progress::callback:nullptr,progress.get());
                         rel=end;
                     }
+                    // Submit the live runs together rather than serializing
+                    // each gap and losing the three-disk window geometry.
+                    reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get(),
+                        zero_blocks_.data(),block_,zero_blocks_.size());
                 }
                 w->data=p;
             }else w->data=base_.data+std::size_t(at);
@@ -861,6 +864,8 @@ struct Package{
     std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
     explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false,StartupOptions requested={}):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"),startup(resolve_startup(dir,std::move(requested),legacy_load)){
         auto start=Clock::now();
+        require(!fs::exists(dir/"compact.zero-blocks")||startup.compact_zero_blocks,
+            "compact package requires --compact-zero-blocks 1");
         std::ifstream f(dir/"package.rct",std::ios::binary);
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
         require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
@@ -946,7 +951,8 @@ struct Package{
             <<" total_integrity_bytes="<<file_bytes+archive_bytes
             <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?measured_verify_bytes/verify_ms/1e6:0)
             <<" strategy="<<(ahead?"preemptive_block_sha256":verified_base?"mapped_block_sha256":"whole_file_sha256")
-            <<" complete_base_verification="<<(ahead?"pending":"yes")<<" physical_io_measured=no\n";
+            <<" complete_base_verification="<<(ahead?"pending":"yes")
+            <<" integrity_scope="<<(startup.compact_zero_blocks?"logical_compact":"full_base")<<" physical_io_measured=no\n";
         list=adapt(std::move(list),base,ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):UINT64_MAX);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
         require(omitted>archive_bytes,"package must save active weight bytes");
         std::cerr<<(ahead?"rct_exec_package_prepared=yes matrices=":"rct_exec_package_verified=yes matrices=")<<list.size()<<" mode="<<mode
