@@ -1,4 +1,4 @@
-#include "packed-executor.h"
+#include "rax-packed.h"
 #include "sha256.h"
 #include <random>
 #include <iostream>
@@ -36,6 +36,27 @@ static void reference_check(){
         }
     }
     require(scratch.calls==6&&scratch.scratch_bytes()>0,"packed scratch reuse");
+    RaxPackedWorkspace rax_ws;
+    for(bool q4k:{false,true}){
+        const unsigned rows=193,cols=512,block=q4k?256:32,stride=q4k?144:18,blocks=cols/block;
+        std::vector<uint8_t> raw(size_t(rows)*blocks*stride);
+        for(auto& b:raw)b=uint8_t(rng());
+        for(unsigned i=0;i<rows*blocks;++i){
+            raw[i*stride]=0;raw[i*stride+1]=0x38; // exactly 0.5
+            if(q4k){raw[i*stride+2]=0;raw[i*stride+3]=0x34;} // exactly 0.25
+        }
+        std::vector<int8_t> x(cols);for(auto& a:x)a=int8_t(int(rng()%256)-128);
+        std::vector<double> y(rows),expected(rows);
+        if(q4k)expected=rax::q4_execute(raw,rows,blocks,x,true);
+        else for(unsigned r=0;r<rows;++r)for(unsigned k=0;k<blocks;++k){
+            auto* p=raw.data()+(r*blocks+k)*18+2;int dot=0;
+            for(unsigned j=0;j<32;++j)dot+=(int((p[j%16]>>(j/16*4))&15)-8)*int(x[k*32+j]);
+            expected[r]+=0.5*dot;
+        }
+        rax_packed_project(raw,rows,cols,q4k,x,y,rax_ws,workers);
+        require(y==expected,"RAX native packed arithmetic parity");
+    }
+    std::cout<<"rax_q4k_q4_0_parity=yes kernel="<<RaxPackedMatrix::kernel()<<"\n";
     std::cout<<"rct_packed_parallel_parity=yes sha256_known_answer=yes scratch_bytes="<<scratch.scratch_bytes()<<"\n";
 }
 int main(int argc,char** argv)try{
