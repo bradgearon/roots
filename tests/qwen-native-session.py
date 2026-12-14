@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import concurrent.futures
 import hashlib
+import json
 import importlib.util
 import os
 import pathlib
@@ -25,6 +26,8 @@ import regex
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("ranges",ROOT/"native/memory-fabric/audio-model-ranges.py")
 ranges=importlib.util.module_from_spec(spec);spec.loader.exec_module(ranges)
+spec=importlib.util.spec_from_file_location("audio_identity",ROOT/"tests/audio-cache-identity.py")
+audio_identity=importlib.util.module_from_spec(spec);spec.loader.exec_module(audio_identity)
 
 class Model:
     def __init__(self,path):
@@ -329,12 +332,15 @@ class Acoustic:
 
 
 class CodecProcess:
-    def __init__(self,command,magic,input_count,output_count,log,defer=False,storage_workers=None):
+    def __init__(self,command,magic,input_count,output_count,log,defer=False,storage_workers=None,dac_profile=None):
         self.input_count=input_count;self.output_count=output_count
         self.log=log.open("wb")
         self.magic=magic;self.deferred=defer;self.name=log.stem;self.started=time.perf_counter()
         try:
-            self.proc=subprocess.Popen([str(x) for x in command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=child_env(defer,storage_workers))
+            env=child_env(defer,storage_workers)
+            env.pop("ROOTS_AUDIO_DAC_PROFILE",None)
+            if dac_profile is not None: env["ROOTS_AUDIO_DAC_PROFILE"]=str(dac_profile.resolve())
+            self.proc=subprocess.Popen([str(x) for x in command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=env)
         except BaseException:
             self.log.close();raise
         if not defer:
@@ -358,15 +364,16 @@ def file_digest(path):
         for chunk in iter(lambda:stream.read(8*1024*1024),b""): h.update(chunk)
     return h.hexdigest()
 
-def cached_codec_plans(codec,work,frames):
+def cached_codec_plans(codec,work,frames,fingerprints=None):
     import json
     import concurrent.futures
     # Only deterministic model data and synthetic validation activations are
     # cached here. No reference recording, voice embedding, or request text.
     inputs=[codec,ROOT/"tests/prepare-qwen-native-stack.py",
             ROOT/"tests/prepare-qwen-native-dac.py",ROOT/"native/memory-fabric/audio-model-ranges.py"]
+    digest=fingerprints.digest if fingerprints is not None else file_digest
     identity={"version":1,"frames":frames,"numpy":np.__version__,
-              "sha256":[file_digest(p) for p in inputs]}
+              "sha256":fingerprints.many(inputs) if fingerprints is not None else [digest(p) for p in inputs]}
     key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
     folder=work/"codec-cache"/key
     folder.mkdir(parents=True,exist_ok=True)
@@ -374,7 +381,7 @@ def cached_codec_plans(codec,work,frames):
         target=folder/(name+".bin");manifest=folder/(name+".json")
         try:
             saved=json.loads(manifest.read_text(encoding="utf-8"))
-            if saved=={"size":target.stat().st_size,"sha256":file_digest(target)}:
+            if saved=={"size":target.stat().st_size,"sha256":digest(target)}:
                 print("qwen_tts_plan_cache_hit="+name,flush=True)
                 return target
         except (OSError,ValueError,KeyError): pass
@@ -389,7 +396,7 @@ def cached_codec_plans(codec,work,frames):
             if result.returncode:
                 print(f"qwen_tts_plan_failed={name} exit={result.returncode}",flush=True)
                 result.check_returncode()
-            saved={"size":output.stat().st_size,"sha256":file_digest(output)}
+            saved={"size":output.stat().st_size,"sha256":digest(output)}
             if not saved["size"]: raise RuntimeError("empty codec plan")
             sidecar=tmp/"identity.json";sidecar.write_text(json.dumps(saved),encoding="utf-8")
             os.replace(output,target);os.replace(sidecar,manifest)
@@ -403,7 +410,7 @@ def cached_codec_plans(codec,work,frames):
         return a.result(),b.result()
 
 class TTS:
-    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False,parallel_startup=True):
+    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False,parallel_startup=True,fingerprints=None,recalibrate_dac=False):
         self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
         try:
             total_workers=int(os.environ.get("ROOTS_AUDIO_STORAGE_THREADS") or 4)
@@ -417,7 +424,7 @@ class TTS:
                     native_predictor=native_predictor,defer=parallel_startup,storage_workers=workers))
             def start_plans():
                 print("qwen_tts_startup_stage=codec_plans",flush=True)
-                return cached_codec_plans(codec,work,frames)
+                return cached_codec_plans(codec,work,frames,fingerprints)
             if parallel_startup:
                 # Preparation owns only its independent codec file and cache.
                 # Acoustic workers and host tokenizer load while it runs.
@@ -430,7 +437,12 @@ class TTS:
             print("qwen_tts_startup_stage=codec_graph",flush=True)
             self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log",parallel_startup,workers))
             print("qwen_tts_startup_stage=dac_graph",flush=True)
-            self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers))
+            dac_profile=None
+            if not recalibrate_dac:
+                digest=fingerprints.digest if fingerprints is not None else file_digest
+                key=hashlib.sha256((digest(dp)+digest(build/"roots-tensor-audio-cuda-check.exe")).encode()).hexdigest()
+                dac_profile=dp.parent/("dac-route-"+key+".txt")
+            self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers,dac_profile))
             if parallel_startup:
                 stages=(self.acoustic.talker,self.acoustic.pred,self.codec,self.dac)
                 for stage in stages: stage.await_loaded()
@@ -478,16 +490,15 @@ def write_wav(path,pcm):
         out.setnchannels(1);out.setsampwidth(2);out.setframerate(24000)
         out.writeframes(np.round(np.clip(pcm,-1,1)*32767).astype("<i2").tobytes())
 
-def cached_voice(a):
+def cached_voice(a,fingerprints=None):
     if a.voice:
         return np.fromfile(a.voice,dtype="<f4")
     # A content-addressed local cache. Include the checkpoint and the
     # native extractor build so model or implementation changes invalidate it.
-    h=hashlib.sha256(b"roots-qwen-speaker-v1")
-    for path in (a.model,a.reference,a.build/"roots-tensor-audio-cuda-check.exe",
-                 ROOT/"tests/prepare-qwen-native-speaker.py"):
-        with path.open("rb") as f:
-            for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+    paths=(a.model,a.reference,a.build/"roots-tensor-audio-cuda-check.exe",
+           ROOT/"tests/prepare-qwen-native-speaker.py")
+    hashes=fingerprints.many(paths) if fingerprints is not None else [file_digest(p) for p in paths]
+    h=hashlib.sha256(("roots-qwen-speaker-v2:"+":".join(hashes)).encode())
     cache=a.work/"voice-cache";cache.mkdir(exist_ok=True)
     target=cache/(h.hexdigest()+".f32")
     if target.is_file():
@@ -524,6 +535,8 @@ def main():
     p.add_argument("--output",type=pathlib.Path,required=True,help="private WAV output")
     p.add_argument("--repeat",type=int,default=2)
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
+    p.add_argument("--strict-cache",action="store_true",help="rehash trusted local cache inputs on every launch")
+    p.add_argument("--recalibrate-dac",action="store_true",help="benchmark both DAC routes without using saved calibration")
     p.add_argument("--serial-startup",action="store_true",help="disable overlapping model loading for comparison")
     p.add_argument("--native-predictor",action="store_true",help="one native top-k predictor request per frame; alternate deterministic sampling order")
     p.add_argument("--storage-threads",type=int,choices=range(1,9),default=None,help="parallel checkpoint read and DMA workers")
@@ -533,15 +546,24 @@ def main():
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
+    fingerprints=audio_identity.Fingerprints(a.work/"fingerprints",strict=a.strict_cache)
     if a.storage_threads is not None: os.environ["ROOTS_AUDIO_STORAGE_THREADS"]=str(a.storage_threads)
     if a.stripe_dir:
+        stripe_start=time.perf_counter()
         spec=importlib.util.spec_from_file_location("audio_storage",ROOT/"tests/prepare-audio-storage.py")
         storage=importlib.util.module_from_spec(spec);spec.loader.exec_module(storage)
         prepared=storage.prepare(a.build/"roots-striped-hello.exe",a.stripe_cache or a.work/"storage-cache",
-                                 [a.model,a.codec],a.stripe_dir)
+                                 [a.model,a.codec],a.stripe_dir,fingerprints=fingerprints)
         os.environ["ROOTS_AUDIO_ROOTSMAP_DIR"]=str(prepared)
-    model=Model(a.model);voice=cached_voice(a)
-    with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor,parallel_startup=not a.serial_startup) as engine:
+        print(f"qwen_startup_rootsmap_ms={(time.perf_counter()-stripe_start)*1000:.3f}",flush=True)
+    stage=time.perf_counter()
+    model=Model(a.model)
+    print(f"qwen_startup_metadata_ms={(time.perf_counter()-stage)*1000:.3f}",flush=True)
+    stage=time.perf_counter()
+    voice=cached_voice(a,fingerprints)
+    print(f"qwen_startup_voice_ms={(time.perf_counter()-stage)*1000:.3f}",flush=True)
+    with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor,parallel_startup=not a.serial_startup,
+             fingerprints=fingerprints,recalibrate_dac=a.recalibrate_dac) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         def request(text,number):
             pcm,stats=engine.synthesize(text,seed=42)
