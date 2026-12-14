@@ -65,7 +65,7 @@ def main():
          "-G", "Visual Studio 17 2022", "-A", "x64",
          f"-DPython3_EXECUTABLE={sys.executable}", "-DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON"])
     run([cmake, "--build", BUILD, "--config", "Release", "--target",
-         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "roots-qwen-native-recurrent", "--parallel", "12"])
+         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "roots-qwen-native-recurrent", "roots-audio-stripe-ingress-check", "--parallel", "12"])
     result = subprocess.run([ctest, "--test-dir", str(BUILD), "-C", "Release",
                              "-R", "memory-fabric-(tensor-audio|audio-model-ranges)",
                              "--no-tests=error", "--output-on-failure"],
@@ -93,6 +93,7 @@ def main():
     run([sys.executable, ROOT / "tests/native-audio-range-projections.py",
          "--exe",BUILD / "Release/roots-audio-range-projection-check.exe",
          "--whisper",whisper,"--talker",talker,"--codec",codec])
+    run([BUILD/"Release/roots-audio-stripe-ingress-check.exe",local])
     run([sys.executable,ROOT/"tests/qwen-native-recurrent-parity.py",
          "--exe",BUILD/"Release/roots-qwen-native-recurrent.exe","--model",talker])
     with tempfile.TemporaryDirectory(prefix="roots-qwen-stack-",dir=local) as temp:
