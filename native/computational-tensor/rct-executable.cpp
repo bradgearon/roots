@@ -906,7 +906,8 @@ struct Options{
     StartupOptions startup;
     unsigned threads=20,threads_batch=24;
     std::string prompt;
-    unsigned limit=128,ctx=512,seed=42;
+    unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
+    bool limit_explicit=false,ctx_explicit=false;
     float temperature=0;
     bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
 };
@@ -921,8 +922,8 @@ static Options options(int argc,char** argv){
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
         if(a=="--package")o.package=val();
         else if(a=="--prompt")o.prompt=val();
-        else if(a=="--tokens")o.limit=number(val(),1,2048);
-        else if(a=="--ctx")o.ctx=number(val(),512,8192);
+        else if(a=="--tokens"){o.limit=number(val(),1,2048);o.limit_explicit=true;}
+        else if(a=="--ctx"){o.ctx=number(val(),512,8192);o.ctx_explicit=true;}
         else if(a=="--seed")o.seed=number(val(),0,UINT32_MAX);
         else if(a=="--temperature"){
             std::string v=val();std::size_t n=0;o.temperature=std::stof(v,&n);
@@ -960,20 +961,28 @@ static Options options(int argc,char** argv){
         else if(a=="--threads")o.threads=number(val(),1,128);
         else if(a=="--threads-batch")o.threads_batch=number(val(),1,128);
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
+        else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
     require(!(o.smoke&&(!o.prompt.empty()||o.interactive||!o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
-    require(!(o.speed_test&&(o.smoke||o.interactive||!o.prompt.empty())),"conflicting speed test options");
+    require(!(o.speed_test&&(o.smoke||o.interactive||o.load_test)),"conflicting speed test options");
+    require(o.speed_repeat==1||o.speed_test,"speed repeat requires --speed-test");
     if(o.smoke){o.limit=64;o.temperature=0;o.ctx=512;o.speed=true;}
-    if(o.speed_test){o.prompt="Write a short C++ hello world.";o.limit=96;o.temperature=0;o.ctx=1024;}
+    if(o.speed_test){
+        if(o.prompt.empty())o.prompt="Write a short C++ hello world.";
+        if(!o.limit_explicit)o.limit=96;
+        if(!o.ctx_explicit)o.ctx=1024;
+        o.temperature=0;
+    }
     if(o.prompt.empty()&&!o.smoke)o.interactive=true;
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
-        <<"              [--speed] [--speed-test] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx.\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
@@ -1007,7 +1016,7 @@ struct Generator{
     std::vector<Token> last_tokens;
     std::string last_text;
     bool last_eog=false;
-    double last_tps=0,last_wall_tps=0;
+    double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg):p(pkg){
@@ -1045,9 +1054,14 @@ struct Generator{
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
         if(mapped)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
-        if(p.ahead){p.ahead->finish();p.ahead.reset();}
+        const auto finish_begin=Clock::now();
+        if(p.ahead)p.ahead->finish();
+        const auto finish_end=Clock::now();
+        p.ahead.reset();
+        const auto release_end=Clock::now();
         state.verified_read=nullptr;state.prepare_ranges=nullptr;state.verified_user=nullptr;state.upload_direct=nullptr;
         state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
+        const auto native_join_begin=Clock::now();
         if(native_work.valid()){
             auto prepared=native_work.get();
             const auto lo=std::max(prepared.begin,base_begin),hi=std::min(prepared.end,base_end);
@@ -1063,6 +1077,12 @@ struct Generator{
             std::cerr<<"rct_startup_archive_prepare=yes matrices="<<p.list.size()<<" complete_integrity=yes\n";
         }else native=std::make_unique<Whole>(p.list,p.weights);
         if(p.startup.audit_workers&&!native->parallel_audit)native->configure_audit(unsigned(p.startup.audit_workers),p.startup.audit_split!=0);
+        const auto native_join_end=Clock::now();
+        std::cerr<<"rct_startup_phases=yes base_open_ms="<<std::chrono::duration<double,std::milli>(base_end-base_begin).count()
+            <<" verification_drain_ms="<<std::chrono::duration<double,std::milli>(finish_end-finish_begin).count()
+            <<" staging_release_ms="<<std::chrono::duration<double,std::milli>(release_end-finish_end).count()
+            <<" mapping_release_ms="<<std::chrono::duration<double,std::milli>(native_join_begin-release_end).count()
+            <<" native_join_ms="<<std::chrono::duration<double,std::milli>(native_join_end-native_join_begin).count()<<"\n";
         auto after=free_gpu();
         std::uint64_t packed_bytes=0,native_scratch=0;
         for(const auto& entry:native->entries){
@@ -1169,6 +1189,7 @@ struct Generator{
         const double wall=ms(generation_start);
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
+        last_prefill_ms=prefill;last_ttft_ms=ttft_ms;
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -1227,7 +1248,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-first-hash-v12\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-phase-bench-v13\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
@@ -1274,13 +1295,29 @@ int main(int argc,char** argv)try{
     if(o.load_test)return 0;
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
-        // One warmup plus one timed identical request. Keep the normal
-        // EOG policy, all numerical checks, and compressed graph coverage.
+        // Warmup retains the native audit. Every timed request clears its KV
+        // state and checks the entire token sequence against the warmup.
         run.generate(o,o.prompt);auto reference=run.last_tokens;
-        run.generate(o,o.prompt);
-        require(run.last_decoded>=8&&reference==run.last_tokens,"speed host repeated token parity or insufficient decode coverage");
-        std::cerr<<"rct_exec_speed_test=yes token_parity=yes context_reused=yes decode_tps="<<run.last_tps
-            <<" generation_wall_tps="<<run.last_wall_tps<<" target_tps=160 target_met="<<(run.last_tps>=160?"yes":"no")<<"\n";
+        std::vector<double> decode,wall,prefill,ttft;
+        unsigned passed=0;
+        for(unsigned i=0;i<o.speed_repeat;++i){
+            run.generate(o,o.prompt);
+            require(run.last_decoded>=8&&reference==run.last_tokens,"speed host repeated token parity or insufficient decode coverage");
+            decode.push_back(run.last_tps);wall.push_back(run.last_wall_tps);
+            prefill.push_back(run.last_prefill_ms);ttft.push_back(run.last_ttft_ms);
+            if(run.last_tps>=160)++passed;
+            std::cerr<<"rct_exec_speed_sample=yes sample="<<i+1<<" total="<<o.speed_repeat
+                <<" decode_tps="<<run.last_tps<<" generation_wall_tps="<<run.last_wall_tps
+                <<" prefill_ms="<<run.last_prefill_ms<<" request_ttft_ms="<<run.last_ttft_ms<<" token_parity=yes\n";
+        }
+        auto median=[](std::vector<double> v){std::sort(v.begin(),v.end());const auto n=v.size();return (v[(n-1)/2]+v[n/2])*0.5;};
+        const auto d=median(decode),w=median(wall);
+        std::cerr<<"rct_exec_speed_test=yes token_parity=yes context_reused=yes decode_tps="<<d
+            <<" generation_wall_tps="<<w<<" target_tps=160 target_met="<<(d>=160?"yes":"no")
+            <<" samples="<<o.speed_repeat<<" target_samples="<<passed
+            <<" decode_min_tps="<<*std::min_element(decode.begin(),decode.end())
+            <<" decode_max_tps="<<*std::max_element(decode.begin(),decode.end())
+            <<" prefill_median_ms="<<median(prefill)<<" ttft_median_ms="<<median(ttft)<<"\n";
     }else if(o.interactive){
         std::cerr<<"Enter a prompt (independent generations); /quit exits.\n";
         std::string prompt;
