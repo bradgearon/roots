@@ -2,6 +2,7 @@
 #include "tensor-assembly.h"
 #include <algorithm>
 #include <string_view>
+#include <charconv>
 namespace roots::memory::compute::tensor {
 // The full program is bounded independently from individual kernel launches.
 enum class projection_policy { automatic, generic, tiled, tensor_fp16, tiled8, tiled16, tensor_shared, specialized_gemv };
@@ -31,6 +32,54 @@ inline bool rax_q8_eligible(q4_geometry s,dtype type,rax_projection_policy polic
     return policy!=rax_projection_policy::off&&type==dtype::q8_0&&s.m==1&&s.n&&s.n<=65536&&
            s.k&&s.k<=65536&&s.k%32==0&&uint64_t(s.n)*s.k<=budget;
 }
+// Exact shape overrides are explicit, not automatically promoted by a
+// synthetic benchmark. N x K denotes output rows by input columns.
+struct rax_shape_rule { uint32_t n,k; rax_projection_policy policy; };
+inline std::vector<rax_shape_rule> parse_rax_shape_rules(std::string_view input){
+    std::vector<rax_shape_rule> rules;
+    auto number=[](std::string_view s){
+        uint32_t n=0;auto r=std::from_chars(s.data(),s.data()+s.size(),n);
+        if(s.empty()||r.ec!=std::errc{}||r.ptr!=s.data()+s.size()||!n||n>65536)
+            throw std::invalid_argument("RAX shape dimension");
+        return n;
+    };
+    while(!input.empty()){
+        auto end=input.find(',');auto item=input.substr(0,end);
+        auto x=item.find('x'),eq=item.find('=');
+        if(x==std::string_view::npos||eq==std::string_view::npos||x>=eq||rules.size()>=256)
+            throw std::invalid_argument("RAX rule expects NxK=route");
+        rax_shape_rule rule{number(item.substr(0,x)),number(item.substr(x+1,eq-x-1)),parse_rax_projection(item.substr(eq+1))};
+        if(rule.k%32)throw std::invalid_argument("RAX Q8 input columns must be block aligned");
+        for(auto r:rules)if(r.n==rule.n&&r.k==rule.k)throw std::invalid_argument("duplicate RAX shape rule");
+        rules.push_back(rule);
+        if(end==std::string_view::npos)break;
+        input.remove_prefix(end+1);
+        if(input.empty())throw std::invalid_argument("trailing RAX rule delimiter");
+    }
+    return rules;
+}
+inline rax_projection_policy select_rax_projection(q4_geometry s,dtype type,rax_projection_policy fallback,
+        const std::vector<rax_shape_rule>& rules){
+    if(type!=dtype::q8_0||s.m!=1)return rax_projection_policy::off;
+    for(auto r:rules)if(r.n==s.n&&r.k==s.k)return r.policy;
+    return fallback;
+}
+inline bool rax_reusable_activation(rax_projection_policy p){
+    return p==rax_projection_policy::digit8||p==rax_projection_policy::digit8_residual||
+           p==rax_projection_policy::q8_1_compat||p==rax_projection_policy::q8_1_ordered;
+}
+// Output dimensions may differ; every candidate must commute with EVERY
+// earlier group member. The input view and its contents remain unchanged.
+inline bool rax_group_compatible(const program& p,const instruction& a,const instruction& b){
+    if(!quantized_matmul(a.code)||!quantized_matmul(b.code)||
+       reg(p,a.b).type!=dtype::q8_0||reg(p,b.b).type!=dtype::q8_0||
+       !same_view(reg(p,a.a),reg(p,b.a)))return false;
+    const auto x=quant_geometry(p,a),y=quant_geometry(p,b);
+    if(x.m!=1||y.m!=1||x.k!=y.k)return false;
+    for(auto u:accesses(p,a))for(auto v:accesses(p,b))
+        if((u.mode!=access::read||v.mode!=access::read)&&overlaps(u.address,v.address))return false;
+    return true;
+}
 struct execution_options {
     projection_policy projection=projection_policy::automatic;
     uint64_t launch_mac_budget=max_work;
@@ -50,6 +99,8 @@ struct execution_options {
     bool group_contiguous_q8=false; // opt-in symbolic grouping before JIT/graph compilation
     bool audio_f32_tiles=false;
     rax_projection_policy rax_projection=rax_projection_policy::off;
+    std::vector<rax_shape_rule> rax_shape_rules;
+    unsigned rax_group_limit=8;
 
     size_t graph_cache_limit=16;
 };

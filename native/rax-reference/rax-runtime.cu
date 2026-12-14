@@ -487,9 +487,11 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
         auto* lo=p.route==Route::digit8_residual?reinterpret_cast<std::uint32_t*>(scratch+p.low_offset):nullptr;
         auto* scales=reinterpret_cast<float*>(scratch+p.scale_offset);
         unsigned tiles=(p.cols+127)/128;
-        if(p.route==Route::digit8_residual)prepare_digits<S::gw,true><<<tiles,128,0,stream>>>(x,p.cols,hi,lo,scales);
-        else prepare_digits<S::gw,false><<<tiles,128,0,stream>>>(x,p.cols,hi,lo,scales);
-        auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+        if(!reuse){
+            if(p.route==Route::digit8_residual)prepare_digits<S::gw,true><<<tiles,128,0,stream>>>(x,p.cols,hi,lo,scales);
+            else prepare_digits<S::gw,false><<<tiles,128,0,stream>>>(x,p.cols,hi,lo,scales);
+            auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+        }
         if(p.route==Route::digit8_residual)projection<T,2><<<grid,threads,0,stream>>>(w,x,hi,lo,scales,y,p.rows,blocks);
         else projection<T,1><<<grid,threads,0,stream>>>(w,x,hi,nullptr,scales,y,p.rows,blocks);
     }
@@ -509,7 +511,7 @@ bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
 static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse) noexcept {
-    if(reuse&&!shared_policy(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::q8_1_ordered)))return cudaErrorInvalidValue;
+    if(reuse&&!shared_policy(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::q8_1_ordered||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
     Plan canonical;
     if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
        weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)

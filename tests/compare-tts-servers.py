@@ -4,7 +4,6 @@ No reference audio, generated audio or raw engine logs are uploaded.
 import argparse
 import array
 import base64
-import hashlib
 import http.client
 import io
 import json
@@ -59,9 +58,10 @@ def pcm_bytes(raw,fmt):
     if not raw or len(raw)%2 or raw.startswith(b"RIFF"): raise RuntimeError("invalid PCM")
     return raw
 
-def pcm_result(raw,fmt):
-    raw=pcm_bytes(raw,fmt)
-    return len(raw)/48000,hashlib.sha256(raw).hexdigest()
+def exact_reference(result,baseline):
+    checks=result["reference_parity"]
+    return (all(baseline["repeat_pcm_exact"].values()) and all(result["repeat_pcm_exact"].values())
+            and bool(checks) and all(x["same_length"] and x["max_lsb"]==0 for x in checks))
 
 def playback_metrics(arrivals):
     # Estimate continuous 24 kHz mono PCM16 playback, starting at the
@@ -99,8 +99,9 @@ def compare_one(a,kind,exe,work):
              ROOTS_AUDIO_WARP_REDUCTION="1" if kind=="roots-warp" else "0",
              ROOTS_AUDIO_COMBINED_TALKER="1" if kind=="roots-shared-combined" else "0",
              ROOTS_AUDIO_PROFILE_FRAMES="1" if a.profile_predictor else "0",
-             ROOTS_AUDIO_RAX=kind.removeprefix("roots-shared-rax-") if kind.startswith("roots-shared-rax-") else "off",
-             ROOTS_AUDIO_RAX_WORKER=a.rax_worker)
+             ROOTS_AUDIO_RAX=kind.removeprefix("roots-shared-rax-") if kind.startswith("roots-shared-rax-") and not kind.endswith("-mixed") else "off",
+             ROOTS_AUDIO_RAX_RULES=a.rax_rules if kind=="roots-shared-rax-mixed" else "",
+             ROOTS_AUDIO_RAX_GROUP_LIMIT=str(a.rax_group_limit),ROOTS_AUDIO_RAX_WORKER=a.rax_worker)
     talker=a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf"
     codec=a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf"
     if native:
@@ -120,7 +121,7 @@ def compare_one(a,kind,exe,work):
         cmd=[str(exe),"--model",str(talker),"--codec",str(codec),"--alias","compare-tts",
              "--host","127.0.0.1","--port",str(port),"--lang","english"]
     log_path=work/"server.log"
-    rows=[]; first_pcm={}; parity=[]
+    rows=[]; first_pcm={}; parity=[]; repeat_exact={'pcm':True,'wav':True}
     with log_path.open("wb") as log:
         start=time.perf_counter()
         proc=subprocess.Popen(cmd,env=env,cwd=str(exe.parent),stdout=log,stderr=subprocess.STDOUT)
@@ -138,7 +139,7 @@ def compare_one(a,kind,exe,work):
                     {"name":"elusiaa","wav_b64":base64.b64encode(a.reference.read_bytes()).decode()})
             payload={"model":"compare-tts","voice":"elusiaa","input":a.text,"language":"english","seed":42}
             warm,_,warm_ms=request(port,"POST","/v1/audio/speech",{**payload,"response_format":"wav"})
-            pcm_result(warm,"wav")
+            pcm_bytes(warm,"wav")
             print(json.dumps({"backend":kind,"startup_ms":startup,"voice_registration_ms":voice_ms,
                               "warmup_ms":warm_ms}),flush=True)
             for i in range(a.repeat):
@@ -146,15 +147,17 @@ def compare_one(a,kind,exe,work):
                     arrivals=[] if fmt=="pcm" else None
                     raw,first,elapsed=request(port,"POST","/v1/audio/speech",{**payload,"response_format":fmt},arrivals)
                     samples=pcm_bytes(raw,fmt)
-                    seconds,digest=len(samples)/48000,hashlib.sha256(samples).hexdigest()
+                    seconds=len(samples)/48000
                     first_pcm.setdefault(fmt,samples)
+                    same_samples=samples==first_pcm[fmt]
+                    repeat_exact[fmt]=repeat_exact[fmt] and same_samples
                     if native and kind!='roots' and fmt in a.reference_pcm:
                         check=pcm_difference(a.reference_pcm[fmt],samples)
                         parity.append({"format":fmt,"index":i+1,**check})
                         print(json.dumps({"backend":kind,"reference_parity":check,"format":fmt,"index":i+1}),flush=True)
                     row={"backend":kind,"index":i+1,"format":fmt,"first_byte_ms":first,
                          "elapsed_ms":elapsed,"audio_seconds":seconds,"rtf":elapsed/1000/seconds,
-                         "pcm_sha256":digest}
+                         "repeat_pcm_exact":same_samples}
                     if arrivals is not None: row.update(playback_metrics(arrivals))
                     rows.append(row);print(json.dumps(row),flush=True)
         finally:
@@ -211,13 +214,26 @@ def compare_one(a,kind,exe,work):
             fields=lambda line:{key:int(value) for key,value in re.findall(r"(\w+)=(\d+)",line)}
             rax_execution[name]={"replay_markers":len(replay),"max_projections":max((fields(line).get("projections",0) for line in replay),default=0),
                 "max_prepared_reuses":max((fields(line).get("reused",0) for line in replay),default=0),
+                "max_group":max((fields(line).get("max_group",0) for line in replay),default=0),
+                "max_groups":max((fields(line).get("groups",0) for line in replay),default=0),
+                "shapes":[line for line in source.splitlines() if line.startswith("qwen_rax_shape=yes")],
                 "frame_projections":max((fields(line).get("rax_projections",0) for line in frames),default=0),
                 "frame_prepared_reuses":max((fields(line).get("rax_prepared_reuses",0) for line in frames),default=0)}
     if kind.startswith("roots-shared-rax-"):
-        if a.rax_worker in ("all","predictor") and not rax_execution["code_pred"]["frame_projections"]:
-            raise RuntimeError("RAX not verified inside the actual predictor frame graph")
-        if a.rax_worker in ("all","talker") and not rax_execution["talker"]["max_projections"]:
-            raise RuntimeError("RAX not verified inside the talker graphs")
+        if kind.endswith("-mixed"):
+            # A shape may occur in only one worker. Do not demand packed
+            # execution in the other worker when no rule selected it.
+            selected={name:any(not line.endswith("policy=off") for line in info["shapes"])
+                      for name,info in rax_execution.items()}
+            if not any(selected.values()): raise RuntimeError("mixed RAX rules matched no compiled shapes")
+            for name,active in selected.items():
+                if active and not rax_execution[name]["max_projections"]:
+                    raise RuntimeError(f"mixed RAX selected but not executed in {name}")
+        else:
+            if a.rax_worker in ("all","predictor") and not rax_execution["code_pred"]["frame_projections"]:
+                raise RuntimeError("RAX not verified inside the actual predictor frame graph")
+            if a.rax_worker in ("all","talker") and not rax_execution["talker"]["max_projections"]:
+                raise RuntimeError("RAX not verified inside the talker graphs")
         print(json.dumps({"backend":kind,"rax_execution_verified":True,"rax_execution":rax_execution}),flush=True)
     warp_counts=[]
     if native:
@@ -255,7 +271,7 @@ def compare_one(a,kind,exe,work):
             "combined_talker_verified":combined_verified if native else None,
             "rax_execution":rax_execution if native else None,
             "predictor_frame_mean_ms":({k:statistics.mean(x[k] for x in predictor_profile) for k in predictor_profile[0]} if predictor_profile else None),
-            "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
+            "repeat_pcm_exact":repeat_exact}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -273,7 +289,9 @@ def main():
     p.add_argument("--only-shared",action="store_true",help="run only the shared route; no live baseline comparison")
     p.add_argument("--shared-pcm",action="store_true",help="use RQA2 shared PCM publication with updated standard server")
     p.add_argument("--compare-combined",action="store_true",help="with --only-shared, A/B test one talker graph instead of separate trunk and head")
-    p.add_argument("--compare-rax",nargs="+",choices=("fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered"),help="with --only-shared, compare actual RAX projection routes")
+    p.add_argument("--compare-rax",nargs="+",choices=("fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered","mixed"),help="with --only-shared, compare actual RAX projection routes")
+    p.add_argument("--rax-rules",default="",help="mixed route only: comma-separated NxK=route overrides; other shapes stay native")
+    p.add_argument("--rax-group-limit",type=int,default=8,help="maximum compatible projections sharing one activation preparation (1..16)")
     p.add_argument("--rax-worker",choices=("all","predictor","talker"),default="all",help="isolate RAX to the named recurrent worker")
     p.add_argument("--require-idle-gpu",action="store_true",help=argparse.SUPPRESS) # legacy flag, intentionally ignored
     p.add_argument("--profile-predictor",action="store_true",help="measure native frame upload, graph, GPU and readback timing")
@@ -287,6 +305,8 @@ def main():
     if (a.compare_combined or a.compare_rax) and not a.only_shared: p.error("combined and RAX comparisons require --only-shared")
     if a.compare_rax and a.compare_combined: p.error("isolate RAX from the combined talker experiment")
     if a.compare_rax: a.compare_rax=list(dict.fromkeys(a.compare_rax))
+    if not 1<=a.rax_group_limit<=16: p.error("RAX group limit 1..16")
+    if bool(a.rax_rules)!=bool(a.compare_rax and "mixed" in a.compare_rax): p.error("--rax-rules and mixed comparison must be used together")
     if a.only_shared and (a.compare_shared or a.compare_warp or a.compare_overlap): p.error("--only-shared is exclusive with comparison flags")
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
@@ -313,15 +333,15 @@ def main():
         (a.work/kind/"summary.json").write_text(json.dumps(result[kind],indent=2),encoding="utf-8")
         print("BACKEND_SUMMARY "+json.dumps({"backend":kind,**result[kind]}),flush=True)
     if a.compare_overlap:
-        result["overlap_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-overlap"]["pcm_hashes"])
+        result["overlap_pcm_parity"]=exact_reference(result["roots-overlap"],result["roots"])
     if a.compare_warp:
-        result["warp_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-warp"]["pcm_hashes"])
+        result["warp_pcm_parity"]=exact_reference(result["roots-warp"],result["roots"])
     if a.compare_shared:
-        result["shared_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-shared"]["pcm_hashes"])
+        result["shared_pcm_parity"]=exact_reference(result["roots-shared"],result["roots"])
         checks=result["roots-shared"]["reference_parity"]
         result["shared_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
     if a.compare_combined:
-        result["combined_pcm_parity"]=(result["roots-shared"]["pcm_hashes"]==result["roots-shared-combined"]["pcm_hashes"])
+        result["combined_pcm_parity"]=exact_reference(result["roots-shared-combined"],result["roots-shared"])
         checks=result["roots-shared-combined"]["reference_parity"]
         result["combined_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
     if a.compare_rax:
@@ -332,9 +352,10 @@ def main():
             if "error" in item:
                 qualification.append({"route":route,"qualified":False,"error":item["error"]});continue
             checks=item["reference_parity"]
-            exact=item["pcm_hashes"]==result["roots-shared"]["pcm_hashes"] and bool(checks) and all(x["same_length"] and x["max_lsb"]==0 for x in checks)
+            exact=exact_reference(item,result["roots-shared"])
             fmt=item["formats"]["pcm"];ratio=baseline_pcm["median_elapsed_ms"]/fmt["median_elapsed_ms"]
             qualification.append({"route":route,"exact_waveform":exact,"median_stream_speedup":ratio,
+                "audio_seconds":fmt["audio_seconds"],"mean_rtf_speedup":baseline_pcm["rtf"]/fmt["rtf"],
                 "first_pcm_ms":fmt["median_first_byte_ms"],"underrun_ms":fmt["playback_underrun_ms"],
                 "qualified":exact and ratio>=1.05 and fmt["playback_underrun_ms"]==0 and fmt["median_first_byte_ms"]<=baseline_pcm["median_first_byte_ms"]*1.05})
         winners=[x for x in qualification if x["qualified"]]
