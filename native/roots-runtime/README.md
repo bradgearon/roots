@@ -179,3 +179,11 @@ entries cannot cross policies because each executor owns its existing cache.
 This policy covers modules loaded by tensor_module_loader, not externally
 linked RAX/cuBLAS libraries or driver internals. Hardware validation and
 complete native artifact inventories remain required.
+
+Run `roots runtime intent-demo` or `roots runtime intent-demo --file FILE`
+to execute a bounded intent program against the explicit two-stage fixture
+catalog. The demo uses synthetic weights, actual RAM providers and the
+existing memory RPC service in-process; it has no external network or model
+dependencies. A scalar port is an explicit 4-byte interface; its actual
+dtype and semantics remain part of the trusted contract. The language
+cannot create new stage templates, arbitrary commands, or files.

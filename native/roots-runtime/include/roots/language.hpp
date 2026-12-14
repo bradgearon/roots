@@ -8,7 +8,7 @@
 namespace roots::runtime::language {
 // LLM output is intent, not trusted code. Names resolve only against a
 // caller-authorized catalog. No file paths, native handles or peer addresses.
-enum class Role { activation, weight };
+enum class Role { activation, weight, scalar };
 struct Port {Role role;std::string contract;uint64_t bytes;};
 inline bool compatible(const Port& a,const Port& b){
     return a.role==b.role&&a.contract==b.contract&&a.bytes==b.bytes;
@@ -28,11 +28,11 @@ inline bool identifier(std::string_view s){
     return true;
 }
 inline void port(const Port& p){
-    if(!p.bytes||!identifier(p.contract)||(p.role!=Role::weight&&p.role!=Role::activation))throw std::invalid_argument("intent port");
+    if(!p.bytes||!identifier(p.contract)||(p.role!=Role::weight&&p.role!=Role::activation&&p.role!=Role::scalar)||(p.role==Role::scalar&&p.bytes!=4))throw std::invalid_argument("intent port");
 }
 inline void validate_stage(const Stage& s){
     port(s.input);port(s.weight);port(s.output);
-    if(s.input.role!=Role::activation||s.weight.role!=Role::weight||s.output.role!=Role::activation)
+    if(s.input.role==Role::weight||s.weight.role!=Role::weight||s.output.role==Role::weight)
         throw std::invalid_argument("stage port roles");
     (void)isa::validate(s.program);
     for(auto v:s.program.registers){
