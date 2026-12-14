@@ -17,20 +17,34 @@ async def main(a):
                 path=a.output if i==0 else a.output.with_name(a.output.stem+f"-{i+1}"+a.output.suffix)
                 path.parent.mkdir(parents=True,exist_ok=True)
                 start=time.perf_counter();first=None;chunks=0;size=0;done=None;begun=False
-                with wave.open(str(path),"wb") as wav:
-                    wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000)
-                    await ws.send_json({"input":a.text,"response_format":"pcm"})
-                    async for msg in ws:
-                        if msg.type==WSMsgType.BINARY:
-                            if not begun or len(msg.data)%2: raise RuntimeError("invalid audio packet")
-                            if first is None: first=(time.perf_counter()-start)*1000
-                            wav.writeframesraw(msg.data);chunks+=1;size+=len(msg.data)
-                        elif msg.type==WSMsgType.TEXT:
-                            event=json.loads(msg.data)
-                            if event.get("type")=="begin": begun=True
-                            elif event.get("type")=="done": done=event;break
-                            elif event.get("type")=="error": raise RuntimeError(event.get("error","server error"))
-                        else: raise RuntimeError("audio channel closed")
+                player=None
+                if a.play:
+                    player=await asyncio.create_subprocess_exec("ffplay","-hide_banner","-loglevel","error",
+                        "-nodisp","-autoexit","-f","s16le","-ar","24000","-ac","1","-i","pipe:0",
+                        stdin=asyncio.subprocess.PIPE)
+                try:
+                    with wave.open(str(path),"wb") as wav:
+                        wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000)
+                        await ws.send_json({"input":a.text,"response_format":"pcm"})
+                        async for msg in ws:
+                            if msg.type==WSMsgType.BINARY:
+                                if not begun or len(msg.data)%2: raise RuntimeError("invalid audio packet")
+                                if first is None: first=(time.perf_counter()-start)*1000
+                                wav.writeframesraw(msg.data);chunks+=1;size+=len(msg.data)
+                                if player is not None:
+                                    player.stdin.write(msg.data);await player.stdin.drain()
+                            elif msg.type==WSMsgType.TEXT:
+                                event=json.loads(msg.data)
+                                if event.get("type")=="begin": begun=True
+                                elif event.get("type")=="done": done=event;break
+                                elif event.get("type")=="error": raise RuntimeError(event.get("error","server error"))
+                            else: raise RuntimeError("audio channel closed")
+                finally:
+                    if player is not None:
+                        player.stdin.close()
+                        try: await asyncio.wait_for(player.wait(),timeout=10)
+                        except asyncio.TimeoutError:
+                            player.kill();await player.wait()
                 if done is None or first is None or size!=done["frames"]*1920*2:
                     raise RuntimeError("incomplete PCM channel")
                 elapsed=(time.perf_counter()-start)*1000
@@ -41,6 +55,7 @@ if __name__=="__main__":
     p.add_argument("--port",type=int,default=8086)
     p.add_argument("--text",default="Welcome to the light.")
     p.add_argument("--repeat",type=int,default=3)
+    p.add_argument("--play",action="store_true",help="play incoming PCM through ffplay (must be on PATH)")
     p.add_argument("--output",type=pathlib.Path,required=True)
     a=p.parse_args()
     if not 1<=a.repeat<=20: p.error("repeat must be 1..20")
