@@ -6,6 +6,7 @@
 #undef main
 #include "row-feedback.h"
 #include "whole-matrix.h"
+#include "runtime-batch-workspace.h"
 #include "../roots-llama/roots-live-graph-hook.h"
 #include "../roots-llama/roots-rct-omit.h"
 #include <cuda_runtime.h>
@@ -399,7 +400,9 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
     {auto ctx=context(candidate.get(),nullptr);auto x=tokens(llama_model_get_vocab(candidate.get()),"Test.");
         auto status=llama_decode(ctx.get(),llama_batch_get_one(x.data(),int(x.size())));llama_synchronize(ctx.get());
         require(status!=0,"whole omission must fail closed without hook");}
-    Whole native(list,dir);auto ready=free_gpu();
+    std::shared_ptr<ra::BatchWorkspace> quality_workspace;
+    auto holder=[&]{ra::BatchBuildScope scope(quality_workspace);return std::make_unique<Whole>(list,dir);}();
+    auto& native=*holder;auto ready=free_gpu();
     auto warm_run=trial(candidate.get(),warm,&native,nullptr);
     (void)warm_run;
     for(auto& e:native.entries)require(e.seen==e.s.ops,"whole native audit coverage");

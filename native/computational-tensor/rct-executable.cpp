@@ -1441,7 +1441,8 @@ struct Options{
     bool cuda_streaming=false,workers=false,workers_explicit=false,native_wire=false;
     std::string rax_backend_filter="all";
     float temperature=0;
-    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
+    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false,cold_qualify=false;
+    unsigned min_cold_tps=25;
 };
 static unsigned number(const char* s,unsigned lo,unsigned hi){
     std::size_t pos=0;auto v=std::stoull(s,&pos);
@@ -1627,6 +1628,8 @@ static Options options(int argc,char** argv){
         else if(a=="--threads")o.threads=number(val(),1,128);
         else if(a=="--threads-batch")o.threads_batch=number(val(),1,128);
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
+        else if(a=="--cold-qualify"){o.speed=true;o.cold_qualify=true;}
+        else if(a=="--min-cold-tps")o.min_cold_tps=number(val(),1,1000);
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--rax-live")o.rax_live=number(val(),0,4);
         else if(a=="--cuda-streaming")o.cuda_streaming=number(val(),0,1)!=0;
@@ -1669,7 +1672,12 @@ static Options options(int argc,char** argv){
         o.speed=true;
         if(!o.workers_explicit)o.workers=true; // owner policy and DMA workers by default
     }
-    if(o.prompt.empty()&&!o.smoke&&!o.serve&&!o.native_wire)o.interactive=true;
+    if(o.cold_qualify){
+        require(!o.serve&&!o.native_wire&&!o.speed_test&&!o.smoke&&!o.interactive&&!o.load_test&&!o.cuda_streaming&&o.prompt.empty(),"cold qualification mode conflicts");
+        if(!o.workers_explicit)o.workers=true;
+        require(o.limit>=16,"cold qualification requires at least 16 output tokens");o.temperature=0;
+    }
+    if(o.prompt.empty()&&!o.smoke&&!o.serve&&!o.native_wire&&!o.cold_qualify)o.interactive=true;
     require(!o.workers||!o.cuda_streaming,"dense worker paging and first-prompt streaming are distinct ingress modes");
     require(!o.cuda_streaming||o.startup.verify_base,"experimental streaming requires base verification");
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
@@ -1680,7 +1688,7 @@ static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--plan model.plan.json] [--serve --port N | --serve-native] [--selection gpu@auto+elastic+workers --workers-auto 0|1 --gpu-layers N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
-        <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--cold-qualify --min-cold-tps N] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
         <<"              [--rax-backend-filter all|attn|ffn|q4|q5|q6] (mode 4)\n"
         <<"              [--cuda-streaming 0|1] (experimental direct authenticated RootsMap first prompt)\n"
@@ -2688,6 +2696,37 @@ int main(int argc,char** argv)try{
         <<" verified_reused_bytes="<<(p.startup.verify_base?run.state.verified_read_bytes:0)
         <<" loaded_reused_bytes="<<run.state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
+    if(o.cold_qualify){
+        // Exercise the actual resident worker route without constructing
+        // GeneralMemo or restoring KV. Admission is outside timed requests.
+        runnable::admit_rax(run,o,"Explain how a clock measures time.");
+        const char* prompts[]={
+            "Explain the tradeoffs of a lock-free queue compared with a mutex-protected queue.",
+            "Describe how changes in ocean salinity affect circulation and climate.",
+            "Explain how a compiler transforms a recursive function into an iterative one."
+        };
+        double minimum=std::numeric_limits<double>::infinity(),seconds=0;
+        std::uint64_t decoded=0,dma=0;
+        bool coverage=true;
+        for(unsigned i=0;i<3;++i){
+            require(!run.memo,"cold benchmark must not restore computational memo");
+            run.generate(o,prompts[i],false);
+            coverage&=run.last_decoded>=8&&!run.last_text.empty()&&std::isfinite(run.last_tps)&&run.last_tps>0;
+            minimum=std::min(minimum,run.last_tps);
+            if(run.last_tps>0)seconds+=run.last_decoded/run.last_tps;
+            decoded+=run.last_decoded;dma+=run.pager?run.pager->rct_dma_bytes():0;
+            std::cerr<<"rct_cold_sample=yes index="<<i+1<<" decoded_tokens="<<run.last_decoded
+                <<" decode_tps="<<run.last_tps<<" prefill_ms="<<run.last_prefill_ms
+                <<" dma_bytes="<<(run.pager?run.pager->rct_dma_bytes():0)<<" memo=no kv_reused=0\n";
+        }
+        const double aggregate=seconds>0?decoded/seconds:0;
+        const bool passed=coverage&&minimum>=o.min_cold_tps;
+        std::cout<<"rct_cold_qualification=yes passed="<<(passed?"yes":"no")
+            <<" min_tps="<<minimum<<" aggregate_tps="<<aggregate<<" target_tps="<<o.min_cold_tps
+            <<" prompts=3 decoded_tokens="<<decoded<<" dma_bytes="<<dma<<" memo=no kv_reused=0"
+            <<" workers="<<(run.pager?"yes":"no")<<" rax="<<(run.rax_live?"yes":"no")<<std::endl;
+        return passed?0:2;
+    }
     if(o.serve)return runnable::serve(run,o);
     if(o.native_wire){runnable::serve_native(run,o);return 0;}
     if(o.smoke){runnable::functional_test(run,o);}
