@@ -962,13 +962,30 @@ def self_test():
             assert cmd[cmd.index("--rax-live")+1]=="4"
             assert "--gguf" not in cmd
         assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
+    # Exercise the actual CLI parser without opening a model or requiring CUDA.
+    with patch(__name__+".main_prepare",side_effect=lambda args:args):
+        resident=main(["compile","fixture.gguf"])
+        assert resident.resident_compile and resident.format=="rct"
+        assert (resident.matrices,resident.coverage,resident.encoder,resident.qualification,resident.goal)==(2048,"projections","cuda","full","decode")
+        assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.16,25,2048,128,2)
+        explicit=main(["compile","--model","fixture.gguf","--resident-compile","--context","4096","--tokens","256","--resident-mib","8192"])
+        assert explicit.resident_compile and (explicit.context,explicit.tokens,explicit.resident_mib)==(4096,256,8192)
+        legacy=main(["compile","fixture.gguf","--legacy-compile","--matrices","4","--layers","12"])
+        assert not legacy.resident_compile and (legacy.format,legacy.matrices,legacy.layers)==("rct",4,12)
+        assert (legacy.coverage,legacy.encoder,legacy.qualification,legacy.goal,legacy.context,legacy.tokens)==("ffn","cpu","quick","total",1024,32)
+        for action in ("prepare","optimize"):
+            previous=main([action,"fixture.gguf"])
+            assert not previous.resident_compile and previous.format=="auto"
+            assert main([action,"fixture.gguf","--resident-compile"]).resident_compile
     print("roots_model_plan_self_test=yes")
     return 0
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="action",required=True)
     sub.add_parser("self-test")
-    q=sub.add_parser("prepare",aliases=["compile","optimize"])
+    q=sub.add_parser("prepare",aliases=["compile","optimize"],
+        help="Compile defaults to resident adaptive RCT; prepare/optimize retain existing behavior",
+        description="compile uses model-wide adaptive resident RCT by default; use --legacy-compile for the previous compiler.")
     q.add_argument("model_pos",nargs="?",type=Path,help="Source GGUF (or use --model)")
     q.add_argument("--model",type=Path);q.add_argument("--cache",type=Path,default=Path(os.environ.get("ROOTS_MODEL_CACHE",str(ROOT/"build/model-cache"))))
     q.add_argument("--engine",type=Path);q.add_argument("--probe",type=Path);q.add_argument("--map",type=Path)
@@ -976,10 +993,14 @@ def main():
     q.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
     q.add_argument("--format",choices=("auto","gguf","rct"))
     q.add_argument("--goal",choices=("startup","decode","total"))
-    q.add_argument("--context",type=int,default=1024);q.add_argument("--tokens",type=int,default=32)
+    q.add_argument("--context",type=int,help="Context capacity (resident default 2048, legacy default 1024)")
+    q.add_argument("--tokens",type=int,help="Qualification tokens (resident default 128, legacy default 32)")
     q.add_argument("--prompt",default=PROMPT);q.add_argument("--layers",type=int,help="GPU layers including output; default automatic")
     q.add_argument("--matrices",type=lambda v:2048 if v=="all" else int(v))
-    q.add_argument("--resident-compile",action="store_true",help="Compile all eligible layers; require quality, resident size and cold worker throughput")
+    mode=q.add_mutually_exclusive_group()
+    mode.add_argument("--resident-compile",dest="resident_compile",action="store_true",help="Use model-wide adaptive RCT with resident size, quality and cold worker qualification (default for compile)")
+    mode.add_argument("--legacy-compile",dest="resident_compile",action="store_false",help="Use the previous limited-matrix compiler instead of resident RCT")
+    q.set_defaults(resident_compile=None)
     q.add_argument("--resident-mib",type=int,default=9216)
     q.add_argument("--adaptive-error",type=float,default=.16)
     q.add_argument("--min-cold-tps",type=int,default=25)
@@ -1024,7 +1045,7 @@ def main():
     m.add_argument("model",type=Path);m.add_argument("--map",type=Path)
     m.add_argument("--output",type=Path);m.add_argument("--engine",type=Path)
     m.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
-    a=p.parse_args()
+    a=p.parse_args(argv)
     if a.action=="self-test":return self_test()
     if a.action=="run":return replay(a)
     if a.action=="requalify":return requalify(a)
@@ -1032,6 +1053,11 @@ def main():
     if a.action in ("treemap","rootsmap"):return treemap(a)
     require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
     a.model=a.model or a.model_pos
+    # Both roots.exe and roots.cmd delegate to this planner. Resolve the
+    # default here so direct Python calls and native launchers agree.
+    if a.resident_compile is None:a.resident_compile=a.action=="compile"
+    if a.context is None:a.context=2048 if a.resident_compile else 1024
+    if a.tokens is None:a.tokens=128 if a.resident_compile else 32
     if a.resident_compile:
         require(a.format in (None,"rct"),"resident compilation requires RCT format")
         a.format="rct"
