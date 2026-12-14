@@ -37,7 +37,7 @@ public sealed record OptimizedModel(string Engine, string Profile, bool Reused)
     }
 }
 
-public static class ModelOptimizationApi
+public static partial class ModelOptimizationApi
 {
     /// <summary>Prepare once, then reuse by source manifest, map and placement
     /// identity. The native loader independently verifies weights at execution.</summary>
