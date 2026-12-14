@@ -31,6 +31,14 @@ int main()try{
     auto two_hop=runtime.compile_intent("ensure remote_weight",staged);
     check(two_hop.program.size()==2&&std::get<m::PeerRead>(two_hop.program[0]).destination.object==7&&
         std::get<m::Move>(two_hop.program[1]).destination.object==2);
+    auto high="method chain src dst\ninvoke modelA.group1 src hidden\ninvoke modelB.group2 hidden dst\nend\ncall chain input output\npublish output";
+    auto prepared=runtime.prepare_intent(high,catalog);
+    check(prepared.lowered.program.size()==4&&prepared.transfer_bytes==32&&prepared.lowered.outputs==std::vector<uint64_t>{6});
+    check(l::describe(catalog).find("stage modelA.group1")!=std::string::npos);
+    rejects([&]{runtime.prepare_intent(high,catalog,{1,32,8});});
+    rejects([&]{runtime.prepare_intent(high,catalog,{1000,31,8});});
+    rejects([&]{runtime.prepare_intent("method loop x\ncall loop x\nend\ncall loop input",catalog);});
+    rejects([&]{runtime.prepare_intent("invoke modelA.group1 input hidden\npublish output",catalog);});
     mem::fabric peer,local;
     peer.add_device("peer",std::make_shared<mem::ram_provider>(),1024);
     local.add_device("ram",std::make_shared<mem::ram_provider>(),1024);
@@ -44,7 +52,10 @@ int main()try{
     for(auto& b:catalog.buffers)bindings.push_back({b.object,local.allocate(b.endpoint,b.port.bytes),b.port.bytes,b.writable});
     float input[]={1,2,3,4},three[]={3,3,3,3};local.upload(bindings[0].base,input,16);local.upload(bindings[3].base,three,16);
     m::MappedRamProvider cpu;
-    auto stats=runtime.execute_mixed(local,compiled.program,bindings,{},&cpu,peers);
+    auto wrong=bindings;wrong[1].base=bindings[3].base;
+    rejects([&]{runtime.execute_intent(local,prepared,wrong,&cpu,peers);});
+    auto invocation=runtime.execute_intent(local,prepared,bindings,&cpu,peers);
+    check(invocation.outputs==std::vector<uint64_t>{6});auto stats=invocation.stats;
     check(stats.completed==4&&stats.peer_bytes==16&&stats.moved_bytes==16);
     float output[4];local.download(bindings[5].base,output,16);
     for(size_t i=0;i<4;++i)check(output[i]==6*input[i]);

@@ -187,3 +187,23 @@ existing memory RPC service in-process; it has no external network or model
 dependencies. A scalar port is an explicit 4-byte interface; its actual
 dtype and semantics remain part of the trusted contract. The language
 cannot create new stage templates, arbitrary commands, or files.
+
+## Intent methods and automatic stage binding
+
+    method chain src dst
+    invoke modelA.group1 src hidden
+    invoke modelB.group2 hidden dst
+    end
+    call chain input output
+    publish output
+
+prepare_intent expands bounded, nonrecursive methods, selects a qualified
+weight group replica on the output endpoint for each invoke, and lowers to
+mixed assembly. Activation movement is explicit. publish selects final
+output observations; it does not export them to a peer or make them public.
+The prepared program is immutable, with aggregate tensor-work, transfer-byte
+and node budgets; execute_intent verifies the actual binding endpoint,
+extent and access flags against the catalog before execution. Host remains
+responsible for actual content identity and initialized state. describe
+exposes a line-oriented catalog for an LLM without native pointers or leases.
+Methods expand to existing assembly, not independent native code bodies.

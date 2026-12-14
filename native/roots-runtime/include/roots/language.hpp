@@ -5,6 +5,7 @@
 #include <set>
 #include <cmath>
 #include <string_view>
+#include <tuple>
 namespace roots::runtime::language {
 // LLM output is intent, not trusted code. Names resolve only against a
 // caller-authorized catalog. No file paths, native handles or peer addresses.
@@ -21,7 +22,7 @@ struct Link {std::string from,to;double bytes_per_us,setup_us;bool qualified;};
 // Symbolic tensor object IDs 1,2,3 are input, weight, output.
 struct Stage {std::string name;Port input,weight,output;isa::program program;};
 struct Catalog {std::vector<Buffer> buffers;std::vector<Remote> remotes;std::vector<Stage> stages;std::vector<Link> links;};
-struct Result {mixed::Program program;std::vector<std::string> decisions;};
+struct Result {mixed::Program program;std::vector<std::string> decisions;std::vector<uint64_t> outputs;};
 inline bool identifier(std::string_view s){
     if(s.empty()||s.size()>128)return false;
     for(char ch:s)if(!((ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')||ch=='_'||ch=='.'||ch=='-'||ch==':'))return false;
@@ -103,20 +104,10 @@ inline Result compile(std::string_view text,const Catalog& catalog){
         consumed.insert(s);result.program.push_back(mixed::PeerRead{a.peer,range(d)});ready[d]=true;
         result.decisions.push_back("fetch "+a.name+" -> "+b.name);
     };
-    std::istringstream lines{std::string(text)};std::string line;size_t count=0;
-    while(std::getline(lines,line)){
-        std::istringstream input(line);std::vector<std::string> w;std::string token;
-        while(input>>token){if(!identifier(token)||w.size()==5)throw std::invalid_argument("intent token");w.push_back(token);}
-        if(w.empty())continue;
-        if(++count>1024)throw std::length_error("intent instruction limit");
-        if(w[0]=="move"&&w.size()==3){move(index(w[1]),index(w[2]));}
-        else if(w[0]=="fetch"&&w.size()==3){
-            auto r=remote.find(w[1]);if(r==remote.end())throw std::invalid_argument("unknown remote weight");
-            fetch(r->second,index(w[2]));
-        }else if(w[0]=="ensure"&&w.size()==2){
-            auto d=index(w[1]);auto& dest=catalog.buffers[d];
+    auto weight_route=[&](size_t d){
+            auto& dest=catalog.buffers[d];
             if(dest.port.role!=Role::weight)throw std::invalid_argument("ensure only admits immutable weight groups");
-            if(ready[d]){result.decisions.push_back("reuse "+dest.name);continue;}
+            if(ready[d])return std::tuple{0.0,size_t(0),false,std::optional<size_t>{}};
             double best=std::numeric_limits<double>::infinity();size_t selected=0;bool peer=false;
             std::optional<size_t> staging;
             for(size_t i=0;i<catalog.buffers.size();++i)if(i!=d&&ready[i]&&compatible(catalog.buffers[i].port,dest.port)){
@@ -134,21 +125,65 @@ inline Result compile(std::string_view text,const Catalog& catalog){
                     if(total<best){best=total;selected=i;peer=true;staging=k;}
                 }
             }
-            if(!std::isfinite(best))throw std::invalid_argument("no qualified weight movement route");
-            if(peer&&staging){fetch(selected,*staging);move(*staging,d);}
-            else if(peer)fetch(selected,d);else move(selected,d);
-        }else if(w[0]=="run"&&w.size()==5){
-            auto s=stages.find(w[1]);if(s==stages.end())throw std::invalid_argument("unknown stage");
-            auto& stage=catalog.stages[s->second];
-            auto i=index(w[2]),g=index(w[3]),o=index(w[4]);
-            auto& a=catalog.buffers[i];auto& b=catalog.buffers[g];auto& c=catalog.buffers[o];
-            if(i==g||i==o||g==o||!ready[i]||!ready[g]||!c.writable||
-               !compatible(a.port,stage.input)||!compatible(b.port,stage.weight)||!compatible(c.port,stage.output)||
-               a.endpoint!=b.endpoint||a.endpoint!=c.endpoint)throw std::invalid_argument("stage interface or residency mismatch");
-            auto program=stage.program;const uint64_t ids[]={0,a.object,b.object,c.object};
-            for(auto& v:program.registers)v.address.object=ids[v.address.object];
-            result.program.push_back(mixed::Tensor{std::move(program),true});ready[o]=true;
-            result.decisions.push_back("run "+stage.name+" on "+a.endpoint);
+            return std::tuple{best,selected,peer,staging};
+
+    };
+    auto ensure=[&](size_t d){
+        const auto& dest=catalog.buffers[d];
+        if(dest.port.role!=Role::weight)throw std::invalid_argument("ensure only admits immutable weight groups");
+        if(ready[d]){result.decisions.push_back("reuse "+dest.name);return;}
+        auto [best,selected,peer,staging]=weight_route(d);
+        if(!std::isfinite(best)||!dest.writable)throw std::invalid_argument("no qualified weight movement route");
+        if(peer&&staging){fetch(selected,*staging);move(*staging,d);}
+        else if(peer)fetch(selected,d);else move(selected,d);
+    };
+    auto run=[&](size_t stage_id,size_t i,size_t g,size_t o){
+        auto& stage=catalog.stages[stage_id];
+        auto& a=catalog.buffers[i];auto& b=catalog.buffers[g];auto& c=catalog.buffers[o];
+        if(i==g||i==o||g==o||!ready[i]||!ready[g]||!c.writable||
+           !compatible(a.port,stage.input)||!compatible(b.port,stage.weight)||!compatible(c.port,stage.output)||
+           a.endpoint!=b.endpoint||a.endpoint!=c.endpoint)throw std::invalid_argument("stage interface or residency mismatch");
+        auto program=stage.program;const uint64_t ids[]={0,a.object,b.object,c.object};
+        for(auto& v:program.registers)v.address.object=ids[v.address.object];
+        result.program.push_back(mixed::Tensor{std::move(program),true});ready[o]=true;
+        result.decisions.push_back("run "+stage.name+" on "+a.endpoint);
+    };
+    auto stage_index=[&](const std::string& name){auto s=stages.find(name);if(s==stages.end())throw std::invalid_argument("unknown stage "+name);return s->second;};
+    std::istringstream lines{std::string(text)};std::string line;size_t count=0;
+    while(std::getline(lines,line)){
+        std::istringstream input(line);std::vector<std::string> w;std::string token;
+        while(input>>token){if(!identifier(token)||w.size()==5)throw std::invalid_argument("intent token");w.push_back(token);}
+        if(w.empty())continue;
+        if(++count>1024)throw std::length_error("intent instruction limit");
+        if(w[0]=="move"&&w.size()==3){move(index(w[1]),index(w[2]));}
+        else if(w[0]=="fetch"&&w.size()==3){
+            auto r=remote.find(w[1]);if(r==remote.end())throw std::invalid_argument("unknown remote weight");
+            fetch(r->second,index(w[2]));
+        }else if(w[0]=="ensure"&&w.size()==2){ensure(index(w[1]));}
+        else if(w[0]=="invoke"&&w.size()==4){
+            // Resolve the best weight replica on the requested output endpoint.
+            // Activation movement is explicit; never substitute a different
+            // activation just because its representation is compatible.
+            auto s=stage_index(w[1]),i=index(w[2]),o=index(w[3]);
+            auto& stage=catalog.stages[s];auto& out=catalog.buffers[o];
+            if(!ready[i]||!out.writable||i==o||catalog.buffers[i].endpoint!=out.endpoint||
+                !compatible(catalog.buffers[i].port,stage.input)||!compatible(out.port,stage.output))
+                throw std::invalid_argument("invoke interface or endpoint mismatch");
+            double best=std::numeric_limits<double>::infinity();size_t selected=0;
+            for(size_t g=0;g<catalog.buffers.size();++g){
+                const auto& weight=catalog.buffers[g];
+                if(weight.endpoint!=out.endpoint||!compatible(weight.port,stage.weight)||(!ready[g]&&!weight.writable))continue;
+                auto [score,source,peer,staging]=weight_route(g);
+                if(score<best){best=score;selected=g;}
+            }
+            if(!std::isfinite(best))throw std::invalid_argument("no qualified stage weight placement");
+            ensure(selected);run(s,i,selected,o);
+        }else if(w[0]=="publish"&&w.size()==2){
+            auto i=index(w[1]);auto& b=catalog.buffers[i];
+            if(!ready[i]||b.port.role==Role::weight||std::find(result.outputs.begin(),result.outputs.end(),b.object)!=result.outputs.end())
+                throw std::invalid_argument("invalid intent output");
+            result.outputs.push_back(b.object);result.decisions.push_back("publish "+b.name);
+        }else if(w[0]=="run"&&w.size()==5){run(stage_index(w[1]),index(w[2]),index(w[3]),index(w[4]));
         }else throw std::invalid_argument("unknown intent instruction or arity");
     }
     if(!count||result.program.empty())throw std::invalid_argument("intent has no executable operation");
