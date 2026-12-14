@@ -81,17 +81,35 @@ def read_selected(path,original):
     require(rows,"no observed eligible projection")
     return rows
 
-def gpu_free():
-    # CUDA0 is the native RCT contract. Refuse ambiguous visibility overrides
-    # instead of treating a different physical GPU as device zero.
-    require(not os.environ.get("CUDA_VISIBLE_DEVICES"),"unset CUDA_VISIBLE_DEVICES for automatic device inventory")
-    require(os.environ.get("CUDA_DEVICE_ORDER","") in ("","PCI_BUS_ID"),"unsupported CUDA device order")
+def gpu_inventory():
     exe=shutil.which("nvidia-smi")
     require(exe,"nvidia-smi unavailable")
-    raw=subprocess.check_output([exe,"--query-gpu=memory.free","--format=csv,noheader,nounits"],text=True,timeout=15)
-    # Use minimum available capacity if multiple devices are present: this
-    # is conservative until the device UUID-to-backend mapping is qualified.
-    return min(int(v.strip()) for v in raw.splitlines() if v.strip())*MIB
+    raw=subprocess.check_output([exe,"--query-gpu=uuid,memory.free,memory.total",
+        "--format=csv,noheader,nounits"],text=True,timeout=15)
+    devices=[]
+    for line in raw.splitlines():
+        uuid,free,total=(x.strip() for x in line.split(","))
+        require(re.fullmatch(r"GPU-[0-9a-fA-F-]+",uuid),"invalid GPU UUID")
+        devices.append(dict(uuid=uuid,free=int(free)*MIB,total=int(total)*MIB))
+    require(devices,"no CUDA device inventory")
+    return devices
+
+def select_gpu(requested=None):
+    devices=gpu_inventory()
+    explicit=requested or os.environ.get("CUDA_VISIBLE_DEVICES")
+    if explicit:
+        require(any(d["uuid"]==explicit for d in devices),
+            "select one GPU UUID with --device or CUDA_VISIBLE_DEVICES")
+        chosen=next(d for d in devices if d["uuid"]==explicit)
+    else:
+        chosen=max(devices,key=lambda d:(d["free"],d["total"],d["uuid"]))
+    # Every native child sees exactly this device as CUDA0; never rely on
+    # nvidia-smi's ordinal matching CUDA's enumeration order.
+    os.environ["CUDA_VISIBLE_DEVICES"]=chosen["uuid"]
+    return chosen
+
+def gpu_free():
+    return select_gpu()["free"]
 
 def layers_for(directory,size,free):
     layers=sorted({int(m[1]) for n in directory if (m:=re.match(r"blk\.(\d+)\.",n))})
@@ -110,12 +128,21 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens):
           "--prompt",prompt,"--ctx",str(context),"--tokens",str(tokens),*extra]
     result=run(args,entry/(label+".log"))
     s=fields(result,"rct_exec_speed_test=yes");g=fields(result,"rct_exec_generation=yes");boot=fields(result,"rct_exec_startup=yes")
+    stream="--cuda-streaming" in extra
+    if stream:
+        boot=fields(result,"rct_exec_allocation_startup=yes")
+        overlap=fields(result,"rct_cuda_streaming=yes")
+        require(len(overlap)==1 and overlap[0].get("actual_llama_graph")=="yes" and
+            overlap[0].get("complete_integrity")=="yes" and overlap[0].get("compute_before_later_weights")=="yes" and
+            int(overlap[0]["early_compute_nodes"])>0,"CUDA streaming overlap not qualified")
     require(len(s)==1 and len(g)==4 and len(boot)==1 and s[0].get("token_parity")=="yes","incomplete RCT qualification")
     hashes={x["token_sha256"] for x in g}
     require(len(hashes)==1,"RCT repeated token mismatch")
     row=dict(label=label,args=extra,token_sha256=hashes.pop(),startup_ms=float(boot[0]["startup_ms"]),
         decode_tps=float(s[0]["decode_tps"]),prefill_ms=float(s[0]["prefill_median_ms"]),
-        ttft_ms=float(s[0]["ttft_median_ms"]))
+        ttft_ms=float(s[0]["ttft_median_ms"]),
+        first_token_from_launch_ms=float(boot[0]["startup_ms"])+float(g[0]["request_ttft_ms"]))
+    if stream:row["streaming"]=overlap[0]
     require(all(math.isfinite(v) and v>0 for k,v in row.items() if k in ("startup_ms","decode_tps","prefill_ms","ttft_ms")),"bad RCT timings")
     return row
 
@@ -169,8 +196,9 @@ def select_route(rows,goal,minimum=5):
     require(rows,"no qualified execution routes")
     def metric(r):
         if goal=="decode":return 1/r["decode_tps"]
-        if goal=="startup":return r["startup_ms"]+r["ttft_ms"]
-        return r["startup_ms"]+r["ttft_ms"]+r["tokens"]*1000/r["decode_tps"]
+        first=r.get("first_token_from_launch_ms",r["startup_ms"]+r["ttft_ms"])
+        if goal=="startup":return first
+        return first+r["tokens"]*1000/r["decode_tps"]
     best=rows[0]
     for r in rows[1:]:
         if metric(r)<metric(best)*(1-minimum/100):best=r
@@ -186,6 +214,7 @@ def main_prepare(a):
     engine=(a.engine or build/("roots-rct.exe" if fmt=="rct" else "roots-llama.exe")).resolve(strict=True)
     probe=(a.probe or engine.with_name("rct-whole-probe.exe")).resolve(strict=True) if fmt=="rct" else None
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
+    gpu=select_gpu(a.device)
     source_id=opt.identity(source,True)
     requested=a.map.resolve(strict=True) if a.map else None
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
@@ -194,7 +223,7 @@ def main_prepare(a):
     config=dict(schema=1,source=source_id,architecture=meta.get("general.architecture"),
         engine=opt.identity(engine,True),probe=opt.identity(probe,True) if probe else None,
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
-        hardware=opt.hardware(),format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
+        hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
         prompt=a.prompt,matrices=a.matrices,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
@@ -243,13 +272,16 @@ def main_prepare(a):
                 compact=trial/"compact";packed=trial/"packed.rootsmap"
                 run([engine,"prepare-compact",package,compact,"1"],trial/"compact.log")
                 run([engine,"prepare-packed-map",compact,chosen,packed],trial/"packed.log")
-                flags=["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
-                    "--startup-overlap-slots","4","--overlap-native","1","--compact-zero-blocks","1","--packed-map","1",
-                    "--prefix-route","2","--verify-workers","6","--audit-workers","8","--native-batch","16",
-                    "--shared-batch-workspace","1","--map-io-chunk-kib","32768"]
+                flags=packed_flags(packed)
                 row=rct_trial(engine,compact,flags,trial,"packed",a.prompt,a.context,a.tokens)
                 require(row["token_sha256"]==reference["token_sha256"],"packed RCT route token mismatch")
                 rows.append(dict(row,package=str(compact),tokens=a.tokens))
+                try:
+                    streamed=rct_trial(engine,compact,[*flags,"--cuda-streaming","1"],trial,"streaming",a.prompt,a.context,a.tokens)
+                    require(streamed["token_sha256"]==reference["token_sha256"],"streaming RCT route token mismatch")
+                    rows.append(dict(streamed,package=str(compact),tokens=a.tokens))
+                except (ValueError,OSError,subprocess.SubprocessError) as e:
+                    failures.append(str(e))
             except (ValueError,OSError,subprocess.SubprocessError) as e:
                 failures.append(str(e))
             best=select_route(rows,a.goal)
@@ -257,7 +289,7 @@ def main_prepare(a):
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
                 placement=dict(device="CUDA0",requested_gpu_layers=256),arithmetic="RCT hybrid",
                 compression="RWM1 approximate selected projections; raw remaining quantized weights",
-                layer_order="native runtime",quality=quality)
+                layer_order="dependency-gated CUDA graph" if best["label"]=="streaming" else "native runtime",quality=quality)
         require(opt.identity(source,True)==source_id,"source changed during qualification")
         atomic_json(plan,result)
         print("roots_model_plan="+json.dumps({"path":str(plan),"reused":False,"format":fmt}),flush=True)
@@ -265,9 +297,12 @@ def main_prepare(a):
     finally:
         lock.unlink(missing_ok=True)
 
-def validate(p):
+def validate(p,verify_source=False):
     c=p["config"]
-    require(c["schema"]==1 and opt.identity(c["source"]["path"],True)==c["source"],"source model identity changed")
+    select_gpu(c["device_uuid"])
+    current=opt.identity(c["source"]["path"],verify_source)
+    expected=c["source"] if verify_source else {k:v for k,v in c["source"].items() if k!="sha256"}
+    require(c["schema"]==1 and current==expected,"source model identity changed")
     require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],"runtime or hardware changed; replan")
     if c["format"]=="gguf":
         require(sha(Path(p["profile"]))==p["profile_sha256"],"stock profile changed")
@@ -278,7 +313,7 @@ def validate(p):
         require(gpu_free()>1536*MIB,"CUDA residency headroom unavailable")
 
 def replay(a):
-    p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p);c=p["config"]
+    p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
     prompt=a.prompt or c["prompt"];tokens=a.tokens or c["tokens"]
     require(1<=tokens<=1024,"token limit")
     if c["format"]=="gguf":
@@ -286,6 +321,30 @@ def replay(a):
     else:
         cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--prompt",prompt,"--tokens",tokens,*profile_args(p)]
     return subprocess.run([str(v) for v in cmd],check=False).returncode
+
+def packed_flags(packed):
+    return ["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
+        "--startup-overlap-slots","4","--overlap-native","1","--compact-zero-blocks","1","--packed-map","1",
+        "--prefix-route","2","--verify-workers","6","--audit-workers","8","--native-batch","16",
+        "--shared-batch-workspace","1","--map-io-chunk-kib","32768"]
+
+def qualify_stream(a):
+    select_gpu(a.device)
+    engine=a.engine.resolve(strict=True);package=a.package.resolve(strict=True);mp=a.map.resolve(strict=True)
+    require((package/"compact.zero-blocks").is_file(),"stream qualification requires a compact RCT package")
+    root=Path(tempfile.mkdtemp(prefix="roots-cuda-stream-",dir=a.out))
+    rows=[];reference=None
+    for i,stream in enumerate((False,True,True,False)):
+        label=f"{i+1}-"+("streaming" if stream else "baseline")
+        row=rct_trial(engine,package,packed_flags(mp)+(["--cuda-streaming","1"] if stream else []),
+            root,label,a.prompt,a.context,a.tokens)
+        if reference is None:reference=row["token_sha256"]
+        require(reference==row["token_sha256"],"CUDA streaming token parity failed")
+        rows.append(row);atomic_json(root/"summary.json",{"qualified":False,"rows":rows})
+        print(json.dumps(row),flush=True)
+    atomic_json(root/"summary.json",{"qualified":True,"token_parity":True,"rows":rows})
+    print("Report:",root/"summary.json")
+    return 0
 
 def self_test():
     rows=candidates({"blk.0.ffn_up.weight":([256,512],8,0),"blk.0.attn_q.weight":([256,512],8,0),
@@ -305,6 +364,7 @@ def main():
     q=sub.add_parser("prepare")
     q.add_argument("--model",type=Path,required=True);q.add_argument("--cache",type=Path,required=True)
     q.add_argument("--engine",type=Path);q.add_argument("--probe",type=Path);q.add_argument("--map",type=Path)
+    q.add_argument("--device",help="Physical GPU UUID; default greatest available VRAM")
     q.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
     q.add_argument("--format",choices=("auto","gguf","rct"),default="auto")
     q.add_argument("--goal",choices=("startup","decode","total"),default="total")
@@ -314,9 +374,15 @@ def main():
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
     r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
+    r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
+    t=sub.add_parser("qualify-stream")
+    for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
+    t.add_argument("--device");t.add_argument("--out",type=Path)
+    t.add_argument("--prompt",default=PROMPT);t.add_argument("--context",type=int,default=1024);t.add_argument("--tokens",type=int,default=96)
     a=p.parse_args()
     if a.action=="self-test":return self_test()
     if a.action=="run":return replay(a)
+    if a.action=="qualify-stream":return qualify_stream(a)
     require(512<=a.context<=8192 and 16<=a.tokens<=1024 and 1<=a.matrices<=217 and 1<=a.workers<=6
         and (a.layers is None or 1<=a.layers<=256) and .72<=a.min_agreement<=1 and 0<=a.max_kl<=.40
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
