@@ -927,7 +927,7 @@ struct Package{
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
         require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
             (magic=="RPK1"||magic=="RPK2")&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
-            count>0&&count<=217&&file_bytes>0&&file_bytes<=16ull*1024*1024*1024&&selection_bytes<=1024*1024,
+            count>0&&count<=217&&file_bytes>0&&file_bytes<=64ull*1024*1024*1024&&selection_bytes<=1024*1024,
             "invalid RPK1 package manifest");
         check_digest(dir/"selection.txt",selection_bytes,selection_hash);
         list=specs(dir/"selection.txt");require(list.size()==count,"package selection extent");
@@ -943,7 +943,7 @@ struct Package{
         const bool rpk2=magic=="RPK2";
         if(rpk2){
             require(bool(f>>block_bytes>>block_count)&&block_bytes>=1024*1024&&block_bytes<=32ull*1024*1024&&
-                (block_bytes&(block_bytes-1))==0&&block_count==(file_bytes+block_bytes-1)/block_bytes&&block_count<=16384,
+                (block_bytes&(block_bytes-1))==0&&block_count==(file_bytes+block_bytes-1)/block_bytes&&block_count<=65536,
                 "RPK2 block table extent");
             for(std::uint64_t i=0;i<block_count;++i){
                 std::string hash;require(bool(f>>hash)&&hash.size()==64&&hash.find_first_not_of("0123456789abcdef")==std::string::npos,
@@ -1037,7 +1037,7 @@ static void prepare_compact(const fs::path& source,const fs::path& destination,u
         archives.push_back(std::move(a));
     }
     require(bool(manifest>>block>>count_blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
-        (block&(block-1))==0&&count_blocks==(bytes+block-1)/block&&count_blocks<=16384,"compact block geometry");
+        (block&(block-1))==0&&count_blocks==(bytes+block-1)/block&&count_blocks<=65536,"compact block geometry");
     const auto source_block=block,source_count=count_blocks;
     std::vector<std::string> source_hashes(std::size_t(source_count),std::string{});
     for(auto& h:source_hashes)require(bool(manifest>>h)&&h.size()==64,"compact source block hash");
@@ -1047,7 +1047,7 @@ static void prepare_compact(const fs::path& source,const fs::path& destination,u
     }
     require(block<=source_block&&source_block%block==0,"compact target block must divide source block");
     count_blocks=(bytes+block-1)/block;
-    require(count_blocks<=16384,"compact target block table extent");
+    require(count_blocks<=65536,"compact target block table extent");
     std::vector<std::string> hashes(std::size_t(count_blocks),std::string{});
     require(!(manifest>>magic),"compact source manifest trailing data");
     VerifiedMapping original(p.base,bytes);
@@ -1171,7 +1171,7 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
     std::uint64_t bytes=0,selection_bytes=0,block=0,blocks=0;
     unsigned matrices=0;
     require(bool(in>>magic>>mode>>bytes>>digest_base>>selection_bytes>>digest_selection>>matrices)&&
-        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=16ull*1024*1024*1024&&matrices>0&&matrices<=217&&selection_bytes<=1024*1024,
+        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=64ull*1024*1024*1024&&matrices>0&&matrices<=217&&selection_bytes<=1024*1024,
         "packed source package header");
     check_digest(dir/"selection.txt",selection_bytes,digest_selection);
     const auto list=specs(dir/"selection.txt");
@@ -1182,7 +1182,7 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
         check_digest(image_path(dir/"weights",id),n,digest_archive);
     }
     require(bool(in>>block>>blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
-        !(block&(block-1))&&blocks==(bytes-1)/block+1&&blocks<=16384,"packed source block table");
+        !(block&(block-1))&&blocks==(bytes-1)/block+1&&blocks<=65536,"packed source block table");
     std::vector<std::string> hashes(std::size_t(blocks),std::string{});
     for(auto& h:hashes)require(bool(in>>h)&&h.size()==64,"packed source block hash");
     require(!(in>>extra),"packed source trailing data");
@@ -1783,7 +1783,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-cuda-stream-plan-v27\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-tiered-plan-v28\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
