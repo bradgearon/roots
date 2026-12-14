@@ -97,6 +97,8 @@ class RaxDecoder:
                 code = fields(line).get("code")
                 if code in ("vram_pressure", "policy_changed"):
                     raise RuntimeError("owner VRAM pressure policy")
+                if code == "chat_template_unsupported":
+                    raise ValueError("embedded chat template unsupported by pinned native helper; use raw, formatted or token IDs")
                 raise ValueError("native model rejected request")
             if line.startswith(("rax_api_ready ", "rax_api_status ", "rax_api_result ")):
                 self._abort()
@@ -170,12 +172,18 @@ class RaxDecoder:
         if type(count) is not int or not 1 <= count <= min(1024, self.capacity):
             raise ValueError("prediction count")
         prompt = body.get("prompt")
+        mode = body.get("prompt_mode", "raw")
+        if mode not in ("raw", "chat", "formatted"):
+            raise ValueError("prompt_mode must be raw, chat or formatted")
         if isinstance(prompt, str):
             raw = prompt.encode("utf-8")
             if not raw or len(raw) > 65536 or b"\0" in raw:
                 raise ValueError("prompt extent")
-            command = f"complete {count} " + raw.hex()
+            op = "complete" if mode == "raw" else mode
+            command = f"{op} {count} " + raw.hex()
         elif isinstance(prompt, list):
+            if mode != "raw":
+                raise ValueError("token IDs cannot also request prompt formatting")
             if (not prompt or len(prompt) + count > self.capacity or
                 any(type(x) is not int or not 0 <= x < self.vocab for x in prompt)):
                 raise ValueError("invalid token IDs or context extent")
@@ -200,7 +208,8 @@ class RaxDecoder:
             raise RuntimeError("invalid native completion") from exc
         return {"content": content, "tokens": tokens, "tokens_predicted": generated,
                 "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
-                "telemetry": dict(metrics, decoded_tokens=decoded, backend="rax")}
+                "telemetry": dict(metrics, decoded_tokens=decoded, backend="rax",
+                                  prompt_mode=mode if isinstance(prompt, str) else "token_ids")}
 
     def close(self):
         if self.proc.poll() is None:

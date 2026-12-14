@@ -3,16 +3,32 @@
 #include <optional>
 #include <sstream>
 #include <iomanip>
+#include <functional>
 
 namespace rax_page {
 namespace policy=roots::rax2::policy;
 struct RequestError:std::runtime_error{using std::runtime_error::runtime_error;};
+struct ChatTemplateError:RequestError{using RequestError::RequestError;};
 struct Completion {
     std::vector<Token> tokens;
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false;
+};
+struct VerificationPass {
+    Completion completion;
+    std::uint64_t exact_logits=0,compared_logits=0;
+    std::size_t compared_positions=0;
+    std::size_t first_difference=std::numeric_limits<std::size_t>::max();
+    bool same_tokens=false,exact=false;
+};
+struct CompletionVerification {
+    Completion reference;
+    std::array<VerificationPass,2> passes;
+    std::uint64_t expected_logits=0;
+    std::size_t expected_positions=0;
+    bool exact=false;
 };
 struct Qualification {
     std::vector<Token> inputs;
@@ -45,7 +61,9 @@ class ResidentModel {
     }
     void reset(){
         llama_synchronize(context_.get());
-        llama_memory_clear(llama_get_memory(context_.get()),false);
+        auto memory=llama_get_memory(context_.get());
+        llama_memory_clear(memory,false);
+        need(llama_memory_seq_pos_max(memory,0)==-1,"resident context reset left sequence positions");
     }
     const float* decode(Hook& hook,Token token){
         hook.decode(context_.get(),token);
@@ -134,6 +152,54 @@ public:
         if(n<=0||std::size_t(n)>capacity_)throw RequestError("prompt exceeds context");
         tokens.resize(n);return tokens;
     }
+    // The old /completion path remains literal raw text. Formatted
+    // prompts explicitly parse special tokens; avoid double BOS and
+    // do not append an automatic EOS at the assistant boundary.
+    std::vector<Token> tokenize_formatted(std::string_view prompt)const{
+        if(prompt.empty()||prompt.size()>65536||prompt.find('\0')!=std::string_view::npos)
+            throw RequestError("formatted prompt extent");
+        std::vector<Token> tokens(prompt.size()+64);
+        const int n=llama_tokenize(vocab_,prompt.data(),int(prompt.size()),tokens.data(),int(tokens.size()),false,true);
+        if(n<=0||std::size_t(n)>tokens.size())throw RequestError("formatted tokenization failed");
+        tokens.resize(n);
+        const auto bos=llama_vocab_bos(vocab_);
+        if(llama_vocab_get_add_bos(vocab_)&&tokens.front()!=bos){
+            need(bos>=0&&unsigned(bos)<nv_,"invalid required BOS");
+            tokens.insert(tokens.begin(),bos);
+        }
+        if(tokens.size()>capacity_)throw RequestError("formatted prompt exceeds context");
+        return tokens;
+    }
+    bool chat_template_supported()const{
+        const char* tmpl=llama_model_chat_template(loaded_.model.get(),nullptr);
+        if(!tmpl||!*tmpl)return false;
+        const llama_chat_message msg{"user","Hello."};
+        // This is the pinned llama.cpp built-in template recognizer,
+        // not arbitrary Jinja execution or a general template renderer.
+        const auto n=llama_chat_apply_template(tmpl,&msg,1,true,nullptr,0);
+        return n>0&&n<=65536;
+    }
+    std::vector<Token> tokenize_chat(std::string_view prompt)const{
+        if(prompt.empty()||prompt.size()>65536||prompt.find('\0')!=std::string_view::npos)
+            throw RequestError("chat prompt extent");
+        const char* tmpl=llama_model_chat_template(loaded_.model.get(),nullptr);
+        if(!tmpl||!*tmpl)throw ChatTemplateError("model has no embedded chat template");
+        std::string user(prompt);
+        const llama_chat_message msg{"user",user.c_str()};
+        const auto n=llama_chat_apply_template(tmpl,&msg,1,true,nullptr,0);
+        if(n<=0)throw ChatTemplateError("embedded chat template unsupported by pinned llama.cpp");
+        if(n>65536)throw RequestError("rendered chat exceeds extent");
+        std::vector<char> formatted(std::size_t(n)+1);
+        const auto actual=llama_chat_apply_template(tmpl,&msg,1,true,formatted.data(),int(formatted.size()));
+        need(actual==n,"chat template changed between sizing and render");
+        return tokenize_formatted(std::string_view(formatted.data(),std::size_t(actual)));
+    }
+    std::vector<Token> tokenize_mode(std::string_view prompt,std::string_view mode)const{
+        if(mode=="raw")return tokenize(prompt);
+        if(mode=="chat")return tokenize_chat(prompt);
+        if(mode=="formatted")return tokenize_formatted(prompt);
+        throw RequestError("unknown prompt mode");
+    }
     void validate(const std::vector<Token>& tokens,unsigned n)const{
         if(!n||n>1024||tokens.empty()||tokens.size()>capacity_||n>capacity_-tokens.size())
             throw RequestError("prompt and prediction count exceed context");
@@ -145,20 +211,90 @@ public:
             catalog_.specs.front().expert_bytes,requested_,limits,current_pool?0:overhead_);
     }
 
-    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
+private:
+    // One generation implementation is shared by HTTP requests and
+    // the independent stock/mapped diagnostic. The observer receives
+    // logits immediately after each actual decoded input token.
+    using Observer=std::function<void(Token,const float*)>;
+    Completion generate(const Catalog& epoch,Executor& executor,const std::vector<Token>& input,unsigned n,
+                        const Observer& observe={}){
         validate(input,n);
         reset();Hook hook(epoch,&executor);Completion out;out.prompt_tokens=unsigned(input.size());
+        auto feed=[&](Token token){
+            const auto* logits=decode(hook,token);
+            if(observe)observe(token,logits);
+            return logits;
+        };
         const float* logits=nullptr;auto start=Clock::now();
-        for(auto t:input)logits=decode(hook,t);
+        for(auto t:input)logits=feed(t);
         out.prefill_ms=elapsed(start);start=Clock::now();
         for(unsigned i=0;i<n;++i){
             auto next=Token(top_finite(logits,nv_));
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);out.content+=piece(next);
-            if(i+1<n){logits=decode(hook,next);++out.decoded_tokens;}
+            if(i+1<n){logits=feed(next);++out.decoded_tokens;}
         }
-        out.decode_ms=elapsed(start);++completed_;
+        out.decode_ms=elapsed(start);
         return out;
+    }
+public:
+    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
+        auto out=generate(epoch,executor,input,n);
+        ++completed_;
+        return out;
+    }
+    // Local diagnostic, not an HTTP request. Reuse the immutable RAM
+    // slabs and one ordinary full-tensor scratch projection oracle.
+    // No pool is resident while building the reference. Compare the
+    // actual greedy continuation twice with a context reset in between.
+    CompletionVerification verify_completion(const std::vector<Token>& input,unsigned n){
+        validate(input,n);
+        need(n<=64&&input.size()+n<=128,"verification cap: 64 predictions, 128 total positions");
+        Qualification ref;
+        CompletionVerification result;
+        backing_->with_pool(0,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes){
+            StockKernelExecutor oracle(catalog_,context,spans);
+            result.reference=generate(catalog_,oracle,input,n,[&](Token token,const float* logits){
+                (void)top_finite(logits,nv_);
+                ref.inputs.push_back(token);ref.logits.emplace_back(logits,logits+nv_);
+            });
+            oracle.report();
+        });
+        result.expected_positions=ref.inputs.size();
+        result.expected_logits=std::uint64_t(ref.inputs.size())*nv_;
+        result.exact=true;
+        with_epoch(policy::unlimited,[&](const Catalog& epoch,MappedExecutor& executor){
+            for(auto& pass:result.passes){
+                std::size_t position=0;
+                bool prefix=true;
+                auto difference=[&](std::size_t pos){
+                    pass.first_difference=std::min(pass.first_difference,pos);
+                };
+                pass.completion=generate(epoch,executor,input,n,[&](Token token,const float* logits){
+                    if(position>=ref.inputs.size()||ref.inputs[position]!=token){
+                        prefix=false;difference(position);
+                    }
+                    // Only compare logits for a still-identical prefix.
+                    // After greedy divergence they are different tasks.
+                    if(prefix){
+                        ++pass.compared_positions;pass.compared_logits+=nv_;
+                        for(unsigned j=0;j<nv_;++j){
+                            if(std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[position][j]))
+                                ++pass.exact_logits;
+                            else difference(position);
+                        }
+                    }
+                    ++position;
+                });
+                pass.same_tokens=pass.completion.tokens==result.reference.tokens&&
+                    pass.completion.stopped==result.reference.stopped;
+                if(position!=ref.inputs.size())difference(std::min(position,ref.inputs.size()));
+                pass.exact=pass.same_tokens&&pass.compared_logits==result.expected_logits&&
+                    pass.exact_logits==result.expected_logits&&pass.completion.content==result.reference.content;
+                result.exact=result.exact&&pass.exact;
+            }
+        });
+        return result;
     }
     // All calls stay on the owning decoder thread. The callback cannot
     // retain a pointer to a fabric allocation beyond this epoch.
@@ -193,6 +329,8 @@ public:
             <<" selected_slots="<<executor.selected_slots()<<" gpu_slots="<<executor.gpu_slots()
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
+            <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
+            <<" chat_template_backend=llama_builtin"
             <<" production_enabled=no"<<std::endl;
     }
 };

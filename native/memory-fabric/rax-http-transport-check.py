@@ -52,6 +52,38 @@ for line in sys.stdin:
         self.assertIn("rax_api_pool_retiring=yes", out.getvalue())
         self.assertNotIn("content_hex=", out.getvalue())
 
+    def test_prompt_modes(self):
+        code = f"""
+import sys
+print({READY!r})
+for line in sys.stdin:
+    command = line.strip()
+    if command in ("complete 2 78", "chat 2 78", "formatted 2 78", "tokens 2 5"):
+        print({RESULT!r})
+    elif command == "chat 2 79":
+        print("rax_api_error code=chat_template_unsupported")
+    elif command == "quit":
+        break
+    else:
+        print("rax_api_error code=invalid_request")
+"""
+        decoder = self.decoder(code)
+        try:
+            for mode in ("raw", "chat", "formatted"):
+                result = decoder.complete({"prompt": "x", "prompt_mode": mode, "n_predict": 2})
+                self.assertEqual(result["telemetry"]["prompt_mode"], mode)
+                self.assertEqual(result["content"], "ok")
+            result = decoder.complete({"prompt": [5], "n_predict": 2})
+            self.assertEqual(result["telemetry"]["prompt_mode"], "token_ids")
+            with self.assertRaisesRegex(ValueError, "embedded chat template unsupported"):
+                decoder.complete({"prompt": "y", "prompt_mode": "chat", "n_predict": 2})
+            with self.assertRaises(ValueError):
+                decoder.complete({"prompt": [5], "prompt_mode": "chat", "n_predict": 2})
+            with self.assertRaises(ValueError):
+                decoder.complete({"prompt": "x", "prompt_mode": "unknown", "n_predict": 2})
+        finally:
+            decoder.close()
+
     def test_startup_exit(self):
         with self.assertRaisesRegex(RuntimeError, r"exit_code=7 exit_hex=0x00000007"):
             self.decoder("raise SystemExit(7)")
