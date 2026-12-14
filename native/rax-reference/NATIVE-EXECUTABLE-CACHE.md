@@ -44,3 +44,33 @@ expert ID. The cache is bounded to 64 geometries per process; automatic
 cross-version disk pruning and asynchronous GPU shadow validation are future
 work. Native performance must be measured; shape specialization alone does
 not guarantee a speedup.
+
+## Fused activation + routed projection (phase 2)
+
+For Q4_K/Q5_K routed shapes with at least four rows and at most 8192
+columns, the same persisted CUBIN now exports a second executable.
+A CTA quantizes the input into shared memory and computes four rows,
+retaining the exact reference warp reduction order and runtime expert IDs.
+The fused route skips the global scratch preparation kernel. The routed
+workspace remains caller-provided scratch, not a promised prepared output.
+
+Admission compares both native variants with the existing two-launch
+reference on two non-memoized valid calls. CUDA events measure both
+variants, alternating their order. Fusion is selected only if it is at
+least 10% faster on both samples than the native projection alone
+(excluding the split preparation cost: deliberately conservative).
+A losing or mismatching fused variant stays on the split path.
+No full expert FFN or multi-layer fusion is claimed.
+
+Logs: rax_native_fusion=selected|split|failed, exact_checks, wins,
+split_projection_ms, fused_ms; rax_native_dispatch fused=yes|no
+and preparation_launches=0|1. Set ROOTS_RAX_NATIVE_FUSION=0 to keep
+the split native route. ROOTS_RAX_NATIVE_CACHE_DIR overrides the local
+cache directory for isolation/benchmarking. The generated source hash
+changes, so older projection-only CUBINs are not reused for this phase.
+
+On your hardware validate the same routed fixture and completion verifier
+with fusion enabled and disabled, then repeat after restart. Include varied
+prompts, direct and indirect routes, duplicate IDs, invalid/missing IDs and
+memo hits. Fused candidates may lose because they repeat quantization per
+four rows; this is why the measured selector is necessary.

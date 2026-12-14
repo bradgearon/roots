@@ -450,6 +450,13 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
         const ExpertRegion* table,const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
         std::uint8_t* scratch,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr){
     const auto& m=p.matrix;
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    auto* executable=native_cache::find(p,INDIRECT);
+    // The fused native program owns preparation in shared memory. Only
+    // a qualified, faster candidate can bypass the original preparation.
+    if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream,true))
+        return cudaSuccess;
+#endif
     auto* q=reinterpret_cast<std::uint32_t*>(scratch+m.high_offset);
     auto* ds=reinterpret_cast<float2*>(scratch+m.scale_offset);
     auto* sums=reinterpret_cast<std::int16_t*>(ds+m.cols/32);
@@ -458,7 +465,6 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     dim3 grid(m.rows,p.slots);
 #if defined(ROOTS_RAX_NATIVE_CACHE)
-    auto* executable=native_cache::find(p,INDIRECT);
     if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream))
         return cudaSuccess;
 #endif
