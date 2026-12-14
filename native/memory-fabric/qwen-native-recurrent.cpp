@@ -257,7 +257,10 @@ int main(int argc,char** argv){
         for(unsigned pass=0;pass<2;++pass){
             position=0;for(uint32_t h=0;h<heads;++h)step(zero,h);
         }
-        for(auto& g:graphs)require(g.ready(),"session graph warmup failed");
+        // Only trunk and individual head graphs can be warmed here.
+        // The optional frame graph consumes predictor tables supplied by T
+        // and is compiled/qualified by the controller's first C requests.
+        for(size_t i=0;i<=heads;++i)require(graphs.at(i).ready(),"session graph warmup failed");
         // Reset logical length. Old cache rows cannot be observed because the
         // dynamic attention kernel only reads [0,current_position].
         position=0;
@@ -317,6 +320,7 @@ int main(int argc,char** argv){
                     mem.upload(ptr(input),value.data(),d*4);mem.upload(ptr(frame_codes),&first_code,4);
                     mem.upload(ptr(frame_params),params.data(),sizeof(params));
                     launch(programs.size()-1);
+                    require(graphs.back().ready(),"predictor frame graph warmup failed");
                     std::array<float,16> codes{};mem.download(ptr(frame_codes),codes.data(),sizeof(codes));
                     std::array<uint32_t,15> result{};
                     for(size_t g=0;g<heads;++g){float v=codes[g+1];require(std::isfinite(v)&&v>=0&&v<vocab&&std::floor(v)==v,"frame graph invalid token");result[g]=uint32_t(v);}
