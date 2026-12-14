@@ -99,7 +99,7 @@ static int rct_encoder_check(){
         inputs[j][c]=float(std::cos((c+1)*(j+1)*.017));
     calibrate(inputs,cols);
     std::vector<I8> dict(128);
-    for(unsigned i=4;i<dict.size();++i)dict[i]=I8((i*37)%121-60);
+    for(unsigned i=4;i<dict.size();++i)dict[i]=I8(int((i*37)%121)-60);
     std::vector<U16> initial(rows,encode(.025)),actual(rows),expected=initial;
     std::vector<U8> codes(rows*64),reference(codes.size());
     roots::rct::encode_gpu::assign(w.data(),rows,unsigned(hessian.size()),dict.data(),32,
