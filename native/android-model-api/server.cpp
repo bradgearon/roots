@@ -19,9 +19,10 @@ static unsigned number(const char* s,unsigned low,unsigned high){
     require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
 }
 int main(int argc,char** argv)try{
-    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rwm|rct-project PATH [--id N] [--gpu] [--provider cpu|xnnpack] [--ctx N] [--threads N] [--port N]");
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rwm|rct-project|rax-q4k PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider cpu|xnnpack] [--ctx N] [--threads N] [--port N]");
     const std::string format=argv[1],path=argv[2];
     unsigned port=18083,threads=4,ctx=512,id=2048;bool gpu=false;std::string provider="cpu";
+    unsigned rows=0,cols=0;uint64_t offset=0;
     for(int i=3;i<argc;++i){
         std::string s=argv[i];if(s=="--gpu"){gpu=true;continue;}
         require(i+1<argc,"missing option value");
@@ -30,13 +31,16 @@ int main(int argc,char** argv)try{
         else if(s=="--ctx")ctx=number(argv[++i],128,32768);
         else if(s=="--id")id=number(argv[++i],0,2047);
         else if(s=="--provider")provider=argv[++i];
+        else if(s=="--rows")rows=number(argv[++i],1,65536);
+        else if(s=="--cols")cols=number(argv[++i],256,65536);
+        else if(s=="--offset"){std::string v=argv[++i];require(!v.empty()&&v.find_first_not_of("0123456789")==std::string::npos,"offset must be decimal");offset=std::stoull(v);}
         else throw std::invalid_argument("unknown option");
     }
     const char* secret=std::getenv("ROOTS_RESIDENT_API_KEY");
     require(secret&&std::string(secret).size()>=16&&std::string(secret).size()<=256,"set ROOTS_RESIDENT_API_KEY (16-256 bytes)");
     const std::string key=secret;
     struct BackendGuard {bool active=false;~BackendGuard(){if(active)llama_backend_free();}} guard;
-    std::unique_ptr<GgufSession> gguf;std::unique_ptr<PackedMatrix> rct;
+    std::unique_ptr<GgufSession> gguf;std::unique_ptr<PackedMatrix> rct;std::unique_ptr<Q4K> rax;
 #ifdef ROOTS_MOBILE_ONNX
     std::unique_ptr<OnnxSession> onnx;
 #endif
@@ -44,6 +48,7 @@ int main(int argc,char** argv)try{
     if(format=="gguf"){llama_backend_init();guard.active=true;gguf=std::make_unique<GgufSession>(path,gpu,ctx,threads,threads);route=gguf->device();}
     else if(format=="rwm"){require(!gpu,"RCT GPU route unavailable");rct=std::make_unique<PackedMatrix>(path);route="rct-packed-cpu-reference";}
     else if(format=="rct-project"){require(!gpu&&id<2048,"RCT package projection requires --id and CPU");rct=std::make_unique<PackedMatrix>(path,id);route="rct-packed-cpu-reference";}
+    else if(format=="rax-q4k"){require(!gpu&&rows&&cols,"RAX Q4_K reference requires explicit geometry");rax=std::make_unique<Q4K>(path,offset,rows,cols);route="rax-q4k-packed-cpu-reference";}
     else if(format=="rct")throw std::runtime_error("full RCT package generation requires native Android omitted-weight graph hooks; never substituting base.gguf");
     else if(format=="onnx"){
 #ifdef ROOTS_MOBILE_ONNX
@@ -89,6 +94,11 @@ int main(int argc,char** argv)try{
                 auto x=p.at("data").get<std::vector<float>>();auto y=rct->project(x);
                 require(y.size()<=262144,"HTTP output limit");
                 outputs.push_back({{"name","output"},{"shape",{rct->rows()}},{"data",y}});
+            }else if(rax){
+                const auto& data=p.at("data");require(data.is_array()&&data.size()==rax->cols(),"RAX activation extent");
+                std::vector<int8_t> x; x.reserve(data.size());
+                for(const auto& v:data){require(v.is_number_integer(),"RAX activation must be signed int8");auto q=v.get<int64_t>();require(q>=-128&&q<=127,"RAX signed int8 range");x.push_back(int8_t(q));}
+                auto y=rax->project(x);outputs.push_back({{"name","output"},{"shape",{rax->rows()}},{"data",y}});
             }
 #ifdef ROOTS_MOBILE_ONNX
             else if(onnx){
