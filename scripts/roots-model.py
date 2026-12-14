@@ -121,17 +121,18 @@ def run(args,log,timeout=1800,env=None):
 def fields(text,prefix):
     return [opt.fields(line) for line in text.splitlines() if line.startswith(prefix)]
 
-def candidates(directory,base,size,limit,first_gpu_layer=0):
+def candidates(directory,base,size,limit,first_gpu_layer=0,coverage="ffn"):
     # First version uses the existing activation-calibrated RWM1 encoder,
     # only ordinary 2-D FFN projections; experts and unsupported types stay stock.
     rows=[]
     for name,(dims,typ,offset) in directory.items():
-        match=re.fullmatch(r"blk\.(\d+)\.ffn_(?:gate|up|down|gate_up)\.weight",name)
+        pattern=r"blk\.(\d+)\.(?:ffn_(?:gate|up|down|gate_up)|attn_(?:q|k|v|qkv|output|gate))\.weight" if coverage=="projections" else r"blk\.(\d+)\.ffn_(?:gate|up|down|gate_up)\.weight"
+        match=re.fullmatch(pattern,name)
         if not match or int(match[1])<first_gpu_layer:continue
-        if len(dims)!=2 or typ not in (0,1,8,14,30):continue
+        if len(dims)!=2 or typ not in (0,1,8,12,13,14,30):continue
         c,r=dims
         if not (256<=c<=65536 and c%256==0 and 1<=r<=1048576 and 4096<=r*c<=256_000_000):continue
-        n=r*(c//32*34 if typ==8 else c//256*210 if typ==14 else c*(4 if typ==0 else 2))
+        n=r*(c//32*34 if typ==8 else c//256*{12:144,13:176,14:210}[typ] if typ in (12,13,14) else c*(4 if typ==0 else 2))
         require(base+offset+n<=size,"candidate exceeds GGUF extent")
         rows.append((r,c,typ,base+offset,n,0,name))
     rows.sort(key=lambda v:(-v[4],v[-1]))
@@ -227,7 +228,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(a.rct_layers>=2,"RCT requires at least one GPU repeating layer")
     print(f"rct_tier_plan=yes gpu_layers={a.rct_layers} first_gpu_layer={first_gpu} ordinary_overflow=system_ram execution=cpu_gpu_split dynamic_dma_paging=no",flush=True)
     require(meta.get("split.count",1)==1 and not any(v for k,v in meta.items() if k.endswith(".expert_count")),"RCT first version excludes split and MoE models")
-    rows=candidates(directory,base,size,a.matrices,first_gpu)
+    rows=candidates(directory,base,size,a.matrices,first_gpu,a.coverage)
     require(rows,"no eligible Q6_K/Q8_0/F16/F32/BF16 FFN matrices in GPU suffix; retain ordinary GGUF")
     package=entry/"package";package.mkdir();weights=package/"weights";weights.mkdir()
     work=entry/"calibration";work.mkdir()
@@ -308,6 +309,20 @@ def select_route(rows,goal,minimum=5):
         if metric(r)<metric(best)*(1-minimum/100):best=r
     return best
 
+def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy):
+    if policy=="off":return
+    baseline=select_route([x for x in rows if "--cuda-streaming" not in x["args"]],goal)
+    try:
+        candidate=rct_trial(engine,Path(baseline["package"]),[*baseline["args"],"--rax-live","4","--rax-backend-filter","q6"],
+            entry,"rax-q6",prompt,context,tokens)
+        log=(entry/"rax-q6.log").read_text(encoding="utf-8",errors="replace")
+        coverage=fields(log,"rax_backend_coverage=yes")
+        require(coverage and int(coverage[-1].get("q6_matrices",0))>0,"Q6 RAX has no live backend submissions")
+        require(candidate["token_sha256"]==baseline["token_sha256"],"Q6 RAX token parity rejected")
+        rows.append(dict(candidate,package=baseline["package"],tokens=tokens))
+    except (ValueError,OSError,subprocess.SubprocessError) as e:
+        failures.append(str(e));progress("detail","RAX fallback",str(e))
+
 def preferred_map(model, explicit=None):
     if explicit:
         return opt.discover_map(model, [model.parent], explicit)
@@ -370,7 +385,7 @@ def main_prepare(a):
         engine=opt.identity(engine,True),probe=opt.identity(probe,True) if probe else None,
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
-        prompt=a.prompt,matrices=a.matrices,quality=[a.min_agreement,a.max_kl,a.max_nll],
+        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
@@ -446,6 +461,7 @@ def main_prepare(a):
                     failures.append(str(e));progress("detail","fallback",str(e))
             except (ValueError,OSError,subprocess.SubprocessError) as e:
                 failures.append(str(e));progress("detail","fallback",str(e))
+            try_rax(engine,rows,failures,trial,a.prompt,a.context,a.tokens,a.goal,a.rax)
             best=select_route(rows,a.goal)
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
@@ -480,6 +496,58 @@ def validate(p,verify_source=False):
         # Native loader validates actual file/archive/packed-map contents.
         require(gpu_free()>1536*MIB,"CUDA residency headroom unavailable")
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(c.get("rct_layers") or 256)
+
+def requalify(a):
+    # Rebind an already encoded RCT package to the current native runtime.
+    # Never rewrite the previous qualified plan or its archives.
+    old=json.loads(a.plan.resolve(strict=True).read_text(encoding="utf-8"))
+    c=dict(old["config"])
+    require(c["schema"]==1 and c["format"]=="rct","requalification requires an existing RCT plan")
+    package=Path(old["package"]).resolve(strict=True)
+    require(sha(package/"package.rct")==old["package_sha256"],"existing package manifest changed")
+    select_gpu(c["device_uuid"])
+    previous=c.get("rct_layers") or 256
+    layers=a.layers or previous
+    require(previous<=layers<=256,"requalification cannot move omitted GPU projections to CPU")
+    os.environ["ROOTS_RCT_GPU_LAYERS"]=str(layers)
+    engine=(a.engine or ROOT/"build/rct/Release/roots-rct.exe").resolve(strict=True)
+    entry=Path(tempfile.mkdtemp(prefix="requalify-",dir=a.plan.resolve().parent))
+    prompt,context,tokens=c["prompt"],c["context"],c["tokens"]
+    goal=a.goal or c["goal"];failures=[]
+    flags=list(old["args"])
+    # Remove graph-specific and RAX flags from the reference.
+    for flag in ("--cuda-streaming","--rax-live","--rax-backend-filter"):
+        if flag in flags:
+            i=flags.index(flag);del flags[i:i+2]
+    ref=rct_trial(engine,package,flags,entry,"reference",prompt,context,tokens)
+    original_hash=next((x["token_sha256"] for x in old["candidates"] if x["label"]==old["route"]),None)
+    require(ref["token_sha256"]==original_hash,"requalified runtime token mismatch against prior qualified plan")
+    rows=[dict(ref,package=str(package),tokens=tokens)]
+    if not (package/"compact.zero-blocks").exists():
+        try:
+            source=Path(c["source"]["path"])
+            chosen=preferred_map(source,a.map or (Path(c["map"]["path"]) if c.get("map") else None))
+            require(chosen is not None,"original RootsMap unavailable")
+            # Preserve the completed archives; create new compact shards only.
+            compact=entry/"compact";packed=entry/"packed.rootsmap"
+            run([engine,"prepare-compact",package,compact,"1"],entry/"compact.log")
+            run([engine,"prepare-packed-map",compact,chosen,packed],entry/"packed.log")
+            row=rct_trial(engine,compact,packed_flags(packed),entry,"packed",prompt,context,tokens)
+            require(row["token_sha256"]==ref["token_sha256"],"packed route token mismatch")
+            rows.append(dict(row,package=str(compact),tokens=tokens))
+        except (ValueError,OSError,subprocess.SubprocessError) as e:
+            failures.append(str(e));print("Packed route rejected:",e,flush=True)
+    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax)
+    best=select_route(rows,goal)
+    c.update(engine=opt.identity(engine,True),planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
+        hardware=opt.hardware(),rct_layers=layers,layers=layers,goal=goal,rax=a.rax)
+    result=dict(old,config=c,route=best["label"],package=best["package"],args=best["args"],
+        package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
+        placement=dict(device="CUDA0",requested_gpu_layers=layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),
+        layer_order="native runtime")
+    plan=entry/"model.plan.json";atomic_json(plan,result)
+    print("roots_model_plan="+json.dumps(dict(path=str(plan),reused=False,format="rct")),flush=True)
+    return 0
 
 def replay(a):
     p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
@@ -518,7 +586,8 @@ def qualify_stream(a):
 def self_test():
     rows=candidates({"blk.0.ffn_up.weight":([256,512],8,0),"blk.0.attn_q.weight":([256,512],8,0),
         "blk.1.ffn_down.weight":([256,512],12,0)},1024,1024+512*272,20)
-    assert len(rows)==1 and rows[0][-1]=="blk.0.ffn_up.weight"
+    assert len(rows)==2 and rows[0][-1]=="blk.0.ffn_up.weight"
+    assert len(candidates({"blk.0.attn_q.weight":([256,512],14,0)},1024,1024+512*210,20,0,"projections"))==1
     assert layers_for({"blk.0.x":None,"blk.1.x":None},1024,2*1024**3)==256
     baseline=dict(startup_ms=100,ttft_ms=10,decode_tps=10,tokens=20)
     candidate=dict(baseline,startup_ms=70)
@@ -540,9 +609,16 @@ def main():
     q.add_argument("--goal",choices=("startup","decode","total"),default="total")
     q.add_argument("--context",type=int,default=1024);q.add_argument("--tokens",type=int,default=32)
     q.add_argument("--prompt",default=PROMPT);q.add_argument("--layers",type=int,help="GPU layers including output; default automatic")
-    q.add_argument("--matrices",type=int,default=20);q.add_argument("--workers",type=int,default=2)
+    q.add_argument("--matrices",type=lambda v:217 if v=="all" else int(v),default=20)
+    q.add_argument("--coverage",choices=("ffn","projections"),default="ffn")
+    q.add_argument("--rax",choices=("off","q6"),default="off")
+    q.add_argument("--workers",type=int,default=2)
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
+    b=sub.add_parser("requalify",help="Benchmark an existing RCT package without reencoding")
+    b.add_argument("--plan",type=Path,required=True);b.add_argument("--engine",type=Path);b.add_argument("--map",type=Path)
+    b.add_argument("--layers",type=int);b.add_argument("--goal",choices=("startup","decode","total"))
+    b.add_argument("--rax",choices=("off","q6"),default="q6")
     r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     t=sub.add_parser("qualify-stream")
@@ -556,6 +632,7 @@ def main():
     a=p.parse_args()
     if a.action=="self-test":return self_test()
     if a.action=="run":return replay(a)
+    if a.action=="requalify":return requalify(a)
     if a.action=="qualify-stream":return qualify_stream(a)
     if a.action in ("treemap","rootsmap"):return treemap(a)
     require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
