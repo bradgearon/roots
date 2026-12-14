@@ -570,7 +570,7 @@ def main_prepare(a):
     finally:
         lock.unlink(missing_ok=True)
 
-def validate(p,verify_source=False):
+def validate(p,verify_source=False,engine_override=None):
     c=p["config"]
     select_gpu(c["device_uuid"])
     require(c["schema"]==1 and c["format"] in ("gguf","rct"),"unsupported model plan schema or format")
@@ -593,8 +593,13 @@ def validate(p,verify_source=False):
         require(current==expected,"source model identity changed")
     # The native RCT package is self-contained; the original GGUF is not
     # a runtime dependency. Its digest remains in the preparation provenance.
-    require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],
-        "runtime or hardware changed; "+("use roots requalify --plan PLAN (no reencoding)" if c["format"]=="rct" else "replan"))
+    require(opt.hardware()==c["hardware"],"hardware changed; requalify on the current device")
+    if engine_override is None:
+        require(opt.identity(c["engine"]["path"],True)==c["engine"],
+            "runtime changed; "+("use roots requalify --plan PLAN (no reencoding)" if c["format"]=="rct" else "replan"))
+    else:
+        require(c["format"]=="rct" and engine_override.resolve(strict=True).is_file(),"explicit local RCT engine required")
+        print("roots_engine_override=explicit runtime_requalification_required=yes path="+str(engine_override),file=sys.stderr,flush=True)
     if c["format"]=="gguf":
         require(sha(Path(p["profile"]))==p["profile_sha256"],"stock profile changed")
         opt.check_single_profile(json.loads(Path(p["profile"]).read_text(encoding="utf-8")))
@@ -721,49 +726,79 @@ def run_resident(a):
     finally:
         decoder.close()
 
+def rct_launch(a,serve=False):
+    p=json.loads(a.plan.read_text(encoding="utf-8"))
+    c=p["config"];require(c["format"]=="rct","RCT plan required")
+    # An explicit local engine override is experimental; package identity,
+    # device identity and native per-block verification remain mandatory.
+    validate(p,a.verify_source,engine_override=a.host)
+    engine=(a.host.resolve(strict=True) if a.host else c["engine"]["path"])
+    workers=a.selection is not None
+    require(not workers or a.selection in ("gpu@auto+workers","gpu@auto+elastic+workers"),
+        "RCT worker selection must be gpu@auto+workers or gpu@auto+elastic+workers")
+    require(a.gpu_layers is None,"RCT workers own logical placement; do not specify --gpu-layers")
+    flags=profile_args(p)
+    compact=(Path(p["package"])/"compact.zero-blocks").exists()
+    mp=a.map
+    if workers and "--map" not in flags and mp is None and not compact:
+        source=Path(c["source"]["path"])
+        if source.is_file():mp=preferred_map(source)
+        if mp is None and c.get("map"):mp=Path(c["map"]["path"])
+    if mp:
+        require(not compact,"explicit ordinary map requires uncompacted package; retain the saved packed map")
+        flags=array_flags(mp.resolve(strict=True))
+        if a.rax=="plan" and "--rax-live" in p["args"]:
+            for flag in ("--rax-live","--rax-backend-filter"):
+                if flag in p["args"]:
+                    k=p["args"].index(flag);flags+=p["args"][k:k+2]
+    if workers:
+        require("--map" in flags,"RCT workers require existing RootsMap; pass --map PATH")
+        require("--cuda-streaming" not in flags,"RCT workers need the non-streaming array route")
+        flags+=["--workers-auto","1"]
+    if a.rax!="plan" or workers:
+        family=("all" if workers else "plan") if a.rax=="plan" else a.rax
+        for flag in ("--rax-live","--rax-backend-filter"):
+            if flag in flags:
+                k=flags.index(flag);del flags[k:k+2]
+        if family!="off":
+            require("--cuda-streaming" not in flags,"RAX requires non-streaming route")
+            flags+=["--rax-live","4","--rax-backend-filter",family]
+    require(not (serve or a.interactive) or "--cuda-streaming" not in flags,"retained service requires non-streaming route")
+    ctx=a.context or c["context"];tokens=a.tokens or c["tokens"]
+    require(512<=ctx<=8192 and 1<=tokens<=1024,"RCT context/token bounds")
+    cmd=[str(engine),"--package",p["package"],"--speed","--ctx",ctx,"--tokens",tokens,*flags]
+    for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
+        if value is not None:
+            require(1<=value<=128,"thread bounds");cmd += [flag,value]
+    if serve:cmd+=["--serve-native"]
+    elif a.interactive:cmd+=["--interactive"]
+    else:cmd+=["--prompt",a.prompt or c["prompt"]]
+    if a.prompt_mode!="chat":cmd+=["--raw"]
+    if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
+    if "--map" in flags:
+        print("roots_execution_storage=rootsmap map="+str(flags[flags.index("--map")+1]),file=sys.stderr,flush=True)
+    else:print("roots_execution_storage=mapped no_explicit_array=yes",file=sys.stderr,flush=True)
+    chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
+    env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full_audit else chosen.get("qualification","full"))
+    if workers:
+        print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner remote_mesh=no",file=sys.stderr,flush=True)
+    return [str(v) for v in cmd],env
+
 def replay(a):
     if a.model is not None:return run_resident(a)
-    require(a.selection is None and a.host is None and a.gpu_layers is None and a.context is None and
-        a.threads is None and a.threads_batch is None and a.prompt_mode=="chat",
-        "resident worker selections apply to raw GGUF --model; RCT plans use their own qualified dense scheduler")
-    p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
-    prompt=a.prompt or c["prompt"];tokens=a.tokens or c["tokens"]
-    require(1<=tokens<=1024,"token limit")
     require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
-    if c["format"]=="gguf":
-        require(a.rax in ("plan","off") and not a.benchmark and not a.interactive,"these options require an RCT plan")
-        cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",prompt,"--tokens",tokens]
-    else:
-        flags=profile_args(p)
-        if a.map:
-            require(not (Path(p["package"])/"compact.zero-blocks").exists(),"explicit ordinary map requires an uncompacted package")
-            flags=array_flags(a.map.resolve(strict=True))
-            if a.rax=="plan" and "--rax-live" in p["args"]:
-                for flag in ("--rax-live","--rax-backend-filter"):
-                    if flag in p["args"]:
-                        i=p["args"].index(flag);flags+=p["args"][i:i+2]
-        if a.rax!="plan":
-            for flag in ("--rax-live","--rax-backend-filter"):
-                if flag in flags:
-                    i=flags.index(flag);del flags[i:i+2]
-            if a.rax!="off":
-                require("--cuda-streaming" not in flags,"RAX requires non-streaming route; requalify with quick mode")
-                flags+=["--rax-live","4","--rax-backend-filter",a.rax]
-        if a.interactive:
-            require("--cuda-streaming" not in flags,"interactive requires non-streaming route")
-        cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--tokens",tokens,*flags]
-        if a.interactive:cmd+=["--interactive"]
-        else:cmd+=["--prompt",prompt]
-        if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
-        if "--map" in flags:
-            mp=flags[flags.index("--map")+1]
-            print("roots_execution_storage=rootsmap map="+str(mp),file=sys.stderr,flush=True)
-        else:
-            print("roots_execution_storage=mapped no_explicit_array=yes",file=sys.stderr,flush=True)
-    env=dict(os.environ)
+    p=json.loads(a.plan.read_text(encoding="utf-8"));c=p["config"]
     if c["format"]=="rct":
-        chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
-        env["ROOTS_RCT_QUALIFICATION"]="full" if a.full_audit else chosen.get("qualification","full")
+        cmd,env=rct_launch(a)
+    else:
+        require(a.selection is None and a.host is None and a.gpu_layers is None and a.context is None and
+            a.threads is None and a.threads_batch is None and a.prompt_mode=="chat" and
+            a.rax in ("plan","off") and not a.benchmark and not a.interactive and not a.map,
+            "these options require an RCT plan")
+        validate(p,a.verify_source)
+        tokens=a.tokens or c["tokens"];require(1<=tokens<=1024,"token limit")
+        cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",a.prompt or c["prompt"],"--tokens",tokens]
+        env=dict(os.environ)
     return subprocess.run([str(v) for v in cmd],check=False,env=env).returncode
 
 
@@ -867,8 +902,8 @@ def main():
     model_input.add_argument("--plan",type=Path,help="Qualified RCT/GGUF plan")
     model_input.add_argument("--model",type=Path,help="Raw GGUF through the same resident RAX host as the server")
     r.add_argument("--prompt");r.add_argument("--tokens",type=int)
-    r.add_argument("--selection",help="Resident host selection, default gpu@auto+elastic+workers")
-    r.add_argument("--host",type=Path,help="Resident RAX host executable")
+    r.add_argument("--selection",help="Use gpu@auto+elastic+workers with an RCT plan (experimental dense pager) or raw resident host")
+    r.add_argument("--host",type=Path,help="Explicit local native engine override for RCT tests, or resident RAX host executable")
     r.add_argument("--gpu-layers",type=int);r.add_argument("--context",type=int)
     r.add_argument("--threads",type=int);r.add_argument("--threads-batch",type=int)
     r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="chat")
