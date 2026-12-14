@@ -1,5 +1,6 @@
 #pragma once
 #include <condition_variable>
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <stdexcept>
