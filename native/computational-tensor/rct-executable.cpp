@@ -1159,7 +1159,8 @@ static void prepare_compact(const fs::path& source,const fs::path& destination,u
 }
 // Offline packed-map preparation from a verified compact package. Reuse
 // lane geometry, not the original physical weight payload or launcher.
-static void prepare_packed_map(const fs::path& package,const fs::path& original_map,const fs::path& output){
+static void prepare_packed_map(const fs::path& package,const fs::path& original_map,const fs::path& output,
+                               const std::vector<unsigned>& lane_weights={}){
     namespace ss=roots::memory::striped;
     const auto dir=fs::absolute(package);
     std::ifstream in(dir/"package.rct");
@@ -1198,11 +1199,35 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
     verify_blocks(base,block,hashes);
     auto logical=ss::read_map(original_map);
     require(logical.size==bytes,"packed source original map size");
+    // Reuse the weighted virtual-finish planner from the striped llama
+    // ingress. Charge actual live bytes rather than synthetic zero holes.
+    // Preserve the logical offsets, lane roots and 64 MiB stripe geometry.
+    if(!lane_weights.empty()){
+        require(lane_weights.size()==logical.files.size(),"one packed weight required per original map lane");
+        std::vector<std::uint64_t> physical(logical.files.size(),0),live(logical.files.size(),0);
+        for(auto& region:logical.regions){
+            std::uint64_t n=0;
+            for(auto at=region.logical;at<region.logical+region.length;at+=block)
+                if(!mask.at(std::size_t(at/block)))n+=std::min(block,region.logical+region.length-at);
+            std::size_t best=0;
+            for(std::size_t i=1;i<live.size();++i)
+                if((static_cast<long double>(live[i])+n)/lane_weights[i]<(static_cast<long double>(live[best])+n)/lane_weights[best])best=i;
+            region.lane=static_cast<std::uint32_t>(best);region.physical=physical[best];
+            physical[best]+=region.length;live[best]+=n;
+        }
+        ss::validate(logical);
+        for(std::size_t i=0;i<live.size();++i){
+            require(live[i]>0,"weighted packed map empty lane");
+            std::cout<<"rct_packed_map_plan_lane=yes lane="<<i<<" weight="<<lane_weights[i]
+                <<" stored_bytes="<<live[i]<<" source_path="<<std::quoted(logical.files[i].u8string())<<"\n";
+        }
+    }
     auto p=ss::bind_packed(std::move(logical),block,std::move(mask));
     const auto stats=ss::prepare_packed(base.data,std::move(p),output);
     require(stats.written==bytes-count*block,"packed output extent");
     std::cout<<"rct_packed_map_prepared=yes logical_bytes="<<bytes<<" stored_shard_bytes="<<stats.written
         <<" omitted_bytes="<<count*block<<" elapsed_ms="<<stats.ms
+        <<" weighted_live_placement="<<(!lane_weights.empty()?"yes":"no")
         <<" source_integrity=yes original_map_unchanged=yes launcher_changed=no\n";
 }
 // Storage-only ceiling probe, using the same unbuffered IOCP reader as
@@ -1363,7 +1388,7 @@ static void help(){
         <<"         --deferred-window-retire 0|1|2 (existing|deferred|deferred + spare, mode 4)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
         <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n"
-        <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP\n";
+        <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP [LANE_WEIGHT ...]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -1618,7 +1643,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-map-bench-v24\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-weighted-packed-v25\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -1626,8 +1651,10 @@ int main(int argc,char** argv)try{
             argc==5?runnable::number(argv[4],1,8):0);return 0;
     }
     if(argc>1&&std::string(argv[1])=="prepare-packed-map"){
-        if(argc!=5)throw std::invalid_argument("prepare-packed-map requires compact package, original map, output map");
-        runnable::prepare_packed_map(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]));return 0;
+        if(argc<5||argc>21)throw std::invalid_argument("prepare-packed-map requires compact package, original map, output map, optional lane weights");
+        std::vector<unsigned> weights;
+        for(int i=5;i<argc;++i)weights.push_back(runnable::number(argv[i],1,1000000));
+        runnable::prepare_packed_map(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),weights);return 0;
     }
     if(argc>1&&std::string(argv[1])=="bench-map"){
         if(argc!=6)throw std::invalid_argument("bench-map MAP WINDOW_MIB QUEUE_DEPTH CHUNK_KIB");
