@@ -311,6 +311,7 @@ def encode_rct(a,entry,source,info,engine,probe):
         def encode(row):
             i=row[0];image=weights/f"{i}.rwm"
             progress("matrix_state",i,"encoding")
+            print(f"rct_encode_start=yes matrix={i} tensor={row[-1]}",flush=True)
             report=run([probe,"encode",package/"base.gguf",selection,i,work,image],entry/f"encode-{i}.log",timeout=7200,env=encoder_env)
             if a.encoder=="cuda":
                 assignments=fields(report,"rct_gpu_assign=yes")
@@ -325,8 +326,30 @@ def encode_rct(a,entry,source,info,engine,probe):
             result=(i,n,sha(image))
             progress("matrix_state",i,"complete")
             return result
+        records_by_id={}
+        completed=0
+        total=len(selected)
         with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
-            records=list(pool.map(encode,selected))
+            pending={pool.submit(encode,row):row for row in selected}
+            try:
+                while pending:
+                    done,_=concurrent.futures.wait(pending,timeout=30,return_when=concurrent.futures.FIRST_COMPLETED)
+                    if not done:
+                        active=", ".join(str(row[0]) for row in pending.values())
+                        print(f"rct_encode_heartbeat=yes complete={completed} total={total} pending={len(pending)} matrix_ids={active[:200]}",flush=True)
+                        continue
+                    for future in done:
+                        row=pending.pop(future)
+                        record=future.result()
+                        records_by_id[record[0]]=record
+                        completed+=1
+                        print(f"rct_encode_progress=yes complete={completed} total={total} matrix={record[0]} archive_bytes={record[1]}",flush=True)
+                        progress("units",completed,total,"Encoding projections","matrices")
+            except BaseException:
+                for future in pending:future.cancel()
+                pool.shutdown(wait=False,cancel_futures=True)
+                raise
+        records=[records_by_id[row[0]] for row in selected]
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
     # Held-out teacher forcing checks the actual native decoder, not just
     # a matrix reconstruction score. This is approximate, not token parity
