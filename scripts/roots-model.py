@@ -639,8 +639,8 @@ def main_prepare(a):
                     args=list(candidate["args"])
                     for flag,value in (("--startup-route","mapped"),("--native-batch","16"),("--shared-batch-workspace","1")):
                         if flag not in args:args.extend([flag,value])
-                    if a.rct_layers==256 and "--workers-auto" not in args:args.extend(["--workers-auto","1"])
-                    expected_workers="yes" if "--workers-auto" in args else "no"
+                    if "--workers-auto" not in args:args.extend(["--workers-auto","1" if a.rct_layers==256 else "0"])
+                    expected_workers="yes" if args[args.index("--workers-auto")+1]=="1" else "no"
                     # Store the settings actually measured, including the
                     # same workers mode the HTTP server will use.
                     log=trial/("cold-"+candidate["label"]+".log")
