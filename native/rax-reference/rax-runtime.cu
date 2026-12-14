@@ -451,7 +451,7 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
         std::uint8_t* scratch,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr){
     const auto& m=p.matrix;
 #if defined(ROOTS_RAX_NATIVE_CACHE)
-    auto* executable=native_cache::find(p,INDIRECT);
+    auto* executable=native_cache::find(p,INDIRECT,stream);
     // The fused native program owns preparation in shared memory. Only
     // a qualified, faster candidate can bypass the original preparation.
     if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream,true))

@@ -42,6 +42,10 @@ inline bool enabled(){
     static const bool value=[] { const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE");return !p||std::string(p)!="0"; }();
     return value;
 }
+// Only the dedicated GPU regression test uses a bounded synchronous wait.
+inline bool test_wait(){
+    static const bool value=[] {const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE_TEST_WAIT");return p&&std::string(p)=="1";}();return value;
+}
 inline bool fusion_enabled(){
     static const bool value=[] {const auto* p=std::getenv("ROOTS_RAX_NATIVE_FUSION");return !p||std::string(p)!="0";}();return value;
 }
@@ -175,7 +179,7 @@ struct Live{
 };
 // Each dispatch thread binds its own modules to its current context.
 // Modules live for the owning CUDA context; never unload in-flight code.
-inline Live* find(const RoutedPlan& p,bool indirect)noexcept{
+inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream)noexcept{
     if(!enabled())return nullptr;
     try{
         CUcontext ctx{};if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx)return nullptr;
@@ -203,7 +207,17 @@ inline Live* find(const RoutedPlan& p,bool indirect)noexcept{
         if(!live->entry)live->entry=cache().request(s);
         if(!live->entry||live->entry->failed)return nullptr;
         if(!live->function){
-            auto image=live->entry->image.load(std::memory_order_acquire);if(!image)return nullptr;
+            cudaStreamCaptureStatus capture{};
+            if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return nullptr;
+            auto image=live->entry->image.load(std::memory_order_acquire);
+            if(!image&&test_wait()){
+                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
+                while(!image&&!live->entry->failed&&std::chrono::steady_clock::now()<until){
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    image=live->entry->image.load(std::memory_order_acquire);
+                }
+            }
+            if(!image)return nullptr;
             if(cuModuleLoadData(&live->module,image->data())!=CUDA_SUCCESS||
                cuModuleGetFunction(&live->function,live->module,"rax_native_projection")!=CUDA_SUCCESS){
                 live->rejected=true;std::fprintf(stderr,"rax_native_load_failed sm=%u\n",s.sm);return nullptr;

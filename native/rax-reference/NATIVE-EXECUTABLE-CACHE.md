@@ -74,3 +74,14 @@ with fusion enabled and disabled, then repeat after restart. Include varied
 prompts, direct and indirect routes, duplicate IDs, invalid/missing IDs and
 memo hits. Fused candidates may lose because they repeat quantization per
 four rows; this is why the measured selector is necessary.
+
+
+The CUDA CTest target rax-native-cache-restart runs the routed GPU fixture
+twice in an isolated temporary directory, requires a compiled/persisted
+binary on the first invocation and a disk hit with no recompilation on the
+second, and checks that both invocations actually qualify and dispatch
+native code. It also requires two successful fused comparisons, regardless
+of which route wins. The test-only environment ROOTS_RAX_NATIVE_CACHE_TEST_WAIT=1
+allows each discovery to wait up to 60 seconds for the worker so a small
+fixture cannot terminate before asynchronous compilation finishes.
+Never enable this wait in production inference.
