@@ -531,3 +531,45 @@ before enabling fast loads without readback; test concurrent compute,
 cancellation and retirement separately. The standalone cache can already
 accept a caller-supplied loader callback, but native queue/device lifetime
 and engine ownership must be established before wiring live residency.
+
+
+### Scan video-like chunks in existing readable publications (Windows)
+
+The standalone hardware CLI can discover already-running Roots Fabric
+named-pipe endpoints without starting a new GPU owner, launching an
+application or injecting code. It requests read-only snapshots from
+owners that explicitly enabled ROOTS_FABRIC_WATCH=1. It does not require
+a CUDA or Vulkan context in the CLI.
+
+    cmake -S native/memory-fabric -B build/memory-fabric -G "Visual Studio 17 2022" -A x64
+    cmake --build build/memory-fabric --config Release --target hardware
+    .\build\memory-fabric\Release\hardware.exe memory --scan-video
+
+The default pass scans 64 consecutive 64 KiB chunks per discovered
+endpoint. To scan more or resume an earlier pass:
+
+    hardware memory --scan-video --pipe video --probe-count 256
+    hardware memory --scan-video --pipe video --start-chunk 256 --probe-count 256
+    hardware memory --scan-video --hot
+
+The sequential index is relative to the current publication inventory
+sorted by name; inventory changes can change that index, so rescan if
+objects are destroyed or replaced. Hot mode prioritizes recent committed
+write ranges and sampled offsets. Up to 16 promising chunks are
+resampled, and measured byte differences increase their scores.
+Outputs include probe counts, actual readback bytes, read failures,
+candidate publication names, instance and sampled generation, logical
+offsets, guessed layout or encoded signature, and a continuation index.
+Candidates are not proof of a complete video stream. Raw guesses include
+BGRA, RGBA, RGB/BGR, NV12, I420 and gray; signature candidates include
+JPEG, PNG, H.264, HEVC, MPEG-TS and MP4. The existing Win32 viewer shares
+the scanner and can render raw and JPEG/PNG candidates, not the
+compressed video signatures.
+
+This is an inspection entry point for existing authorized, committed
+Fabric memory. The Windows memory telemetry interface exposes segment
+and process accounting, not a system-wide mapping of readable VRAM
+addresses. Neither telemetry nor a GPU virtual address confers DMA
+read authority. No arbitrary process reads, physical VRAM dump,
+unregistered texture import or bypass of allocation isolation is
+performed. No existing readable endpoints is reported explicitly.

@@ -163,6 +163,7 @@ inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>
             try{
                 auto s=read(pipe,r,at,static_cast<size_t>(std::min<uint64_t>(probe,r.length-at)));
                 ++stats.probes_read;stats.bytes_read+=s.data.size();
+                auto sampled=r;sampled.gen=s.gen;
                 const auto first_candidate=found.size();
                 double bonus=std::min(8.,2*std::log2(1.+r.commits));
                 const std::array<unsigned char,3> jpg={255,216,255};
@@ -171,19 +172,19 @@ inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>
                     auto i=std::search(s.data.begin(),s.data.end(),sig.begin(),sig.end());
                     if(i!=s.data.end()){
                         auto off=at+static_cast<uint64_t>(i-s.data.begin());
-                        found.push_back({r,off,static_cast<size_t>(std::min<uint64_t>(cap,r.length-off)),0,0,f,100+bonus});
+                        found.push_back({sampled,off,static_cast<size_t>(std::min<uint64_t>(cap,r.length-off)),0,0,f,100+bonus});
                     }
                 };
                 signature(jpg,format::jpeg);signature(png,format::png);
                 for(const auto& hit:encoded_signatures(s.data)){
                     auto off=at+hit.offset;
-                    found.push_back({r,off,static_cast<size_t>(std::min<uint64_t>(cap,r.length-off)),0,0,hit.f,90+bonus});
+                    found.push_back({sampled,off,static_cast<size_t>(std::min<uint64_t>(cap,r.length-off)),0,0,hit.f,90+bonus});
                 }
                 for(auto [w,h]:dims)for(auto f:{format::bgra,format::rgba,format::bgr,format::rgb,format::nv12,format::i420,format::gray}){
                     auto n=frame_size(f,w,h);
                     if(!n||n>cap||n>r.length-at)continue;
                     auto score=raw_score(s.data,f,w,h);
-                    if(score>0)found.push_back({r,at,n,w,h,f,score+bonus+(n==r.length-at||at==r.hot&&n==r.hot_length?12:0)});
+                    if(score>0)found.push_back({sampled,at,n,w,h,f,score+bonus+(n==r.length-at||at==r.hot&&n==r.hot_length?12:0)});
                 }
                 if(found.size()>first_candidate&&observations.size()<16)observations.push_back({r,at,std::move(s)});
             }catch(const std::exception&){++stats.read_failures;}
