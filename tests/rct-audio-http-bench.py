@@ -35,8 +35,15 @@ def main():
     p.add_argument("--repeat",type=int,default=3)
     p.add_argument("--output",type=pathlib.Path,required=True)
     p.add_argument("--compare-wav",action="store_true")
+    p.add_argument("--baseline-wav",type=pathlib.Path,help="report cross-build PCM comparison, separate from stream/WAV parity")
     a=p.parse_args()
     if not 1<=a.repeat<=20: p.error("repeat 1..20")
+    baseline=None
+    if a.baseline_wav:
+        with wave.open(str(a.baseline_wav),"rb") as wav:
+            if (wav.getframerate(),wav.getnchannels(),wav.getsampwidth())!=(24000,1,2):
+                raise ValueError("baseline WAV format")
+            baseline=wav.readframes(wav.getnframes())
     conn=http.client.HTTPConnection("127.0.0.1",a.port,timeout=120)
     try:
         models=json.loads(response(conn,"GET","/v1/models").read())
@@ -60,8 +67,17 @@ def main():
             path=a.output if i==0 else a.output.with_name(a.output.stem+f"-{i+1}"+a.output.suffix)
             write_wav(path,raw)
             print(f"roots_rct_audio_http_complete=yes index={i+1} reads={len(parts)} samples={len(raw)//2} first_pcm_ms={first:.3f} elapsed_ms={elapsed:.3f} rtf={elapsed/1000/(len(raw)/48000):.4f}",flush=True)
+            if baseline is not None:
+                if len(baseline)!=len(raw):
+                    print(f"roots_rct_audio_cross_build=yes index={i+1} same_length=no baseline_samples={len(baseline)//2} samples={len(raw)//2}",flush=True)
+                else:
+                    diffs=[abs(x[0]-y[0]) for x,y in zip(struct.iter_unpack("<h",raw),struct.iter_unpack("<h",baseline))]
+                    print(f"roots_rct_audio_cross_build=yes index={i+1} same_length=yes max_lsb={max(diffs)} changed_samples={sum(d!=0 for d in diffs)}",flush=True)
             if a.compare_wav:
+                wav_start=time.perf_counter()
                 wav_bytes=response(conn,"POST","/v1/audio/speech",{**payload,"response_format":"wav"}).read()
+                wav_elapsed=(time.perf_counter()-wav_start)*1000
+                print(f"roots_rct_audio_buffered=yes index={i+1} elapsed_ms={wav_elapsed:.3f}",flush=True)
                 with wave.open(io.BytesIO(wav_bytes),"rb") as wav:
                     if (wav.getframerate(),wav.getnchannels(),wav.getsampwidth())!=(24000,1,2):
                         raise RuntimeError("unexpected WAV format")
