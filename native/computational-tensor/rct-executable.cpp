@@ -124,7 +124,7 @@ struct StartupOptions {
     unsigned window_mib=192,lookahead_mib=768,verify_workers=0; // 0 = profile/default, never passed to a worker
     int audit_workers=-1; // -1 = profile/default, 0 = original synchronous audit
     int native_batch=0,audit_split=-1,shared_batch=-1;
-    unsigned map_depth=8,map_chunk_kib=8192;
+    unsigned map_depth=8,map_chunk_kib=8192,map_readers=1;
     unsigned upload_depth=8,upload_chunk_mib=16;
     bool parallel=true,workers=true,pipeline=true;
     int direct=-1,overlap_native=-1,overlap_slots=-1;
@@ -140,6 +140,10 @@ struct StartupOptions {
         require(map_depth>=1&&map_depth<=32&&map_chunk_kib>=4&&map_chunk_kib<=65536&&map_chunk_kib%4==0&&
             std::uint64_t(map_depth)*map_chunk_kib<=256*1024,"RootsMap completion queue budget");
         require(map_depth==1||(parallel&&workers),"RootsMap queue requires persistent parallel workers");
+        require(map_readers>=1&&map_readers<=2,"RootsMap reader count");
+        require(map_readers==1||(route=="rootsmap"&&overlap_slots==4&&parallel&&workers&&map_depth>1&&
+            lookahead_mib/window_mib>=map_readers&&std::uint64_t(map_readers)*map_depth*map_chunk_kib<=256*1024),
+            "concurrent RootsMap readers require mode 4, queued parallel IO and bounded lookahead/queue");
         require(!workers||parallel,"RootsMap workers require parallel reads");
         require(direct==0||(direct==1&&route=="rootsmap"),"direct upload requires RootsMap");
         require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
@@ -150,7 +154,7 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(!o.progressive_first_wave,"progressive first wave is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave,"progressive first wave is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -214,7 +218,7 @@ class VerifiedAhead {
     StartupOptions options_;
     std::uint64_t block_,window_,windows_;
     std::vector<std::string> hashes_;
-    std::unique_ptr<Reader> reader_;
+    std::unique_ptr<Reader> reader_,second_reader_;
     struct Slot{
         Scratch storage;bool pinned=false,used=false;
         std::uint64_t bytes;
@@ -384,6 +388,8 @@ class VerifiedAhead {
     std::mutex order_mutex_;
     std::condition_variable order_cv_;
     std::uint64_t next_ticket_=0,serving_ticket_=0;
+    std::array<std::uint64_t,2> reader_serving_{{0,0}};
+    Clock::time_point first_read_{},last_read_{};
     std::uint64_t progressive_windows_=0,progressive_blocks_=0,early_upload_bytes_=0,early_host_bytes_=0;
     double block_wait_ms_=0;
     // Futures and events must die before the pinned storage and reader.
@@ -424,21 +430,30 @@ class VerifiedAhead {
             auto t=Clock::now();
             if(reader_){
                 require(slot<slots_.size(),"startup slot binding");
-                auto* p=slots_[slot]->storage.data();reader_->read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());w->data=p;
+                auto* p=slots_[slot]->storage.data();
+                auto& reader=(ticket%options_.map_readers==0)?*reader_:*second_reader_;
+                reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());w->data=p;
             }else w->data=base_.data+std::size_t(at);
             w->io_ms=ms(t);
         };
         if(options_.overlap_slots>=2){
             auto t=Clock::now();
             std::unique_lock<std::mutex> lock(order_mutex_);
-            order_cv_.wait(lock,[&]{return serving_ticket_==ticket;});
+            const auto lane=std::size_t(ticket%options_.map_readers),ordinal=ticket/options_.map_readers;
+            order_cv_.wait(lock,[&]{return reader_serving_[lane]==ordinal;});
             const auto waited=ms(t);
-            // Always retire a ticket, including failed allocation or I/O.
-            // A later worker can drain, but its data cannot bypass hashing.
-            try{read();}
-            catch(...){++serving_ticket_;lock.unlock();order_cv_.notify_all();throw;}
-            ++serving_ticket_;lock.unlock();order_cv_.notify_all();
-            w->order_wait_ms=waited;
+            const auto begin=Clock::now();
+            if(first_read_==Clock::time_point{}||begin<first_read_)first_read_=begin;
+            // Keep FIFO order within each independent reader, not across
+            // readers. Each owns separate file handles, queues and workers.
+            lock.unlock();
+            auto retire_ticket=[&]{
+                {std::lock_guard<std::mutex> done(order_mutex_);
+                 ++reader_serving_[lane];++serving_ticket_;last_read_=Clock::now();}
+                order_cv_.notify_all();
+            };
+            try{read();}catch(...){retire_ticket();throw;}
+            retire_ticket();w->order_wait_ms=waited;
         }else read();
         auto t=Clock::now();
         if(progress)w->hash_ms=progress->finish();
@@ -622,6 +637,11 @@ public:
             reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
                 options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
             require(reader_->size()==base.bytes,"RootsMap logical model size");
+            if(options_.map_readers==2){
+                second_reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
+                    options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
+                require(second_reader_->size()==base.bytes,"second RootsMap logical model size");
+            }
             if(options_.direct)require(cudaSetDevice(0)==cudaSuccess,"RCT pinned window CUDA device");
             auto t=Clock::now();
             for(std::size_t i=0;i<capacity_;++i){
@@ -724,7 +744,8 @@ public:
             <<" initial_pin_ms="<<initial_pin_ms_<<" lazy_pin_ms_sum="<<lazy_pin_ms_
             <<" metadata_verify_ms="<<prefix_ms_<<" early_windows="<<early_windows_
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
-            <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
+            <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" map_readers="<<options_.map_readers
+            <<" ordered_read_scope="<<(options_.map_readers==1?"global":"per_reader")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
             <<" read_tickets_completed="<<(options_.overlap_slots>=2?serving_ticket_:0)
             <<" progressive_first_wave="<<(options_.progressive_first_wave?"yes":"no")
             <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
@@ -732,10 +753,19 @@ public:
             <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
             <<" verify_workers="<<options_.verify_workers
             <<" worker_io_ms_sum="<<read_ms_<<" worker_hash_ms_sum="<<hash_ms_;
-        if(reader_)std::cerr<<" rootsmap_read_bytes="<<reader_->read_bytes()<<" raw_read_bytes="<<reader_->raw_bytes()
-            <<" parallel_reads="<<reader_->parallel_reads()<<" disk_workers="<<reader_->worker_count()
-            <<" queue_requests="<<reader_->queue_requests()<<" queue_peak_pending="<<reader_->queue_pending()
-            <<" queue_fallback_bytes="<<reader_->queue_fallback_bytes()<<" disk_read_ms="<<reader_->read_ms();
+        if(reader_){
+            const auto* b=second_reader_.get();
+            std::cerr<<" rootsmap_read_bytes="<<reader_->read_bytes()+(b?b->read_bytes():0)
+                <<" raw_read_bytes="<<reader_->raw_bytes()+(b?b->raw_bytes():0)
+                <<" parallel_reads="<<reader_->parallel_reads()+(b?b->parallel_reads():0)
+                <<" disk_workers="<<reader_->worker_count()+(b?b->worker_count():0)
+                <<" queue_requests="<<reader_->queue_requests()+(b?b->queue_requests():0)
+                <<" queue_peak_pending="<<std::max(reader_->queue_pending(),b?b->queue_pending():decltype(reader_->queue_pending())(0))
+                <<" queue_fallback_bytes="<<reader_->queue_fallback_bytes()+(b?b->queue_fallback_bytes():0)
+                <<" disk_read_ms="<<reader_->read_ms()+(b?b->read_ms():0)
+                <<" disk_read_ms_scope=reader_sum";
+            if(first_read_!=Clock::time_point{})std::cerr<<" disk_read_span_ms="<<std::chrono::duration<double,std::milli>(last_read_-first_read_).count();
+        }
         std::cerr<<" complete_integrity=yes"<<std::endl;
     }
     static void plan_callback(void* user,const roots_rct_load_range* ranges,std::size_t n){
@@ -905,6 +935,7 @@ static Options options(int argc,char** argv){
         else if(a=="--map-workers")o.startup.workers=number(val(),0,1)!=0;
         else if(a=="--map-pipeline")o.startup.pipeline=number(val(),0,1)!=0;
         else if(a=="--map-queue-depth")o.startup.map_depth=number(val(),1,32);
+        else if(a=="--map-readers")o.startup.map_readers=number(val(),1,2);
         else if(a=="--map-io-chunk-kib")o.startup.map_chunk_kib=number(val(),4,65536);
         else if(a=="--upload-depth")o.startup.upload_depth=number(val(),1,32);
         else if(a=="--upload-chunk-mib")o.startup.upload_chunk_mib=number(val(),1,64);
@@ -930,6 +961,7 @@ static void help(){
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
         <<"Startup: --startup-route auto|mapped|prefetch|rootsmap --map FILE --map-read-mib N --lookahead-mib N\n"
         <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
+        <<"         --map-readers 1|2 (mode 4, independent per-reader IOCP queues)\n"
         <<"         --verify-workers N --audit-workers 0..8 --audit-split 0|1 --native-batch 1..16 --shared-batch-workspace 0|1 --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
         <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
@@ -1176,7 +1208,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-progressive-first-wave-v10\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-concurrent-readers-v11\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
