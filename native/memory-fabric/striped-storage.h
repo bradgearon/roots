@@ -83,6 +83,55 @@ inline layout read_map(const fs::path& path){
     in>>std::ws;if(!in.eof())throw std::runtime_error("manifest trailing data");
     validate(m);return m;
 }
+// Packed map retains the original logical stripe and lane assignment.
+// Physical shard addresses are derived from the immutable omission mask,
+// never supplied by an unvalidated external offset table.
+struct packed_layout {
+    layout logical;
+    bytes block=0;
+    std::vector<unsigned char> zeros;
+    std::vector<bytes> offsets,lengths;
+};
+inline packed_layout bind_packed(layout m,bytes block,std::vector<unsigned char> zeros){
+    validate(m);
+    if(block<1024*1024||block>m.stripe||m.stripe%block||
+       zeros.size()!=(m.size-1)/block+1||zeros.size()>16384)
+        throw std::runtime_error("packed map geometry");
+    packed_layout p{std::move(m),block,std::move(zeros),{},{}};
+    p.offsets.resize(p.zeros.size());p.lengths.resize(p.logical.files.size());
+    bytes saved=0;
+    for(size_t i=0;i<p.zeros.size();++i){
+        const bytes at=bytes(i)*block,n=std::min(block,p.logical.size-at);
+        const auto lane=p.logical.regions.at(host_size(at/p.logical.stripe)).lane;
+        if(p.zeros[i]>1||(p.zeros[i]&&(n!=block||at<64*mib)))throw std::runtime_error("packed omitted block extent");
+        p.offsets[i]=p.lengths[lane];
+        if(!p.zeros[i])p.lengths[lane]+=n;else saved+=n;
+    }
+    if(!saved)throw std::runtime_error("packed map has no omitted blocks");
+    return p;
+}
+inline void write_packed_map(const fs::path& path,const packed_layout& p){
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    const auto& m=p.logical;
+    out<<"ROOTS_PACKED_1 "<<m.size<<" "<<m.stripe<<" "<<m.files.size()<<" "<<m.regions.size()<<" "<<p.block<<" "<<p.zeros.size()<<"\n";
+    for(auto& f:m.files){auto u=f.u8string();out<<std::quoted(std::string(u.begin(),u.end()))<<"\n";}
+    for(auto r:m.regions)out<<r.logical<<" "<<r.physical<<" "<<r.length<<" "<<r.lane<<"\n";
+    for(auto z:p.zeros)out<<char('0'+z);
+    out<<"\n";out.close();if(!out)throw std::runtime_error("packed map write failed");
+}
+inline packed_layout read_packed_map(const fs::path& path){
+    if(!fs::is_regular_file(path)||fs::file_size(path)>128*mib)throw std::runtime_error("packed map size");
+    std::ifstream in(path,std::ios::binary);
+    std::string magic,mask;size_t lanes=0,count=0,blocks=0;bytes block=0;layout m;
+    if(!(in>>magic>>m.size>>m.stripe>>lanes>>count>>block>>blocks)||magic!="ROOTS_PACKED_1"||
+       !lanes||lanes>16||!count||count>max_regions||!blocks||blocks>16384)throw std::runtime_error("packed map header");
+    for(size_t i=0;i<lanes;++i){std::string f;if(!(in>>std::quoted(f))||f.size()>32768)throw std::runtime_error("packed map path");m.files.push_back(fs::u8path(f));}
+    for(size_t i=0;i<count;++i){region r{};if(!(in>>r.logical>>r.physical>>r.length>>r.lane))throw std::runtime_error("packed map extent");m.regions.push_back(r);}
+    if(!(in>>mask)||mask.size()!=blocks||mask.find_first_not_of("01")!=std::string::npos)throw std::runtime_error("packed map mask");
+    in>>std::ws;if(!in.eof())throw std::runtime_error("packed map trailing data");
+    std::vector<unsigned char> zeros;zeros.reserve(blocks);for(char c:mask)zeros.push_back(static_cast<unsigned char>(c-'0'));
+    return bind_packed(std::move(m),block,std::move(zeros));
+}
 class scratch {
 #ifdef _WIN32
     void* p_=nullptr;
@@ -222,11 +271,13 @@ template<class F> io_stats parallel(const layout& m,F fn){
 inline std::vector<std::vector<region>> by_lane(const layout& m){
     std::vector<std::vector<region>> grouped(m.files.size());for(auto r:m.regions)grouped[r.lane].push_back(r);return grouped;
 }
-inline io_stats prepare(const fs::path& source,const fs::path& manifest,const std::vector<channel>& channels,
-                        bytes stripe=64*mib,bytes budget=256*mib){
-    if(!fs::is_regular_file(source))throw std::invalid_argument("source must be a regular file");
-    const auto size=fs::file_size(source);const auto stamp=fs::last_write_time(source);
-    if(size>INT64_MAX)throw std::length_error("source exceeds file offset limit");
+// Shared array writer: the caller owns the source and its integrity contract.
+ // read(lane, logical_offset, destination, count) may run on independent
+ // lane workers; true means an unbuffered local read, not physical DMA.
+template<class Read,class Finish>
+inline io_stats prepare_from(bytes size,const fs::path& manifest,const std::vector<channel>& channels,
+                        Read read,Finish finish_source,bytes stripe=64*mib,bytes budget=256*mib){
+    if(!size||size>INT64_MAX)throw std::length_error("source exceeds file offset limit");
     auto m=plan(size,stripe,channels);
     // A sibling lock prevents two cooperating publishers from replacing a map.
     auto lock=manifest;lock+=L".lock";
@@ -245,17 +296,18 @@ inline io_stats prepare(const fs::path& source,const fs::path& manifest,const st
         }
         auto lengths=validate(m);auto groups=by_lane(m);const auto block=lane_block(m,budget);
         auto stats=parallel(m,[&](size_t lane){
-            io_stats st;file in(source,false);file out(m.files[lane],true,lengths[lane],std::gcd(block,m.stripe));
+            io_stats st;file out(m.files[lane],true,lengths[lane],std::gcd(block,m.stripe));
             scratch buffer(block);
             for(auto r:groups[lane])for(bytes done=0;done<r.length;){
                 const auto n=host_size(std::min(block,r.length-done));
-                if(in.read(r.logical+done,buffer.data(),n))st.raw_read+=n;
+                if(read(lane,r.logical+done,buffer.data(),n))st.raw_read+=n;
                 if(out.write(r.physical+done,buffer.data(),n))st.raw_written+=n;
                 st.read+=n;st.written+=n;done+=n;
             }
             out.finish();return st;
         });
-        if(stats.written!=size||fs::file_size(source)!=size||fs::last_write_time(source)!=stamp)throw std::runtime_error("source changed or incomplete preparation");
+        if(stats.written!=size)throw std::runtime_error("incomplete array preparation");
+        finish_source();
         for(size_t i=0;i<m.files.size();++i)if(fs::file_size(m.files[i])!=lengths[i])throw std::runtime_error("shard length mismatch");
         write_map(temp,m);fs::rename(temp,manifest);return stats;
     }catch(...){
@@ -263,6 +315,56 @@ inline io_stats prepare(const fs::path& source,const fs::path& manifest,const st
         for(auto& dir:made)fs::remove_all(dir,ec);
         throw;
     }
+}
+inline io_stats prepare(const fs::path& source,const fs::path& manifest,const std::vector<channel>& channels,
+                        bytes stripe=64*mib,bytes budget=256*mib){
+    if(!fs::is_regular_file(source))throw std::invalid_argument("source must be a regular file");
+    const auto size=fs::file_size(source);const auto stamp=fs::last_write_time(source);
+    std::vector<std::unique_ptr<file>> sources;
+    if(channels.empty()||channels.size()>16)throw std::invalid_argument("array channel count");
+    for(const auto& c:channels){(void)c;sources.push_back(std::make_unique<file>(source,false));}
+    return prepare_from(size,manifest,channels,
+        [&](size_t lane,bytes at,void* dst,size_t n){return sources.at(lane)->read(at,dst,n);},
+        [&]{if(fs::file_size(source)!=size||fs::last_write_time(source)!=stamp)throw std::runtime_error("source changed");},
+        stripe,budget);
+}
+// Prepare packed shards on the same lanes as an existing immutable map.
+// The caller owns and authenticates the mapped source for the whole call.
+inline io_stats prepare_packed(const unsigned char* source,packed_layout p,const fs::path& manifest){
+    if(!source||!fs::is_directory(fs::absolute(manifest).parent_path()))throw std::invalid_argument("packed map destination");
+    auto lock=manifest;lock+=L".lock";
+    if(!fs::create_directory(lock))throw std::runtime_error("packed map preparation active");
+    struct guard{fs::path p;~guard(){std::error_code ec;fs::remove(p,ec);}} unlock{lock};
+    auto temp=manifest;temp+=L".tmp";
+    if(fs::exists(manifest)||fs::exists(temp))throw std::runtime_error("packed map destination exists");
+    std::vector<fs::path> made;
+    try{
+        const auto gen=generation()+"-packed";
+        for(size_t i=0;i<p.logical.files.size();++i){
+            const auto parent=p.logical.files[i].parent_path().parent_path();
+            if(!fs::is_directory(parent)||fs::space(parent).available<p.lengths[i])throw std::runtime_error("packed lane disk headroom");
+            auto dir=parent/gen;
+            // More than one lane can share a physical parent.
+            dir+=fs::path("-"+std::to_string(i));
+            if(!fs::create_directory(dir))throw std::runtime_error("packed generation collision");
+            made.push_back(dir);p.logical.files[i]=fs::absolute(dir/"weights.packed.bin");
+        }
+        const auto stats=parallel(p.logical,[&](size_t lane){
+            io_stats st;file out(p.logical.files[lane],true,p.lengths[lane],p.block);
+            scratch buffer(p.block);
+            for(size_t i=0;i<p.zeros.size();++i){
+                const bytes at=bytes(i)*p.block,n=std::min(p.block,p.logical.size-at);
+                if(p.zeros[i]||p.logical.regions.at(host_size(at/p.logical.stripe)).lane!=lane)continue;
+                std::memcpy(buffer.data(),source+host_size(at),host_size(n));
+                if(out.write(p.offsets[i],buffer.data(),host_size(n)))st.raw_written+=n;
+                st.read+=n;st.written+=n;
+            }
+            out.finish();return st;
+        });
+        if(stats.written!=std::accumulate(p.lengths.begin(),p.lengths.end(),bytes(0)))throw std::runtime_error("packed write coverage");
+        for(size_t i=0;i<p.logical.files.size();++i)if(fs::file_size(p.logical.files[i])!=p.lengths[i])throw std::runtime_error("packed shard length mismatch");
+        write_packed_map(temp,p);fs::rename(temp,manifest);return stats;
+    }catch(...){std::error_code ec;fs::remove(temp,ec);for(auto& d:made)fs::remove_all(d,ec);throw;}
 }
 struct load_result {address location;io_stats io;};
 inline load_result load(fabric& f,const std::string& hw,const layout& m,bytes offset,bytes length,bytes budget=256*mib){

@@ -13,10 +13,12 @@
 #include <atomic>
 #include <thread>
 #include <windows.h>
+#include <winioctl.h>
 #include <iomanip>
 #include <deque>
 #include <functional>
 #include "../memory-fabric/rootsmap-reader.h"
+#include "rax-live.h"
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -129,6 +131,10 @@ struct StartupOptions {
     bool parallel=true,workers=true,pipeline=true;
     int direct=-1,overlap_native=-1,overlap_slots=-1;
     bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
+    bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
+    bool compact_zero_blocks=false,packed_map=false;
+    unsigned prefix_route=0; // 0=overlapped duplicate read, 1=prefix first, 2=prefix first and reuse
+    unsigned deferred_retire=0; // 0=existing, 1=deferred, 2=deferred with one spare slot
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -149,12 +155,22 @@ struct StartupOptions {
         require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
+        require(!compact_zero_blocks||(route=="rootsmap"&&overlap_slots==4),"compact zero blocks require direct RootsMap mode 4");
+        require(!packed_map||compact_zero_blocks,"packed map requires compact zero blocks");
+        require(deferred_retire<=2&&(!deferred_retire||(route=="rootsmap"&&overlap_slots==4)),
+            "deferred retirement requires direct RootsMap mode 4");
+        require(deferred_retire!=2||(std::min(8u,lookahead_mib/window_mib)+1)*window_mib<=2048,
+            "deferred spare slot exceeds 2 GiB staging bound");
+        require(prefix_route<=2&&(!prefix_route||(route=="rootsmap"&&overlap_slots==4&&window_mib>=64)),
+            "prefix route requires direct RootsMap mode 4 and window >=64 MiB");
+        require(!progressive_first_hash||(overlap_slots==4&&!progressive_first_wave),
+            "progressive first hash requires mode 4 and first-wave pin disabled");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
             std::uint64_t(upload_depth)*upload_chunk_mib<=2048,"pinned upload staging budget");
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave,"progressive first wave is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(!o.deferred_retire,"deferred retirement incompatible with legacy load");require(!o.prefix_route,"prefix route incompatible with legacy load");require(!o.packed_map,"packed map incompatible with legacy load");require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -218,6 +234,10 @@ class VerifiedAhead {
     StartupOptions options_;
     std::uint64_t block_,window_,windows_;
     std::vector<std::string> hashes_;
+    std::vector<unsigned char> zero_blocks_;
+    std::uint64_t synthetic_bytes_=0,prefix_bytes_=0,local_prefix_reused_=0;
+    bool prefix_verified_=false;
+    double prefix_copy_ms_=0;
     std::unique_ptr<Reader> reader_,second_reader_;
     struct Slot{
         Scratch storage;bool pinned=false,used=false;
@@ -237,7 +257,9 @@ class VerifiedAhead {
     struct Window{
         const unsigned char* data=nullptr;
         std::uint64_t n=0;
-        double io_ms=0,hash_ms=0,pin_ms=0,order_wait_ms=0;
+        double io_ms=0,hash_ms=0,pin_ms=0,order_wait_ms=0,hash_tail_ms=0;
+        std::uint64_t synthetic_bytes=0,local_prefix_bytes=0;
+        double prefix_copy_ms=0;
         ggml_backend_event_t event=nullptr;
         ~Window(){if(event){ggml_backend_event_synchronize(event);ggml_backend_event_free(event);}}
     };
@@ -370,14 +392,16 @@ class VerifiedAhead {
         std::unique_ptr<Window> ready;
         std::shared_ptr<Progress> progress;
         std::size_t slot=SIZE_MAX;
-        bool ahead=false;
+        bool ahead=false,early_publish=false; // fixed on scheduler thread, never read Slot::pinned concurrently
     };
     std::vector<std::unique_ptr<Slot>> slots_;
     std::unique_ptr<HashPool> hash_pool_;
     std::vector<unsigned char> verified_;
     std::vector<std::uint64_t> remaining_,plan_;
     bool planned_=false;
-    std::size_t cursor_=0,capacity_=1,peak_slots_=0;
+    std::size_t cursor_=0,capacity_=1,peak_slots_=0,peak_leased_slots_=0,peak_retiring_slots_=0;
+    std::uint64_t retirement_blocking_joins_=0,retirement_ready_joins_=0;
+    double retirement_blocking_ms_=0;
     std::uint64_t verified_bytes_=0,read_ahead_bytes_=0,loaded_windows_=0,loaded_bytes_=0,
         cache_hits_=0,demand_windows_=0,planned_ranges_=0,forced_evictions_=0,
         direct_bytes_=0,direct_calls_=0,host_copy_bytes_=0,repeat_bytes_=0,deferred_retires_=0,early_windows_=0;
@@ -390,11 +414,20 @@ class VerifiedAhead {
     std::uint64_t next_ticket_=0,serving_ticket_=0;
     std::array<std::uint64_t,2> reader_serving_{{0,0}};
     Clock::time_point first_read_{},last_read_{};
-    std::uint64_t progressive_windows_=0,progressive_blocks_=0,early_upload_bytes_=0,early_host_bytes_=0;
+    std::uint64_t progressive_windows_=0,progressive_blocks_=0,early_upload_bytes_=0,early_host_bytes_=0,
+        progressive_hash_only_windows_=0;
+    double hash_tail_ms_=0;
     double block_wait_ms_=0;
     // Futures and events must die before the pinned storage and reader.
     std::map<std::uint64_t,Pending> pending_;
     std::vector<std::future<double>> retiring_;
+    // Never allow a real tensor consumer to intersect a synthetic block.
+    void require_live_range(std::uint64_t at,std::uint64_t n)const{
+        if(zero_blocks_.empty()||!n)return;
+        require(at<=base_.bytes&&n<=base_.bytes-at,"compact consumer bounds");
+        for(auto i=at/block_;i<=(at+n-1)/block_;++i)
+            require(!zero_blocks_.at(std::size_t(i)),"compact zero block overlaps live tensor consumer");
+    }
     void check_hashes(const unsigned char* data,std::uint64_t start,std::uint64_t n)const{
         require(start%block_==0&&start<=base_.bytes&&n<=base_.bytes-start&&n>0,"startup hash window geometry");
         const auto count=(n+block_-1)/block_;
@@ -432,7 +465,39 @@ class VerifiedAhead {
                 require(slot<slots_.size(),"startup slot binding");
                 auto* p=slots_[slot]->storage.data();
                 auto& reader=(ticket%options_.map_readers==0)?*reader_:*second_reader_;
-                reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());w->data=p;
+                // Reuse the immutable, authenticated local metadata prefix instead
+                // of fetching the same logical bytes from striped storage. The
+                // copied staging bytes still pass the normal window hash gate.
+                if(options_.prefix_route==2&&at<prefix_bytes_){
+                    require(prefix_verified_,"local prefix not authenticated");
+                    const auto n=std::min(w->n,prefix_bytes_-at);
+                    require_live_range(at,n);
+                    auto copy=Clock::now();std::memcpy(p,base_.data+std::size_t(at),std::size_t(n));
+                    w->prefix_copy_ms=ms(copy);w->local_prefix_bytes=n;
+                    if(progress)require(progress->complete(p,std::size_t(n)),"local prefix completion rejected");
+                }
+                const auto skip=w->local_prefix_bytes;
+                if(zero_blocks_.empty()){
+                    if(skip<w->n)reader.read_at(at+skip,p+std::size_t(skip),std::size_t(w->n-skip),progress?Progress::callback:nullptr,progress.get());
+                }
+                else{
+                    // Preserve the virtual GGUF geometry; synthesize only
+                    // manifest-bound zero blocks. All blocks still hash.
+                    for(std::uint64_t rel=skip;rel<w->n;){
+                        const bool zero=zero_blocks_.at(std::size_t((at+rel)/block_))!=0;
+                        auto end=std::min(w->n,rel+block_);
+                        while(end<w->n&&(zero_blocks_.at(std::size_t((at+end)/block_))!=0)==zero)end=std::min(w->n,end+block_);
+                        auto* dst=p+std::size_t(rel);const auto n=std::size_t(end-rel);
+                        if(zero){std::memset(dst,0,n);w->synthetic_bytes+=n;
+                            if(progress)require(progress->complete(dst,n),"compact synthetic completion rejected");}
+                        rel=end;
+                    }
+                    // Submit the live runs together rather than serializing
+                    // each gap and losing the three-disk window geometry.
+                    if(skip<w->n)reader.read_at(at+skip,p+std::size_t(skip),std::size_t(w->n-skip),progress?Progress::callback:nullptr,progress.get(),
+                        zero_blocks_.data(),block_,zero_blocks_.size());
+                }
+                w->data=p;
             }else w->data=base_.data+std::size_t(at);
             w->io_ms=ms(t);
         };
@@ -458,6 +523,7 @@ class VerifiedAhead {
         auto t=Clock::now();
         if(progress)w->hash_ms=progress->finish();
         else{check_hashes(w->data,index*window_,w->n);w->hash_ms=ms(t);}
+        w->hash_tail_ms=ms(t);
         // Disk reading of subsequent slots overlaps the previous slot's
         // authentication and registration. DMA cannot see it until ready.
         if(reader_&&options_.direct&&options_.overlap_slots)w->pin_ms+=slots_[slot]->pin();
@@ -474,15 +540,16 @@ class VerifiedAhead {
     // query or assumption about the CUDA backend's private stream.
     bool reap(bool wait){
         bool progress=false;
-        auto collect=[&](std::size_t slot){
-            auto t=Clock::now();event_worker_ms_+=retiring_[slot].get();event_wait_ms_+=ms(t);
+        auto collect=[&](std::size_t slot,bool blocking){
+            auto t=Clock::now();event_worker_ms_+=retiring_[slot].get();const auto elapsed=ms(t);event_wait_ms_+=elapsed;
+            if(blocking){++retirement_blocking_joins_;retirement_blocking_ms_+=elapsed;}else ++retirement_ready_joins_;
             require(slots_[slot]->used,"retired slot lease");
             slots_[slot]->used=false;progress=true;
         };
         for(std::size_t slot=0;slot<retiring_.size();++slot)
-            if(retiring_[slot].valid()&&retiring_[slot].wait_for(std::chrono::seconds(0))==std::future_status::ready)collect(slot);
+            if(retiring_[slot].valid()&&retiring_[slot].wait_for(std::chrono::seconds(0))==std::future_status::ready)collect(slot,false);
         if(wait&&!progress){
-            for(std::size_t slot=0;slot<retiring_.size();++slot)if(retiring_[slot].valid()){collect(slot);break;}
+            for(std::size_t slot=0;slot<retiring_.size();++slot)if(retiring_[slot].valid()){collect(slot,true);break;}
         }
         return progress;
     }
@@ -493,15 +560,21 @@ class VerifiedAhead {
             for(std::size_t i=0;i<slots_.size();++i)if(!slots_[i]->used){p.slot=i;break;}
             require(p.slot!=SIZE_MAX,"startup slot exhausted");
             slots_[p.slot]->used=true;
+            peak_leased_slots_=std::max(peak_leased_slots_,std::size_t(std::count_if(slots_.begin(),slots_.end(),[](const auto& s){return s->used;})));
         }
         auto slot=p.slot;
-        // Default retains proven whole-window lazy pin on first use.
-        // Opt-in first-wave mode registers on the worker before issuing IO;
-        // progress publication is still completion plus block SHA-256 gated.
+        // A first-use slot can hash IO completions without being registered.
+        // Its progressive view is deliberately NOT available to consumers
+        // until the worker has joined all hashes and completed lazy pinning.
+        // Already pinned slots retain block-by-block publication; v10 may
+        // also opt into registration before any IO completion is published.
         try{
-            if(hash_pool_&&slot!=SIZE_MAX&&(slots_[slot]->pinned||options_.progressive_first_wave)){
-                auto at=index*window_,n=std::min(window_,base_.bytes-at);
-                p.progress=std::make_shared<Progress>(*hash_pool_,hashes_,at,block_,slots_[slot]->storage.data(),n);
+            if(hash_pool_&&slot!=SIZE_MAX){
+                p.early_publish=slots_[slot]->pinned||options_.progressive_first_wave;
+                if(p.early_publish||options_.progressive_first_hash){
+                    auto at=index*window_,n=std::min(window_,base_.bytes-at);
+                    p.progress=std::make_shared<Progress>(*hash_pool_,hashes_,at,block_,slots_[slot]->storage.data(),n);
+                }
             }
             const auto ticket=next_ticket_;
             auto progress=p.progress;
@@ -519,25 +592,29 @@ class VerifiedAhead {
             auto& w=*p.ready;
             if(p.progress){
                 w.event=p.progress->view.event;p.progress->view.event=nullptr;
-                ++progressive_windows_;progressive_blocks_+=p.progress->ready.size();p.progress.reset();
+                ++progressive_windows_;progressive_blocks_+=p.progress->ready.size();
+                if(!p.early_publish)++progressive_hash_only_windows_;
+                p.progress.reset();
             }
             if(!verified_[std::size_t(it->first)]){verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;}
             else repeat_bytes_+=w.n;
             if(p.ahead)read_ahead_bytes_+=w.n;
-            ++loaded_windows_;loaded_bytes_+=w.n;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
+            ++loaded_windows_;loaded_bytes_+=w.n;synthetic_bytes_+=w.synthetic_bytes;local_prefix_reused_+=w.local_prefix_bytes;prefix_copy_ms_+=w.prefix_copy_ms;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;hash_tail_ms_+=w.hash_tail_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
         }
         return *p.ready;
     }
     void remove(std::map<std::uint64_t,Pending>::iterator it){
         (void)retire(it);auto slot=it->second.slot;
-        if(options_.overlap_slots==1&&slot!=SIZE_MAX&&it->second.ready->event){
+        if((options_.overlap_slots==1||options_.deferred_retire)&&slot!=SIZE_MAX&&it->second.ready->event){
             require(!retiring_[slot].valid(),"duplicate deferred retirement");
             auto window=std::move(it->second.ready);
             retiring_[slot]=std::async(std::launch::async,[w=std::move(window)]()mutable{
                 require(cudaSetDevice(0)==cudaSuccess,"RCT retire CUDA device");
                 auto t=Clock::now();w.reset();return ms(t);
             });
-            ++deferred_retires_;pending_.erase(it);
+            ++deferred_retires_;
+            peak_retiring_slots_=std::max(peak_retiring_slots_,std::size_t(std::count_if(retiring_.begin(),retiring_.end(),[](const auto& j){return j.valid();})));
+            pending_.erase(it);
         }else{
             auto t=Clock::now();it->second.ready.reset();event_wait_ms_+=ms(t);
             pending_.erase(it);
@@ -567,12 +644,13 @@ class VerifiedAhead {
             }
             submit(index,false);it=pending_.find(index);
         }else ++cache_hits_;
-        auto& w=it->second.progress&&!it->second.ready?it->second.progress->view:retire(it);
+        auto& w=it->second.progress&&it->second.early_publish&&!it->second.ready?it->second.progress->view:retire(it);
         fill();return w;
     }
     std::size_t ready_bytes(std::uint64_t index,std::uint64_t rel,std::size_t wanted,bool upload){
         auto& p=pending_.at(index);
         if(!p.progress||p.ready)return wanted;
+        require(p.early_publish,"unregistered progressive window publication");
         auto t=Clock::now();auto n=p.progress->available(rel,wanted);block_wait_ms_+=ms(t);
         if(p.job.wait_for(std::chrono::seconds(0))!=std::future_status::ready){
             if(upload)early_upload_bytes_+=n;else early_host_bytes_+=n;
@@ -625,44 +703,60 @@ public:
         std::cout<<"rct_progressive_check=yes partial_block_held=yes out_of_order=yes corruption_rejected=yes\n";
     }
     VerifiedAhead(const VerifiedMapping& base,std::uint64_t block,
-        std::vector<std::string> hashes,StartupOptions options)
+        std::vector<std::string> hashes,StartupOptions options,std::vector<unsigned char> zeros={})
         :base_(base),options_(std::move(options)),block_(block),
          window_(std::uint64_t(options_.window_mib)*1024*1024),windows_((base.bytes+window_-1)/window_),
-         hashes_(std::move(hashes)),verified_(std::size_t(windows_),0),remaining_(std::size_t(windows_),0){
+         hashes_(std::move(hashes)),zero_blocks_(std::move(zeros)),verified_(std::size_t(windows_),0),remaining_(std::size_t(windows_),0){
         require(block_&&window_%block_==0&&hashes_.size()==(base.bytes+block_-1)/block_,"startup window/block alignment");
         options_.validate();
+        require(options_.compact_zero_blocks==!zero_blocks_.empty()&&
+            (zero_blocks_.empty()||zero_blocks_.size()==hashes_.size()),"compact block map extent");
         capacity_=options_.pipeline?std::min<std::size_t>(8,options_.lookahead_mib/options_.window_mib):1;
         require(capacity_>=1,"startup lookahead capacity");
         if(options_.route=="rootsmap"){
-            reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
-                options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
+            auto make_reader=[&]()->std::unique_ptr<Reader>{
+                const auto chunk=std::size_t(options_.map_chunk_kib)*1024;
+                if(options_.packed_map){
+                    auto packed=roots::memory::striped::read_packed_map(options_.map);
+                    require(packed.block==block_&&packed.zeros==zero_blocks_&&packed.logical.size==base.bytes,
+                        "packed RootsMap/package geometry mismatch");
+                    return std::make_unique<Reader>(std::move(packed),options_.parallel,options_.workers,options_.map_depth,chunk);
+                }
+                return std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,options_.map_depth,chunk);
+            };
+            reader_=make_reader();
             require(reader_->size()==base.bytes,"RootsMap logical model size");
             if(options_.map_readers==2){
-                second_reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
-                    options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
+                second_reader_=make_reader();
                 require(second_reader_->size()==base.bytes,"second RootsMap logical model size");
             }
             if(options_.direct)require(cudaSetDevice(0)==cudaSuccess,"RCT pinned window CUDA device");
             auto t=Clock::now();
-            for(std::size_t i=0;i<capacity_;++i){
+            const auto physical_slots=capacity_+(options_.deferred_retire==2?1:0);
+            for(std::size_t i=0;i<physical_slots;++i){
                 auto slot=std::make_unique<Slot>(window_);
                 if(options_.direct&&!options_.overlap_slots)initial_pin_ms_+=slot->pin();
                 slots_.push_back(std::move(slot));
             }
-            retiring_.resize(capacity_);
+            retiring_.resize(slots_.size());
             if(options_.overlap_slots==4)hash_pool_=std::make_unique<HashPool>(options_.verify_workers,capacity_*std::size_t(window_/block_));
             slot_setup_ms_=ms(t);
         }
-        // Start the first read-ahead wave before parsing metadata. The
-        // immutable local prefix must still pass before any GGUF parsing.
-        // The global schedule subsequently discards only unused windows.
-        if(options_.overlap_slots){
+        // The same 64 MiB local metadata integrity gate is mandatory in
+        // every mode. Compare ordering alone with reuse of its payload.
+        prefix_bytes_=std::min<std::uint64_t>(base.bytes,((64ull*1024*1024+block_-1)/block_)*block_);
+        auto verify_prefix=[&]{
+            auto t=Clock::now();check_hashes(base_.data,0,prefix_bytes_);prefix_ms_=ms(t);
+            prefix_verified_=true;
+        };
+        auto early_wave=[&]{
             const auto early=options_.overlap_slots==2?1:capacity_;
             for(std::uint64_t k=0;k<std::min<std::uint64_t>(windows_,early);++k)plan_.push_back(k);
             fill();early_windows_=pending_.size();
-        }
-        const auto prefix=std::min<std::uint64_t>(base.bytes,((64ull*1024*1024+block_-1)/block_)*block_);
-        auto t=Clock::now();check_hashes(base_.data,0,prefix);prefix_ms_=ms(t);
+        };
+        if(options_.prefix_route)verify_prefix();
+        if(options_.overlap_slots)early_wave();
+        if(!options_.prefix_route)verify_prefix();
         if(!options_.overlap_slots){plan_.push_back(0);fill();early_windows_=pending_.size();}
     }
     VerifiedAhead(const VerifiedAhead&)=delete;VerifiedAhead& operator=(const VerifiedAhead&)=delete;
@@ -676,6 +770,7 @@ public:
         for(std::size_t i=0;i<n;++i){
             auto at=ranges[i].offset,left=ranges[i].bytes;
             require(left&&at<=base_.bytes&&left<=base_.bytes-at,"startup planned range extent");
+            require_live_range(at,left);
             while(left){
                 auto index=at/window_;auto take=std::min(left,window_-at%window_);
                 auto& count=remaining_.at(std::size_t(index));
@@ -693,6 +788,7 @@ public:
     }
     void read(void* dst,std::uint64_t at,std::size_t n){
         require(dst&&at<=base_.bytes&&n<=base_.bytes-at,"startup read range");
+        require_live_range(at,n);
         auto* out=static_cast<unsigned char*>(dst);
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
@@ -705,6 +801,7 @@ public:
     void upload(ggml_backend_t backend,ggml_tensor* tensor,std::uint64_t at,std::size_t n){
         require(options_.direct&&reader_&&backend&&tensor&&n&&at<=base_.bytes&&n<=base_.bytes-at&&n==ggml_nbytes(tensor),
             "direct startup upload binding");
+        require_live_range(at,n);
         std::size_t dst=0;
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
@@ -730,10 +827,14 @@ public:
             while(reap(true)){}
         }
         require(verified_bytes_==base_.bytes&&loaded_bytes_==verified_bytes_+repeat_bytes_,"startup whole-base verification coverage");
+        if(reader_)require(reader_->read_bytes()+(second_reader_?second_reader_->read_bytes():0)+synthetic_bytes_+local_prefix_reused_==loaded_bytes_,
+            "startup read plus synthetic plus local prefix coverage");
         std::cerr<<"rct_startup_pipeline=yes source="<<(reader_?"rootsmap":"mapped")
             <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<verified_bytes_
             <<" loaded_windows="<<loaded_windows_<<" read_ahead_bytes="<<read_ahead_bytes_
             <<" repeat_read_bytes="<<repeat_bytes_<<" forced_evictions="<<forced_evictions_
+            <<" compact_zero_blocks="<<(options_.compact_zero_blocks?"yes":"no")<<" packed_map="<<(options_.packed_map?"yes":"no")<<" synthetic_zero_bytes="<<synthetic_bytes_
+            <<" integrity_scope="<<(options_.compact_zero_blocks?"logical_compact":"full_base")
             <<" demand_windows="<<demand_windows_<<" cache_hits="<<cache_hits_
             <<" peak_slots="<<peak_slots_<<" staging_bound_bytes="<<(reader_?slots_.size()*window_:0)
             <<" pinned_window_bytes="<<(options_.direct?slots_.size()*window_:0)
@@ -742,12 +843,21 @@ public:
             <<" wait_ms="<<wait_ms_<<" event_wait_ms="<<event_wait_ms_
             <<" overlap_slots="<<options_.overlap_slots<<" slot_setup_ms="<<slot_setup_ms_
             <<" initial_pin_ms="<<initial_pin_ms_<<" lazy_pin_ms_sum="<<lazy_pin_ms_
-            <<" metadata_verify_ms="<<prefix_ms_<<" early_windows="<<early_windows_
+            <<" metadata_verify_ms="<<prefix_ms_<<" prefix_route="<<options_.prefix_route
+            <<" local_prefix_reused_bytes="<<local_prefix_reused_<<" prefix_copy_ms="<<prefix_copy_ms_
+            <<" staging_prefix_rehashed=yes early_windows="<<early_windows_
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
+            <<" deferred_window_retire="<<options_.deferred_retire<<" physical_slots="<<slots_.size()
+            <<" peak_leased_slots="<<peak_leased_slots_<<" peak_retiring_slots="<<peak_retiring_slots_
+            <<" retirement_blocking_joins="<<retirement_blocking_joins_<<" retirement_ready_joins="<<retirement_ready_joins_
+            <<" retirement_blocking_ms="<<retirement_blocking_ms_
             <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" map_readers="<<options_.map_readers
             <<" ordered_read_scope="<<(options_.map_readers==1?"global":"per_reader")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
             <<" read_tickets_completed="<<(options_.overlap_slots>=2?serving_ticket_:0)
             <<" progressive_first_wave="<<(options_.progressive_first_wave?"yes":"no")
+            <<" progressive_first_hash="<<(options_.progressive_first_hash?"yes":"no")
+            <<" progressive_hash_only_windows="<<progressive_hash_only_windows_
+            <<" hash_tail_ms_sum="<<hash_tail_ms_
             <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
             <<" early_upload_bytes="<<early_upload_bytes_<<" early_host_bytes="<<early_host_bytes_
             <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
@@ -808,6 +918,8 @@ struct Package{
     std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
     explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false,StartupOptions requested={}):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"),startup(resolve_startup(dir,std::move(requested),legacy_load)){
         auto start=Clock::now();
+        require(!fs::exists(dir/"compact.zero-blocks")||startup.compact_zero_blocks,
+            "compact package requires --compact-zero-blocks 1");
         std::ifstream f(dir/"package.rct",std::ios::binary);
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
         require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
@@ -839,6 +951,23 @@ struct Package{
         const auto verify_start=Clock::now();
         unsigned lanes=1;
         if(!rpk2&&(startup.route=="prefetch"||startup.route=="rootsmap"))throw std::runtime_error("startup prefetch requires RPK2 block integrity");
+        std::vector<unsigned char> zero_blocks;
+        if(startup.compact_zero_blocks){
+            require(rpk2&&mode=="fused-direct","compact mode requires fused-direct RPK2");
+            std::ifstream z(dir/"compact.zero-blocks");std::string tag,extra;std::uint64_t b=0,n=0;
+            require(bool(z>>tag>>b>>n)&&tag=="RCZ1"&&b==block_bytes&&n>0&&n<=block_count,"compact zero block manifest");
+            zero_blocks.assign(std::size_t(block_count),0);
+            std::vector<unsigned char> zero(std::size_t(block_bytes),0);
+            const auto digest_zero=hash_span(zero.data(),zero.size());
+            for(std::uint64_t j=0;j<n;++j){
+                std::uint64_t i=0;
+                require(bool(z>>i)&&i<block_count&&i*block_bytes>=64ull*1024*1024&&
+                    (i+1)*block_bytes<=file_bytes&&!zero_blocks[std::size_t(i)]&&block_hashes[std::size_t(i)]==digest_zero,
+                    "compact zero block hash or extent");
+                zero_blocks[std::size_t(i)]=1;
+            }
+            require(!(z>>extra),"compact zero block trailing data");
+        }
         if(rpk2&&!legacy_load){
             verified_base=std::make_unique<VerifiedMapping>(base,file_bytes);
             // Prepare the actual assembly programs while base allocation,
@@ -854,7 +983,7 @@ struct Package{
                     }
                     return programs;
                 });
-                ahead=std::make_unique<VerifiedAhead>(*verified_base,block_bytes,block_hashes,startup);
+                ahead=std::make_unique<VerifiedAhead>(*verified_base,block_bytes,block_hashes,startup,std::move(zero_blocks));
                 lanes=startup.verify_workers+1;
             }else{
                 auto archives=std::async(std::launch::async,[&]{
@@ -876,7 +1005,8 @@ struct Package{
             <<" total_integrity_bytes="<<file_bytes+archive_bytes
             <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?measured_verify_bytes/verify_ms/1e6:0)
             <<" strategy="<<(ahead?"preemptive_block_sha256":verified_base?"mapped_block_sha256":"whole_file_sha256")
-            <<" complete_base_verification="<<(ahead?"pending":"yes")<<" physical_io_measured=no\n";
+            <<" complete_base_verification="<<(ahead?"pending":"yes")
+            <<" integrity_scope="<<(startup.compact_zero_blocks?"logical_compact":"full_base")<<" physical_io_measured=no\n";
         list=adapt(std::move(list),base,ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):UINT64_MAX);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
         require(omitted>archive_bytes,"package must save active weight bytes");
         std::cerr<<(ahead?"rct_exec_package_prepared=yes matrices=":"rct_exec_package_verified=yes matrices=")<<list.size()<<" mode="<<mode
@@ -884,12 +1014,357 @@ struct Package{
             <<" verification_ms="<<ms(start)<<"\n";
     }
 };
+// Offline: retain GGUF geometry, replacing only entire integrity blocks
+// exclusive to archive-backed tensors. Verify original and new artifacts.
+static void prepare_compact(const fs::path& source,const fs::path& destination,unsigned block_mib=0){
+    StartupOptions o;o.route="mapped";
+    Package p(source,false,true,o);
+    require(p.mode=="fused-direct","compact preparation requires fused-direct package");
+    std::ifstream manifest(p.dir/"package.rct");
+    std::string magic,mode,original_hash,selection_hash;
+    std::uint64_t bytes=0,selection_bytes=0,block=0,count_blocks=0;
+    unsigned count=0;
+    require(bool(manifest>>magic>>mode>>bytes>>original_hash>>selection_bytes>>selection_hash>>count)&&
+        magic=="RPK2"&&mode==p.mode&&bytes==p.file_bytes&&count==p.list.size(),"compact source manifest");
+    struct Archive{unsigned id;std::uint64_t bytes;std::string hash;};
+    std::vector<Archive> archives;
+    for(unsigned i=0;i<count;++i){
+        Archive a{};
+        require(bool(manifest>>a.id>>a.bytes>>a.hash)&&a.id==p.list[i].id&&a.bytes>0&&a.bytes<=256ull*1024*1024,"compact source archive");
+        archives.push_back(std::move(a));
+    }
+    require(bool(manifest>>block>>count_blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
+        (block&(block-1))==0&&count_blocks==(bytes+block-1)/block&&count_blocks<=16384,"compact block geometry");
+    const auto source_block=block,source_count=count_blocks;
+    std::vector<std::string> source_hashes(std::size_t(source_count),std::string{});
+    for(auto& h:source_hashes)require(bool(manifest>>h)&&h.size()==64,"compact source block hash");
+    if(block_mib){
+        require(block_mib==1||block_mib==2||block_mib==4||block_mib==8,"compact target block MiB must be 1, 2, 4 or 8");
+        block=std::uint64_t(block_mib)*1024*1024;
+    }
+    require(block<=source_block&&source_block%block==0,"compact target block must divide source block");
+    count_blocks=(bytes+block-1)/block;
+    require(count_blocks<=16384,"compact target block table extent");
+    std::vector<std::string> hashes(std::size_t(count_blocks),std::string{});
+    require(!(manifest>>magic),"compact source manifest trailing data");
+    VerifiedMapping original(p.base,bytes);
+    // Recheck original block table against the held mapping, regardless of
+    // new output geometry. The full original digest is checked below too.
+    for(std::uint64_t i=0;i<source_count;++i){
+        const auto at=i*source_block,n=std::min(source_block,bytes-at);
+        require(hash_span(original.data+std::size_t(at),std::size_t(n))==source_hashes[std::size_t(i)],
+            "compact source block mismatch");
+    }
+    gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
+    const auto path=p.base.string();
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(path.c_str(),params),gguf_free);
+    require(bool(g),"compact GGUF metadata");
+    const auto data_at=gguf_get_data_offset(g.get());
+    require(data_at<=bytes,"compact metadata bounds");
+    std::vector<unsigned char> mask(std::size_t(count_blocks),0);
+    const auto safe_prefix=std::max<std::uint64_t>(64ull*1024*1024,data_at);
+    for(const auto& selected:p.list){
+        require(selected.offset<=bytes&&selected.bytes<=bytes-selected.offset,"compact selected extent");
+        const auto first=(std::max<std::uint64_t>(selected.offset,safe_prefix)+block-1)/block;
+        const auto last=(selected.offset+selected.bytes)/block;
+        for(auto i=first;i<last;++i){
+            bool exclusive=true;
+            for(int64_t t=0;t<gguf_get_n_tensors(g.get());++t){
+                const auto* name=gguf_get_tensor_name(g.get(),t);
+                require(name,"compact tensor name");
+                if(selected.name==name)continue;
+                const auto off=gguf_get_tensor_offset(g.get(),t);
+                const auto n=gguf_get_tensor_size(g.get(),t);
+                require(off<=bytes-data_at&&n<=bytes-data_at-off,"compact tensor bounds");
+                const auto a=data_at+off;
+                if(a<(i+1)*block&&i*block<a+n){exclusive=false;break;}
+            }
+            if(exclusive)mask[std::size_t(i)]=1;
+        }
+    }
+    const auto selected_blocks=std::count(mask.begin(),mask.end(),1);
+    require(selected_blocks>0,"no whole omitted blocks can be compacted");
+    const auto out=fs::absolute(destination);
+    require(fs::is_directory(out.parent_path())&&!fs::exists(out),"compact destination must be a new directory");
+    require(fs::create_directory(out),"compact destination creation");
+    try{
+        fs::create_directory(out/"weights");
+        fs::copy_file(p.dir/"selection.txt",out/"selection.txt");
+        check_digest(out/"selection.txt",selection_bytes,selection_hash);
+        for(const auto& a:archives){
+            auto dst=image_path(out/"weights",a.id);
+            fs::copy_file(image_path(p.weights,a.id),dst);
+            check_digest(dst,a.bytes,a.hash);
+        }
+        std::vector<unsigned char> zero(std::size_t(block),0);
+        const auto zero_hash=hash_span(zero.data(),zero.size());
+        Sha256 original_full,compact_full;
+        // Sparse holes preserve the complete virtual GGUF byte image.
+        // On filesystems without sparse support, write explicit zeros.
+        // Keep the file exclusively open through EOF and flush.
+        struct Output {
+            HANDLE h=INVALID_HANDLE_VALUE;
+            explicit Output(const fs::path& path){
+                h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+                require(h!=INVALID_HANDLE_VALUE,"compact base creation");
+            }
+            ~Output(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+            void close(){require(CloseHandle(h)!=0,"compact base close");h=INVALID_HANDLE_VALUE;}
+        } model(out/"base.gguf");
+        DWORD returned=0;
+        const bool sparse=DeviceIoControl(model.h,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr)!=0;
+        auto write_bytes=[&](const unsigned char* data,std::uint64_t n){
+            DWORD written=0;
+            require(n<=MAXDWORD&&WriteFile(model.h,data,DWORD(n),&written,nullptr)&&written==n,"compact base write");
+        };
+        for(std::uint64_t i=0;i<count_blocks;++i){
+            const auto at=i*block,n=std::min(block,bytes-at);
+            const auto* src=original.data+std::size_t(at);
+            status(BCryptHashData(original_full.hash,const_cast<PUCHAR>(src),ULONG(n),0));
+            const bool omitted=mask[std::size_t(i)]!=0;
+            const auto* dst=omitted?zero.data():src;
+            hashes[std::size_t(i)]=omitted?zero_hash:hash_span(dst,std::size_t(n));
+            status(BCryptHashData(compact_full.hash,const_cast<PUCHAR>(dst),ULONG(n),0));
+            if(sparse&&omitted){
+                LARGE_INTEGER delta{};delta.QuadPart=LONGLONG(n);
+                require(SetFilePointerEx(model.h,delta,nullptr,FILE_CURRENT)!=0,"compact sparse seek");
+            }else write_bytes(dst,n);
+        }
+        require(SetEndOfFile(model.h)&&FlushFileBuffers(model.h),"compact base EOF/flush");
+        model.close();
+        auto finish_hex=[](Sha256& h){
+            unsigned char value[32];status(BCryptFinishHash(h.hash,value,sizeof(value),0));
+            constexpr char alphabet[]="0123456789abcdef";
+            std::string hex;hex.reserve(64);for(auto b:value){hex+=alphabet[b>>4];hex+=alphabet[b&15];}return hex;
+        };
+        require(finish_hex(original_full)==original_hash,"compact source full SHA-256 mismatch");
+        const auto compact_hash=finish_hex(compact_full);
+        check_digest(out/"base.gguf",bytes,compact_hash);
+        std::ofstream m(out/"package.rct",std::ios::binary),z(out/"compact.zero-blocks",std::ios::binary);
+        require(bool(m)&&bool(z),"compact manifest creation");
+        m<<"RPK2 "<<mode<<" "<<bytes<<" "<<compact_hash<<" "<<selection_bytes<<" "<<selection_hash<<" "<<count<<"\n";
+        for(const auto& a:archives)m<<a.id<<" "<<a.bytes<<" "<<a.hash<<"\n";
+        m<<block<<" "<<count_blocks<<"\n";for(const auto& h:hashes)m<<h<<"\n";
+        z<<"RCZ1 "<<block<<" "<<selected_blocks<<"\n";
+        for(std::size_t i=0;i<mask.size();++i)if(mask[i])z<<i<<"\n";
+        m.close();z.close();require(bool(m)&&bool(z),"compact manifest write");
+        std::cout<<"rct_compact_prepared=yes source_integrity=yes source_sha256="<<original_hash
+            <<" compact_sha256="<<compact_hash<<" logical_base_bytes="<<bytes
+            <<" source_block_bytes="<<source_block<<" target_block_bytes="<<block
+            <<" zero_blocks="<<selected_blocks<<" synthetic_zero_bytes="<<std::uint64_t(selected_blocks)*block
+            <<" expected_map_read_bytes="<<bytes-std::uint64_t(selected_blocks)*block
+            <<" original_package_unchanged=yes launcher_changed=no sparse_base="<<(sparse?"yes":"no")
+            <<" rootsmap_shards_compacted=no physical_allocation_measured=no\n";
+    }catch(...){std::error_code ec;fs::remove_all(out,ec);throw;}
+}
+// Offline packed-map preparation from a verified compact package. Reuse
+// lane geometry, not the original physical weight payload or launcher.
+static void prepare_packed_map(const fs::path& package,const fs::path& original_map,const fs::path& output,
+                               const std::vector<unsigned>& lane_weights={}){
+    namespace ss=roots::memory::striped;
+    const auto dir=fs::absolute(package);
+    std::ifstream in(dir/"package.rct");
+    std::string magic,mode,digest_base,digest_selection,extra;
+    std::uint64_t bytes=0,selection_bytes=0,block=0,blocks=0;
+    unsigned matrices=0;
+    require(bool(in>>magic>>mode>>bytes>>digest_base>>selection_bytes>>digest_selection>>matrices)&&
+        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=16ull*1024*1024*1024&&matrices>0&&matrices<=217&&selection_bytes<=1024*1024,
+        "packed source package header");
+    check_digest(dir/"selection.txt",selection_bytes,digest_selection);
+    const auto list=specs(dir/"selection.txt");
+    require(list.size()==matrices,"packed source selection count");
+    for(unsigned j=0;j<matrices;++j){
+        unsigned id=0;std::uint64_t n=0;std::string digest_archive;
+        require(bool(in>>id>>n>>digest_archive)&&id==list[j].id&&n>0&&n<=256ull*1024*1024,"packed source archive record");
+        check_digest(image_path(dir/"weights",id),n,digest_archive);
+    }
+    require(bool(in>>block>>blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
+        !(block&(block-1))&&blocks==(bytes-1)/block+1&&blocks<=16384,"packed source block table");
+    std::vector<std::string> hashes(std::size_t(blocks),std::string{});
+    for(auto& h:hashes)require(bool(in>>h)&&h.size()==64,"packed source block hash");
+    require(!(in>>extra),"packed source trailing data");
+    std::ifstream z(dir/"compact.zero-blocks");std::uint64_t b=0,count=0;
+    require(bool(z>>magic>>b>>count)&&magic=="RCZ1"&&b==block&&count>0&&count<=blocks,"packed source mask");
+    std::vector<unsigned char> mask(std::size_t(blocks),0),zero(std::size_t(block),0);
+    const auto zero_hash=hash_span(zero.data(),zero.size());
+    for(std::uint64_t j=0;j<count;++j){
+        std::uint64_t i=0;
+        require(bool(z>>i)&&i<blocks&&i*block>=64ull*1024*1024&&(i+1)*block<=bytes&&
+            !mask[std::size_t(i)]&&hashes[std::size_t(i)]==zero_hash,"packed mask block binding");
+        mask[std::size_t(i)]=1;
+    }
+    require(!(z>>extra),"packed mask trailing data");
+    VerifiedMapping base(dir/"base.gguf",bytes);
+    check_digest(dir/"base.gguf",bytes,digest_base);
+    verify_blocks(base,block,hashes);
+    auto logical=ss::read_map(original_map);
+    require(logical.size==bytes,"packed source original map size");
+    // Reuse the weighted virtual-finish planner from the striped llama
+    // ingress. Charge actual live bytes rather than synthetic zero holes.
+    // Preserve the logical offsets, lane roots and 64 MiB stripe geometry.
+    if(!lane_weights.empty()){
+        require(lane_weights.size()==logical.files.size(),"one packed weight required per original map lane");
+        std::vector<std::uint64_t> physical(logical.files.size(),0),live(logical.files.size(),0);
+        for(auto& region:logical.regions){
+            std::uint64_t n=0;
+            for(auto at=region.logical;at<region.logical+region.length;at+=block)
+                if(!mask.at(std::size_t(at/block)))n+=std::min(block,region.logical+region.length-at);
+            std::size_t best=0;
+            for(std::size_t i=1;i<live.size();++i)
+                if((static_cast<long double>(live[i])+n)/lane_weights[i]<(static_cast<long double>(live[best])+n)/lane_weights[best])best=i;
+            region.lane=static_cast<std::uint32_t>(best);region.physical=physical[best];
+            physical[best]+=region.length;live[best]+=n;
+        }
+        ss::validate(logical);
+        for(std::size_t i=0;i<live.size();++i){
+            require(live[i]>0,"weighted packed map empty lane");
+            std::cout<<"rct_packed_map_plan_lane=yes lane="<<i<<" weight="<<lane_weights[i]
+                <<" stored_bytes="<<live[i]<<" source_path="<<std::quoted(logical.files[i].u8string())<<"\n";
+        }
+    }
+    auto p=ss::bind_packed(std::move(logical),block,std::move(mask));
+    const auto stats=ss::prepare_packed(base.data,std::move(p),output);
+    require(stats.written==bytes-count*block,"packed output extent");
+    std::cout<<"rct_packed_map_prepared=yes logical_bytes="<<bytes<<" stored_shard_bytes="<<stats.written
+        <<" omitted_bytes="<<count*block<<" elapsed_ms="<<stats.ms
+        <<" weighted_live_placement="<<(!lane_weights.empty()?"yes":"no")
+        <<" source_integrity=yes original_map_unchanged=yes launcher_changed=no\n";
+}
+// Persistent preparation API. A plan is not an integrity bypass: Package
+// still verifies every published byte and archive on each execution.
+struct OptimizedPlan {fs::path package,map;};
+static OptimizedPlan read_optimized_plan(const fs::path& path){
+    require(fs::is_regular_file(path)&&fs::file_size(path)<=131072,"optimized plan extent");
+    std::ifstream in(path,std::ios::binary);
+    std::string tag,p,m,identity,extra;
+    require(bool(in>>tag>>std::quoted(p)>>std::quoted(m)>>identity)&&tag=="RCO1"&&identity.size()==64&&!(in>>extra),
+        "optimized plan format");
+    OptimizedPlan result{fs::u8path(p),fs::u8path(m)};
+    require(result.package.is_absolute()&&result.map.is_absolute()&&fs::exists(result.package/"compact.zero-blocks")&&
+        digest(result.package/"package.rct")==identity,"optimized plan package identity");
+    auto packed=roots::memory::striped::read_packed_map(result.map);
+    require(fs::file_size(result.package/"base.gguf")==packed.logical.size,"optimized plan base extent");
+    std::ifstream z(result.package/"compact.zero-blocks",std::ios::binary);
+    std::string zero_tag,zero_extra;std::uint64_t block=0,count=0;
+    require(bool(z>>zero_tag>>block>>count)&&zero_tag=="RCZ1"&&block==packed.block&&count<=packed.zeros.size(),
+        "optimized plan compact mask geometry");
+    std::vector<unsigned char> mask(packed.zeros.size(),0);
+    for(std::uint64_t j=0;j<count;++j){
+        std::uint64_t i=0;require(bool(z>>i)&&i<mask.size()&&!mask[std::size_t(i)],"optimized plan compact mask index");
+        mask[std::size_t(i)]=1;
+    }
+    require(!(z>>zero_extra)&&mask==packed.zeros,"optimized plan compact mask binding");
+    for(std::size_t i=0;i<packed.lengths.size();++i)
+        require(fs::file_size(packed.logical.files[i])==packed.lengths[i],"optimized plan shard extent");
+    return result;
+}
+static fs::path ensure_optimized_package(const fs::path& source,const fs::path& cache,const fs::path& requested_map,
+                                         const std::vector<unsigned>& weights){
+    const auto package=fs::canonical(source);
+    auto map=requested_map;
+    if(map.empty()){
+        // Reuse the model's original launcher profile. Never guess disk roots.
+        auto profile=resolve_startup(package,StartupOptions{},false);
+        require(profile.route=="rootsmap","optimized preparation requires a RootsMap or source startup.profile");
+        map=profile.map;
+    }
+    map=fs::canonical(map);
+    require(fs::file_size(map)<=128ull*1024*1024,"optimized source map extent");
+    std::ifstream in(map,std::ios::binary);std::string magic;require(bool(in>>magic),"optimized source map header");in.close();
+    const bool compact=fs::exists(package/"compact.zero-blocks"),packed=magic=="ROOTS_PACKED_1";
+    require(packed||magic=="ROOTS_STRIPE_1","optimized source map format");
+    require(!packed||(compact&&weights.empty()),"adopt packed map requires compact package and no new weights");
+    const auto manifest_hash=digest(package/"package.rct");
+    std::ostringstream material;material<<"RCO1|"<<package.u8string()<<"|"<<manifest_hash<<"|"<<map.u8string()<<"|"<<digest(map);
+    if(compact)material<<"|"<<digest(package/"compact.zero-blocks");
+    for(auto w:weights)material<<"|"<<w;
+    const auto key_data=material.str();
+    const auto key=hash_span(reinterpret_cast<const unsigned char*>(key_data.data()),key_data.size());
+    fs::create_directories(cache);
+    const auto entry=fs::absolute(cache)/key;
+    const auto receipt=entry/"optimized.profile";
+    if(fs::exists(receipt)){
+        auto existing=read_optimized_plan(receipt);
+        require(existing.package==(compact?package:entry/"compact")&&(!packed||existing.map==map),"optimized cache binding");
+        std::cout<<"rct_optimize_ready=yes reused=yes profile="<<std::quoted(receipt.u8string())<<"\n";
+        return receipt;
+    }
+    // One writer per identity. Publish the profile only when everything
+    // exists. On interrupted preparation leave an unreferenced entry for
+    // inspection, never overwrite a previously published cache.
+    require(fs::create_directory(entry),"optimized cache preparation active or incomplete; inspect cache entry");
+    const auto target=compact?package:entry/"compact";
+    const auto target_map=packed?map:entry/"packed.rootsmap";
+    if(!compact)prepare_compact(package,target,1);
+    if(!packed)prepare_packed_map(target,map,target_map,weights);
+    const auto temp=entry/"optimized.profile.tmp";
+    {
+        std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+        out<<"RCO1 "<<std::quoted(target.u8string())<<" "<<std::quoted(target_map.u8string())<<" "<<digest(target/"package.rct")<<"\n";
+        out.close();require(bool(out),"optimized profile write");
+    }
+    (void)read_optimized_plan(temp);
+    fs::rename(temp,receipt);
+    std::cout<<"rct_optimize_ready=yes reused=no profile="<<std::quoted(receipt.u8string())<<"\n";
+    return receipt;
+}
+// Storage-only ceiling probe, using the same unbuffered IOCP reader as
+// production. No model allocation, SHA, CUDA, or decoding in the timer.
+// Each window is read into bounded scratch; omissions are never consumed.
+static void bench_map(const fs::path& path,unsigned window_mib,unsigned depth,unsigned chunk_kib){
+    namespace ss=roots::memory::striped;
+    using Reader=roots::memory::rootsmap_reader;
+    std::ifstream manifest(path,std::ios::binary);
+    std::string magic;require(bool(manifest>>magic),"benchmark map header");
+    manifest.close();
+    ss::layout layout;
+    std::vector<unsigned char> mask;
+    std::uint64_t block=0;
+    if(magic=="ROOTS_PACKED_1"){
+        auto p=ss::read_packed_map(path);layout=std::move(p.logical);mask=std::move(p.zeros);block=p.block;
+    }else{
+        require(magic=="ROOTS_STRIPE_1","benchmark map format");
+        layout=ss::read_map(path);
+    }
+    const auto logical=layout.size;
+    const auto window=std::uint64_t(window_mib)*ss::mib;
+    require(window&&(!block||window%block==0),"benchmark window alignment");
+    std::uint64_t stored=0;
+    for(std::size_t i=0;i<layout.files.size();++i){
+        const auto n=fs::file_size(layout.files[i]);stored+=n;
+        std::cout<<"rootsmap_bench_lane=yes lane="<<i<<" bytes="<<n
+            <<" path="<<std::quoted(layout.files[i].u8string())<<"\n";
+    }
+    Reader reader(std::move(layout),true,true,depth,std::size_t(chunk_kib)*1024,block,mask);
+    ss::scratch buffer(std::min(window,logical));
+    std::uint64_t windows=0;
+    const auto start=Clock::now();
+    for(std::uint64_t at=0;at<logical;){
+        const auto n=std::min(window,logical-at);
+        reader.read_at(at,buffer.data(),std::size_t(n),nullptr,nullptr,mask.empty()?nullptr:mask.data(),block,mask.size());
+        at+=n;++windows;
+    }
+    const double elapsed=ms(start);
+    require(reader.read_bytes()==stored,"benchmark stored byte coverage");
+    std::cout<<"rootsmap_bench=yes format="<<magic<<" logical_bytes="<<logical
+        <<" stored_bytes="<<stored<<" read_bytes="<<reader.read_bytes()<<" raw_read_bytes="<<reader.raw_bytes()
+        <<" window_mib="<<window_mib<<" windows="<<windows<<" disk_workers="<<reader.worker_count()
+        <<" queue_depth="<<depth<<" chunk_kib="<<chunk_kib<<" parallel_reads="<<reader.parallel_reads()
+        <<" queue_requests="<<reader.queue_requests()<<" queue_peak_pending="<<reader.queue_pending()
+        <<" queue_fallback_bytes="<<reader.queue_fallback_bytes()<<" elapsed_ms="<<elapsed
+        <<" read_GBps="<<(elapsed>0?stored/elapsed/1e6:0)
+        <<" logical_GBps="<<(elapsed>0?logical/elapsed/1e6:0)
+        <<" integrity_checked=no cuda_upload=no physical_device_counters=no\n";
+}
 struct Options{
-    fs::path package;
+    fs::path package,optimized_profile;
     StartupOptions startup;
     unsigned threads=20,threads_batch=24;
     std::string prompt;
-    unsigned limit=128,ctx=512,seed=42;
+    unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
+    bool limit_explicit=false,ctx_explicit=false;
+    unsigned rax_live=0;
+    std::string rax_backend_filter="all";
     float temperature=0;
     bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
 };
@@ -902,10 +1377,11 @@ static Options options(int argc,char** argv){
     for(int i=1;i<argc;++i){
         std::string a=argv[i];
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
-        if(a=="--package")o.package=val();
+        if(a=="--package")o.package=fs::u8path(val());
+        else if(a=="--optimized-profile")o.optimized_profile=fs::u8path(val());
         else if(a=="--prompt")o.prompt=val();
-        else if(a=="--tokens")o.limit=number(val(),1,2048);
-        else if(a=="--ctx")o.ctx=number(val(),512,8192);
+        else if(a=="--tokens"){o.limit=number(val(),1,2048);o.limit_explicit=true;}
+        else if(a=="--ctx"){o.ctx=number(val(),512,8192);o.ctx_explicit=true;}
         else if(a=="--seed")o.seed=number(val(),0,UINT32_MAX);
         else if(a=="--temperature"){
             std::string v=val();std::size_t n=0;o.temperature=std::stof(v,&n);
@@ -923,6 +1399,11 @@ static Options options(int argc,char** argv){
         else if(a=="--overlap-native")o.startup.overlap_native=int(number(val(),0,1));
         else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,4));
         else if(a=="--progressive-first-wave")o.startup.progressive_first_wave=number(val(),0,1)!=0;
+        else if(a=="--progressive-first-hash")o.startup.progressive_first_hash=number(val(),0,1)!=0;
+        else if(a=="--compact-zero-blocks")o.startup.compact_zero_blocks=number(val(),0,1)!=0;
+        else if(a=="--packed-map")o.startup.packed_map=number(val(),0,1)!=0;
+        else if(a=="--prefix-route")o.startup.prefix_route=number(val(),0,2);
+        else if(a=="--deferred-window-retire")o.startup.deferred_retire=number(val(),0,2);
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -942,20 +1423,46 @@ static Options options(int argc,char** argv){
         else if(a=="--threads")o.threads=number(val(),1,128);
         else if(a=="--threads-batch")o.threads_batch=number(val(),1,128);
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
+        else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
+        else if(a=="--rax-live")o.rax_live=number(val(),0,4);
+        else if(a=="--rax-backend-filter")o.rax_backend_filter=val();
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
+    if(!o.optimized_profile.empty()){
+        require(!o.legacy_load,"optimized profile incompatible with legacy load");
+        auto plan=read_optimized_plan(o.optimized_profile);
+        o.package=plan.package;
+        // Profile owns the storage configuration. Prompt/context settings remain caller-owned.
+        o.startup=StartupOptions{};o.startup.route="rootsmap";o.startup.map=plan.map;
+        o.startup.direct=1;o.startup.overlap_native=1;o.startup.overlap_slots=4;
+        o.startup.compact_zero_blocks=true;o.startup.packed_map=true;o.startup.prefix_route=2;
+        o.startup.verify_workers=6;o.startup.audit_workers=8;o.startup.native_batch=16;
+        o.startup.audit_split=0;o.startup.shared_batch=1;o.startup.map_chunk_kib=32768;
+        o.startup.validate();
+    }
     require(!(o.smoke&&(!o.prompt.empty()||o.interactive||!o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
-    require(!(o.speed_test&&(o.smoke||o.interactive||!o.prompt.empty())),"conflicting speed test options");
+    require(!(o.speed_test&&(o.smoke||o.interactive||o.load_test)),"conflicting speed test options");
+    require(o.speed_repeat==1||o.speed_test,"speed repeat requires --speed-test");
+    require(!o.rax_live||o.speed_test,"RAX live requires --speed-test for stock parity");
+    require(o.rax_backend_filter=="all"||o.rax_backend_filter=="attn"||o.rax_backend_filter=="ffn"||o.rax_backend_filter=="q4"||o.rax_backend_filter=="q5","RAX backend filter");
+    require(o.rax_live==4||o.rax_backend_filter=="all","RAX backend filter requires mode 4");
     if(o.smoke){o.limit=64;o.temperature=0;o.ctx=512;o.speed=true;}
-    if(o.speed_test){o.prompt="Write a short C++ hello world.";o.limit=96;o.temperature=0;o.ctx=1024;}
+    if(o.speed_test){
+        if(o.prompt.empty())o.prompt="Write a short C++ hello world.";
+        if(!o.limit_explicit)o.limit=96;
+        if(!o.ctx_explicit)o.ctx=1024;
+        o.temperature=0;
+    }
     if(o.prompt.empty()&&!o.smoke)o.interactive=true;
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
-        <<"              [--speed] [--speed-test] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX).\n"
+        <<"              [--rax-backend-filter all|attn|ffn|q4|q5] (mode 4)\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
@@ -966,7 +1473,15 @@ static void help(){
         <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
-        <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
+        <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
+        <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only) --packed-map 0|1\n"
+        <<"         --prefix-route 0|1|2 (overlap|prefix-first|prefix-first with local payload reuse; mode 4, window >=64 MiB)\n"
+        <<"         --deferred-window-retire 0|1|2 (existing|deferred|deferred + spare, mode 4)\n"
+        <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
+        <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n"
+        <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP [LANE_WEIGHT ...]\n"
+        <<"         roots-rct.exe optimize-package PACKAGE CACHE MAP_OR_AUTO [LANE_WEIGHT ...]\n"
+        <<"         roots-rct.exe --optimized-profile PROFILE [--prompt TEXT | --interactive | --speed-test]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -983,12 +1498,13 @@ struct Generator{
     roots_rct_omit_state state;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     std::unique_ptr<Whole> native;
+    std::unique_ptr<RaxLive> rax_live;
     std::unique_ptr<llama_context,decltype(&llama_free)> resident_ctx{nullptr,llama_free};
     unsigned resident_context_size=0;
     std::vector<Token> last_tokens;
     std::string last_text;
     bool last_eog=false;
-    double last_tps=0,last_wall_tps=0;
+    double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg):p(pkg){
@@ -1026,9 +1542,14 @@ struct Generator{
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
         if(mapped)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
-        if(p.ahead){p.ahead->finish();p.ahead.reset();}
+        const auto finish_begin=Clock::now();
+        if(p.ahead)p.ahead->finish();
+        const auto finish_end=Clock::now();
+        p.ahead.reset();
+        const auto release_end=Clock::now();
         state.verified_read=nullptr;state.prepare_ranges=nullptr;state.verified_user=nullptr;state.upload_direct=nullptr;
         state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
+        const auto native_join_begin=Clock::now();
         if(native_work.valid()){
             auto prepared=native_work.get();
             const auto lo=std::max(prepared.begin,base_begin),hi=std::min(prepared.end,base_end);
@@ -1044,6 +1565,12 @@ struct Generator{
             std::cerr<<"rct_startup_archive_prepare=yes matrices="<<p.list.size()<<" complete_integrity=yes\n";
         }else native=std::make_unique<Whole>(p.list,p.weights);
         if(p.startup.audit_workers&&!native->parallel_audit)native->configure_audit(unsigned(p.startup.audit_workers),p.startup.audit_split!=0);
+        const auto native_join_end=Clock::now();
+        std::cerr<<"rct_startup_phases=yes base_open_ms="<<std::chrono::duration<double,std::milli>(base_end-base_begin).count()
+            <<" verification_drain_ms="<<std::chrono::duration<double,std::milli>(finish_end-finish_begin).count()
+            <<" staging_release_ms="<<std::chrono::duration<double,std::milli>(release_end-finish_end).count()
+            <<" mapping_release_ms="<<std::chrono::duration<double,std::milli>(native_join_begin-release_end).count()
+            <<" native_join_ms="<<std::chrono::duration<double,std::milli>(native_join_end-native_join_begin).count()<<"\n";
         auto after=free_gpu();
         std::uint64_t packed_bytes=0,native_scratch=0;
         for(const auto& entry:native->entries){
@@ -1150,6 +1677,7 @@ struct Generator{
         const double wall=ms(generation_start);
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
+        last_prefill_ms=prefill;last_ttft_ms=ttft_ms;
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -1208,8 +1736,30 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-concurrent-readers-v11\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-optimized-api-v26\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
+    if(argc>1&&std::string(argv[1])=="prepare-compact"){
+        if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
+        runnable::prepare_compact(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),
+            argc==5?runnable::number(argv[4],1,8):0);return 0;
+    }
+    if(argc>1&&std::string(argv[1])=="prepare-packed-map"){
+        if(argc<5||argc>21)throw std::invalid_argument("prepare-packed-map requires compact package, original map, output map, optional lane weights");
+        std::vector<unsigned> weights;
+        for(int i=5;i<argc;++i)weights.push_back(runnable::number(argv[i],1,1000000));
+        runnable::prepare_packed_map(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),weights);return 0;
+    }
+    if(argc>1&&std::string(argv[1])=="optimize-package"){
+        if(argc<5||argc>21)throw std::invalid_argument("optimize-package PACKAGE CACHE MAP_OR_AUTO [LANE_WEIGHT ...]");
+        std::vector<unsigned> weights;for(int i=5;i<argc;++i)weights.push_back(runnable::number(argv[i],1,1000000));
+        runnable::ensure_optimized_package(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),
+            std::string(argv[4])=="auto"?std::filesystem::path{}:std::filesystem::u8path(argv[4]),weights);return 0;
+    }
+    if(argc>1&&std::string(argv[1])=="bench-map"){
+        if(argc!=6)throw std::invalid_argument("bench-map MAP WINDOW_MIB QUEUE_DEPTH CHUNK_KIB");
+        runnable::bench_map(std::filesystem::u8path(argv[2]),runnable::number(argv[3],8,768),
+            runnable::number(argv[4],1,32),runnable::number(argv[5],4,65536));return 0;
+    }
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
                 throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");
@@ -1255,13 +1805,65 @@ int main(int argc,char** argv)try{
     if(o.load_test)return 0;
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
-        // One warmup plus one timed identical request. Keep the normal
-        // EOG policy, all numerical checks, and compressed graph coverage.
+        // Warmup retains the native audit. Every timed request clears its KV
+        // state and checks the entire token sequence against the warmup.
         run.generate(o,o.prompt);auto reference=run.last_tokens;
-        run.generate(o,o.prompt);
-        require(run.last_decoded>=8&&reference==run.last_tokens,"speed host repeated token parity or insufficient decode coverage");
-        std::cerr<<"rct_exec_speed_test=yes token_parity=yes context_reused=yes decode_tps="<<run.last_tps
-            <<" generation_wall_tps="<<run.last_wall_tps<<" target_tps=160 target_met="<<(run.last_tps>=160?"yes":"no")<<"\n";
+        if(o.rax_live){
+            run.rax_live=std::make_unique<runnable::RaxLive>(*run.native,o.rax_live,o.rax_backend_filter);
+            run.generate(o,o.prompt);
+            require(reference==run.last_tokens,"RAX stock shadow request token parity");
+            run.rax_live->finish_audit();
+            if(o.rax_live==4){
+                // Retire the stock context and all its captured graphs before
+                // changing backend dispatch. The new context remains on the
+                // same route until destruction, including graph replays.
+                llama_synchronize(run.resident_ctx.get());
+                run.resident_ctx.reset();run.resident_context_size=0;
+                run.rax_live->activate_backend();
+                run.generate(o,o.prompt);
+                require(reference==run.last_tokens,"RAX backend warmup token parity");
+                // A selective family may have no unfused eligible nodes. Keep
+                // it as a measured stock control and report actual coverage.
+                require(o.rax_backend_filter!="all"||run.rax_live->launches()>0,"RAX backend warmup has no native submissions");
+                std::cerr<<"rax_backend_warmup=yes host_submissions="<<run.rax_live->launches()
+                    <<" fresh_context=yes stock_fusion_preserved=yes token_parity=yes\n";
+            }
+        }
+        std::vector<double> decode,wall,prefill,ttft;
+        unsigned passed=0;
+        for(unsigned i=0;i<o.speed_repeat;++i){
+            auto before=run.rax_live?run.rax_live->launches():0;
+            auto reuse_before=run.rax_live?run.rax_live->prepared_reuses():0;
+            auto groups_before=run.rax_live?run.rax_live->groups():0;
+            auto stock_before=run.rax_live?run.rax_live->stock_windows():0;
+            run.generate(o,o.prompt);
+            require(run.last_decoded>=8&&reference==run.last_tokens,"speed host repeated token parity or insufficient decode coverage");
+            decode.push_back(run.last_tps);wall.push_back(run.last_wall_tps);
+            prefill.push_back(run.last_prefill_ms);ttft.push_back(run.last_ttft_ms);
+            if(run.last_tps>=160)++passed;
+            std::cerr<<"rct_exec_speed_sample=yes sample="<<i+1<<" total="<<o.speed_repeat
+                <<" decode_tps="<<run.last_tps<<" generation_wall_tps="<<run.last_wall_tps
+                <<" prefill_ms="<<run.last_prefill_ms<<" request_ttft_ms="<<run.last_ttft_ms<<" token_parity=yes"
+                <<" rax_launches="<<(run.rax_live?run.rax_live->launches()-before:0)
+                <<" rax_count_scope="<<(o.rax_live==4?"host_submissions_excludes_graph_replay":"projection_dispatches")
+                <<" rax_prepared_reuses="<<(run.rax_live?run.rax_live->prepared_reuses()-reuse_before:0)
+                <<" rax_groups="<<(run.rax_live?run.rax_live->groups()-groups_before:0)
+                <<" isolated_stock_windows="<<(run.rax_live?run.rax_live->stock_windows()-stock_before:0)<<"\n";
+        }
+        if(o.rax_live==4)run.rax_live->report_backend();
+        if(run.rax_live)std::cerr<<"rax_live_execution=yes launches="<<run.rax_live->launches()
+            <<" isolated_stock_fallbacks="<<run.rax_live->fallbacks()
+            <<" prepared_reuses="<<run.rax_live->prepared_reuses()<<" groups="<<run.rax_live->groups()
+            <<" isolated_stock_windows="<<run.rax_live->stock_windows()<<" mode="<<o.rax_live
+            <<" count_scope="<<(o.rax_live==4?"host_submissions_includes_warmup_excludes_graph_replay":"projection_dispatches")<<" token_parity=yes\n";
+        auto median=[](std::vector<double> v){std::sort(v.begin(),v.end());const auto n=v.size();return (v[(n-1)/2]+v[n/2])*0.5;};
+        const auto d=median(decode),w=median(wall);
+        std::cerr<<"rct_exec_speed_test=yes token_parity=yes context_reused=yes decode_tps="<<d
+            <<" generation_wall_tps="<<w<<" target_tps=160 target_met="<<(d>=160?"yes":"no")
+            <<" samples="<<o.speed_repeat<<" target_samples="<<passed
+            <<" decode_min_tps="<<*std::min_element(decode.begin(),decode.end())
+            <<" decode_max_tps="<<*std::max_element(decode.begin(),decode.end())
+            <<" prefill_median_ms="<<median(prefill)<<" ttft_median_ms="<<median(ttft)<<"\n";
     }else if(o.interactive){
         std::cerr<<"Enter a prompt (independent generations); /quit exits.\n";
         std::string prompt;

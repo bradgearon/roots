@@ -1,0 +1,14 @@
+#pragma once
+#include "ggml.h"
+#include "ggml-backend.h"
+#include <cuda_runtime_api.h>
+
+// Optional native projection adapter called from the pinned CUDA node
+// evaluator after stock fusion has had first refusal. A callback must
+// be capture-safe and own all referenced device allocations until the
+// CUDA backend/context and its captured graphs have been retired.
+struct roots_rax_backend_hook {
+    void* user;
+    int (*submit)(void*,ggml_backend_buffer_type_t,ggml_tensor*,cudaStream_t) noexcept;
+};
+extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*) noexcept;

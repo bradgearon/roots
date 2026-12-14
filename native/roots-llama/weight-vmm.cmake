@@ -34,6 +34,29 @@ if(found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA buffer context changed")
 endif()
 string(REPLACE "${marker}" "struct roots_weight_pool;\nstatic void roots_weight_pool_discard(roots_weight_pool*, CUmemGenericAllocationHandle, size_t);\n${marker}" source "${source}")
+# Native RAX is optional and only intercepts unfused single-node dispatch
+# on CUDA0 stream zero. Stock fusion and existing graph capture remain.
+set(rax_old [=[static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    switch (dst->op) {]=])
+set(rax_new [=[#include "roots-rax-backend-hook.h"
+static thread_local roots_rax_backend_hook* roots_rax_current = nullptr;
+extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook* next) noexcept {
+    auto* old = roots_rax_current;
+    roots_rax_current = next;
+    return old;
+}
+static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    if (roots_rax_current && ctx.device == 0 && ctx.curr_stream_no == 0 && dst->op == GGML_OP_MUL_MAT) {
+        const int rc = roots_rax_current->submit(roots_rax_current->user,
+            ggml_backend_cuda_buffer_type(ctx.device), dst, ctx.stream());
+        if (rc != 0) return rc > 0;
+    }
+    switch (dst->op) {]=])
+string(FIND "${source}" "${rax_old}" rax_found)
+if(rax_found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA forward dispatch anchor changed")
+endif()
+string(REPLACE "${rax_old}" "${rax_new}" source "${source}")
 string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
 file(WRITE "${generated}.tmp" "${source}")
