@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include "shared-video-frame.h"
+#include "video-source-registry.h"
 #include <vulkan/vulkan.h>
 #include <io.h>
 #include <fcntl.h>
@@ -204,6 +205,8 @@ int main(int argc,char** argv){
         else if(_setmode(_fileno(stdin),_O_BINARY)==-1)throw std::runtime_error("cannot set stdin binary mode");
         publisher p(d);
         {std::ofstream manifest(argv[4],std::ios::binary|std::ios::trunc);gp::write_share(manifest,p.desc);manifest.close();if(!manifest)throw std::runtime_error("manifest write failed");}
+        gp::video_registration registration(p.desc);
+        std::cerr<<"discovery_registered=yes registry="<<registration.path().string()<<"\n";
         std::cerr<<"manifest="<<argv[4]<<" waiting for viewer; actual input frames, publisher_host_upload=yes\n";
         auto& in=argc==6?static_cast<std::istream&>(file):std::cin;
         while(p.publish(in)){}

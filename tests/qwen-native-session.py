@@ -354,7 +354,7 @@ class Acoustic:
             actual=self.pred.predictor_frame(self.bridge(h),first,uniforms,temp)
             if actual!=expected: raise RuntimeError("native predictor frame sampling parity")
         print("qwen_native_predictor_validated=yes greedy_and_topk=yes",flush=True)
-    def generate(self,text,language="english",max_frames=128,seed=42,min_frames=0):
+    def generate(self,text,language="english",max_frames=128,seed=42,min_frames=0,on_frame=None):
         if not 0<=min_frames<=max_frames: raise ValueError("generation frame bounds")
         start=time.perf_counter();prefix,prompt=self.prompt(text,language)
         if len(prefix)+len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
@@ -384,6 +384,7 @@ class Acoustic:
                     if g<14: p=self.pred.logits(self.bridge(self.tables[g+1][code]),g+1)
             frames.append(codes)
             if first is None: first=(time.perf_counter()-start)*1000
+            if on_frame is not None: on_frame(frames)
             next_x=self.special["pad"].copy()
             for g,code in enumerate(codes): next_x+=self.tables[g][code]
             h,scores=self.talker.step(next_x)
@@ -541,6 +542,51 @@ class TTS:
                      total_ms=(time.perf_counter()-start)*1000,
                      audio_seconds=len(pcm)/24000)
         return pcm,stats
+    def decode_prefix(self,codes):
+        n=len(codes)
+        if not 1<=n<=self.frames: raise ValueError("codec prefix frame bounds")
+        padded=np.zeros((self.frames,16),dtype=np.float32)
+        padded[:n]=codes
+        pcm=self.dac.run(self.codec.run(padded))[:n*1920].copy()
+        if not np.isfinite(pcm).all(): raise RuntimeError("nonfinite PCM")
+        return pcm
+    def qualify_stream(self,chunk_frames=4):
+        if not 1<=chunk_frames<=self.frames: raise ValueError("stream chunk frame bounds")
+        # Qualify prefix causality of the actual resident codec/DAC route.
+        # This bounded replay route is deliberately not a stateful codec.
+        rng=np.random.default_rng(5080)
+        max_error=0.
+        for _ in range(2):
+            codes=rng.integers(0,2048,(self.frames,16),dtype=np.int32)
+            full=self.decode_prefix(codes)
+            for n in range(chunk_frames,self.frames,chunk_frames):
+                partial=self.decode_prefix(codes[:n])
+                error=float(np.max(np.abs(partial-full[:len(partial)])))
+                max_error=max(max_error,error)
+                if not np.allclose(partial,full[:len(partial)],rtol=2e-4,atol=2e-4):
+                    raise RuntimeError("codec prefix causality qualification failed")
+        self.stream_chunk=chunk_frames
+        print(f"qwen_stream_prefix_validated=yes chunk_frames={chunk_frames} max_abs={max_error:.8g}",flush=True)
+    def synthesize_stream(self,text,sink,seed=42):
+        if not hasattr(self,"stream_chunk"): raise RuntimeError("stream route not qualified")
+        start=time.perf_counter();first_pcm=None;published=0;codec_ms=0.;parts=[]
+        def deliver(frames,final=False):
+            nonlocal published,first_pcm,codec_ms
+            if len(frames)==published or (not final and len(frames)-published<self.stream_chunk): return
+            t=time.perf_counter()
+            pcm=self.decode_prefix(frames)[published*1920:]
+            codec_ms+=(time.perf_counter()-t)*1000
+            if first_pcm is None: first_pcm=(time.perf_counter()-start)*1000
+            sink(pcm)
+            parts.append(pcm);published=len(frames)
+        codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed,on_frame=deliver)
+        if not len(codes): raise RuntimeError("no acoustic frames generated")
+        deliver(codes,final=True)
+        pcm=np.concatenate(parts)
+        self.requests+=1
+        stats.update(frames=len(codes),codec_ms=codec_ms,total_ms=(time.perf_counter()-start)*1000,
+                     first_pcm_ms=first_pcm,audio_seconds=len(pcm)/24000,chunks=len(parts))
+        return pcm,stats
     def close(self): self.stack.close()
     __enter__=Recurrent.__enter__
     __exit__=Recurrent.__exit__
@@ -594,8 +640,12 @@ def main():
     p.add_argument("--work",type=pathlib.Path,required=True)
     p.add_argument("--text",default="Hello, welcome to the light.")
     p.add_argument("--frames",type=int,default=16)
-    p.add_argument("--output",type=pathlib.Path,required=True,help="private WAV output")
+    p.add_argument("--output",type=pathlib.Path,help="private WAV output (required outside server mode)")
     p.add_argument("--repeat",type=int,default=2)
+    p.add_argument("--serve",action="store_true",help="persistent local HTTP and WebSocket speech server")
+    p.add_argument("--port",type=int,default=8086)
+    p.add_argument("--stream-chunk-frames",type=int,default=4)
+    p.add_argument("--stream-test",action="store_true",help="compare incrementally delivered PCM with full decode")
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
     p.add_argument("--strict-cache",action="store_true",help="rehash trusted local cache inputs on every launch")
     p.add_argument("--recalibrate-dac",action="store_true",help="benchmark both DAC routes without using saved calibration")
@@ -608,6 +658,8 @@ def main():
     p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
     a=p.parse_args()
+    if not a.serve and a.output is None: p.error("--output required outside server mode")
+    if not 1<=a.port<=65535 or ((a.serve or a.stream_test) and not 1<=a.stream_chunk_frames<=a.frames): p.error("port or stream chunk bounds")
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
@@ -632,8 +684,22 @@ def main():
     with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor,parallel_startup=not a.serial_startup,
              fingerprints=fingerprints,recalibrate_dac=a.recalibrate_dac) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
+        if a.serve or a.stream_test:
+            engine.qualify_stream(a.stream_chunk_frames)
+        if a.serve:
+            import roots_audio_server
+            roots_audio_server.serve(engine,a.port)
+            return
         def request(text,number):
-            pcm,stats=engine.synthesize(text,seed=42)
+            if a.stream_test:
+                parts=[]
+                pcm,stats=engine.synthesize_stream(text,lambda x:parts.append(x.copy()),seed=42)
+                reference,_=engine.synthesize(text,seed=42)
+                if pcm.shape!=reference.shape or not np.allclose(pcm,reference,rtol=2e-4,atol=2e-4):
+                    raise RuntimeError("streamed request waveform parity")
+                print(f"qwen_stream_request_validated=yes chunks={stats['chunks']} first_pcm_ms={stats['first_pcm_ms']:.3f} max_abs={np.max(np.abs(pcm-reference)):.8g}",flush=True)
+            else:
+                pcm,stats=engine.synthesize(text,seed=42)
             path=a.output if number==1 else a.output.with_name(a.output.stem+f"-{number}"+a.output.suffix)
             write_wav(path,pcm)
             rtf=stats["total_ms"]/1000/stats["audio_seconds"]

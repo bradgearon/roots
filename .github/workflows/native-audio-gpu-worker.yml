@@ -17,7 +17,12 @@ on:
       - 'native/memory-fabric/qwen-native-stack-check.cpp'
       - 'native/memory-fabric/qwen-native-recurrent.cpp'
       - 'tests/qwen-native-session.py'
+      - 'tests/roots_audio_server.py'
+      - 'tests/roots-audio-*.py'
       - 'tests/prepare-audio-storage.py'
+      - 'tests/audio-cache-identity*.py'
+      - 'native/memory-fabric/audio-model-ranges.py'
+      - 'native/memory-fabric/rootsmap-reader.h'
       - 'native/memory-fabric/gguf-cuda-range-loader.h'
       - 'native/memory-fabric/audio-stripe-ingress-check.cpp'
       - 'native/memory-fabric/striped-*'
@@ -63,6 +68,7 @@ jobs:
             set "ROOTS_PYTHON=python"
           )
           "%ROOTS_PYTHON%" -m venv "%RUNNER_TEMP%\roots-audio-venv" || exit /b 1
-          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -m pip --disable-pip-version-check install --only-binary=:all: numpy==2.2.6 gguf==0.17.1 regex==2024.11.6 || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -m pip --disable-pip-version-check install --only-binary=:all: numpy==2.2.6 gguf==0.17.1 regex==2024.11.6 aiohttp==3.12.15 || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -u tests/roots-audio-server-check.py || exit /b 1
           "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -u tests/native-audio-gpu-worker.py
           exit /b %errorlevel%

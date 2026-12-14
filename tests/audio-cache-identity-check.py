@@ -10,11 +10,12 @@ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 with tempfile.TemporaryDirectory() as tmp:
     root=pathlib.Path(tmp);source=root/"source.bin";cache=root/"cache"
     source.write_bytes(b"initial")
+    source=source.resolve(strict=True)
     expected=hashlib.sha256(b"initial").hexdigest()
     assert module.Fingerprints(cache).digest(source)==expected
     original=pathlib.Path.open
     def deny_source(self,*a,**kw):
-        if self==source: raise AssertionError("cached source reread")
+        if self.resolve()==source: raise AssertionError("cached source reread")
         return original(self,*a,**kw)
     with patch.object(pathlib.Path,"open",deny_source):
         assert module.Fingerprints(cache).digest(source)==expected
