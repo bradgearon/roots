@@ -522,13 +522,13 @@ class TTS:
             self.requests=0
         except BaseException:
             self.stack.close();raise
-    def synthesize(self,text,seed=42,warmup=False):
+    def synthesize(self,text,seed=42,warmup=False,language="english"):
         start=time.perf_counter()
         # Force two acoustic frames only for startup qualification. Every
         # predictor head and a subsequent talker decode must execute.
         # Normal requests keep the original EOS policy.
         limit=min(2,self.frames) if warmup else self.frames
-        codes,stats=self.acoustic.generate(text,max_frames=limit,seed=seed,min_frames=limit if warmup else 0)
+        codes,stats=self.acoustic.generate(text,max_frames=limit,seed=seed,min_frames=limit if warmup else 0,language=language)
         if not len(codes): raise RuntimeError("no acoustic frames generated")
         padded=np.zeros((self.frames,16),dtype=np.float32);padded[:len(codes)]=codes
         mid=time.perf_counter()
@@ -567,7 +567,7 @@ class TTS:
                     raise RuntimeError("codec prefix causality qualification failed")
         self.stream_chunk=chunk_frames
         print(f"qwen_stream_prefix_validated=yes chunk_frames={chunk_frames} max_abs={max_error:.8g}",flush=True)
-    def synthesize_stream(self,text,sink,seed=42):
+    def synthesize_stream(self,text,sink,seed=42,language="english"):
         if not hasattr(self,"stream_chunk"): raise RuntimeError("stream route not qualified")
         start=time.perf_counter();first_pcm=None;published=0;codec_ms=0.;parts=[]
         def deliver(frames,final=False):
@@ -579,7 +579,7 @@ class TTS:
             if first_pcm is None: first_pcm=(time.perf_counter()-start)*1000
             sink(pcm)
             parts.append(pcm);published=len(frames)
-        codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed,on_frame=deliver)
+        codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed,on_frame=deliver,language=language)
         if not len(codes): raise RuntimeError("no acoustic frames generated")
         deliver(codes,final=True)
         pcm=np.concatenate(parts)
@@ -629,6 +629,39 @@ def cached_voice(a,fingerprints=None):
     print("qwen_voice_cache_hit=no extraction_runs=1",flush=True)
     return v
 
+def native_channel(engine,output):
+    # Only this private pipe carries audio, never diagnostics. Header:
+    # RQA1, then S + <u32 text bytes,u32 language bytes,u32 seed,u8 stream>
+    # and UTF-8 payload; replies P + u32 samples + f32le, D, or E.
+    output.write(b"RQA1");output.flush()
+    source=sys.stdin.buffer
+    while True:
+        command=source.read(1)
+        if command in (b"",b"Q"): return
+        if command!=b"S": raise RuntimeError("invalid native channel command")
+        n,l,seed,stream=struct.unpack("<IIIB",read_exact(source,13))
+        if not 1<=n<=4096 or l>64 or stream not in (0,1): raise RuntimeError("native channel bounds")
+        text=read_exact(source,n).decode("utf-8")
+        language=read_exact(source,l).decode("utf-8") if l else "english"
+        def sink(samples):
+            pcm=np.asarray(samples,dtype="<f4").reshape(-1)
+            if not len(pcm) or len(pcm)>engine.frames*1920 or not np.isfinite(pcm).all():
+                raise RuntimeError("native channel PCM bounds")
+            output.write(b"P"+struct.pack("<I",len(pcm)));output.write(pcm.tobytes());output.flush()
+        try:
+            if stream: _,stats=engine.synthesize_stream(text,sink,seed=seed,language=language)
+            else:
+                pcm,stats=engine.synthesize(text,seed=seed,language=language)
+                sink(pcm)
+            output.write(b"D");output.flush()
+            print(f"roots_native_channel_complete=yes frames={stats['frames']} elapsed_ms={stats['total_ms']:.3f} stop={stats['stop']}",flush=True)
+        except (BrokenPipeError,EOFError): return
+        except Exception as exc:
+            print("roots_native_channel_error="+type(exc).__name__,flush=True)
+            output.write(b"E");output.flush()
+            # Fail closed on an inference error; restarting is explicit.
+            return
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--build",type=pathlib.Path,required=True,help="directory containing native Release executables")
@@ -642,6 +675,7 @@ def main():
     p.add_argument("--frames",type=int,default=16)
     p.add_argument("--output",type=pathlib.Path,help="private WAV output (required outside server mode)")
     p.add_argument("--repeat",type=int,default=2)
+    p.add_argument("--native-channel",action="store_true",help=argparse.SUPPRESS)
     p.add_argument("--serve",action="store_true",help="persistent local HTTP and WebSocket speech server")
     p.add_argument("--port",type=int,default=8086)
     p.add_argument("--stream-chunk-frames",type=int,default=4)
@@ -658,8 +692,13 @@ def main():
     p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
     a=p.parse_args()
-    if not a.serve and a.output is None: p.error("--output required outside server mode")
-    if not 1<=a.port<=65535 or ((a.serve or a.stream_test) and not 1<=a.stream_chunk_frames<=a.frames): p.error("port or stream chunk bounds")
+    if a.native_channel and (a.serve or a.stream_test or a.interactive): p.error("native channel is exclusive")
+    channel_output=None
+    if a.native_channel:
+        channel_output=sys.stdout.buffer
+        sys.stdout=sys.stderr
+    if not (a.serve or a.native_channel) and a.output is None: p.error("--output required outside server mode")
+    if not 1<=a.port<=65535 or ((a.serve or a.stream_test or a.native_channel) and not 1<=a.stream_chunk_frames<=a.frames): p.error("port or stream chunk bounds")
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
@@ -684,8 +723,11 @@ def main():
     with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor,parallel_startup=not a.serial_startup,
              fingerprints=fingerprints,recalibrate_dac=a.recalibrate_dac) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
-        if a.serve or a.stream_test:
+        if a.serve or a.stream_test or a.native_channel:
             engine.qualify_stream(a.stream_chunk_frames)
+        if a.native_channel:
+            native_channel(engine,channel_output)
+            return
         if a.serve:
             import roots_audio_server
             roots_audio_server.serve(engine,a.port)
