@@ -60,6 +60,11 @@ def main():
                 scores_only=r.logits(x[2])
                 if not np.array_equal(scores,scores_only):
                     raise RuntimeError("trunk-only prefill or logits-only parity")
+                r.reset()
+                r.prefill_batch(x[:1]);h_batch,s_batch=r.prefill_batch(x[1:],final=True)
+                if not np.array_equal(h_batch,h2) or not np.array_equal(s_batch,scores):
+                    raise RuntimeError("batched prefill parity")
+                print(f"qwen_recurrent_batch_prefill_validated=yes stack={stack}",flush=True)
                 print(f"qwen_recurrent_selective_readback_validated=yes stack={stack}",flush=True)
                 print(f"qwen_recurrent_parity_validated=yes stack={stack} relative_l2={rel:.8g} logits_relative_l2={lrel:.8g} prefix_replay_exact=yes",flush=True)
 
