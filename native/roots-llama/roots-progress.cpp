@@ -1,0 +1,191 @@
+// Ordinary command-line progress; no window or external UI dependencies.
+#include <windows.h>
+#include <process.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <iomanip>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+using Clock=std::chrono::steady_clock;
+std::atomic<bool> cancelled{false};
+BOOL WINAPI control(DWORD event){
+    if(event==CTRL_C_EVENT||event==CTRL_BREAK_EVENT){cancelled=true;return TRUE;}
+    return FALSE;
+}
+struct Handle{
+    HANDLE h;
+    explicit Handle(HANDLE v=nullptr):h(v){}
+    ~Handle(){close();}
+    void close(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);h=nullptr;}
+    Handle(const Handle&)=delete;Handle& operator=(const Handle&)=delete;
+};
+std::wstring quote(const std::wstring& arg){
+    std::wstring out=L"\"";size_t slash=0;
+    for(auto c:arg){
+        if(c==L'\\'){++slash;continue;}
+        if(c==L'"'){out.append(2*slash+1,L'\\');out+=c;}
+        else{out.append(slash,L'\\');out+=c;}
+        slash=0;
+    }
+    out.append(2*slash,L'\\');return out+L'"';
+}
+std::vector<std::string> split(const std::string& line){
+    std::vector<std::string> result;size_t at=0;
+    for(;;){auto end=line.find('\t',at);result.push_back(line.substr(at,end-at));
+        if(end==std::string::npos)return result;at=end+1;}
+}
+uint64_t num(const std::string& v){try{return std::stoull(v);}catch(...){return 0;}}
+std::string safe(std::string s){
+    for(auto& c:s)if(static_cast<unsigned char>(c)<32||c==127)c=' ';
+    return s;
+}
+std::string clip(std::string s,size_t n){
+    s=safe(std::move(s));if(s.size()<=n)return s;
+    size_t i=n>3?n-3:0;while(i&&(static_cast<unsigned char>(s[i])&0xc0)==0x80)--i;
+    return s.substr(0,i)+"...";
+}
+std::string duration(double sec){
+    auto n=static_cast<uint64_t>(std::max(0.,sec));
+    std::ostringstream o;o<<n/3600<<':'<<std::setfill('0')<<std::setw(2)<<(n/60)%60<<':'<<std::setw(2)<<n%60;return o.str();
+}
+struct Matrix{std::string name,state="queued",phase;uint64_t done=0,total=0;};
+struct State{
+    std::mutex mutex;
+    uint64_t stage=0,count=10,done=0,total=0;
+    std::string title="Initializing",detail="Starting model planner",units,activity,receipt,error,completed,last;
+    std::map<uint64_t,Matrix> matrices;
+    void consume(std::string line){
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        std::lock_guard<std::mutex> guard(mutex);
+        auto f=split(line);
+        if(f.size()>1&&f[0]=="roots_progress"){
+            const auto& k=f[1];
+            if(k=="stage"&&f.size()>=6){
+                stage=num(f[2]);count=std::max<uint64_t>(1,num(f[3]));title=f[4];detail=f[5];
+                done=total=0;units.clear();activity.clear();
+            }else if(k=="units"&&f.size()>=5){done=num(f[2]);total=num(f[3]);units=f[4];}
+            else if(k=="matrix"&&f.size()>=6){auto& m=matrices[num(f[2])];m.name=f[3];m.total=num(f[4]);m.state=f[5];}
+            else if(k=="matrix_state"&&f.size()>=4){auto& m=matrices[num(f[2])];m.state=f[3];if(m.state=="complete")m.done=m.total;}
+            else if(k=="tile"&&f.size()>=6){auto& m=matrices[num(f[2])];m.done=num(f[3]);m.total=num(f[4]);m.phase=f[5];}
+            else if(k=="detail"&&f.size()>=4)activity=f[2]+": "+f[3];
+            else if(k=="log"&&f.size()>=4)activity="Log: "+f[3];
+            else if(k=="complete"&&f.size()>=3)completed=f[2];
+            else if(k=="failure"&&f.size()>=3)error=f[2];
+            return;
+        }
+        if(line.rfind("roots_model_plan=",0)==0){receipt=line;return;}
+        if(line.rfind("roots-model:",0)==0)error=line;
+        if(!line.empty())last=safe(line);
+    }
+};
+void render(State& s,Clock::time_point started,bool vt,bool final=false,bool success=false){
+    std::lock_guard<std::mutex> guard(s.mutex);
+    CONSOLE_SCREEN_BUFFER_INFO info{};size_t width=100;
+    if(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE),&info))
+        width=static_cast<size_t>(std::max<int>(20,info.srWindow.Right-info.srWindow.Left));
+    double secs=std::chrono::duration<double>(Clock::now()-started).count();
+    uint64_t d=s.done,t=s.total,active=0,complete=0;
+    if(s.stage==4){
+        d=t=0;
+        for(auto& pair:s.matrices){auto& m=pair.second;d+=std::min(m.done,m.total);t+=m.total;
+            if(m.state=="encoding")++active;if(m.state=="complete")++complete;}
+    }
+    if(final&&success)d=t=1;
+    size_t bw=std::max<size_t>(8,std::min<size_t>(30,width/4));
+    std::string bar(bw,'-');
+    if(t){auto n=static_cast<size_t>(bw*std::min(1.,double(d)/double(t)));std::fill_n(bar.begin(),n,'=');}
+    else if(!final)bar[static_cast<size_t>(secs*5)%bw]='>';
+    std::ostringstream top;top<<"ROOTS ["<<bar<<"] ";
+    if(final)top<<(success?"COMPLETE":"FAILED");
+    else if(t)top<<std::fixed<<std::setprecision(0)<<100.*std::min(1.,double(d)/double(t))<<"% stage";
+    else top<<"working";
+    top<<" | "<<s.stage<<"/"<<s.count<<" "<<s.title<<" | "<<duration(secs);
+    std::string desc=s.units.empty()?s.detail:s.units;
+    if(s.stage==4){
+        desc=std::to_string(active)+" active | "+std::to_string(complete)+"/"+std::to_string(s.matrices.size())+" matrices | "+std::to_string(d)+"/"+std::to_string(t)+" verified tiles";
+        for(auto& pair:s.matrices){auto& m=pair.second;if(m.state=="encoding"){desc+=" | "+m.name+" "+m.phase;break;}}
+    }else if(t>1)desc+=" | "+std::to_string(d/1048576)+"/"+std::to_string(t/1048576)+" MiB";
+    std::string last=s.activity.empty()?s.detail:s.activity;
+    if(final){if(!s.error.empty())last=s.error;else if(success)last="Qualified plan "+s.completed;else if(!s.last.empty())last=s.last;}
+    if(vt)std::cout<<"\x1b[3A\r\x1b[2K\x1b[96m"<<clip(top.str(),width)<<"\x1b[0m\n\r\x1b[2K"<<clip(desc,width)<<"\n\r\x1b[2K"<<clip(last,width)<<"\n";
+    else std::cout<<clip(top.str(),width)<<"\n"<<clip(desc,width)<<"\n"<<clip(last,width)<<"\n";
+    std::cout.flush();
+}
+int run(int argc,wchar_t** argv){
+    if(argc<2){std::cerr<<"Usage: roots-progress PLANNER [arguments]\n";return 2;}
+    std::vector<const wchar_t*> args{L"python",L"-u"};
+    for(int i=1;i<argc;++i)args.push_back(argv[i]);args.push_back(nullptr);
+    HANDLE console=GetStdHandle(STD_OUTPUT_HANDLE);DWORD mode=0;
+    bool interactive=GetConsoleMode(console,&mode)!=0;
+    bool compile=argc>=3&&(std::wstring(argv[2])==L"compile"||std::wstring(argv[2])==L"prepare"||std::wstring(argv[2])==L"optimize");
+    if(!interactive||!compile||GetEnvironmentVariableW(L"ROOTS_NO_PROGRESS",nullptr,0)){
+        auto code=_wspawnvp(_P_WAIT,L"python",args.data());return code==-1?1:static_cast<int>(code);
+    }
+    bool vt=SetConsoleMode(console,mode|ENABLE_VIRTUAL_TERMINAL_PROCESSING)!=0;
+    struct Restore{HANDLE h;DWORD mode;~Restore(){SetConsoleMode(h,mode);SetConsoleCtrlHandler(control,FALSE);}} restore{console,mode};
+    SetConsoleCtrlHandler(control,TRUE);
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+    HANDLE read=nullptr,write=nullptr;
+    if(!CreatePipe(&read,&write,&sa,0))return 1;
+    Handle reader(read),writer(write);
+    if(!SetHandleInformation(reader.h,HANDLE_FLAG_INHERIT,0))return 1;
+    Handle job(CreateJobObjectW(nullptr,nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if(!job.h||!SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))return 1;
+    Handle input(CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr));
+    if(input.h==INVALID_HANDLE_VALUE)return 1;
+    STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESTDHANDLES;
+    startup.hStdInput=input.h;startup.hStdOutput=writer.h;startup.hStdError=writer.h;
+    std::wstring command;
+    for(auto arg:args){if(!arg)break;if(!command.empty())command+=L' ';command+=quote(arg);}
+    PROCESS_INFORMATION pi{};
+    SetEnvironmentVariableW(L"ROOTS_PROGRESS",L"1");SetEnvironmentVariableW(L"PYTHONIOENCODING",L"utf-8");
+    if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NEW_PROCESS_GROUP,nullptr,nullptr,&startup,&pi)){
+        std::cerr<<"Could not start Python planner: "<<GetLastError()<<"\n";return 1;
+    }
+    Handle process(pi.hProcess),thread(pi.hThread);
+    if(!AssignProcessToJobObject(job.h,process.h)||ResumeThread(thread.h)==DWORD(-1)){
+        TerminateProcess(process.h,1);WaitForSingleObject(process.h,INFINITE);return 1;
+    }
+    writer.close();input.close();
+    State state;
+    std::thread drain([&]{
+        char buffer[4096];DWORD got=0;std::string pending;
+        while(ReadFile(reader.h,buffer,sizeof(buffer),&got,nullptr)&&got){
+            pending.append(buffer,got);size_t start=0;
+            for(;;){auto end=pending.find('\n',start);if(end==std::string::npos)break;
+                state.consume(pending.substr(start,end-start));start=end+1;}
+            pending.erase(0,start);
+            if(pending.size()>65536)pending.erase(0,pending.size()-65536);
+        }
+        if(!pending.empty())state.consume(pending);
+    });
+    auto start=Clock::now(),last=start-std::chrono::seconds(10);
+    if(vt)std::cout<<"\n\n\n";
+    for(;;){
+        if(WaitForSingleObject(process.h,125)!=WAIT_TIMEOUT)break;
+        if(cancelled){TerminateJobObject(job.h,130);WaitForSingleObject(process.h,INFINITE);break;}
+        auto now=Clock::now();
+        if(vt||now-last>=std::chrono::seconds(5)){render(state,start,vt);last=now;}
+    }
+    DWORD code=1;GetExitCodeProcess(process.h,&code);
+    // Closing job also closes any orphaned worker pipe writers.
+    job.close();drain.join();
+    bool ok=code==0&&!state.receipt.empty()&&!state.completed.empty();
+    render(state,start,vt,true,ok);
+    if(!state.receipt.empty())std::cout<<state.receipt<<"\n";
+    if(!ok&&!state.error.empty())std::cerr<<safe(state.error)<<"\n";
+    if(cancelled)std::cerr<<"Compilation cancelled; unpublished attempt retained for inspection.\n";
+    return cancelled?130:ok?0:code?static_cast<int>(code):1;
+}
+}
+int wmain(int argc,wchar_t** argv){return run(argc,argv);}
