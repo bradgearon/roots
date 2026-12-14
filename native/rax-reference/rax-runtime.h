@@ -7,7 +7,7 @@
 // synchronization, or host activation copy inside submit. This is a C++
 // API, not a serialized plan or stable binary ABI.
 namespace roots::rax2::runtime {
-enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4, q8_1_shared=5 };
+enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4, q8_1_shared=5, q8_1_paired=6 };
 struct Plan {
     std::uint32_t type{}, rows{}, cols{}, experts{};
     Route route{};
@@ -23,6 +23,8 @@ struct Plan {
 // partial-dot and reduction schedule. Not a portable bitwise guarantee.
 // q8_1_shared (Q4_K/Q5_K only) adds four int16 partial sums per 32
 // activation codes, preserving ordered's floating-point schedule.
+// q8_1_paired adds shared aligned packed-word reads for those formats;
+// weight address must be 4-byte aligned. Workspace ABI is identical.
 // Explicit route: FP32 inputs are never silently quantized.
 bool prepare(Plan& out, std::uint32_t type, std::uint32_t rows,
              std::uint32_t cols, std::uint32_t experts, Route route) noexcept;
@@ -39,7 +41,8 @@ cudaError_t submit(const Plan& plan, unsigned expert,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
 // Shared-route only: reuse the workspace produced by a successful submit
-// of q8_1_shared with the same input address, contents, columns and stream.
+// of q8_1_shared or q8_1_paired with the same input address, contents,
+// columns and stream. Both routes use the same workspace representation.
 // Rows, weight type (12/13), weights and expert may differ. Caller must
 // prove the input/workspace lifetime and absence of intervening writes.
 // This API validates geometry, not the contents or freshness of scratch.

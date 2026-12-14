@@ -38,11 +38,12 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared};
+enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired};
+static bool shared_mode(Mode m){return m==Mode::shared||m==Mode::paired;}
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
     case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
-    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";}
+    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";case Mode::paired:return "rax_q8_1_paired";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -66,6 +67,7 @@ static bool owned(const ggml_tensor* t,ggml_backend_buffer_type_t bt){
 // operations remain stock. Use FP32 for short inputs (notably 704-wide
 // Q8_0 expert-down if a future adapter can support it).
 static rt::Route route(Mode mode,unsigned cols){
+    if(mode==Mode::paired)return rt::Route::q8_1_paired;
     if(mode==Mode::shared)return rt::Route::q8_1_shared;
     if(mode==Mode::ordered)return rt::Route::q8_1_ordered;
     if(mode==Mode::compat)return rt::Route::q8_1_compat;
@@ -80,6 +82,7 @@ static bool eligible(ggml_backend_t b,const ggml_tensor* t,Mode mode,rt::Plan& p
     for(unsigned i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
     auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
     if(!owned(w,bt)||!owned(x,bt)||!owned(t,bt))return false;
+    if(mode==Mode::paired&&reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
     if(!rt::prepare(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,route(mode,unsigned(w->ne[0]))))return false;
     return p.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(p.cols)*4&&ggml_nbytes(t)==std::size_t(p.rows)*4;
 }
@@ -146,7 +149,7 @@ struct ShadowStat{
 using ShadowStats=std::map<unsigned,ShadowStat>;
 using ShapeStats=std::map<Shape,ShadowError>;
 static const char* digit_label(unsigned k){
-    static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered","q8_1_shared"};return n[k];
+    static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered","q8_1_shared","q8_1_paired"};return n[k];
 }
 struct Live {
     Mode mode;
@@ -174,7 +177,7 @@ struct Live {
     Counters count;
     explicit Live(Mode m,unsigned type=0,const ShapePolicy* shapes=nullptr):mode(m),only_type(type),policy(shapes),
         hook{this,check,window,prepare,dispatch,true,m==Mode::shadow?after_stock:nullptr}{
-        if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered||m==Mode::shared){
+        if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered||shared_mode(m)){
             ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));
         }
         if(m==Mode::shadow){
@@ -203,7 +206,7 @@ struct Live {
             // on a selected numerical policy. No input identity survives
             // a stock window, decode, or allocator reuse. This is a
             // potential saving, not an implemented or measured cache.
-            if((s.mode==Mode::ordered||s.mode==Mode::shared)&&n>=2){
+            if((s.mode==Mode::ordered||shared_mode(s.mode))&&n>=2){
                 rt::Plan next;
                 auto* a=nodes[0]->src[1];
                 auto* z=nodes[1];
@@ -211,7 +214,7 @@ struct Live {
                    p.cols==next.cols&&p.route==next.route){
                     ++s.count.adjacent_pairs;
                     s.count.potential_preparation_bytes+=next.workspace_bytes;
-                    if(s.mode==Mode::shared)s.next_slot=nodes+1;
+                    if(shared_mode(s.mode))s.next_slot=nodes+1;
                 }
             }
             return 1;
@@ -345,12 +348,12 @@ struct Live {
             // A reusable activation may cross only the exact next node
             // slot in this split. Every dispatch consumes the capability;
             // stock, fallback, stream change or new decode invalidates it.
-            bool reuse=s.mode==Mode::shared&&expected_slot==nodes&&s.reusable_backend==b&&
+            bool reuse=shared_mode(s.mode)&&expected_slot==nodes&&s.reusable_backend==b&&
                 s.reusable_input==x&&s.reusable_data==x->data&&s.reusable_cols==p.cols&&s.reusable_stream==stream;
             auto fn=reuse?rt::submit_prepared:rt::submit;
             ck(fn(p,0,w->data,ggml_nbytes(w),static_cast<const float*>(x->data),ggml_nbytes(x),
                         static_cast<float*>(t->data),ggml_nbytes(t),s.scratch,s.scratch?scratch_bytes:0,stream));
-            if(s.mode==Mode::shared){
+            if(shared_mode(s.mode)){
                 if(reuse)++s.count.preparation_reuses;
                 else ++s.count.preparation_launches;
                 s.reusable_slot=s.next_slot;
@@ -458,7 +461,7 @@ static double median(std::vector<double> x){
     need(!x.empty(),"empty timing samples");std::sort(x.begin(),x.end());return x[x.size()/2];
 }
 static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& stats,
-                          const ShapeStats& shapes,unsigned skipped,bool shared=false){
+                          const ShapeStats& shapes,unsigned skipped,bool shared=false,bool paired=false){
     ShapePolicy policy;
     std::set<unsigned> types;
     for(const auto& [key,e]:shapes){
@@ -486,7 +489,7 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
     std::vector<double> stock_times,window_times,native_times;
     bool quality=true;
     std::uint64_t total_projections=0,total_pairs=0,total_prep_bytes=0,total_preparations=0,total_reuses=0;
-    Mode candidate=shared?Mode::shared:Mode::ordered;
+    Mode candidate=paired?Mode::paired:shared?Mode::shared:Mode::ordered;
     // Three paired rounds to reduce timing noise. Stock is always the
     // teacher for that round. Windowed control uses the same allowlist;
     // reverse candidate/control order on the middle round.
@@ -544,11 +547,11 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
     return 0;
 }
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared]");
+    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc==5?argv[4]:"";
-    bool strict=option=="--require-quality",shared_policy=option=="--shared",qualified_policy=option=="--qualified"||shared_policy,ordered=option=="--ordered",compat=option=="--compat"||ordered,
+    bool strict=option=="--require-quality",paired_policy=option=="--paired",shared_policy=option=="--shared"||paired_policy,qualified_policy=option=="--qualified"||shared_policy,ordered=option=="--ordered",compat=option=="--compat"||ordered,
         diagnose=option=="--diagnose"||compat,shadow=option=="--shadow"||qualified_policy;
     Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
     need(argc<5||strict||diagnose||shadow,"unknown option");
@@ -611,7 +614,7 @@ int main(int argc,char** argv)try{
         }
         std::cout<<"rax_shadow_validated=yes stock_logits_identical=yes projections="<<nodes
             <<" skipped="<<skipped<<" downstream_stock=yes production_enabled=no"<<std::endl;
-        if(qualified_policy)return qualify_policy(model.get(),steps,stats,shapes,skipped,shared_policy);
+        if(qualified_policy)return qualify_policy(model.get(),steps,stats,shapes,skipped,shared_policy,paired_policy);
         if(shadow)return 0;
         // Change one weight type at a time using the requested numerical
         // policy. The all-windowed control is an additional baseline, not

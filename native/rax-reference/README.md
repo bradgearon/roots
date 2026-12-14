@@ -337,3 +337,35 @@ One necessary CUDA library rebuild adds the new operation. Reuse that
 archive in the existing live build (ROOTS_LLAMA_RAX_RUNTIME_LIB); no
 upstream llama.cpp CUDA shader or scheduler changes. Rebuild the
 standalone optimized test executable to include the new fixture.
+
+
+## RAX 3.0 — paired packed-word execution
+
+The RAX 2.9 shared live qualification passed with 4,194,304 identical
+logits, zero KL, 304 reuses / 1,696 projections, and measured 19.7241
+vs 19.3364 stock tokens/s in one round. The 2.005% speed difference
+does not clear the 3% gate. This run had about 2.32 GB free after model
+load. Do not infer total MoE speedup or sustained throughput from it.
+
+The Q4_K/Q5_K ordered arithmetic uses pairs of neighboring groups.
+Both groups read exactly the same nibble words; Q5_K also shares the
+high-bit words. q8_1_paired loads each aligned 32-bit word once and
+extracts both groups with separate shifts/masks, preserving integer
+dot4 and floating accumulation order and the shared activation ABI.
+Logical code-word reads per 256-weight block go from 64 to 32 (Q4_K)
+and 128 to 64 (Q5_K). These are source-level counts, NOT measured
+memory transactions; caches, broadcasts and compiler optimization can
+already remove some redundancy. Weight storage and compulsory bytes
+are unchanged. No model repacking, no dense expansion. Requires a
+four-byte aligned base (all block strides and offsets are aligned).
+The old shared and ordered routes are retained.
+
+RAP1 adds exhaustive 524,288 byte/group cases, word-bit basis checks,
+aligned extents and per-tensor logical read counts. The standalone
+GPU fixture checks paired vs ordered output bits, same preparation
+bytes, same-stream expert reuse and rejection of unaligned weights.
+--paired uses the same ordered calibration and one held-out decoder
+round as --shared, with the existing bitwise quality gate.
+No scheduler or upstream CUDA edits. Only the RAX library and its
+test/host consumers need rebuilding. This is a candidate, not a
+production route or a guarantee of faster physical memory traffic.

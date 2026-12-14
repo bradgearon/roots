@@ -4,7 +4,8 @@
 #include <limits>
 namespace roots::rax2::runtime {
 using namespace roots::rax2::packed_cuda;
-static constexpr bool q8_policy(Route r){return r==Route::q8_1_compat||r==Route::q8_1_ordered||r==Route::q8_1_shared;}
+static constexpr bool shared_policy(Route r){return r==Route::q8_1_shared||r==Route::q8_1_paired;}
+static constexpr bool q8_policy(Route r){return r==Route::q8_1_compat||r==Route::q8_1_ordered||shared_policy(r);}
 bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,std::uint32_t experts,Route route) noexcept {
     out={};
     unsigned block=32,stride=0,gw=32;
@@ -16,7 +17,7 @@ bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,
     }
     if(!rows||rows>65536||!cols||cols>65536||cols%block||!experts||experts>1024||
        (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual&&!q8_policy(route)))return false;
-    if(route==Route::q8_1_shared&&type!=12&&type!=13)return false;
+    if(shared_policy(route)&&type!=12&&type!=13)return false;
     if(q8_policy(route)){
         if(type!=6&&type!=8&&type!=12&&type!=13&&type!=14)return false;
         gw=32;
@@ -29,7 +30,7 @@ bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,
     if(q8_policy(route)){
         out.scale_offset=cols;
         out.workspace_bytes=std::size_t(cols)+std::size_t(cols/32)*sizeof(float2);
-        if(route==Route::q8_1_shared)out.workspace_bytes+=std::size_t(cols/32)*4*sizeof(std::int16_t);
+        if(shared_policy(route))out.workspace_bytes+=std::size_t(cols/32)*4*sizeof(std::int16_t);
     }else if(route!=Route::fp32){
         out.low_offset=route==Route::digit8_residual?cols:0;
         out.scale_offset=std::size_t(cols)*(route==Route::digit8_residual?2:1);
@@ -228,7 +229,7 @@ template<int T> __global__ void projection_q8_1(const std::uint8_t* w,const floa
 // separate accumulators for the affine scale and minimum terms until
 // the same reduction boundary as the reference. Four warps contribute
 // to one output row, including small-K shapes. No dense weight staging.
-template<int T,bool SHARED=false> __device__ __forceinline__ float ordered_partial(
+template<int T,bool SHARED=false,bool PAIRED=false> __device__ __forceinline__ float ordered_partial(
         const std::uint8_t* p,unsigned part,const std::uint32_t* a,
         const float2* ds,const float* x,const std::int16_t* sums){
     if constexpr(T==8||T==6){
@@ -250,6 +251,24 @@ template<int T,bool SHARED=false> __device__ __forceinline__ float ordered_parti
         }
     }else if constexpr(T==12||T==13){
         unsigned g0=2*(part/4),j=part%4;
+        // For even g0 and g0+1, qs is the same two packed words.
+        // Q5_K's qh words are likewise shared. Load each once, then
+        // obtain both groups by shift/mask. No weight transposition.
+        // Q4_K/Q5_K strides and these offsets are multiples of four;
+        // submit_impl checks the base address. Read-only aligned loads.
+        unsigned packed0=0,packed1=0,high0=0,high1=0;
+        if constexpr(PAIRED){
+            static_assert(SHARED);
+            constexpr unsigned off=T==12?16:48;
+            const auto* qs=reinterpret_cast<const unsigned*>(p+off+(g0/2)*32);
+            packed0=__ldg(qs+j);
+            packed1=__ldg(qs+j+4);
+            if constexpr(T==13){
+                const auto* qh=reinterpret_cast<const unsigned*>(p+16);
+                high0=__ldg(qh+j);
+                high1=__ldg(qh+j+4);
+            }
+        }
         float scaled_dot=0.0f,scaled_min=0.0f,exception=0.0f;
         for(unsigned i=0;i<2;++i){
             unsigned g=g0+i;
@@ -258,8 +277,19 @@ template<int T,bool SHARED=false> __device__ __forceinline__ float ordered_parti
                 continue;
             }
             unsigned u=a[8*g+j],v=a[8*g+j+4];
-            int dot=__dp4a(int(codes4<T>(p,g,j)),int(u),0);
-            dot=__dp4a(int(codes4<T>(p,g,j+4)),int(v),dot);
+            unsigned q0,q1;
+            if constexpr(PAIRED){
+                q0=(packed0>>(4*i))&0x0f0f0f0fu;
+                q1=(packed1>>(4*i))&0x0f0f0f0fu;
+                if constexpr(T==13){
+                    q0|=((high0>>g)&0x01010101u)<<4;
+                    q1|=((high1>>g)&0x01010101u)<<4;
+                }
+            }else{
+                q0=codes4<T>(p,g,j);q1=codes4<T>(p,g,j+4);
+            }
+            int dot=__dp4a(int(q0),int(u),0);
+            dot=__dp4a(int(q1),int(v),dot);
             int sum;
             if constexpr(SHARED)sum=int(sums[4*g+j]);
             else{
@@ -297,7 +327,7 @@ template<int T,bool SHARED=false> __device__ __forceinline__ float ordered_parti
         return scale16(p+208)*scaled_dot;
     }else return 0.0f;
 }
-template<int T,bool SHARED=false> __global__ void projection_ordered(const std::uint8_t* w,const float* x,
+template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_ordered(const std::uint8_t* w,const float* x,
         const std::uint32_t* q,const float2* ds,float* y,unsigned rows,unsigned blocks,const std::int16_t* sums){
     using S=QSpec<T>;
     constexpr unsigned PARTS=T==6?2:T==8?4:16;
@@ -307,7 +337,7 @@ template<int T,bool SHARED=false> __global__ void projection_ordered(const std::
     float v=0;
     for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
         const auto* p=w+(std::size_t(row)*blocks+b)*S::stride;
-        v+=ordered_partial<T,SHARED>(p,part,q+std::size_t(b)*(S::n/4),
+        v+=ordered_partial<T,SHARED,PAIRED>(p,part,q+std::size_t(b)*(S::n/4),
                                 ds+std::size_t(b)*(S::n/32),x+std::size_t(b)*S::n,
                                 SHARED?sums+std::size_t(b)*(S::n/8):nullptr);
     }
@@ -329,14 +359,15 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
     }else if(q8_policy(p.route)){
         auto* q=reinterpret_cast<std::uint32_t*>(scratch+p.high_offset);
         auto* ds=reinterpret_cast<float2*>(scratch+p.scale_offset);
-        if(p.route==Route::q8_1_shared){
+        if(shared_policy(p.route)){
             if constexpr(T==12||T==13){
                 auto* sums=reinterpret_cast<std::int16_t*>(ds+p.cols/32);
                 if(!reuse){
                     prepare_q8_1<true,true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,sums);
                     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
                 }
-                projection_ordered<T,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums);
+                if(p.route==Route::q8_1_paired)projection_ordered<T,true,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums);
+                else projection_ordered<T,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums);
             }else return cudaErrorInvalidValue;
         }else if(p.route==Route::q8_1_ordered){
             prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr);
@@ -374,13 +405,13 @@ bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
 static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse) noexcept {
-    if(reuse&&p.route!=Route::q8_1_shared)return cudaErrorInvalidValue;
+    if(reuse&&!shared_policy(p.route))return cudaErrorInvalidValue;
     Plan canonical;
     if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
        weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)
         return cudaErrorInvalidValue;
     const auto xn=std::size_t(p.cols)*4,yn=std::size_t(p.rows)*4,sn=p.workspace_bytes;
-    if(!span_ok(weights,p.weight_bytes,1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,q8_policy(p.route)?alignof(float2):4)||
+    if(!span_ok(weights,p.weight_bytes,p.route==Route::q8_1_paired?alignof(unsigned):1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,q8_policy(p.route)?alignof(float2):4)||
        overlaps(y,yn,weights,p.weight_bytes)||overlaps(y,yn,x,xn)||
        overlaps(scratch,sn,weights,p.weight_bytes)||overlaps(scratch,sn,x,xn)||overlaps(scratch,sn,y,yn))
         return cudaErrorInvalidValue;
