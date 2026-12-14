@@ -626,7 +626,7 @@ struct Generator{
         };
         std::future<PreparedNative> native_work;
         if(p.prepared_archives.valid()&&p.startup.overlap_native){
-            native_work=std::async(std::launch::async,[&p]{
+            native_work=std::async(std::launch::async,[this]{
                 auto prepared=p.prepared_archives.get();auto t=Clock::now();
                 auto native=std::make_unique<Whole>(p.list,p.weights,&prepared);
                 return PreparedNative{std::move(native),t,Clock::now()};
