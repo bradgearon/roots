@@ -244,3 +244,38 @@ reuse is implemented or claimed. All CUDA kernels, headers, scheduler
 and production host targets remain unchanged. If configured with
 ROOTS_LLAMA_RAX_RUNTIME_LIB, rebuild only the C++ probe and relink
 against the already qualified standalone archive.
+
+
+## RAP1 — analytical execution planner
+
+Stop selecting numerical policies by GPU sweeps. The latest combined
+Q4_K/Q5_K validation completed two visible rounds with 16,777,216
+bit-identical decoder logits, 736 adjacent shared-input opportunities
+per 3392 native projections per round. Free VRAM was zero, so the
+throughput observations are not useful for kernel optimization.
+
+analytic-plan.py consumes the existing 18-format geometry table and
+proves logical partial coverage and conservative accumulator widths
+for all ten listed quant formats. Q2_K/Q3_K have proposed algebraic
+schedules, not compiled or pinned-MMVQ-equivalent implementations.
+Original-sum offsets are kept separate from integer sums. RAP1
+describes packed storage, metadata, integer operations, partial-sum
+reuse, 128-byte tile alignment and compulsory weight traffic for each
+tensor. Only two previously qualified format types are marked as
+candidates; all remaining types and stacked/MoE execution stay stock.
+No hardware is queried, no kernel is run, no weights are read.
+This is a method planning report, not a production execution format.
+
+    python native/rax-reference/analytic-plan.py
+    python native/rax-reference/analytic-plan.py --shape 12 2112 2816 --share 2
+    python native/rax-reference/analytic-plan.py model.gguf --json model.rap1.json
+
+Bandwidth is a user-supplied or example assumption, not measured
+throughput. A memory traffic lower bound is not an execution time
+prediction. The --share option is an assumed reuse factor, not a
+graph-derived result. Expanded INT8 preserves code values and
+metadata, but changes memory traffic. Do not select it solely from
+the ratio if compute cost dominates. The integer proofs do not
+establish floating-point reduction equivalence or decoder quality.
+The method list describes intended lowering, not newly installed
+GPU kernels. This change adds no CUDA sources or headers.
