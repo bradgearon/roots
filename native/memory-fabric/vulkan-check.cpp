@@ -86,7 +86,7 @@ int main() {
                 auto producer=std::async(std::launch::async,[&]{pipe.run();});
                 bool released=false;
                 try{
-                    if(!pipe.wait({0})||pipe.ready({1}))throw std::runtime_error("Vulkan array first admission");
+                    if(!pipe.wait_for({0},std::chrono::seconds(30))||pipe.ready({1}))throw std::runtime_error("Vulkan array first admission");
                     {
                         std::lock_guard<std::mutex> lock(*submission);
                         if(!copies.copy(f,destination,consumer,half))throw std::runtime_error("Vulkan array consumer copy");
