@@ -111,8 +111,11 @@ class Decoder:
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--backend",choices=("native","rax"),default="native")
-    for name in ("exe","gguf"):p.add_argument("--"+name,type=pathlib.Path,required=True)
+    p.add_argument("--backend",choices=("native","rax","rct"),default="native")
+    p.add_argument("--exe",type=pathlib.Path,required=True)
+    p.add_argument("--gguf",type=pathlib.Path)
+    p.add_argument("--map",type=pathlib.Path)
+    p.add_argument("--rax",choices=("all","off","q6","plan"),default="all")
     p.add_argument("--plan",type=pathlib.Path)
     p.add_argument("--selection",default="26-29@auto+workers")
     p.add_argument("--gpu-layers",type=int,default=20)
@@ -133,15 +136,19 @@ def main():
     p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
     if a.gpu_greedy and a.temperature!=0:p.error("GPU greedy requires temperature 0")
-    rax=a.backend=="rax"
+    rax=a.backend in ("rax","rct")
     key=os.environ.get("ROOTS_RESIDENT_API_KEY","") if rax else ""
     if rax:
         if not key:p.error("ROOTS_RESIDENT_API_KEY is required for RAX")
         if a.temperature!=0:p.error("RAX requires temperature 0")
-        if a.plan or a.tokenizer:p.error("RAX owns its native GGUF tokenizer and runtime")
-        from rax_http_backend import RaxDecoder
+        if a.backend=="rct":
+            if not a.plan or a.gguf or a.tokenizer:p.error("RCT requires --plan and owns the packaged tokenizer; no raw --gguf")
+            from rax_http_backend import RctDecoder as ResidentDecoder
+        else:
+            if not a.gguf or a.plan or a.tokenizer or a.map:p.error("RAX requires raw --gguf and owns its native tokenizer and runtime")
+            from rax_http_backend import RaxDecoder as ResidentDecoder
     else:
-        if not a.plan:p.error("--plan is required for the native plan backend")
+        if not a.plan or not a.gguf:p.error("--plan and --gguf are required for the native plan backend")
     decoder=None
     class Handler(BaseHTTPRequestHandler):
         def reply(self,status,data):
@@ -163,7 +170,7 @@ def main():
                 try:
                     status=decoder.refresh()
                 except (RuntimeError,OSError,ValueError):
-                    return self.reply(503,{"status":"failed","backend":"rax","instance":a.instance})
+                    return self.reply(503,{"status":"failed","backend":a.backend,"instance":a.instance})
                 status["instance"]=a.instance
                 return self.reply(200 if status["status"]=="ready" else 503,status)
             if self.path!="/health":return self.reply(404,{"error":"not found"})
@@ -185,7 +192,7 @@ def main():
             except (RuntimeError,OSError) as e:return self.reply(503,{"error":str(e)})
             if compatible:
                 prompt_tokens=result["tokens_evaluated"];completion_tokens=result["tokens_predicted"]
-                result={"object":"text_completion","model":"roots-rax",
+                result={"object":"text_completion","model":"roots-"+a.backend,
                         "choices":[{"index":0,"text":result["content"],
                                     "finish_reason":"stop" if result["stop"] else "length"}],
                         "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,
@@ -194,9 +201,9 @@ def main():
             self.reply(200,result)
     try:
         with LoopbackServer(("127.0.0.1",a.port),Handler) as server:
-            decoder=RaxDecoder(a) if rax else Decoder(a)
+            decoder=ResidentDecoder(a) if rax else Decoder(a)
             if rax:
-                print(f"Roots native model API: http://127.0.0.1:{a.port} backend=rax context={decoder.capacity}",flush=True)
+                print(f"Roots native model API: http://127.0.0.1:{a.port} backend={a.backend} context={decoder.capacity}",flush=True)
                 # Recheck local owner policy even without incoming HTTP
                 # requests. The single native owner serializes requests
                 # and resize/idle operations; no per-token HTTP calls.
