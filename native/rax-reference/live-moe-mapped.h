@@ -11,11 +11,14 @@ class MappedExecutor final:public Executor {
     // also includes pending DMA and queued admissions. Never change
     // resident_ or active_table_ while a decoder token is executing.
     std::vector<unsigned char> resident_,seen_,requested_;
+    std::vector<std::uint64_t> demand_;
     std::vector<std::size_t> queued_,pending_;
     rt::ExpertRegion* host_table_=nullptr;
     rt::ExpertRegion* tables_[2]{};
     unsigned active_table_=0,pending_table_=1;
-    cudaEvent_t copy_begin_=nullptr,copy_ready_=nullptr;
+    cudaEvent_t copy_begin_=nullptr,copy_ready_=nullptr,lane_ready_=nullptr;
+    cudaStream_t lane_=nullptr;
+    std::uint64_t lane_bytes_=0,backfill_batches_=0;
     std::uint32_t* host_audit_=nullptr,*audit_=nullptr;
     void* scratch_=nullptr;
     std::uint8_t* pool_=nullptr;
@@ -37,6 +40,8 @@ class MappedExecutor final:public Executor {
         retire();
         if(copy_begin_)(void)cudaEventDestroy(copy_begin_);
         if(copy_ready_)(void)cudaEventDestroy(copy_ready_);
+        if(lane_ready_)(void)cudaEventDestroy(lane_ready_);
+        if(lane_)(void)cudaStreamDestroy(lane_);
         if(transfer_)(void)cudaStreamDestroy(transfer_);
         if(scratch_)(void)cudaFree(scratch_);
         if(audit_)(void)cudaFree(audit_);
@@ -86,16 +91,23 @@ class MappedExecutor final:public Executor {
         if(!pending_.empty()||queued_.empty())return;
         // Both previous compute and previous DMA have retired for the
         // inactive table. Never overwrite an occupied expert slot.
+        if(catalog_.workers)std::stable_sort(queued_.begin(),queued_.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         pending_.swap(queued_);
         pending_table_=1-active_table_;
+        if(catalog_.workers)++backfill_batches_;
         ck(cudaEventRecord(copy_begin_,transfer_));
+        if(lane_)ck(cudaStreamWaitEvent(lane_,copy_begin_,0));
+        std::size_t ordinal=0;
         for(auto index:pending_){
             need(used_<capacity_&&!resident_[index]&&requested_[index]&&hosts_[index],"mapped promotion identity");
             auto* dst=pool_+used_*one_;
-            ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,transfer_));
+            auto stream=lane_&&(ordinal++%2)?lane_:transfer_;
+            ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,stream));
+            if(stream==lane_)lane_bytes_+=one_;
             host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
             ++used_;promotion_bytes_+=one_;
         }
+        if(lane_){ck(cudaEventRecord(lane_ready_,lane_));ck(cudaStreamWaitEvent(transfer_,lane_ready_,0));}
         ck(cudaMemcpyAsync(tables_[pending_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
         table_upload_bytes_+=table_bytes_;
         ck(cudaEventRecord(copy_ready_,transfer_));++promotion_batches_;
@@ -123,7 +135,7 @@ public:
         one_(mem::host_size(catalog.specs.front().expert_bytes)),capacity_(mem::host_size(pool_bytes)/one_),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
-        hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0){
+        hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
         need(entries_&&capacity_>=slots&&capacity_<entries_&&pool_bytes==capacity_*one_&&
             spans.size()==entries_+1,"mapped session geometry");
@@ -139,6 +151,7 @@ public:
         try{
             ck(cudaStreamCreateWithFlags(&transfer_,cudaStreamNonBlocking));
             ck(cudaEventCreate(&copy_begin_));ck(cudaEventCreate(&copy_ready_));
+            if(catalog_.workers){ck(cudaStreamCreateWithFlags(&lane_,cudaStreamNonBlocking));ck(cudaEventCreateWithFlags(&lane_ready_,cudaEventDisableTiming));}
             for(auto& table:tables_)ck(cudaMalloc(reinterpret_cast<void**>(&table),table_bytes_));
             ck(cudaMalloc(reinterpret_cast<void**>(&audit_),audit_bytes_));
             ck(cudaMalloc(&scratch_,moe_workspace_cap));
@@ -146,13 +159,14 @@ public:
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_));
             for(std::size_t i=0;i<entries_;++i){
                 const auto& r=spans[i];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
-                need(ram&&ram->context()==&context&&!r.offset&&r.length==one_,"mapped RAM binding");
+                need(ram&&ram->context()==&context&&r.length==one_,"mapped RAM binding");
                 auto* host=ram->mapped_write(r.offset,r.length);CUdeviceptr alias=0;
                 // cuMemAllocHost allocations are directly accessible in
                 // UVA contexts. Query the actual device alias instead of
                 // assuming a CPU pointer is a valid device address.
-                mem::native_cuda_check(cuMemHostGetDevicePointer(&alias,host,0),"map pinned expert device alias");
-                need(alias&&alias%4==0&&one_<=UINT64_MAX-alias,"mapped host address extent");
+                mem::native_cuda_check(cuMemHostGetDevicePointer(&alias,ram->mapped_write(0,1),0),"map pinned expert device alias");
+                need(alias&&r.offset<=UINT64_MAX-alias,"mapped host offset");alias+=r.offset;
+                need(alias%4==0&&one_<=UINT64_MAX-alias,"mapped host address extent");
                 hosts_[i]=host;host_table_[i]={std::uint64_t(alias),one_};
             }
             publish_initial(); // every entry has a valid immutable RAM fallback
@@ -214,6 +228,7 @@ public:
             for(std::size_t j=0;j<slots;++j){
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
                 const auto index=i*experts+packet[slots+j];
+                ++demand_[index];
                 if(resident_[index])++gpu_slots_;
                 else{
                     ++host_slots_;
@@ -226,6 +241,7 @@ public:
         distinct_host_uses_+=missing.size();audit_ms_+=elapsed(begin);
         // The just-retired token used exactly the old published table.
         // Queue observed misses before attempting any new publication.
+        if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
         ++token_count_;active_=false;compute_=nullptr;
         service_promotions(false);
@@ -261,6 +277,8 @@ public:
             <<" published_batches="<<published_batches_<<" tokens_pending_at_entry="<<tokens_pending_at_entry_
             <<" tokens_pending_at_finish="<<pending_at_finish_
             <<" queued_unsubmitted_experts="<<queued_.size()
+            <<" promotion_copy_lanes="<<(lane_?2:1)<<" second_lane_bytes="<<lane_bytes_
+            <<" demand_ranked_backfill_batches="<<backfill_batches_
             <<" promotion_event_ms="<<promotion_event_ms_<<" final_drain_ms="<<final_drain_ms_
             <<" device_id_capture=yes no_future_ids=yes physical_traffic_measured=no"<<std::endl;
     }

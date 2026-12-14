@@ -5,6 +5,9 @@
 #include "fixture-source.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
+#include <thread>
+#include <atomic>
+#include <mutex>
 
 namespace rax_page {
 namespace mem=roots::memory;
@@ -38,7 +41,8 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
-    bool warm_ram=false,mapped=false,async_promotions=false;
+    bool warm_ram=false,mapped=false,async_promotions=false,workers=false;
+    unsigned reference_layers=0;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
         const std::string_view name=ggml_get_name(w);
@@ -57,9 +61,15 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
 }
 static Catalog inspect_catalog(const char* path,std::string_view text){
     Catalog out;
-    if(text.ends_with("+async")){out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
+    if(text.ends_with("+workers")){out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(8);}
+    else if(text.ends_with("+async")){out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
     else if(text.ends_with("+mapped")){out.mapped=true;out.warm_ram=true;text.remove_suffix(7);}
     else if(text.ends_with("+warm")){out.warm_ram=true;text.remove_suffix(5);}
+    const auto tilde=text.find('~');
+    if(tilde!=std::string_view::npos){
+        need(out.workers,"separate reference placement requires +workers");
+        out.reference_layers=decimal(text.substr(tilde+1),1,256);text=text.substr(0,tilde);
+    }
     const auto at=text.find('@');
     auto selector=text.substr(0,at);
     if(at!=std::string_view::npos)out.budget=std::uint64_t(decimal(text.substr(at+1),1,8192))*1024*1024;
@@ -72,7 +82,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
-        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[+warm|+mapped|+async]");
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers]");
         auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
         need(first<=last&&last-first<32,"page layer range bounds (max 32)");
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
@@ -312,6 +322,7 @@ public:
     }
 };
 #include "live-moe-mapped.h"
+#include "live-moe-workers.h"
 class Hook{
     const Catalog& catalog_;
     Executor* cache_;
@@ -437,23 +448,34 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
     using namespace rax_page;
     const auto catalog=inspect_catalog(path,tensor);
     auto source=std::make_shared<Source>(path,catalog.file_bytes);
+    auto reference_mp=mp;
+    if(catalog.reference_layers){
+        need(catalog.reference_layers<=unsigned(mp.n_gpu_layers),"reference GPU layers exceed candidate");
+        reference_mp.n_gpu_layers=int(catalog.reference_layers);
+    }
+    const bool placement_change=reference_mp.n_gpu_layers!=mp.n_gpu_layers;
     std::cout<<"rax_moe_page_plan=yes tensors="<<catalog.specs.size()<<" original_bytes="<<catalog.weight_bytes
         <<" gpu_budget_bytes="<<catalog.budget<<" ram_budget_bytes="<<catalog.weight_bytes
         <<" warm_ram="<<(catalog.warm_ram?"yes":"no")<<" mapped_backing="<<(catalog.mapped?"yes":"no")
-        <<" async_promotions="<<(catalog.async_promotions?"yes":"no")<<" exact_placement_required=yes"<<std::endl;
+        <<" async_promotions="<<(catalog.async_promotions?"yes":"no")<<" worker_backing="<<(catalog.workers?"yes":"no")
+        <<" reference_gpu_layers="<<reference_mp.n_gpu_layers<<" candidate_gpu_layers="<<mp.n_gpu_layers
+        <<" cross_placement="<<(placement_change?"yes":"no")<<" exact_placement_required=yes"<<std::endl;
     const char* prompts[]={"Explain how a river delta forms.","Give an example of binary search."};
     using Model=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
-    auto before=free_gpu();Model stock(llama_model_load_from_file(path,mp),llama_model_free);
+    auto before=free_gpu();Model stock(llama_model_load_from_file(path,reference_mp),llama_model_free);
     need(bool(stock),"paging stock model");auto stock_free=free_gpu();
     std::vector<Trial> teachers;Compare matched,candidate;
     double stock_ms=0,window_ms=0,native_ms=0;unsigned timed=0;
     for(auto prompt:prompts){
         auto t=trial(stock.get(),prompt,steps,nullptr,nullptr);
-        Hook control(catalog,nullptr);auto w=trial(stock.get(),prompt,steps,&t,&control);
-        matched.add(t,w);stock_ms+=t.decode_ms;window_ms+=w.decode_ms;timed+=t.timed_steps;
+        if(!placement_change){
+            Hook control(catalog,nullptr);auto w=trial(stock.get(),prompt,steps,&t,&control);
+            matched.add(t,w);window_ms+=w.decode_ms;
+        }
+        stock_ms+=t.decode_ms;timed+=t.timed_steps;
         teachers.push_back(std::move(t));
     }
-    need(matched.total_logits&&matched.exact_logits==matched.total_logits&&matched.matches==matched.steps,"paged matched stock control not exact");
+    if(!placement_change)need(matched.total_logits&&matched.exact_logits==matched.total_logits&&matched.matches==matched.steps,"paged matched stock control not exact");
     stock.reset();auto candidate_before=free_gpu();
     roots_rct_omit_state state;
     for(const auto& spec:catalog.specs)
@@ -483,41 +505,76 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
     }
     need(catalog.budget+moe_workspace_cap+256ull*1024*1024<candidate_free,
         "GPU payload budget leaves insufficient context headroom (minimum 256 MiB reserve)");
-    Cache cache(catalog,source);cache.preload();
     std::uint64_t native_nodes=0;
+    Compare same_placement;
+    std::vector<Trial> placement_teachers;
+    double placement_control_ms=0;
     auto run_candidate=[&](Executor& executor){
         for(unsigned i=0;i<2;++i){
             Hook hook(catalog,&executor);auto t=trial(model.get(),prompts[i],steps,&teachers[i],&hook);
             candidate.add(teachers[i],t);native_ms+=t.decode_ms;
+            if(placement_change)same_placement.add(placement_teachers.at(i),t);
             std::cout<<"rax_moe_page_prompt prompt="<<i<<" prefill_ms="<<t.prefill_ms
                 <<" decode_ms="<<t.decode_ms<<" timed_steps="<<t.timed_steps
                 <<" paged_tps="<<(t.decode_ms>0?1000*t.timed_steps/t.decode_ms:0)
                 <<" mapped_backing="<<(catalog.mapped?"yes":"no")<<" async_promotions="<<(catalog.async_promotions?"yes":"no")<<std::endl;
         }
     };
-    if(catalog.mapped){
-        cache.with_mapped([&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
+    if(catalog.workers){
+        with_worker_backing(catalog,source,path,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
+            if(placement_change){
+                // Same higher-offload graph and exact arithmetic, but
+                // synchronous mapped admission. NOT stock execution.
+                Catalog control=catalog;control.async_promotions=false;control.workers=false;
+                MappedExecutor executor(control,context,spans,capacity);
+                for(unsigned i=0;i<2;++i){
+                    Hook hook(control,&executor);
+                    auto t=trial(model.get(),prompts[i],steps,&teachers[i],&hook);
+                    placement_control_ms+=t.decode_ms;placement_teachers.push_back(std::move(t));
+                }
+                executor.report();
+            }
             MappedExecutor executor(catalog,context,spans,capacity);
             run_candidate(executor);executor.report();native_nodes=executor.stats.nodes;
         });
     }else{
-        run_candidate(cache);cache.report(state.omitted_bytes);native_nodes=cache.stats.nodes;
+        Cache cache(catalog,source);cache.preload();
+        if(catalog.mapped){
+            cache.with_mapped([&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
+                MappedExecutor executor(catalog,context,spans,capacity);
+                run_candidate(executor);executor.report();native_nodes=executor.stats.nodes;
+            });
+        }else{
+            run_candidate(cache);cache.report(state.omitted_bytes);native_nodes=cache.stats.nodes;
+        }
     }
     source->check();
+    const bool coverage=native_nodes==std::uint64_t(candidate.steps)*catalog.specs.size();
+    const bool placement_exact=!placement_change||(same_placement.total_logits&&same_placement.exact_logits==same_placement.total_logits&&
+        same_placement.matches==same_placement.steps);
     const bool pass=candidate.total_logits&&candidate.exact_logits==candidate.total_logits&&
-        candidate.matches==candidate.steps&&native_nodes==std::uint64_t(candidate.steps)*catalog.specs.size();
-    need(timed&&stock_ms>0&&window_ms>0&&native_ms>0,"page timing");
+        candidate.matches==candidate.steps&&coverage&&placement_exact;
+    need(timed&&stock_ms>0&&native_ms>0&&(placement_change?placement_control_ms>0:window_ms>0),"page timing");
+    if(placement_change)std::cout<<"rax_moe_placement_control="<<(placement_exact?"exact":"not_exact")
+        <<" control=synchronous_mapped_not_stock same_placement_exact_logits="<<same_placement.exact_logits
+        <<" same_placement_total_logits="<<same_placement.total_logits
+        <<" control_tps="<<1000*timed/placement_control_ms
+        <<" reference_gpu_layers="<<reference_mp.n_gpu_layers<<" candidate_gpu_layers="<<mp.n_gpu_layers
+        <<" cross_placement_stock_exact="<<(candidate.exact_logits==candidate.total_logits?"yes":"no")<<std::endl;
     std::cout<<"rax_moe_page_result="<<(pass?"exact_candidate":"not_qualified")
         <<" exact_logits="<<candidate.exact_logits<<" total_logits="<<candidate.total_logits
-        <<" matched_stock_exact=yes native_nodes="<<native_nodes<<" selected_tensors="<<catalog.specs.size()
+        <<" matched_stock_exact="<<(placement_change?"not_tested":"yes")<<" native_nodes="<<native_nodes<<" selected_tensors="<<catalog.specs.size()
         <<" mean_kl="<<candidate.kl/candidate.steps<<" top1_agreement="<<double(candidate.matches)/candidate.steps
-        <<" stock_tps="<<1000*timed/stock_ms<<" matched_window_tps="<<1000*timed/window_ms
+        <<" stock_tps="<<1000*timed/stock_ms<<" matched_window_tps="<<(placement_change?0:1000*timed/window_ms)
         <<" paged_tps="<<1000*timed/native_ms
         <<" stock_guard=yes prompt_mode=single_token live_decoder=yes"
         <<" mapped_backing="<<(catalog.mapped?"yes":"no")
         <<" promotion_boundary="<<(catalog.mapped?"token":"projection")
         <<" serialized_promotion="<<(catalog.async_promotions?"no":"yes")
         <<" async_promotions="<<(catalog.async_promotions?"yes":"no")
+        <<" worker_backing="<<(catalog.workers?"yes":"no")
+        <<" cross_placement="<<(placement_change?"yes":"no")
+        <<" same_placement_control_exact="<<(placement_change?(placement_exact?"yes":"no"):"not_applicable")
         <<" full_expert_tensor_backed=no production_enabled=no"<<std::endl;
     return pass?0:2;
 }
