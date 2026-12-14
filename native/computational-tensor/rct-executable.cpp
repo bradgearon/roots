@@ -1170,6 +1170,7 @@ struct Options{
     unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
     bool limit_explicit=false,ctx_explicit=false;
     unsigned rax_live=0;
+    std::string rax_backend_filter="all";
     float temperature=0;
     bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
 };
@@ -1227,6 +1228,7 @@ static Options options(int argc,char** argv){
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--rax-live")o.rax_live=number(val(),0,4);
+        else if(a=="--rax-backend-filter")o.rax_backend_filter=val();
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
@@ -1234,6 +1236,8 @@ static Options options(int argc,char** argv){
     require(!(o.speed_test&&(o.smoke||o.interactive||o.load_test)),"conflicting speed test options");
     require(o.speed_repeat==1||o.speed_test,"speed repeat requires --speed-test");
     require(!o.rax_live||o.speed_test,"RAX live requires --speed-test for stock parity");
+    require(o.rax_backend_filter=="all"||o.rax_backend_filter=="attn"||o.rax_backend_filter=="ffn"||o.rax_backend_filter=="q4"||o.rax_backend_filter=="q5","RAX backend filter");
+    require(o.rax_live==4||o.rax_backend_filter=="all","RAX backend filter requires mode 4");
     if(o.smoke){o.limit=64;o.temperature=0;o.ctx=512;o.speed=true;}
     if(o.speed_test){
         if(o.prompt.empty())o.prompt="Write a short C++ hello world.";
@@ -1249,6 +1253,7 @@ static void help(){
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX).\n"
+        <<"              [--rax-backend-filter all|attn|ffn|q4|q5] (mode 4)\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
@@ -1518,7 +1523,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-rax-backend-v19\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-rax-selective-v20\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -1578,7 +1583,7 @@ int main(int argc,char** argv)try{
         // state and checks the entire token sequence against the warmup.
         run.generate(o,o.prompt);auto reference=run.last_tokens;
         if(o.rax_live){
-            run.rax_live=std::make_unique<runnable::RaxLive>(*run.native,o.rax_live);
+            run.rax_live=std::make_unique<runnable::RaxLive>(*run.native,o.rax_live,o.rax_backend_filter);
             run.generate(o,o.prompt);
             require(reference==run.last_tokens,"RAX stock shadow request token parity");
             run.rax_live->finish_audit();
@@ -1591,7 +1596,9 @@ int main(int argc,char** argv)try{
                 run.rax_live->activate_backend();
                 run.generate(o,o.prompt);
                 require(reference==run.last_tokens,"RAX backend warmup token parity");
-                require(run.rax_live->launches()>0,"RAX backend warmup has no native submissions");
+                // A selective family may have no unfused eligible nodes. Keep
+                // it as a measured stock control and report actual coverage.
+                require(o.rax_backend_filter!="all"||run.rax_live->launches()>0,"RAX backend warmup has no native submissions");
                 std::cerr<<"rax_backend_warmup=yes host_submissions="<<run.rax_live->launches()
                     <<" fresh_context=yes stock_fusion_preserved=yes token_parity=yes\n";
             }
@@ -1617,6 +1624,7 @@ int main(int argc,char** argv)try{
                 <<" rax_groups="<<(run.rax_live?run.rax_live->groups()-groups_before:0)
                 <<" isolated_stock_windows="<<(run.rax_live?run.rax_live->stock_windows()-stock_before:0)<<"\n";
         }
+        if(o.rax_live==4)run.rax_live->report_backend();
         if(run.rax_live)std::cerr<<"rax_live_execution=yes launches="<<run.rax_live->launches()
             <<" isolated_stock_fallbacks="<<run.rax_live->fallbacks()
             <<" prepared_reuses="<<run.rax_live->prepared_reuses()<<" groups="<<run.rax_live->groups()
