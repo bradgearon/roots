@@ -27,13 +27,14 @@ def shard_inventory(map_path):
             result.append({"path":str(p),"size":st.st_size,"mtime_ns":st.st_mtime_ns})
     return result
 
-def prepare(exe,cache,models,dirs):
+def prepare(exe,cache,models,dirs,fingerprints=None):
     dirs=[p.resolve(strict=True) for p in dirs]
     if not 2<=len(dirs)<=8 or len(set(dirs))!=len(dirs) or not all(p.is_dir() for p in dirs):
         raise ValueError("supply 2..8 existing distinct storage directories")
     if len(set(p.name for p in models))!=len(models):
         raise ValueError("model basenames must be distinct")
-    sources=[{"name":p.name,"size":p.stat().st_size,"sha256":digest(p)} for p in models]
+    hashes=fingerprints.many(models) if fingerprints is not None else [digest(p) for p in models]
+    sources=[{"name":p.name,"size":p.stat().st_size,"sha256":h} for p,h in zip(models,hashes)]
     profile={"version":1,"sources":sources,"dirs":[str(p) for p in dirs]}
     key=hashlib.sha256(json.dumps(profile,sort_keys=True).encode()).hexdigest()
     cache.mkdir(parents=True,exist_ok=True)

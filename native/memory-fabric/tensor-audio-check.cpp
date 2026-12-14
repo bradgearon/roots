@@ -90,23 +90,60 @@ struct fixture{
             return true;
         };
         const auto start=std::chrono::steady_clock::now();
-        launch(0);launch(0);check(graphs[0].ready()&&parity(),"DAC baseline warmup numerical mismatch");
         unsigned selected=0;
-        // Independently qualify both resident graphs and benchmark the same
-        // fixed waveform workload. No extra attempts or request-time tuning.
-        auto median=[&](unsigned route){
-            std::array<double,3> ms{};
-            for(auto& v:ms){const auto begin=std::chrono::steady_clock::now();launch(route);v=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();}
-            std::sort(ms.begin(),ms.end());return ms[1];
-        };
-        const double baseline=median(0);
-        const auto tiled_stats=launch(1);launch(1);
-        const bool tiled_ok=graphs[1].ready()&&tiled_stats.audio_f32_tile_launches&&parity();
-        const double tiled=tiled_ok?median(1):0.;
-        if(tiled_ok&&tiled<baseline*.98)selected=1;
-        std::cerr<<"qwen_dac_route_calibrated=yes baseline_ms="<<baseline<<" tiled_ms="<<tiled
-            <<" tiled_parity="<<(tiled_ok?"yes":"no")<<" tiled_launches="<<tiled_stats.audio_f32_tile_launches
-            <<" selected="<<(selected?"tiled":"baseline")<<"\n";
+        std::filesystem::path profile;
+        std::string signature;
+        if(const char* value=std::getenv("ROOTS_AUDIO_DAC_PROFILE")){
+            profile=std::filesystem::u8path(value);
+            native_cuda_context::scope scope(*ctx);
+            CUdevice device{};CUuuid uuid{};int driver=0;
+            native_cuda_check(cuCtxGetDevice(&device),"DAC profile device");
+            native_cuda_check(cuDeviceGetUuid(&uuid,device),"DAC profile UUID");
+            native_cuda_check(cuDriverGetVersion(&driver),"DAC profile driver");
+            signature="RQDROUTE1-"+std::to_string(driver)+"-";
+            constexpr char hex[]="0123456789abcdef";
+            for(unsigned char c:uuid.bytes){signature+=hex[c>>4];signature+=hex[c&15];}
+        }
+        bool cached=false,cache_rejected=false;
+        if(!profile.empty()){
+            std::ifstream in(profile);
+            std::string key,route,extra;
+            if(in>>key>>route&&key==signature&&(route=="tiled"||route=="baseline")&&!(in>>extra)){
+                selected=route=="tiled"?1:0;
+                const auto stats=launch(selected);launch(selected);
+                cached=graphs[selected].ready()&&(!selected||stats.audio_f32_tile_launches)&&parity();
+                cache_rejected=!cached;
+            }
+        }
+        if(cached){
+            std::cerr<<"qwen_dac_route_cache=hit selected="<<(selected?"tiled":"baseline")<<" parity=yes\n";
+        }else{
+            // Only the first run for this executable/fixture/device/driver
+            // performs the costly comparison. Never trust cached output.
+            launch(0);launch(0);check(graphs[0].ready()&&parity(),"DAC baseline warmup numerical mismatch");
+            selected=0;
+            auto median=[&](unsigned route){
+                std::array<double,3> ms{};
+                for(auto& v:ms){const auto begin=std::chrono::steady_clock::now();launch(route);v=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();}
+                std::sort(ms.begin(),ms.end());return ms[1];
+            };
+            const double baseline=median(0);
+            double tiled=0.;size_t tiled_launches=0;bool tiled_ok=false;
+            if(!cache_rejected){
+                const auto stats=launch(1);launch(1);tiled_launches=stats.audio_f32_tile_launches;
+                tiled_ok=graphs[1].ready()&&tiled_launches&&parity();
+                if(tiled_ok){tiled=median(1);if(tiled<baseline*.98)selected=1;}
+            }
+            std::cerr<<"qwen_dac_route_calibrated=yes baseline_ms="<<baseline<<" tiled_ms="<<tiled
+                <<" tiled_parity="<<(tiled_ok?"yes":"no")<<" tiled_launches="<<tiled_launches
+                <<" selected="<<(selected?"tiled":"baseline")<<"\n";
+            if(!profile.empty()){
+                // A partial record is never accepted on the next launch.
+                std::ofstream out(profile,std::ios::trunc);
+                if(out){out<<signature<<' '<<(selected?"tiled":"baseline")<<'\n';out.close();}
+                std::cerr<<"qwen_dac_route_cache="<<(out?"saved":"unavailable")<<" selected="<<(selected?"tiled":"baseline")<<"\n";
+            }
+        }
         std::cerr<<"qwen_dac_ready=yes resident_bytes="<<total<<" warm_ms="
             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
         std::cout.write("RQD1",4).flush();
