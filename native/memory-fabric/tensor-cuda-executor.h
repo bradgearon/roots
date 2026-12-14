@@ -378,7 +378,8 @@ public:
         if(hit)out.wall_ms=ms(begin);
         return hit;
     }
-    explicit cuda_executor(std::shared_ptr<native_cuda_context> ctx):ctx_(std::move(ctx)){
+    explicit cuda_executor(std::shared_ptr<native_cuda_context> ctx,
+            module_load_policy policy=module_load_policy::hybrid):ctx_(std::move(ctx)),module_loader_(policy){
         if(!ctx_)throw std::invalid_argument("tensor CUDA context");
         native_cuda_context::scope scope(*ctx_);
         try{
@@ -390,6 +391,7 @@ public:
         }catch(...){cleanup();throw;}
     }
     ~cuda_executor(){try{native_cuda_context::scope scope(*ctx_);cleanup();}catch(...){std::abort();}}
+    module_load_policy module_policy()const noexcept{return module_loader_.policy();}
     cuda_executor(const cuda_executor&)=delete;cuda_executor& operator=(const cuda_executor&)=delete;
     // Retain compiled modules and executor scratch, but retire graph
     // instances before their external bound allocations are released.

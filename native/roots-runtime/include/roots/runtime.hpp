@@ -2,6 +2,8 @@
 #include "roots/compiler.hpp"
 #include "roots/planner.hpp"
 #include "roots/mixed.hpp"
+#include "roots/language.hpp"
+#include "roots/tiering.hpp"
 #include "roots/compression.hpp"
 namespace roots::runtime {
 // Stateless facade. Existing owners retain memory/device lifetimes.
@@ -11,12 +13,13 @@ class Runtime {
     Compression compression_;
     Planner planner_;
 public:
+    language::Result compile_intent(std::string_view text,const language::Catalog& catalog) const {return language::compile(text,catalog);}
     mixed::Plan compile_mixed(const mixed::Program& program) const {return mixed::compile(program);}
     mixed::Stats execute_mixed(roots::memory::fabric& owner,const mixed::Program& program,
             const std::vector<mixed::Binding>& bindings,
             const std::vector<std::shared_ptr<roots::memory::rootsmap_reader>>& readers={},
-            mixed::TensorProvider* provider=nullptr) const {
-        return mixed::execute(owner,program,bindings,readers,provider);
+            mixed::TensorProvider* provider=nullptr,const std::vector<mixed::PeerSource>& peers={}) const {
+        return mixed::execute(owner,program,bindings,readers,provider,peers);
     }
     // Emits existing trusted PTX inventory for all tensor nodes, not native
     // compressed kernels or storage instructions.

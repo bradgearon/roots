@@ -1,4 +1,5 @@
 #include <roots/roots.hpp>
+#include "intent-demo.hpp"
 #include <charconv>
 #include <fstream>
 #include <iostream>
@@ -10,6 +11,7 @@ static void help() {
     std::cout<<"roots runtime info\n"
              <<"roots runtime assembly [--aot-dir DIRECTORY]\n"
              <<"roots runtime mixed [--aot-dir DIRECTORY]\n"
+             <<"roots runtime intent-demo [--file FILE]\n"
              <<"roots runtime rcp-probe FILE [--capacity | --bandwidth-mb-s N --decode-us N]\n"
              <<"roots runtime rct-probe FILE [--allow-error N]\n"
              <<"Probe files: little-endian u32 or f32; bounded, read-only, no model conversion.\n";
@@ -98,6 +100,18 @@ static int run(const std::vector<std::string>& args) {
                  <<" rct_coefficient="<<dot[0]<<" rct_exponent="<<dot[1]
                  <<" backend=ram_reference aot_inventory="<<(args.size()==3?"yes":"no")<<"\n";
         return 0;
+    }
+    if(action=="intent-demo"){
+        if(args.size()==1)return rt::demo::intent(rt::demo::default_intent);
+        if(args.size()!=3||args[1]!="--file")throw std::invalid_argument("intent-demo arguments");
+        auto path=std::filesystem::u8path(args[2]);
+        if(std::filesystem::file_size(path)>65536)throw std::length_error("intent file limit");
+        std::ifstream in(path,std::ios::binary);
+        if(!in)throw std::runtime_error("intent file open");
+        std::string text;char c;
+        while(in.get(c)){if(text.size()==65536)throw std::length_error("intent file limit");text.push_back(c);}
+        if(!in.eof())throw std::runtime_error("intent file read");
+        return rt::demo::intent(text);
     }
     if(action=="rcp-probe"&&args.size()>=2) {
         rt::CompressionPolicy p;

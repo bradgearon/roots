@@ -40,8 +40,8 @@ runtime.compiler().emit_aot(compiled,"trusted-ptx");
 Use the existing compile-tensor-aot.py / ptxas pipeline and
 ROOTS_TENSOR_AOT_DIR for CUBIN publication. The AOT emitter itself emits PTX
 only. JIT/hybrid use the existing CUDA executor's trusted generated sources,
-exact-source module loading and cache; the facade does not implement strict
-AOT-only or JIT-only GPU module selection. Reference execution currently
+exact-source module loading and cache. The CUDA adapter accepts explicit
+AOT-only and JIT-only module policies on the existing executor. Reference execution currently
 revalidates through the existing interpreter rather than executing the saved
 pass plan directly. Never retain pointers from owner callbacks.
 
@@ -114,3 +114,76 @@ reference demonstration of RCP unpack -> Fabric move -> tensor execution
 alongside independent RCT dot. Add --aot-dir DIR for the existing tensor
 module inventory. The separate mixed contract test exercises actual
 RootsMap ingress and alias/permission preflight. Neither is a GPU benchmark.
+
+## LLM intent and weight-group movement
+
+The bounded intent language compiles through the existing mixed ISA:
+
+    ensure weightA
+    run modelA.group1 input weightA hidden
+    ensure weightB
+    run modelB.group2 hidden weightB output
+
+The trusted host supplies the named buffers, stage templates, semantic
+interface IDs, immutable weight-generation IDs, qualified link costs and
+authenticated peer leases. The LLM cannot supply a URL, native pointer,
+arbitrary code, model file path or lease. `move source destination` copies
+an identical contract; `fetch remote destination` pulls a whole immutable
+weight group into owned RAM via the existing RM protocol. `ensure` reuses
+an initialized destination or chooses the lowest estimated qualified local
+or peer copy route. It does not discover or reserve remote devices.
+`run` accepts only registered pure three-port tensor stages, on one endpoint,
+with explicit matching activation contracts, immutable weight inputs and
+fully initialized output. Arbitrary hidden states from different models
+are not assumed compatible; adapters need separately qualified contracts.
+
+Runtime::compile_intent lowers to mixed::Program; execute_mixed accepts
+trusted PeerSource sessions. Network transfer is bounded, windowed, staged
+and completion-gated; it is not physical peer DMA. The caller owns session
+authentication, generation/content attestation, revocation and deadlines.
+No network exposure, arbitrary remote execution, live Axon transport
+binding, implicit GPU promotion, or whole-model orchestration is enabled.
+The contract test uses an in-process authenticated RM service and two
+registered toy stages, not real models or a physical network.
+
+## Tiered methods (ReadyToRun / JIT design)
+
+TieredMethod and TieredProvider select among trusted implementations of the
+same exact tensor program, generation, endpoint signature and numerical
+interface. Reference/prepared/AOT can start cold; hot JIT becomes eligible
+after successful calls and only wins if measured steady costs plus setup
+amortize over the expected reuse horizon. AOT mode admits only already ready
+native-AOT providers; those providers must enforce no-JIT themselves.
+Existing CUDA hybrid mode is not strict AOT. A failed dispatch is never
+retried; only successful completion updates counters and readiness.
+This is a policy/controller over existing backends, not a new code emitter,
+.NET CLR dependency, persistent PGO store or actual hardware qualification.
+The tests exercise real RAM operations with simulated native tier labels.
+
+Peer weight placement may use an explicit preallocated RAM ingress buffer
+and then Fabric Move to a GPU endpoint. Only catalog-declared peer_ingress
+buffers are considered for RM pulls; the executor verifies actual RAM.
+This is bounded two-hop placement using supplied costs, not a global
+network discovery or reservation algorithm.
+
+### CUDA module policies
+
+The existing tensor_module_loader and cuda_executor accept a fixed
+module_load_policy (hybrid, aot_only, jit_only). Hybrid preserves existing
+behavior. AOT-only rejects a missing exact-source CUBIN for the current SM,
+including missing generic interpreter/reduction modules; no PTX fallback.
+JIT-only ignores the AOT directory. The public execute_cuda facade rejects
+mismatched strict compilation/executor modes. MixedCudaProvider can select
+the existing compiled route explicitly for hot JIT specialization. Cache
+entries cannot cross policies because each executor owns its existing cache.
+This policy covers modules loaded by tensor_module_loader, not externally
+linked RAX/cuBLAS libraries or driver internals. Hardware validation and
+complete native artifact inventories remain required.
+
+Run `roots runtime intent-demo` or `roots runtime intent-demo --file FILE`
+to execute a bounded intent program against the explicit two-stage fixture
+catalog. The demo uses synthetic weights, actual RAM providers and the
+existing memory RPC service in-process; it has no external network or model
+dependencies. A scalar port is an explicit 4-byte interface; its actual
+dtype and semantics remain part of the trusted contract. The language
+cannot create new stage templates, arbitrary commands, or files.

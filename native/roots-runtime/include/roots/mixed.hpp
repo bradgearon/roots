@@ -2,6 +2,7 @@
 #include "roots/compiler.hpp"
 #include "tensor-subgraph.h"
 #include "rootsmap-reader.h"
+#include "memory-rpc.h"
 #include <bit>
 #include <optional>
 #include <variant>
@@ -13,6 +14,11 @@ using c::range;using c::operand;using c::access;
 // table. No pointers, GPU code, or remote addresses are serialized.
 struct Read {size_t reader;uint64_t offset;range destination;};
 struct Move {range source,destination;};
+// An index into trusted caller-owned authenticated RM sessions, not a
+// network address or lease supplied by assembly text. Whole immutable object.
+struct PeerRead {size_t peer;range destination;};
+struct PeerSource {uint64_t lease;uint64_t bytes;mem::rpc::window_exchange exchange;
+    uint64_t chunk=mem::rpc::max_chunk;size_t width=8;};
 
 // In-process RCP image components in existing owner RAM. Descriptors are
 // base,width pairs of u32; offsets and payload are native u32 arrays.
@@ -32,11 +38,11 @@ struct Dot {
     range weights,activations,destination;
 };
 struct Tensor {isa::program program;bool fuse=true;};
-using Operation=std::variant<Read,Move,Unpack,Dot,Tensor>;
+using Operation=std::variant<Read,Move,Unpack,Dot,Tensor,PeerRead>;
 using Program=std::vector<Operation>;
 struct Binding {uint64_t object;mem::address base;uint64_t extent;bool writable;};
 struct Plan {isa::subgraph dependencies;};
-struct Stats {size_t completed=0;uint64_t read_bytes=0,moved_bytes=0;};
+struct Stats {size_t completed=0;uint64_t read_bytes=0,moved_bytes=0,peer_bytes=0;};
 inline void disjoint(range a,range b){if(c::overlaps(a,b))throw std::invalid_argument("mixed output aliases input");}
 inline void extent(range r,uint64_t n,uint64_t align){r.validate(align);if(r.bytes!=n)throw std::invalid_argument("mixed range extent");}
 inline void packed_extent(range r,roots::rct::Desc d){
@@ -51,6 +57,8 @@ inline std::vector<operand> accesses(const Operation& operation){
             op.destination.validate(1);
             if(op.offset>UINT64_MAX-op.destination.bytes)throw std::invalid_argument("mixed read extent");
             return {{op.destination,access::write}};
+        }else if constexpr(std::is_same_v<O,PeerRead>){
+            op.destination.validate(1);return {{op.destination,access::write}};
         }else if constexpr(std::is_same_v<O,Move>){
             op.source.validate(1);extent(op.destination,op.source.bytes,1);
             return {{op.source,access::read},{op.destination,access::write}};
@@ -158,7 +166,8 @@ template<class T> inline std::vector<T> read_ram(mem::fabric& f,const std::vecto
 // retains registrations/readers; no retry, no publication on failure.
 // Ready waves are ordered serially until event-backed leases are integrated.
 inline Stats execute(mem::fabric& f,const Program& program,const std::vector<Binding>& bindings,
-        const std::vector<std::shared_ptr<mem::rootsmap_reader>>& readers={},TensorProvider* provider=nullptr){
+        const std::vector<std::shared_ptr<mem::rootsmap_reader>>& readers={},TensorProvider* provider=nullptr,
+        const std::vector<PeerSource>& peers={}){
     auto plan=compile(program);
     if(bindings.empty()||bindings.size()>16384)throw std::length_error("mixed binding limit");
     for(size_t i=0;i<bindings.size();++i){
@@ -171,6 +180,7 @@ inline Stats execute(mem::fabric& f,const Program& program,const std::vector<Bin
         }
     }
     std::vector<mem::fabric::native_binding> preflight;
+    std::set<size_t> used_peers;
     for(size_t i=0;i<program.size();++i){
         auto& op=program[i];
         for(auto a:plan.dependencies.nodes[i].ranges){
@@ -184,6 +194,13 @@ inline Stats execute(mem::fabric& f,const Program& program,const std::vector<Bin
         if(auto r=std::get_if<Read>(&op)){
             if(r->reader>=readers.size()||!readers[r->reader])throw std::invalid_argument("missing RootsMap reader");
             mem::check_range(readers[r->reader]->size(),r->offset,r->destination.bytes);
+        }
+        if(auto r=std::get_if<PeerRead>(&op)){
+            if(r->peer>=peers.size()||!used_peers.insert(r->peer).second)throw std::invalid_argument("missing or repeated peer lease");
+            const auto& source=peers[r->peer];
+            if(!source.lease||!source.exchange||source.bytes!=r->destination.bytes||!source.chunk||source.chunk>mem::rpc::max_chunk||!source.width||source.width>mem::rpc::max_window)
+                throw std::invalid_argument("invalid peer source");
+            if(locate(bindings,r->destination).space!=mem::address_space::system_memory)throw std::invalid_argument("peer ingress requires explicit RAM destination");
         }
         if(auto t=std::get_if<Tensor>(&op)){
             if(!provider||!provider->supports(*t,tensor_bindings(*t,bindings)))throw std::invalid_argument("no qualified tensor provider");
@@ -203,6 +220,10 @@ inline Stats execute(mem::fabric& f,const Program& program,const std::vector<Bin
                 pipeline->read(*readers[op.reader],op.offset,op.destination.bytes,[&](mem::bytes offset,const void* data,size_t n){
                     f.upload(mem::fabric::offset(dst,offset),data,n);
                 });stats.read_bytes+=op.destination.bytes;
+            }else if constexpr(std::is_same_v<O,PeerRead>){
+                const auto& source=peers[op.peer];
+                mem::rpc::read_windowed_into(f,locate(bindings,op.destination),source.bytes,source.lease,source.exchange,source.chunk,source.width);
+                stats.peer_bytes+=source.bytes;
             }else if constexpr(std::is_same_v<O,Move>){
                 auto result=f.transfer(locate(bindings,op.source),locate(bindings,op.destination),op.source.bytes);
                 if(result.moved!=op.source.bytes)throw std::runtime_error("incomplete mixed move");
