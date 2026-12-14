@@ -454,7 +454,7 @@ inline void transformer_reference(const program& p,const instruction& i,const st
         std::memcpy(d,a+uint64_t(id)*v.shape[1]*4,v.shape[1]*4);return;
     }
     if(i.code==op::predictor_sample){
-        double uniform,temp;std::memcpy(&uniform,b,8);std::memcpy(&temp,b+8,8);
+        double uniform,temp;const auto* params=ptr[i.b];std::memcpy(&uniform,params,8);std::memcpy(&temp,params+8,8);
         if(!std::isfinite(uniform)||uniform<0||uniform>=1||!std::isfinite(temp)||temp<0||temp>10){write_f32(d,0,-1);return;}
         std::array<uint32_t,2048> ids{};for(uint32_t j=0;j<2048;++j){ids[j]=j;if(!std::isfinite(read_f32(a,j))){write_f32(d,0,-1);return;}}
         std::partial_sort(ids.begin(),ids.begin()+50,ids.end(),[&](auto x,auto y){float vx=read_f32(a,x),vy=read_f32(a,y);return vx>vy||(vx==vy&&x<y);});
