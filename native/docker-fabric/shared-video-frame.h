@@ -13,6 +13,7 @@ namespace roots::memory::gl_preview {
 struct shared_descriptor {
     std::string name,uuid;
     frame_layout frame;
+    uint64_t memory_bytes=0;
     bool dedicated=true;
 };
 inline std::wstring object_name(const std::string& name,const wchar_t* suffix){
@@ -30,6 +31,7 @@ inline void validate_share(const shared_descriptor& d){
     if(d.uuid.size()!=32||d.uuid.find_first_not_of("0123456789abcdef")!=std::string::npos)
         throw std::invalid_argument("invalid device UUID");
     validate(d.frame);
+    if(d.memory_bytes<d.frame.allocation_bytes||d.memory_bytes>256ull*1024*1024)throw std::invalid_argument("invalid exported memory extent");
     if(!d.dedicated)throw std::invalid_argument("only dedicated external buffers supported");
 }
 inline shared_descriptor read_share(const char* path){
@@ -39,7 +41,7 @@ inline shared_descriptor read_share(const char* path){
     in.seekg(0);shared_descriptor d;std::string magic,fmt,extra;unsigned dedicated=0;
     auto& f=d.frame;
     if(!(in>>magic>>d.name>>d.uuid>>fmt>>f.width>>f.height>>f.allocation_bytes
-         >>f.first.offset>>f.first.pitch>>f.second.offset>>f.second.pitch>>dedicated)||magic!="RGV1"||(in>>extra)||dedicated!=1)
+          >>f.first.offset>>f.first.pitch>>f.second.offset>>f.second.pitch>>d.memory_bytes>>dedicated)||magic!="RGV1"||(in>>extra)||dedicated!=1)
         throw std::invalid_argument("invalid RGV1 manifest");
     if(fmt=="RGBA")f.format=layout::rgba;
     else if(fmt=="BGRA")f.format=layout::bgra;
@@ -50,7 +52,7 @@ inline shared_descriptor read_share(const char* path){
 inline void write_share(std::ostream& out,const shared_descriptor& d){
     validate_share(d);const auto& f=d.frame;
     out<<"RGV1 "<<d.name<<' '<<d.uuid<<' '<<format_name(f.format)<<' '<<f.width<<' '<<f.height<<' '
-       <<f.allocation_bytes<<' '<<f.first.offset<<' '<<f.first.pitch<<' '<<f.second.offset<<' '<<f.second.pitch<<" 1\n";
+       <<f.allocation_bytes<<' '<<f.first.offset<<' '<<f.first.pitch<<' '<<f.second.offset<<' '<<f.second.pitch<<' '<<d.memory_bytes<<" 1\n";
     if(!out)throw std::runtime_error("write frame manifest failed");
 }
 struct win_handle {

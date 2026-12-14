@@ -39,7 +39,7 @@ public:
             closed_=win_handle(OpenEventW(SYNCHRONIZE,FALSE,object_name(desc_.name,L"-closed").c_str()));
             const auto name=object_name(desc_.name,L"-memory");
             CUDA_EXTERNAL_MEMORY_HANDLE_DESC md{};md.type=CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
-            md.handle.win32.name=name.c_str();md.size=desc_.frame.allocation_bytes;md.flags=CUDA_EXTERNAL_MEMORY_DEDICATED;
+            md.handle.win32.name=name.c_str();md.size=desc_.memory_bytes;md.flags=CUDA_EXTERNAL_MEMORY_DEDICATED;
             native_cuda_check(cuImportExternalMemory(&memory_,&md),"import named external GPU memory");
             CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};bd.size=desc_.frame.allocation_bytes;
             native_cuda_check(cuExternalMemoryGetMappedBuffer(&ptr_,memory_,&bd),"map authorized external GPU buffer");
