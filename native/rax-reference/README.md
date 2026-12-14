@@ -1240,3 +1240,51 @@ boundary admissions for the next request; it excludes submissions
 during idle polls. /props includes cumulative epoch counters.
 The stock continuation diagnostic exercises the same request lifecycle
 in each mapped pass. No CUDA code or packed arithmetic changes.
+
+
+### RAX 4.5 — retained RAM-ready groups and prepared operation memo
+
+    Start-RaxModelApi.ps1 -Model model.gguf -Selection "16-29@auto+ready" -GpuLayers 24
+
+The +ready retained API mode extends +adaptive. Original Q4_K
+slabs, validated logical Fabric bindings and immutable RAX projection
+plans remain ready for the lifetime of the loaded model. Clean GPU
+copies retire to the existing packed RAM aliases, without a D2H
+weight copy or disk reload. The actual graph still validates tensor
+ownership/geometry and executes the actual router's ordered IDs.
+No cached numerical projection results.
+
+Keep a bounded layer-local access-group memo (128-bit membership
+mask; up to 64 groups per layer) and decaying expert heat outside the
+GPU pool. Count only successfully audited actual IDs in real requests,
+not qualification prompts. Group equality is unordered membership for
+access only; duplicates still count in per-expert demand. At request
+retirement, update the profile and choose the hottest fitting set,
+ordered by previously observed co-access. Retain that profile across
+pool destruction, including mapped-only epochs. At idle and request
+entry, submit up to 64 previously observed missing experts into
+unused slots, using the existing asynchronous publication protocol.
+Never evict to satisfy a prefetch guess. Full-pool replacement
+continues to use the existing observed-demand policy. No future
+routing oracle or override. No request text or activations stored.
+The group profile lives only in this loaded model's process.
+
+Request telemetry includes ready_group_lookups, ready_group_hits,
+ready_group_hit_rate and ready_prefetch_bytes (explicit submitted
+weight bytes within the request, not physical PCIe traffic).
+Group hits mean repeated access sets, not skipped operations.
+/props reports lifetime group counts and retired experts, plus
+epoch-local ready prefetch bytes, ram_ready_bytes and prepared
+projection plan count. The exact CPU group profile has its own
+boundedness, identity, ranking and cross-epoch tests.
+
+This is an execution-ready **exact packed Q4_K** RAM tier, not an
+RCT-RVQ/DICT re-encoding. Existing RCT compiled-image and RCP1
+lossless transfer representations have different execution layouts.
+Replacing these expert weights with them requires a format-aware
+reader and independent arithmetic qualification. Do not silently
+requantize or store an unused second copy and claim compression.
+The lossless packed ready catalog is the current qualified source
+for the native execution path. No CUDA rebuild or numerical change.
+Repeated activation results would require exact input/operation
+identity, not just matching expert membership; not implemented here.

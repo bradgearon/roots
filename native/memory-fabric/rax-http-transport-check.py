@@ -88,7 +88,7 @@ for line in sys.stdin:
         cache = (" expert_slots=64 expert_gpu_slots=48 expert_mapped_slots=16"
                  " expert_upload_bytes=2230272 expert_evictions=1"
                  " expert_pool_bytes=4460544 expert_populated_bytes=2230272"
-                 " backfill_ms=0.25")
+                 " backfill_ms=0.25 ready_group_lookups=8 ready_group_hits=6 ready_prefetch_bytes=2230272")
         code = f"""
 import sys
 print({READY!r})
@@ -105,6 +105,8 @@ for line in sys.stdin:
             self.assertEqual(telemetry["expert_gpu_hit_rate"], 0.75)
             self.assertEqual(telemetry["expert_evictions"], 1)
             self.assertEqual(telemetry["backfill_ms"], 0.25)
+            self.assertEqual(telemetry["ready_group_hit_rate"], 0.75)
+            self.assertEqual(telemetry["ready_prefetch_bytes"], 2230272)
         finally:
             decoder.close()
 

@@ -5,6 +5,10 @@
 #pragma once
 class MappedExecutor final:public Executor {
     const Catalog& catalog_;
+    roots::rax2::ready::Groups* ready_=nullptr;
+    std::vector<std::size_t> refill_order_;
+    std::uint64_t ready_prefetch_bytes_=0;
+    bool ready_retired_=false;
     const std::size_t entries_,one_,capacity_,table_bytes_,audit_bytes_;
     std::vector<const void*> hosts_;
     // resident_ describes the ACTIVE published table only. requested_
@@ -143,14 +147,19 @@ class MappedExecutor final:public Executor {
 public:
     Stats stats;
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
-        const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes):
-        catalog_(catalog),entries_(catalog.specs.size()*experts),
+        const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr):
+        catalog_(catalog),ready_(ready),entries_(catalog.specs.size()*experts),
         one_(mem::host_size(catalog.specs.front().expert_bytes)),capacity_(mem::host_size(pool_bytes)/one_),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
         heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_){
         queued_.reserve(entries_);pending_.reserve(entries_);
+        need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
+        if(ready_){
+            need(ready_->heat().size()==entries_,"ready group catalog identity");
+            heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
+        }
         need(entries_&&capacity_<=entries_&&pool_bytes==capacity_*one_&&
             spans.size()==entries_+(capacity_?1:0),"mapped session geometry");
         CUdevice device=0;int uva=0,can_map=0;
@@ -191,7 +200,8 @@ public:
             <<" gpu_pool_bytes="<<pool_bytes<<" table_bytes="<<table_bytes_<<" token_audit_bytes="<<audit_bytes_
             <<" all_entries_bound=yes uva=yes can_map_host=yes immutable_backing=yes"
             <<" table_buffers=2 async_promotions="<<(catalog_.async_promotions?"yes":"no")
-            <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")<<std::endl;
+            <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
+            <<" ready_group_memo="<<(ready_?"yes":"no")<<" ready_refill_candidates="<<refill_order_.size()<<std::endl;
     }
     ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
@@ -246,13 +256,14 @@ public:
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
                 const auto index=i*experts+packet[slots+j];
                 ++demand_[index];
-                if(request_active_&&catalog_.adaptive_backfill)++request_demand_[index];
+                if(request_active_&&catalog_.adaptive_backfill&&!ready_)++request_demand_[index];
                 if(resident_[index])++gpu_slots_;
                 else{
                     ++host_slots_;
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
+            if(request_active_&&ready_)ready_->observe(i,packet+slots,slots);
         }
         stats.id_read_bytes+=catalog_.specs.size()*slots*sizeof(std::int32_t);
         stats.status_read_bytes+=catalog_.specs.size()*slots*sizeof(std::uint32_t);
@@ -264,10 +275,21 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         service_promotions(false);
     }
+    void ready_refill(){
+        if(!ready_||active_||request_active_||!pending_.empty()||!queued_.empty())return;
+        std::size_t admitted=0;
+        for(auto e:refill_order_){
+            if(used_+queued_.size()==capacity_||admitted==64)break;
+            if(requested_[e])continue;
+            enqueue(e);++admitted;
+        }
+        if(admitted){submit_queued();ready_prefetch_bytes_+=admitted*one_;}
+    }
     void begin_request(){
         need(!active_&&!request_active_,"mapped request boundary");
+        if(ready_){service_promotions(false);ready_refill();ready_->begin();}
         request_active_=true;
-        if(catalog_.adaptive_backfill)std::fill(request_demand_.begin(),request_demand_.end(),0);
+        if(catalog_.adaptive_backfill&&!ready_)std::fill(request_demand_.begin(),request_demand_.end(),0);
     }
     void rebalance(){
         if(!catalog_.adaptive_backfill||!rebalance_due_||request_active_)return;
@@ -299,6 +321,7 @@ public:
         for(const auto& change:changes){
             resident_[change.outgoing]=0;requested_[change.outgoing]=0;
             slots_ledger_.release(change.outgoing);--used_;++evictions_;
+            if(ready_)ready_->retire(1);
         }
         // Stage 2: reuse only now-unreachable slots. Normal async
         // publication joins both DMA lanes before exposing addresses.
@@ -310,7 +333,9 @@ public:
         need(request_active_&&!active_,"mapped request retirement");
         request_active_=false;
         if(!catalog_.adaptive_backfill)return;
-        for(std::size_t i=0;i<entries_;++i)
+        if(ready_){
+            ready_->finish();heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
+        }else for(std::size_t i=0;i<entries_;++i)
             heat_[i]=roots::rax2::backfill::update_heat(heat_[i],request_demand_[i]);
         rebalance_due_=true;
         service_promotions(false);
@@ -322,7 +347,7 @@ public:
     void idle_backfill(){
         need(!active_,"idle backfill during token");
         service_promotions(false);
-        rebalance();
+        rebalance();ready_refill();
         if(!catalog_.workers||capacity_!=entries_||!pending_.empty())return;
         unsigned admitted=0;
         for(std::size_t i=0;i<entries_&&admitted<32;++i){
@@ -340,6 +365,18 @@ public:
     std::uint64_t evictions()const noexcept{return evictions_;}
     std::uint64_t rebalance_batches()const noexcept{return rebalance_batches_;}
     bool adaptive_backfill()const noexcept{return catalog_.adaptive_backfill;}
+    std::uint64_t ready_prefetch_bytes()const noexcept{return ready_prefetch_bytes_;}
+    void retire_ready(){
+        if(!ready_)return;
+        need(!active_&&!request_active_&&!ready_retired_,"ready epoch retirement");
+        (void)publish_pending(true);
+        slots_ledger_.check(resident_);
+        ready_->retire(used_);ready_retired_=true;
+        std::cout<<"rax_moe_ready_retirement=yes retired_gpu_copies="<<used_
+            <<" ram_ready_bytes="<<catalog_.weight_bytes
+            <<" memo_groups="<<ready_->group_count()<<" cumulative_retired_experts="<<ready_->retired()
+            <<" gpu_to_ram_copy_bytes=0 packed_format=Q4_K"<<std::endl;
+    }
     void report(){
         need(!active_&&!request_active_,"mapped report during request");
         // No extra uploads merely to improve the final counters. Drain
