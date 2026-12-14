@@ -1,4 +1,4 @@
-param([int]$Port=18083,[switch]$SkipStreaming,[switch]$RequireFastArray)
+param([int]$Port=18083,[switch]$SkipStreaming,[switch]$RequireFastArray,[switch]$RequireAdaptiveMemo)
 $ErrorActionPreference='Stop'
 $headers=@{Authorization="Bearer $(& (Join-Path $PSScriptRoot 'Get-RaxModelApiKey.ps1') -Port $Port)"}
 $base="http://127.0.0.1:$Port"
@@ -9,6 +9,16 @@ function Request([string]$Path,[hashtable]$Body,[switch]$Raw){
 }
 $h=Invoke-RestMethod -Uri "$base/health" -Headers $headers
 if($h.backend -ne 'rct' -or $h.status -ne 'ready'){throw 'Native RCT not ready'}
+function Assert-MemoUsage($health,[switch]$Initial){
+    $allocated=[long]$health.operation_memo_bytes
+    $used=[long]$health.operation_memo_used_bytes
+    $limit=[long]$health.operation_memo_capacity_limit_bytes
+    if($limit -le 0 -or $allocated -le 0 -or $used -lt 0 -or $used -gt $allocated -or $allocated -gt $limit){
+        throw 'Adaptive RCT operation memo accounting failed'
+    }
+    if($Initial -and $allocated -gt 64MB){throw 'Fresh RCT operation memo allocated beyond 64 MiB'}
+}
+if($RequireAdaptiveMemo){Assert-MemoUsage $h -Initial}
 if($RequireFastArray){
     if($h.storage_route -ne 'rootsmap' -or $h.storage_workers -ne $true){throw 'Native RCT did not select RootsMap workers'}
     if($null -eq $h.base_hash_enabled -or $h.base_hash_enabled -ne $false){throw 'Native RCT base hashing not disabled'}
@@ -32,6 +42,10 @@ if(-not $SkipStreaming){
         }
     }
     if(($parts -join '') -cne $r.content -or $response.Content -notmatch 'data: \[DONE\]'){throw 'Streaming output differs from completion'}
+}
+if($RequireAdaptiveMemo){
+    Assert-MemoUsage (Invoke-RestMethod -Uri "$base/health" -Headers $headers)
+    Write-Host 'Adaptive RCT memo initial allocation and live usage checks passed.'
 }
 $r.content
 $r.telemetry|Format-List
