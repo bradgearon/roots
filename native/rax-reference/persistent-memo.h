@@ -18,6 +18,8 @@
 #include <chrono>
 #include <algorithm>
 #include <string_view>
+#include <system_error>
+#include <cerrno>
 #ifdef _WIN32
 #include <bcrypt.h>
 #include <winioctl.h>
@@ -97,6 +99,11 @@ inline std::string identity(const fixture::Source& source,std::uint64_t size,con
 class ArchiveFile {
 #ifdef _WIN32
     HANDLE file_=INVALID_HANDLE_VALUE;
+    [[noreturn]] static void io_error(const char* action,std::uint64_t offset=0,std::size_t bytes=0){
+        const auto code=GetLastError();
+        throw std::system_error(static_cast<int>(code),std::system_category(),
+            std::string(action)+" offset="+std::to_string(offset)+" bytes="+std::to_string(bytes));
+    }
 #else
     int file_=-1;
 #endif
@@ -105,9 +112,12 @@ public:
 #ifdef _WIN32
         file_=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,
             nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
-        if(file_==INVALID_HANDLE_VALUE)throw std::runtime_error("open RAX archive");
+        if(file_==INVALID_HANDLE_VALUE)io_error("open RAX archive");
         DWORD returned=0;
-        (void)DeviceIoControl(file_,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr);
+        if(!DeviceIoControl(file_,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr)){
+            const auto code=GetLastError();
+            std::cerr<<"rax_archive_sparse=no win32_error="<<code<<" logical_allocation_may_be_dense=yes\n";
+        }
 #else
         file_=::open(path.c_str(),O_RDWR|O_CREAT,0600);
         if(file_<0)throw std::runtime_error("open RAX archive");
@@ -161,18 +171,20 @@ public:
 #ifdef _WIN32
             LARGE_INTEGER at{};at.QuadPart=static_cast<LONGLONG>(off);
             DWORD got=0;
-            if(!SetFilePointerEx(file_,at,nullptr,FILE_BEGIN)||
-                !WriteFile(file_,p,DWORD(chunk),&got,nullptr)||!got)throw std::runtime_error("RAX archive write");
+            if(!SetFilePointerEx(file_,at,nullptr,FILE_BEGIN))io_error("RAX archive write seek",off,chunk);
+            if(!WriteFile(file_,p,DWORD(chunk),&got,nullptr))io_error("RAX archive write",off,chunk);
+            if(!got)throw std::runtime_error("RAX archive zero-byte write offset="+std::to_string(off));
 #else
             const auto got=::pwrite(file_,p,chunk,static_cast<off_t>(off));
-            if(got<=0)throw std::runtime_error("RAX archive write");
+            if(got<0)throw std::system_error(errno,std::generic_category(),"RAX archive write offset="+std::to_string(off));
+            if(!got)throw std::runtime_error("RAX archive zero-byte write");
 #endif
             off+=got;p+=got;n-=got;
         }
     }
     void flush(){
 #ifdef _WIN32
-        if(!FlushFileBuffers(file_))throw std::runtime_error("RAX archive flush");
+        if(!FlushFileBuffers(file_))io_error("RAX archive flush");
 #else
         if(::fsync(file_)!=0)throw std::runtime_error("RAX archive flush");
 #endif
@@ -416,12 +428,13 @@ class Store {
     bool profile_restored_=false;
     std::thread worker_;
     void run()noexcept{
+        const char* stage="idle";std::uint64_t index=0;std::size_t bytes=0;
         try{
             std::uint64_t dirty=0;
             auto last=std::chrono::steady_clock::now();
             auto flush=[&]{
                 if(!dirty)return;
-                archive_->flush();archive_bytes_=archive_->size();
+                stage="flush";archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
                 kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();
             };
@@ -435,6 +448,8 @@ class Store {
                     }
                     job=std::move(jobs_.front());jobs_.pop_front();
                 }
+                index=job.index;bytes=job.data.size();
+                stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
                 if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
                 else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
                 else{archive_->profile(job.data);++profile_saved_;}
@@ -444,9 +459,13 @@ class Store {
                 cv_.notify_all();
                 if(idle||dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::seconds(1))flush();
             }
+        }catch(const std::exception& e){
+            {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
+            cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes stage="<<stage
+                <<" index="<<index<<" bytes="<<bytes<<" reason="<<e.what()<<std::endl;
         }catch(...){
             {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
-            cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes\n";
+            cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes stage="<<stage<<" reason=unknown\n";
         }
     }
     bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
