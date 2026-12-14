@@ -44,14 +44,36 @@ int main(int argc,char** argv)try{
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
     bool done=false,announced=false;
     std::optional<std::string> pending;
-    unsigned resize_attempts=0;
+    policy::PoolResize resize;
+    std::uint64_t ceiling=policy::unlimited;
+    auto now_ms=[](){
+        return std::uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now().time_since_epoch()).count());
+    };
     while(!done){
-        model.with_epoch([&](const Catalog& epoch,MappedExecutor& executor){
+        // Keep the exact requested resize bound across destruction and
+        // recreation. The fresh budget is only a further restriction.
+        const auto requested_ceiling=ceiling;ceiling=policy::unlimited;
+        model.with_epoch(requested_ceiling,[&](const Catalog& epoch,MappedExecutor& executor){
             auto next=model.plan(executor.pool_bytes());
-            if(!announced){model.status("rax_api_ready",executor,next);announced=true;}
+            auto resize_to=[&](std::uint64_t target){
+                ceiling=target;
+                std::cout<<"rax_api_resize=yes old_pool_bytes="<<executor.pool_bytes()
+                    <<" target_pool_bytes="<<target<<" packed_ram_retained=yes"
+                    <<" observed_plan_bytes="<<next.pool<<std::endl;
+            };
+            if(!announced){
+                // Qualification may cause lazy backend allocations.
+                // Reconcile pressure before exposing the ready record.
+                if(auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),true)){
+                    resize_to(*target);return;
+                }
+                resize.settled();
+                model.status("rax_api_ready",executor,next);announced=true;
+            }
             for(;;){
-                // A pending command was preserved across a safe pool
-                // resize. Do not re-resize the same command.
+                // Preserve the command across safe pool replacement.
+                // A resumed command may shrink again but cannot grow.
                 const bool resumed=bool(pending);
                 std::string line;
                 if(resumed){line=std::move(*pending);pending.reset();}
@@ -62,14 +84,11 @@ int main(int argc,char** argv)try{
                     error("unknown_command");continue;
                 }
                 next=model.plan(executor.pool_bytes());
-                if(model.should_resize(executor.pool_bytes(),next)&&(!resumed||next.pool<executor.pool_bytes())){
-                    if(++resize_attempts>3)throw std::runtime_error("VRAM policy changed repeatedly during pool admission");
-                    pending=std::move(line);
-                    std::cout<<"rax_api_resize=yes old_pool_bytes="<<executor.pool_bytes()
-                        <<" target_pool_bytes="<<next.pool<<" packed_ram_retained=yes"<<std::endl;
+                if(auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),resumed)){
+                    pending=std::move(line);resize_to(*target);
                     return; // retire executor and free pool, not model/RAM
                 }
-                resize_attempts=0;
+                resize.settled();
                 if(line=="status"){
                     model.status("rax_api_status",executor,next);
                     if(free_gpu()>=next.floor)executor.idle_backfill();

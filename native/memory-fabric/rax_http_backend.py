@@ -179,5 +179,11 @@ class RaxDecoder:
                 self.proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 self._abort()
-        self.proc.stdin.close()
-        self.proc.stdout.close()
+        # Windows can report EINVAL/BrokenPipe while closing a pipe
+        # whose child has already exited. Do not mask the real error.
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass

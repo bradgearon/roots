@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -66,6 +67,62 @@ inline Plan plan(std::uint64_t free_bytes,std::uint64_t packed_bytes,std::uint64
     return {pool,available,cap,limits.floor};
 }
 inline std::uint64_t add_saturated(std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;}
+// A resize decision is a binding upper bound for the next epoch.
+// A fresh post-release VRAM sample can REDUCE it, never increase it.
+inline std::uint64_t epoch_pool(const Plan& fresh,std::uint64_t ceiling,std::uint64_t one){
+    if(!one)throw std::invalid_argument("zero expert size");
+    return std::min(fresh.pool,ceiling)/one*one;
+}
+// Whole-pool replacement is expensive and CUDA/WDDM free-memory
+// estimates can change across allocation and release. Shrink promptly,
+// allow growth only after a cooldown and sustained useful headroom.
+// Each pending command has a monotone shrink sequence; under unstable
+// pressure it reaches mapped-only rather than terminating the service.
+class PoolResize {
+    std::uint64_t hold_until_=0,stable_since_=0,stable_target_=0;
+    unsigned shrink_attempts_=0;
+    static constexpr std::uint64_t cooldown_ms_=60000,stable_ms_=5000;
+    static constexpr std::uint64_t min_growth_=256*mib,slack_=128*mib;
+    void clear_growth(){stable_since_=stable_target_=0;}
+    void hold(std::uint64_t now){
+        hold_until_=add_saturated(now,cooldown_ms_);clear_growth();
+    }
+public:
+    std::optional<std::uint64_t> decide(std::uint64_t current,const Plan& next,
+            std::uint64_t one,std::uint64_t now,bool resumed){
+        if(!one||current%one||next.pool%one)throw std::invalid_argument("unaligned resize");
+        if(next.pool<current){
+            hold(now);
+            auto target=next.pool;
+            // A cap-only reduction needs no extra margin. If free
+            // memory is the binding constraint, leave extra headroom.
+            if(next.available<next.cap)
+                target=(target>slack_?target-slack_:0)/one*one;
+            if(++shrink_attempts_>=3)target=0;
+            return target;
+        }
+        if(resumed||now<hold_until_){clear_growth();return std::nullopt;}
+        // Permit small final growth when a newly permitted entire
+        // catalog fits, but never chase minor free-memory fluctuations.
+        const bool full=next.pool==next.cap/one*one;
+        if(next.pool<=current||(!full&&next.pool-current<min_growth_)){
+            clear_growth();return std::nullopt;
+        }
+        auto target=next.pool;
+        if(next.available<next.cap)
+            target=(target>slack_?target-slack_:0)/one*one;
+        if(target<=current||(!full&&target-current<min_growth_)){
+            clear_growth();return std::nullopt;
+        }
+        if(!stable_target_){stable_target_=target;stable_since_=now;return std::nullopt;}
+        // Require continuously observed sufficient headroom. Keep the
+        // minimum target during the observation interval.
+        stable_target_=std::min(stable_target_,target);
+        if(now<stable_since_||now-stable_since_<stable_ms_)return std::nullopt;
+        target=stable_target_;hold(now);return target;
+    }
+    void settled(){shrink_attempts_=0;}
+};
 inline std::filesystem::path rule_path(){
     if(auto* v=std::getenv("ROOTS_RAX_RUNTIME_RULE"))return std::filesystem::path(v);
     return {};

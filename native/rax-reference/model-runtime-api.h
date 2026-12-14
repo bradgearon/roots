@@ -123,6 +123,7 @@ public:
     ResidentModel(const ResidentModel&)=delete;ResidentModel& operator=(const ResidentModel&)=delete;
     unsigned context_capacity()const noexcept{return capacity_;}
     unsigned vocab_size()const noexcept{return nv_;}
+    std::uint64_t expert_bytes()const noexcept{return catalog_.specs.front().expert_bytes;}
     std::uint64_t source_bytes()const noexcept{return backing_->source_bytes();}
     std::uint64_t qualification_values()const noexcept{return qualification_values_;}
     std::vector<Token> tokenize(std::string_view prompt)const{
@@ -143,13 +144,7 @@ public:
         return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.weight_bytes,
             catalog_.specs.front().expert_bytes,requested_,limits,current_pool?0:overhead_);
     }
-    bool should_resize(std::uint64_t current,const policy::Plan& next)const{
-        // Restrictive rules apply at the next safe boundary. Growth
-        // hysteresis avoids repeatedly destroying warm copies for tiny
-        // changes in a global free-memory observation.
-        return next.pool<current||(next.pool>current&&
-            (next.pool-current>=256*policy::mib||!current));
-    }
+
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
         validate(input,n);
         reset();Hook hook(epoch,&executor);Completion out;out.prompt_tokens=unsigned(input.size());
@@ -167,10 +162,13 @@ public:
     }
     // All calls stay on the owning decoder thread. The callback cannot
     // retain a pointer to a fabric allocation beyond this epoch.
-    template<class F> void with_epoch(F&& fn){
+    template<class F> void with_epoch(std::uint64_t ceiling,F&& fn){
         const auto next=plan();
-        Catalog epoch=catalog_;epoch.budget=next.pool;
-        backing_->with_pool(next.pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
+        const auto pool=policy::epoch_pool(next,ceiling,catalog_.specs.front().expert_bytes);
+        std::cout<<"rax_api_pool_admission=yes requested_ceiling_bytes="<<ceiling
+            <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
+        Catalog epoch=catalog_;epoch.budget=pool;
+        backing_->with_pool(pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
             MappedExecutor executor(epoch,context,spans,capacity);
             ++epochs_;
             if(!qualified_)qualify(epoch,executor);
