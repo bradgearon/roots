@@ -20,6 +20,10 @@
 #include "../memory-fabric/rootsmap-reader.h"
 #include "../memory-fabric/publication-gate.h"
 #include "rax-live.h"
+#include "general-memo.h"
+#include <nlohmann/json.hpp>
+#include "httplib.h"
+#include <mutex>
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -912,7 +916,7 @@ static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path,std::
 }
 struct Package{
     fs::path dir,base,weights;
-    std::string mode;
+    std::string mode,manifest_identity;
     std::unique_ptr<VerifiedMapping> verified_base;
     std::unique_ptr<VerifiedAhead> ahead;
     std::future<std::vector<ra::MatrixProgram>> prepared_archives;
@@ -951,6 +955,7 @@ struct Package{
             }
         }
         require(!(f>>magic),"package trailing data");
+        manifest_identity=digest(dir/"package.rct");
         const auto verify_start=Clock::now();
         unsigned lanes=1;
         if(!rpk2&&(startup.route=="prefetch"||startup.route=="rootsmap"))throw std::runtime_error("startup prefetch requires RPK2 block integrity");
@@ -1370,7 +1375,8 @@ struct Options{
     fs::path package,optimized_profile;
     StartupOptions startup;
     unsigned threads=20,threads_batch=24;
-    std::string prompt;
+    std::string prompt,selection="gpu@auto+elastic+workers";
+    bool serve=false;unsigned port=18083;
     unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
     bool limit_explicit=false,ctx_explicit=false;
     unsigned rax_live=0;
@@ -1389,6 +1395,10 @@ static Options options(int argc,char** argv){
         std::string a=argv[i];
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
         if(a=="--package")o.package=fs::u8path(val());
+        else if(a=="--serve")o.serve=true;
+        else if(a=="--port")o.port=number(val(),1024,65535);
+        else if(a=="--selection")o.selection=val();
+        else if(a=="--gpu-layers"){auto layers=number(val(),2,256);require(_putenv_s("ROOTS_RCT_GPU_LAYERS",std::to_string(layers).c_str())==0,"GPU placement");}
         else if(a=="--optimized-profile")o.optimized_profile=fs::u8path(val());
         else if(a=="--prompt")o.prompt=val();
         else if(a=="--tokens"){o.limit=number(val(),1,2048);o.limit_explicit=true;}
@@ -1467,13 +1477,16 @@ static Options options(int argc,char** argv){
         if(!o.ctx_explicit)o.ctx=1024;
         o.temperature=0;
     }
-    if(o.prompt.empty()&&!o.smoke)o.interactive=true;
+    require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic","RCT selection supports gpu@auto+elastic+workers");
+    if(o.serve){require(o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");o.speed=true;}
+    if(o.prompt.empty()&&!o.smoke&&!o.serve)o.interactive=true;
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
         "CUDA streaming requires a known prompt, no isolated/RAX routes or legacy loader");
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
+        <<"              [--serve --port N --selection gpu@auto+elastic+workers --gpu-layers N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
@@ -1515,6 +1528,7 @@ struct Generator{
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     std::unique_ptr<Whole> native;
     std::unique_ptr<RaxLive> rax_live;
+    std::unique_ptr<GeneralMemo> memo;
     std::unique_ptr<llama_context,decltype(&llama_free)> resident_ctx{nullptr,llama_free};
     unsigned resident_context_size=0;
     std::unique_ptr<StreamingIngress> streaming;
@@ -1522,7 +1536,7 @@ struct Generator{
     std::string last_text;
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
-    unsigned last_decoded=0;
+    unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg,bool stream=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
@@ -1732,7 +1746,8 @@ struct Generator{
         const double wall=ms(generation_start);
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
-        last_prefill_ms=prefill;last_ttft_ms=ttft_ms;
+        last_prefill_ms=prefill;last_ttft_ms=ttft_ms;last_prompt_tokens=unsigned(input.size());last_generated=generated;
+        if(memo)memo->flush();
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -1766,6 +1781,153 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     opt.speed=true;
     std::cerr<<"rax_request_admitted=yes token_parity=yes host_submissions="<<run.rax_live->launches()
         <<" admission_ms="<<ms(start)<<" scope=per_loaded_model prefill_stock=yes rct_archives_native=yes\n";
+}
+
+
+// Same retained C++ executor; HTTP is only a transport. No Python child.
+using Json=nlohmann::json;
+static void enable_general_memo(Generator& run,const Options& o){
+    if(run.memo)return;
+    auto budget=256ull*1024*1024;
+    if(const auto* v=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB"))
+        budget=roots::rax2::policy::parse_memo_mib(v);
+    if(!budget)return;
+    try{
+        // The verified RPK manifest binds every model and compressed
+        // tensor byte; bind the executable, placement and arithmetic route.
+        roots::rax2::persist::Sha h;
+        std::ostringstream key;
+        int driver=0,runtime=0;cudaDeviceProp prop{};
+        require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
+            cudaGetDeviceProperties(&prop,0)==cudaSuccess,"memo device identity");
+        key<<"RCT-MEMO-1|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
+           <<'|'<<o.rax_live<<'|'<<o.rax_backend_filter<<'|'<<run.p.mode<<'|'<<budget
+           <<'|'<<driver<<'|'<<runtime<<'|'<<run.p.startup.native_batch<<'|'<<run.p.startup.shared_batch;
+        if(auto* layers=std::getenv("ROOTS_RCT_GPU_LAYERS"))key<<'|'<<layers;
+        const auto k=key.str();h.add(k.data(),k.size());h.add(&prop.uuid,sizeof(prop.uuid));
+        std::wstring path(32768,L'\0');auto n=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));
+        require(n&&n<path.size(),"memo executable identity");path.resize(n);
+        auto size=fs::file_size(path);roots::rax2::fixture::Source binary(fs::path(path),size);h.source(binary,size);
+        fs::path dir;
+        if(auto* value=std::getenv("ROOTS_RAX_PERSIST_DIR");value&&*value)dir=fs::u8path(value);
+        else if(auto* local=std::getenv("LOCALAPPDATA");local&&*local)dir=fs::u8path(local)/"Roots"/"RaxCache";
+        run.memo=std::make_unique<GeneralMemo>(*run.native,dir,h.finish(),run.p.file_bytes,budget);
+    }catch(const std::exception& e){std::cerr<<"rct_operation_memo=no reason="<<e.what()<<"\n";}
+}
+static std::atomic<httplib::Server*> active_server{nullptr};
+static BOOL WINAPI stop_server(DWORD event){
+    if(event!=CTRL_C_EVENT&&event!=CTRL_BREAK_EVENT)return FALSE;
+    if(auto* s=active_server.load()){s->stop();return TRUE;}
+    return FALSE;
+}
+static int serve(Generator& run,Options o){
+    const auto* env=std::getenv("ROOTS_RESIDENT_API_KEY");
+    require(env&&*env,"ROOTS_RESIDENT_API_KEY is required");
+    const std::string auth="Bearer "+std::string(env);
+    std::mutex lock;bool healthy=true;
+    // Qualify the existing route before attaching memo hooks. Keep
+    // the first audited output independent of cache contents.
+    if(o.rax_live==4){
+        admit_rax(run,o,"Explain why light travels through a vacuum.");
+    }else{
+        auto warm=o;warm.limit=1;warm.temperature=0;
+        run.generate(warm,"Explain why light travels through a vacuum.",false);
+    }
+    enable_general_memo(run,o);
+    auto telemetry=[&](){
+        Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
+            {"storage_workers",run.p.startup.workers},{"elastic_pool",false},
+            {"residency_mode","fixed_rct_placement"},{"context_capacity",o.ctx},
+            {"operation_memo_lookups",0},{"operation_memo_hits",0},{"operation_memo_bytes",0},
+            {"persistent_cache","no"},{"persistent_write_failed","no"},
+            {"persistent_operation_records_saved",0},{"persistent_operation_records_restored",0},
+            {"persistent_operation_records_flushed",0},{"persistent_archive_bytes",0}};
+        if(auto* m=run.memo.get()){
+            j["operation_memo_lookups"]=m->lookups();j["operation_memo_hits"]=m->hits();
+            j["operation_memo_bytes"]=m->bytes();j["operation_memo_host_copy_bytes"]=m->copy_bytes();
+            j["operation_memo_skipped"]=m->skipped();
+            if(auto* p=m->store()){
+                j["persistent_cache"]="yes";j["persistent_write_failed"]=p->failed()?"yes":"no";
+                j["persistent_operation_records_saved"]=p->op_saved();j["persistent_operation_records_restored"]=p->op_restored();
+                j["persistent_operation_records_flushed"]=p->op_flushed();j["persistent_archive_bytes"]=p->archive_bytes();
+            }
+        }
+        return j;
+    };
+    httplib::Server server;
+    server.set_payload_max_length(65536);server.set_read_timeout(30);server.set_write_timeout(120);
+    auto reply=[](httplib::Response& res,int status,const Json& body){
+        res.status=status;res.set_content(body.dump(-1,' ',false,Json::error_handler_t::replace),"application/json");
+    };
+    server.set_pre_routing_handler([&](const httplib::Request& req,httplib::Response& res){
+        const auto host=req.get_header_value("Host");
+        if(req.has_header("Origin")||(host!="localhost:"+std::to_string(o.port)&&host!="127.0.0.1:"+std::to_string(o.port))){
+            reply(res,403,{{"error","local clients only"}});return httplib::Server::HandlerResponse::Handled;
+        }
+        const auto value=req.get_header_value("Authorization");
+        unsigned diff=unsigned(value.size()!=auth.size());
+        for(std::size_t i=0;i<auth.size();++i)diff|=unsigned(static_cast<unsigned char>(auth[i])^
+            (i<value.size()?static_cast<unsigned char>(value[i]):0));
+        if(diff){reply(res,401,{{"error","authentication required"}});return httplib::Server::HandlerResponse::Handled;}
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+    auto health=[&](const httplib::Request&,httplib::Response& res){
+        std::lock_guard<std::mutex> guard(lock);
+        auto j=telemetry();j["status"]=healthy?"ready":"failed";reply(res,healthy?200:503,j);
+    };
+    server.Get("/health",health);server.Get("/props",health);
+    server.Get("/v1/models",[&](const httplib::Request&,httplib::Response& res){
+        reply(res,200,{{"object","list"},{"data",Json::array({{{"id","roots-rct"},{"object","model"}}})}});
+    });
+    auto complete=[&](const httplib::Request& req,httplib::Response& res){
+        std::lock_guard<std::mutex> guard(lock);
+        if(!healthy){reply(res,503,{{"error","runtime unavailable"}});return;}
+        Options request=o;std::string prompt;
+        try{
+            const auto j=Json::parse(req.body);
+            if(!j.is_object()||!j.contains("prompt")||!j["prompt"].is_string())throw std::invalid_argument("string prompt required");
+            prompt=j["prompt"].get<std::string>();
+            if(prompt.empty()||prompt.find('\0')!=std::string::npos)throw std::invalid_argument("invalid prompt");
+            if(j.value("stream",false))throw std::invalid_argument("streaming HTTP not implemented");
+            const auto count=j.contains("n_predict")?j["n_predict"]:j.value("max_tokens",Json(32));
+            if(!count.is_number_integer()||count.get<std::int64_t>()<1||count.get<std::int64_t>()>2048)throw std::invalid_argument("invalid token limit");
+            request.limit=count.get<unsigned>();
+            if(j.value("temperature",0.0)!=0)throw std::invalid_argument("temperature fixed at zero");
+            const auto mode=j.value("prompt_mode",std::string("raw"));
+            if(mode!="raw"&&mode!="chat"&&mode!="formatted")throw std::invalid_argument("invalid prompt_mode");
+            request.chat=mode=="chat";request.temperature=0;
+            if(prompt_tokens(run.model.get(),prompt,request.chat).size()+request.limit>request.ctx)throw std::invalid_argument("context limit");
+        }catch(const std::exception& e){reply(res,400,{{"error",e.what()}});return;}
+        try{
+            // Never silently continue when the fixed RCT placement
+            // violates the owner floor. Elastic expert paging is a
+            // distinct backend capability, not implied by this alias.
+            if(free_gpu()<roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path()).floor){
+                reply(res,503,{{"error","GPU residency headroom unavailable"}});return;
+            }
+            const auto before=run.memo?run.memo->lookups():0,hit=run.memo?run.memo->hits():0;
+            run.generate(request,prompt,false);
+            auto metrics=telemetry();metrics["operation_memo_lookups"]=(run.memo?run.memo->lookups():0)-before;
+            metrics["operation_memo_hits"]=(run.memo?run.memo->hits():0)-hit;
+            metrics["tokens_per_second"]=run.last_tps;metrics["prefill_ms"]=run.last_prefill_ms;
+            metrics["decode_ms"]=run.last_tps>0?run.last_decoded*1000/run.last_tps:0;
+            metrics["decoded_tokens"]=run.last_decoded;
+            Json result={{"content",run.last_text},{"tokens_evaluated",run.last_prompt_tokens},
+                {"tokens_predicted",run.last_generated},{"stop",run.last_eog},{"telemetry",metrics}};
+            if(req.path=="/v1/completions")result={{"object","text_completion"},{"model","roots-rct"},
+                {"choices",Json::array({{{"index",0},{"text",run.last_text},{"finish_reason",run.last_eog?"stop":"length"}}})},
+                {"usage",{{"prompt_tokens",run.last_prompt_tokens},{"completion_tokens",run.last_generated},
+                    {"total_tokens",run.last_prompt_tokens+run.last_generated}}},{"telemetry",metrics}};
+            reply(res,200,result);
+        }catch(const std::exception& e){healthy=false;reply(res,503,{{"error",e.what()}});}
+    };
+    server.Post("/completion",complete);server.Post("/v1/completions",complete);
+    require(server.bind_to_port("127.0.0.1",int(o.port)),"native RCT HTTP bind failed");
+    active_server=&server;SetConsoleCtrlHandler(stop_server,TRUE);
+    std::cerr<<"roots_rct_http_ready=yes port="<<o.port<<" backend=rct native_cpp=yes selection="<<o.selection<<"\n";
+    const bool success=server.listen_after_bind();
+    active_server=nullptr;SetConsoleCtrlHandler(stop_server,FALSE);
+    return success?0:1;
 }
 
 static std::string normalized_answer(std::string s){
@@ -1886,6 +2048,7 @@ int main(int argc,char** argv)try{
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
+    if(o.serve)return runnable::serve(run,o);
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
         // Warmup retains the native audit. Every timed request clears its KV
@@ -1954,7 +2117,7 @@ int main(int argc,char** argv)try{
         std::string prompt;
         while(std::cerr<<"> "&&std::getline(std::cin,prompt)){
             if(prompt=="/quit")break;
-            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);run.generate(o,prompt);}
+            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);run.generate(o,prompt);if(!run.memo)runnable::enable_general_memo(run,o);}
         }
     }else{runnable::admit_rax(run,o,o.prompt);run.generate(o,o.prompt);}
     if(!o.speed_test&&run.rax_live)run.rax_live->report_backend();

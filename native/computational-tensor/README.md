@@ -1127,3 +1127,9 @@ prefill regression vs private batch16, >=160 decode TPS and >=95%
 of all controls. Retain GPU contention screen and exact token and
 functional parity. RSP9 extends RSP8 with the shared flag. No model
 reencoding, RAX merge, or pre-residency transformer execution.
+
+### Native RCT HTTP and exact operation cache (initial integration)
+
+roots-rct --package DIR --serve --port 18083 --selection gpu@auto+elastic+workers --gpu-layers N --ctx 1024 [qualified storage flags]
+
+Set ROOTS_RESIDENT_API_KEY locally. The server exposes authenticated loopback /health, /props, /completion and /v1/completions. No Python process. The existing RCT package loader and RootsMap startup flags remain authoritative. The selection alias currently preserves fixed RCT placement and checks the owner floor before requests; it does not yet implement MoE-style elastic expert paging or enforce a finite pool cap. Health reports this explicitly. RCT exact operation memoization defaults to 256 MiB, can be overridden with ROOTS_RAX_OPERATION_MEMO_MIB (0 disables). It uses the shared indexed archive in ROOTS_RAX_PERSIST_DIR or LOCALAPPDATA/Roots/RaxCache. Only audited single-vector omitted RCT matmuls are eligible; exact activation bytes, immutable package identity and tensor geometry are verified. Initial host-staged lookup introduces ordered synchronization and is not the optimized GPU memo path. Benchmark qualification modes remain unchanged. KV persistence, ordinary dense GGML nodes, GPU conditional memo kernels, and dynamic placement integration are subsequent work. Graceful Ctrl+C exits the native listener and drains the archive. No Python launcher required.
