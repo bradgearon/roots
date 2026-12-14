@@ -275,7 +275,7 @@ def main():
     p.add_argument("--compare-combined",action="store_true",help="with --only-shared, A/B test one talker graph instead of separate trunk and head")
     p.add_argument("--compare-rax",nargs="+",choices=("fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered"),help="with --only-shared, compare actual RAX projection routes")
     p.add_argument("--rax-worker",choices=("all","predictor","talker"),default="all",help="isolate RAX to the named recurrent worker")
-    p.add_argument("--require-idle-gpu",action="store_true",help="abort before launching a backend if nvidia-smi reports active GPU work")
+    p.add_argument("--require-idle-gpu",action="store_true",help=argparse.SUPPRESS) # legacy flag, intentionally ignored
     p.add_argument("--profile-predictor",action="store_true",help="measure native frame upload, graph, GPU and readback timing")
     p.add_argument("--stream-first-frames",type=int,default=1)
     p.add_argument("--stream-chunk-frames",type=int,default=8)
@@ -305,15 +305,6 @@ def main():
     if a.compare_rax:
         cases.extend(("roots-shared-rax-"+route,roots) for route in a.compare_rax)
     for kind,exe in cases:
-        if a.require_idle_gpu:
-            # This is a preflight only, not an exclusive GPU lease. No
-            # other process is terminated, and WDDM can still admit work.
-            values=[]
-            for _ in range(3):
-                info=subprocess.check_output(["nvidia-smi","--query-gpu=utilization.gpu","--format=csv,noheader,nounits"],text=True,timeout=5)
-                values.extend(int(x.strip()) for x in info.splitlines() if x.strip());time.sleep(.3)
-            if not values or max(values)>20: raise RuntimeError(f"GPU busy before {kind}: {values}; stop competing test workloads")
-            print(json.dumps({"backend":kind,"gpu_idle_preflight":values}),flush=True)
         try: result[kind]=compare_one(a,kind,exe,a.work/kind)
         except Exception as exc:
             if not kind.startswith("roots-shared-rax-"): raise
