@@ -138,7 +138,58 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   string(PREPEND rct_general_text "#include <cstdlib>\n")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${rct_general_text}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" COPYONLY)
-  add_executable(rct-whole-probe "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" ../computational-tensor/bridge-gpu.cu)
+  # Only the standalone encoder uses the new GPU assignment/verification
+  # adapters. The runtime's generated shared source retains its old CPU
+  # reference and has no dependency on the optional encoder CUDA kernels.
+  set(encoder_dir "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${encoder_dir}/refine-bench.cpp" "${encoder_dir}/spark-probe.cpp" "${rct_general_source}")
+  file(READ "${encoder_dir}/refine-bench.cpp" encoder_refine)
+  set(old [=[static std::vector<Packed> compress(]=])
+  set(new [=[#include "encoder-assignment.h"
+static std::vector<Packed> compress(]=])
+  string(FIND "${encoder_refine}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT encoder assignment declaration anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_refine "${encoder_refine}")
+  set(old [=[    std::vector<U8> ids(w.size()/4);
+    for(std::size_t b=0;b<blocks;++b){]=])
+  set(new [=[    std::vector<U8> ids(w.size()/4);
+    if(!rct_gpu_assign(w,dict,scales,ids))for(std::size_t b=0;b<blocks;++b){]=])
+  string(FIND "${encoder_refine}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT encoder assignment loop anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_refine "${encoder_refine}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-refine.cpp.tmp" "${encoder_refine}")
+  configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-refine.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-refine.cpp" COPYONLY)
+  file(READ "${encoder_dir}/spark-probe.cpp" encoder_spark)
+  string(REPLACE [=[#include "refine-bench.cpp"]=] [=[#include "rct-encoder-refine.cpp"]=] encoder_spark "${encoder_spark}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-spark.cpp.tmp" "${encoder_spark}")
+  configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-spark.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-spark.cpp" COPYONLY)
+  set(encoder_text "${rct_general_text}")
+  string(REPLACE [=[#include "spark-probe.cpp"]=] [=[#include "rct-encoder-spark.cpp"]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[static void encode(const char* model,]=] [=[#include "encoder-verify.h"
+static void encode(const char* model,]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[calibrated_error(q,w,val)]=] [=[rct_encode_verify::score(q,w,val)]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[calibrated_error(trial.p,w,val)]=] [=[rct_encode_verify::score(trial.p,w,val)]=] encoder_text "${encoder_text}")
+  set(old [=[        auto y=execute_float(q,x.data());std::vector<double> xd(x.begin(),x.end());]=])
+  set(new [=[        if(rct_encode_verify::enabled())rct_encode_verify::verify(q,x);
+        else {
+        auto y=execute_float(q,x.data());std::vector<double> xd(x.begin(),x.end());]=])
+  string(FIND "${encoder_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT GPU parity anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_text "${encoder_text}")
+  string(REPLACE [=[        require(std::sqrt(err/std::max(norm,1e-30))<1e-10,"whole packed parity");]=]
+    [=[        require(std::sqrt(err/std::max(norm,1e-30))<1e-10,"whole packed parity");
+        }]=] encoder_text "${encoder_text}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp.tmp" "${encoder_text}")
+  configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp" COPYONLY)
+  add_executable(rct-whole-probe "${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp" ../computational-tensor/bridge-gpu.cu ../computational-tensor/encoder-cuda.cu)
+  set_source_files_properties(../computational-tensor/encoder-cuda.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
   target_include_directories(rct-whole-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor")
   target_compile_features(rct-whole-probe PRIVATE cxx_std_17)
   set_target_properties(rct-whole-probe PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
