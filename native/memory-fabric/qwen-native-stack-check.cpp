@@ -210,6 +210,12 @@ int main(int argc,char** argv){
             <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
         diag<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
             <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+        // All model loads may overlap; the controller releases graph warmup
+        // only after every resident model has completed ingress.
+        if(serve&&std::getenv("ROOTS_AUDIO_DEFER_WARMUP")){
+            std::cout.write("RQL1",4).flush();
+            char go=0;require(bool(std::cin.get(go))&&go=='G',"audio warmup gate");
+        }
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
         t::cuda_executor::prepared_graph prepared;
         for(unsigned i=0;i<repeat;++i){
