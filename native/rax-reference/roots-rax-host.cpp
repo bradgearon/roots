@@ -32,7 +32,8 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
-    need(argc==7,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST@auto+workers");
+    const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
+    need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST@auto+workers [--verify-completion COUNT raw|chat|formatted PROMPT]");
     const auto layers=arg_uint(argv[2],1,256),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
@@ -42,6 +43,31 @@ int main(int argc,char** argv)try{
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     auto mp=llama_model_default_params();mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
+    if(verify){
+        const auto n=arg_uint(argv[8],1,64);
+        auto input=model.tokenize_mode(argv[10],argv[9]);
+        auto result=model.verify_completion(input,n);
+        // Local diagnostic only. Hex preserves arbitrary UTF-8 and
+        // control bytes without terminal escape injection.
+        std::cout<<"rax_verify_reference prompt_mode="<<argv[9]<<" expected_positions="<<result.expected_positions
+            <<" expected_logits="<<result.expected_logits<<std::endl;
+        reply(result.reference);
+        for(std::size_t i=0;i<result.passes.size();++i){
+            const auto& p=result.passes[i];
+            std::cout<<"rax_verify_pass run="<<i+1<<" exact="<<(p.exact?"yes":"no")
+                <<" same_tokens="<<(p.same_tokens?"yes":"no")<<" compared_positions="<<p.compared_positions
+                <<" exact_logits="<<p.exact_logits<<" compared_logits="<<p.compared_logits
+                <<" first_difference=";
+            if(p.first_difference==std::numeric_limits<std::size_t>::max())std::cout<<"none";
+            else std::cout<<p.first_difference;
+            std::cout<<std::endl;
+            reply(p.completion);
+        }
+        std::cout<<"rax_verify_completion="<<(result.exact?"exact":"not_qualified")
+            <<" independent_stock_cuda_projection=yes repeat_reset=yes"
+            <<" full_stock_model_at_candidate_placement=no production_enabled=no"<<std::endl;
+        return result.exact?0:2;
+    }
     bool done=false,announced=false;
     std::optional<std::string> pending;
     policy::PoolResize resize;
@@ -80,7 +106,8 @@ int main(int argc,char** argv)try{
                 else if(!std::getline(std::cin,line)){done=true;return;}
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
-                if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")){
+                if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
+                    !line.starts_with("chat ")&&!line.starts_with("formatted ")){
                     error("unknown_command");continue;
                 }
                 next=model.plan(executor.pool_bytes());
@@ -99,10 +126,10 @@ int main(int argc,char** argv)try{
                     std::istringstream in(line);std::string op;unsigned n=0;
                     if(!(in>>op>>n)||!n||n>1024)throw RequestError("prediction count");
                     std::vector<Token> tokens;
-                    if(op=="complete"){
+                    if(op=="complete"||op=="chat"||op=="formatted"){
                         std::string h,extra;
                         if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
-                        tokens=model.tokenize(unhex(h));
+                        tokens=model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                     }else{
                         long long t=0;
                         while(in>>t){
@@ -113,7 +140,8 @@ int main(int argc,char** argv)try{
                         if(!in.eof())throw RequestError("invalid token");
                     }
                     reply(model.complete(epoch,executor,tokens,n));
-                }catch(const RequestError&){error("invalid_request");}
+                }catch(const ChatTemplateError&){error("chat_template_unsupported");}
+                catch(const RequestError&){error("invalid_request");}
                 // Device/graph/ownership errors terminate the child. No
                 // continued decode with unqualified or unbacked weights.
             }

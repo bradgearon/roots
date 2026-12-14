@@ -1128,3 +1128,46 @@ pool retirement and release boundaries. CUDA retirement errors
 are printed before the existing fail-closed abort. These diagnostics
 do not claim to repair an unidentified native crash. No changes
 to CUDA kernels, numerical admission, or the resize policy.
+
+
+### RAX 4.3.3 — prompt formatting and full continuation qualification
+
+The raw text completion for "Explain how gravity works." returned
+repetitive fragments despite successful short startup qualification.
+The existing native API was intentionally a raw greedy completion
+interface and did not apply an instruction template. This does not
+establish the cause of the repetition: a local merge, model/tokenizer,
+placement, KV/reset, or longer sequence regression remains possible.
+
+POST /completion supports prompt_mode raw (default, unchanged),
+chat (one user turn with an assistant-generation marker through
+llama_chat_apply_template using the model's embedded template), and
+formatted (already serialized prompt, parse special tokens). Chat
+requires the embedded template to be recognized by the pinned
+llama.cpp built-in renderer; this is not a full Jinja implementation.
+Return a specific error instead of inventing a format for an unknown
+template. Formatted tokenization adds a required BOS only if absent
+and does not append an automatic EOS. Explicit token IDs remain
+unformatted. /props advertises built-in template support. Greedy
+sampling is unchanged; no penalty hides repetition.
+
+For an independent local diagnostic, stop the existing model service
+and use the same host executable:
+
+    roots-rax-host model.gguf 24 512 20 24 "16-29@auto+workers" --verify-completion 64 raw "Explain how gravity works."
+
+This runs the real shared generation function with a stock CUDA
+projection oracle using one temporary original packed tensor (no
+resident GPU pool), then twice with the mapped worker route and
+reset contexts. Compare bitwise logits only while the actual fed
+token prefixes match. Require identical generated tokens, stop
+state, decoded content and all expected logits. Report first differing
+input position, compared logit count, and the local hex result bodies.
+Bound the diagnostic to 64 predictions and 128 total positions; it
+can transfer many GB for the independent reference. Change raw to
+chat to test the built-in chat format if supported. Every reset
+checks that the sequence has no remaining positions. No change to
+quantization, CUDA arithmetic, or runtime admission. A passing
+comparison rules out differences in the tested replaced projection
+path, not a shared loader/tokenizer/model issue. It does not prove
+semantic answer quality or the correctness of an unknown local merge.
