@@ -1171,3 +1171,29 @@ quantization, CUDA arithmetic, or runtime admission. A passing
 comparison rules out differences in the tested replaced projection
 path, not a shared loader/tokenizer/model issue. It does not prove
 semantic answer quality or the correctness of an unknown local merge.
+
+
+### RAX 4.3.4 — shared embedded Jinja chat rendering
+
+The pinned public llama_chat_apply_template helper rejected the
+Gemma 4 embedded template. Use the existing RCT native-chat-template
+renderer instead, through a small C++17 CPU adapter linked to the
+same pinned Jinja sources. No hard-coded Gemma turn delimiters,
+external tokenizer, model download or Python Transformers dependency.
+The model's own template receives a single user message, an
+assistant-generation request, an empty tool catalog and the
+existing renderer's nonthinking options. Special tokens are parsed
+by the native vocabulary. The raw, already-formatted and explicit
+token-ID modes are unchanged.
+
+At startup, rax_chat_template_probe reports whether a short public
+sample rendered/tokenized successfully, with a bounded diagnostic on
+failure. Status exposes chat_template_backend=pinned_jinja and the
+cached sample result. Request-specific render errors do not echo
+user text or silently fall back to raw completion. This uses the
+actual pinned Jinja implementation, which may still reject some
+templates or Jinja features. A successful render does not establish
+generation quality. The existing --verify-completion diagnostic is
+retained for full continuation parity. No changes to CUDA kernels,
+model placement, worker backing, or residency. The RAX host build
+may compile the shared CPU Jinja library for the first time.

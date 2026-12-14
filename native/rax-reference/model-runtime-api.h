@@ -1,5 +1,6 @@
 #pragma once
 #include "live-moe-runtime.h"
+#include "rax-chat-template.h"
 #include <optional>
 #include <sstream>
 #include <iomanip>
@@ -47,7 +48,7 @@ class ResidentModel {
     const policy::Limits limits_;
     const std::filesystem::path rule_;
     std::uint64_t epochs_=0,completed_=0,qualification_values_=0;
-    bool qualified_=false;
+    bool qualified_=false,chat_template_ok_=false;
     static constexpr std::uint64_t overhead_=64*policy::mib;
     std::vector<Qualification> teachers_;
     static unsigned top_finite(const float* logits,unsigned nv){
@@ -77,6 +78,26 @@ class ResidentModel {
             n=llama_token_to_piece(vocab_,token,bytes.data(),int(bytes.size()),0,false);}
         need(n>=0&&std::size_t(n)<=bytes.size(),"token piece");
         return std::string(bytes.data(),std::size_t(n));
+    }
+    void probe_chat_template(){
+        // Run once, before the API exposes status. Do not repeatedly
+        // parse a Jinja program on every idle status poll. This sample
+        // is not request content, so bounded error details are useful.
+        try{
+            const auto rendered=roots::rax2::chat::render(loaded_.model.get(),"Hello.");
+            const auto ids=tokenize_formatted(rendered);
+            chat_template_ok_=!ids.empty();
+            std::cout<<"rax_chat_template_probe="<<(chat_template_ok_?"yes":"no")
+                <<" renderer=pinned_jinja rendered_bytes="<<rendered.size()
+                <<" prompt_tokens="<<ids.size()<<" thinking=no"<<std::endl;
+        }catch(const std::exception& ex){
+            chat_template_ok_=false;
+            std::string detail=ex.what();
+            if(detail.size()>512)detail.resize(512);
+            // A malformed template may contain control characters.
+            for(char& c:detail)if(static_cast<unsigned char>(c)<32||c==127)c=' ';
+            std::cerr<<"rax_chat_template_probe=no renderer=pinned_jinja detail="<<detail<<std::endl;
+        }
     }
     void build_reference(){
         backing_->with_pool(0,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes){
@@ -135,6 +156,7 @@ public:
             <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
             <<" context_capacity="<<capacity_<<" load_ms="<<elapsed(start)
             <<" packed_format=Q4_K"<<std::endl;
+        probe_chat_template();
         backing_=std::make_unique<WorkerBacking>(catalog_,source_,path);
         build_reference();
     }
@@ -170,29 +192,19 @@ public:
         if(tokens.size()>capacity_)throw RequestError("formatted prompt exceeds context");
         return tokens;
     }
-    bool chat_template_supported()const{
-        const char* tmpl=llama_model_chat_template(loaded_.model.get(),nullptr);
-        if(!tmpl||!*tmpl)return false;
-        const llama_chat_message msg{"user","Hello."};
-        // This is the pinned llama.cpp built-in template recognizer,
-        // not arbitrary Jinja execution or a general template renderer.
-        const auto n=llama_chat_apply_template(tmpl,&msg,1,true,nullptr,0);
-        return n>0&&n<=65536;
-    }
+    bool chat_template_supported()const noexcept{return chat_template_ok_;}
     std::vector<Token> tokenize_chat(std::string_view prompt)const{
         if(prompt.empty()||prompt.size()>65536||prompt.find('\0')!=std::string_view::npos)
             throw RequestError("chat prompt extent");
-        const char* tmpl=llama_model_chat_template(loaded_.model.get(),nullptr);
-        if(!tmpl||!*tmpl)throw ChatTemplateError("model has no embedded chat template");
-        std::string user(prompt);
-        const llama_chat_message msg{"user",user.c_str()};
-        const auto n=llama_chat_apply_template(tmpl,&msg,1,true,nullptr,0);
-        if(n<=0)throw ChatTemplateError("embedded chat template unsupported by pinned llama.cpp");
-        if(n>65536)throw RequestError("rendered chat exceeds extent");
-        std::vector<char> formatted(std::size_t(n)+1);
-        const auto actual=llama_chat_apply_template(tmpl,&msg,1,true,formatted.data(),int(formatted.size()));
-        need(actual==n,"chat template changed between sizing and render");
-        return tokenize_formatted(std::string_view(formatted.data(),std::size_t(actual)));
+        std::string rendered;
+        try{
+            rendered=roots::rax2::chat::render(loaded_.model.get(),std::string(prompt));
+        }catch(const std::exception&){
+            // Do not echo template exception text for submitted user
+            // messages. Never fall back to raw text or guessed markers.
+            throw ChatTemplateError("embedded chat template render failed");
+        }
+        return tokenize_formatted(rendered);
     }
     std::vector<Token> tokenize_mode(std::string_view prompt,std::string_view mode)const{
         if(mode=="raw")return tokenize(prompt);
@@ -330,7 +342,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=llama_builtin"
+            <<" chat_template_backend=pinned_jinja"
             <<" production_enabled=no"<<std::endl;
     }
 };

@@ -75,7 +75,7 @@ for line in sys.stdin:
                 self.assertEqual(result["content"], "ok")
             result = decoder.complete({"prompt": [5], "n_predict": 2})
             self.assertEqual(result["telemetry"]["prompt_mode"], "token_ids")
-            with self.assertRaisesRegex(ValueError, "embedded chat template unsupported"):
+            with self.assertRaisesRegex(ValueError, "embedded chat template unavailable or render failed"):
                 decoder.complete({"prompt": "y", "prompt_mode": "chat", "n_predict": 2})
             with self.assertRaises(ValueError):
                 decoder.complete({"prompt": [5], "prompt_mode": "chat", "n_predict": 2})
