@@ -659,7 +659,7 @@ def main():
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
     a=p.parse_args()
     if not a.serve and a.output is None: p.error("--output required outside server mode")
-    if not 1<=a.port<=65535 or not 1<=a.stream_chunk_frames<=a.frames: p.error("port or stream chunk bounds")
+    if not 1<=a.port<=65535 or ((a.serve or a.stream_test) and not 1<=a.stream_chunk_frames<=a.frames): p.error("port or stream chunk bounds")
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
