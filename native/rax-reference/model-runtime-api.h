@@ -15,7 +15,9 @@ struct Completion {
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0;
     double prefill_ms=0,decode_ms=0;
-    bool stopped=false;
+    bool stopped=false,cache_telemetry=false;
+    std::uint64_t expert_slots=0,expert_gpu_slots=0,expert_upload_bytes=0,expert_evictions=0,expert_pool_bytes=0,expert_populated_bytes=0;
+    double backfill_ms=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -249,9 +251,30 @@ private:
         out.decode_ms=elapsed(start);
         return out;
     }
+    Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
+                               const Observer& observe={}){
+        validate(input,n);
+        const auto slots=executor.selected_slots(),hits=executor.gpu_slots();
+        const auto uploads=executor.upload_bytes(),evictions=executor.evictions();
+        executor.begin_request();
+        auto out=generate(epoch,executor,input,n,observe);
+        const auto boundary=Clock::now();
+        executor.finish_request();
+        out.backfill_ms=elapsed(boundary);
+        out.cache_telemetry=true;
+        out.expert_slots=executor.selected_slots()-slots;
+        out.expert_gpu_slots=executor.gpu_slots()-hits;
+        out.expert_upload_bytes=executor.upload_bytes()-uploads;
+        out.expert_evictions=executor.evictions()-evictions;
+        out.expert_pool_bytes=executor.pool_bytes();
+        out.expert_populated_bytes=executor.populated_bytes();
+        need(out.expert_slots==std::uint64_t(out.prompt_tokens+out.decoded_tokens)*epoch.specs.size()*8&&
+            out.expert_gpu_slots<=out.expert_slots,"request expert accounting");
+        return out;
+    }
 public:
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
-        auto out=generate(epoch,executor,input,n);
+        auto out=generate_mapped(epoch,executor,input,n);
         ++completed_;
         return out;
     }
@@ -282,7 +305,7 @@ public:
                 auto difference=[&](std::size_t pos){
                     pass.first_difference=std::min(pass.first_difference,pos);
                 };
-                pass.completion=generate(epoch,executor,input,n,[&](Token token,const float* logits){
+                pass.completion=generate_mapped(epoch,executor,input,n,[&](Token token,const float* logits){
                     if(position>=ref.inputs.size()||ref.inputs[position]!=token){
                         prefix=false;difference(position);
                     }
@@ -339,6 +362,9 @@ public:
             <<" trial_source_bytes=0 gpu_free_bytes="<<free<<" floor_bytes="<<next.floor
             <<" effective_cap_bytes="<<next.cap<<" requests="<<completed_<<" pool_epochs="<<epochs_
             <<" selected_slots="<<executor.selected_slots()<<" gpu_slots="<<executor.gpu_slots()
+            <<" gpu_evictions="<<executor.evictions()<<" uploaded_weight_bytes="<<executor.upload_bytes()
+            <<" adaptive_backfill="<<(executor.adaptive_backfill()?"yes":"no")
+            <<" rebalance_batches="<<executor.rebalance_batches()
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")

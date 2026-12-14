@@ -1,0 +1,59 @@
+#include "adaptive-backfill.h"
+#include <iostream>
+using namespace roots::rax2::backfill;
+static void need(bool ok){if(!ok)throw std::runtime_error("adaptive backfill regression");}
+int main()try{
+    need(update_heat(10,3)==8);
+    need(update_heat(UINT64_MAX,UINT64_MAX)==UINT64_MAX);
+    auto pairs=choose({8,1,10,7},{1,1,0,0},2,2);
+    need(pairs.size()==1&&pairs[0].incoming==2&&pairs[0].outgoing==1);
+    need(choose({4,5},{1,0}).empty());
+    need(choose({0,0},{1,0}).empty());
+    need(choose({0,9,9},{1,0,0},1)[0].incoming==1);
+    need(choose({1,2},{1,1}).empty());
+    need(choose({1,2},{0,0}).empty());
+    std::uint64_t cases=0,moves=0;
+    // Enumerate every four-expert heat vector (0..4), every residency
+    // mask, and several limits. Validate order, gain, uniqueness and
+    // physical-slot conservation under the demote-then-promote rule.
+    for(unsigned n=0;n<625;++n){
+        std::vector<std::uint64_t> heat(4);unsigned code=n;
+        for(auto& h:heat){h=code%5;code/=5;}
+        for(unsigned mask=0;mask<16;++mask)for(unsigned limit=0;limit<=4;++limit){
+            std::vector<unsigned char> resident(4);
+            for(unsigned e=0;e<4;++e)resident[e]=(mask>>e)&1;
+            Slots ledger(4,std::count(resident.begin(),resident.end(),1));
+            for(unsigned e=0;e<4;++e)if(resident[e])ledger.claim(e);
+            ledger.check(resident);const auto original=resident;
+            const auto count=ledger.size();auto swaps=choose(heat,resident,limit);
+            need(swaps.size()<=limit);
+            std::vector<unsigned char> seen(4);
+            for(auto p:swaps){
+                need(original[p.outgoing]&&!original[p.incoming]&&!seen[p.outgoing]&&!seen[p.incoming]);
+                need(heat[p.incoming]>=heat[p.outgoing]&&heat[p.incoming]-heat[p.outgoing]>=2);
+                seen[p.outgoing]=seen[p.incoming]=1;
+                resident[p.outgoing]=0; // published mapped fallback
+                ledger.release(p.outgoing);
+            }
+            ledger.check(resident);
+            for(auto p:swaps){ledger.claim(p.incoming);resident[p.incoming]=1;++moves;}
+            ledger.check(resident);need(ledger.size()==count);
+            ++cases;
+        }
+    }
+    // Multiple replacements of the same physical pool slots.
+    Slots ledger(16,3);std::vector<unsigned char> resident(16);
+    for(unsigned e=0;e<3;++e){ledger.claim(e);resident[e]=1;}
+    for(unsigned round=0;round<10000;++round){
+        std::vector<std::uint64_t> heat(16);
+        for(unsigned e=0;e<16;++e)heat[e]=(e*31+round*17)%101;
+        auto swaps=choose(heat,resident,2);
+        for(auto p:swaps){resident[p.outgoing]=0;ledger.release(p.outgoing);}
+        ledger.check(resident);
+        for(auto p:swaps){ledger.claim(p.incoming);resident[p.incoming]=1;++moves;}
+        ledger.check(resident);need(ledger.size()==3);
+        ++cases;
+    }
+    std::cout<<"rax_adaptive_backfill_validated=yes cases="<<cases<<" replacements="<<moves<<" slot_conservation=yes\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

@@ -1197,3 +1197,46 @@ generation quality. The existing --verify-completion diagnostic is
 retained for full continuation parity. No changes to CUDA kernels,
 model placement, worker backing, or residency. The RAX host build
 may compile the shared CPU Jinja library for the first time.
+
+
+### RAX 4.4 — demand-adaptive retained expert backfill
+
+The resident API's embedded Jinja renderer produced coherent, repeated
+greedy answers. The reported warm request reached 29.3786 tokens/s
+vs 26.552 on the first request, with lower prefill time. Cache benefit
+cannot be isolated from those timings alone.
+
+The normal +workers policy remains append-only. Opt in to +adaptive
+to allow the shared model API to replace cold resident experts once
+the pool is full:
+
+    Start-RaxModelApi.ps1 -Model model.gguf -Selection "16-29@auto+adaptive" -GpuLayers 24
+
+Adaptive mode uses the existing workers, immutable packed RAM slabs,
+two async transfer queues, and auto budget. Each completed request
+updates decaying demand counts (previous heat / 2 + current request
+observations). At a retired request or later idle boundary, rank
+missing experts against cold residents; replace at most 32, requiring
+at least two counts of estimated benefit. Do not use future IDs.
+If either transfer queue's previous batch has not retired, defer.
+First publish the victim entries' RAM aliases in the inactive device
+table and retire that metadata upload. ONLY THEN release/reuse the
+victims' physical slots. The ordinary two-queue promotion and ready
+event publish the replacements asynchronously. No kernel can read
+an overwritten slot through an old published address table. The
+small demotion metadata copy waits only between requests. No
+replacement inside a token or request, no additional VRAM pool,
+no source-file reload. The slot ledger validates ownership and
+conservation; promotion byte counts remain cumulative after eviction.
+The new policy is experimental and opt-in; CPU ranking/ledger tests
+do not validate actual GPU retirement or a throughput benefit.
+
+Both +workers and +adaptive now return per-request expert_slots,
+expert_gpu_slots, expert_mapped_slots, expert_gpu_hit_rate,
+expert_upload_bytes (submitted, not physical PCIe traffic),
+expert_evictions, expert_pool_bytes, expert_populated_bytes (published
+at reply), and backfill_ms. The submitted byte count may include
+boundary admissions for the next request; it excludes submissions
+during idle polls. /props includes cumulative epoch counters.
+The stock continuation diagnostic exercises the same request lifecycle
+in each mapped pass. No CUDA code or packed arithmetic changes.

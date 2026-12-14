@@ -28,12 +28,17 @@ void reply(const Completion& c){
         <<" stopped="<<(c.stopped?"yes":"no")<<" tokens=";
     if(c.tokens.empty())std::cout<<"-";
     for(std::size_t i=0;i<c.tokens.size();++i){if(i)std::cout<<',';std::cout<<c.tokens[i];}
+    if(c.cache_telemetry)std::cout<<" expert_slots="<<c.expert_slots<<" expert_gpu_slots="<<c.expert_gpu_slots
+        <<" expert_mapped_slots="<<c.expert_slots-c.expert_gpu_slots
+        <<" expert_upload_bytes="<<c.expert_upload_bytes<<" expert_evictions="<<c.expert_evictions
+        <<" expert_pool_bytes="<<c.expert_pool_bytes<<" expert_populated_bytes="<<c.expert_populated_bytes
+        <<" backfill_ms="<<c.backfill_ms;
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
 }
 }
 int main(int argc,char** argv)try{
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
-    need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST@auto+workers [--verify-completion COUNT raw|chat|formatted PROMPT]");
+    need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST@auto+workers|+adaptive [--verify-completion COUNT raw|chat|formatted PROMPT]");
     const auto layers=arg_uint(argv[2],1,256),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);

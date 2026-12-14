@@ -84,6 +84,30 @@ for line in sys.stdin:
         finally:
             decoder.close()
 
+    def test_request_residency_telemetry(self):
+        cache = (" expert_slots=64 expert_gpu_slots=48 expert_mapped_slots=16"
+                 " expert_upload_bytes=2230272 expert_evictions=1"
+                 " expert_pool_bytes=4460544 expert_populated_bytes=2230272"
+                 " backfill_ms=0.25")
+        code = f"""
+import sys
+print({READY!r})
+for line in sys.stdin:
+    if line.startswith("complete "):
+        print({(RESULT + cache)!r})
+    else:
+        break
+"""
+        decoder = self.decoder(code)
+        try:
+            telemetry = decoder.complete({"prompt": "x", "n_predict": 2})["telemetry"]
+            self.assertEqual(telemetry["expert_slots"], 64)
+            self.assertEqual(telemetry["expert_gpu_hit_rate"], 0.75)
+            self.assertEqual(telemetry["expert_evictions"], 1)
+            self.assertEqual(telemetry["backfill_ms"], 0.25)
+        finally:
+            decoder.close()
+
     def test_startup_exit(self):
         with self.assertRaisesRegex(RuntimeError, r"exit_code=7 exit_hex=0x00000007"):
             self.decoder("raise SystemExit(7)")

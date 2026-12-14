@@ -5,6 +5,7 @@
 #include "live-runtime-common.h"
 #include "fixture-source.h"
 #include "residency-policy.h"
+#include "adaptive-backfill.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include <thread>
@@ -43,7 +44,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
-    bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false;
+    bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false;
     unsigned reference_layers=0;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
@@ -63,7 +64,8 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
 }
 static Catalog inspect_catalog(const char* path,std::string_view text){
     Catalog out;
-    if(text.ends_with("+workers")){out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(8);}
+    if(text.ends_with("+adaptive")){out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(9);}
+    else if(text.ends_with("+workers")){out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(8);}
     else if(text.ends_with("+async")){out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
     else if(text.ends_with("+mapped")){out.mapped=true;out.warm_ram=true;text.remove_suffix(7);}
     else if(text.ends_with("+warm")){out.warm_ram=true;text.remove_suffix(5);}
@@ -89,7 +91,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
-        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers]");
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive]");
         auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
         need(first<=last&&last-first<32,"page layer range bounds (max 32)");
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
