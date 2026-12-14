@@ -1,5 +1,6 @@
 #include <roots/gguf.hpp>
 #include <roots/projection.hpp>
+#include <roots/rax.hpp>
 #include <iostream>
 namespace rt=roots::runtime;namespace mem=roots::memory;namespace m=rt::mixed;
 static void check(bool ok){if(!ok)throw std::runtime_error("GGUF assembly parity");}
@@ -22,15 +23,15 @@ int main(int argc,char** argv)try{
     {
         rt::GgufDirectory gguf(path);auto t=gguf.matrix("test.weight");
         check(gguf.architecture()=="plamo3"&&t.type==rt::isa::dtype::q4_0&&t.cols==32&&t.rows==2&&t.bytes==36);
-        mem::fabric owner;rt::dma::map_ram(owner,"ram",1u<<20);rt::Runtime runtime;m::MappedRamProvider cpu;
+        mem::fabric owner;rt::dma::map_ram(owner,"ram",1u<<20);rt::Runtime runtime;rt::MixedRaxCpuProvider cpu;
         auto x=owner.allocate("ram",128),w=owner.allocate("ram",t.bytes),y=owner.allocate("ram",8);
         gguf.load(owner,w,t.name);
         float a[32];for(auto& v:a)v=1;owner.upload(x,a,128);
         rt::dma::run(runtime,owner,{rt::projection(t.rows,t.cols,t.type)},{
             rt::dma::bind(1,x,128,false),rt::dma::bind(2,w,t.bytes,false),rt::dma::bind(3,y,8,true)},cpu);
-        float out[2];owner.download(y,out,8);check(out[0]==32&&out[1]==-32);
+        float out[2];owner.download(y,out,8);check(out[0]==32&&out[1]==-32&&cpu.rax_calls()==1);
         owner.release(x);owner.release(w);owner.release(y);
     }
     std::filesystem::remove(path);
-    std::cout<<"roots_gguf_assembly=yes q4_0_parity=yes llama=no generation_qualified=no\n";return 0;
+    std::cout<<"roots_gguf_assembly=yes q4_0_parity=yes rax_calls=1 llama=no generation_qualified=no\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
