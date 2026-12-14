@@ -35,6 +35,10 @@ static void float_self_test(){
 }
 class dispatch {
     backend_owner gpu_{gpu5080()};
+    backend_owner cpu_{ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)};
+    std::unique_ptr<projection> private_cpu_;
+    bool mask_ok_=true,private_ok_=true;
+    u64 mask_checks_=0,private_checks_=0,private_copy_bytes_=0;
     struct entry{std::unique_ptr<projection> p;size_t bytes;u64 last;};
     std::map<int,entry> cache_;
     std::map<int,unsigned> audited_;
@@ -83,25 +87,67 @@ class dispatch {
         const size_t charge=p->charged();used_+=charge;peak_=std::max(peak_,used_);
         return cache_.emplace(id,entry{std::move(p),charge,++tick_}).first->second.p.get();
     }
-    // Mask only the temporary expert list. Original IDs, weights and
-    // activation tensors are untouched. The pinned stock CPU kernel
-    // explicitly defines -1 slots as skipped, zero output.
-    static void stock(ggml_backend_t backend,ggml_tensor* t,const std::vector<std::int32_t>& mask,std::vector<float>& out){
-        ggml_init_params p{};p.no_alloc=true;p.mem_size=3*ggml_tensor_overhead()+ggml_graph_overhead_custom(8,false)+4096;
+    // Execute the exact scheduler node when no mask is needed. For a
+    // masked run, keep its tensor metadata, strides, extra fields and
+    // original destination allocation. Only the stack-local node's ID
+    // source changes. The scheduler node and router IDs remain untouched.
+    static void stock(ggml_backend_t backend,ggml_tensor* t,const std::vector<std::int32_t>* mask,std::vector<float>& out){
+        ggml_init_params p{};p.no_alloc=true;
+        p.mem_size=2*ggml_tensor_overhead()+ggml_graph_overhead_custom(8,false)+4096;
         std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init(p),ggml_free);
         require(bool(ctx),"masked CPU graph context");
-        auto* ids=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_I32,int64_t(mask.size()),1);
-        auto* y=ggml_mul_mat_id(ctx.get(),t->src[0],t->src[1],ids);
-        std::memcpy(y->op_params,t->op_params,sizeof(y->op_params));
-        auto* graph=ggml_new_graph_custom(ctx.get(),8,false);ggml_graph_add_node(graph,y);
         using buffer_ptr=std::unique_ptr<std::remove_pointer_t<ggml_backend_buffer_t>,decltype(&ggml_backend_buffer_free)>;
-        buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(),backend),ggml_backend_buffer_free);
-        require(bool(buffer)&&ggml_backend_buffer_get_size(buffer.get())<=1024u*1024u,"masked CPU output allocation");
-        ggml_backend_tensor_set(ids,mask.data(),0,mask.size()*sizeof(std::int32_t));
+        buffer_ptr buffer(nullptr,ggml_backend_buffer_free);
+        ggml_tensor shadow=*t;
+        if(mask){
+            require(mask->size()==size_t(t->src[2]->ne[0]),"masked expert ID extent");
+            auto* ids=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_I32,int64_t(mask->size()),1);
+            buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(),backend));
+            require(bool(buffer)&&ggml_backend_buffer_get_size(buffer.get())<=64u*1024u,"masked CPU ID allocation");
+            ggml_backend_tensor_set(ids,mask->data(),0,mask->size()*sizeof(std::int32_t));
+            shadow.src[2]=ids;
+        }
+        auto* graph=ggml_new_graph_custom(ctx.get(),8,false);
+        ggml_graph_add_node(graph,mask?&shadow:t);
         require(ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS,"masked CPU stock graph");
         ggml_backend_synchronize(backend);
-        require(out.size()*sizeof(float)==ggml_nbytes(y),"masked output geometry");
-        ggml_backend_tensor_get(y,out.data(),0,out.size()*sizeof(float));
+        require(out.size()*sizeof(float)==ggml_nbytes(t),"masked output geometry");
+        ggml_backend_tensor_get(t,out.data(),0,out.size()*sizeof(float));
+    }
+    static bool compare_mask(const std::vector<float>& reference,const std::vector<float>& candidate,
+                             const std::vector<std::int32_t>& mask,size_t rows,const char* phase){
+        size_t differences=0,first=reference.size();
+        double worst=0,err=0,norm=0;
+        for(size_t j=0;j<mask.size();++j)for(size_t i=0;i<rows;++i){
+            const size_t k=j*rows+i;
+            const float expected=mask[j]<0?0.0f:reference[k];
+            const double d=double(candidate[k])-expected;
+            if(!std::isfinite(candidate[k])||candidate[k]!=expected){
+                ++differences;first=std::min(first,k);
+            }
+            worst=std::max(worst,std::fabs(d));err+=d*d;norm+=double(expected)*expected;
+        }
+        if(differences){
+            std::cout<<std::setprecision(9)<<"selective_mask_mismatch=yes phase="<<phase
+                <<" differences="<<differences<<" max_abs="<<worst
+                <<" nrmse="<<std::sqrt(err/std::max(norm,1e-30))
+                <<" first_slot="<<first/rows<<" first_row="<<first%rows
+                <<" expected="<<(mask[first/rows]<0?0.0f:reference[first])
+                <<" actual="<<candidate[first]<<"\n"<<std::flush;
+        }
+        return differences==0;
+    }
+    bool ensure_private_cpu(const ggml_tensor* w){
+        if(private_cpu_)return private_cpu_->compatible(w->type,w->ne[0],w->ne[1]);
+        auto p=std::make_unique<projection>(cpu_.value,w->type,w->ne[0],w->ne[1]);
+        if(!p->supported()||!p->allocate(8u*1024u*1024u))return false;
+        private_cpu_=std::move(p);return true;
+    }
+    void compute_private(const ggml_tensor* w,int id,const float* input,float* output){
+        require(private_cpu_!=nullptr,"private CPU projection unavailable");
+        const auto* source=static_cast<const unsigned char*>(w->data)+size_t(id)*w->nb[2];
+        private_cpu_->upload(source,w->nb[2]);
+        private_cpu_->compute(input,output);
     }
     bool evaluate(ggml_backend_t b,ggml_tensor* t){
         if(!eligible(b,t)){++fallback;return false;}
@@ -121,25 +167,42 @@ class dispatch {
         }
         // Full reference only during separate warm/calibration prompts.
         if(calibrate_){
-            stock(b,t,selected,reference);
-            if(!mask_audited_){
-                // Compare the mask path with the exact original node.
-                ggml_init_params p{};p.no_alloc=true;p.mem_size=ggml_graph_overhead_custom(8,false)+4096;
-                std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init(p),ggml_free);
-                require(bool(ctx),"selective audit graph context");
-                auto* graph=ggml_new_graph_custom(ctx.get(),8,false);ggml_graph_add_node(graph,t);
-                require(ggml_backend_graph_compute(b,graph)==GGML_STATUS_SUCCESS,"selective original audit");
-                ggml_backend_synchronize(b);
-                std::vector<float> original(rows*n),masked(rows*n);
-                ggml_backend_tensor_get(t,original.data(),0,original.size()*4);
-                require(original==reference,"selective full mask vs original parity");
-                auto mask=selected;
-                for(size_t j=0;j<n;j+=2)mask[j]=-1;
-                stock(b,t,mask,masked);
-                for(size_t j=0;j<n;++j)for(size_t i=0;i<rows;++i)
-                    require(masked[j*rows+i]==(mask[j]<0?0.0f:reference[j*rows+i]),"selective partial mask vs original parity");
-                mask_audited_=true;
-                std::cout<<"selective_mask_audit=yes full_and_partial_parity=yes\n";
+            // Reference the original node FIRST. Masking writes to its
+            // normal output allocation, so preserve the complete reference
+            // until calibration is over and restore it before publication.
+            stock(b,t,nullptr,reference);
+            for(float v:reference)require(std::isfinite(v),"selective original output finite");
+            if(mask_ok_){
+                std::vector<float> masked(rows*n);
+                if(mask_checks_==0){
+                    stock(b,t,&selected,masked);
+                    mask_ok_=compare_mask(reference,masked,selected,rows,"full");
+                }
+                if(mask_ok_){
+                    auto mask=selected;
+                    for(size_t j=mask_checks_%2;j<n;j+=2)mask[j]=-1;
+                    stock(b,t,&mask,masked);
+                    mask_ok_=compare_mask(reference,masked,mask,rows,"partial");
+                }
+                ++mask_checks_;
+                if(!mask_ok_)std::cout<<"selective_mask_disabled=yes exact_parity_required=yes\n"<<std::flush;
+            }
+            // Independently calibrate the previously qualified per-expert
+            // CPU graph as a fallback. It copies native packed weights
+            // only, not dense weights. Never loosen the exact CPU gate.
+            if(!mask_ok_&&private_ok_){
+                private_ok_=ensure_private_cpu(w);
+                std::vector<float> check(rows);
+                for(size_t j=0;private_ok_&&j<n;++j){
+                    compute_private(w,selected[j],inputs.data()+j*k,check.data());
+                    ++private_checks_;
+                    const auto* ref=reference.data()+j*rows;
+                    if(!std::equal(check.begin(),check.end(),ref)){
+                        private_ok_=false;
+                        std::cout<<"selective_private_cpu_mismatch=yes expert="<<selected[j]
+                            <<" nrmse="<<nrmse(check.data(),ref,rows)<<"\n"<<std::flush;
+                    }
+                }
             }
             if(!prepared_){
                 prepared_=true;const auto start=clock_type::now();
@@ -219,7 +282,9 @@ class dispatch {
             if(!banned_.count(selected[j])&&audited_[selected[j]]>=2&&cache_.count(selected[j])){
                 mask[j]=-1;hot.push_back(j);
             }
-        if(hot.empty()){cpu_calls+=n;++stock_nodes;return false;}
+        if(hot.empty()||(!mask_ok_&&(!private_ok_||!private_cpu_)&&hot.size()!=n)){
+            cpu_calls+=n;++stock_nodes;return false;
+        }
         std::vector<float> cold_out(n*rows),gpu_out(n*rows);
         const auto start=clock_type::now();
         // The backend is owned by the decoder thread; run the CUDA
@@ -231,7 +296,13 @@ class dispatch {
                 g->compute(inputs.data()+j*k,gpu_out.data()+j*rows);
             }
         });
-        if(hot.size()!=n)stock(b,t,mask,cold_out);
+        if(hot.size()!=n){
+            if(mask_ok_)stock(b,t,&mask,cold_out);
+            else for(size_t j=0;j<n;++j)if(mask[j]>=0){
+                compute_private(w,selected[j],inputs.data()+j*k,cold_out.data()+j*rows);
+                private_copy_bytes_+=w->nb[2];
+            }
+        }
         future.get();
         for(size_t j=0;j<n;++j){
             const auto* src=(mask[j]==-1?gpu_out:cold_out).data()+j*rows;
@@ -252,6 +323,7 @@ public:
     explicit dispatch():hook{this,check,window,prepare,run,false}{
         size_t free=0,total=0;ggml_backend_dev_memory(ggml_backend_get_device(gpu_.value),&free,&total);
         require(free>budget_+rix_gpu_limit+512u*1024u*1024u,"selective GPU headroom");
+        ggml_backend_cpu_set_n_threads(cpu_.value,8);
     }
     void freeze(){
         calibrate_=false;
@@ -260,9 +332,17 @@ public:
         std::cout<<"selective_calibration=yes resident="<<cache_.size()<<" allowed="<<allowed<<" banned="<<banned_.size()
             <<" peak_cache_bytes="<<peak_<<" weight_upload_bytes="<<weight_bytes<<" fills="<<fills
             <<" fill_ms="<<fill_ms<<" max_calibration_nrmse="<<max_calibration_error<<" rix_real_calls="<<rix_calls<<"\n"<<std::flush;
+        mask_audited_=mask_ok_&&mask_checks_>0;
+        const bool private_audited=private_ok_&&private_checks_>=8&&bool(private_cpu_);
+        std::cout<<"selective_mask_audit=yes full_and_partial_parity="<<(mask_audited_?"yes":"no")
+            <<" mask_checks="<<mask_checks_<<" private_cpu_parity="<<(private_audited?"yes":"no")
+            <<" private_checks="<<private_checks_<<" cold_route="<<cold_route()<<"\n"<<std::flush;
+        require(rix_calls>0&&rix_gpu_calls_>0,"no qualified real RIX1 FP32 GPU activation");
         require(allowed>0,"no calibrated resident expert");
-        require(rix_calls>0&&rix_gpu_calls_>0&&mask_audited_,"no qualified real RIX1 FP32 GPU activation or mask audit");
+        require(mask_audited_||private_audited,"no exact CPU cold route qualified");
     }
+    const char* cold_route()const{return mask_ok_&&mask_checks_?"original_mask":private_ok_&&private_cpu_?"private_native":"stock";}
+    u64 private_copy_bytes()const{return private_copy_bytes_;}
     static bool check(void* u,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int)noexcept{return !static_cast<dispatch*>(u)->failure;}
     static int window(void*,ggml_backend_t,ggml_tensor* const* n,int count)noexcept{
         if(count<=0)return 0;
@@ -339,6 +419,7 @@ int main(int argc,char** argv)try{
         <<" cpu_experts="<<live.cpu_calls<<" gpu_experts="<<live.gpu_calls<<" mixed_nodes="<<live.mixed_nodes
         <<" gpu_activation_bytes="<<live.activation_bytes<<" gpu_output_bytes="<<live.output_bytes
         <<" repeat_weight_upload_bytes="<<live.weight_bytes-bytes<<" dispatch_ms="<<live.dispatch_ms
+        <<" cold_route="<<live.cold_route()<<" cold_private_packed_copy_bytes="<<live.private_copy_bytes()
         <<" rix_published=no gate_up_stock=yes full_stock_audit_measured=no original_weights_retained=yes\n"<<std::flush;
     require(count==44&&live.nodes==count&&live.cpu_calls+live.gpu_calls==8*count&&live.gpu_calls&&
         live.substituted_nodes&&live.fallback==0&&live.fills==fills&&live.weight_bytes==bytes,"selective route coverage");

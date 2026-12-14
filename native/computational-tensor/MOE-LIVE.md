@@ -127,3 +127,29 @@ experts. Verify full and partial masked stock CPU output against the
 original MUL_MAT_ID before taking any no-audit route. The GPU path
 is local, not mesh or physical peer DMA. No model allocation
 elimination or speedup asserted before qualification.
+
+## Mask parity repair
+
+The first genuine selective run failed before CUDA RIX qualification
+at the reconstructed CPU node's full-mask equality check. The new
+reference is the exact original MUL_MAT_ID node, executed before any
+masked test. The masked version is a stack-local copy of the same node
+with the original output allocation, all metadata and source strides
+retained, and only a separately allocated ID tensor substituted.
+No original router ID or scheduler node is modified. Read the output
+after synchronous retirement, and restore the captured stock output
+during calibration. Check both full and alternating partial masks,
+retaining exact numerical equality for every unmasked row and zero
+for every masked row. Report mismatch count, slot/row, expected/actual
+and NRMSE before disabling a failed mask route.
+
+If a mask fails, independently qualify the previous private native CPU
+MUL_MAT projection on the actual calibration activations, requiring
+exact stock slot parity. Use it only if all tested slots pass; this
+fallback copies native packed expert bytes and reports measured copies.
+Neither mask nor private route is silently admitted on mismatch.
+Continue diagnostic packed FP32 CUDA preparation and comparisons
+even when a CPU mask fails. A successful held-out route must have an
+exact calibrated cold path, actual resident GPU substitutions, no
+repeat weight uploads, and the original decoder-quality gate.
+No compressed outputs are published in this repair.
