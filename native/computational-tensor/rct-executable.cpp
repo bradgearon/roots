@@ -130,6 +130,7 @@ struct StartupOptions {
     int direct=-1,overlap_native=-1,overlap_slots=-1;
     bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
     bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
+    bool compact_zero_blocks=false;
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -150,6 +151,7 @@ struct StartupOptions {
         require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
+        require(!compact_zero_blocks||(route=="rootsmap"&&overlap_slots==4),"compact zero blocks require direct RootsMap mode 4");
         require(!progressive_first_hash||(overlap_slots==4&&!progressive_first_wave),
             "progressive first hash requires mode 4 and first-wave pin disabled");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
@@ -157,7 +159,7 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -221,6 +223,8 @@ class VerifiedAhead {
     StartupOptions options_;
     std::uint64_t block_,window_,windows_;
     std::vector<std::string> hashes_;
+    std::vector<unsigned char> zero_blocks_;
+    std::uint64_t synthetic_bytes_=0;
     std::unique_ptr<Reader> reader_,second_reader_;
     struct Slot{
         Scratch storage;bool pinned=false,used=false;
@@ -241,6 +245,7 @@ class VerifiedAhead {
         const unsigned char* data=nullptr;
         std::uint64_t n=0;
         double io_ms=0,hash_ms=0,pin_ms=0,order_wait_ms=0,hash_tail_ms=0;
+        std::uint64_t synthetic_bytes=0;
         ggml_backend_event_t event=nullptr;
         ~Window(){if(event){ggml_backend_event_synchronize(event);ggml_backend_event_free(event);}}
     };
@@ -400,6 +405,13 @@ class VerifiedAhead {
     // Futures and events must die before the pinned storage and reader.
     std::map<std::uint64_t,Pending> pending_;
     std::vector<std::future<double>> retiring_;
+    // Never allow a real tensor consumer to intersect a synthetic block.
+    void require_live_range(std::uint64_t at,std::uint64_t n)const{
+        if(zero_blocks_.empty()||!n)return;
+        require(at<=base_.bytes&&n<=base_.bytes-at,"compact consumer bounds");
+        for(auto i=at/block_;i<=(at+n-1)/block_;++i)
+            require(!zero_blocks_.at(std::size_t(i)),"compact zero block overlaps live tensor consumer");
+    }
     void check_hashes(const unsigned char* data,std::uint64_t start,std::uint64_t n)const{
         require(start%block_==0&&start<=base_.bytes&&n<=base_.bytes-start&&n>0,"startup hash window geometry");
         const auto count=(n+block_-1)/block_;
@@ -437,7 +449,22 @@ class VerifiedAhead {
                 require(slot<slots_.size(),"startup slot binding");
                 auto* p=slots_[slot]->storage.data();
                 auto& reader=(ticket%options_.map_readers==0)?*reader_:*second_reader_;
-                reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());w->data=p;
+                if(zero_blocks_.empty())reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());
+                else{
+                    // Preserve the virtual GGUF geometry; synthesize only
+                    // manifest-bound zero blocks. All blocks still hash.
+                    for(std::uint64_t rel=0;rel<w->n;){
+                        const bool zero=zero_blocks_.at(std::size_t((at+rel)/block_))!=0;
+                        auto end=std::min(w->n,rel+block_);
+                        while(end<w->n&&(zero_blocks_.at(std::size_t((at+end)/block_))!=0)==zero)end=std::min(w->n,end+block_);
+                        auto* dst=p+std::size_t(rel);const auto n=std::size_t(end-rel);
+                        if(zero){std::memset(dst,0,n);w->synthetic_bytes+=n;
+                            if(progress)require(progress->complete(dst,n),"compact synthetic completion rejected");}
+                        else reader.read_at(at+rel,dst,n,progress?Progress::callback:nullptr,progress.get());
+                        rel=end;
+                    }
+                }
+                w->data=p;
             }else w->data=base_.data+std::size_t(at);
             w->io_ms=ms(t);
         };
@@ -537,7 +564,7 @@ class VerifiedAhead {
             if(!verified_[std::size_t(it->first)]){verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;}
             else repeat_bytes_+=w.n;
             if(p.ahead)read_ahead_bytes_+=w.n;
-            ++loaded_windows_;loaded_bytes_+=w.n;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;hash_tail_ms_+=w.hash_tail_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
+            ++loaded_windows_;loaded_bytes_+=w.n;synthetic_bytes_+=w.synthetic_bytes;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;hash_tail_ms_+=w.hash_tail_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
         }
         return *p.ready;
     }
@@ -639,12 +666,14 @@ public:
         std::cout<<"rct_progressive_check=yes partial_block_held=yes out_of_order=yes corruption_rejected=yes\n";
     }
     VerifiedAhead(const VerifiedMapping& base,std::uint64_t block,
-        std::vector<std::string> hashes,StartupOptions options)
+        std::vector<std::string> hashes,StartupOptions options,std::vector<unsigned char> zeros={})
         :base_(base),options_(std::move(options)),block_(block),
          window_(std::uint64_t(options_.window_mib)*1024*1024),windows_((base.bytes+window_-1)/window_),
-         hashes_(std::move(hashes)),verified_(std::size_t(windows_),0),remaining_(std::size_t(windows_),0){
+         hashes_(std::move(hashes)),zero_blocks_(std::move(zeros)),verified_(std::size_t(windows_),0),remaining_(std::size_t(windows_),0){
         require(block_&&window_%block_==0&&hashes_.size()==(base.bytes+block_-1)/block_,"startup window/block alignment");
         options_.validate();
+        require(options_.compact_zero_blocks==!zero_blocks_.empty()&&
+            (zero_blocks_.empty()||zero_blocks_.size()==hashes_.size()),"compact block map extent");
         capacity_=options_.pipeline?std::min<std::size_t>(8,options_.lookahead_mib/options_.window_mib):1;
         require(capacity_>=1,"startup lookahead capacity");
         if(options_.route=="rootsmap"){
@@ -690,6 +719,7 @@ public:
         for(std::size_t i=0;i<n;++i){
             auto at=ranges[i].offset,left=ranges[i].bytes;
             require(left&&at<=base_.bytes&&left<=base_.bytes-at,"startup planned range extent");
+            require_live_range(at,left);
             while(left){
                 auto index=at/window_;auto take=std::min(left,window_-at%window_);
                 auto& count=remaining_.at(std::size_t(index));
@@ -707,6 +737,7 @@ public:
     }
     void read(void* dst,std::uint64_t at,std::size_t n){
         require(dst&&at<=base_.bytes&&n<=base_.bytes-at,"startup read range");
+        require_live_range(at,n);
         auto* out=static_cast<unsigned char*>(dst);
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
@@ -719,6 +750,7 @@ public:
     void upload(ggml_backend_t backend,ggml_tensor* tensor,std::uint64_t at,std::size_t n){
         require(options_.direct&&reader_&&backend&&tensor&&n&&at<=base_.bytes&&n<=base_.bytes-at&&n==ggml_nbytes(tensor),
             "direct startup upload binding");
+        require_live_range(at,n);
         std::size_t dst=0;
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
@@ -744,10 +776,14 @@ public:
             while(reap(true)){}
         }
         require(verified_bytes_==base_.bytes&&loaded_bytes_==verified_bytes_+repeat_bytes_,"startup whole-base verification coverage");
+        if(reader_)require(reader_->read_bytes()+(second_reader_?second_reader_->read_bytes():0)+synthetic_bytes_==loaded_bytes_,
+            "startup read plus synthetic coverage");
         std::cerr<<"rct_startup_pipeline=yes source="<<(reader_?"rootsmap":"mapped")
             <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<verified_bytes_
             <<" loaded_windows="<<loaded_windows_<<" read_ahead_bytes="<<read_ahead_bytes_
             <<" repeat_read_bytes="<<repeat_bytes_<<" forced_evictions="<<forced_evictions_
+            <<" compact_zero_blocks="<<(options_.compact_zero_blocks?"yes":"no")<<" synthetic_zero_bytes="<<synthetic_bytes_
+            <<" integrity_scope="<<(options_.compact_zero_blocks?"logical_compact":"full_base")
             <<" demand_windows="<<demand_windows_<<" cache_hits="<<cache_hits_
             <<" peak_slots="<<peak_slots_<<" staging_bound_bytes="<<(reader_?slots_.size()*window_:0)
             <<" pinned_window_bytes="<<(options_.direct?slots_.size()*window_:0)
@@ -856,6 +892,23 @@ struct Package{
         const auto verify_start=Clock::now();
         unsigned lanes=1;
         if(!rpk2&&(startup.route=="prefetch"||startup.route=="rootsmap"))throw std::runtime_error("startup prefetch requires RPK2 block integrity");
+        std::vector<unsigned char> zero_blocks;
+        if(startup.compact_zero_blocks){
+            require(rpk2&&mode=="fused-direct","compact mode requires fused-direct RPK2");
+            std::ifstream z(dir/"compact.zero-blocks");std::string tag,extra;std::uint64_t b=0,n=0;
+            require(bool(z>>tag>>b>>n)&&tag=="RCZ1"&&b==block_bytes&&n>0&&n<=block_count,"compact zero block manifest");
+            zero_blocks.assign(std::size_t(block_count),0);
+            std::vector<unsigned char> zero(std::size_t(block_bytes),0);
+            const auto digest_zero=hash_span(zero.data(),zero.size());
+            for(std::uint64_t j=0;j<n;++j){
+                std::uint64_t i=0;
+                require(bool(z>>i)&&i<block_count&&i*block_bytes>=64ull*1024*1024&&
+                    (i+1)*block_bytes<=file_bytes&&!zero_blocks[std::size_t(i)]&&block_hashes[std::size_t(i)]==digest_zero,
+                    "compact zero block hash or extent");
+                zero_blocks[std::size_t(i)]=1;
+            }
+            require(!(z>>extra),"compact zero block trailing data");
+        }
         if(rpk2&&!legacy_load){
             verified_base=std::make_unique<VerifiedMapping>(base,file_bytes);
             // Prepare the actual assembly programs while base allocation,
@@ -871,7 +924,7 @@ struct Package{
                     }
                     return programs;
                 });
-                ahead=std::make_unique<VerifiedAhead>(*verified_base,block_bytes,block_hashes,startup);
+                ahead=std::make_unique<VerifiedAhead>(*verified_base,block_bytes,block_hashes,startup,std::move(zero_blocks));
                 lanes=startup.verify_workers+1;
             }else{
                 auto archives=std::async(std::launch::async,[&]{
@@ -901,6 +954,111 @@ struct Package{
             <<" verification_ms="<<ms(start)<<"\n";
     }
 };
+// Offline: retain GGUF geometry, replacing only entire integrity blocks
+// exclusive to archive-backed tensors. Verify original and new artifacts.
+static void prepare_compact(const fs::path& source,const fs::path& destination){
+    StartupOptions o;o.route="mapped";
+    Package p(source,false,true,o);
+    require(p.mode=="fused-direct","compact preparation requires fused-direct package");
+    std::ifstream manifest(p.dir/"package.rct");
+    std::string magic,mode,original_hash,selection_hash;
+    std::uint64_t bytes=0,selection_bytes=0,block=0,count_blocks=0;
+    unsigned count=0;
+    require(bool(manifest>>magic>>mode>>bytes>>original_hash>>selection_bytes>>selection_hash>>count)&&
+        magic=="RPK2"&&mode==p.mode&&bytes==p.file_bytes&&count==p.list.size(),"compact source manifest");
+    struct Archive{unsigned id;std::uint64_t bytes;std::string hash;};
+    std::vector<Archive> archives;
+    for(unsigned i=0;i<count;++i){
+        Archive a{};
+        require(bool(manifest>>a.id>>a.bytes>>a.hash)&&a.id==p.list[i].id&&a.bytes>0&&a.bytes<=256ull*1024*1024,"compact source archive");
+        archives.push_back(std::move(a));
+    }
+    require(bool(manifest>>block>>count_blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
+        (block&(block-1))==0&&count_blocks==(bytes+block-1)/block&&count_blocks<=16384,"compact block geometry");
+    std::vector<std::string> hashes(std::size_t(count_blocks),std::string{});
+    for(auto& h:hashes)require(bool(manifest>>h)&&h.size()==64,"compact source block hash");
+    require(!(manifest>>magic),"compact source manifest trailing data");
+    VerifiedMapping original(p.base,bytes);
+    gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
+    const auto path=p.base.string();
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(path.c_str(),params),gguf_free);
+    require(bool(g),"compact GGUF metadata");
+    const auto data_at=gguf_get_data_offset(g.get());
+    require(data_at<=bytes,"compact metadata bounds");
+    std::vector<unsigned char> mask(std::size_t(count_blocks),0);
+    const auto safe_prefix=std::max<std::uint64_t>(64ull*1024*1024,data_at);
+    for(const auto& selected:p.list){
+        require(selected.offset<=bytes&&selected.bytes<=bytes-selected.offset,"compact selected extent");
+        const auto first=(std::max<std::uint64_t>(selected.offset,safe_prefix)+block-1)/block;
+        const auto last=(selected.offset+selected.bytes)/block;
+        for(auto i=first;i<last;++i){
+            bool exclusive=true;
+            for(int64_t t=0;t<gguf_get_n_tensors(g.get());++t){
+                const auto* name=gguf_get_tensor_name(g.get(),t);
+                require(name,"compact tensor name");
+                if(selected.name==name)continue;
+                const auto off=gguf_get_tensor_offset(g.get(),t);
+                const auto n=gguf_get_tensor_size(g.get(),t);
+                require(off<=bytes-data_at&&n<=bytes-data_at-off,"compact tensor bounds");
+                const auto a=data_at+off;
+                if(a<(i+1)*block&&i*block<a+n){exclusive=false;break;}
+            }
+            if(exclusive)mask[std::size_t(i)]=1;
+        }
+    }
+    const auto selected_blocks=std::count(mask.begin(),mask.end(),1);
+    require(selected_blocks>0,"no whole omitted blocks can be compacted");
+    const auto out=fs::absolute(destination);
+    require(fs::is_directory(out.parent_path())&&!fs::exists(out),"compact destination must be a new directory");
+    require(fs::create_directory(out),"compact destination creation");
+    try{
+        fs::create_directory(out/"weights");
+        fs::copy_file(p.dir/"selection.txt",out/"selection.txt");
+        check_digest(out/"selection.txt",selection_bytes,selection_hash);
+        for(const auto& a:archives){
+            auto dst=image_path(out/"weights",a.id);
+            fs::copy_file(image_path(p.weights,a.id),dst);
+            check_digest(dst,a.bytes,a.hash);
+        }
+        std::vector<unsigned char> zero(std::size_t(block),0);
+        const auto zero_hash=hash_span(zero.data(),zero.size());
+        Sha256 original_full,compact_full;
+        std::ofstream model(out/"base.gguf",std::ios::binary);
+        require(bool(model),"compact base creation");
+        for(std::uint64_t i=0;i<count_blocks;++i){
+            const auto at=i*block,n=std::min(block,bytes-at);
+            const auto* src=original.data+std::size_t(at);
+            require(hash_span(src,std::size_t(n))==hashes[std::size_t(i)],"compact source block mismatch");
+            status(BCryptHashData(original_full.hash,const_cast<PUCHAR>(src),ULONG(n),0));
+            const auto* dst=mask[std::size_t(i)]?zero.data():src;
+            if(mask[std::size_t(i)])hashes[std::size_t(i)]=zero_hash;
+            status(BCryptHashData(compact_full.hash,const_cast<PUCHAR>(dst),ULONG(n),0));
+            model.write(reinterpret_cast<const char*>(dst),std::streamsize(n));require(bool(model),"compact base write");
+        }
+        model.close();require(bool(model),"compact base close");
+        auto finish_hex=[](Sha256& h){
+            unsigned char value[32];status(BCryptFinishHash(h.hash,value,sizeof(value),0));
+            constexpr char alphabet[]="0123456789abcdef";
+            std::string hex;hex.reserve(64);for(auto b:value){hex+=alphabet[b>>4];hex+=alphabet[b&15];}return hex;
+        };
+        require(finish_hex(original_full)==original_hash,"compact source full SHA-256 mismatch");
+        const auto compact_hash=finish_hex(compact_full);
+        check_digest(out/"base.gguf",bytes,compact_hash);
+        std::ofstream m(out/"package.rct",std::ios::binary),z(out/"compact.zero-blocks",std::ios::binary);
+        require(bool(m)&&bool(z),"compact manifest creation");
+        m<<"RPK2 "<<mode<<" "<<bytes<<" "<<compact_hash<<" "<<selection_bytes<<" "<<selection_hash<<" "<<count<<"\n";
+        for(const auto& a:archives)m<<a.id<<" "<<a.bytes<<" "<<a.hash<<"\n";
+        m<<block<<" "<<count_blocks<<"\n";for(const auto& h:hashes)m<<h<<"\n";
+        z<<"RCZ1 "<<block<<" "<<selected_blocks<<"\n";
+        for(std::size_t i=0;i<mask.size();++i)if(mask[i])z<<i<<"\n";
+        m.close();z.close();require(bool(m)&&bool(z),"compact manifest write");
+        std::cout<<"rct_compact_prepared=yes source_integrity=yes source_sha256="<<original_hash
+            <<" compact_sha256="<<compact_hash<<" logical_base_bytes="<<bytes
+            <<" zero_blocks="<<selected_blocks<<" synthetic_zero_bytes="<<std::uint64_t(selected_blocks)*block
+            <<" expected_map_read_bytes="<<bytes-std::uint64_t(selected_blocks)*block
+            <<" original_package_unchanged=yes launcher_changed=no physical_file_compacted=no\n";
+    }catch(...){std::error_code ec;fs::remove_all(out,ec);throw;}
+}
 struct Options{
     fs::path package;
     StartupOptions startup;
@@ -942,6 +1100,7 @@ static Options options(int argc,char** argv){
         else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,4));
         else if(a=="--progressive-first-wave")o.startup.progressive_first_wave=number(val(),0,1)!=0;
         else if(a=="--progressive-first-hash")o.startup.progressive_first_hash=number(val(),0,1)!=0;
+        else if(a=="--compact-zero-blocks")o.startup.compact_zero_blocks=number(val(),0,1)!=0;
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -994,7 +1153,9 @@ static void help(){
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
         <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
-        <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
+        <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only)\n"
+        <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
+        <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -1248,8 +1409,12 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-phase-bench-v13\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-compact-zero-v14\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
+    if(argc>1&&std::string(argv[1])=="prepare-compact"){
+        if(argc!=4)throw std::invalid_argument("prepare-compact requires source and new package directories");
+        runnable::prepare_compact(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]));return 0;
+    }
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
                 throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");
