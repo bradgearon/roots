@@ -555,7 +555,7 @@ def main_prepare(a):
             if a.resident_compile:os.environ["ROOTS_RCT_GPU_LAYERS"]="256"
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
-            common=["--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
+            common=["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
             reference=rct_trial(engine,package,common,trial,"mapped",a.prompt,a.context,bench_tokens,a.qualification)
             rows=[dict(reference,package=str(package),tokens=a.tokens)]
             failures=[]
@@ -610,25 +610,25 @@ def main_prepare(a):
                 accepted=None
                 for candidate in candidates_resident:
                     args=list(candidate["args"])
-                    for flag,value in (("--native-batch","16"),("--shared-batch-workspace","1")):
+                    for flag,value in (("--startup-route","mapped"),("--native-batch","16"),("--shared-batch-workspace","1"),("--workers-auto","1")):
                         if flag not in args:args.extend([flag,value])
                     # Store the settings actually measured, including the
                     # same workers mode the HTTP server will use.
                     log=trial/("cold-"+candidate["label"]+".log")
                     try:
-                        report=run([engine,"--package",candidate["package"],*args,"--workers-auto","1",
+                        report=run([engine,"--package",candidate["package"],*args,
                             "--cold-qualify","--min-cold-tps",str(a.min_cold_tps),"--ctx",str(a.context),
                             "--tokens",str(max(32,a.tokens))],log,env=dict(os.environ,ROOTS_RCT_QUALIFICATION=a.qualification))
                         q=fields(report,"rct_cold_qualification=yes")
                         require(len(q)==1 and q[0]["passed"]=="yes" and q[0]["memo"]=="no" and
-                            q[0]["kv_reused"]=="0" and int(q[0]["prompts"])==3 and
+                            q[0]["kv_reused"]=="0" and q[0]["workers"]=="yes" and int(q[0]["prompts"])==3 and
                             float(q[0]["min_tps"])>=a.min_cold_tps,"cold resident qualification incomplete")
                         candidate["args"]=args
                         candidate["cold_qualification"]=q[0]
                         accepted=candidate;break
                     except (ValueError,OSError,subprocess.SubprocessError) as ex:
                         failures.append(str(ex))
-                require(accepted is not None,"no resident execution route meets uncached throughput target; see cold-* logs")
+                require(accepted is not None,"no resident execution route meets uncached throughput target; see cold-* logs in "+str(trial))
                 best=accepted
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,

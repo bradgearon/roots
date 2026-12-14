@@ -1520,7 +1520,7 @@ static Options options(int argc,char** argv){
             "--native-batch","--audit-split","--shared-batch-workspace","--map-parallel",
             "--map-workers","--map-pipeline","--map-queue-depth","--map-readers","--map-io-chunk-kib",
             "--upload-depth","--upload-chunk-mib","--threads","--threads-batch","--rax-live",
-            "--rax-backend-filter","--cuda-streaming","--verify-base"};
+            "--rax-backend-filter","--cuda-streaming","--verify-base","--workers-auto"};
         bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native"||std::string(argv[j])=="--cold-qualify";
         for(std::size_t j=0;j<flags.size();j+=2){
             auto flag=flags[j].get<std::string>(),value=flags[j+1].get<std::string>();
@@ -1543,12 +1543,15 @@ static Options options(int argc,char** argv){
                     ++j;
                 }
             }
-            bool saved_map=false;
-            for(std::size_t j=0;j<flags.size();j+=2)saved_map|=flags[j]=="--map";
+            bool saved_map=false;std::string saved_route;
+            for(std::size_t j=0;j<flags.size();j+=2){
+                saved_map|=flags[j]=="--map";
+                if(flags[j]=="--startup-route")saved_route=flags[j+1].get<std::string>();
+            }
             const auto policy=c.value("storage",std::string("auto"));
             const bool compact=fs::exists(package/"compact.zero-blocks");
             if((explicit_route.empty()||explicit_route=="auto"||explicit_route=="rootsmap")&&
-                (!explicit_map.empty()||policy!="mapped")&&!saved_map&&!compact){
+                (!explicit_map.empty()||(policy!="mapped"&&(saved_route.empty()||saved_route=="auto"||saved_route=="rootsmap")))&&!saved_map&&!compact){
                 auto map=explicit_map.empty()?discover_plan_map(c,package):fs::absolute(explicit_map);
                 if(map.empty()){
                     auto profile=resolve_startup(package,StartupOptions{},false);
@@ -2710,11 +2713,11 @@ int main(int argc,char** argv)try{
         };
         double minimum=std::numeric_limits<double>::infinity(),seconds=0;
         std::uint64_t decoded=0,dma=0;
-        bool coverage=true;
+        bool coverage=!o.workers||bool(run.pager);
         for(unsigned i=0;i<3;++i){
             require(!run.memo,"cold benchmark must not restore computational memo");
             run.generate(o,prompts[i],false);
-            coverage&=run.last_decoded>=8&&!run.last_text.empty()&&std::isfinite(run.last_tps)&&run.last_tps>0;
+            coverage&=run.last_decoded>=std::min(32u,o.limit-1)&&!run.last_text.empty()&&std::isfinite(run.last_tps)&&run.last_tps>0;
             minimum=std::min(minimum,run.last_tps);
             if(run.last_tps>0)seconds+=run.last_decoded/run.last_tps;
             decoded+=run.last_decoded;dma+=run.pager?run.pager->rct_dma_bytes():0;
