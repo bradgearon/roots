@@ -142,6 +142,12 @@ int main(int argc,char** argv){
         std::cerr<<"qwen_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes
             <<" bytes="<<loader.uploaded<<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
             <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
+        // All model loads may overlap; the controller releases graph warmup
+        // only after every resident model has completed ingress.
+        if(std::getenv("ROOTS_AUDIO_DEFER_WARMUP")){
+            std::cout.write("RQL1",4).flush();
+            char go=0;require(bool(std::cin.get(go))&&go=='G',"audio warmup gate");
+        }
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
