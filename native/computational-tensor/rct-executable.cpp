@@ -13,6 +13,8 @@
 #include <atomic>
 #include <thread>
 #include <windows.h>
+#include <iomanip>
+#include "../memory-fabric/rootsmap-reader.h"
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -109,11 +111,241 @@ static unsigned verify_blocks(const VerifiedMapping& m,std::uint64_t block,
     return lanes;
 }
 
-static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path){
+// Included inside runnable, after VerifiedMapping and hash_span.
+// Reuse the existing native RootsMap IOCP reader and its persistent
+// per-shard workers. Every window is authenticated before publication.
+// Read-ahead slots hold only a bounded portion of the model, not a second
+// complete model image. CUDA uploads retain their original event contract.
+struct StartupOptions {
+    std::string route="auto";
+    fs::path map;
+    unsigned window_mib=192,lookahead_mib=768,verify_workers=4;
+    unsigned map_depth=8,map_chunk_kib=8192;
+    unsigned upload_depth=8,upload_chunk_mib=16;
+    bool parallel=true,workers=true,pipeline=true;
+    void validate()const{
+        require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
+        require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
+        require(verify_workers>=1&&verify_workers<=8,"startup verification workers");
+        require(map_depth>=1&&map_depth<=32&&map_chunk_kib>=4&&map_chunk_kib<=65536&&map_chunk_kib%4==0&&
+            std::uint64_t(map_depth)*map_chunk_kib<=256*1024,"RootsMap completion queue budget");
+        require(map_depth==1||(parallel&&workers),"RootsMap queue requires persistent parallel workers");
+        require(!workers||parallel,"RootsMap workers require parallel reads");
+        require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
+            std::uint64_t(upload_depth)*upload_chunk_mib<=2048,"pinned upload staging budget");
+    }
+};
+static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
+    if(legacy){o.route="mapped";o.map.clear();return o;}
+    if(o.route=="auto"){
+        if(!o.map.empty())o.route="rootsmap";
+        else{
+            std::ifstream f(dir/"startup.profile");
+            if(f){
+                std::string magic,path;
+                require(bool(f>>magic>>o.route>>std::quoted(path))&&magic=="RSP1"&&
+                    (o.route=="mapped"||o.route=="prefetch"||o.route=="rootsmap")&&!(f>>magic),"startup profile");
+                o.map=fs::u8path(path);
+            }else o.route="mapped";
+        }
+    }
+    require(o.route!="rootsmap"||!o.map.empty(),"RootsMap route requires --map or a prepared profile");
+    o.validate();return o;
+}
+class VerifiedAhead {
+    using Reader=roots::memory::rootsmap_reader;
+    using Scratch=roots::memory::striped::scratch;
+    const VerifiedMapping& base_;
+    StartupOptions options_;
+    std::uint64_t block_,window_,windows_;
+    std::vector<std::string> hashes_;
+    std::unique_ptr<Reader> reader_;
+    struct Window {
+        std::unique_ptr<Scratch> storage;
+        const unsigned char* data=nullptr;
+        std::uint64_t n=0;
+        double io_ms=0,hash_ms=0;
+    };
+    struct Pending {
+        std::future<Window> job;
+        std::unique_ptr<Window> ready;
+        bool ahead=false;
+    };
+    std::vector<unsigned char> verified_;
+    std::vector<std::uint64_t> plan_;
+    std::size_t cursor_=0,capacity_=1;
+    std::uint64_t verified_bytes_=0,read_ahead_bytes_=0,loaded_windows_=0,
+        cache_hits_=0,demand_windows_=0,planned_ranges_=0;
+    double wait_ms_=0,copy_ms_=0,read_ms_=0,hash_ms_=0;
+    std::size_t peak_slots_=0;
+    // Declared last: futures drain before the source/hashes are destroyed.
+    std::map<std::uint64_t,Pending> pending_;
+    void check_hashes(const unsigned char* data,std::uint64_t start,std::uint64_t n)const{
+        require(start%block_==0&&start<=base_.bytes&&n<=base_.bytes-start&&n>0,"startup hash window geometry");
+        const auto count=(n+block_-1)/block_;
+        std::atomic<std::uint64_t> next{0};
+        const unsigned lanes=unsigned(std::min<std::uint64_t>(options_.verify_workers,count));
+        auto work=[&]{
+            for(;;){
+                auto i=next.fetch_add(1,std::memory_order_relaxed);if(i>=count)return;
+                const auto pos=i*block_,len=std::min(block_,n-pos);
+                require(hash_span(data+std::size_t(pos),std::size_t(len))==hashes_.at(std::size_t(start/block_+i)),
+                    "startup window block SHA-256 mismatch");
+            }
+        };
+        std::vector<std::future<void>> jobs;
+        for(unsigned i=1;i<lanes;++i)jobs.emplace_back(std::async(std::launch::async,work));
+        work();for(auto& j:jobs)j.get();
+    }
+    Window load(std::uint64_t index)const{
+        require(index<windows_,"startup window index");
+        Window out;const auto at=index*window_;out.n=std::min(window_,base_.bytes-at);
+        auto t=Clock::now();
+        if(reader_){
+            out.storage=std::make_unique<Scratch>(out.n);
+            reader_->read_at(at,out.storage->data(),std::size_t(out.n));
+            out.data=static_cast<const unsigned char*>(out.storage->data());
+        }else out.data=base_.data+std::size_t(at);
+        out.io_ms=ms(t);
+        t=Clock::now();check_hashes(out.data,at,out.n);out.hash_ms=ms(t);
+        return out;
+    }
+    void submit(std::uint64_t index,bool ahead){
+        require(index<windows_&&!pending_.count(index)&&pending_.size()<capacity_,"startup window admission");
+        Pending p;p.ahead=ahead;
+        p.job=std::async(std::launch::async,[this,index]{return load(index);});
+        pending_.emplace(index,std::move(p));peak_slots_=std::max(peak_slots_,pending_.size());
+        if(!ahead)++demand_windows_;
+    }
+    Window& retire(std::map<std::uint64_t,Pending>::iterator it){
+        auto& p=it->second;
+        if(!p.ready){
+            auto t=Clock::now();auto w=p.job.get();wait_ms_+=ms(t);
+            if(!verified_[std::size_t(it->first)]){
+                verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;
+            }
+            if(p.ahead)read_ahead_bytes_+=w.n;
+            ++loaded_windows_;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;
+            p.ready=std::make_unique<Window>(std::move(w));
+        }
+        return *p.ready;
+    }
+    void remove(std::map<std::uint64_t,Pending>::iterator it){(void)retire(it);pending_.erase(it);}
+    void fill(){
+        if(!options_.pipeline)return;
+        while(cursor_<plan_.size()&&pending_.size()<capacity_){
+            auto i=plan_[cursor_++];
+            if(!pending_.count(i))submit(i,true);
+        }
+    }
+    Window& acquire(std::uint64_t index){
+        // The loader sorts tensor reads by file position. Retire earlier
+        // windows before advancing. A later context may revisit a range;
+        // reread and reauthenticate in that case rather than reuse stale RAM.
+        while(!pending_.empty()&&pending_.begin()->first<index)remove(pending_.begin());
+        while(cursor_<plan_.size()&&plan_[cursor_]<index)++cursor_;
+        auto it=pending_.find(index);
+        if(it==pending_.end()){
+            while(pending_.size()>=capacity_)remove(std::prev(pending_.end()));
+            submit(index,false);it=pending_.find(index);
+        }else ++cache_hits_;
+        auto& w=retire(it);fill();return w;
+    }
+public:
+    VerifiedAhead(const VerifiedMapping& base,std::uint64_t block,
+        std::vector<std::string> hashes,StartupOptions options)
+        :base_(base),options_(std::move(options)),block_(block),
+         window_(std::uint64_t(options_.window_mib)*1024*1024),
+         windows_((base.bytes+window_-1)/window_),hashes_(std::move(hashes)),
+         verified_(std::size_t(windows_),0){
+        require(block_>0&&window_%block_==0&&hashes_.size()==(base.bytes+block_-1)/block_,"startup window/block alignment");
+        options_.validate();
+        capacity_=options_.pipeline?std::min<std::size_t>(8,options_.lookahead_mib/options_.window_mib):1;
+        require(capacity_>=1,"startup lookahead capacity");
+        if(options_.route=="rootsmap"){
+            reader_=std::make_unique<Reader>(options_.map,options_.parallel,options_.workers,
+                options_.map_depth,std::size_t(options_.map_chunk_kib)*1024);
+            require(reader_->size()==base.bytes,"RootsMap logical model size");
+        }
+        // Authenticate the original local GGUF metadata before the engine
+        // parses it. The map is independently authenticated as read.
+        const auto prefix=std::min<std::uint64_t>(base.bytes,((64ull*1024*1024+block_-1)/block_)*block_);
+        check_hashes(base_.data,0,prefix);
+        // Start preparing data before the model's CUDA allocation and
+        // tensor directory traversal; refine this plan when those exist.
+        for(std::uint64_t i=0;i<std::min<std::uint64_t>(windows_,capacity_);++i)plan_.push_back(i);
+        fill();
+    }
+    VerifiedAhead(const VerifiedAhead&)=delete;VerifiedAhead& operator=(const VerifiedAhead&)=delete;
+    ~VerifiedAhead(){for(auto& kv:pending_)if(kv.second.job.valid())kv.second.job.wait();}
+    void prepare(const roots_rct_load_range* ranges,std::size_t n){
+        require((ranges||!n)&&n<=100000,"startup tensor plan extent");
+        std::vector<std::uint64_t> next;
+        for(std::size_t i=0;i<n;++i){
+            auto at=ranges[i].offset,bytes=ranges[i].bytes;
+            require(bytes&&at<=base_.bytes&&bytes<=base_.bytes-at,"startup planned range extent");
+            for(auto j=at/window_;j<=(at+bytes-1)/window_;++j)next.push_back(j);
+        }
+        std::sort(next.begin(),next.end());next.erase(std::unique(next.begin(),next.end()),next.end());
+        // Old speculative work is drained before releasing its storage.
+        for(auto it=pending_.begin();it!=pending_.end();){
+            if(!std::binary_search(next.begin(),next.end(),it->first)){
+                auto old=it++;remove(old);
+            }else ++it;
+        }
+        plan_=std::move(next);cursor_=0;planned_ranges_+=n;fill();
+    }
+    void read(void* dst,std::uint64_t at,std::size_t n){
+        require(dst&&at<=base_.bytes&&n<=base_.bytes-at,"startup read range");
+        auto* out=static_cast<unsigned char*>(dst);
+        while(n){
+            auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
+            auto take=std::size_t(std::min<std::uint64_t>(n,w.n-rel));
+            require(take>0,"startup read progress");
+            auto t=Clock::now();std::memcpy(out,w.data+std::size_t(rel),take);copy_ms_+=ms(t);
+            out+=take;at+=take;n-=take;
+        }
+    }
+    void finish(){
+        // Retain RPK2's complete-base verification guarantee, even for
+        // padding or omitted original payloads that the model never asks for.
+        plan_.clear();cursor_=0;
+        while(!pending_.empty())remove(pending_.begin());
+        for(std::uint64_t i=0;i<windows_;){
+            while(i<windows_&&pending_.size()<capacity_){
+                if(!verified_[std::size_t(i)])submit(i,false);
+                ++i;
+            }
+            while(!pending_.empty())remove(pending_.begin());
+        }
+        require(verified_bytes_==base_.bytes,"startup whole-base verification coverage");
+        std::cerr<<"rct_startup_pipeline=yes source="<<(reader_?"rootsmap":"mapped")
+            <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<verified_bytes_
+            <<" loaded_windows="<<loaded_windows_<<" read_ahead_bytes="<<read_ahead_bytes_
+            <<" demand_windows="<<demand_windows_<<" cache_hits="<<cache_hits_
+            <<" peak_slots="<<peak_slots_<<" staging_bound_bytes="<<(reader_?peak_slots_*window_:0)
+            <<" wait_ms="<<wait_ms_<<" host_copy_ms="<<copy_ms_
+            <<" worker_io_ms_sum="<<read_ms_<<" worker_hash_ms_sum="<<hash_ms_;
+        if(reader_)std::cerr<<" rootsmap_read_bytes="<<reader_->read_bytes()<<" raw_read_bytes="<<reader_->raw_bytes()
+            <<" parallel_reads="<<reader_->parallel_reads()<<" disk_workers="<<reader_->worker_count()
+            <<" queue_requests="<<reader_->queue_requests()<<" queue_peak_pending="<<reader_->queue_pending()
+            <<" queue_fallback_bytes="<<reader_->queue_fallback_bytes()<<" disk_read_ms="<<reader_->read_ms();
+        std::cerr<<" complete_integrity=yes"<<std::endl;
+    }
+    static void plan_callback(void* user,const roots_rct_load_range* ranges,std::size_t n){
+        static_cast<VerifiedAhead*>(user)->prepare(ranges,n);
+    }
+    static void read_callback(void* user,void* dst,std::uint64_t offset,std::size_t n){
+        static_cast<VerifiedAhead*>(user)->read(dst,offset,n);
+    }
+};
+
+static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path,std::uint64_t metadata_bound=UINT64_MAX){
     gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
     auto file=path.string();
     std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(file.c_str(),params),gguf_free);
     require(bool(g),"package GGUF metadata");
+    require(gguf_get_data_offset(g.get())<=metadata_bound,"startup metadata exceeds authenticated prefix");
     auto file_bytes=fs::file_size(path);
     for(auto& s:list){
         auto i=gguf_find_tensor(g.get(),s.name.c_str());require(i>=0,"package tensor missing");
@@ -130,9 +362,11 @@ struct Package{
     fs::path dir,base,weights;
     std::string mode;
     std::unique_ptr<VerifiedMapping> verified_base;
+    std::unique_ptr<VerifiedAhead> ahead;
+    StartupOptions startup;
     std::vector<Spec> list;
     std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
-    explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"){
+    explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false,StartupOptions requested={}):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"),startup(resolve_startup(dir,std::move(requested),legacy_load)){
         auto start=Clock::now();
         std::ifstream f(dir/"package.rct",std::ios::binary);
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
@@ -164,13 +398,17 @@ struct Package{
         require(!(f>>magic),"package trailing data");
         const auto verify_start=Clock::now();
         unsigned lanes=1;
+        if(!rpk2&&(startup.route=="prefetch"||startup.route=="rootsmap"))throw std::runtime_error("startup prefetch requires RPK2 block integrity");
         if(rpk2&&!legacy_load){
             verified_base=std::make_unique<VerifiedMapping>(base,file_bytes);
             // Archive verification is independent of base block verification.
             auto archives=std::async(std::launch::async,[&]{
                 for(std::size_t i=1;i<files.size();++i)check_digest(files[i].path,files[i].size,files[i].hash);
             });
-            lanes=verify_blocks(*verified_base,block_bytes,block_hashes)+1;
+            if(startup.route=="prefetch"||startup.route=="rootsmap"){
+                ahead=std::make_unique<VerifiedAhead>(*verified_base,block_bytes,block_hashes,startup);
+                lanes=startup.verify_workers+1;
+            }else lanes=verify_blocks(*verified_base,block_bytes,block_hashes)+1;
             archives.get();
         }else if(speed){
             lanes=3;
@@ -183,16 +421,19 @@ struct Package{
         const double verify_ms=ms(verify_start);
         std::cerr<<"rct_exec_verify_io=yes lanes="<<lanes<<" bytes="<<file_bytes+archive_bytes
             <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?(file_bytes+archive_bytes)/verify_ms/1e6:0)
-            <<" strategy="<<(verified_base?"mapped_block_sha256":"whole_file_sha256")<<" physical_io_measured=no\n";
-        list=adapt(std::move(list),base);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
+            <<" strategy="<<(ahead?"preemptive_block_sha256":verified_base?"mapped_block_sha256":"whole_file_sha256")
+            <<" complete_base_verification="<<(ahead?"pending":"yes")<<" physical_io_measured=no\n";
+        list=adapt(std::move(list),base,ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):UINT64_MAX);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
         require(omitted>archive_bytes,"package must save active weight bytes");
-        std::cerr<<"rct_exec_package_verified=yes matrices="<<list.size()<<" mode="<<mode
+        std::cerr<<(ahead?"rct_exec_package_prepared=yes matrices=":"rct_exec_package_verified=yes matrices=")<<list.size()<<" mode="<<mode
             <<" base_file_bytes="<<file_bytes<<" archive_bytes="<<archive_bytes
             <<" verification_ms="<<ms(start)<<"\n";
     }
 };
 struct Options{
     fs::path package;
+    StartupOptions startup;
+    unsigned threads=20,threads_batch=24;
     std::string prompt;
     unsigned limit=128,ctx=512,seed=42;
     float temperature=0;
@@ -223,6 +464,20 @@ static Options options(int argc,char** argv){
         else if(a=="--speed")o.speed=true;
         else if(a=="--load-test"){o.load_test=true;o.speed=true;}
         else if(a=="--legacy-load")o.legacy_load=true;
+        else if(a=="--startup-route")o.startup.route=val();
+        else if(a=="--map")o.startup.map=fs::u8path(val());
+        else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
+        else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
+        else if(a=="--verify-workers")o.startup.verify_workers=number(val(),1,8);
+        else if(a=="--map-parallel")o.startup.parallel=number(val(),0,1)!=0;
+        else if(a=="--map-workers")o.startup.workers=number(val(),0,1)!=0;
+        else if(a=="--map-pipeline")o.startup.pipeline=number(val(),0,1)!=0;
+        else if(a=="--map-queue-depth")o.startup.map_depth=number(val(),1,32);
+        else if(a=="--map-io-chunk-kib")o.startup.map_chunk_kib=number(val(),4,65536);
+        else if(a=="--upload-depth")o.startup.upload_depth=number(val(),1,32);
+        else if(a=="--upload-chunk-mib")o.startup.upload_chunk_mib=number(val(),1,64);
+        else if(a=="--threads")o.threads=number(val(),1,128);
+        else if(a=="--threads-batch")o.threads_batch=number(val(),1,128);
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
@@ -239,7 +494,11 @@ static void help(){
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
-        <<"Interactive prompts are independent. --raw disables chat formatting.\n";
+        <<"Interactive prompts are independent. --raw disables chat formatting.\n"
+        <<"Startup: --startup-route auto|mapped|prefetch|rootsmap --map FILE --map-read-mib N --lookahead-mib N\n"
+        <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
+        <<"         --verify-workers N --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
+        <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -269,6 +528,9 @@ struct Generator{
         auto start=Clock::now();auto before=free_gpu();
         const bool mapped=bool(p.verified_base);
         if(mapped){state.verified_base=p.verified_base->data;state.verified_bytes=p.verified_base->bytes;}
+        if(p.ahead){state.verified_user=p.ahead.get();state.verified_read=VerifiedAhead::read_callback;state.prepare_ranges=VerifiedAhead::plan_callback;}
+        state.upload_depth=p.ahead?p.startup.upload_depth:8;
+        state.upload_bytes=std::uint64_t(p.ahead?p.startup.upload_chunk_mib:8)*1024*1024;
         {
             auto prev=roots_rct_omit_set(&state);
             struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
@@ -277,6 +539,8 @@ struct Generator{
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
         if(mapped)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
+        if(p.ahead){p.ahead->finish();p.ahead.reset();}
+        state.verified_read=nullptr;state.prepare_ranges=nullptr;state.verified_user=nullptr;
         state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
         native=std::make_unique<Whole>(p.list,p.weights);
         auto after=free_gpu();
@@ -286,7 +550,7 @@ struct Generator{
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
             <<" verified_reused_bytes="<<state.verified_read_bytes<<" verified_read_calls="<<state.verified_read_calls
-            <<" gpu_pinned_upload_mib="<<(mapped?8:1)<<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
+            <<" gpu_pinned_upload_mib="<<(mapped?state.upload_bytes/(1024*1024):1)<<" upload_depth="<<(mapped?state.upload_depth:4)<<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
             <<" physical_io_measured=no original_q8_required=no\n";
     }
@@ -294,7 +558,7 @@ struct Generator{
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
         auto input=prompt_tokens(model.get(),prompt,opt.chat);
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
-        auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
+        auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
         const bool reused=opt.speed&&resident_ctx&&resident_context_size==opt.ctx;
         std::unique_ptr<llama_context,decltype(&llama_free)> local_ctx(nullptr,llama_free);
@@ -418,12 +682,44 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
+    if(argc>1&&std::string(argv[1])=="prepare-map"){
+            if(argc<6||(argc-4)%2||(argc-4)/2>16)
+                throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");
+            namespace ss=roots::memory::striped;
+            namespace fs=std::filesystem;
+            const auto source=fs::u8path(argv[2]),manifest=fs::u8path(argv[3]);
+            std::vector<ss::channel> channels;
+            std::set<fs::path> unique;
+            for(int i=4;i<argc;i+=2){
+                const auto dir=fs::canonical(fs::u8path(argv[i]));
+                if(!fs::is_directory(dir)||!unique.insert(dir).second)
+                    throw std::invalid_argument("prepare-map needs distinct existing directories");
+                channels.push_back({dir,static_cast<uint32_t>(runnable::number(argv[i+1],1,1000000))});
+            }
+            if(!fs::is_regular_file(source)||!fs::is_directory(fs::absolute(manifest).parent_path()))
+                throw std::invalid_argument("prepare-map source or destination parent");
+            // Repeat the exact native weighted planner before writing.
+            const auto plan=ss::plan(fs::file_size(source),64*ss::mib,channels);
+            std::vector<roots::memory::bytes> need(channels.size());
+            for(const auto& r:plan.regions)need[r.lane]+=r.length;
+            for(size_t i=0;i<channels.size();++i){
+                const auto free=fs::space(channels[i].directory).available;
+                if(need[i]>free||free-need[i]<256*ss::mib)
+                    throw std::runtime_error("prepare-map insufficient disk headroom");
+            }
+            const auto stats=ss::prepare(source,manifest,channels);
+            std::cout<<"rootsmap_prepared validated=yes logical_bytes="<<stats.written
+                <<" read_bytes="<<stats.read<<" raw_read_bytes="<<stats.raw_read
+                <<" raw_write_bytes="<<stats.raw_written<<" lanes="<<channels.size()
+                <<" elapsed_ms="<<stats.ms<<std::endl;
+            return 0;
+        }
     auto o=runnable::options(argc,argv);
     if(o.help){runnable::help();return 0;}
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto startup_start=Clock::now();
-    runnable::Package p(o.package,o.speed,o.legacy_load);runnable::Generator run(p);
+    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p);
     const double startup_ms=ms(startup_start);
     std::cerr<<"rct_exec_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)

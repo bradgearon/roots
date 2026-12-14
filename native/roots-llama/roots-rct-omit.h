@@ -7,11 +7,17 @@
 #include <string>
 inline constexpr int32_t ROOTS_RCT_OMITTED=1<<28;
 struct roots_rct_weight_spec {uint64_t rows,cols,bytes;int type;unsigned ops;};
+struct roots_rct_load_range {uint64_t offset,bytes;};
 struct roots_rct_omit_state {
     std::map<std::string,roots_rct_weight_spec> weights;
     uint64_t omitted_bytes=0,reserved_bytes=0,skipped_bytes=0,allocations=0,skipped=0;
     const unsigned char* verified_base=nullptr;
     uint64_t verified_bytes=0,verified_read_bytes=0,verified_read_calls=0;
+    void* verified_user=nullptr;
+    void (*verified_read)(void*,void*,uint64_t,size_t)=nullptr;
+    void (*prepare_ranges)(void*,const roots_rct_load_range*,size_t)=nullptr;
+    unsigned upload_depth=8;
+    uint64_t upload_bytes=8ull*1024*1024;
 };
 inline bool roots_rct_omitted(const ggml_tensor* t) noexcept {
     while(t){if(t->flags&ROOTS_RCT_OMITTED)return true;t=t->view_src;}return false;

@@ -765,3 +765,57 @@ candidate only after the existing five-answer, speed, size and
 three-answer executable gates pass. No loader requalification or
 full-model recompression. This is the one corrective rerun of the
 failed expansion; manual suite=load still supports loading experiments.
+
+## Devstral-derived preemptive RCT startup
+
+Run 49191938884 qualified and published twenty compressed matrices:
+2,404,130,672 active bytes, 176.723 decode TPS, five plus three
+functional tests. Preserve this package while tuning startup.
+
+Port the exact persistent RootsMap reader/IOCP implementation and
+scripts/roots-optimize.py from windows-native-gds 0bc25d2. The native
+prepare-map command uses the prior weighted parallel writer; the
+worker reuses the prior discovery, C/R/U capacity plan and generation.
+The RPK2 block manifest is retained, including verification of the
+whole base and all compressed archives. The original local base
+metadata prefix is authenticated before parsing. For a striped load,
+each actual map window is verified against the same RPK2 hashes
+before its data is admitted to GPU upload. No sample-only integrity.
+
+The eager loader now supplies real upcoming tensor intervals and
+orders by logical file position when the preemptive provider is
+active. Prefetch begins before tensor allocation, with bounded
+192 MiB windows and 768 MiB lookahead (four slots). The RootsMap
+route uses persistent per-shard workers, queue depth 8, 8192 KiB
+IO chunks and parallel reads. Local mapped prefetch overlaps hashing
+with model allocation without copying a second full base into RAM.
+Both paths verify remaining unrequested blocks before returning.
+Upload defaults are 8 pinned buffers of 16 MiB; CUDA events preserve
+slot lifetime. The existing fused-direct RCT/RCP assembly remains
+the native compressed executor, no change to weights or logits.
+All-GPU placement and the 128-token native operation cap remain.
+
+CLI: --startup-route auto|mapped|prefetch|rootsmap, --map,
+--map-read-mib, --lookahead-mib, --verify-workers,
+--map-parallel, --map-workers, --map-pipeline,
+--map-queue-depth, --map-io-chunk-kib, --upload-depth,
+--upload-chunk-mib, --threads and --threads-batch.
+prepare-map accepts the previous native CLI source/output/channel
+pairs. The worker creates/reuses a matching map once and compares
+one mapped control, one local prefetch candidate and one RootsMap
+candidate. Publish the fastest candidate only if at least 5%
+faster than the control and all three functional checks pass.
+No extra benchmark sweeps or automatic retries. The profile is
+local and the map path is explicit; measured disk workers, read
+requests, read-ahead, verification and upload bytes are logged.
+12 GB/s remains a target, not a claimed result.
+
+The previous Devstral Vulkan depth32/64MiB profile and 2 GiB
+inflight budget are not directly compatible with the native
+RootsMap reader's 256 MiB per-queue cap. The earlier architecture-
+specific early CPU/GPU layer chain, dynamic residency, fixed
+partial placement, RAX/RAC1 re-encoding and direct GPU storage
+are not ported by this change. No early decoder execution before
+the verified model is ready is claimed. Use the current qualified
+all-GPU Spark model as the speed/quality control for subsequent
+architecture-specific work.

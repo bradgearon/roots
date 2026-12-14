@@ -78,18 +78,24 @@ set(new [=[    auto * roots_state = roots_rct_omit_current();
             bytes > roots_state->verified_bytes - offset) {
             throw std::runtime_error("RCT verified read outside file");
         }
-        std::memcpy(dst, roots_state->verified_base + offset, bytes);
+        if (roots_state->verified_read) roots_state->verified_read(roots_state->verified_user,dst,offset,bytes);
+        else std::memcpy(dst, roots_state->verified_base + offset, bytes);
         roots_state->verified_read_bytes += bytes;
         ++roots_state->verified_read_calls;
     };
-    const size_t n_buffers = roots_verified ? 8 : 4;]=])
+    if (roots_verified && (!roots_state->upload_depth || roots_state->upload_depth > 32 ||
+        !roots_state->upload_bytes || roots_state->upload_bytes > 64ull*1024*1024 ||
+        roots_state->upload_bytes * roots_state->upload_depth > 2ull*1024*1024*1024)) {
+        throw std::runtime_error("RCT startup upload budget");
+    }
+    const size_t n_buffers = roots_verified ? roots_state->upload_depth : 4;]=])
 string(FIND "${source}" "${old}" found)
 if(found EQUAL -1)
   message(FATAL_ERROR "RCT pinned upload staging anchor changed")
 endif()
 string(REPLACE "${old}" "${new}" source "${source}")
 set(old [=[    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;]=])
-set(new [=[    const size_t buffer_size = roots_verified ? 8 * 1024 * 1024 :
+set(new [=[    const size_t buffer_size = roots_verified ? size_t(roots_state->upload_bytes) :
         (alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024);]=])
 string(FIND "${source}" "${old}" found)
 if(found EQUAL -1)
@@ -140,6 +146,36 @@ set(new [=[                    if (roots_verified) roots_read(read_buf.data(), w
 string(FIND "${source}" "${old}" found)
 if(found EQUAL -1)
   message(FATAL_ERROR "RCT pinned fallback read anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+
+
+# Read planned payloads in logical file order rather than largest-first
+# when a bounded authenticated lookahead provider is attached. This
+# prefetches actual upcoming data, not synthetic storage traffic.
+set(old [=[    for (struct ggml_tensor * cur : tensors) {
+        const auto * weight = get_weight(ggml_get_name(cur));]=])
+set(new [=[    if (roots_verified && roots_state->prepare_ranges) {
+        std::stable_sort(tensors.begin(), tensors.end(), [&](const ggml_tensor * a, const ggml_tensor * b) {
+            const auto * wa = get_weight(ggml_get_name(a));
+            const auto * wb = get_weight(ggml_get_name(b));
+            if (!wa || !wb) return wa && !wb;
+            if (wa->idx != wb->idx) return wa->idx < wb->idx;
+            return wa->offs < wb->offs;
+        });
+        std::vector<roots_rct_load_range> ranges;
+        for (auto * t : tensors) {
+            if (roots_rct_omitted(t)) continue;
+            const auto * w = get_weight(ggml_get_name(t));
+            if (w) ranges.push_back({uint64_t(w->offs),uint64_t(ggml_nbytes(t))});
+        }
+        roots_state->prepare_ranges(roots_state->verified_user,ranges.data(),ranges.size());
+    }
+    for (struct ggml_tensor * cur : tensors) {
+        const auto * weight = get_weight(ggml_get_name(cur));]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT pinned tensor plan anchor changed")
 endif()
 string(REPLACE "${old}" "${new}" source "${source}")
 

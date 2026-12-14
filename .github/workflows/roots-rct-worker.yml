@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Focused chat compression expansion; load, chat, executable or runtime on request'
+        description: 'Focused preemptive RootsMap loading; expand, load, chat, executable or runtime on request'
         type: choice
-        options: [focused, expand, load, chat, executable, runtime, whole, full]
+        options: [focused, preemptive, expand, load, chat, executable, runtime, whole, full]
         default: focused
       rebuild_preferred:
         description: 'Recreate the locally cached preferred RFF1 archive'
@@ -148,7 +148,7 @@ jobs:
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/generation-worker.py || exit /b 1
       - name: Expand qualified compression with real chat calibration and answer gates
-        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused' || inputs.suite == 'expand'
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'expand'
         env:
           ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
           ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
@@ -165,6 +165,15 @@ jobs:
           set "ROOTS_PYTHON=python"
           if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
           "%ROOTS_PYTHON%" -u native/computational-tensor/load-worker.py || exit /b 1
+      - name: Qualify prior RootsMap ingress with preemptive verified weight preparation
+        if: github.event_name != 'workflow_dispatch' || inputs.suite == 'focused' || inputs.suite == 'preemptive'
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+        run: |
+          set "ROOTS_PYTHON=python"
+          if exist "C:\Python312\python.exe" set "ROOTS_PYTHON=C:\Python312\python.exe"
+          "%ROOTS_PYTHON%" -u native/computational-tensor/preemptive-worker.py || exit /b 1
       - name: Remove local tensor fixtures
         if: always()
         run: |
