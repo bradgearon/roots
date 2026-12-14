@@ -113,8 +113,10 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
 endif()
 
 
-# Use the pinned local Jinja implementation instead of the known-template switch.
-if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
+option(ROOTS_LLAMA_RAX_PROBE "Build experimental RAX packed matvec decoder probe" OFF)
+# Shared CPU-side template renderer for RCT and RAX. The pinned
+# Jinja sources do not require the upstream tools/server targets.
+if(((WIN32 AND ROOTS_LLAMA_RCT_PROBE) OR ROOTS_LLAMA_RAX_PROBE) AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   set(RCT_JINJA_COMMON "${ROOTS_LLAMA_SOURCE}/common")
   add_library(roots-rct-jinja STATIC
     "${RCT_JINJA_COMMON}/jinja/lexer.cpp"
@@ -126,6 +128,7 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
     "${RCT_JINJA_COMMON}/json.cpp")
   target_include_directories(roots-rct-jinja PUBLIC "${RCT_JINJA_COMMON}")
   target_compile_features(roots-rct-jinja PUBLIC cxx_std_17)
+  set_target_properties(roots-rct-jinja PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
   target_compile_definitions(roots-rct-jinja PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(roots-rct-jinja PUBLIC ggml vendor::nlohmann)
 endif()
@@ -162,7 +165,6 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
 endif()
 
 # Opt-in RAX live decoder qualification. No changes to the ordinary host.
-option(ROOTS_LLAMA_RAX_PROBE "Build experimental RAX packed matvec decoder probe" OFF)
 if(ROOTS_LLAMA_RAX_PROBE)
   if(NOT ROOTS_LLAMA_CUDA OR NOT ROOTS_LLAMA_LIVE_GRAPH OR NOT ROOTS_LLAMA_VMM)
     message(FATAL_ERROR "RAX probe requires CUDA and the pinned live graph/VMM adapter")
@@ -170,6 +172,13 @@ if(ROOTS_LLAMA_RAX_PROBE)
   set(ROOTS_LLAMA_RAX_RUNTIME_LIB "" CACHE FILEPATH "Existing standalone roots-rax-runtime static library (same compiler, toolkit, architecture and configuration)")
   add_executable(rax-live-probe ../rax-reference/live-probe.cpp)
   add_executable(roots-rax-host ../rax-reference/roots-rax-host.cpp)
+  # Keep the existing C++17 template helper isolated from RAX's
+  # C++20 runtime (in particular the helper's UTF-8 char literals).
+  add_library(roots-rax-chat STATIC ../rax-reference/rax-chat-template.cpp)
+  set_target_properties(roots-rax-chat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  target_compile_definitions(roots-rax-chat PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(roots-rax-chat PRIVATE llama roots-rct-jinja)
+  target_link_libraries(roots-rax-host PRIVATE roots-rax-chat)
   if(ROOTS_LLAMA_RAX_RUNTIME_LIB)
     if(NOT IS_ABSOLUTE "${ROOTS_LLAMA_RAX_RUNTIME_LIB}" OR NOT EXISTS "${ROOTS_LLAMA_RAX_RUNTIME_LIB}" OR IS_DIRECTORY "${ROOTS_LLAMA_RAX_RUNTIME_LIB}")
       message(FATAL_ERROR "ROOTS_LLAMA_RAX_RUNTIME_LIB must identify an existing absolute static-library file; build roots-rax-runtime in the standalone tree first")

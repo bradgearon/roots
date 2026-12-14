@@ -98,7 +98,7 @@ class RaxDecoder:
                 if code in ("vram_pressure", "policy_changed"):
                     raise RuntimeError("owner VRAM pressure policy")
                 if code == "chat_template_unsupported":
-                    raise ValueError("embedded chat template unsupported by pinned native helper; use raw, formatted or token IDs")
+                    raise ValueError("embedded chat template unavailable or render failed; check startup template diagnostics, or use formatted or token IDs")
                 raise ValueError("native model rejected request")
             if line.startswith(("rax_api_ready ", "rax_api_status ", "rax_api_result ")):
                 self._abort()
