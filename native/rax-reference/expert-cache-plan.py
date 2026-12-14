@@ -44,7 +44,22 @@ def model_catalog(path):
     return size, tensors
 
 
+def canonical_tensor_name(name, tensors):
+    # Exact catalog name wins. Known scheduler copy names can be nested
+    # when a tensor crosses CPU/CUDA. Geometry is checked after resolution.
+    for _ in range(8):
+        if name in tensors:
+            return name
+        m = re.fullmatch(r'(?:CPU|CUDA0)#(.+)#\d+', name)
+        if not m:
+            break
+        name = m[1]
+    require(name in tensors, 'unmapped tensor: ' + name)
+    return name
+
+
 def read_trace(path, file_bytes, tensors):
+    require(path.is_file(), f'routing trace not found: {path}; run rax-live-probe with --moe-trace first and check rax_moe_access_result=validated')
     require(path.stat().st_size <= 64 * 1024 * 1024, 'trace exceeds diagnostic limit')
     with path.open(encoding='utf-8') as f:
         h = f.readline().rstrip('\r\n').split('\t')
@@ -67,12 +82,7 @@ def read_trace(path, file_bytes, tensors):
             p, step = map(int, a[1:3]); token = (p, step)
             require(0 <= p < prompts and 0 <= step < steps and token >= last, 'trace order')
             last = token
-            name = a[3]
-            if name not in tensors:
-                m = re.fullmatch(r'CUDA0#(.+)#\d+', name)
-                if m:
-                    name = m[1]
-            require(name in tensors, 'unmapped tensor: ' + name)
+            name = canonical_tensor_name(a[3], tensors)
             t = tensors[name]
             typ, cols, rows, experts, vectors, one = map(int, a[4:10])
             require((typ, cols, rows, experts, one) == tuple(t[k] for k in ('type','cols','rows','experts','expert_bytes')), 'tensor geometry mismatch: ' + name)
@@ -183,11 +193,25 @@ def selftest():
         lines = ['RMT1\t1000\t2\t2']
         for j in range(2):
             for i in range(2):
-                lines.append(f'A\t{j}\t{i}\tCUDA0#{name}#0\t12\t256\t1\t4\t1\t144\t2\t2')
+                alias = (name, f'CUDA0#{name}#0', f'CPU#{name}#1', f'CPU#CUDA0#{name}#0#1')[j*2+i]
+                lines.append(f'A\t{j}\t{i}\t{alias}\t12\t256\t1\t4\t1\t144\t2\t2')
         lines.append('END\t4\tstock_exact')
         p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
         b = read_trace(p, 1000, tensors)
         require(len(b) == 4 and b[0][1] == ((name, 2),), 'trace duplicates and names')
+        for bad in ('CPU#missing.weight#0', f'OTHER#{name}#0'):
+            try:
+                canonical_tensor_name(bad, tensors)
+            except ValueError:
+                pass
+            else:
+                raise ValueError('unknown scheduler name accepted')
+        try:
+            read_trace(p.with_name('missing.rmt'), 1000, tensors)
+        except ValueError as exc:
+            require('routing trace not found' in str(exc), 'missing trace diagnostic')
+        else:
+            raise ValueError('missing trace accepted')
         p.write_text('\n'.join(lines[:-1]), encoding='utf-8')
         try:
             read_trace(p, 1000, tensors)
@@ -252,4 +276,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'rax_expert_cache_plan: {exc}') from None

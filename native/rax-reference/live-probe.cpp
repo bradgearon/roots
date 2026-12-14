@@ -210,9 +210,27 @@ struct ExpertAccess {
     std::size_t expert_bytes{};
     std::string name;
     std::vector<std::int32_t> ids;
+    bool cpu=false; // diagnostic counter only; RMT1 is placement-independent
 };
+static bool access_cpu(ggml_backend_t b){
+    const auto d=ggml_backend_get_device(b);
+    return d&&ggml_backend_dev_type(d)==GGML_BACKEND_DEVICE_TYPE_CPU;
+}
 static bool access_node(ggml_backend_t b,const ggml_tensor* t){
-    return cuda0(b)&&t&&t->op==GGML_OP_MUL_MAT_ID;
+    return (cuda0(b)||access_cpu(b))&&t&&t->op==GGML_OP_MUL_MAT_ID;
+}
+// Trace-only ownership. Native execution still uses the strict CUDA
+// owned() predicate. CPU may consume ordinary or pinned host buffers;
+// do not require its weights to use the CPU default buffer type.
+static bool access_owned(ggml_backend_t b,const ggml_tensor* t){
+    if(cuda0(b))return owned(t,ggml_backend_dev_buffer_type(ggml_backend_get_device(b)));
+    if(!access_cpu(b)||!t||!t->buffer||!t->data||roots_rct_omitted(t)||
+       !ggml_backend_buffer_is_host(t->buffer))return false;
+    const auto base=reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
+    const auto ptr=reinterpret_cast<std::uintptr_t>(t->data);
+    const auto extent=ggml_backend_buffer_get_size(t->buffer),bytes=ggml_nbytes(t);
+    return base&&ptr>=base&&ptr-base<=extent&&bytes&&bytes<=extent-(ptr-base)&&
+        bytes<=std::numeric_limits<std::uintptr_t>::max()-ptr;
 }
 static constexpr std::size_t access_cap=65536;
 using MoeShape=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
@@ -288,7 +306,7 @@ struct Live {
     MoeBuffers moe_buffers;
     MoeExecution moe_execution;
     std::vector<ExpertAccess> accesses;
-    unsigned access_step=0,access_skipped=0,access_other_device=0;
+    unsigned access_step=0,access_skipped=0,access_other_device=0,access_cpu_nodes=0;
     unsigned moe_status_used=0;
     unsigned shadow_seen=0,shadow_skipped=0;
     cudaStream_t previous_stream=nullptr;
@@ -326,8 +344,11 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         if(s.failure)return false;
         if(cuda0(b))for(int i=0;i<n;++i)if(nodes[i]&&nodes[i]->op==GGML_OP_MUL_MAT_ID)++s.count.expert_stock;
-        if(s.mode==Mode::moe_access&&!cuda0(b))for(int i=0;i<n;++i)
-            if(nodes[i]&&nodes[i]->op==GGML_OP_MUL_MAT_ID)++s.access_other_device;
+        if(s.mode==Mode::moe_access&&!cuda0(b))for(int i=0;i<n;++i){
+            if(!nodes[i]||nodes[i]->op!=GGML_OP_MUL_MAT_ID)continue;
+            if(access_cpu(b))++s.access_cpu_nodes;
+            else ++s.access_other_device;
+        }
         return true;
     }
     static int window(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
@@ -469,13 +490,18 @@ struct Live {
         }
     }
     void observe_access(ggml_backend_t b,ggml_tensor* const* nodes,int n){
-        // The split is isolated at each CUDA expert projection. Read
+        // Isolate each CPU or CUDA expert projection. Read
         // IDs while the stock node's input buffers are still live.
         for(int i=0;i<n;++i){
             auto* t=nodes[i];
             if(!access_node(b,t))continue;
             auto* w=t->src[0];auto* x=t->src[1];auto* ids=t->src[2];
-            auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
+            auto skip=[&](const char* why){
+                if(++access_skipped<=8){
+                    std::cout<<"rax_moe_access_skipped backend="<<(access_cpu(b)?"CPU":"CUDA0")
+                        <<" reason="<<why<<" tensor="<<(w?ggml_get_name(w):"(missing)")<<std::endl;
+                }
+            };
             if(n!=1||accesses.size()>=access_cap||!w||!x||!ids||
                w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
                w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
@@ -485,21 +511,24 @@ struct Live {
                x->ne[2]!=1||x->ne[3]!=1||
                t->ne[0]!=w->ne[1]||t->ne[1]!=ids->ne[0]||t->ne[2]!=1||t->ne[3]!=1||
                !ggml_is_contiguous(w)||!ggml_is_contiguous(ids)||
-               !owned(w,bt)||!owned(ids,bt)||!owned(t,bt)||tensor_overlap(ids,t)||
                w->ne[0]%ggml_blck_size(w->type)!=0){
-                ++access_skipped;continue;
+                skip("shape_or_layout");continue;
             }
+            if(!access_owned(b,w)||!access_owned(b,ids)||!access_owned(b,t)){
+                skip("buffer_ownership");continue;
+            }
+            if(tensor_overlap(ids,t)){skip("ids_alias_output");continue;}
             const auto one=ggml_row_size(w->type,w->ne[0])*std::size_t(w->ne[1]);
             if(w->nb[2]!=one||ggml_nbytes(w)!=one*std::size_t(w->ne[2])||
                ggml_nbytes(ids)!=std::size_t(ids->ne[0])*4){
-                ++access_skipped;continue;
+                skip("extent");continue;
             }
             ExpertAccess a;
             a.step=access_step;a.type=unsigned(w->type);a.cols=unsigned(w->ne[0]);
             a.rows=unsigned(w->ne[1]);a.experts=unsigned(w->ne[2]);a.vectors=unsigned(x->ne[1]);
-            a.expert_bytes=one;a.name=ggml_get_name(w);
+            a.expert_bytes=one;a.name=ggml_get_name(w);a.cpu=access_cpu(b);
             if(a.name.empty()||a.name.find_first_of("\t\r\n")!=std::string::npos){
-                ++access_skipped;continue;
+                skip("invalid_tensor_name");continue;
             }
             // Diagnostic only; no timing claim. No data written to graph.
             ggml_backend_synchronize(b);
@@ -692,7 +721,7 @@ static double lse(const std::vector<float>& x){
     return m+std::log(sum);
 }
 struct Step {Token fed;std::vector<float> logits;};
-struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;MoeExecution moe_execution;std::vector<ExpertAccess> accesses;unsigned access_skipped{},access_other_device{};double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
+struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;MoeExecution moe_execution;std::vector<ExpertAccess> accesses;unsigned access_skipped{},access_other_device{},access_cpu_nodes{};double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
 static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher,unsigned only_type=0,const ShapePolicy* policy=nullptr,const MoePolicy* routed=nullptr){
     // Live outlives the context, and the context is destroyed before
     // freeing scratch. Warmup uses real decode activations but is not timed.
@@ -723,7 +752,7 @@ static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,
     out.count=std::move(native.count);
     out.shadow=std::move(native.shadow_stats);out.ordered_shapes=std::move(native.ordered_shapes);out.shadow_skipped=native.shadow_skipped;
     out.moe=std::move(native.moe);out.moe_execution=std::move(native.moe_execution);
-    out.accesses=std::move(native.accesses);out.access_skipped=native.access_skipped;out.access_other_device=native.access_other_device;
+    out.accesses=std::move(native.accesses);out.access_skipped=native.access_skipped;out.access_other_device=native.access_other_device;out.access_cpu_nodes=native.access_cpu_nodes;
     return out;
 }
 struct Compare{
@@ -968,23 +997,30 @@ static int capture_moe_access(llama_model* model,unsigned steps,const char* cons
     auto file_bytes=std::filesystem::file_size(model_path);
     Compare parity;std::array<std::vector<ExpertAccess>,2> records;
     unsigned skipped=0,other=0;
-    std::uint64_t observed=0,count=0;
+    std::uint64_t observed_cuda=0,observed_cpu=0,count=0,captured_cpu=0;
+    bool per_prompt_complete=true;
     for(unsigned j=0;j<2;++j){
         auto stock=run(model,prompts[j],steps,Mode::stock,nullptr);
         auto trace=run(model,prompts[j],steps,Mode::moe_access,&stock);
         parity.add(stock,trace);
         skipped+=trace.access_skipped;other+=trace.access_other_device;
-        observed+=trace.count.expert_stock;count+=trace.accesses.size();
+        observed_cuda+=trace.count.expert_stock;observed_cpu+=trace.access_cpu_nodes;
+        auto cpu_count=std::count_if(trace.accesses.begin(),trace.accesses.end(),[](const ExpertAccess& a){return a.cpu;});
+        captured_cpu+=cpu_count;count+=trace.accesses.size();
+        per_prompt_complete&=std::uint64_t(cpu_count)==trace.access_cpu_nodes&&
+            trace.accesses.size()-std::size_t(cpu_count)==trace.count.expert_stock;
         records[j]=std::move(trace.accesses);
     }
     bool exact=parity.total_logits&&parity.total_logits==parity.exact_logits&&parity.matches==parity.steps;
-    bool coverage=count&&count==observed&&!skipped&&!other;
+    bool coverage=count&&count==observed_cuda+observed_cpu&&captured_cpu==observed_cpu&&
+        count-captured_cpu==observed_cuda&&per_prompt_complete&&!skipped&&!other;
     for(const auto& seq:records){
         std::set<unsigned> tokens;for(const auto& a:seq)tokens.insert(a.step);
         coverage&=tokens.size()==steps;
     }
     std::cout<<"rax_moe_access_result="<<(exact&&coverage?"validated":"not_qualified")
-        <<" records="<<count<<" observed_cuda_nodes="<<observed<<" skipped="<<skipped
+        <<" records="<<count<<" observed_cuda_nodes="<<observed_cuda<<" observed_cpu_nodes="<<observed_cpu
+        <<" captured_cuda_nodes="<<count-captured_cpu<<" captured_cpu_nodes="<<captured_cpu<<" skipped="<<skipped
         <<" other_device_nodes="<<other<<" exact_logits="<<parity.exact_logits
         <<" total_logits="<<parity.total_logits<<" prompts=2 steps="<<steps
         <<" physical_traffic_measured=no downstream_stock=yes"<<std::endl;
