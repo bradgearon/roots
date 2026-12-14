@@ -2,6 +2,7 @@
 // Typed, dense tensor assembly v0.1. No wire format or native handles.
 // The trusted owner resolves and retains every object through completion.
 #include "compute-operations.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
