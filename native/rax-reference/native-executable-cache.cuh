@@ -323,8 +323,9 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
         e.qualified=true;
         e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
         std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u\n",e.shape.rows,e.shape.cols);
-        std::fprintf(stderr,"rax_native_fusion=%s rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f\n",
-            e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms);
+        std::fprintf(stderr,"rax_native_fusion=%s rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f mean_split_projection_ms=%.6f mean_fused_ms=%.6f\n",
+            e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms,
+            e.fused_checks?e.split_ms/e.fused_checks:0.0,e.fused_checks?e.fused_ms/e.fused_checks:0.0);
     }
 }
 } // namespace roots::rax2::runtime::native_cache
