@@ -202,12 +202,15 @@ endif()
 
 # User-facing native generator; reuse the proven scheduler/omission binding.
 if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
+  add_library(roots-rax-live-runtime STATIC ../rax-reference/rax-runtime.cu)
+  set_target_properties(roots-rax-live-runtime PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  target_link_libraries(roots-rax-live-runtime PUBLIC CUDA::cudart)
   add_executable(roots-rct ../computational-tensor/rct-executable.cpp ../computational-tensor/bridge-gpu.cu)
   target_include_directories(roots-rct PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor")
-  target_compile_features(roots-rct PRIVATE cxx_std_17)
+  target_compile_features(roots-rct PRIVATE cxx_std_20)
   set_target_properties(roots-rct PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(roots-rct PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_link_libraries(roots-rct PRIVATE llama ggml roots-rct-jinja CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  target_link_libraries(roots-rct PRIVATE llama ggml roots-rct-jinja roots-rax-live-runtime CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
   install(TARGETS roots-rct RUNTIME DESTINATION bin)
 endif()
 
@@ -225,10 +228,10 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rct_exec_source}")
   add_executable(rct-generation-check ../computational-tensor/generation-check.cpp ../computational-tensor/bridge-gpu.cu)
   target_include_directories(rct-generation-check PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor")
-  target_compile_features(rct-generation-check PRIVATE cxx_std_17)
+  target_compile_features(rct-generation-check PRIVATE cxx_std_20)
   set_target_properties(rct-generation-check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(rct-generation-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_link_libraries(rct-generation-check PRIVATE llama ggml roots-rct-jinja CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  target_link_libraries(rct-generation-check PRIVATE llama ggml roots-rct-jinja roots-rax-live-runtime CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
 endif()
 
 # Separate qualification binary: packed storage + RCP1 transfer + RAX.
