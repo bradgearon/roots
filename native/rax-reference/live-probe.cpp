@@ -1,5 +1,6 @@
 // Opt-in live decoder qualification against pinned Roots GGML scheduler.
 // Never replaces prefill, unsupported tensor layouts, or MUL_MAT_ID.
+// The opt-in MoE shadow compares routed outputs without replacing them.
 // All model weights remain backed by their original GGUF storage.
 #include "rax-runtime.h"
 #include "../roots-llama/roots-live-graph-hook.h"
@@ -38,12 +39,14 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired};
+enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired,moe_windowed,moe_shadow};
+static bool moe_mode(Mode m){return m==Mode::moe_windowed||m==Mode::moe_shadow;}
 static bool shared_mode(Mode m){return m==Mode::shared||m==Mode::paired;}
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
     case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
-    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";case Mode::paired:return "rax_q8_1_paired";}
+    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";case Mode::paired:return "rax_q8_1_paired";
+    case Mode::moe_windowed:return "moe_windowed_stock";case Mode::moe_shadow:return "moe_shadow_stock";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -85,6 +88,54 @@ static bool eligible(ggml_backend_t b,const ggml_tensor* t,Mode mode,rt::Plan& p
     if(mode==Mode::paired&&reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
     if(!rt::prepare(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,route(mode,unsigned(w->ne[0]))))return false;
     return p.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(p.cols)*4&&ggml_nbytes(t)==std::size_t(p.rows)*4;
+}
+// A single-token GGML MUL_MAT_ID has weights [K,M,E,1],
+// input [K,V,1,1], ids [S,1,1,1], output [M,S,1,1].
+// The pinned GGML contract permits general divisors V of S; the
+// resident RAX primitive deliberately accepts only V=1 or V=S.
+// All byte extents must agree with the primitive, not just shapes.
+static constexpr std::size_t moe_workspace_cap=512*1024;
+static constexpr std::size_t moe_output_cap=2*1024*1024;
+static constexpr unsigned moe_status_cap=1024,moe_observation_cap=512;
+static bool tensor_overlap(const ggml_tensor* a,const ggml_tensor* b){
+    // Used only after owned() has validated non-overflowing extents.
+    const auto x=reinterpret_cast<std::uintptr_t>(a->data),y=reinterpret_cast<std::uintptr_t>(b->data);
+    return x<y+ggml_nbytes(b)&&y<x+ggml_nbytes(a);
+}
+static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::RoutedPlan& p){
+    if(!cuda0(b)||!t||t->op!=GGML_OP_MUL_MAT_ID)return "not_cuda_moe";
+    const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
+    if(!w||!x||!ids)return "missing_source";
+    if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K)return "unsupported_type";
+    if(x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||ids->type!=GGML_TYPE_I32)return "unsupported_activation_or_id_type";
+    for(unsigned i=3;i<GGML_MAX_SRC;++i)if(t->src[i])return "extra_source";
+    if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
+       w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
+       x->ne[0]!=w->ne[0]||x->ne[2]!=1||x->ne[3]!=1||
+       ids->ne[0]<=0||ids->ne[0]>w->ne[2]||ids->ne[1]!=1||ids->ne[2]!=1||ids->ne[3]!=1||
+       t->ne[0]!=w->ne[1]||t->ne[1]!=ids->ne[0]||t->ne[2]!=1||t->ne[3]!=1)
+        return "not_supported_single_token_shape";
+    if(x->ne[1]!=1&&x->ne[1]!=ids->ne[0])return "unsupported_broadcast";
+    if(!ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(ids)||!ggml_is_contiguous(t))
+        return "noncontiguous";
+    if(!rt::prepare_routed(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),
+                           unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),rt::Route::q8_1_shared))
+        return "invalid_routed_plan";
+    if(p.workspace_bytes>moe_workspace_cap||p.output_bytes>moe_output_cap||p.slots>moe_status_cap)
+        return "diagnostic_capacity";
+    auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
+    if(!owned(w,bt)||!owned(x,bt)||!owned(ids,bt)||!owned(t,bt))return "not_owned_cuda0";
+    if(w->nb[0]!=ggml_type_size(w->type)||w->nb[1]!=p.matrix.expert_bytes/p.matrix.rows||
+       (p.matrix.experts>1&&w->nb[2]!=p.matrix.expert_bytes)||
+       x->nb[0]!=4||(p.input_vectors>1&&x->nb[1]!=std::size_t(p.matrix.cols)*4)||
+       ids->nb[0]!=4||t->nb[0]!=4||(p.slots>1&&t->nb[1]!=std::size_t(p.matrix.rows)*4)||
+       ggml_nbytes(w)!=p.matrix.weight_bytes||ggml_nbytes(x)!=p.input_bytes||
+       ggml_nbytes(ids)!=p.id_bytes||ggml_nbytes(t)!=p.output_bytes)
+        return "stride_or_extent";
+    if(reinterpret_cast<std::uintptr_t>(x->data)%4||reinterpret_cast<std::uintptr_t>(ids->data)%4||
+       reinterpret_cast<std::uintptr_t>(t->data)%4)return "unaligned";
+    if(tensor_overlap(w,t)||tensor_overlap(x,t)||tensor_overlap(ids,t))return "stock_output_alias";
+    return nullptr;
 }
 // A qualification key is a type and exact matrix geometry, not a
 // pointer or the identity of a tensor from a previous graph.
@@ -148,6 +199,43 @@ struct ShadowStat{
 };
 using ShadowStats=std::map<unsigned,ShadowStat>;
 using ShapeStats=std::map<Shape,ShadowError>;
+using MoeShape=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
+struct MoeShapeStat{
+    ShadowError error;
+    std::uint64_t selected_slots{},distinct_experts{},selected_bytes{},unique_selected_bytes{},resident_bytes{};
+    void merge(const MoeShapeStat& b){
+        error.merge(b.error);selected_slots+=b.selected_slots;distinct_experts+=b.distinct_experts;
+        selected_bytes+=b.selected_bytes;unique_selected_bytes+=b.unique_selected_bytes;resident_bytes+=b.resident_bytes;
+    }
+};
+struct MoeTrace{
+    unsigned observed{},eligible{},compared{},skipped{};
+    std::map<MoeShape,MoeShapeStat> shapes;
+    std::map<std::pair<unsigned,std::string>,unsigned> rejected;
+    // One hit per distinct expert per observed projection. This is a
+    // tiny diagnostic trace, not a representative residency profile.
+    std::map<std::string,std::map<unsigned,std::uint64_t>> hits;
+    void merge(const MoeTrace& b){
+        observed+=b.observed;eligible+=b.eligible;compared+=b.compared;skipped+=b.skipped;
+        for(const auto& [k,v]:b.shapes)shapes[k].merge(v);
+        for(const auto& [k,v]:b.rejected)rejected[k]+=v;
+        for(const auto& [name,h]:b.hits)for(auto [id,n]:h)hits[name][id]+=n;
+    }
+};
+struct MoeBuffers{
+    void* scratch=nullptr;
+    float* output=nullptr;
+    std::uint32_t* status=nullptr;
+    void allocate(){
+        ck(cudaSetDevice(0));
+        ck(cudaMalloc(&scratch,moe_workspace_cap));
+        ck(cudaMalloc(reinterpret_cast<void**>(&output),moe_output_cap));
+        ck(cudaMalloc(reinterpret_cast<void**>(&status),moe_status_cap*sizeof(std::uint32_t)));
+    }
+    ~MoeBuffers(){if(status)(void)cudaFree(status);if(output)(void)cudaFree(output);if(scratch)(void)cudaFree(scratch);}
+    MoeBuffers()=default;
+    MoeBuffers(const MoeBuffers&)=delete;MoeBuffers& operator=(const MoeBuffers&)=delete;
+};
 static const char* digit_label(unsigned k){
     static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered","q8_1_shared","q8_1_paired"};return n[k];
 }
@@ -163,6 +251,8 @@ struct Live {
     static constexpr unsigned shadow_rows=65536,shadow_limit=512;
     ShadowStats shadow_stats;
     ShapeStats ordered_shapes;
+    MoeTrace moe;
+    MoeBuffers moe_buffers;
     unsigned shadow_seen=0,shadow_skipped=0;
     cudaStream_t previous_stream=nullptr;
     ggml_tensor* const* next_slot=nullptr;
@@ -176,7 +266,8 @@ struct Live {
     std::set<unsigned> audited;
     Counters count;
     explicit Live(Mode m,unsigned type=0,const ShapePolicy* shapes=nullptr):mode(m),only_type(type),policy(shapes),
-        hook{this,check,window,prepare,dispatch,true,m==Mode::shadow?after_stock:nullptr}{
+        hook{this,check,window,prepare,dispatch,true,(m==Mode::shadow||m==Mode::moe_shadow)?after_stock:nullptr}{
+        if(m==Mode::moe_shadow)moe_buffers.allocate();
         if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered||shared_mode(m)){
             ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));
         }
@@ -200,6 +291,15 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         s.next_slot=nullptr;
         if(n<=0)return 0;
+        if(moe_mode(s.mode)){
+            // Isolate only eligible routed nodes, so the observer can
+            // compare live output before allocator reuse. The matched
+            // control has exactly the same window policy.
+            if(!s.audit)return n;
+            rt::RoutedPlan p;
+            for(int i=0;i<n;++i)if(!moe_eligibility(b,nodes[i],p))return i?i:1;
+            return n;
+        }
         rt::Plan p;
         if(s.match(b,nodes[0],p)){
             // Count only adjacent nodes within the same scheduler split,
@@ -259,6 +359,68 @@ struct Live {
             <<" projection_normalized_error="<<max_norm
             <<" projection_relative_l2="<<std::sqrt(se/std::max(1e-30,ss))<<std::endl;
     }
+    void observe_moe(ggml_backend_t b,ggml_tensor* const* nodes,int n){
+        if(!audit||!cuda0(b))return;
+        for(int i=0;i<n;++i){
+            auto* t=nodes[i];
+            if(!t||t->op!=GGML_OP_MUL_MAT_ID)continue;
+            ++moe.observed;
+            auto* w=t->src[0];auto* x=t->src[1];auto* ids=t->src[2];
+            const unsigned type=w?unsigned(w->type):999u;
+            rt::RoutedPlan p;
+            if(const char* reason=moe_eligibility(b,t,p)){
+                auto& count=moe.rejected[{type,reason}];
+                if(!count&&w&&x&&ids){
+                    std::cout<<"rax_moe_rejected_layout type="<<type<<" reason="<<reason
+                        <<" weight="<<ggml_get_name(w)<<" w_shape="<<w->ne[0]<<','<<w->ne[1]<<','<<w->ne[2]<<','<<w->ne[3]
+                        <<" x_shape="<<x->ne[0]<<','<<x->ne[1]<<','<<x->ne[2]<<','<<x->ne[3]
+                        <<" ids_shape="<<ids->ne[0]<<','<<ids->ne[1]
+                        <<" w_strides="<<w->nb[0]<<','<<w->nb[1]<<','<<w->nb[2]
+                        <<" x_strides="<<x->nb[0]<<','<<x->nb[1]<<','<<x->nb[2]<<std::endl;
+                }
+                ++count;continue;
+            }
+            ++moe.eligible;
+            if(n!=1||moe.compared>=moe_observation_cap){++moe.skipped;continue;}
+            auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
+            if(!stream){++moe.skipped;continue;}
+            cudaStreamCaptureStatus capture{};
+            ck(cudaStreamIsCapturing(stream,&capture));
+            if(capture!=cudaStreamCaptureStatusNone){++moe.skipped;continue;}
+            // Explicit synchronization is for the read-only diagnostic,
+            // not part of the normal routed primitive. Source pointers
+            // still belong to this isolated node and cannot alias output.
+            ggml_backend_synchronize(b);
+            const auto values=p.output_bytes/sizeof(float);
+            std::vector<float> stock(values),native(values);
+            std::vector<std::int32_t> selected(p.slots);
+            std::vector<std::uint32_t> flags(p.slots);
+            ggml_backend_tensor_get(t,stock.data(),0,p.output_bytes);
+            ggml_backend_tensor_get(ids,selected.data(),0,p.id_bytes);
+            std::set<unsigned> distinct;
+            for(auto id:selected){
+                need(id>=0&&unsigned(id)<p.matrix.experts,"stock routed ID outside expert table");
+                distinct.insert(unsigned(id));
+            }
+            ck(rt::submit_routed(p,w->data,ggml_nbytes(w),static_cast<const float*>(x->data),ggml_nbytes(x),
+                static_cast<const std::int32_t*>(ids->data),ggml_nbytes(ids),
+                moe_buffers.output,moe_output_cap,moe_buffers.status,moe_status_cap*sizeof(std::uint32_t),
+                moe_buffers.scratch,moe_workspace_cap,stream));
+            ck(cudaStreamSynchronize(stream));
+            ck(cudaMemcpy(native.data(),moe_buffers.output,p.output_bytes,cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(flags.data(),moe_buffers.status,p.status_bytes,cudaMemcpyDeviceToHost));
+            for(auto flag:flags)need(flag==0,"routed shadow device status");
+            auto key=MoeShape{type,p.matrix.rows,p.matrix.cols,p.matrix.experts,p.slots,p.input_vectors};
+            auto& st=moe.shapes[key];
+            st.error.add(stock,native,ggml_get_name(w));
+            st.selected_slots+=p.slots;st.distinct_experts+=distinct.size();
+            st.selected_bytes+=std::uint64_t(p.slots)*p.matrix.expert_bytes;
+            st.unique_selected_bytes+=std::uint64_t(distinct.size())*p.matrix.expert_bytes;
+            st.resident_bytes+=p.matrix.weight_bytes;
+            for(unsigned id:distinct)++moe.hits[ggml_get_name(w)][id];
+            ++moe.compared;
+        }
+    }
     // Read the stock result before any next node can reuse it. Candidate
     // results are written only to our independent scratch output buffer.
     // Never substitute a candidate while gathering these comparisons.
@@ -266,6 +428,7 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return false;
+            if(s.mode==Mode::moe_shadow){s.observe_moe(b,nodes,n);return true;}
             rt::Plan p;
             if(s.mode!=Mode::shadow||!s.audit||n!=1||!s.match(b,nodes[0],p))return true;
             if(s.shadow_seen>=shadow_limit){++s.shadow_skipped;return true;}
@@ -330,6 +493,7 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return -1;
+            if(moe_mode(s.mode))return 0; // every graph output remains stock
             auto expected_slot=std::exchange(s.reusable_slot,nullptr);
             rt::Plan p;
             if(n!=1||!s.match(b,nodes[0],p))return 0;
@@ -370,7 +534,7 @@ struct Live {
         previous_stream=nullptr; // prior call retired at llama_synchronize
         next_slot=nullptr;reusable_slot=nullptr;reusable_backend=nullptr;
         reusable_input=nullptr;reusable_data=nullptr;reusable_stream=nullptr;reusable_cols=0;
-        auto* prev=roots_live_graph_set(mode==Mode::stock?nullptr:&hook);
+        auto* prev=roots_live_graph_set(mode==Mode::stock||(moe_mode(mode)&&!warm)?nullptr:&hook);
         struct Scope{roots_live_graph_hook* p;~Scope(){roots_live_graph_set(p);}}scope{prev};
         auto status=llama_decode(c,llama_batch_get_one(tokens.data(),int(tokens.size())));
         llama_synchronize(c);
@@ -393,7 +557,7 @@ static double lse(const std::vector<float>& x){
     return m+std::log(sum);
 }
 struct Step {Token fed;std::vector<float> logits;};
-struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
+struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
 static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher,unsigned only_type=0,const ShapePolicy* policy=nullptr){
     // Live outlives the context, and the context is destroyed before
     // freeing scratch. Warmup uses real decode activations but is not timed.
@@ -423,6 +587,7 @@ static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,
     }
     out.count=std::move(native.count);
     out.shadow=std::move(native.shadow_stats);out.ordered_shapes=std::move(native.ordered_shapes);out.shadow_skipped=native.shadow_skipped;
+    out.moe=std::move(native.moe);
     return out;
 }
 struct Compare{
@@ -546,15 +711,70 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
         <<" timing_rounds="<<(shared?1:3)<<" production_enabled=no"<<std::endl;
     return 0;
 }
+static int qualify_moe_shadow(llama_model* model,unsigned steps,const char* const* prompts){
+    Compare window_control,shadow_control,ordinary_control;
+    MoeTrace trace;
+    for(unsigned j=0;j<2;++j){
+        auto stock=run(model,prompts[j],steps,Mode::stock,nullptr);
+        auto window=run(model,prompts[j],steps,Mode::moe_windowed,&stock);
+        auto shadow=run(model,prompts[j],steps,Mode::moe_shadow,&stock);
+        window_control.add(stock,window);
+        ordinary_control.add(stock,shadow);
+        shadow_control.add(window,shadow);
+        trace.merge(shadow.moe);
+    }
+    auto identical=[](const Compare& c){return c.total_logits&&c.exact_logits==c.total_logits&&c.matches==c.steps;};
+    bool windows_exact=identical(window_control),shadow_exact=identical(shadow_control),stock_exact=identical(ordinary_control);
+    std::uint64_t values=0,exact_values=0,exact_nodes=0,nodes=0,selected_bytes=0,unique_bytes=0,resident_bytes=0;
+    for(const auto& [key,st]:trace.shapes){
+        auto [type,rows,cols,experts,slots,vectors]=key;
+        const auto& e=st.error;
+        values+=e.total_values;exact_values+=e.exact_values;exact_nodes+=e.exact_nodes;nodes+=e.total_nodes;
+        selected_bytes+=st.selected_bytes;unique_bytes+=st.unique_selected_bytes;resident_bytes+=st.resident_bytes;
+        std::cout<<"rax_moe_shadow_shape type="<<type<<" rows="<<rows<<" cols="<<cols<<" resident_experts="<<experts
+            <<" selected_slots="<<slots<<" input_vectors="<<vectors
+            <<" exact_projections="<<e.exact_nodes<<" total_projections="<<e.total_nodes
+            <<" exact_values="<<e.exact_values<<" total_values="<<e.total_values
+            <<" relative_l2="<<e.rel()<<" max_abs="<<e.max_abs<<" worst_tensor="<<e.worst_tensor
+            <<" selected_slots_total="<<st.selected_slots<<" unique_experts_total="<<st.distinct_experts
+            <<" selected_matrix_bytes="<<st.selected_bytes<<" unique_selected_matrix_bytes="<<st.unique_selected_bytes
+            <<" all_resident_matrix_bytes="<<st.resident_bytes
+            <<" candidate="<<(windows_exact&&shadow_exact&&stock_exact&&!trace.skipped&&exact(e)?"yes":"no")<<std::endl;
+    }
+    for(const auto& [key,n]:trace.rejected)
+        std::cout<<"rax_moe_rejected type="<<key.first<<" reason="<<key.second<<" nodes="<<n<<'\n';
+    for(const auto& [name,h]:trace.hits){
+        std::cout<<"rax_moe_expert_trace tensor="<<name<<" unique_ids="<<h.size()<<" hits=";
+        bool first=true;for(auto [id,n]:h){if(!first)std::cout<<',';first=false;std::cout<<id<<':'<<n;}
+        std::cout<<'\n';
+    }
+    bool pass=windows_exact&&shadow_exact&&stock_exact&&trace.compared&&
+        trace.skipped==0&&trace.eligible==trace.compared&&nodes==trace.compared&&exact_nodes==nodes&&values==exact_values;
+    std::cout<<"rax_moe_shadow_result="<<(pass?"exact_candidate":!trace.compared?"no_eligible_observations":"not_qualified")
+        <<" observed_cuda_moe_nodes="<<trace.observed<<" eligible="<<trace.eligible
+        <<" compared="<<trace.compared<<" skipped="<<trace.skipped
+        <<" exact_projections="<<exact_nodes<<" total_projections="<<nodes
+        <<" exact_values="<<exact_values<<" total_values="<<values
+        <<" window_control_exact="<<(windows_exact?"yes":"no")
+        <<" shadow_control_exact="<<(shadow_exact?"yes":"no")
+        <<" ordinary_stock_logits_exact="<<(stock_exact?"yes":"no")
+        <<" exact_decoder_logits="<<ordinary_control.exact_logits<<" total_decoder_logits="<<ordinary_control.total_logits
+        <<" selected_matrix_bytes="<<selected_bytes<<" unique_selected_matrix_bytes="<<unique_bytes
+        <<" all_resident_matrix_bytes="<<resident_bytes<<" physical_traffic_measured=no"
+        <<" downstream_stock=yes native_graph_outputs=0 production_enabled=no"<<std::endl;
+    // A diagnostic mismatch is a result rather than a process error.
+    return 0;
+}
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired]");
+    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc==5?argv[4]:"";
     bool strict=option=="--require-quality",paired_policy=option=="--paired",shared_policy=option=="--shared"||paired_policy,qualified_policy=option=="--qualified"||shared_policy,ordered=option=="--ordered",compat=option=="--compat"||ordered,
         diagnose=option=="--diagnose"||compat,shadow=option=="--shadow"||qualified_policy;
     Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
-    need(argc<5||strict||diagnose||shadow,"unknown option");
+    bool moe_shadow=option=="--moe-shadow";
+    need(argc<5||strict||diagnose||shadow||moe_shadow,"unknown option");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     ck(cudaSetDevice(0));
@@ -570,6 +790,7 @@ int main(int argc,char** argv)try{
     std::cout<<"rax_live_model=yes requested_gpu_layers="<<layers<<" model_bytes="<<llama_model_size(model.get())
         <<" load_ms="<<elapsed(start)<<" gpu_free_bytes="<<free<<" gpu_total_bytes="<<total<<std::endl;
     const char* prompts[]={"Explain why metal expands when heated.","Give a short example of how a hash table handles collisions."};
+    if(moe_shadow)return qualify_moe_shadow(model.get(),steps,prompts);
     std::vector<Trial> teacher;
     double stock_ms=0;unsigned stock_timed=0;
     // One untimed ordinary decode before baseline to warm backend kernels.

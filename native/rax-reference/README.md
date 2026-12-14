@@ -410,3 +410,37 @@ This is not a measurement of model traffic or a cache policy. The
 next integration is a stock-shadow MoE adapter and residency planning,
 not another dense-kernel sweep. One new RAX CUDA compile is necessary;
 the upstream llama CUDA sources are unchanged.
+
+
+## RAX 3.2 — live resident MoE shadow (host-only)
+
+RAX 3.1 passed all eight routed self-test combinations. The Gemma
+inventory reports 15,130,165,248 expert weight bytes and 945,635,328
+selected bytes in its metadata top-k scenario, including 535,265,280
+Q4_K selected bytes. Those are compulsory matrix extents, not measured
+memory transactions or savings over stock.
+
+The new rax-live-probe <model> <gpu_layers> 2 --moe-shadow mode
+uses the existing scheduler observer and resident routed library.
+Only first-token, CUDA0, contiguous MUL_MAT_ID with Q4_K/Q5_K,
+one broadcast activation or one activation per selected slot, and
+verified byte/stride/device ownership is eligible. All other shapes,
+devices and formats remain stock and rejection reasons are reported.
+Candidate outputs and status occupy private bounded scratch buffers.
+Original weights, activations, routing IDs and graph output are never
+modified by RAX. The diagnostic synchronizes and reads IDs and output
+on the host after the stock window; this is not the production
+execution path and does not measure speed.
+
+Two prompts each compare ordinary stock, stock with identical selected
+windows, and shadow with the same windows. Only the first decode token
+is instrumented; continuation uses ordinary stock scheduling. Report
+exact output bits per routed shape, selected and distinct expert
+matrix byte extents, bounded per-tensor expert-hit counts, rejected
+layouts, and full decoder bit parity against both controls.
+No observed candidate means no qualification. Even exact shadows
+only nominate shapes for future native substitution and held-out
+decoder validation; the graph itself never receives a RAX output.
+The small routing trace is not a stable expert popularity profile.
+No CUDA source, CUDA headers, CMake or scheduler edits in this commit:
+link the already compiled runtime archive, build only the host probe.
