@@ -1,0 +1,110 @@
+// Standalone native authenticated loopback service, not an Android daemon.
+#include "packed-model.h"
+#include "gguf-session.h"
+#ifdef ROOTS_MOBILE_ONNX
+#include "onnx-session.h"
+#endif
+#include "httplib.h"
+#include <nlohmann/json.hpp>
+#include <cstdlib>
+#include <iostream>
+#include <mutex>
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+using json=nlohmann::json;
+using namespace roots::mobile;
+static unsigned number(const char* s,unsigned low,unsigned high){
+    size_t n=0;auto v=std::stoul(s,&n);
+    require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
+}
+int main(int argc,char** argv)try{
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rwm|rct-project PATH [--id N] [--gpu] [--provider cpu|xnnpack] [--ctx N] [--threads N] [--port N]");
+    const std::string format=argv[1],path=argv[2];
+    unsigned port=18083,threads=4,ctx=512,id=2048;bool gpu=false;std::string provider="cpu";
+    for(int i=3;i<argc;++i){
+        std::string s=argv[i];if(s=="--gpu"){gpu=true;continue;}
+        require(i+1<argc,"missing option value");
+        if(s=="--port")port=number(argv[++i],1024,65535);
+        else if(s=="--threads")threads=number(argv[++i],1,32);
+        else if(s=="--ctx")ctx=number(argv[++i],128,32768);
+        else if(s=="--id")id=number(argv[++i],0,2047);
+        else if(s=="--provider")provider=argv[++i];
+        else throw std::invalid_argument("unknown option");
+    }
+    const char* secret=std::getenv("ROOTS_RESIDENT_API_KEY");
+    require(secret&&std::string(secret).size()>=16&&std::string(secret).size()<=256,"set ROOTS_RESIDENT_API_KEY (16-256 bytes)");
+    const std::string key=secret;
+    struct BackendGuard {bool active=false;~BackendGuard(){if(active)llama_backend_free();}} guard;
+    std::unique_ptr<GgufSession> gguf;std::unique_ptr<PackedMatrix> rct;
+#ifdef ROOTS_MOBILE_ONNX
+    std::unique_ptr<OnnxSession> onnx;
+#endif
+    std::string route;
+    if(format=="gguf"){llama_backend_init();guard.active=true;gguf=std::make_unique<GgufSession>(path,gpu,ctx,threads,threads);route=gguf->device();}
+    else if(format=="rwm"){require(!gpu,"RCT GPU route unavailable");rct=std::make_unique<PackedMatrix>(path);route="rct-packed-cpu-reference";}
+    else if(format=="rct-project"){require(!gpu&&id<2048,"RCT package projection requires --id and CPU");rct=std::make_unique<PackedMatrix>(path,id);route="rct-packed-cpu-reference";}
+    else if(format=="rct")throw std::runtime_error("full RCT package generation requires native Android omitted-weight graph hooks; never substituting base.gguf");
+    else if(format=="onnx"){
+#ifdef ROOTS_MOBILE_ONNX
+        require(!gpu,"choose an explicit ONNX provider, not --gpu");
+        onnx=std::make_unique<OnnxSession>(path,threads,provider);route="ort-requested-"+provider;
+#else
+        throw std::runtime_error("ONNX Runtime not linked; supply ROOTS_MOBILE_ORT_ROOT");
+#endif
+    }else throw std::invalid_argument("unknown model format");
+    const auto model_id=fs::path(path).filename().string();
+    httplib::Server server;std::mutex gate;
+    server.set_payload_max_length(2*1024*1024);
+    server.set_read_timeout(10,0);server.set_write_timeout(30,0);
+    auto send=[](httplib::Response& res,const json& j,int status=200){res.status=status;res.set_content(j.dump(-1,' ',false,json::error_handler_t::replace),"application/json");};
+    auto authorized=[&](const httplib::Request& req,httplib::Response& res){
+        if(req.get_header_value("Authorization")=="Bearer "+key)return true;
+        send(res,{{"error","unauthorized"}},401);return false;
+    };
+    server.Get("/health",[&](const auto& req,auto& res){if(!authorized(req,res))return;send(res,{{"status","ok"},{"backend",route},{"format",format},{"rct_full_generation",false},{"package_integrity_verified",false}});});
+    server.Get("/v1/models",[&](const auto& req,auto& res){if(!authorized(req,res))return;send(res,{{"object","list"},{"data",json::array({{{"id",model_id},{"object","model"},{"backend",route}}})}});});
+    server.Post("/completion",[&](const auto& req,auto& res){
+        if(!authorized(req,res))return;
+        if(!gguf){send(res,{{"error","selected backend does not generate text"}},400);return;}
+        try{
+            auto p=json::parse(req.body);auto mode=p.value("prompt_mode",std::string("raw"));
+            require(mode=="raw"||mode=="formatted","supply a model-formatted prompt; chat rendering not yet exposed");
+            require(p.value("temperature",0.0)==0.0&&!p.value("stream",false),"mobile API currently supports greedy nonstreaming completion");
+            std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock){send(res,{{"error","model busy"}},429);return;}
+            auto r=gguf->complete(p.at("prompt").get<std::string>(),p.value("n_predict",128u));
+            send(res,{{"content",r.content},{"tokens_predicted",r.generated},{"tokens_evaluated",r.prompt_tokens},{"stop",r.stopped},
+                {"timings",{{"prompt_n",r.prompt_tokens},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},{"predicted_ms",r.decode_ms},
+                {"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
+        }catch(const std::exception&){send(res,{{"error","completion rejected or native inference failed"}},400);}
+    });
+    server.Post("/tensor",[&](const auto& req,auto& res){
+        if(!authorized(req,res))return;
+        try{
+            auto p=json::parse(req.body);std::unique_lock<std::mutex> lock(gate,std::try_to_lock);
+            if(!lock){send(res,{{"error","model busy"}},429);return;}
+            auto start=std::chrono::steady_clock::now();
+            json outputs=json::array();
+            if(rct){
+                auto x=p.at("data").get<std::vector<float>>();auto y=rct->project(x);
+                require(y.size()<=262144,"HTTP output limit");
+                outputs.push_back({{"name","output"},{"shape",{rct->rows()}},{"data",y}});
+            }
+#ifdef ROOTS_MOBILE_ONNX
+            else if(onnx){
+                std::vector<FloatTensor> inputs;
+                for(const auto& t:p.at("inputs")){
+                    require(inputs.size()<32,"input count");
+                    inputs.push_back({t.at("name").get<std::string>(),t.at("shape").get<std::vector<int64_t>>(),t.at("data").get<std::vector<float>>()});
+                }
+                size_t n=0;for(auto& t:onnx->run(inputs)){require(t.data.size()<=262144-n,"HTTP output limit");n+=t.data.size();outputs.push_back({{"name",t.name},{"shape",t.shape},{"data",t.data}});}
+            }
+#endif
+            else{send(res,{{"error","selected backend does not expose tensor execution"}},400);return;}
+            send(res,{{"outputs",outputs},{"execute_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()},{"backend",route}});
+        }catch(const std::exception&){send(res,{{"error","tensor request rejected or execution failed"}},400);}
+    });
+    if(!server.bind_to_port("127.0.0.1",int(port)))throw std::runtime_error("loopback port bind failed");
+    std::cout<<"roots_mobile_api_ready=yes port="<<port<<" format="<<format<<" backend="<<route<<" rct_full_generation=no"<<std::endl;
+    return server.listen_after_bind()?0:1;
+}catch(const std::exception& e){std::cerr<<"roots-mobile-api: "<<e.what()<<"\n";return 1;}
