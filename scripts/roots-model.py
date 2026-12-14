@@ -218,6 +218,39 @@ def select_route(rows,goal,minimum=5):
         if metric(r)<metric(best)*(1-minimum/100):best=r
     return best
 
+def preferred_map(model, explicit=None):
+    if explicit:
+        return opt.discover_map(model, [model.parent], explicit)
+    # The tuned map produced by the Vulkan/array calibration is preferable
+    # to a generic adjacent map. Both must pass the existing discovery check.
+    tuned=Path(str(model)+".tuned.rootsmap")
+    if tuned.is_file():
+        return opt.discover_map(model,[model.parent],tuned)
+    return opt.discover_map(model,[model.parent])
+
+def treemap(a):
+    model=a.model.resolve(strict=True)
+    require(model.is_file() and model.suffix.lower()==".gguf","single GGUF required")
+    require(not re.search(r"-\d{5}-of-\d{5}\.gguf$",model.name,re.I),"split GGUF unsupported")
+    size,_,_,meta=gguf.catalog(model)
+    require(meta.get("split.count",1)==1,"split GGUF unsupported")
+    existing=preferred_map(model,a.map)
+    reused=existing is not None
+    if not reused:
+        engine=(a.engine or ROOT/"build/rct/Release/roots-rct.exe").resolve(strict=True)
+        output=(a.output or Path(str(model)+".rootsmap")).resolve()
+        require(not output.exists(),"refusing to overwrite an existing map")
+        channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
+        existing=opt.prepare_map(engine,model,output,channels)
+    elif a.output and a.output.resolve()!=existing:
+        raise ValueError("Matching map already exists; reuse it instead of duplicating shards: "+str(existing))
+    identity=opt.map_identity(existing)
+    print("roots_treemap="+json.dumps(dict(path=str(existing),reused=reused,
+        logical_bytes=size,lanes=len(identity["shards"]),
+        shards=[dict(path=x["path"],bytes=x["bytes"]) for x in identity["shards"]],
+        verification="geometry_and_sample_match")),flush=True)
+    return 0
+
 def main_prepare(a):
     source=a.model.resolve(strict=True)
     require(source.is_file() and source.suffix.lower()==".gguf","single GGUF required")
@@ -230,7 +263,7 @@ def main_prepare(a):
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
     source_id=opt.identity(source,True)
-    requested=a.map.resolve(strict=True) if a.map else None
+    requested=preferred_map(source,a.map)
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
     # Keep source model, runtime and policy in the cache identity. An exact
     # source hash is required even on reuse. Free memory is admission, not ID.
@@ -281,11 +314,20 @@ def main_prepare(a):
             # Reuse the ordinary map, or create one with configured array
             # endpoints. The compact path authenticates every consumed block.
             try:
-                chosen=opt.discover_map(source,[source.parent],requested)
+                chosen=preferred_map(source,requested)
                 if chosen is None:chosen=opt.prepare_map(engine,source,trial/"original.rootsmap",channels)
                 compact=trial/"compact";packed=trial/"packed.rootsmap"
                 run([engine,"prepare-compact",package,compact,"1"],trial/"compact.log")
-                run([engine,"prepare-packed-map",compact,chosen,packed],trial/"packed.log")
+                # Preserve an existing tuned layout unless the operator
+                # explicitly supplies weights for exactly these shard roots.
+                weights=[]
+                if channels:
+                    shard_paths=opt.map_identity(chosen)["shards"]
+                    roots={Path(p).resolve().anchor.casefold():w for p,w in channels}
+                    require(len(roots)==len(channels) and all(Path(x["path"]).anchor.casefold() in roots for x in shard_paths),
+                        "packed weights must cover each existing shard volume")
+                    weights=[roots[Path(x["path"]).anchor.casefold()] for x in shard_paths]
+                run([engine,"prepare-packed-map",compact,chosen,packed,*weights],trial/"packed.log")
                 flags=packed_flags(packed)
                 row=rct_trial(engine,compact,flags,trial,"packed",a.prompt,a.context,a.tokens)
                 require(row["token_sha256"]==reference["token_sha256"],"packed RCT route token mismatch")
@@ -379,12 +421,13 @@ def self_test():
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="action",required=True)
     sub.add_parser("self-test")
-    q=sub.add_parser("prepare")
-    q.add_argument("--model",type=Path,required=True);q.add_argument("--cache",type=Path,required=True)
+    q=sub.add_parser("prepare",aliases=["compile","optimize"])
+    q.add_argument("model_pos",nargs="?",type=Path,help="Source GGUF (or use --model)")
+    q.add_argument("--model",type=Path);q.add_argument("--cache",type=Path,default=Path(os.environ.get("ROOTS_MODEL_CACHE",str(ROOT/"build/model-cache"))))
     q.add_argument("--engine",type=Path);q.add_argument("--probe",type=Path);q.add_argument("--map",type=Path)
     q.add_argument("--device",help="Physical GPU UUID; default greatest available VRAM")
     q.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
-    q.add_argument("--format",choices=("auto","gguf","rct"),default="auto")
+    q.add_argument("--format",choices=("auto","gguf","rct"))
     q.add_argument("--goal",choices=("startup","decode","total"),default="total")
     q.add_argument("--context",type=int,default=1024);q.add_argument("--tokens",type=int,default=32)
     q.add_argument("--prompt",default=PROMPT);q.add_argument("--layers",type=int)
@@ -397,10 +440,21 @@ def main():
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
     t.add_argument("--device");t.add_argument("--out",type=Path)
     t.add_argument("--prompt",default=PROMPT);t.add_argument("--context",type=int,default=1024);t.add_argument("--tokens",type=int,default=96)
+    m=sub.add_parser("treemap",aliases=["rootsmap"],help="Reuse or create an independent weighted model storage array")
+    m.add_argument("model",type=Path);m.add_argument("--map",type=Path)
+    m.add_argument("--output",type=Path);m.add_argument("--engine",type=Path)
+    m.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
     a=p.parse_args()
     if a.action=="self-test":return self_test()
     if a.action=="run":return replay(a)
     if a.action=="qualify-stream":return qualify_stream(a)
+    if a.action in ("treemap","rootsmap"):return treemap(a)
+    require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
+    a.model=a.model or a.model_pos
+    if a.action=="compile":
+        require(a.format in (None,"rct"),"compile requires RCT format")
+        a.format="rct"
+    else:a.format=a.format or "auto"
     require(512<=a.context<=8192 and 16<=a.tokens<=1024 and 1<=a.matrices<=217 and 1<=a.workers<=6
         and (a.layers is None or 1<=a.layers<=256) and .72<=a.min_agreement<=1 and 0<=a.max_kl<=.40
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
