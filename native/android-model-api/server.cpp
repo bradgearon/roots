@@ -1,6 +1,7 @@
 // Standalone native authenticated loopback service, not an Android daemon.
 #include "rax-packed.h"
 #include <roots/projection.hpp>
+#include <roots/rax.hpp>
 #ifdef ROOTS_MOBILE_GGUF
 #include <roots/gguf.hpp>
 #endif
@@ -26,13 +27,13 @@ class NativeProjection {
     rt::GgufDirectory::Tensor spec_;
     rt::Runtime runtime_;
     mem::fabric owner_;
-    rt::mixed::MappedRamProvider cpu_;
+    rt::MixedRaxCpuProvider cpu_;
     rt::mixed::Tensor op_;
     mem::address x_,w_,y_;
     std::vector<rt::mixed::Binding> bindings_;
 public:
-    NativeProjection(const fs::path& file,const std::string& tensor,uint64_t budget):
-        model_(file),spec_(model_.matrix(tensor)),op_(rt::projection(spec_.rows,spec_.cols,spec_.type)){
+    NativeProjection(const fs::path& file,const std::string& tensor,uint64_t budget,unsigned threads):
+        model_(file),spec_(model_.matrix(tensor)),cpu_(std::min(threads,16u)),op_(rt::projection(spec_.rows,spec_.cols,spec_.type)){
         require(spec_.rows<=262144&&spec_.cols<=65536,"HTTP projection geometry");
         const uint64_t xb=spec_.cols*4,yb=spec_.rows*4;
         require(spec_.bytes<=budget&&xb+yb<=budget-spec_.bytes,"native model budget");
@@ -41,6 +42,7 @@ public:
         model_.load(owner_,w_,tensor);
         bindings_={rt::dma::bind(1,x_,xb,false),rt::dma::bind(2,w_,spec_.bytes,false),rt::dma::bind(3,y_,yb,true)};
     }
+    bool uses_rax()const{return cpu_.uses_rax(op_);}
     uint64_t rows()const{return spec_.rows;}
     uint64_t bytes()const{return spec_.bytes;}
     std::string architecture()const{return model_.architecture();}
@@ -94,8 +96,8 @@ int main(int argc,char** argv)try{
 #ifdef ROOTS_MOBILE_GGUF
         require(!gpu&&!tensor.empty(),"native GGUF requires --tensor NAME; GPU graph and full-model generation not yet qualified");
         if(format=="gguf"){
-            gguf=std::make_unique<NativeProjection>(path,tensor,budget);
-            route="roots-assembly-cpu-reference";
+            gguf=std::make_unique<NativeProjection>(path,tensor,budget,threads);
+            route=gguf->uses_rax()?"roots-rax-cpu-fp32":"roots-assembly-cpu-reference";
         }else{
             rt::GgufDirectory directory(path);auto t=directory.matrix(tensor);
             require(t.type==rt::isa::dtype::q4_0||t.type==rt::isa::dtype::q4_k,"RAX named matrix must be Q4_0 or Q4_K");
@@ -131,7 +133,7 @@ int main(int argc,char** argv)try{
         if(req.get_header_value("Authorization")=="Bearer "+key)return true;
         send(res,{{"error","unauthorized"}},401);return false;
     };
-    server.Get("/health",[&](const auto& req,auto& res){
+    server.Get("/health",[&](const httplib::Request& req,httplib::Response& res){
         if(!authorized(req,res))return;
         json result={{"status","ok"},{"backend",route},{"format",format},{"llama",false},{"rct_full_generation",false},{"generation_supported",false},{"package_integrity_verified",false}};
 #ifdef ROOTS_MOBILE_GGUF
@@ -139,15 +141,15 @@ int main(int argc,char** argv)try{
 #endif
         send(res,result);
     });
-    server.Get("/v1/models",[&](const auto& req,auto& res){if(!authorized(req,res))return;send(res,{{"object","list"},{"data",json::array({{{"id",model_id},{"object","model"},{"backend",route}}})}});});
-    server.Post("/completion",[&](const auto& req,auto& res){
+    server.Get("/v1/models",[&](const httplib::Request& req,httplib::Response& res){if(!authorized(req,res))return;send(res,{{"object","list"},{"data",json::array({{{"id",model_id},{"object","model"},{"backend",route}}})}});});
+    server.Post("/completion",[&](const httplib::Request& req,httplib::Response& res){
         if(!authorized(req,res))return;
         send(res,{{"error","Native architecture graph and tokenizer not qualified for text generation; no llama fallback"}},501);
     });
-    server.Post("/tensor",[&](const auto& req,auto& res){
+    server.Post("/tensor",[&](const httplib::Request& req,httplib::Response& res){
         if(!authorized(req,res))return;
         try{
-            auto p=json::parse(req.body);std::unique_lock<std::mutex> lock(gate,std::try_to_lock);
+            json p=json::parse(req.body);std::unique_lock<std::mutex> lock(gate,std::try_to_lock);
             if(!lock){send(res,{{"error","model busy"}},429);return;}
             auto start=std::chrono::steady_clock::now();
             json outputs=json::array();
