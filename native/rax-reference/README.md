@@ -294,3 +294,46 @@ not one scalar FLOP. Cost omits many secondary effects. Actual
 execution requires lowering and qualification. A format candidate
 does not apply to every shape: the tensor policy keeps non-observed
 geometries and MoE on stock. This is not a cached production allowlist.
+
+
+## RAX 2.9 — shared ordered affine execution
+
+RAP1 recognized all 658 Gemma tensors, with all 18 format descriptors and
+10 quantized integer proofs passing. The completed hybrid qualification
+had 25,165,824 identical logits and zero KL across all three rounds.
+10,176 native projections contained 2,208 adjacent preparation
+opportunities. Zero reported free VRAM invalidates speed conclusions.
+
+The q8_1_shared route implements the mathematically derived Q4_K/Q5_K
+optimization. Prepare each 32-code activation group once; store four
+signed 16-bit sums, each covering four adjacent codes and the four codes
+16 lanes away. Each sum is in [-1016,1016]. The ordered dot kernel
+substitutes this integer for two per-row DP4A sum operations, leaving
+scale multiplications, minimum terms and floating reduction order
+unchanged. The actual workspace is 48 bytes/32 activations (codes,
+existing float2 metadata, four int16 sums); RAP1's compact 44-byte
+estimate uses a hypothetical half2 metadata representation. No weight
+expansion or model rewrite.
+
+submit prepares and projects. submit_prepared skips preparation for a
+shared-route plan using the same unmodified input, scratch, column count
+and stream. The caller owns freshness. Live reuse is restricted to the
+next exact scheduler node slot within a split, the same input tensor/data
+and stream, with no intervening stock work; every dispatch consumes the
+capability and every decode clears it. All other formats stay stock in
+the shared policy. Existing ordered/compat routes unchanged.
+
+The standalone runtime test checks the new partial sums independently
+from the packed codes, exact bit parity to ordered on finite inputs,
+new activation generations, expert offsets, read-only reuse and invalid
+spans. The live --shared mode calibrates the existing ordered route and
+then tests the new combined route on the held-out prompts with the same
+windowed control. It uses one round instead of another three-round
+sweep; exact decoder parity remains mandatory. Preparation launch and
+reuse counts are actual submitted operations, not projected savings.
+No production enablement. Timing under memory pressure is not valid.
+
+One necessary CUDA library rebuild adds the new operation. Reuse that
+archive in the existing live build (ROOTS_LLAMA_RAX_RUNTIME_LIB); no
+upstream llama.cpp CUDA shader or scheduler changes. Rebuild the
+standalone optimized test executable to include the new fixture.

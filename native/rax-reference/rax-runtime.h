@@ -7,7 +7,7 @@
 // synchronization, or host activation copy inside submit. This is a C++
 // API, not a serialized plan or stable binary ABI.
 namespace roots::rax2::runtime {
-enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4 };
+enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4, q8_1_shared=5 };
 struct Plan {
     std::uint32_t type{}, rows{}, cols{}, experts{};
     Route route{};
@@ -21,6 +21,8 @@ struct Plan {
 // 6,8,12,13,14; 32 activation codes plus half-rounded scale and sum.
 // q8_1_ordered additionally follows the pinned NVIDIA generic MMVQ
 // partial-dot and reduction schedule. Not a portable bitwise guarantee.
+// q8_1_shared (Q4_K/Q5_K only) adds four int16 partial sums per 32
+// activation codes, preserving ordered's floating-point schedule.
 // Explicit route: FP32 inputs are never silently quantized.
 bool prepare(Plan& out, std::uint32_t type, std::uint32_t rows,
              std::uint32_t cols, std::uint32_t experts, Route route) noexcept;
@@ -31,6 +33,17 @@ bool prepare(Plan& out, std::uint32_t type, std::uint32_t rows,
 // expert selects one contiguous matrix. No transfer or implicit wait.
 // Lengths are bytes, including activation/output. FP32 output.
 cudaError_t submit(const Plan& plan, unsigned expert,
+                   const void* weights, std::size_t weight_bytes,
+                   const float* input, std::size_t input_bytes,
+                   float* output, std::size_t output_bytes,
+                   void* workspace, std::size_t workspace_bytes,
+                   cudaStream_t stream) noexcept;
+// Shared-route only: reuse the workspace produced by a successful submit
+// of q8_1_shared with the same input address, contents, columns and stream.
+// Rows, weight type (12/13), weights and expert may differ. Caller must
+// prove the input/workspace lifetime and absence of intervening writes.
+// This API validates geometry, not the contents or freshness of scratch.
+cudaError_t submit_prepared(const Plan& plan, unsigned expert,
                    const void* weights, std::size_t weight_bytes,
                    const float* input, std::size_t input_bytes,
                    float* output, std::size_t output_bytes,

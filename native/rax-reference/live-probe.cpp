@@ -38,11 +38,11 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered};
+enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared};
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
     case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
-    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";}
+    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -66,6 +66,7 @@ static bool owned(const ggml_tensor* t,ggml_backend_buffer_type_t bt){
 // operations remain stock. Use FP32 for short inputs (notably 704-wide
 // Q8_0 expert-down if a future adapter can support it).
 static rt::Route route(Mode mode,unsigned cols){
+    if(mode==Mode::shared)return rt::Route::q8_1_shared;
     if(mode==Mode::ordered)return rt::Route::q8_1_ordered;
     if(mode==Mode::compat)return rt::Route::q8_1_compat;
     return mode==Mode::residual&&cols>=1024?rt::Route::digit8_residual:rt::Route::fp32;
@@ -88,12 +89,13 @@ using Shape=std::tuple<unsigned,unsigned,unsigned>;
 using ShapePolicy=std::set<Shape>;
 static Shape shape(const rt::Plan& p){return {p.type,p.rows,p.cols};}
 struct Counters{
-    std::uint64_t projections{},source_bytes{},expert_stock{},stream_fallback{},windowed{},adjacent_pairs{},potential_preparation_bytes{};
+    std::uint64_t projections{},source_bytes{},expert_stock{},stream_fallback{},windowed{},adjacent_pairs{},potential_preparation_bytes{},preparation_launches{},preparation_reuses{};
     std::map<unsigned,std::uint64_t> by_type;
     void merge(const Counters& b){
         projections+=b.projections;source_bytes+=b.source_bytes;expert_stock+=b.expert_stock;
         stream_fallback+=b.stream_fallback;windowed+=b.windowed;
         adjacent_pairs+=b.adjacent_pairs;potential_preparation_bytes+=b.potential_preparation_bytes;
+        preparation_launches+=b.preparation_launches;preparation_reuses+=b.preparation_reuses;
         for(auto [t,n]:b.by_type)by_type[t]+=n;
     }
 };
@@ -144,7 +146,7 @@ struct ShadowStat{
 using ShadowStats=std::map<unsigned,ShadowStat>;
 using ShapeStats=std::map<Shape,ShadowError>;
 static const char* digit_label(unsigned k){
-    static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered"};return n[k];
+    static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered","q8_1_shared"};return n[k];
 }
 struct Live {
     Mode mode;
@@ -160,12 +162,19 @@ struct Live {
     ShapeStats ordered_shapes;
     unsigned shadow_seen=0,shadow_skipped=0;
     cudaStream_t previous_stream=nullptr;
+    ggml_tensor* const* next_slot=nullptr;
+    ggml_tensor* const* reusable_slot=nullptr;
+    ggml_backend_t reusable_backend=nullptr;
+    ggml_tensor* reusable_input=nullptr;
+    const void* reusable_data=nullptr;
+    unsigned reusable_cols=0;
+    cudaStream_t reusable_stream=nullptr;
     bool audit=false;
     std::set<unsigned> audited;
     Counters count;
     explicit Live(Mode m,unsigned type=0,const ShapePolicy* shapes=nullptr):mode(m),only_type(type),policy(shapes),
         hook{this,check,window,prepare,dispatch,true,m==Mode::shadow?after_stock:nullptr}{
-        if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered){
+        if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered||m==Mode::shared){
             ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));
         }
         if(m==Mode::shadow){
@@ -186,6 +195,7 @@ struct Live {
     }
     static int window(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
         auto& s=*static_cast<Live*>(u);
+        s.next_slot=nullptr;
         if(n<=0)return 0;
         rt::Plan p;
         if(s.match(b,nodes[0],p)){
@@ -193,7 +203,7 @@ struct Live {
             // on a selected numerical policy. No input identity survives
             // a stock window, decode, or allocator reuse. This is a
             // potential saving, not an implemented or measured cache.
-            if(s.mode==Mode::ordered&&n>=2){
+            if((s.mode==Mode::ordered||s.mode==Mode::shared)&&n>=2){
                 rt::Plan next;
                 auto* a=nodes[0]->src[1];
                 auto* z=nodes[1];
@@ -201,6 +211,7 @@ struct Live {
                    p.cols==next.cols&&p.route==next.route){
                     ++s.count.adjacent_pairs;
                     s.count.potential_preparation_bytes+=next.workspace_bytes;
+                    if(s.mode==Mode::shared)s.next_slot=nodes+1;
                 }
             }
             return 1;
@@ -316,6 +327,7 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return -1;
+            auto expected_slot=std::exchange(s.reusable_slot,nullptr);
             rt::Plan p;
             if(n!=1||!s.match(b,nodes[0],p))return 0;
             ++s.count.windowed;
@@ -330,8 +342,21 @@ struct Live {
             s.previous_stream=stream;
             need(p.workspace_bytes<=scratch_bytes&&(!p.workspace_bytes||s.scratch),"live workspace");
             auto* t=nodes[0];auto* w=t->src[0];auto* x=t->src[1];
-            ck(rt::submit(p,0,w->data,ggml_nbytes(w),static_cast<const float*>(x->data),ggml_nbytes(x),
+            // A reusable activation may cross only the exact next node
+            // slot in this split. Every dispatch consumes the capability;
+            // stock, fallback, stream change or new decode invalidates it.
+            bool reuse=s.mode==Mode::shared&&expected_slot==nodes&&s.reusable_backend==b&&
+                s.reusable_input==x&&s.reusable_data==x->data&&s.reusable_cols==p.cols&&s.reusable_stream==stream;
+            auto fn=reuse?rt::submit_prepared:rt::submit;
+            ck(fn(p,0,w->data,ggml_nbytes(w),static_cast<const float*>(x->data),ggml_nbytes(x),
                         static_cast<float*>(t->data),ggml_nbytes(t),s.scratch,s.scratch?scratch_bytes:0,stream));
+            if(s.mode==Mode::shared){
+                if(reuse)++s.count.preparation_reuses;
+                else ++s.count.preparation_launches;
+                s.reusable_slot=s.next_slot;
+                s.reusable_backend=b;s.reusable_input=x;s.reusable_data=x->data;
+                s.reusable_cols=p.cols;s.reusable_stream=stream;
+            }
             ++s.count.projections;s.count.source_bytes+=p.weight_bytes;++s.count.by_type[p.type];
             if(s.audit)s.observe(b,t,p);
             return 1;
@@ -340,6 +365,8 @@ struct Live {
     void decode(llama_context* c,std::vector<Token>& tokens,bool warm){
         audit=warm;
         previous_stream=nullptr; // prior call retired at llama_synchronize
+        next_slot=nullptr;reusable_slot=nullptr;reusable_backend=nullptr;
+        reusable_input=nullptr;reusable_data=nullptr;reusable_stream=nullptr;reusable_cols=0;
         auto* prev=roots_live_graph_set(mode==Mode::stock?nullptr:&hook);
         struct Scope{roots_live_graph_hook* p;~Scope(){roots_live_graph_set(p);}}scope{prev};
         auto status=llama_decode(c,llama_batch_get_one(tokens.data(),int(tokens.size())));
@@ -431,7 +458,7 @@ static double median(std::vector<double> x){
     need(!x.empty(),"empty timing samples");std::sort(x.begin(),x.end());return x[x.size()/2];
 }
 static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& stats,
-                          const ShapeStats& shapes,unsigned skipped){
+                          const ShapeStats& shapes,unsigned skipped,bool shared=false){
     ShapePolicy policy;
     std::set<unsigned> types;
     for(const auto& [key,e]:shapes){
@@ -439,7 +466,7 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
         auto it=stats.find(type);
         bool type_exact=it!=stats.end()&&exact(it->second.error[4])&&
             it->second.error[4].total_nodes==it->second.nodes;
-        bool admit=!skipped&&type_exact&&exact(e)&&e.total_nodes>=2;
+        bool admit=!skipped&&type_exact&&exact(e)&&e.total_nodes>=2&&(!shared||type==12||type==13);
         if(admit){policy.insert(key);types.insert(type);}
         std::cout<<"rax_policy_shape type="<<type<<" rows="<<rows<<" cols="<<cols
             <<" exact_projections="<<e.exact_nodes<<" total_projections="<<e.total_nodes
@@ -458,22 +485,23 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
     };
     std::vector<double> stock_times,window_times,native_times;
     bool quality=true;
-    std::uint64_t total_projections=0,total_pairs=0,total_prep_bytes=0;
+    std::uint64_t total_projections=0,total_pairs=0,total_prep_bytes=0,total_preparations=0,total_reuses=0;
+    Mode candidate=shared?Mode::shared:Mode::ordered;
     // Three paired rounds to reduce timing noise. Stock is always the
     // teacher for that round. Windowed control uses the same allowlist;
     // reverse candidate/control order on the middle round.
-    for(unsigned round=0;round<3;++round){
+    for(unsigned round=0;round<(shared?1u:3u);++round){
         Compare window_cmp,native_cmp;Counters count;
         double stock_ms=0,window_ms=0,native_ms=0;unsigned timed=0;
         for(const char* prompt:prompts){
             auto stock=run(model,prompt,steps,Mode::stock,nullptr);
             Trial window,native;
             if(round%2){
-                native=run(model,prompt,steps,Mode::ordered,&stock,0,&policy);
+                native=run(model,prompt,steps,candidate,&stock,0,&policy);
                 window=run(model,prompt,steps,Mode::windowed,&stock,0,&policy);
             }else{
                 window=run(model,prompt,steps,Mode::windowed,&stock,0,&policy);
-                native=run(model,prompt,steps,Mode::ordered,&stock,0,&policy);
+                native=run(model,prompt,steps,candidate,&stock,0,&policy);
             }
             window_cmp.add(stock,window);native_cmp.add(stock,native);count.merge(native.count);
             need(stock.timed_steps==window.timed_steps&&stock.timed_steps==native.timed_steps,"policy timing counts");
@@ -484,11 +512,13 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
         bool logits_exact=native_cmp.total_logits&&native_cmp.exact_logits==native_cmp.total_logits;
         bool coverage=count.projections>0&&count.stream_fallback==0;
         for(unsigned type:types)if(!count.by_type.contains(type))coverage=false;
+        if(shared)coverage&=count.preparation_launches+count.preparation_reuses==count.projections&&count.preparation_reuses<=count.adjacent_pairs;
         double kl=native_cmp.kl/native_cmp.steps;
         bool pass=control_exact&&logits_exact&&coverage&&native_cmp.matches==native_cmp.steps&&kl<=1e-4;
         quality&=pass;
         stock_times.push_back(stock_ms/timed);window_times.push_back(window_ms/timed);native_times.push_back(native_ms/timed);
         total_projections+=count.projections;total_pairs+=count.adjacent_pairs;total_prep_bytes+=count.potential_preparation_bytes;
+        total_preparations+=count.preparation_launches;total_reuses+=count.preparation_reuses;
         std::cout<<"rax_policy_round="<<round<<" teacher_tokens="<<native_cmp.steps
             <<" stock_tps="<<1000*timed/stock_ms<<" matched_window_tps="<<1000*timed/window_ms
             <<" native_tps="<<1000*timed/native_ms<<" top1_agreement="<<double(native_cmp.matches)/native_cmp.steps
@@ -496,6 +526,7 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
             <<" exact_logits="<<native_cmp.exact_logits<<" total_logits="<<native_cmp.total_logits
             <<" matched_window_exact="<<(control_exact?"yes":"no")<<" native_projections="<<count.projections
             <<" stream_fallbacks="<<count.stream_fallback<<" potential_adjacent_reuse="<<count.adjacent_pairs
+            <<" preparation_launches="<<count.preparation_launches<<" preparation_reuses="<<count.preparation_reuses
             <<" quality="<<(pass?"pass":"fail")<<std::endl;
         for(auto [type,n]:count.by_type)std::cout<<"rax_policy_coverage round="<<round<<" type="<<type<<" projections="<<n<<'\n';
     }
@@ -507,15 +538,17 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
         <<" median_native_tps="<<1000/native<<" speedup_vs_stock="<<stock/native
         <<" speedup_vs_matched_window="<<window/native<<" native_projections="<<total_projections
         <<" potential_adjacent_reuse="<<total_pairs<<" potential_preparation_bytes="<<total_prep_bytes
-        <<" preparation_reused=no production_enabled=no"<<std::endl;
+        <<" route="<<label(candidate)<<" preparation_launches="<<total_preparations
+        <<" preparation_reuses="<<total_reuses<<" preparation_reused="<<(total_reuses?"yes":"no")
+        <<" timing_rounds="<<(shared?1:3)<<" production_enabled=no"<<std::endl;
     return 0;
 }
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified]");
+    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc==5?argv[4]:"";
-    bool strict=option=="--require-quality",qualified_policy=option=="--qualified",ordered=option=="--ordered",compat=option=="--compat"||ordered,
+    bool strict=option=="--require-quality",shared_policy=option=="--shared",qualified_policy=option=="--qualified"||shared_policy,ordered=option=="--ordered",compat=option=="--compat"||ordered,
         diagnose=option=="--diagnose"||compat,shadow=option=="--shadow"||qualified_policy;
     Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
     need(argc<5||strict||diagnose||shadow,"unknown option");
@@ -578,7 +611,7 @@ int main(int argc,char** argv)try{
         }
         std::cout<<"rax_shadow_validated=yes stock_logits_identical=yes projections="<<nodes
             <<" skipped="<<skipped<<" downstream_stock=yes production_enabled=no"<<std::endl;
-        if(qualified_policy)return qualify_policy(model.get(),steps,stats,shapes,skipped);
+        if(qualified_policy)return qualify_policy(model.get(),steps,stats,shapes,skipped,shared_policy);
         if(shadow)return 0;
         // Change one weight type at a time using the requested numerical
         // policy. The all-windowed control is an additional baseline, not

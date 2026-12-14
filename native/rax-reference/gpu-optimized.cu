@@ -515,6 +515,57 @@ template<int T> void runtime_test(const std::vector<std::uint8_t>& raw,unsigned 
         need(!rt::prepare(rejected,T,rows,cols,experts,rt::Route::q8_1_compat),"unqualified compat format");
         need(!rt::prepare(rejected,T,rows,cols,experts,rt::Route::q8_1_ordered),"unqualified ordered format");
     }
+    if constexpr(T==12||T==13){
+        rt::Plan ordered,shared;
+        need(rt::prepare(ordered,T,rows,cols,experts,rt::Route::q8_1_ordered),"ordered plan");
+        need(rt::prepare(shared,T,rows,cols,experts,rt::Route::q8_1_shared),"shared plan");
+        need(shared.workspace_bytes==std::size_t(cols)*3/2&&shared.workspace_bytes<=scratch.n,"shared geometry");
+        auto prepared=[&](unsigned expert,const rt::Plan& plan,std::size_t bytes){
+            return rt::submit_prepared(plan,expert,weights.p,weights.n,input.p,input.n*4,
+                       out.p,out.n*4,scratch.p,bytes,stream.s);
+        };
+        need(prepared(0,ordered,scratch.n)==cudaErrorInvalidValue,"nonshared reuse accepted");
+        need(prepared(experts,shared,scratch.n)==cudaErrorInvalidValue,"shared expert range");
+        need(prepared(0,shared,shared.workspace_bytes-1)==cudaErrorInvalidValue,"shared short workspace");
+        for(unsigned trial=0;trial<3;++trial){
+            for(auto& a:x)a=float(int(rng()%20001)-10000)/7191.0f;
+            if(!trial)std::fill(x.begin(),x.begin()+32,0.0f);
+            if(trial==1){for(unsigned j=0;j<32;++j)x[j]=(j%2)?-127.0f:127.0f;}
+            if(trial==2){for(unsigned j=0;j<32;++j)x[j]=127.0f;}
+            ck(cudaMemcpyAsync(input.p,x.data(),input.n*4,cudaMemcpyHostToDevice,stream.s));
+            std::vector<std::vector<float>> refs;
+            for(unsigned e=0;e<experts;++e){
+                ck(call(ordered,e));ck(cudaStreamSynchronize(stream.s));refs.push_back(out.read());
+            }
+            ck(call(shared,0));ck(cudaStreamSynchronize(stream.s));
+            auto same_bits=[](const std::vector<float>& a,const std::vector<float>& b){
+                return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[](float x,float y){
+                    return std::bit_cast<std::uint32_t>(x)==std::bit_cast<std::uint32_t>(y);
+                });
+            };
+            need(same_bits(refs[0],out.read()),"shared fresh ordered bit parity");
+            auto bytes=scratch.read();
+            std::size_t sum_off=cols+std::size_t(cols/32)*8;
+            for(unsigned g=0;g<cols/32;++g)for(unsigned j=0;j<4;++j){
+                int expected=0;
+                for(unsigned k=0;k<4;++k){
+                    expected+=sbyte(bytes[g*32+4*j+k])+sbyte(bytes[g*32+4*j+k+16]);
+                }
+                unsigned raw=unsigned(get_le(bytes,sum_off+2*(4*g+j),2));
+                int got=raw<32768?int(raw):int(raw)-65536;
+                need(got==expected&&std::abs(got)<=1016,"shared partial sum exact");
+            }
+            for(unsigned e=0;e<experts;++e){
+                ck(prepared(e,shared,scratch.n));ck(cudaStreamSynchronize(stream.s));
+                need(same_bits(refs[e],out.read()),"shared reuse ordered bit parity");
+            }
+            need(bytes==scratch.read(),"prepared workspace mutated");
+        }
+        std::cout<<"rax_shared_runtime type="<<T<<" partial_sums_exact=yes bitwise_ordered=yes changed_input=yes expert_reuse=yes workspace_bytes="<<shared.workspace_bytes<<'\n';
+    }else{
+        rt::Plan rejected;
+        need(!rt::prepare(rejected,T,rows,cols,experts,rt::Route::q8_1_shared),"unsupported shared format");
+    }
     if constexpr(T==12){
         if(!real){
             Graph graph;ck(cudaStreamBeginCapture(stream.s,cudaStreamCaptureModeThreadLocal));
