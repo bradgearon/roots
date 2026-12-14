@@ -6,6 +6,7 @@
 #include "../memory-fabric/native-cuda-provider.h"
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -48,28 +49,45 @@ struct Scratch {
     cudaStream_t stream=nullptr;
     float* input=nullptr,*output=nullptr;
     void* workspace=nullptr,*reference_weight=nullptr;
+    // One pinned host and one device packet in each direction.
+    // Ingress: [FP32 activation][expert table][int32 IDs].
+    // Egress: [FP32 results for this group][uint32 status for this group].
+    // K-block column count is divisible by 256, hence input_bytes is
+    // 1024-byte aligned; table and ID starts need no extra padding.
+    std::uint8_t* ingress=nullptr,*egress=nullptr;
+    void* host_ingress=nullptr,*host_egress=nullptr;
     rt::ExpertRegion* table=nullptr;
     std::int32_t* ids=nullptr;
-    std::uint32_t* status=nullptr;
-    Scratch(std::shared_ptr<native_cuda_context> c,const Fixture& a,unsigned slots):context(std::move(c)){
+    const std::size_t input_bytes,table_bytes,ingress_bytes,egress_bytes;
+    Scratch(std::shared_ptr<native_cuda_context> c,const Fixture& a,unsigned slots):
+        context(std::move(c)),input_bytes(std::size_t(a.cols)*sizeof(float)),
+        table_bytes(std::size_t(a.experts)*sizeof(rt::ExpertRegion)),
+        ingress_bytes(input_bytes+table_bytes+std::size_t(slots)*sizeof(std::int32_t)),
+        egress_bytes(std::size_t(a.rows)*slots*sizeof(float)+std::size_t(slots)*sizeof(std::uint32_t)){
+        need(input_bytes%alignof(rt::ExpertRegion)==0&&table_bytes%alignof(std::int32_t)==0,"packet alignment");
         native_cuda_context::scope scope(*context);
         try{
             ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-            ck(cudaMalloc(reinterpret_cast<void**>(&input),std::size_t(a.cols)*4));
-            ck(cudaMalloc(reinterpret_cast<void**>(&output),std::size_t(a.rows)*slots*4));
+            ck(cudaMalloc(reinterpret_cast<void**>(&ingress),ingress_bytes));
+            ck(cudaMalloc(reinterpret_cast<void**>(&egress),egress_bytes));
+            ck(cudaMallocHost(&host_ingress,ingress_bytes));
+            ck(cudaMallocHost(&host_egress,egress_bytes));
+            input=reinterpret_cast<float*>(ingress);
+            table=reinterpret_cast<rt::ExpertRegion*>(ingress+input_bytes);
+            ids=reinterpret_cast<std::int32_t*>(ingress+input_bytes+table_bytes);
+            output=reinterpret_cast<float*>(egress);
             ck(cudaMalloc(&workspace,a.shared.workspace_bytes));
             ck(cudaMalloc(&reference_weight,host_size(a.expert_bytes)));
-            ck(cudaMalloc(reinterpret_cast<void**>(&table),std::size_t(a.experts)*sizeof(rt::ExpertRegion)));
-            ck(cudaMalloc(reinterpret_cast<void**>(&ids),std::size_t(slots)*sizeof(std::int32_t)));
-            ck(cudaMalloc(reinterpret_cast<void**>(&status),std::size_t(slots)*sizeof(std::uint32_t)));
         }catch(...){cleanup();throw;}
     }
     void retire()noexcept{if(stream&&cudaStreamSynchronize(stream)!=cudaSuccess)std::abort();}
     void cleanup()noexcept{
-        retire();if(status)(void)cudaFree(status);if(ids)(void)cudaFree(ids);if(table)(void)cudaFree(table);
+        retire();
         if(reference_weight)(void)cudaFree(reference_weight);
-        if(workspace)(void)cudaFree(workspace);if(output)(void)cudaFree(output);
-        if(input)(void)cudaFree(input);if(stream)(void)cudaStreamDestroy(stream);
+        if(workspace)(void)cudaFree(workspace);
+        if(ingress)(void)cudaFree(ingress);if(egress)(void)cudaFree(egress);
+        if(host_ingress)(void)cudaFreeHost(host_ingress);if(host_egress)(void)cudaFreeHost(host_egress);
+        if(stream)(void)cudaStreamDestroy(stream);
     }
     ~Scratch(){try{native_cuda_context::scope scope(*context);cleanup();}catch(...){std::abort();}}
     Scratch(const Scratch&)=delete;Scratch& operator=(const Scratch&)=delete;
@@ -92,6 +110,9 @@ int main(int argc,char** argv)try{
     auto ctx=std::make_shared<native_cuda_context>();
     auto engine=std::make_shared<native_cuda_engine>(ctx);
     Scratch scratch(ctx,a,max_slots);
+    std::cout<<"rax_fabric_packet_staging=yes pinned_host_bytes="<<scratch.ingress_bytes+scratch.egress_bytes
+        <<" device_packet_bytes="<<scratch.ingress_bytes+scratch.egress_bytes
+        <<" one_stream=yes"<<std::endl;
     using tier=tiered_residency::tier;
     tiered_residency cache("ram",std::make_shared<native_cuda_provider>(ctx,true),payload,
         "gpu",std::make_shared<native_cuda_provider>(ctx,false),payload,1024,
@@ -139,6 +160,7 @@ int main(int argc,char** argv)try{
     auto phase=[&](const char* name,bool indirect=true){
         auto before=cache.stats().get();auto begin=clock_type::now();
         std::uint64_t launches=0,preparations=0,slots_total=0,metadata_upload=0,table_clear=0;
+        std::uint64_t ingress_copies=0,egress_copies=0,ingress_payload=0,egress_payload=0,retirements=0;
         for(unsigned g=0;g<a.groups.size();++g){
             fill_input(g);std::vector<std::string> keys;
             for(auto id:a.groups[g])keys.push_back(key(id));
@@ -148,63 +170,98 @@ int main(int argc,char** argv)try{
                 for(const auto& v:regions)bindings.push_back({v.location,v.length,false});
                 f.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
                     native_cuda_context::scope scope(*ctx);
-                    // Keep host upload buffers alive even when a submission
-                    // fails and the catch path must retire outstanding work.
-                    std::vector<rt::ExpertRegion> table(indirect?a.experts:0);
-                    std::vector<std::int32_t> ids;
-                    ids.reserve(indirect?spans.size():0);
+                    // Pack activation and routing metadata in a single
+                    // persistent pinned buffer. Resolve every native pointer
+                    // under the fabric lock and keep the entire group leased
+                    // until all stream work, including table clear, retires.
                     try{
-                        native_cuda_upload_retired(reinterpret_cast<CUdeviceptr>(scratch.input),input.data(),input.size()*4);
-                        slots_total+=spans.size();
-                        for(unsigned slot=0;slot<spans.size();++slot){
+                        need(spans.size()==keys.size()&&spans.size()==a.groups[g].size(),"fabric slot count");
+                        const auto slots=spans.size();
+                        const auto out_bytes=got.size()*sizeof(float);
+                        const auto id_bytes=slots*sizeof(std::int32_t);
+                        const auto status_bytes=indirect?slots*sizeof(std::uint32_t):0;
+                        const auto upload_bytes=scratch.input_bytes+(indirect?scratch.table_bytes+id_bytes:0);
+                        const auto download_bytes=out_bytes+status_bytes;
+                        need(input.size()*sizeof(float)==scratch.input_bytes&&
+                            upload_bytes<=scratch.ingress_bytes&&download_bytes<=scratch.egress_bytes,"packet extent");
+                        auto* host_in=static_cast<std::uint8_t*>(scratch.host_ingress);
+                        auto* host_out=static_cast<const std::uint8_t*>(scratch.host_egress);
+                        std::memcpy(host_in,input.data(),scratch.input_bytes);
+                        if(indirect)std::memset(host_in+scratch.input_bytes,0,scratch.table_bytes);
+                        // Max slots is bounded by fixture validation (32).
+                        const void* pointers[32]{};
+                        slots_total+=slots;
+                        for(unsigned slot=0;slot<slots;++slot){
                             const auto& v=spans[slot];auto* gpu=dynamic_cast<native_cuda_buffer*>(v.data);
                             need(gpu&&gpu->context()==ctx.get()&&v.length==a.expert_bytes,"expert lease");
                             auto address=gpu->native_range(v.offset,v.length);
+                            pointers[slot]=reinterpret_cast<const void*>(address);
                             if(indirect){
-                                auto id=a.groups[g][slot];
-                                table.at(id)={std::uint64_t(address),v.length};
-                                ids.push_back(static_cast<std::int32_t>(id));
-                                continue;
+                                const auto id=static_cast<std::int32_t>(a.groups[g][slot]);
+                                const rt::ExpertRegion region{std::uint64_t(address),v.length};
+                                std::memcpy(host_in+scratch.input_bytes+std::size_t(id)*sizeof(region),&region,sizeof(region));
+                                std::memcpy(host_in+scratch.input_bytes+scratch.table_bytes+std::size_t(slot)*sizeof(id),&id,sizeof(id));
                             }
-                            auto* ptr=reinterpret_cast<const void*>(address);
-                            auto fn=slot?rt::submit_prepared:rt::submit;
-                            ck(fn(a.shared,0,ptr,host_size(v.length),scratch.input,input.size()*4,
-                                scratch.output+std::size_t(slot)*a.rows,std::size_t(a.rows)*4,
-                                scratch.workspace,a.shared.workspace_bytes,scratch.stream));
-                            ++launches;if(!slot)++preparations;
                         }
+                        rt::RoutedPlan routed;
                         if(indirect){
-                            rt::RoutedPlan routed;
                             need(rt::prepare_routed(routed,a.type,a.rows,a.cols,a.experts,
-                                unsigned(ids.size()),1,rt::Route::q8_1_shared),"indirect fabric plan");
-                            need(routed.workspace_bytes==a.shared.workspace_bytes,"broadcast workspace");
-                            const auto tb=table.size()*sizeof(rt::ExpertRegion),ib=ids.size()*sizeof(std::int32_t);
-                            // Host data and leased native addresses live through
-                            // synchronization. No expert payload is repacked.
-                            ck(cudaMemcpyAsync(scratch.table,table.data(),tb,cudaMemcpyHostToDevice,scratch.stream));
-                            ck(cudaMemcpyAsync(scratch.ids,ids.data(),ib,cudaMemcpyHostToDevice,scratch.stream));
-                            ck(rt::submit_routed_indirect(routed,scratch.table,tb,scratch.input,input.size()*4,
-                                scratch.ids,ib,scratch.output,got.size()*4,scratch.status,routed.status_bytes,
-                                scratch.workspace,a.shared.workspace_bytes,scratch.stream));
-                            ++launches;++preparations;metadata_upload+=tb+ib;
-                            // Invalidate all borrowed addresses before returning
-                            // the lease. The clear is ordered after the kernel.
-                            ck(cudaMemsetAsync(scratch.table,0,tb,scratch.stream));table_clear+=tb;
+                                unsigned(slots),1,rt::Route::q8_1_shared),"indirect fabric plan");
+                            need(routed.workspace_bytes==a.shared.workspace_bytes&&
+                                routed.input_bytes==scratch.input_bytes&&routed.output_bytes==out_bytes&&
+                                routed.id_bytes==id_bytes&&routed.status_bytes==status_bytes,"packet plan geometry");
                         }
-                        // Retire before the read lease ends, even on failure.
-                        ck(cudaStreamSynchronize(scratch.stream));
+                        // One asynchronous ingress copy for BOTH controls;
+                        // the loop only uploads the activation prefix.
+                        ck(cudaMemcpyAsync(scratch.ingress,host_in,upload_bytes,cudaMemcpyHostToDevice,scratch.stream));
+                        ++ingress_copies;ingress_payload+=upload_bytes;
                         if(indirect){
-                            std::vector<std::uint32_t> flags(ids.size());
-                            ck(cudaMemcpy(flags.data(),scratch.status,flags.size()*sizeof(std::uint32_t),cudaMemcpyDeviceToHost));
-                            for(auto flag:flags)need(flag==0,"indirect fabric region status");
+                            auto* status=reinterpret_cast<std::uint32_t*>(scratch.egress+out_bytes);
+                            ck(rt::submit_routed_indirect(routed,scratch.table,scratch.table_bytes,
+                                scratch.input,scratch.input_bytes,scratch.ids,id_bytes,
+                                scratch.output,out_bytes,status,status_bytes,scratch.workspace,
+                                a.shared.workspace_bytes,scratch.stream));
+                            ++launches;++preparations;metadata_upload+=scratch.table_bytes+id_bytes;
+                            // Retain the device-side invalidation before
+                            // ending the lease. It is not counted as a dot
+                            // kernel; the extra memset remains in the timing.
+                            ck(cudaMemsetAsync(scratch.table,0,scratch.table_bytes,scratch.stream));
+                            table_clear+=scratch.table_bytes;
+                        }else{
+                            for(unsigned slot=0;slot<slots;++slot){
+                                auto fn=slot?rt::submit_prepared:rt::submit;
+                                ck(fn(a.shared,0,pointers[slot],host_size(a.expert_bytes),scratch.input,scratch.input_bytes,
+                                    scratch.output+std::size_t(slot)*a.rows,std::size_t(a.rows)*sizeof(float),
+                                    scratch.workspace,a.shared.workspace_bytes,scratch.stream));
+                                ++launches;if(!slot)++preparations;
+                            }
                         }
-                        ck(cudaMemcpy(got.data(),scratch.output,got.size()*4,cudaMemcpyDeviceToHost));
+                        // Output and status share one contiguous result
+                        // packet. One readback, one stream retirement;
+                        // no separate default-stream sync or status copy.
+                        ck(cudaMemcpyAsync(scratch.host_egress,scratch.egress,download_bytes,cudaMemcpyDeviceToHost,scratch.stream));
+                        ++egress_copies;egress_payload+=download_bytes;
+                        ck(cudaStreamSynchronize(scratch.stream));++retirements;
+                        if(indirect){
+                            for(unsigned slot=0;slot<slots;++slot){
+                                std::uint32_t flag;
+                                std::memcpy(&flag,host_out+out_bytes+std::size_t(slot)*sizeof(flag),sizeof(flag));
+                                need(flag==0,"indirect fabric region status");
+                            }
+                            // Do not keep borrowed pointers in host staging
+                            // beyond the successful lease.
+                            std::memset(host_in+scratch.input_bytes,0,scratch.table_bytes+id_bytes);
+                        }
+                        std::memcpy(got.data(),host_out,out_bytes);
                     }catch(...){scratch.retire();throw;}
                 });
             }).get();
             need(same(got,expected[g]),"fabric expert output differs from original ordered projection");
             comparisons+=got.size();
         }
+        need(ingress_copies==a.groups.size()&&egress_copies==a.groups.size()&&
+            retirements==a.groups.size()&&preparations==a.groups.size()&&
+            launches==(indirect?std::uint64_t(a.groups.size()):slots_total),"packet operation accounting");
         auto after=cache.stats().get();
         std::cout<<"rax_fabric_phase="<<name<<" source_bytes="<<after.source_bytes-before.source_bytes
             <<" uploaded_bytes="<<after.promoted_bytes-before.promoted_bytes
@@ -214,7 +271,11 @@ int main(int argc,char** argv)try{
             <<" route="<<(indirect?"indirect":"loop")<<" preparation_launches="<<preparations
             <<" preparation_reuses="<<slots_total-preparations<<" selected_slots="<<slots_total
             <<" projection_launches="<<launches<<" metadata_upload_bytes="<<metadata_upload
-            <<" table_clear_bytes="<<table_clear<<" wall_ms="<<ms(begin)<<" exact=yes\n";
+            <<" table_clear_bytes="<<table_clear
+            <<" ingress_copies="<<ingress_copies<<" egress_copies="<<egress_copies
+            <<" ingress_payload_bytes="<<ingress_payload<<" egress_payload_bytes="<<egress_payload
+            <<" stream_retirements="<<retirements<<" pinned_packets=yes"
+            <<" wall_ms="<<ms(begin)<<" exact=yes\n";
         return after;
     };
     auto cold=phase("cold");
