@@ -316,7 +316,8 @@ int native_child(const fs::path& path,int argc,wchar_t** argv,int first){
 int unified(int argc,wchar_t** argv){
     auto bin=module_path().parent_path(),root=find_root(bin);
     if(argc<2||std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h"){
-        std::cout<<"roots.exe compile MODEL.gguf [options]\n"
+        std::cout<<"roots.exe compile MODEL.gguf [options] (adaptive resident RCT by default)\n"
+            <<"  --legacy-compile selects the previous limited-matrix compiler\n"
             <<"roots.exe treemap MODEL.gguf\n"
             <<"roots.exe requalify --plan PLAN [--rax auto|all|q6|off]\n"
             <<"roots.exe run --plan PLAN [--rax all|q6|off|plan] [--prompt TEXT | --interactive] [--benchmark N]\n"
