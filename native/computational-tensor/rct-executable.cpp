@@ -809,10 +809,13 @@ public:
         }
     }
     void upload(ggml_backend_t backend,ggml_tensor* tensor,std::uint64_t at,std::size_t n){
-        require(options_.direct&&reader_&&backend&&tensor&&n&&at<=base_.bytes&&n<=base_.bytes-at&&n==ggml_nbytes(tensor),
-            "direct startup upload binding");
+        require(tensor&&n==ggml_nbytes(tensor),"direct startup tensor extent");
+        upload_slice(backend,tensor,at,n,0);
+    }
+    void upload_slice(ggml_backend_t backend,ggml_tensor* tensor,std::uint64_t at,std::size_t n,std::size_t dst){
+        require(options_.direct&&reader_&&backend&&tensor&&n&&at<=base_.bytes&&n<=base_.bytes-at&&
+            dst<=ggml_nbytes(tensor)&&n<=ggml_nbytes(tensor)-dst,"direct startup upload binding");
         require_live_range(at,n);
-        std::size_t dst=0;
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
             auto take=std::size_t(std::min<std::uint64_t>(n,w.n-rel));require(take,"direct startup progress");
@@ -1738,12 +1741,23 @@ struct Generator{
     void load_sorted_destinations(){
         auto& tensors=state.deferred;
         require(p.ahead&&!tensors.empty(),"sorted RootsMap destinations");
-        std::stable_sort(tensors.begin(),tensors.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
-        std::vector<roots_rct_load_range> ranges;ranges.reserve(tensors.size());
+        // Sort window-sized fragments, not whole tensors: tied embedding
+        // destinations may overlap several windows. Visit each window once
+        // and scatter its payload to every consumer before retirement.
+        struct Fragment{ggml_tensor* tensor;std::uint64_t offset,bytes,dst;};
+        const auto window=std::uint64_t(p.startup.window_mib)*1024*1024;
+        std::vector<Fragment> fragments;
         for(const auto& t:tensors){
-            require(t.tensor&&t.tensor->buffer&&t.tensor->data&&t.bytes==ggml_nbytes(t.tensor),"sorted destination extent");
-            ranges.push_back({t.offset,t.bytes});
+            require(t.tensor&&t.tensor->buffer&&t.tensor->data&&t.bytes==ggml_nbytes(t.tensor)&&
+                t.offset<=p.file_bytes&&t.bytes<=p.file_bytes-t.offset,"sorted destination extent");
+            for(std::uint64_t dst=0;dst<t.bytes;){
+                const auto at=t.offset+dst,n=std::min(t.bytes-dst,window-at%window);
+                fragments.push_back({t.tensor,at,n,dst});dst+=n;
+            }
         }
+        std::stable_sort(fragments.begin(),fragments.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+        std::vector<roots_rct_load_range> ranges;ranges.reserve(fragments.size());
+        for(const auto& t:fragments)ranges.push_back({t.offset,t.bytes});
         auto dev=ggml_backend_dev_by_name("CUDA0");require(dev,"sorted ingress CUDA0");
         auto deleter=[](ggml_backend_t b){if(b){ggml_backend_synchronize(b);ggml_backend_free(b);}};
         std::unique_ptr<ggml_backend,decltype(deleter)> backend(ggml_backend_dev_init(dev,nullptr),deleter);
@@ -1751,13 +1765,13 @@ struct Generator{
         const auto begin=Clock::now();
         p.ahead->prepare(ranges.data(),ranges.size());
         std::uint64_t host_bytes=0,gpu_bytes=0;
-        for(const auto& t:tensors){
+        for(const auto& t:fragments){
             if(ggml_backend_buffer_is_host(t.tensor->buffer)){
-                p.ahead->read(t.tensor->data,t.offset,std::size_t(t.bytes));host_bytes+=t.bytes;
+                p.ahead->read(static_cast<unsigned char*>(t.tensor->data)+std::size_t(t.dst),t.offset,std::size_t(t.bytes));host_bytes+=t.bytes;
             }else{
                 require(ggml_backend_buffer_get_type(t.tensor->buffer)==ggml_backend_dev_buffer_type(dev),
                     "sorted ingress unsupported GPU destination");
-                p.ahead->upload(backend.get(),t.tensor,t.offset,std::size_t(t.bytes));gpu_bytes+=t.bytes;
+                p.ahead->upload_slice(backend.get(),t.tensor,t.offset,std::size_t(t.bytes),std::size_t(t.dst));gpu_bytes+=t.bytes;
             }
             state.verified_read_bytes+=t.bytes;++state.verified_read_calls;
         }
@@ -1765,7 +1779,7 @@ struct Generator{
         p.ahead->finish();
         state.direct_upload_bytes+=gpu_bytes;
         std::cerr<<"rct_sorted_ingress=yes order=global_file_offset tensors="<<tensors.size()
-            <<" host_bytes="<<host_bytes<<" gpu_bytes="<<gpu_bytes<<" elapsed_ms="<<ms(begin)
+            <<" fragments="<<fragments.size()<<" host_bytes="<<host_bytes<<" gpu_bytes="<<gpu_bytes<<" elapsed_ms="<<ms(begin)
             <<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<"\n";
         tensors.clear();state.defer_weights=false;
     }
