@@ -226,3 +226,5 @@ RootsMap fixture at a nonzero offset as well as in-process authenticated RPC.
 The existing private REP/2 DesktopMemoryRpcChannel supports ordered window
 exchange; binding a live negotiated channel to PeerSource is still host
 integration work, not a new public wire operation.
+
+Mixed dispatch and intent compilation live in native library translation units. Explicit variant dispatch replaces generic std::visit lambdas to avoid the MSVC 14.52 C1001 failure observed in mixed.hpp; no global optimization downgrade or change to the instruction set.
