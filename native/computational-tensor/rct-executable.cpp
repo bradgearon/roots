@@ -1890,6 +1890,7 @@ int main(int argc,char** argv)try{
     else if(o.speed_test){
         // Warmup retains the native audit. Every timed request clears its KV
         // state and checks the entire token sequence against the warmup.
+        auto admission_start=Clock::now();
         run.generate(o,o.prompt);auto reference=run.last_tokens;
         if(o.rax_live){
             run.rax_live=std::make_unique<runnable::RaxLive>(*run.native,o.rax_live,o.rax_backend_filter);
@@ -1912,6 +1913,7 @@ int main(int argc,char** argv)try{
                     <<" fresh_context=yes stock_fusion_preserved=yes token_parity=yes\n";
             }
         }
+        if(o.rax_live)std::cerr<<"rax_speed_admission=yes elapsed_ms="<<ms(admission_start)<<" tokens="<<o.limit<<"\n";
         std::vector<double> decode,wall,prefill,ttft;
         unsigned passed=0;
         for(unsigned i=0;i<o.speed_repeat;++i){
