@@ -83,7 +83,33 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
 endif()
 
 if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
-  add_executable(rct-whole-probe ../computational-tensor/whole-model-probe.cpp ../computational-tensor/bridge-gpu.cu)
+  # Extend the generated probe, keeping the original hash-bound encoder source intact.
+  set(rct_general_source "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor/whole-model-probe.cpp")
+  file(READ "${rct_general_source}" rct_general_text)
+  set(old [=[(s.type==0||s.type==1||s.type==8||s.type==30)]=])
+  set(new [=[(s.type==0||s.type==1||s.type==8||s.type==14||s.type==30)]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT general codec anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[mp.n_gpu_layers=256;]=])
+  set(new [=[mp.n_gpu_layers=256;
+    if(const char* value=std::getenv("ROOTS_RCT_GPU_LAYERS")){
+        std::size_t used=0;const int layers=std::stoi(value,&used);
+        require(used==std::strlen(value)&&layers>=2&&layers<=256,"RCT GPU layer placement");
+        mp.n_gpu_layers=layers;
+    }]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT general placement anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  string(PREPEND rct_general_text "#include <cstdlib>\n")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${rct_general_text}")
+  configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" COPYONLY)
+  add_executable(rct-whole-probe "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" ../computational-tensor/bridge-gpu.cu)
+  target_include_directories(rct-whole-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor")
   target_compile_features(rct-whole-probe PRIVATE cxx_std_17)
   set_target_properties(rct-whole-probe PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(rct-whole-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -94,7 +120,7 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   # Reuse the exact prior probe implementation without modifying its
   # hash-bound encoding source or nesting its main-renaming macro.
   set(rct_whole_source "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor/whole-model-probe.cpp")
-  file(READ "${rct_whole_source}" rct_whole_text)
+  set(rct_whole_text "${rct_general_text}")
   set(rct_main_anchor "int main(int argc,char** argv)try{")
   string(FIND "${rct_whole_text}" "${rct_main_anchor}" rct_main_pos)
   if(rct_main_pos EQUAL -1)
