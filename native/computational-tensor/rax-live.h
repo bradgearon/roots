@@ -38,12 +38,13 @@ class RaxLive {
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
-    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool q6=false){
+    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool extended=false){
         if(!buft)return false;
         if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return false;
         const auto* w=t->src[0];const auto* x=t->src[1];
         if(roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
-           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&(!q6||w->type!=GGML_TYPE_Q6_K))||
+           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&
+            (!extended||(w->type!=GGML_TYPE_Q6_K&&w->type!=GGML_TYPE_Q8_0&&w->type!=GGML_TYPE_Q5_0)))||
            w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
            w->ne[2]!=1||w->ne[3]!=1||x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||
            x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1]||
@@ -52,13 +53,13 @@ class RaxLive {
            !w->data||!x->data||!t->data||reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
         for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
         const std::string_view name(w->name);
-        if(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight")return false;
+        if(name!="output.weight"&&(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight"))return false;
         auto owned=[&](const ggml_tensor* a){
             while(a&&!a->buffer)a=a->view_src;
             return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==buft;
         };
         if(!owned(w)||!owned(x)||!owned(t))return false;
-        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,w->type==GGML_TYPE_Q6_K?Route::q8_1_ordered:Route::q8_1_paired))return false;
+        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,(w->type==GGML_TYPE_Q4_K||w->type==GGML_TYPE_Q5_K)?Route::q8_1_paired:Route::q8_1_ordered))return false;
         return plan.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(plan.cols)*4&&
             ggml_nbytes(t)==std::size_t(plan.rows)*4&&plan.workspace_bytes<=work_bytes_;
     }
@@ -247,7 +248,7 @@ public:
     }
     void report_backend()const{
         require(mode_==4&&backend_active_,"RAX coverage report state");
-        std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,submissions=0;
+        std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,q8=0,q5_0=0,submissions=0;
         for(const auto& kv:records_){
             const auto& r=kv.second;
             if(r.audited!=3||r.exact!=3)continue;
@@ -255,7 +256,7 @@ public:
             if(r.backend_submitted){
                 ++used;bytes+=r.plan.weight_bytes;submissions+=r.backend_submitted;
                 attn+=filter_accepts("attn",r);ffn+=filter_accepts("ffn",r);
-                q4+=filter_accepts("q4",r);q5+=filter_accepts("q5",r);q6+=filter_accepts("q6",r);
+                q4+=filter_accepts("q4",r);q5+=filter_accepts("q5",r);q6+=filter_accepts("q6",r);q8+=r.plan.type==GGML_TYPE_Q8_0;q5_0+=r.plan.type==GGML_TYPE_Q5_0;
             }
             std::cerr<<"rax_backend_tensor=yes tensor="<<r.name<<" type="<<r.plan.type
                 <<" rows="<<r.plan.rows<<" cols="<<r.plan.cols<<" weight_bytes="<<r.plan.weight_bytes
@@ -265,7 +266,7 @@ public:
         require(submissions==launched_,"RAX backend coverage submission accounting");
         std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes
-            <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5<<" q6_matrices="<<q6
+            <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5<<" q6_matrices="<<q6<<" q8_matrices="<<q8<<" q5_0_matrices="<<q5_0
             <<" host_submissions="<<submissions<<" geometry_rejected="<<backend_geometry_rejected_
             <<" unqualified="<<backend_unqualified_<<" filtered="<<backend_filtered_
             <<" stream_rejected="<<backend_stream_rejected_<<" count_scope=host_only_excludes_graph_replay\n";
