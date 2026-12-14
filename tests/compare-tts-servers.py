@@ -138,7 +138,9 @@ def compare_one(a,kind,exe,work):
     stage_rows=[]
     for line in log_path.read_text(errors="replace").splitlines():
         m=re.search(r"\[Perf\] (PromptBuild|CodecDecode|Total) ([0-9.]+) ms",line)
-        if m: print(json.dumps({"backend":kind,"stage":m[1],"ms":float(m[2])}),flush=True)
+        if m:
+            record={"backend":kind,"stage":m[1],"ms":float(m[2])}
+            stage_rows.append(record);print(json.dumps(record),flush=True)
         if line.startswith(("qwen_startup_","qwen_native_tts_request=","roots_native_channel_complete=","roots_audio_host_request=")):
             fields={k:float(v) for k,v in re.findall(r"(\w+_ms)=([0-9.]+)",line)}
             if fields:
@@ -150,8 +152,8 @@ def compare_one(a,kind,exe,work):
                 if fmt: record["format"]=fmt[1]
                 calls=re.search(r"\bcodec_calls=(\d+)\b",line)
                 if calls: record["codec_calls"]=int(calls[1])
-                rows=re.search(r"\bdac_rows=(\d+)\b",line)
-                if rows: record["dac_rows"]=int(rows[1])
+                dac_rows_match=re.search(r"\bdac_rows=(\d+)\b",line)
+                if dac_rows_match: record["dac_rows"]=int(dac_rows_match[1])
                 stage_rows.append(record);print(json.dumps(record),flush=True)
     pred=cache/"code_pred.log"
     graph_active=bool(native and pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace"))
@@ -196,25 +198,30 @@ def main():
     p.add_argument("--compare-overlap",action="store_true",help="run an additional Roots session with bounded codec/acoustic overlap")
     p.add_argument("--compare-warp",action="store_true",help="test grouped warp-reduction kernel route in a separate serial Roots session")
     p.add_argument("--compare-shared",action="store_true",help="compare the combined codec/DAC shared-storage route")
+    p.add_argument("--only-shared",action="store_true",help="run only the shared route; no live baseline comparison")
     p.add_argument("--repeat",type=int,default=10)
     p.add_argument("--text",default="Welcome to the light.")
     a=p.parse_args()
     if not 1<=a.repeat<=50: p.error("repeat 1..50")
+    if a.only_shared and (a.compare_shared or a.compare_warp or a.compare_overlap): p.error("--only-shared is exclusive with comparison flags")
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
     if a.native_cache: a.native_cache=a.native_cache.resolve()
     elif a.compare_overlap or a.compare_warp or a.compare_shared: a.native_cache=a.work/"roots"/"native-cache"
-    baseline=executable(a.baseline);roots=executable(a.roots_server)
+    baseline=None if a.only_shared else executable(a.baseline);roots=executable(a.roots_server)
     for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
         if not path.is_file(): raise FileNotFoundError(path)
     a.work.mkdir(parents=True,exist_ok=True)
     result={};a.reference_pcm={}
-    cases=[("ggml",baseline),("roots",roots)]
+    cases=[("roots-shared",roots)] if a.only_shared else [("ggml",baseline),("roots",roots)]
     if a.compare_overlap: cases.append(("roots-overlap",roots))
     if a.compare_warp: cases.append(("roots-warp",roots))
     if a.compare_shared: cases.append(("roots-shared",roots))
     for kind,exe in cases:
         result[kind]=compare_one(a,kind,exe,a.work/kind)
+        # Preserve each completed benchmark even if a later route fails.
+        (a.work/kind/"summary.json").write_text(json.dumps(result[kind],indent=2),encoding="utf-8")
+        print("BACKEND_SUMMARY "+json.dumps({"backend":kind,**result[kind]}),flush=True)
     if a.compare_overlap:
         result["overlap_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-overlap"]["pcm_hashes"])
     if a.compare_warp:
@@ -224,6 +231,7 @@ def main():
         checks=result["roots-shared"]["reference_parity"]
         result["shared_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
     print("COMPARISON "+json.dumps(result),flush=True)
-    (a.work/"comparison.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+    report="shared-only.json" if a.only_shared else "comparison.json"
+    (a.work/report).write_text(json.dumps(result,indent=2),encoding="utf-8")
 
 if __name__=="__main__": main()
