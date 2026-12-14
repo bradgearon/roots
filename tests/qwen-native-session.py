@@ -375,6 +375,8 @@ class Acoustic:
     def generate(self,text,language="english",max_frames=128,seed=42,min_frames=0,on_frame=None):
         if not 0<=min_frames<=max_frames: raise ValueError("generation frame bounds")
         start=time.perf_counter();prefix,prompt=self.prompt(text,language)
+        prompt_build_ms=(time.perf_counter()-start)*1000
+        prefill_start=time.perf_counter();predictor_ms=talker_ms=delivery_ms=0.
         if len(prefix)+len(prompt)+max_frames>self.capacity: raise ValueError("talker context capacity")
         first=None;stop="limit"
         if self.prefix_language!=language:
@@ -384,6 +386,7 @@ class Acoustic:
         else: self.talker.restore_prefix()
         rng=np.random.default_rng(seed);frames=[];seen=[]
         h,scores=self.talker.prefill_batch(prompt,final=True)
+        prefill_ms=(time.perf_counter()-prefill_start)*1000
         for i in range(max_frames):
             eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score if i>=min_frames else -np.inf
             c0=self.sample(scores,rng,repeat=seen)
@@ -391,6 +394,7 @@ class Acoustic:
                 stop="eos";break
             if not 0<=c0<2048: raise RuntimeError("reserved acoustic code selected")
             seen.append(c0);codes=[c0]
+            predictor_start=time.perf_counter()
             if self.native_predictor:
                 codes.extend(self.pred.predictor_frame(self.bridge(h),c0,rng.random(15)))
             else:
@@ -400,13 +404,20 @@ class Acoustic:
                 for g in range(15):
                     code=self.sample(p,rng);codes.append(code)
                     if g<14: p=self.pred.logits(self.bridge(self.tables[g+1][code]),g+1)
+            predictor_ms+=(time.perf_counter()-predictor_start)*1000
             frames.append(codes)
             if first is None: first=(time.perf_counter()-start)*1000
-            if on_frame is not None: on_frame(frames)
+            if on_frame is not None:
+                delivery_start=time.perf_counter();on_frame(frames)
+                delivery_ms+=(time.perf_counter()-delivery_start)*1000
+            talker_start=time.perf_counter()
             next_x=self.special["pad"].copy()
             for g,code in enumerate(codes): next_x+=self.tables[g][code]
             h,scores=self.talker.step(next_x)
-        return np.asarray(frames,dtype=np.int32).reshape(-1,16),dict(first_code_ms=first or 0,acoustic_ms=(time.perf_counter()-start)*1000,stop=stop)
+            talker_ms+=(time.perf_counter()-talker_start)*1000
+        return np.asarray(frames,dtype=np.int32).reshape(-1,16),dict(first_code_ms=first or 0,
+            acoustic_ms=(time.perf_counter()-start)*1000,prompt_build_ms=prompt_build_ms,
+            prefill_ms=prefill_ms,predictor_ms=predictor_ms,talker_ms=talker_ms,delivery_ms=delivery_ms,stop=stop)
     def close(self): self.stack.close()
     def __enter__(self): return self
     def __exit__(self,*args): self.close()
@@ -553,7 +564,9 @@ class TTS:
         mid=time.perf_counter()
         # Right padding is causal: discard padded tail after waveform decode.
         latent=self.codec.run(padded)
+        dac_start=time.perf_counter()
         pcm=self.dac.run(latent)[:len(codes)*1920].copy()
+        stats.update(codec_graph_ms=(dac_start-mid)*1000,dac_graph_ms=(time.perf_counter()-dac_start)*1000,codec_calls=1)
         if not np.isfinite(pcm).all() or not len(pcm) or np.max(np.abs(pcm))<1e-7:
             raise RuntimeError("invalid synthesized waveform")
         self.requests+=1
@@ -561,12 +574,17 @@ class TTS:
                      total_ms=(time.perf_counter()-start)*1000,
                      audio_seconds=len(pcm)/24000)
         return pcm,stats
-    def decode_prefix(self,codes):
+    def decode_prefix(self,codes,timing=None):
         n=len(codes)
         if not 1<=n<=self.frames: raise ValueError("codec prefix frame bounds")
         padded=np.zeros((self.frames,16),dtype=np.float32)
         padded[:n]=codes
-        pcm=self.dac.run(self.codec.run(padded))[:n*1920].copy()
+        codec_start=time.perf_counter();latent=self.codec.run(padded)
+        dac_start=time.perf_counter();pcm=self.dac.run(latent)[:n*1920].copy()
+        if timing is not None:
+            timing['codec_graph_ms']+=(dac_start-codec_start)*1000
+            timing['dac_graph_ms']+=(time.perf_counter()-dac_start)*1000
+            timing['codec_calls']+=1
         if not np.isfinite(pcm).all(): raise RuntimeError("nonfinite PCM")
         return pcm
     def qualify_stream(self,chunk_frames=4,first_frames=None,overlap=False):
@@ -592,6 +610,7 @@ class TTS:
         if not hasattr(self,"stream_chunk"): raise RuntimeError("stream route not qualified")
         start=time.perf_counter();first_pcm=None;submitted=0;codec_ms=0.;parts=[]
         pending=None
+        decode_timing=dict(codec_graph_ms=0.,dac_graph_ms=0.,codec_calls=0)
         # Keep a single in-flight codec/DAC job. Separate native processes
         # own their graphs; only this worker touches the codec pipes. The
         # talker can progress while it runs, but the next chunk must retire
@@ -601,7 +620,7 @@ class TTS:
             def decode_and_send(snapshot,previous):
                 nonlocal first_pcm,codec_ms
                 t=time.perf_counter()
-                pcm=self.decode_prefix(snapshot)[previous*1920:]
+                pcm=self.decode_prefix(snapshot,decode_timing)[previous*1920:]
                 codec_ms+=(time.perf_counter()-t)*1000
                 if first_pcm is None: first_pcm=(time.perf_counter()-start)*1000
                 sink(pcm);parts.append(pcm)
@@ -621,6 +640,7 @@ class TTS:
             if pending is not None: pending.result()
         pcm=np.concatenate(parts)
         self.requests+=1
+        stats.update(decode_timing)
         stats.update(frames=len(codes),codec_ms=codec_ms,total_ms=(time.perf_counter()-start)*1000,
                      first_pcm_ms=first_pcm,audio_seconds=len(pcm)/24000,chunks=len(parts))
         return pcm,stats
@@ -698,8 +718,11 @@ def native_channel(engine,output):
             else:
                 pcm,stats=engine.synthesize(text,seed=seed,language=language)
                 sink(pcm)
+            # Write a single stage record before releasing the request to the HTTP host.
+            # Timings include native channel waits; overlapping stages are not additive.
+            fields=' '.join(f'{k}={v:.3f}' for k,v in stats.items() if k.endswith('_ms'))
+            print(f"roots_native_channel_complete=yes format={'pcm' if stream else 'wav'} frames={stats['frames']} codec_calls={stats['codec_calls']} elapsed_ms={stats['total_ms']:.3f} {fields} stop={stats['stop']}",flush=True)
             output.write(b"D");output.flush()
-            print(f"roots_native_channel_complete=yes frames={stats['frames']} elapsed_ms={stats['total_ms']:.3f} stop={stats['stop']}",flush=True)
         except (BrokenPipeError,EOFError): return
         except Exception as exc:
             print("roots_native_channel_error="+type(exc).__name__,flush=True)

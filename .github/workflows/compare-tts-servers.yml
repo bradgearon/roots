@@ -42,5 +42,5 @@ jobs:
         run: |
           if exist "C:\Python312\python.exe" (set "ROOTS_PYTHON=C:\Python312\python.exe") else (set "ROOTS_PYTHON=python")
           "%ROOTS_PYTHON%" tests/rct-audio-host-check.py --upstream --exe "%ROOTS_COMPARE_SERVER%" || exit /b 1
-          "%ROOTS_PYTHON%" tests/compare-tts-servers.py --roots-server "%ROOTS_COMPARE_SERVER%" --stripe-dir R:/roots-audio-cache --stripe-dir U:/roots-audio-cache --repeat 10
+          "%ROOTS_PYTHON%" tests/compare-tts-servers.py --baseline "U:\six-stars-solution-2\engines\tts\qwenttscpp-nvidia-win-x64\tts-server.exe" --roots-server "%ROOTS_COMPARE_SERVER%" --stripe-dir R:/roots-audio-cache --stripe-dir U:/roots-audio-cache --repeat 10
           exit /b %errorlevel%
