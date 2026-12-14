@@ -679,3 +679,36 @@ on the portable fallback). This is not a cryptographic content check;
 the caller must still provide the original immutable model. No
 CUDA, runtime ABI, or RFX format changes. Reuse the original fixture
 and rebuild only rax-fabric-check and optionally the source test.
+
+
+### RAX 3.6.2 — coalesced pinned submission packets
+
+3.6.1 passed all 360,448 values and all four fabric phases. Indirect
+hot timing was 2.6033 ms versus 1.8586 ms for the matched loop
+(40.1% slower in that run), despite 8 rather than 64 projection
+launches. Do not select the indirect route solely by launch count.
+The prior timed path used a synchronous activation upload/default
+stream retirement, two metadata uploads, a separate status read,
+output read and compute-stream synchronization.
+
+Use a persistent pinned ingress packet [activation | table | IDs]
+and a persistent pinned egress packet [outputs | status]. Both hot
+controls now issue one asynchronous HtoD and one DtoH on their
+existing compute stream, with one explicit retirement per group.
+The loop uses only the activation/output prefixes. The indirect
+route retains its table invalidation memset and status guard. All
+weight addresses remain within the original fabric lease; no weight
+copies, numerical changes, CUDA source edits or ABI changes. The
+packet sizes, contiguous extents, plan geometry and operation counts
+are checked. Status is validated before output is accepted. Reference
+ingress remains outside phase timing. The fixture remains synchronous
+at the group boundary; this is not pipelined live decoder paging.
+
+For the eight groups of eight, the indirect path previously made
+24 logical HtoD copy calls and 16 DtoH copy calls in timed callbacks;
+now it makes eight of each, with the same total payload and eight
+explicit stream retirements rather than activation-default plus
+compute-stream retirement. The new loop control uses the same
+pinned staging/retirement policy. Report actual wall time; reduced
+submission calls are not proof of a speedup. Use the existing RFX
+and build only the host rax-fabric-check target.
