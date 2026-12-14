@@ -214,3 +214,33 @@ prevent real upstream CUDA dependency changes from triggering a rebuild,
 and project-to-library progress messages alone do not indicate a compile.
 Set ROOTS_LLAMA_RAX_RUNTIME_LIB to an empty value to return to the
 self-contained probe build. Ordinary model-host targets are unchanged.
+
+
+## RAX 2.8 — exact-shape hybrid policy qualification (host only)
+
+Ordered RAX 2.7 matched every observed Q4_K and Q5_K projection bit
+for bit (152 and 60 projections respectively) and each isolated
+decoder ablation had zero KL and zero maximum logit difference.
+The remaining formats and all-format combination failed. Do not
+substitute them by default.
+
+Run rax-live-probe <model> <gpu_layers> 16 --qualified to calibrate
+on the two existing prompts and independently qualify the combined
+allowlist on two new prompts. Admit only types with every observed
+ordered projection bit-identical, and shapes observed at least
+twice with exact outputs. Any skipped shadow projection conservatively
+disables admission. If none qualifies (expected for the recorded
+Spark Q8_0 run), report stock-only. Three paired rounds compare
+stock, stock with the identical selected windows, and ordered RAX
+with the exact shape allowlist. Demand bit-identical full decoder
+logits and native coverage in all rounds, report median decode
+TPS and a 3% speed gate. This is a bounded experiment, not a
+general quality guarantee or a persisted model policy.
+
+Count adjacent selected projections sharing the same input tensor
+within a scheduler split. The count and workspace-byte sum are
+opportunities for future shared activation preparation only; no
+reuse is implemented or claimed. All CUDA kernels, headers, scheduler
+and production host targets remain unchanged. If configured with
+ROOTS_LLAMA_RAX_RUNTIME_LIB, rebuild only the C++ probe and relink
+against the already qualified standalone archive.
