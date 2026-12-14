@@ -162,6 +162,8 @@ def main():
                 shutil.copyfile(diagnostic,log.with_suffix(".tts-"+diagnostic.name))
                 if diagnostic.name in ("talker.log","code_pred.log","codec.log"):
                     for line in diagnostic.read_text(encoding="utf-8",errors="replace").splitlines():
+                        if re.fullmatch(r"qwen_filesystem_array=(yes|no) queue_requests=\d+ worker_jobs=\d+ read_ahead_bytes=\d+ fallback_bytes=\d+",line):
+                            print(f"qwen_session_{diagnostic.stem} "+line,flush=True)
                         if re.fullmatch(r"qwen_weight_ingress workers=\d+ lanes=\d+ bytes=\d+ physical_read=\d+ unbuffered=\d+ requests=\d+ ms=[\d.eE+-]+ GBps=[\d.eE+-]+",line):
                             print(f"qwen_session_{diagnostic.stem} "+line,flush=True)
 
@@ -176,6 +178,8 @@ def main():
                 if re.fullmatch(r"qwen_tts_startup_stage=(acoustic|tokenizer|conditioning_weights|codec_plans|codec_graph|dac_graph|warm_utterance)",line):
                     print(line,flush=True)
                 if re.fullmatch(r"qwen_startup_parallel=(yes|no) storage_workers_per_model=\d+",line) or re.fullmatch(r"qwen_startup_(loaded|warmed)=(talker|code_pred|codec|dac) elapsed_ms=[\d.]+",line) or re.fullmatch(r"qwen_startup_all_loaded=yes elapsed_ms=[\d.]+",line):
+                    print(line,flush=True)
+                if re.fullmatch(r"qwen_metadata_cache=(hit|prepared)",line) or re.fullmatch(r"qwen_startup_(metadata|rootsmap|voice)_ms=[\d.]+",line):
                     print(line,flush=True)
                 if line=="qwen_native_predictor_validated=yes greedy_and_topk=yes":
                     print(line,flush=True)
@@ -204,7 +208,7 @@ def main():
             restart_text=restart_log.read_text(encoding="utf-8",errors="replace")
             route_text=(session/"dac.log").read_text(encoding="utf-8",errors="replace")
             if restart.returncode or not all(x in restart_text for x in (
-                    "qwen_tts_plan_cache_hit=codec-plan","qwen_tts_plan_cache_hit=dac-plan",
+                    "qwen_tts_plan_cache_hit=codec-plan","qwen_tts_plan_cache_hit=dac-plan","qwen_metadata_cache=hit",
                     "qwen_native_tts_session_complete=yes")) or not re.search(r"^qwen_dac_route_cache=hit selected=(tiled|baseline) parity=yes$",route_text,re.M):
                 raise SystemExit("Native TTS cached restart failed; private local logs retained")
             for line in restart_text.splitlines():

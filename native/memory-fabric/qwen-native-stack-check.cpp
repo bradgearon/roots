@@ -208,6 +208,8 @@ int main(int argc,char** argv){
         diag<<"qwen_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes
             <<" bytes="<<loader.uploaded<<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
             <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
+        diag<<"qwen_filesystem_array="<<(loader.array_reader?"yes":"no")<<" queue_requests="<<loader.queue_requests
+            <<" worker_jobs="<<loader.worker_jobs<<" read_ahead_bytes="<<loader.read_ahead<<" fallback_bytes="<<loader.queue_fallback<<"\n";
         diag<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
             <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
         // All model loads may overlap; the controller releases graph warmup

@@ -2,6 +2,7 @@
 #include "native-cuda-provider.h"
 #include "striped-storage.h"
 #include "striped-read-scheduler.h"
+#include "rootsmap-reader.h"
 #include <atomic>
 #include <cstdlib>
 namespace roots::memory {
@@ -79,10 +80,109 @@ public:
     // One lease for all destinations. Each worker owns a separate file,
     // aligned staging pair and DMA stream. No callback re-enters fabric.
     // All workers join and all streams retire before any tensor is published.
-    struct batch_stats{uint64_t uploaded=0,physical_read=0,unbuffered=0,requests=0;size_t workers=0,lanes=0;double ms=0;};
+    struct batch_stats{
+        uint64_t uploaded=0,physical_read=0,unbuffered=0,requests=0;
+        size_t workers=0,lanes=0;double ms=0;
+        bool array_reader=false;
+        uint64_t queue_requests=0,read_ahead=0,worker_jobs=0,queue_fallback=0;
+    };
+    static unsigned env_integer(const char* key,unsigned fallback,unsigned lo,unsigned hi){
+        const char* value=std::getenv(key);if(!value||!*value)return fallback;
+        char* end=nullptr;auto n=std::strtoul(value,&end,10);
+        if(*end||n<lo||n>hi)throw std::invalid_argument(key);
+        return unsigned(n);
+    }
+    // Same persistent per-shard readers and IOCP completion queues as the
+    // RCT executable. The common double-buffered publisher overlaps aligned
+    // file windows with pinned CUDA DMA. Audio currently uses trusted local
+    // RootsMap generations, not RCT's full VerifiedAhead block hashes.
+    static batch_stats load_array(std::shared_ptr<native_cuda_context> ctx,fabric& mem,
+            striped::layout layout,const std::vector<range_request>& ranges){
+        const auto started=std::chrono::steady_clock::now();
+        const auto depth=env_integer("ROOTS_AUDIO_MAP_QUEUE_DEPTH",
+#ifdef _WIN32
+            8,
+#else
+            1,
+#endif
+            1,32);
+        const auto io_chunk=env_integer("ROOTS_AUDIO_MAP_IO_CHUNK_KIB",8192,4,65536)*1024ull;
+        const auto window=env_integer("ROOTS_AUDIO_MAP_READ_MIB",64,8,128)*striped::mib;
+        batch_stats result;result.array_reader=true;result.lanes=layout.files.size();
+        rootsmap_reader reader(std::move(layout),true,true,depth,host_size(io_chunk));
+        result.workers=reader.worker_count();
+        rootsmap_pipeline pipeline(host_size(window),true);
+        std::vector<fabric::native_binding> bindings;
+        std::vector<size_t> order;
+        for(size_t i=0;i<ranges.size();++i){
+            auto& r=ranges[i];check_range(reader.size(),r.offset,r.length);
+            if(!r.length)throw std::invalid_argument("empty GGUF range");
+            for(size_t j=0;j<i;++j)if(r.dest.registration_id==ranges[j].dest.registration_id&&r.dest.hardware_id==ranges[j].dest.hardware_id)
+                throw std::invalid_argument("duplicate GGUF destination object");
+            bindings.push_back({r.dest,r.length,true});order.push_back(i);
+        }
+        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return ranges[a].offset<ranges[b].offset;});
+        mem.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
+            std::vector<CUdeviceptr> pointers;
+            for(auto& span:spans){
+                auto* gpu=dynamic_cast<native_cuda_buffer*>(span.data);
+                if(!gpu||gpu->context()!=ctx.get())throw std::invalid_argument("GGUF array CUDA destination");
+                pointers.push_back(gpu->native_range(span.offset,span.length));
+            }
+            gguf_cuda_range_loader upload(ctx);
+            native_cuda_context::scope scope(*ctx);
+            bool busy[2]{};unsigned slot=0;
+            auto publish=[&](CUdeviceptr dst,const unsigned char* src,uint64_t n){
+                for(uint64_t at=0;at<n;){
+                    size_t count=host_size(std::min<uint64_t>(chunk,n-at));
+                    if(busy[slot])native_cuda_check(cuEventSynchronize(upload.done_[slot]),"array DMA retirement");
+                    std::memcpy(upload.pinned_[slot],src+host_size(at),count);
+                    native_cuda_check(cuMemcpyHtoDAsync(dst+at,upload.pinned_[slot],count,upload.stream_),"array DMA upload");
+                    native_cuda_check(cuEventRecord(upload.done_[slot],upload.stream_),"array DMA event");
+                    busy[slot]=true;slot^=1;at+=count;result.uploaded+=count;
+                }
+            };
+            try{
+                for(size_t first=0;first<order.size();){
+                    size_t last=first+1;
+                    const auto& initial=ranges[order[first]];
+                    uint64_t begin=initial.offset,end=begin+initial.length;
+                    // Group adjacent tensor extents, bounded gaps, and read
+                    // aligned windows so the shared reader can queue NVMe IO.
+                    while(last<order.size()){
+                        const auto& next=ranges[order[last]];
+                        if(next.offset>end&&next.offset-end>64*1024)break;
+                        end=std::max(end,next.offset+next.length);++last;
+                    }
+                    begin&=~uint64_t(65535);
+                    if(end<=UINT64_MAX-65535)end=std::min<uint64_t>(reader.size(),(end+65535)&~uint64_t(65535));
+                    pipeline.read(reader,begin,end-begin,[&](uint64_t relative,const void* data,size_t count){
+                        uint64_t lo=begin+relative,hi=lo+count;
+                        const auto* src=static_cast<const unsigned char*>(data);
+                        for(size_t j=first;j<last;++j){
+                            auto i=order[j];const auto& r=ranges[i];
+                            if(r.offset>=hi)break;
+                            auto a=std::max(lo,r.offset),b=std::min(hi,r.offset+r.length);
+                            if(b>a)publish(pointers[i]+a-r.offset,src+host_size(a-lo),b-a);
+                        }
+                    });
+                    first=last;
+                }
+                native_cuda_check(cuStreamSynchronize(upload.stream_),"array DMA completion");
+            }catch(...){if(cuStreamSynchronize(upload.stream_)!=CUDA_SUCCESS)std::abort();throw;}
+        });
+        uint64_t expected=0;for(auto& r:ranges)expected+=r.length;
+        if(result.uploaded!=expected)throw std::runtime_error("GGUF array upload coverage");
+        result.physical_read=reader.read_bytes();result.unbuffered=reader.raw_bytes();
+        result.queue_requests=reader.queue_requests();result.requests=result.queue_requests;
+        result.worker_jobs=reader.worker_jobs();result.queue_fallback=reader.queue_fallback_bytes();
+        result.read_ahead=pipeline.read_ahead_bytes();
+        result.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        return result;
+    }
     static batch_stats load_batch(std::shared_ptr<native_cuda_context> ctx,fabric& mem,
             const std::filesystem::path& original,const std::vector<range_request>& ranges,
-            unsigned workers=4,const std::filesystem::path& trusted_map={}){
+            unsigned workers=4,const std::filesystem::path& trusted_map={},bool use_array=true){
         if(ranges.empty())return {};
         if(!workers||workers>8||ranges.size()>16384)throw std::invalid_argument("GGUF batch limits");
         const auto size=std::filesystem::file_size(original);
@@ -95,6 +195,7 @@ public:
         if(layout.size!=size)throw std::invalid_argument("GGUF RootsMap source size mismatch");
         for(size_t i=0;i<lengths.size();++i)
             if(std::filesystem::file_size(layout.files[i])!=lengths[i])throw std::runtime_error("GGUF RootsMap shard length mismatch");
+        if(use_array&&!trusted_map.empty())return load_array(ctx,mem,std::move(layout),ranges);
         std::vector<fabric::native_binding> bindings;
         struct task{size_t destination,lane;uint64_t offset,relative,length;};
         std::vector<task> tasks;

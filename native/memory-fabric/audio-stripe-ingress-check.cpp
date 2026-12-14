@@ -22,14 +22,14 @@ int main(int argc,char** argv){
         std::vector<gguf_cuda_range_loader::range_request> requests;
         uint64_t expected=0;
         for(auto [offset,n]:spans){requests.push_back({mem.allocate("gpu",n),offset,n});expected+=n;}
-        for(unsigned mode=0;mode<3;++mode){
-            auto st=gguf_cuda_range_loader::load_batch(ctx,mem,source,requests,mode?4:1,mode==2?map:std::filesystem::path{});
-            if(st.uploaded!=expected||st.lanes!=(mode==2?2:1)||st.workers!=(mode?4:1))throw std::runtime_error("batch accounting");
+        for(unsigned mode=0;mode<4;++mode){
+            auto st=gguf_cuda_range_loader::load_batch(ctx,mem,source,requests,mode?4:1,mode>=2?map:std::filesystem::path{},mode==3);
+            if(st.uploaded!=expected||st.lanes!=(mode>=2?2:1)||st.workers!=(mode==3?2:mode?4:1)||st.array_reader!=(mode==3))throw std::runtime_error("batch accounting");
             for(auto& r:requests){std::vector<unsigned char> got(r.length);mem.download(r.dest,got.data(),r.length);
                 if(!std::equal(got.begin(),got.end(),contents.begin()+r.offset))throw std::runtime_error("batch byte parity");}
-            std::cout<<"audio_storage_route="<<(mode==0?"serial":mode==1?"threaded":"striped")
+            std::cout<<"audio_storage_route="<<(mode==0?"serial":mode==1?"threaded":mode==2?"striped-legacy":"filesystem-array")
                 <<" workers="<<st.workers<<" lanes="<<st.lanes<<" bytes="<<st.uploaded<<" physical_read="<<st.physical_read
-                <<" ms="<<st.ms<<" GBps="<<st.uploaded/st.ms/1e6<<" byte_parity=yes\n";
+                <<" queue_requests="<<st.queue_requests<<" read_ahead="<<st.read_ahead<<" worker_jobs="<<st.worker_jobs<<" ms="<<st.ms<<" GBps="<<st.uploaded/st.ms/1e6<<" byte_parity=yes\n";
         }
         bool rejected=false;
         try{auto bad=requests;bad.push_back(bad.front());gguf_cuda_range_loader::load_batch(ctx,mem,source,bad,4,map);}

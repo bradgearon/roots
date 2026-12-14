@@ -30,20 +30,82 @@ spec=importlib.util.spec_from_file_location("audio_identity",ROOT/"tests/audio-c
 audio_identity=importlib.util.module_from_spec(spec);spec.loader.exec_module(audio_identity)
 
 class Model:
-    def __init__(self,path):
+    def __init__(self,path,fingerprints=None,cache=None):
         self.path=pathlib.Path(path)
-        self.gg=GGUFReader(str(self.path),"r")
-        self.index={t["name"]:t for t in ranges.qwen(self.path)["tensors"]}
+        self.gg=None;self.metadata=None
+        self.index={}
+        target=None
+        if fingerprints is not None and cache is not None:
+            from importlib.metadata import version
+            identity={"version":1,"gguf":version("gguf"),
+                      "source":fingerprints.digest(self.path),
+                      "parser":fingerprints.digest(ROOT/"native/memory-fabric/audio-model-ranges.py")}
+            key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
+            target=pathlib.Path(cache)/(key+".json")
+            try:
+                # No pickle or executable metadata. The digest detects
+                # corruption in the trusted-local serialized index.
+                record=json.loads(target.read_text(encoding="utf-8"))
+                payload=record["payload"]
+                if record["sha256"]!=self.metadata_digest(payload): raise ValueError("metadata cache checksum")
+                self.load_metadata(payload)
+                print("qwen_metadata_cache=hit",flush=True)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                self.metadata=None;self.index={}
+        if self.metadata is None:
+            self.gg=GGUFReader(str(self.path),"r")
+            # Previously GGUFReader parsed the entire tokenizer twice.
+            self.index={t["name"]:t for t in ranges.gguf(self.path,self.gg)["tensors"]}
+            if target is not None:
+                fields={}
+                for stack in ("talker","code_pred"):
+                    for name in ("embedding_length","feed_forward_length","attention.head_count",
+                                 "attention.head_count_kv","attention.key_length","block_count",
+                                 "vocab_size","attention.layer_norm_rms_epsilon","rope.freq_base"):
+                        key="qwen3-tts."+stack+"."+name;fields[key]=self.scalar(key)
+                for name in ("pad","bos","eos","think","nothink","think_bos","think_eos"):
+                    key="qwen3-tts.codec."+name+"_id";fields[key]=self.scalar(key)
+                for name in ("pad","bos","eos"):
+                    key="qwen3-tts.text.tts_"+name+"_id";fields[key]=self.scalar(key)
+                for key in ("qwen3-tts.num_code_groups","qwen3-tts.text.im_start_id"):
+                    fields[key]=self.scalar(key)
+                for key in ("tokenizer.ggml.tokens","tokenizer.ggml.merges","qwen3-tts.codec.language_names"):
+                    fields[key]=self.strings(key)
+                key="qwen3-tts.codec.language_ids";fields[key]=self.numbers(key)
+                payload={"fields":fields,"tensors":list(self.index.values())}
+                self.load_metadata(payload)
+                audio_identity.atomic_json(target,{"payload":payload,"sha256":self.metadata_digest(payload)})
+                print("qwen_metadata_cache=prepared",flush=True)
         self.file=self.path.open("rb")
+    @staticmethod
+    def metadata_digest(payload):
+        return hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    def load_metadata(self,payload):
+        size=self.path.stat().st_size
+        index={};intervals=[]
+        for t in payload["tensors"]:
+            name=t["name"];at=t["offset"];n=t["bytes"];shape=t["shape"]
+            if not isinstance(name,str) or name in index or type(at) is not int or type(n) is not int or not 0<=at<size or not 0<n<=size-at or not 1<=len(shape)<=4 or not all(type(x) is int and x>0 for x in shape):
+                raise ValueError("cached tensor geometry")
+            index[name]=t;intervals.append((at,at+n))
+        intervals.sort()
+        if not intervals or any(a[1]>b[0] for a,b in zip(intervals,intervals[1:])):
+            raise ValueError("cached tensor overlap")
+        if not isinstance(payload["fields"],dict): raise ValueError("cached field directory")
+        self.index=index;self.metadata=payload["fields"];self.gg=None
     def field(self,key):
+        if self.gg is None: raise ValueError("raw metadata reader is not open")
         f=self.gg.get_field(key)
         if f is None: raise ValueError("missing GGUF field "+key)
         return f
     def scalar(self,key):
+        if self.metadata is not None: return self.metadata[key]
         f=self.field(key);return f.parts[f.data[0]].item()
     def strings(self,key):
+        if self.metadata is not None: return self.metadata[key]
         f=self.field(key);return [bytes(f.parts[i]).decode("utf-8") for i in f.data]
     def numbers(self,key):
+        if self.metadata is not None: return self.metadata[key]
         f=self.field(key);return [int(v) for i in f.data for v in np.asarray(f.parts[i]).reshape(-1)]
     def tensor(self,name,ids=None):
         t=self.index[name];shape=tuple(t["shape"])
@@ -539,6 +601,9 @@ def main():
     p.add_argument("--recalibrate-dac",action="store_true",help="benchmark both DAC routes without using saved calibration")
     p.add_argument("--serial-startup",action="store_true",help="disable overlapping model loading for comparison")
     p.add_argument("--native-predictor",action="store_true",help="one native top-k predictor request per frame; alternate deterministic sampling order")
+    p.add_argument("--map-read-mib",type=int,choices=range(8,129),default=None,metavar="N")
+    p.add_argument("--map-queue-depth",type=int,choices=range(1,33),default=None,metavar="N")
+    p.add_argument("--map-io-chunk-kib",type=int,choices=range(4,65537,4),default=None,metavar="N")
     p.add_argument("--storage-threads",type=int,choices=range(1,9),default=None,help="parallel checkpoint read and DMA workers")
     p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
@@ -548,6 +613,8 @@ def main():
     start=time.perf_counter()
     fingerprints=audio_identity.Fingerprints(a.work/"fingerprints",strict=a.strict_cache)
     if a.storage_threads is not None: os.environ["ROOTS_AUDIO_STORAGE_THREADS"]=str(a.storage_threads)
+    for option,key in ((a.map_read_mib,"ROOTS_AUDIO_MAP_READ_MIB"),(a.map_queue_depth,"ROOTS_AUDIO_MAP_QUEUE_DEPTH"),(a.map_io_chunk_kib,"ROOTS_AUDIO_MAP_IO_CHUNK_KIB")):
+        if option is not None: os.environ[key]=str(option)
     if a.stripe_dir:
         stripe_start=time.perf_counter()
         spec=importlib.util.spec_from_file_location("audio_storage",ROOT/"tests/prepare-audio-storage.py")
@@ -557,7 +624,7 @@ def main():
         os.environ["ROOTS_AUDIO_ROOTSMAP_DIR"]=str(prepared)
         print(f"qwen_startup_rootsmap_ms={(time.perf_counter()-stripe_start)*1000:.3f}",flush=True)
     stage=time.perf_counter()
-    model=Model(a.model)
+    model=Model(a.model,fingerprints,a.work/"metadata-cache")
     print(f"qwen_startup_metadata_ms={(time.perf_counter()-stage)*1000:.3f}",flush=True)
     stage=time.perf_counter()
     voice=cached_voice(a,fingerprints)
