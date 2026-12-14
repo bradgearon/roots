@@ -271,11 +271,13 @@ template<class F> io_stats parallel(const layout& m,F fn){
 inline std::vector<std::vector<region>> by_lane(const layout& m){
     std::vector<std::vector<region>> grouped(m.files.size());for(auto r:m.regions)grouped[r.lane].push_back(r);return grouped;
 }
-inline io_stats prepare(const fs::path& source,const fs::path& manifest,const std::vector<channel>& channels,
-                        bytes stripe=64*mib,bytes budget=256*mib){
-    if(!fs::is_regular_file(source))throw std::invalid_argument("source must be a regular file");
-    const auto size=fs::file_size(source);const auto stamp=fs::last_write_time(source);
-    if(size>INT64_MAX)throw std::length_error("source exceeds file offset limit");
+// Shared array writer: the caller owns the source and its integrity contract.
+ // read(lane, logical_offset, destination, count) may run on independent
+ // lane workers; true means an unbuffered local read, not physical DMA.
+template<class Read,class Finish>
+inline io_stats prepare_from(bytes size,const fs::path& manifest,const std::vector<channel>& channels,
+                        Read read,Finish finish_source,bytes stripe=64*mib,bytes budget=256*mib){
+    if(!size||size>INT64_MAX)throw std::length_error("source exceeds file offset limit");
     auto m=plan(size,stripe,channels);
     // A sibling lock prevents two cooperating publishers from replacing a map.
     auto lock=manifest;lock+=L".lock";
@@ -294,17 +296,18 @@ inline io_stats prepare(const fs::path& source,const fs::path& manifest,const st
         }
         auto lengths=validate(m);auto groups=by_lane(m);const auto block=lane_block(m,budget);
         auto stats=parallel(m,[&](size_t lane){
-            io_stats st;file in(source,false);file out(m.files[lane],true,lengths[lane],std::gcd(block,m.stripe));
+            io_stats st;file out(m.files[lane],true,lengths[lane],std::gcd(block,m.stripe));
             scratch buffer(block);
             for(auto r:groups[lane])for(bytes done=0;done<r.length;){
                 const auto n=host_size(std::min(block,r.length-done));
-                if(in.read(r.logical+done,buffer.data(),n))st.raw_read+=n;
+                if(read(lane,r.logical+done,buffer.data(),n))st.raw_read+=n;
                 if(out.write(r.physical+done,buffer.data(),n))st.raw_written+=n;
                 st.read+=n;st.written+=n;done+=n;
             }
             out.finish();return st;
         });
-        if(stats.written!=size||fs::file_size(source)!=size||fs::last_write_time(source)!=stamp)throw std::runtime_error("source changed or incomplete preparation");
+        if(stats.written!=size)throw std::runtime_error("incomplete array preparation");
+        finish_source();
         for(size_t i=0;i<m.files.size();++i)if(fs::file_size(m.files[i])!=lengths[i])throw std::runtime_error("shard length mismatch");
         write_map(temp,m);fs::rename(temp,manifest);return stats;
     }catch(...){
@@ -312,6 +315,18 @@ inline io_stats prepare(const fs::path& source,const fs::path& manifest,const st
         for(auto& dir:made)fs::remove_all(dir,ec);
         throw;
     }
+}
+inline io_stats prepare(const fs::path& source,const fs::path& manifest,const std::vector<channel>& channels,
+                        bytes stripe=64*mib,bytes budget=256*mib){
+    if(!fs::is_regular_file(source))throw std::invalid_argument("source must be a regular file");
+    const auto size=fs::file_size(source);const auto stamp=fs::last_write_time(source);
+    std::vector<std::unique_ptr<file>> sources;
+    if(channels.empty()||channels.size()>16)throw std::invalid_argument("array channel count");
+    for(const auto& c:channels){(void)c;sources.push_back(std::make_unique<file>(source,false));}
+    return prepare_from(size,manifest,channels,
+        [&](size_t lane,bytes at,void* dst,size_t n){return sources.at(lane)->read(at,dst,n);},
+        [&]{if(fs::file_size(source)!=size||fs::last_write_time(source)!=stamp)throw std::runtime_error("source changed");},
+        stripe,budget);
 }
 // Prepare packed shards on the same lanes as an existing immutable map.
 // The caller owns and authenticates the mapped source for the whole call.
