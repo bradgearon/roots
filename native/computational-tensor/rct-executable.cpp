@@ -1846,7 +1846,10 @@ int main(int argc,char** argv)try{
     auto startup_start=Clock::now();
     runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming);
     const double startup_ms=ms(startup_start);
-    std::cerr<<(o.cuda_streaming?"rct_exec_allocation_startup=yes startup_ms=":"rct_exec_startup=yes startup_ms=")<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
+    if(o.cuda_streaming){
+        std::cerr<<"rct_exec_allocation_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
+            <<" model_ready=no complete_integrity=pending physical_io_measured=no\n";
+    }else std::cerr<<"rct_exec_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
