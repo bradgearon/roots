@@ -536,6 +536,8 @@ public:
             <<" elastic_workers="<<(executor.elastic_workers()?"yes":"no")
             <<" online_worker_batches="<<executor.worker_batches()
             <<" online_worker_replacements="<<executor.worker_replacements()
+            <<" async_demotion_batches="<<executor.async_demotions()
+            <<" compute_demotion_event_waits="<<executor.demotion_waits()
             <<" pool_segments="<<executor.pool_segments()
             <<" pool_resizes="<<executor.pool_resizes()
             <<" pool_retired_slots="<<executor.pool_retired_slots()
