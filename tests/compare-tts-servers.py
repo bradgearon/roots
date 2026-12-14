@@ -60,7 +60,8 @@ def compare_one(a,kind,exe,work):
     port=free_port(); work.mkdir(parents=True,exist_ok=True)
     native=kind.startswith("roots")
     cache=a.native_cache or work/"native-cache"
-    env=dict(os.environ,ROOTS_AUDIO_GROUP_Q8="1",ROOTS_AUDIO_FUSE_SWIGLU="1",ROOTS_AUDIO_FRAME_GRAPH="1")
+    env=dict(os.environ,ROOTS_AUDIO_GROUP_Q8="1",ROOTS_AUDIO_FUSE_SWIGLU="1",ROOTS_AUDIO_FRAME_GRAPH="1",
+             ROOTS_AUDIO_WARP_REDUCTION="1" if kind=="roots-warp" else "0")
     talker=a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf"
     codec=a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf"
     if native:
@@ -129,15 +130,23 @@ def compare_one(a,kind,exe,work):
                 if calls: record["codec_calls"]=int(calls[1])
                 stage_rows.append(record);print(json.dumps(record),flush=True)
     pred=cache/"code_pred.log"
-    graph_active=pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace")
-    if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active}),flush=True)
+    graph_active=bool(native and pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace"))
+    warp_counts=[]
+    if native:
+        for name in ("talker.log","code_pred.log"):
+            log=cache/name
+            if log.exists():
+                warp_counts.extend(int(x) for x in re.findall(r"grouped_warp_reductions=(\d+)",log.read_text(errors="replace")))
+    warp_verified=bool(warp_counts and max(warp_counts)>0)
+    if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active,
+                                "warp_reduction_verified":warp_verified,"grouped_warp_reductions":warp_counts}),flush=True)
     summaries={}
     for fmt in ("pcm","wav"):
         selected=[r for r in rows if r["format"]==fmt]
         summaries[fmt]={k:statistics.mean(r[k] for r in selected) for k in
                         ("first_byte_ms","elapsed_ms","audio_seconds","rtf")}
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
-            "frame_graph_verified":graph_active if native else None,"formats":summaries,
+            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"formats":summaries,
             "stages":stage_rows,
             "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
 
@@ -152,6 +161,7 @@ def main():
     p.add_argument("--stripe-dir",type=P,action="append",default=[])
     p.add_argument("--native-cache",type=P,help="reuse an existing controller work directory; stop other sessions first")
     p.add_argument("--compare-overlap",action="store_true",help="run an additional Roots session with bounded codec/acoustic overlap")
+    p.add_argument("--compare-warp",action="store_true",help="test grouped warp-reduction kernel route in a separate serial Roots session")
     p.add_argument("--repeat",type=int,default=10)
     p.add_argument("--text",default="Welcome to the light.")
     a=p.parse_args()
@@ -159,7 +169,7 @@ def main():
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
     if a.native_cache: a.native_cache=a.native_cache.resolve()
-    elif a.compare_overlap: a.native_cache=a.work/"roots"/"native-cache"
+    elif a.compare_overlap or a.compare_warp: a.native_cache=a.work/"roots"/"native-cache"
     baseline=executable(a.baseline);roots=executable(a.roots_server)
     for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
         if not path.is_file(): raise FileNotFoundError(path)
@@ -167,10 +177,13 @@ def main():
     result={}
     cases=[("ggml",baseline),("roots",roots)]
     if a.compare_overlap: cases.append(("roots-overlap",roots))
+    if a.compare_warp: cases.append(("roots-warp",roots))
     for kind,exe in cases:
         result[kind]=compare_one(a,kind,exe,a.work/kind)
     if a.compare_overlap:
         result["overlap_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-overlap"]["pcm_hashes"])
+    if a.compare_warp:
+        result["warp_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-warp"]["pcm_hashes"])
     print("COMPARISON "+json.dumps(result),flush=True)
     (a.work/"comparison.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
 

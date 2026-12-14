@@ -235,6 +235,11 @@ int main(int argc,char** argv){
             char go=0;require(bool(std::cin.get(go))&&go=='G',"audio warmup gate");
         }
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;opts.fuse_graph=fuse_gate;opts.graph_cache_limit=32;
+        // Use the existing grouped-projection warp shuffle reduction, which
+        // retains the original 128-lane tree for the returned lane-zero sum.
+        // Keep it opt-in until the real audio cross-build oracle qualifies it.
+        opts.grouped_warp_reduction=enabled("ROOTS_AUDIO_WARP_REDUCTION");
+        std::cerr<<"qwen_projection_warp_reduction="<<(opts.grouped_warp_reduction?"yes":"no")<<"\n";
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
         uint64_t position=0,prefix=0;
@@ -242,7 +247,7 @@ int main(int argc,char** argv){
             t::cuda_stats stats{};
             if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats)){
                 stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
-                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
+                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
         };
