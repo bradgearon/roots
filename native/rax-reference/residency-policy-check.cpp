@@ -14,6 +14,11 @@ int main()try{
     need(restrict({4096*mib,1500*mib},{8192*mib,2048*mib}).cap==4096*mib);
     need(restrict({4096*mib,1500*mib},{8192*mib,2048*mib}).floor==2048*mib);
     need(parse_mib("auto",true)==unlimited&&parse_mib("0",false)==0);
+    need(parse_memo_mib("4096")==4096*mib&&parse_memo_mib("131072")==131072*mib);
+    need(parse_memo_mib("0")==0);
+    for(const auto* bad:{"-1","auto","18446744073709551615",""}){
+        bool rejected=false;try{(void)parse_memo_mib(bad);}catch(const std::invalid_argument&){rejected=true;}need(rejected);
+    }
     bool invalid=false;try{(void)parse_mib("-1",false);}catch(const std::invalid_argument&){invalid=true;}need(invalid);
     std::uint64_t cases=0;
     for(std::uint64_t free=0;free<16384;free+=73)

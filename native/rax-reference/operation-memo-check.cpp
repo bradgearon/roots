@@ -10,6 +10,36 @@ int main()try{
     const auto words=record_words(nx,ni,ny);
     need(words==15&&slots_for(30*words*4*128,30,words)==128&&slots_for(0,30,words)==0);
     need(!record_words(0,ni,ny)&&!record_words(nx,1025,ny));
+    need(slots_for(30ull*words*4*8192,30,words)==8192);
+    for(unsigned count:{1u,2u,3u,4u,5u,7u,158u,4096u,UINT32_MAX}){
+        for(std::uint32_t h:{0u,1u,17u,UINT32_MAX}){
+            const auto b=bucket(h,count);
+            need(b.width&&b.width<=4&&b.first<count&&b.width<=count-b.first);
+            const auto v=victim(h,b);need(v>=b.first&&v-b.first<b.width);
+        }
+    }
+    // Four independent keys in one bucket must coexist. A forced
+    // fingerprint match must still reject an unequal exact key.
+    {
+        std::vector<std::uint32_t> table(4*words);
+        std::uint32_t ids[ni]={1,2};
+        for(unsigned k=0;k<4;++k){
+            std::uint32_t x[nx]={k+1};
+            auto* rec=table.data()+k*words;
+            rec[0]=fingerprint(x,nx,ids,ni);
+            for(unsigned i=0;i<nx+ni;++i)rec[1+i]=key_word(x,nx,ids,i);
+        }
+        for(unsigned k=0;k<4;++k){
+            std::uint32_t x[nx]={k+1};unsigned hits=0;
+            for(unsigned way=0;way<4;++way){
+                const auto* rec=table.data()+way*words;
+                bool equal=rec[0]==fingerprint(x,nx,ids,ni);
+                for(unsigned i=0;i<nx+ni;++i)equal=equal&&equal_word(rec,x,nx,ids,i);
+                hits+=equal;need(equal==(k==way));
+            }
+            need(hits==1);
+        }
+    }
     std::uint64_t cases=0,collisions=0;
     for(unsigned count:{1u,2u,3u,7u,32u,128u}){
         std::vector<std::uint32_t> data(count*words,0);

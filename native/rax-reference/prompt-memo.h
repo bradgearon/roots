@@ -54,7 +54,6 @@ public:
 // Matching is longest exact token prefix, never text similarity or hash.
 // No cached logits, generated answers, or disk persistence.
 class MultiMemo {
-    static constexpr std::size_t max_entries=64;
     std::size_t limit_;
     std::list<Memo> entries_; // most recently used first
     Memo* selected_=nullptr;
@@ -96,7 +95,7 @@ public:
         const auto required=bytes+count*sizeof(std::int32_t);
         // Reserve before allocating, rather than exceeding the payload
         // budget and evicting afterward. Account actual vector capacities.
-        while(!entries_.empty()&&(entries_.size()>=max_entries||allocated()>limit_-required))evict();
+        while(!entries_.empty()&&(allocated()>limit_-required))evict();
         const auto available=limit_-allocated();
         entries_.emplace_front(available);
         pending_=true;selected_=&entries_.front();

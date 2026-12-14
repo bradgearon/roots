@@ -27,6 +27,19 @@ inline std::uint64_t parse_mib(std::string_view s,bool allow_auto){
     }
     return n*mib;
 }
+// Memo budgets are local owner configuration, not VRAM policy or HTTP
+// input. No arbitrary MiB ceiling; check integer/addressable extent.
+inline std::uint64_t parse_memo_mib(std::string_view s){
+    if(s.empty())throw std::invalid_argument("empty memo MiB budget");
+    constexpr auto max=UINT64_MAX/mib;
+    std::uint64_t n=0;
+    for(char c:s){
+        if(c<'0'||c>'9'||n>(max-unsigned(c-'0'))/10)
+            throw std::invalid_argument("invalid or overflowing memo MiB budget");
+        n=n*10+unsigned(c-'0');
+    }
+    return n*mib;
+}
 inline Limits restrict(Limits a,Limits b){
     return {std::min(a.cap,b.cap),std::max(a.floor,b.floor)};
 }

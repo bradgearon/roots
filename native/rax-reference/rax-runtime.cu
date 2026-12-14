@@ -702,7 +702,7 @@ namespace {
 __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t* ids,
         std::uint32_t* y,unsigned nx,unsigned ni,unsigned ny,
         std::uint32_t* records,unsigned count,std::size_t stride,std::uint32_t* state){
-    __shared__ std::uint32_t hashes[256],index,initial_valid,mismatch;
+    __shared__ std::uint32_t hashes[256],index,first,width,candidates,mismatch,empty;
     const unsigned tid=threadIdx.x,n=nx+ni;
     std::uint32_t h=0;
     for(unsigned i=tid;i<n;i+=256)h^=operation_memo::mix(operation_memo::key_word(x,nx,ids,i),i);
@@ -712,18 +712,37 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
         __syncthreads();
     }
     if(!tid){
-        index=hashes[0]%count;
-        initial_valid=records[std::size_t(index)*stride]==operation_memo::valid_word;
-        mismatch=!initial_valid;
+        const auto b=operation_memo::bucket(hashes[0],count);
+        first=b.first;width=b.width;candidates=0;mismatch=0;empty=count;
+        const auto fp=operation_memo::fingerprint(x,nx,ids,ni);
+        for(unsigned way=0;way<width;++way){
+            const auto header=records[std::size_t(first+way)*stride];
+            if(!header&&empty==count)empty=first+way;
+            if(header==fp)candidates|=1u<<way;
+        }
     }
     __syncthreads();
-    auto* rec=records+std::size_t(index)*stride;
-    // Hash collisions cannot cause a hit. Compare all input and ID bits.
-    if(initial_valid)for(unsigned i=tid;i<n;i+=256)
-        if(!operation_memo::equal_word(rec,x,nx,ids,i))atomicOr(&mismatch,1u);
+    // Fingerprints are only filters. Verify every exact key word for
+    // every candidate. Neither hash nor fingerprint collisions can hit.
+    for(unsigned way=0;way<width;++way)if(candidates&(1u<<way)){
+        const auto* rec=records+std::size_t(first+way)*stride;
+        for(unsigned i=tid;i<n;i+=256)
+            if(!operation_memo::equal_word(rec,x,nx,ids,i)){
+                atomicOr(&mismatch,1u<<way);break;
+            }
+    }
     __syncthreads();
-    if(!tid){state[0]=!mismatch;state[1]=index;}
-    if(!mismatch)for(unsigned i=tid;i<ny;i+=256)y[i]=rec[1+n+i];
+    if(!tid){
+        const auto hits=candidates&~mismatch;
+        if(hits)index=first+unsigned(__ffs(int(hits))-1);
+        else index=empty<count?empty:operation_memo::victim(hashes[0],{first,width});
+        state[0]=hits!=0;state[1]=index;
+    }
+    __syncthreads();
+    if(candidates&~mismatch){
+        const auto* rec=records+std::size_t(index)*stride;
+        for(unsigned i=tid;i<ny;i+=256)y[i]=rec[1+n+i];
+    }
 }
 __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t* ids,
         const std::uint32_t* y,unsigned nx,unsigned ni,unsigned ny,const std::uint32_t* status,
@@ -742,7 +761,7 @@ __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t*
     // Records can be mapped pinned RAM. Publish validity only after
     // every thread's system-visible writes; the stream is exclusive.
     __threadfence_system();__syncthreads();
-    if(!tid){rec[0]=operation_memo::valid_word;__threadfence_system();}
+    if(!tid){rec[0]=operation_memo::fingerprint(x,nx,ids,ni);__threadfence_system();}
 }
 }
 cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* table,std::size_t table_bytes,
@@ -753,7 +772,7 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream) noexcept{
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||!(p==canonical)||
-       !memo.slots||memo.slots>operation_memo::max_records||p.input_bytes%4||p.id_bytes%4||p.output_bytes%4||
+       !memo.slots||p.input_bytes%4||p.id_bytes%4||p.output_bytes%4||
        input_bytes<p.input_bytes||id_bytes<p.id_bytes||output_bytes<p.output_bytes||
        status_bytes<p.status_bytes||scratch_bytes<p.workspace_bytes||
        table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion))return cudaErrorInvalidValue;

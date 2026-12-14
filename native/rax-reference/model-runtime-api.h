@@ -243,13 +243,13 @@ public:
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
-            const auto limit=policy::parse_mib(setting,false);
-            need(limit<=256*policy::mib,"prompt memo maximum 256 MiB");
+            const auto limit=policy::parse_memo_mib(setting);
+            need(limit<=SIZE_MAX,"prompt memo addressable extent");
             if(limit)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
         }
         if(const char* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB")){
-            const auto limit=policy::parse_mib(setting,false);
-            need(limit<=512*policy::mib,"operation memo maximum 512 MiB");
+            const auto limit=policy::parse_memo_mib(setting);
+            need(limit<=SIZE_MAX,"operation memo addressable extent");
             if(limit){
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
                 const auto& p=catalog_.specs.front().ready_plan;
