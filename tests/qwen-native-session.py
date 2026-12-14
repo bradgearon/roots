@@ -541,9 +541,14 @@ class TTS:
                 # Right-size the first and subsequent prefix shapes. All
                 # shapes are built from the same cached full DAC fixture.
                 buckets=sorted({min(frames,stream_first+i*stream_chunk) for i in range(4)}-{frames})
+                dac_profile=None
+                if not recalibrate_dac:
+                    digest=fingerprints.digest if fingerprints is not None else file_digest
+                    key=hashlib.sha256((digest(dp)+digest(build/"roots-qwen-native-stack-check.exe")).encode()).hexdigest()
+                    dac_profile=dp.parent/("shared-dac-route-"+key+".txt")
                 self.codec=self.stack.enter_context(CodecProcess(
                     [build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve-shared-dac",dp,*buckets],
-                    b"RQS1",frames*16,frames*1920,work/"codec-dac-shared.log",parallel_startup,workers))
+                    b"RQS1",frames*16,frames*1920,work/"codec-dac-shared.log",parallel_startup,workers,dac_profile))
                 stages=(self.acoustic.talker,self.acoustic.pred,self.codec)
                 print(f"qwen_shared_codec_dac=yes prefix_shapes={buckets+[frames]}",flush=True)
             else:

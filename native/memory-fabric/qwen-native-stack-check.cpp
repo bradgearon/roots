@@ -273,7 +273,7 @@ int main(int argc,char** argv){
             require(prepared.ready(),"codec graph warmup failed");
             std::vector<float> ids(rows*16),latent(rows*vocab);
             auto addr=[&](uint16_t reg){auto v=t::reg(p,reg);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
-            if(shared)dac.qualify(exec);
+            if(shared)dac.qualify(exec,*ctx);
             std::cout.write(shared?"RQS1":"RQC1",4).flush();
             std::vector<float> pcm;
             for(char command;std::cin.get(command)&&command!='Q';){

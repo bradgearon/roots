@@ -31,7 +31,7 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1",0)); return s.getsockname()[1]
 
-def request(port,method,path,payload=None):
+def request(port,method,path,payload=None,arrivals=None):
     conn=http.client.HTTPConnection("127.0.0.1",port,timeout=180)
     try:
         start=time.perf_counter()
@@ -43,7 +43,9 @@ def request(port,method,path,payload=None):
         while True:
             chunk=response.read1(8192)
             if not chunk: break
-            if first is None: first=(time.perf_counter()-start)*1000
+            now=(time.perf_counter()-start)*1000
+            if first is None: first=now
+            if arrivals is not None: arrivals.append((now,len(chunk)))
             parts.append(chunk)
         return b"".join(parts),first,(time.perf_counter()-start)*1000
     finally: conn.close()
@@ -60,6 +62,26 @@ def pcm_bytes(raw,fmt):
 def pcm_result(raw,fmt):
     raw=pcm_bytes(raw,fmt)
     return len(raw)/48000,hashlib.sha256(raw).hexdigest()
+
+def playback_metrics(arrivals):
+    # Estimate continuous 24 kHz mono PCM16 playback, starting at the
+    # first complete sample. HTTP read boundaries need not be audio chunks.
+    first=None; end=None; gaps=[]; carry=0; received=0
+    for at,size in arrivals:
+        carry+=size; samples=carry//2;carry%=2
+        if not samples: continue
+        duration=samples/24
+        if first is None: first=at;end=at
+        if at>end: gaps.append(at-end)
+        end=max(at,end)+duration
+        received+=samples
+    if first is None or carry: raise RuntimeError("invalid PCM arrival trace")
+    return {"http_reads":len(arrivals),"playback_underrun_ms":sum(gaps),
+            "playback_max_gap_ms":max(gaps,default=0.),
+            "playback_min_initial_buffer_ms":max(0.,max(
+                (at-first-sum(size for _,size in arrivals[:i])/48
+                 for i,(at,_) in enumerate(arrivals) if at>=first),default=0.)),
+            "playback_samples":received}
 
 def pcm_difference(left,right):
     if len(left)!=len(right): return {"same_length":False,"max_lsb":None,"changed_samples":None}
@@ -85,7 +107,7 @@ def compare_one(a,kind,exe,work):
              "--reference",str(a.reference),"--work",str(cache),
              "--storage-threads","8","--map-read-mib","128","--map-queue-depth","8",
              "--map-io-chunk-kib","8192","--frames","32","--native-predictor",
-             "--stream-first-frames","1","--stream-chunk-frames","8"]
+             "--stream-first-frames",str(a.stream_first_frames),"--stream-chunk-frames",str(a.stream_chunk_frames)]
         if kind=="roots-overlap": cmd+=["--stream-overlap"]
         if kind=="roots-shared": cmd+=["--shared-stream"]
         for stripe in a.stripe_dir: cmd+=["--stripe-dir",str(stripe)]
@@ -116,7 +138,8 @@ def compare_one(a,kind,exe,work):
                               "warmup_ms":warm_ms}),flush=True)
             for i in range(a.repeat):
                 for fmt in ("pcm","wav"):
-                    raw,first,elapsed=request(port,"POST","/v1/audio/speech",{**payload,"response_format":fmt})
+                    arrivals=[] if fmt=="pcm" else None
+                    raw,first,elapsed=request(port,"POST","/v1/audio/speech",{**payload,"response_format":fmt},arrivals)
                     samples=pcm_bytes(raw,fmt)
                     seconds,digest=len(samples)/48000,hashlib.sha256(samples).hexdigest()
                     first_pcm.setdefault(fmt,samples)
@@ -127,6 +150,7 @@ def compare_one(a,kind,exe,work):
                     row={"backend":kind,"index":i+1,"format":fmt,"first_byte_ms":first,
                          "elapsed_ms":elapsed,"audio_seconds":seconds,"rtf":elapsed/1000/seconds,
                          "pcm_sha256":digest}
+                    if arrivals is not None: row.update(playback_metrics(arrivals))
                     rows.append(row);print(json.dumps(row),flush=True)
         finally:
             if proc.poll() is None: proc.terminate()
@@ -170,7 +194,7 @@ def compare_one(a,kind,exe,work):
         shared_text=shared_log.read_text(errors="replace")
         shared_verified="qwen_shared_dac_storage=yes" in shared_text and "latent_alias=yes" in shared_text
         for line in shared_text.splitlines():
-            if line.startswith(("qwen_shared_dac_storage=", "qwen_shared_dac_shape_ready=")):
+            if line.startswith(("qwen_shared_dac_storage=", "qwen_shared_dac_shape_ready=", "qwen_shared_dac_profile=")):
                 print(line,flush=True)
         if not shared_verified: raise RuntimeError("shared codec/DAC storage was not verified")
     if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active,
@@ -180,6 +204,9 @@ def compare_one(a,kind,exe,work):
         selected=[r for r in rows if r["format"]==fmt]
         summaries[fmt]={k:statistics.mean(r[k] for r in selected) for k in
                         ("first_byte_ms","elapsed_ms","audio_seconds","rtf")}
+        if fmt=="pcm":
+            summaries[fmt].update({k:statistics.mean(r[k] for r in selected) for k in
+                ("playback_underrun_ms","playback_max_gap_ms","playback_min_initial_buffer_ms","http_reads")})
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
             "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"formats":summaries,
             "stages":stage_rows,"format_parity":format_parity,"reference_parity":parity,
@@ -199,10 +226,13 @@ def main():
     p.add_argument("--compare-warp",action="store_true",help="test grouped warp-reduction kernel route in a separate serial Roots session")
     p.add_argument("--compare-shared",action="store_true",help="compare the combined codec/DAC shared-storage route")
     p.add_argument("--only-shared",action="store_true",help="run only the shared route; no live baseline comparison")
+    p.add_argument("--stream-first-frames",type=int,default=1)
+    p.add_argument("--stream-chunk-frames",type=int,default=8)
     p.add_argument("--repeat",type=int,default=10)
     p.add_argument("--text",default="Welcome to the light.")
     a=p.parse_args()
     if not 1<=a.repeat<=50: p.error("repeat 1..50")
+    if not 1<=a.stream_first_frames<=32 or not 1<=a.stream_chunk_frames<=32: p.error("stream frames 1..32")
     if a.only_shared and (a.compare_shared or a.compare_warp or a.compare_overlap): p.error("--only-shared is exclusive with comparison flags")
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
