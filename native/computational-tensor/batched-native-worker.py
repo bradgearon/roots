@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import statistics
 import sys
+import time
 
 from executable_worker_helpers import sha, link_or_copy
 
@@ -52,6 +53,18 @@ def main():
     cmake=shutil.which("cmake") or r"C:\Program Files\CMake\bin\cmake.exe"
     def run(*args):
         subprocess.run([str(x) for x in args],cwd=root,env=env,check=True)
+    def gpu_snapshot():
+        # WDDM process accounting is incomplete. Device utilization/free
+        # memory are useful contamination indicators, not proof of isolation.
+        smi=shutil.which("nvidia-smi")
+        if not smi:return None
+        try:
+            result=subprocess.run([smi,"--query-gpu=index,name,utilization.gpu,memory.used,clocks.sm,temperature.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,check=True,timeout=10)
+            rows=[x.strip().split(",") for x in result.stdout.splitlines() if "5080" in x]
+            if len(rows)!=1:return None
+            x=rows[0]
+            return {"index":int(x[0]),"name":x[1].strip(),"util":int(x[2]),"used_mib":int(x[3]),"clock_mhz":int(x[4]),"temp_c":int(x[5])}
+        except (OSError,ValueError,IndexError,subprocess.SubprocessError):return None
     def measured(*args,optional=False):
         p=subprocess.run([str(x) for x in args],cwd=root,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding="utf-8",errors="replace")
         print(p.stdout,flush=True)
@@ -81,7 +94,7 @@ def main():
             optimizer["prepare_map"](exe,base,map_path)
     map_meta=optimizer["map_identity"](map_path)
     if map_meta["logical_bytes"]!=base_bytes:raise RuntimeError("prepared map size")
-    binding={"format":"RPK2-batched-native-v8","source_manifest":sha(old/"package.rct"),"executable":sha(exe),
+    binding={"format":"RPK2-batched-native-v8.1","source_manifest":sha(old/"package.rct"),"executable":sha(exe),
         "map":map_meta,"previous_executable":sha(old/"roots-rct.exe"),"settings":{"map_read_mib":192,"lookahead_mib":768,"verify_workers":6,"audit_workers":8,"native_batch_candidates":[1,4,8],"audit_split_candidates":[0,1],
           "map_parallel":1,"map_workers":1,"map_pipeline":1,"map_queue_depth":8,"map_io_chunk_kib":8192,
           "upload_depth":8,"upload_chunk_mib":16,"threads":20,"threads_batch":24}}
@@ -133,9 +146,21 @@ def main():
         totals={key:[] for key in configs};warm={key:[] for key in configs}
         prefill={key:[] for key in configs}
         ref=None;reference_pairs=None
+        contaminated=False
+        idle_samples=[]
         for trial,order in enumerate(orders,1):
             for batch,split in order:
                 key=(batch,split)
+                # Sample before each fresh process. Do not stop other work.
+                samples=[gpu_snapshot()]
+                time.sleep(.25)
+                samples.append(gpu_snapshot())
+                known=[x for x in samples if x is not None]
+                idle_samples.extend(known)
+                busy=len(known)!=2 or any(x["util"]>20 for x in known)
+                if len(known)==2 and abs(known[0]["used_mib"]-known[1]["used_mib"])>256:busy=True
+                contaminated|=busy
+                print("rct_benchmark_gpu_before="+json.dumps({"trial":trial,"batch":batch,"split":split,"samples":samples,"busy_or_unavailable":busy}),flush=True)
                 if batch==-1:
                     score,out=measured(old/"roots-rct.exe","--speed-test")
                     p=pipeline(score,out,-1,4)
@@ -143,6 +168,7 @@ def main():
                     score,out=measured(app,*args,"--startup-overlap-slots","4","--verify-workers","6",
                         "--audit-workers","8","--native-batch",str(batch),"--audit-split",str(split),"--speed-test")
                     p=pipeline(score,out,4,6,early_required=True)
+                print("rct_benchmark_gpu_after="+json.dumps(gpu_snapshot()),flush=True)
                 def records(prefix):
                     return [dict(v.split("=",1) for v in line.split()) for line in out.splitlines() if line.startswith(prefix)]
                 g=records("rct_exec_generation=yes ");ctx=records("rct_exec_context=yes ");audit=records("rct_exec_native_audit=yes ")
@@ -160,6 +186,9 @@ def main():
                     if split and int(ar["audit_band_jobs"])<=0:raise RuntimeError("row-band split was not exercised")
                     if int(r[0]["batch_cap"])!=batch:raise RuntimeError("native batch profile not exercised")
                     if batch>1 and int(r[0]["avoided_launch_pairs"])<=0:raise RuntimeError("no actual CUDA launches avoided")
+                    mem=records("rct_device_memory=yes ")
+                    if len(mem)!=1:raise RuntimeError("native memory accounting missing")
+                    print("rct_batch_native_memory="+json.dumps({"batch":batch,"split":split,**mem[0]}),flush=True)
                     if int(r[0]["projection_tokens"])<=0:raise RuntimeError("native prefill coverage missing")
                     if reference_pairs is None:reference_pairs=int(r[0]["projection_tokens"])
                     if int(r[0]["projection_tokens"])!=reference_pairs:raise RuntimeError("native token projection coverage")
@@ -167,15 +196,16 @@ def main():
                 totals[key].append(combined);warm[key].append(float(g[1]["decode_tps"]));prefill[key].append(float(g[1]["prefill_ms"]))
                 print(f"rct_batch_trial=yes trial={trial} batch={batch} split={split} startup_ms={score['startup_ms']} cold_prefill_ms={g[0]['prefill_ms']} launch_prefill_ms={combined:.3f} warm_prefill_ms={g[1]['prefill_ms']} warm_decode_tps={g[1]['decode_tps']} audit_join_ms={audit[0].get('final_join_ms','unavailable')}",flush=True)
         med={key:statistics.median(vals) for key,vals in totals.items()}
+        if idle_samples and max(x["used_mib"] for x in idle_samples)-min(x["used_mib"] for x in idle_samples)>512:contaminated=True
         eligible=[]
         for key in configs[2:]:
             speed=med[1,0]/med[key];installed=med[-1,0]/med[key]
             tps=statistics.median(warm[key])
-            ok=speed>=1.05 and installed>=1.05 and tps>=160 and tps>=.95*statistics.median(warm[1,0])
+            ok=not contaminated and speed>=1.05 and installed>=1.05 and tps>=160 and tps>=.95*statistics.median(warm[1,0])
             print(f"rct_batch_comparison=yes batch={key[0]} split={key[1]} old_ms={med[-1,0]:.3f} matched_ms={med[1,0]:.3f} candidate_ms={med[key]:.3f} speedup={speed:.5f} installed_speedup={installed:.5f} warm_prefill_ms={statistics.median(prefill[key]):.3f} warm_decode_tps={tps:.3f} accepted={'yes' if ok else 'no'}",flush=True)
             if ok:eligible.append(key)
         if not eligible:
-            print("rct_batch_published=no reason=insufficient_speed_or_decode previous_launcher_preserved=yes",flush=True);return
+            print(f"rct_batch_published=no reason={'gpu_contention_or_missing_telemetry' if contaminated else 'insufficient_speed_or_decode'} previous_launcher_preserved=yes",flush=True);return
         batch,split=min(eligible,key=med.get)
         (stage/"startup.profile").write_text(f'RSP8 rootsmap "{map_path.as_posix()}" 1 1 4 6 8 {batch} {split}\n',encoding="utf-8")
         hashes=[]
@@ -188,7 +218,7 @@ def main():
             hashes.append(h)
         if hashes[0]!=hashes[1]:raise RuntimeError("batched execution changed functional tokens")
         print(f"rct_batch_quality=yes batch={batch} split={split} exact_token_parity=yes functional_answers=3",flush=True)
-        (stage/"README.txt").write_text(f"RPK2-batched-native-v8. Qualified native batch {batch} and split audit {split}. Existing packed weights and canonical arithmetic retained. --native-batch 1 --audit-split 0 restores v7 execution behavior.\n",encoding="utf-8")
+        (stage/"README.txt").write_text(f"RPK2-batched-native-v8.1. Qualified native batch {batch} and split audit {split}. Existing packed weights and canonical arithmetic retained. --native-batch 1 --audit-split 0 restores v7 execution behavior.\n",encoding="utf-8")
         binding["selected"]={"mode":4,"verify_workers":6,"audit_workers":8,"native_batch":batch,"audit_split":split,"medians_ms":{f"{k[0]}:{k[1]}":v for k,v in med.items()}}
         (stage/"binding.json").write_text(json.dumps(binding,sort_keys=True),encoding="utf-8")
         if launcher.read_bytes()!=original_launcher:raise RuntimeError("launcher advanced concurrently")

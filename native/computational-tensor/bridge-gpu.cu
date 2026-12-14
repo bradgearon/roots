@@ -906,6 +906,53 @@ __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
     }
     if(!threadIdx.x)out[row]=total;
 }
+__global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table){
+    const auto t=plan[blockIdx.y];
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=t.groups*48)return;
+    unsigned g=i/48,j=i%48;
+    const I8* d=j<32?t.dict+j*4:t.residual+(j-32)*4;
+    float v=0;
+    for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
+    table[t.lut_offset+i]=v;
+}
+__global__ void rwm_single_rows(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles){
+    unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
+    if(row>=rows)return;
+    unsigned first=(row/2048)*column_tiles,local=row%2048;
+    float total=0;
+    __shared__ float partial[4];
+    for(unsigned c=0;c<column_tiles;++c){
+        auto t=plan[first+c];const float* lut=table+t.lut_offset;
+        float sum=0;
+        for(unsigned b0=warp;b0<t.blocks;b0+=4){
+            unsigned b=local*t.blocks+b0,g=b0*64+lane;
+            unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
+            unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
+            float v=lut[g*48+a]+lut[(g+32)*48+h];
+            if(t.corrections==64){
+                unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
+                unsigned w=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
+                v+=lut[g*48+32+u]+lut[(g+32)*48+32+w];
+            }else{
+                for(unsigned j=lane;j<t.corrections;j+=32){
+                    unsigned id=t.extra.bits(b*t.extra_bytes,j,10);
+                    v+=lut[(b0*64+(id>>4))*48+32+(id&15)];
+                }
+            }
+            for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
+            if(!lane){auto s=scale_at(t.scales,b,t.wide);sum+=ldexpf(v*float(64+(s&127)),int(s>>7)-262);}
+        }
+        if(!lane)partial[warp]=sum;
+        __syncthreads();
+        if(!threadIdx.x)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
+        // Preserve legacy column-tile accumulation order, without a
+        // temporary output matrix or per-tile accumulation launch.
+        __syncthreads();
+    }
+    if(!threadIdx.x)out[row]=total;
+}
 enum class MatrixMode{legacy,fused_graph,fused_direct};
 static MatrixMode rwm_mode(){
     const char* s=std::getenv("ROOTS_RCT_MATRIX_MODE");
@@ -996,6 +1043,14 @@ struct ResidentMatrix::Impl{
     }
     void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1){
         ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
+        // Keep the v7 single-token CUDA code and launch geometry exact.
+        // Batch only actual multi-token prefill; never change decode.
+        if(tokens==1){
+            dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
+            rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p);
+            rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
+            return;
+        }
         dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
         rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p,cols,table_stride);
         dim3 output_grid(rows,tokens);

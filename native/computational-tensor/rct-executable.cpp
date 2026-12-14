@@ -990,11 +990,22 @@ struct Generator{
         }else native=std::make_unique<Whole>(p.list,p.weights);
         if(p.startup.audit_workers&&!native->parallel_audit)native->configure_audit(unsigned(p.startup.audit_workers),p.startup.audit_split!=0);
         auto after=free_gpu();
+        std::uint64_t packed_bytes=0,native_scratch=0;
+        for(const auto& entry:native->entries){
+            const auto m=entry.gpu->metrics();
+            packed_bytes+=m.weight_bytes;native_scratch+=m.scratch_bytes;
+        }
+        // cudaMemGetInfo is device-wide; other clients may allocate or free
+        // during loading. Native metrics are independent of that delta.
+        std::cerr<<"rct_device_memory=yes cuda_device=0 device_free_before="<<before
+            <<" device_free_after="<<after<<" native_packed_bytes="<<packed_bytes
+            <<" native_scratch_bytes="<<native_scratch<<" process_owned_delta_measured=no\n";
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
         logical_bytes=base_bytes-p.omitted+p.archive_bytes;
         const double load_ms=ms(start);
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
+            <<" vram_delta_scope=device_wide"
             <<" verified_reused_bytes="<<state.verified_read_bytes<<" verified_read_calls="<<state.verified_read_calls
             <<" direct_window_upload_bytes="<<state.direct_upload_bytes
             <<" gpu_pinned_upload_mib="<<(state.direct_upload_bytes?0:mapped?state.upload_bytes/(1024*1024):1)<<" upload_depth="<<(mapped?state.upload_depth:4)<<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
@@ -1140,7 +1151,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-batched-native-v8\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-batched-native-v8.1\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)

@@ -1064,3 +1064,31 @@ then all three functional answers with exact token parity. RSP8
 stores the selected batch and audit split. Earlier profiles remain
 readable. No actual pre-residency transformer execution, new
 accelerator placement, or demonstrated 2x steady-state decode.
+
+## v8.1 — separate single-token decode and contention diagnostics
+
+The local v8 build passed exact token parity with all eight batch/
+audit configurations. Batch 16 reduced 411 native projection
+dispatch pairs to 37. However, even batch 1 had 7.26–7.51 GB
+device-wide free-memory delta and 60–66 TPS warm decode in several
+runs, versus the earlier 2.44 GB and 155–166 TPS. Batch 16/split0
+reached 155.326 TPS. Other GPU/CPU work was suspected; this is not
+a controlled regression measurement. The v7/v8 qualification runs
+were cancelled, so neither is published.
+
+Keep original v7 CUDA kernel bodies and launch geometry for exactly
+one token, including constructor warmup and ordinary decode. The
+batched kernels are only used when multiple tokens are submitted.
+The existing device-wide free-memory delta is explicitly labeled;
+new counters sum native packed bytes and scratch allocation budgets,
+not the total process-owned VRAM. Report nvidia-smi device utilization,
+memory, clocks and temperature before each qualification trial and
+afterward. Reject publication if idle readings are unavailable, show
+over 20% GPU use, or memory use varies materially between trials.
+This is a conservative contamination screen, not a guarantee of
+exclusive GPU use; no other processes or workflows are stopped.
+
+For a fair local A/B run, let any competing tasks complete, sample
+nvidia-smi, and alternate --native-batch 1 and 16 with
+--audit-split 0, then compare split 0/1 at a fixed batch. The
+published launcher remains untouched unless qualification succeeds.
