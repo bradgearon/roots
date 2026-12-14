@@ -11,6 +11,19 @@ struct subgraph {std::vector<graph_node> nodes;std::vector<std::vector<size_t>> 
 inline bool conflict(const operand& a,const operand& b){
     return (a.mode!=access::read||b.mode!=access::read)&&overlaps(a.address,b.address);
 }
+// Shared byte-range dependency builder for tensor and mixed assembly nodes.
+inline void append_dependency_node(subgraph& g,std::map<uint64_t,std::vector<size_t>>& history,graph_node node){
+        std::set<size_t> candidates;
+        for(auto a:node.ranges){auto h=history.find(a.address.object);if(h!=history.end())candidates.insert(h->second.begin(),h->second.end());}
+        for(auto j:candidates){
+            bool hazard=false;
+            for(auto a:node.ranges)for(auto b:g.nodes[j].ranges)if(conflict(a,b))hazard=true;
+            if(hazard){node.predecessors.push_back(j);node.wave=std::max(node.wave,g.nodes[j].wave+1);}
+        }
+        for(auto a:node.ranges){auto& h=history[a.address.object];if(h.empty()||h.back()!=g.nodes.size())h.push_back(g.nodes.size());}
+        if(g.waves.size()<=node.wave)g.waves.resize(node.wave+1);
+        g.waves[node.wave].push_back(g.nodes.size());g.nodes.push_back(std::move(node));
+}
 inline subgraph plan_subgraph(const program& p,bool fuse=true){
     auto compiled=compile(p,fuse);subgraph g;g.work=compiled.work;
     // Bound graph construction cost and dependency storage; large programs
@@ -30,16 +43,7 @@ inline subgraph plan_subgraph(const program& p,bool fuse=true){
                 if(!found)node.ranges.push_back(item);
             }
         }
-        std::set<size_t> candidates;
-        for(auto a:node.ranges){auto h=history.find(a.address.object);if(h!=history.end())candidates.insert(h->second.begin(),h->second.end());}
-        for(auto j:candidates){
-            bool hazard=false;
-            for(auto a:node.ranges)for(auto b:g.nodes[j].ranges)if(conflict(a,b))hazard=true;
-            if(hazard){node.predecessors.push_back(j);node.wave=std::max(node.wave,g.nodes[j].wave+1);}
-        }
-        for(auto a:node.ranges){auto& h=history[a.address.object];if(h.empty()||h.back()!=g.nodes.size())h.push_back(g.nodes.size());}
-        if(g.waves.size()<=node.wave)g.waves.resize(node.wave+1);
-        g.waves[node.wave].push_back(g.nodes.size());g.nodes.push_back(std::move(node));
+        append_dependency_node(g,history,std::move(node));
     }
     return g;
 }

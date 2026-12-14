@@ -9,6 +9,7 @@ namespace t=rt::isa;
 static void help() {
     std::cout<<"roots runtime info\n"
              <<"roots runtime assembly [--aot-dir DIRECTORY]\n"
+             <<"roots runtime mixed [--aot-dir DIRECTORY]\n"
              <<"roots runtime rcp-probe FILE [--capacity | --bandwidth-mb-s N --decode-us N]\n"
              <<"roots runtime rct-probe FILE [--allow-error N]\n"
              <<"Probe files: little-endian u32 or f32; bounded, read-only, no model conversion.\n";
@@ -58,6 +59,44 @@ static int run(const std::vector<std::string>& args) {
         std::cout<<"roots_assembly=yes instructions="<<compiled.assembly().code.size()
                  <<" passes="<<compiled.plan().passes.size()<<" waves="<<graph.waves.size()
                  <<" result="<<sum<<" aot_inventory="<<(args.size()==3?"yes":"no")<<"\n";
+        return 0;
+    }
+    if(action=="mixed") {
+        if(args.size()!=1&&(args.size()!=3||args[1]!="--aot-dir"))throw std::invalid_argument("mixed arguments");
+        namespace m=rt::mixed;namespace mem=roots::memory;
+        mem::fabric owner;
+        owner.add_device("ram",std::make_shared<mem::ram_provider>(),65536);
+        std::vector<m::Binding> bindings;
+        auto allocate=[&](uint64_t id,uint64_t n){
+            auto a=owner.allocate("ram",n);bindings.push_back({id,a,n,true});return a;
+        };
+        auto image=rt::rcp::execute(rt::rcp::pack_u32{4},std::vector<uint32_t>(4,std::bit_cast<uint32_t>(2.f)));
+        uint32_t desc[]={image.desc[0].base,image.desc[0].width};
+        auto da=allocate(1,sizeof(desc)),oa=allocate(2,image.offset.size()*4);
+        owner.upload(da,desc,sizeof(desc));owner.upload(oa,image.offset.data(),image.offset.size()*4);
+        allocate(3,16);allocate(4,16);auto result=allocate(5,16);
+        auto w=rt::rct::pack(std::vector<rt::rct::I>{-2,3,1},1,4);
+        auto x=rt::rct::pack(std::vector<rt::rct::I>{4,-1,2},-1,4);
+        auto wa=allocate(6,w.data.size()*8),xa=allocate(7,x.data.size()*8),dotout=allocate(8,16);
+        owner.upload(wa,w.data.data(),w.data.size()*8);owner.upload(xa,x.data.data(),x.data.size()*8);
+        t::program tp{{{{4,0,16},t::dtype::f32,1,{4,0,0,0}},{{5,0,16},t::dtype::f32,1,{4,0,0,0}}},{{t::op::scale,1,0,t::none,3}}};
+        m::Program program={
+            m::Unpack{4,{0,1},{1,0,8},{2,0,8},std::nullopt,{3,0,16}},
+            m::Move{{3,0,16},{4,0,16}},m::Tensor{tp},
+            m::Dot{{4},w.d,x.d,{6,0,w.data.size()*8},{7,0,x.data.size()*8},{8,0,16}}};
+        auto plan=runtime.compile_mixed(program);
+        m::MappedRamProvider provider;
+        auto stats=runtime.execute_mixed(owner,program,bindings,{},&provider);
+        float out[4];int64_t dot[2];
+        owner.download(result,out,sizeof(out));owner.download(dotout,dot,sizeof(dot));
+        for(auto v:out)if(v!=6)throw std::runtime_error("mixed tensor parity");
+        if(dot[0]!=-9||dot[1]!=0)throw std::runtime_error("mixed RCT parity");
+        if(args.size()==3)runtime.emit_mixed_aot(program,std::filesystem::u8path(args[2]));
+        for(auto b:bindings)owner.release(b.base);
+        std::cout<<"roots_mixed=yes nodes="<<stats.completed<<" waves="<<plan.dependencies.waves.size()
+                 <<" moved_bytes="<<stats.moved_bytes<<" tensor_result="<<out[0]
+                 <<" rct_coefficient="<<dot[0]<<" rct_exponent="<<dot[1]
+                 <<" backend=ram_reference aot_inventory="<<(args.size()==3?"yes":"no")<<"\n";
         return 0;
     }
     if(action=="rcp-probe"&&args.size()>=2) {
