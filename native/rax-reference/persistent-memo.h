@@ -13,8 +13,19 @@
 #include <iomanip>
 #include <atomic>
 #include <cstdlib>
+#include <memory>
+#include <bit>
+#include <chrono>
+#include <algorithm>
+#include <string_view>
 #ifdef _WIN32
 #include <bcrypt.h>
+#include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/file.h>
 #endif
 
 namespace roots::rax2::persist {
@@ -80,41 +91,46 @@ inline std::string identity(const fixture::Source& source,std::uint64_t size,con
 }
 #endif
 
-class Store {
-    enum class Kind{operation,kv,profile};
-    struct Job{Kind kind;std::uint64_t index;std::string name;Bytes data;};
-    static constexpr std::size_t queue_limit=64ull*1024*1024;
-    fs::path dir_;
-    std::uint64_t records_,record_bytes_,kv_cap_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::deque<Job> jobs_;
-    std::size_t queued_=0;
-    bool stopping_=false;
-    std::atomic<bool> failed_{false};
-    std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0};
-    std::uint64_t op_restored_=0,kv_restored_=0;
-    bool profile_restored_=false;
+// One seekable, versioned archive. The Windows handle denies other
+// writers, while allowing read-only inspection. No external lock file.
+// All persistent mutation is owned by the asynchronous Store worker.
+class ArchiveFile {
 #ifdef _WIN32
-    HANDLE lock_=INVALID_HANDLE_VALUE;
-#endif
-    std::thread worker_;
-    static void write(std::ostream& s,const void* data,std::size_t n){
-        if(n&&!s.write(static_cast<const char*>(data),std::streamsize(n)))throw std::runtime_error("persistent write");
-    }
-    static bool read(std::istream& s,void* data,std::size_t n){
-        return !n||bool(s.read(static_cast<char*>(data),std::streamsize(n)));
-    }
-    void atomic_blob(const fs::path& dest,const Bytes& data){
-        auto tmp=dest;tmp+=".tmp";
-        {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);if(!f)throw std::runtime_error("persistent blob open");
-            const auto hash=checksum(data.data(),data.size());write(f,&hash,sizeof(hash));write(f,data.data(),data.size());
-            f.flush();if(!f)throw std::runtime_error("persistent blob flush");}
-#ifdef _WIN32
-        if(!MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-            throw std::runtime_error("persistent blob publish");
+    HANDLE file_=INVALID_HANDLE_VALUE;
 #else
-        fs::rename(tmp,dest);
+    int file_=-1;
+#endif
+public:
+    explicit ArchiveFile(const fs::path& path){
+#ifdef _WIN32
+        file_=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,
+            nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
+        if(file_==INVALID_HANDLE_VALUE)throw std::runtime_error("open RAX archive");
+        DWORD returned=0;
+        (void)DeviceIoControl(file_,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr);
+#else
+        file_=::open(path.c_str(),O_RDWR|O_CREAT,0600);
+        if(file_<0)throw std::runtime_error("open RAX archive");
+        if(::flock(file_,LOCK_EX|LOCK_NB)!=0){::close(file_);file_=-1;throw std::runtime_error("RAX archive in use");}
+#endif
+    }
+    ~ArchiveFile(){
+#ifdef _WIN32
+        if(file_!=INVALID_HANDLE_VALUE)CloseHandle(file_);
+#else
+        if(file_>=0)::close(file_);
+#endif
+    }
+    ArchiveFile(const ArchiveFile&)=delete;ArchiveFile& operator=(const ArchiveFile&)=delete;
+    std::uint64_t size()const{
+#ifdef _WIN32
+        LARGE_INTEGER n{};
+        if(!GetFileSizeEx(file_,&n)||n.QuadPart<0)throw std::runtime_error("RAX archive size");
+        return std::uint64_t(n.QuadPart);
+#else
+        struct stat st{};
+        if(::fstat(file_,&st)!=0||st.st_size<0)throw std::runtime_error("RAX archive size");
+        return std::uint64_t(st.st_size);
 #endif
     }
     bool read(std::uint64_t off,void* data,std::size_t n){
@@ -221,39 +237,35 @@ private:
         if(!file_.read(r.offset,data.data(),data.size())||checksum(data.data(),data.size())!=r.hash)return {};
         return data;
     }
-    std::vector<fs::directory_entry> kv_files()const{
-        std::vector<fs::directory_entry> files;
-        for(const auto& entry:fs::directory_iterator(dir_)){
-            const auto name=entry.path().filename().string();
-            if(entry.is_regular_file()&&name.starts_with("kv-")&&name.ends_with(".raxkv"))files.push_back(entry);
-        }
-        std::sort(files.begin(),files.end(),[](const auto& a,const auto& b){
-            return a.last_write_time()<b.last_write_time();
-        });
-        return files;
+    void index(Ref r){
+        auto i=std::find_if(kv_.begin(),kv_.end(),[&](auto& old){return old.key==r.key;});
+        if(i!=kv_.end())kv_.erase(i);
+        kv_.push_back(r);
     }
-    void prune_kv(){
-        auto files=kv_files();std::uint64_t bytes=0;
-        for(auto i=files.rbegin();i!=files.rend();++i){
-            const auto n=i->file_size();
-            if(n>kv_cap_-bytes)fs::remove(i->path());
-            else bytes+=n;
+    void scan_bank(){
+        kv_.clear();used_=sizeof(Bank);
+        while(used_<=bank_capacity()&&bank_capacity()-used_>=sizeof(Entry)){
+            Entry e{};const auto off=bank_base(bank_)+used_;
+            if(!get(off,e)||e[0]!=kv_magic||e[1]!=generation_||e[5]!=seal(e)||!e[3]||
+                e[3]>max_payload||e[3]>bank_capacity()-used_-sizeof(Entry))break;
+            // Read only the directory entry, skip the variable payload.
+            // Verify payload checksum on restore, before exposing bytes.
+            index({e[2],off+sizeof(Entry),e[3],e[4]});used_+=sizeof(Entry)+e[3];
         }
     }
-    void inspect_package(){
-        if(file_.size()<=h_[12])return;
-        Package p{};
-        if(!get(package_directory_offset,p)||p[0]!=package_magic||p[1]!=1||p[2]!=2||
-            p[3]!=align(h_[12])||!p[4]||p[4]!=h_[13]||p[5]!=recipe_offset||
-            !p[6]||p[6]>header_bytes-recipe_offset||p[7]||p[16]!=seal(p)||
-            add(p[3],p[4])!=file_.size())
-            throw std::runtime_error("RAX package section extent");
-        std::array<char,4> gguf{};
-        if(!get(p[3],gguf)||gguf!=std::array<char,4>{'G','G','U','F'})
-            throw std::runtime_error("RAX package GGUF signature");
-        // The owner loader verifies the embedded GGUF and recipe before
-        // staging; the model key independently checks the actual source.
-        packaged_=true;source_offset_=p[3];
+    Ref append(unsigned bank,std::uint64_t gen,std::uint64_t& used,std::uint64_t key,const Bytes& data){
+        if(data.empty()||used>bank_capacity()||sizeof(Entry)+data.size()>bank_capacity()-used)
+            throw std::runtime_error("RAX KV bank extent");
+        const auto off=bank_base(bank)+used;
+        Entry e{kv_magic,gen,key,data.size(),checksum(data.data(),data.size()),0};e[5]=seal(e);
+        file_.write(off+sizeof(Entry),data.data(),data.size());
+        put(off,e); // header publishes payload; invalid/torn data is rejected
+        used+=sizeof(Entry)+data.size();
+        // Prevent stale tail records after crash/recovery or reuse.
+        if(bank_capacity()-used>=sizeof(std::uint64_t)){
+            const std::uint64_t zero=0;file_.write(bank_base(bank)+used,&zero,8);
+        }
+        return {key,off+sizeof(Entry),data.size(),e[4]};
     }
     void inspect_package(){
         if(file_.size()<=h_[12])return;
@@ -405,46 +417,44 @@ class Store {
     std::thread worker_;
     void run()noexcept{
         try{
-            std::fstream op;
+            std::uint64_t dirty=0;
+            auto last=std::chrono::steady_clock::now();
+            auto flush=[&]{
+                if(!dirty)return;
+                archive_->flush();archive_bytes_=archive_->size();
+                op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
+                kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();
+            };
             for(;;){
                 Job job;
-                {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return stopping_||!jobs_.empty();});
-                    if(jobs_.empty())break;
-                    job=std::move(jobs_.front());jobs_.pop_front();}
-                if(job.kind==Kind::operation){
-                    if(!op.is_open()){
-                        const auto path=dir_/"operations.raxmemo";
-                        {std::ofstream create(path,std::ios::binary|std::ios::app);if(!create)throw std::runtime_error("operation cache open");}
-                        op.open(path,std::ios::binary|std::ios::in|std::ios::out);
-                        if(!op)throw std::runtime_error("operation cache open");
+                {
+                    std::unique_lock lock(mutex_);
+                    cv_.wait_for(lock,std::chrono::seconds(1),[&]{return stopping_||!jobs_.empty();});
+                    if(jobs_.empty()){
+                        const bool stop=stopping_;lock.unlock();flush();if(stop)break;continue;
                     }
-                    const auto pos=job.index*(record_bytes_+8);
-                    const auto hash=checksum(job.data.data(),job.data.size());
-                    op.seekp(std::streamoff(pos));write(op,&hash,8);write(op,job.data.data(),job.data.size());
-                    ++op_saved_;
-                }else if(job.kind==Kind::kv){
-                    atomic_blob(dir_/job.name,job.data);prune_kv();++kv_saved_;
-                }else{
-                    atomic_blob(dir_/"expert.raxprofile",job.data);++profile_saved_;
+                    job=std::move(jobs_.front());jobs_.pop_front();
                 }
+                if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
+                else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
+                else{archive_->profile(job.data);++profile_saved_;}
+                dirty+=job.data.size();
                 bool idle=false;
                 {std::lock_guard lock(mutex_);queued_-=job.data.size();idle=jobs_.empty();}
                 cv_.notify_all();
-                // Never hold the producer mutex over filesystem I/O.
-                if(idle&&op.is_open()){op.flush();if(!op)throw std::runtime_error("operation cache flush");}
+                if(idle||dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::seconds(1))flush();
             }
-            if(op.is_open()){op.flush();if(!op)throw std::runtime_error("operation cache flush");}
         }catch(...){
             {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
             cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes\n";
         }
     }
-    bool submit(Kind kind,std::uint64_t index,std::string name,const void* data,std::size_t n,bool wait){
+    bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
         if(!n||n>queue_limit)return false;
         std::unique_lock lock(mutex_);
         if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_limit-queued_;});
         if(failed_||stopping_||n>queue_limit-queued_)return false;
-        Job job{kind,index,std::move(name),Bytes(n)};
+        Job job{kind,index,Bytes(n)};
         std::memcpy(job.data.data(),data,n);jobs_.push_back(std::move(job));queued_+=n;
         lock.unlock();cv_.notify_one();return true;
     }
@@ -468,75 +478,43 @@ public:
         {std::lock_guard lock(mutex_);stopping_=true;}cv_.notify_all();
         if(worker_.joinable())worker_.join();
         std::cout<<"rax_persistent_cache_shutdown="<<(failed_?"failed":"flushed")
-            <<" operation_records_saved="<<op_saved_.load()
-            <<" kv_saved="<<kv_saved_.load()<<" profile_saved="<<profile_saved_.load()<<std::endl;
-#ifdef _WIN32
-        if(lock_!=INVALID_HANDLE_VALUE)CloseHandle(lock_);
-#endif
+            <<" operation_records_saved="<<op_saved_.load()<<" operation_records_flushed="<<op_flushed_.load()
+            <<" kv_saved="<<kv_saved_.load()<<" profile_saved="<<profile_saved_.load()
+            <<" archive_bytes="<<archive_bytes_.load()<<std::endl;
     }
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
-    // Startup only, before any submissions. Validate each record before
-    // publishing to the live table. Missing/torn slots remain cold.
-    void restore_operations(void* dst){
-        if(!records_||!dst)return;
-        const auto path=dir_/"operations.raxmemo";
-        if(!fs::exists(path))return;
-        const auto size=fs::file_size(path);
-        if(size>records_*(record_bytes_+8))return;
-        std::ifstream f(path,std::ios::binary);Bytes data(std::size_t(record_bytes_),0);
-        auto* out=static_cast<std::uint8_t*>(dst);
-        for(std::uint64_t i=0;i<size/(record_bytes_+8);++i){
-            std::uint64_t hash=0;
-            if(!read(f,&hash,8)||!read(f,data.data(),data.size()))break;
-            if(hash&&data.size()>=4&&checksum(data.data(),data.size())==hash){
-                std::uint32_t valid=0;std::memcpy(&valid,data.data(),4);
-                if(valid){std::memcpy(out+i*record_bytes_,data.data(),data.size());++op_restored_;}
-            }
-        }
-    }
+    // Startup only; no producer submissions until restoration returns.
+    void restore_operations(void* dst){op_restored_=archive_->restore_operations(dst);}
     bool operation(std::uint64_t index,const void* data,bool wait=false){
-        return index<records_&&submit(Kind::operation,index,{},data,std::size_t(record_bytes_),wait);
+        return index<records_&&submit(Kind::operation,index,data,std::size_t(record_bytes_),wait);
     }
     bool kv(const std::vector<std::int32_t>& tokens,const std::uint8_t* data,std::size_t n,bool wait=false){
         if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_limit-16||
             tokens.size()>(queue_limit-16-n)/4)return false;
         const std::uint64_t count=tokens.size(),size=n;
         Bytes packed(16+tokens.size()*4+n);
-        if(packed.size()+8>kv_cap_)return false;
+        if(packed.size()+sizeof(IndexedArchive::Entry)>kv_cap_)return false;
         std::memcpy(packed.data(),&count,8);std::memcpy(packed.data()+8,&size,8);
         std::memcpy(packed.data()+16,tokens.data(),tokens.size()*4);
         std::memcpy(packed.data()+16+tokens.size()*4,data,n);
-        return submit(Kind::kv,0,"kv-"+hex(checksum(tokens.data(),tokens.size()*4))+".raxkv",packed.data(),packed.size(),wait);
+        return submit(Kind::kv,checksum(tokens.data(),tokens.size()*4),packed.data(),packed.size(),wait);
     }
     template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
         if(!kv_cap_)return;
-        const auto files=kv_files();
-        // Select newest files within the disk budget, then replay
-        // oldest-to-newest to preserve the in-memory LRU order.
-        std::uint64_t bytes=0;
-        std::vector<fs::directory_entry> selected;
-        for(auto i=files.rbegin();i!=files.rend();++i){
-            if(i->file_size()>kv_cap_-bytes)continue;
-            selected.push_back(*i);bytes+=i->file_size();
-        }
-        for(auto i=selected.rbegin();i!=selected.rend();++i){
-            auto data=blob(i->path(),std::min<std::uint64_t>(kv_cap_,queue_limit));
-            if(data.size()<16)continue;
+        archive_->visit_kv([&](const Bytes& data){
+            if(data.size()<16)return;
             std::uint64_t count=0,n=0;std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);
-            if(!count||count>=capacity||count>(data.size()-16)/4||!n||n!=data.size()-16-count*4)continue;
+            if(!count||count>=capacity||count>(data.size()-16)/4||!n||n!=data.size()-16-count*4)return;
             std::vector<std::int32_t> tokens(std::size_t(count)+1);
             std::memcpy(tokens.data(),data.data()+16,std::size_t(count)*4);
-            if(std::any_of(tokens.begin(),tokens.end(),[&](auto t){return t<0||unsigned(t)>=vocab;}))continue;
-            if(load(tokens,std::size_t(count),data.data()+16+count*4,std::size_t(n))){
-                ++kv_restored_;
-            }
-        }
+            if(std::any_of(tokens.begin(),tokens.end(),[&](auto t){return t<0||unsigned(t)>=vocab;}))return;
+            if(load(tokens,std::size_t(count),data.data()+16+count*4,std::size_t(n)))++kv_restored_;
+        });
     }
-    bool profile(const Bytes& data,bool wait=false){return submit(Kind::profile,0,{},data.data(),data.size(),wait);}
-    Bytes restore_profile(std::size_t limit){
-        auto path=dir_/"expert.raxprofile";if(!fs::exists(path))return {};
-        return blob(path,limit);
+    bool profile(const Bytes& data,bool wait=false){
+        return data.size()<=profile_cap_&&submit(Kind::profile,0,data.data(),data.size(),wait);
     }
+    Bytes restore_profile(std::size_t limit){return archive_->restore_profile(limit);}
     void mark_profile_restored(bool value){profile_restored_=value;}
     std::uint64_t op_restored()const{return op_restored_;}
     std::uint64_t kv_restored()const{return kv_restored_;}
