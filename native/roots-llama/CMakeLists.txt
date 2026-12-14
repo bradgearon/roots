@@ -144,6 +144,162 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   set(new [=[        p.tiles.push_back({r,c,std::move(o)});weights+=w.size();
         tile_progress("verified");]=])
   string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  # Compile-time quality policy: preserve the hash-bound original encoder and full diagnostic path.
+  set(old [=[struct Whole{]=])
+  set(new [=[#include "compile-audit.h"
+struct Whole{]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[                std::vector<double> ref;
+                if(op==1){]=])
+  set(new [=[                if(op==1&&roots::rct::compile_audit::quick()){
+                    std::vector<float> a(e.s.cols),y(e.s.rows);
+                    ggml_backend_tensor_get(x,a.data(),0,a.size()*sizeof(float));
+                    ggml_backend_tensor_get(t,y.data(),0,y.size()*sizeof(float));
+                    g.audit_bytes+=(a.size()+y.size())*sizeof(float);
+                    auto rel=roots::rct::compile_audit::sampled_matvec(e.program,a.data(),y.data());
+                    g.max_rel=std::max(g.max_rel,rel);
+                    e.seen|=op;++g.requests;return 1;
+                }
+                std::vector<double> ref;
+                if(op==1){]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[static Trial trial(llama_model* model,const char* prompt,Whole* native,const Trial* teacher){]=])
+  set(new [=[static Trial trial(llama_model* model,const char* prompt,Whole* native,const Trial* teacher,unsigned steps=12){]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    for(unsigned j=0;j<12;++j){
+        auto* l=llama_get_logits_ith(ctx.get(),-1);]=])
+  set(new [=[    for(unsigned j=0;j<steps;++j){
+        auto* l=llama_get_logits_ith(ctx.get(),-1);]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        if(j<11){x={t};start=Clock::now();go(x);r.decode+=ms(start);}]=])
+  set(new [=[        if(j+1<steps){x={t};start=Clock::now();go(x);r.decode+=ms(start);}]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    const char* warm="Describe the parts of a small sailboat.";]=])
+  set(new [=[    const bool quick=roots::rct::compile_audit::quick();
+    const unsigned prompt_count=quick?2:8,steps=quick?8:12;
+    const char* warm="Describe the parts of a small sailboat.";]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    auto stock_before=free_gpu();auto stock=open_model(model);auto stock_after=free_gpu();]=])
+  set(new [=[    std::cout<<"rct_quality_progress=yes phase=stock_load policy="<<(quick?"quick":"full")<<" teacher_tokens="<<prompt_count*steps<<std::endl;
+    auto stock_before=free_gpu();auto stock=open_model(model);auto stock_after=free_gpu();]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    (void)trial(stock.get(),warm,nullptr,nullptr);
+    for(auto prompt:prompts){
+        auto t=trial(stock.get(),prompt,nullptr,nullptr);stock_prefill+=t.prefill;stock_decode+=t.decode;teacher.push_back(std::move(t));
+    }]=])
+  set(new [=[    if(!quick)(void)trial(stock.get(),warm,nullptr,nullptr);
+    for(unsigned i=0;i<prompt_count;++i){
+        auto t=trial(stock.get(),prompts[quick?i*3:i],nullptr,nullptr,steps);stock_prefill+=t.prefill;stock_decode+=t.decode;teacher.push_back(std::move(t));
+        std::cout<<"rct_quality_progress=yes phase=stock done="<<i+1<<" total="<<prompt_count<<std::endl;
+    }]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    auto candidate_before=free_gpu();]=])
+  set(new [=[    std::cout<<"rct_quality_progress=yes phase=compressed_load"<<std::endl;
+    auto candidate_before=free_gpu();]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    {auto ctx=context(candidate.get(),nullptr);auto x=tokens(llama_model_get_vocab(candidate.get()),"Test.");]=])
+  set(new [=[    if(!quick){auto ctx=context(candidate.get(),nullptr);auto x=tokens(llama_model_get_vocab(candidate.get()),"Test.");]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    auto warm_run=trial(candidate.get(),warm,&native,nullptr);
+    (void)warm_run;
+    for(auto& e:native.entries)require(e.seen==e.s.ops,"whole native audit coverage");
+    native.audit=false;auto start_requests=native.requests,start_matmuls=native.matmuls,start_lookups=native.lookups;]=])
+  set(new [=[    if(!quick){
+        (void)trial(candidate.get(),warm,&native,nullptr);
+        for(auto& e:native.entries)require(e.seen==e.s.ops,"whole native audit coverage");
+        native.audit=false;
+    }
+    auto start_requests=native.requests,start_matmuls=native.matmuls,start_lookups=native.lookups;]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[    for(unsigned i=0;i<8;++i){
+        auto t=trial(candidate.get(),prompts[i],&native,&teacher[i]);prefill+=t.prefill;decode+=t.decode;]=])
+  set(new [=[    for(unsigned i=0;i<prompt_count;++i){
+        auto t=trial(candidate.get(),prompts[quick?i*3:i],&native,&teacher[i],steps);prefill+=t.prefill;decode+=t.decode;
+        if(quick&&i==0){for(auto& e:native.entries)require(e.seen==e.s.ops,"whole native audit coverage");native.audit=false;}]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[            for(unsigned k=0;k<a.size();++k)kl+=std::exp(double(a[k])-za)*(double(a[k])-za-double(b[k])+zb);
+        }
+    }]=])
+  set(new [=[            for(unsigned k=0;k<a.size();++k)kl+=std::exp(double(a[k])-za)*(double(a[k])-za-double(b[k])+zb);
+        }
+        std::cout<<"rct_quality_progress=yes phase=compressed done="<<i+1<<" total="<<prompt_count<<std::endl;
+    }]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[require(count==96&&native.requests>start_requests]=])
+  set(new [=[require(count==prompt_count*steps&&native.requests>start_requests]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[<<" no_hook_rejection=yes teacher_tokens="<<count]=])
+  set(new [=[<<" no_hook_rejection="<<(quick?"not_tested":"yes")<<" quality_policy="<<(quick?"quick":"full")<<" projection_audit="<<(quick?"sampled":"full")<<" teacher_tokens="<<count]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[<<" stock_decode_tps="<<88000/stock_decode<<" compressed_decode_tps="<<88000/decode<<std::endl;]=])
+  set(new [=[<<" stock_decode_tps="<<(1000.0*prompt_count*(steps-1))/stock_decode<<" compressed_decode_tps="<<(1000.0*prompt_count*(steps-1))/decode
+        <<" timing_scope="<<(quick?"includes_first_audit":"warmed")<<std::endl;
+    if(quick)return; // Actual free-running generation is tested by the package route benchmark.]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT compile quality anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
   string(PREPEND rct_general_text "#include <cstdlib>\n")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${rct_general_text}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" COPYONLY)

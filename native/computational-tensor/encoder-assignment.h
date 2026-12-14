@@ -4,6 +4,8 @@
 #include "encoder-cuda.h"
 #include <cstdlib>
 #include <future>
+#include <string>
+#include <string_view>
 static bool rct_cuda_encoder_enabled(){
     const char* mode=std::getenv("ROOTS_RCT_ENCODER");
     return mode&&std::string_view(mode)=="cuda";
