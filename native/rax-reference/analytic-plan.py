@@ -129,6 +129,49 @@ def describe(t):
               "partial_groups":parts})
     return d
 
+def prove_paired():
+    """Prove the paired packed-word algebra for Q4_K/Q5_K.
+
+    Exhaust all single-byte inputs/high-bit values and groups, then
+    check each source bit in a 32-bit word against a lane oracle.
+    The operations are disjoint masks/shifts, so the bit basis also
+    checks that a neighboring byte never contributes a lane bit.
+    """
+    mask=0x0f0f0f0f
+    high_mask=0x01010101
+    cases=0
+    for g0 in (0,2,4,6):
+        for i in (0,1):
+            g=g0+i
+            for b in range(256):
+                nibble=(b>>(4*i))&15
+                assert nibble==(b//(16**i))%16
+                for h in range(256):
+                    got=nibble|(((h>>g)&1)<<4)
+                    assert got==(b//(16**i))%16+16*((h//(2**g))%2)
+                    cases+=1
+            for bit in range(64):
+                w=(1<<bit) if bit<32 else 0
+                h=(1<<(bit-32)) if bit>=32 else 0
+                got=((w>>(4*i))&mask)|(((h>>g)&high_mask)<<4)
+                expected=sum(((((w>>(8*k))&255)//(16**i))%16+
+                              16*((((h>>(8*k))&255)//(2**g))%2))<<(8*k) for k in range(4))
+                assert got==expected
+    # All aligned-load geometry follows from the format block strides.
+    for t,offset in ((12,16),(13,48)):
+        stride=FORMATS[t][2]
+        assert stride%4==0 and offset%4==0
+        # Q4_K/Q5_K has 16 ordered parts per 256-code block.
+        # Each uses two nibble words, shared across its two groups.
+        # Q5_K uses two additional high-bit words; these may be
+        # broadcast/coalesced among the lanes and are not unique bytes.
+        assert 16*2*4==128
+        for g0 in (0,2,4,6):
+            for j in range(4):
+                assert offset+(g0//2)*32+4*(j+4)+4<=stride
+                if t==13:assert 16+4*(j+4)+4<=48
+    return cases
+
 def prove():
     # Validate layout, integer widths, and exact integer identity on
     # deterministic extreme patterns. No numerical tolerances.
@@ -175,7 +218,9 @@ def prove():
                 assert len(ix)==8 and -1016<=s<=1016
                 for m in (0,Q[t][5]):
                     assert m*s==sum(m*a[i] for i in ix)
+    paired_cases=prove_paired()
     return {"validated":True,"formats":len(FORMATS),"quantized_formats":len(Q),
+            "paired_byte_cases":paired_cases,
             "proof_scope":"layout partition, integer bounds and algebra only; not floating backend parity"}
 
 def alternatives(t, rows, cols, bandwidth, share, rates):
@@ -299,6 +344,15 @@ def plan_tensor(t,dims,bandwidth,activation_reuse=1,rates=None):
                  "CENTER.SIGNED" if f["offset"]=="centered" else "DOT.SIGNED",
                  "SCALE.GROUP","REDUCE.ORDERED"]})
     options,best=alternatives(t,rows,cols,bandwidth,activation_reuse,rates)
+    if t in (12,13):
+        # Two groups per logical partial, two nibble words per group;
+        # Q5_K additionally loads two high-bit words per group.
+        before=blocks*(64 if t==12 else 128)
+        after=before//2
+        d["paired_word_accesses"]={"original_logical_code_word_reads":before,
+            "paired_logical_code_word_reads":after,"avoided_logical_code_word_reads":before-after,
+            "unchanged_compulsory_weight_bytes":size,"physical_transactions_measured":False,
+            "runtime_route":"q8_1_paired","qualification_pending":True}
     d["candidate_transforms"]=options
     d["scenario_preferred_transform"]=best
     return d
@@ -371,6 +425,7 @@ def main():
     print("rap_proof_validated=yes formats="+str(verified["formats"]),
           "quantized_formats="+str(verified["quantized_formats"]),
           "tensors="+str(len(out["tensors"])),"unknown_types="+str(out["unknown_types"]),
+          "paired_byte_cases="+str(verified["paired_byte_cases"]),
           "gpu_required=no production_enabled=no")
 
 if __name__=="__main__":
