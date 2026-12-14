@@ -40,7 +40,9 @@ cudaError_t submit(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
-// Shared-route only: reuse the workspace produced by a successful submit
+// Shared routes or Q8_0 q8_1_compat/q8_1_ordered: reuse workspace from submit.
+// For Q8_0 the producer and consumer must use the identical route.
+// For shared routes, reuse the workspace produced by a successful submit
 // of q8_1_shared or q8_1_paired with the same input address, contents,
 // columns and stream. Both routes use the same workspace representation.
 // Rows, weight type (12/13), weights and expert may differ. Caller must
