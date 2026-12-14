@@ -1205,6 +1205,54 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
         <<" omitted_bytes="<<count*block<<" elapsed_ms="<<stats.ms
         <<" source_integrity=yes original_map_unchanged=yes launcher_changed=no\n";
 }
+// Storage-only ceiling probe, using the same unbuffered IOCP reader as
+// production. No model allocation, SHA, CUDA, or decoding in the timer.
+// Each window is read into bounded scratch; omissions are never consumed.
+static void bench_map(const fs::path& path,unsigned window_mib,unsigned depth,unsigned chunk_kib){
+    namespace ss=roots::memory::striped;
+    using Reader=roots::memory::rootsmap_reader;
+    std::ifstream manifest(path,std::ios::binary);
+    std::string magic;require(bool(manifest>>magic),"benchmark map header");
+    manifest.close();
+    ss::layout layout;
+    std::vector<unsigned char> mask;
+    std::uint64_t block=0;
+    if(magic=="ROOTS_PACKED_1"){
+        auto p=ss::read_packed_map(path);layout=std::move(p.logical);mask=std::move(p.zeros);block=p.block;
+    }else{
+        require(magic=="ROOTS_STRIPE_1","benchmark map format");
+        layout=ss::read_map(path);
+    }
+    const auto logical=layout.size;
+    const auto window=std::uint64_t(window_mib)*ss::mib;
+    require(window&&(!block||window%block==0),"benchmark window alignment");
+    std::uint64_t stored=0;
+    for(std::size_t i=0;i<layout.files.size();++i){
+        const auto n=fs::file_size(layout.files[i]);stored+=n;
+        std::cout<<"rootsmap_bench_lane=yes lane="<<i<<" bytes="<<n
+            <<" path="<<std::quoted(layout.files[i].u8string())<<"\n";
+    }
+    Reader reader(std::move(layout),true,true,depth,std::size_t(chunk_kib)*1024,block,mask);
+    ss::scratch buffer(std::min(window,logical));
+    std::uint64_t windows=0;
+    const auto start=Clock::now();
+    for(std::uint64_t at=0;at<logical;){
+        const auto n=std::min(window,logical-at);
+        reader.read_at(at,buffer.data(),std::size_t(n),nullptr,nullptr,mask.empty()?nullptr:mask.data(),block,mask.size());
+        at+=n;++windows;
+    }
+    const double elapsed=ms(start);
+    require(reader.read_bytes()==stored,"benchmark stored byte coverage");
+    std::cout<<"rootsmap_bench=yes format="<<magic<<" logical_bytes="<<logical
+        <<" stored_bytes="<<stored<<" read_bytes="<<reader.read_bytes()<<" raw_read_bytes="<<reader.raw_bytes()
+        <<" window_mib="<<window_mib<<" windows="<<windows<<" disk_workers="<<reader.worker_count()
+        <<" queue_depth="<<depth<<" chunk_kib="<<chunk_kib<<" parallel_reads="<<reader.parallel_reads()
+        <<" queue_requests="<<reader.queue_requests()<<" queue_peak_pending="<<reader.queue_pending()
+        <<" queue_fallback_bytes="<<reader.queue_fallback_bytes()<<" elapsed_ms="<<elapsed
+        <<" read_GBps="<<(elapsed>0?stored/elapsed/1e6:0)
+        <<" logical_GBps="<<(elapsed>0?logical/elapsed/1e6:0)
+        <<" integrity_checked=no cuda_upload=no physical_device_counters=no\n";
+}
 struct Options{
     fs::path package;
     StartupOptions startup;
@@ -1570,7 +1618,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-deferred-retire-v23\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-map-bench-v24\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -1580,6 +1628,11 @@ int main(int argc,char** argv)try{
     if(argc>1&&std::string(argv[1])=="prepare-packed-map"){
         if(argc!=5)throw std::invalid_argument("prepare-packed-map requires compact package, original map, output map");
         runnable::prepare_packed_map(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]));return 0;
+    }
+    if(argc>1&&std::string(argv[1])=="bench-map"){
+        if(argc!=6)throw std::invalid_argument("bench-map MAP WINDOW_MIB QUEUE_DEPTH CHUNK_KIB");
+        runnable::bench_map(std::filesystem::u8path(argv[2]),runnable::number(argv[3],8,768),
+            runnable::number(argv[4],1,32),runnable::number(argv[5],4,65536));return 0;
     }
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
