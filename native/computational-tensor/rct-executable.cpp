@@ -1599,7 +1599,7 @@ struct Generator{
     std::string last_text;
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
-    unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0;
+    unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg,bool stream=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
@@ -1702,7 +1702,8 @@ struct Generator{
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
             <<" physical_io_measured=no original_q8_required=no\n";
     }
-    unsigned generate(const Options& opt,const std::string& prompt,bool emit=true){
+    unsigned generate(const Options& opt,const std::string& prompt,bool emit=true,
+                      const std::function<void(const float*,unsigned)>& observe={}){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
         auto input=prompt_tokens(model.get(),prompt,opt.chat);
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
@@ -1764,9 +1765,14 @@ struct Generator{
             }
         };
         auto start=Clock::now();
-        for(std::size_t i=0;i<input.size();i+=128){
+        last_reused=memo&&!streaming?unsigned(memo->restore_prompt(ctx,input)):0;
+        for(std::size_t i=last_reused;i<input.size();i+=128){
             auto n=std::min<std::size_t>(128,input.size()-i);
             std::vector<Token> batch(input.begin()+i,input.begin()+i+n);decode(batch);
+            // Keep the original full batch schedule. Capture the last
+            // complete 128-token prefix before the live final batch.
+            if(memo&&!streaming&&i+n<input.size()&&input.size()-i-n<=128)
+                memo->capture_prompt(ctx,input,i+n);
         }
         if(streaming){
             // Do not expose a token until every original and archive range
@@ -1793,6 +1799,7 @@ struct Generator{
         for(unsigned j=0;j<opt.limit;++j){
             auto* logits=llama_get_logits_ith(ctx,-1);require(logits,"generation logits");
             for(unsigned k=0;k<nv;++k)require(std::isfinite(logits[k]),"generation nonfinite logits");
+            if(observe)observe(logits,nv);
             Token id=llama_sampler_sample(sampler.get(),ctx,-1);
             require(id>=0&&unsigned(id)<nv,"generation token ID");
             last_tokens.push_back(id);
@@ -1810,7 +1817,7 @@ struct Generator{
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
         last_prefill_ms=prefill;last_ttft_ms=ttft_ms;last_prompt_tokens=unsigned(input.size());last_generated=generated;
-        if(memo)memo->flush();
+        if(memo)try{memo->flush();}catch(const std::exception& e){std::cerr<<"rct_memo_flush_deferred="<<e.what()<<"\n";}
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
@@ -1854,7 +1861,9 @@ static void enable_general_memo(Generator& run,const Options& o){
     auto budget=256ull*1024*1024;
     if(const auto* v=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB"))
         budget=roots::rax2::policy::parse_memo_mib(v);
-    if(!budget)return;
+    std::uint64_t kv_budget=1024ull*1024*1024;
+    if(const auto* v=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB"))kv_budget=roots::rax2::policy::parse_memo_mib(v);
+    if((!budget&&!kv_budget)||kv_budget>SIZE_MAX)return;
     try{
         // The verified RPK manifest binds every model and compressed
         // tensor byte; bind the executable, placement and arithmetic route.
@@ -1863,8 +1872,8 @@ static void enable_general_memo(Generator& run,const Options& o){
         int driver=0,runtime=0;cudaDeviceProp prop{};
         require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
             cudaGetDeviceProperties(&prop,0)==cudaSuccess,"memo device identity");
-        key<<"RCT-MEMO-2|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
-           <<'|'<<o.rax_live<<'|'<<o.rax_backend_filter<<'|'<<run.p.mode<<'|'<<budget
+        key<<"RCT-MEMO-3|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
+           <<'|'<<o.rax_live<<'|'<<o.rax_backend_filter<<'|'<<run.p.mode<<'|'<<budget<<'|'<<kv_budget
            <<'|'<<driver<<'|'<<runtime<<'|'<<run.p.startup.native_batch<<'|'<<run.p.startup.shared_batch;
         if(auto* layers=std::getenv("ROOTS_RCT_GPU_LAYERS"))key<<'|'<<layers;
         const auto k=key.str();h.add(k.data(),k.size());h.add(&prop.uuid,sizeof(prop.uuid));
@@ -1890,8 +1899,38 @@ static void enable_general_memo(Generator& run,const Options& o){
         // Retire captured nonmemo graphs before binding the mapped table.
         if(run.resident_ctx){llama_synchronize(run.resident_ctx.get());run.resident_ctx.reset();run.resident_context_size=0;}
         if(run.rax_live)run.rax_live->reset_backend_stream();
-        run.memo=std::make_unique<GeneralMemo>(*run.native,run.rax_live.get(),identities,dir,h.finish(),run.p.file_bytes,budget);
+        run.memo=std::make_unique<GeneralMemo>(*run.native,run.rax_live.get(),identities,dir,h.finish(),run.p.file_bytes,budget,
+            std::size_t(kv_budget),o.ctx,llama_vocab_n_tokens(llama_model_get_vocab(run.model.get())));
     }catch(const std::exception& e){std::cerr<<"rct_operation_memo=no reason="<<e.what()<<"\n";}
+}
+static void qualify_general_memo(Generator& run,Options o){
+    if(run.memo)return;
+    auto check=o;check.speed=true;check.limit=8;check.temperature=0;
+    const std::string prompt="Explain why light travels through a vacuum.";
+    std::vector<std::vector<float>> reference;
+    run.generate(check,prompt,false,[&](const float* l,unsigned n){reference.emplace_back(l,l+n);});
+    auto tokens=run.last_tokens;
+    enable_general_memo(run,o);
+    if(!run.memo)return;
+    bool exact=true;
+    for(unsigned pass=0;pass<2;++pass){
+        std::size_t i=0;
+        run.generate(check,prompt,false,[&](const float* l,unsigned n){
+            if(i>=reference.size()||reference[i].size()!=n||std::memcmp(l,reference[i].data(),n*sizeof(float)))exact=false;
+            ++i;
+        });
+        exact=exact&&i==reference.size()&&tokens==run.last_tokens;
+    }
+    if(!exact){
+        llama_synchronize(run.resident_ctx.get());run.resident_ctx.reset();run.resident_context_size=0;
+        run.memo.reset();if(run.rax_live)run.rax_live->reset_backend_stream();
+        std::cerr<<"rct_operation_memo_qualification=disabled reason=logit_mismatch\n";return;
+    }
+    run.memo->admit();
+    std::cerr<<"rct_operation_memo_qualification=exact replay_hits="<<run.memo->hits()<<" full_logits=yes\n";
+    auto seed=prompt_tokens(run.model.get(),prompt,false);
+    run.memo->qualify_kv(run.resident_ctx.get(),seed,llama_vocab_n_tokens(llama_model_get_vocab(run.model.get())));
+    run.memo->flush();
 }
 static std::atomic<httplib::Server*> active_server{nullptr};
 static BOOL WINAPI stop_server(DWORD event){
@@ -1912,7 +1951,7 @@ static int serve(Generator& run,Options o){
         auto warm=o;warm.limit=1;warm.temperature=0;
         run.generate(warm,"Explain why light travels through a vacuum.",false);
     }
-    enable_general_memo(run,o);
+    qualify_general_memo(run,o);
     auto telemetry=[&](){
         Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
             {"storage_workers",run.p.startup.workers},{"elastic_pool",false},
@@ -1920,15 +1959,20 @@ static int serve(Generator& run,Options o){
             {"operation_memo_lookups",0},{"operation_memo_hits",0},{"operation_memo_bytes",0},
             {"persistent_cache","no"},{"persistent_write_failed","no"},
             {"persistent_operation_records_saved",0},{"persistent_operation_records_restored",0},
-            {"persistent_operation_records_flushed",0},{"persistent_archive_bytes",0}};
+            {"persistent_operation_records_flushed",0},{"persistent_archive_bytes",0},
+            {"persistent_kv_restored",0},{"persistent_kv_saved",0},{"persistent_kv_flushed",0},
+            {"prompt_memo_enabled","no"},{"prompt_memo_bytes",0},{"prompt_memo_entries",0},{"prompt_memo_reused_tokens",0}};
         if(auto* m=run.memo.get()){
             j["operation_memo_lookups"]=m->lookups();j["operation_memo_hits"]=m->hits();
             j["operation_memo_bytes"]=m->bytes();j["operation_memo_host_copy_bytes"]=m->copy_bytes();
             j["operation_memo_skipped"]=m->skipped();
+            j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_bytes"]=m->kv_bytes();
+            j["prompt_memo_entries"]=m->kv_entries();j["prompt_memo_hits"]=m->kv_hits();j["prompt_memo_reused_tokens"]=m->kv_tokens();
             if(auto* p=m->store()){
                 j["persistent_cache"]="yes";j["persistent_write_failed"]=p->failed()?"yes":"no";
                 j["persistent_operation_records_saved"]=p->op_saved();j["persistent_operation_records_restored"]=p->op_restored();
                 j["persistent_operation_records_flushed"]=p->op_flushed();j["persistent_archive_bytes"]=p->archive_bytes();
+                j["persistent_kv_restored"]=p->kv_restored();j["persistent_kv_saved"]=p->kv_saved();j["persistent_kv_flushed"]=p->kv_flushed();
             }
         }
         return j;
@@ -1991,7 +2035,7 @@ static int serve(Generator& run,Options o){
             metrics["operation_memo_hits"]=(run.memo?run.memo->hits():0)-hit;
             metrics["tokens_per_second"]=run.last_tps;metrics["prefill_ms"]=run.last_prefill_ms;
             metrics["decode_ms"]=run.last_tps>0?run.last_decoded*1000/run.last_tps:0;
-            metrics["decoded_tokens"]=run.last_decoded;
+            metrics["decoded_tokens"]=run.last_decoded;metrics["prefill_tokens_reused"]=run.last_reused;
             Json result={{"content",run.last_text},{"tokens_evaluated",run.last_prompt_tokens},
                 {"tokens_predicted",run.last_generated},{"stop",run.last_eog},{"telemetry",metrics}};
             if(req.path=="/v1/completions")result={{"object","text_completion"},{"model","roots-rct"},
@@ -2194,10 +2238,10 @@ int main(int argc,char** argv)try{
             <<" prefill_median_ms="<<median(prefill)<<" ttft_median_ms="<<median(ttft)<<"\n";
     }else if(o.interactive){
         std::cerr<<"Enter a prompt (independent generations); /quit exits.\n";
-        std::string prompt;
+        std::string prompt;bool memo_attempted=false;o.speed=true;
         while(std::cerr<<"> "&&std::getline(std::cin,prompt)){
             if(prompt=="/quit")break;
-            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);run.generate(o,prompt);if(!run.memo)runnable::enable_general_memo(run,o);}
+            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);if(!memo_attempted){runnable::qualify_general_memo(run,o);memo_attempted=true;}run.generate(o,prompt);}
         }
     }else{runnable::admit_rax(run,o,o.prompt);run.generate(o,o.prompt);}
     if(!o.speed_test&&run.rax_live)run.rax_live->report_backend();
