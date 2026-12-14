@@ -235,7 +235,7 @@ public:
     // device pointers. Rehash exact records, then atomically publish view.
     void grow(){
         if(!growth_due())return;
-        grow_requested_=false;
+        grow_requested_=false;stream_=nullptr; // old context was already retired, even if allocation fails
         const auto next=slots_>max_slots_/2?max_slots_:slots_*2;
         if(next>SIZE_MAX/stride_||!room_to_grow(next*stride_)){
             std::cerr<<"rct_operation_memo_grow=no reason=host_memory_headroom\n";return;
