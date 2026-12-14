@@ -1230,6 +1230,74 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
         <<" weighted_live_placement="<<(!lane_weights.empty()?"yes":"no")
         <<" source_integrity=yes original_map_unchanged=yes launcher_changed=no\n";
 }
+// Persistent preparation API. A plan is not an integrity bypass: Package
+// still verifies every published byte and archive on each execution.
+struct OptimizedPlan {fs::path package,map;};
+static OptimizedPlan read_optimized_plan(const fs::path& path){
+    require(fs::is_regular_file(path)&&fs::file_size(path)<=131072,"optimized plan extent");
+    std::ifstream in(path,std::ios::binary);
+    std::string tag,p,m,identity,extra;
+    require(bool(in>>tag>>std::quoted(p)>>std::quoted(m)>>identity)&&tag=="RCO1"&&identity.size()==64&&!(in>>extra),
+        "optimized plan format");
+    OptimizedPlan result{fs::u8path(p),fs::u8path(m)};
+    require(result.package.is_absolute()&&result.map.is_absolute()&&fs::exists(result.package/"compact.zero-blocks")&&
+        digest(result.package/"package.rct")==identity,"optimized plan package identity");
+    auto packed=roots::memory::striped::read_packed_map(result.map);
+    require(fs::file_size(result.package/"base.gguf")==packed.logical.size,"optimized plan base extent");
+    for(std::size_t i=0;i<packed.lengths.size();++i)
+        require(fs::file_size(packed.logical.files[i])==packed.lengths[i],"optimized plan shard extent");
+    return result;
+}
+static fs::path ensure_optimized_package(const fs::path& source,const fs::path& cache,const fs::path& requested_map,
+                                         const std::vector<unsigned>& weights){
+    const auto package=fs::canonical(source);
+    auto map=requested_map;
+    if(map.empty()){
+        // Reuse the model's original launcher profile. Never guess disk roots.
+        auto profile=resolve_startup(package,StartupOptions{},false);
+        require(profile.route=="rootsmap","optimized preparation requires a RootsMap or source startup.profile");
+        map=profile.map;
+    }
+    map=fs::canonical(map);
+    require(fs::file_size(map)<=128ull*1024*1024,"optimized source map extent");
+    std::ifstream in(map,std::ios::binary);std::string magic;require(bool(in>>magic),"optimized source map header");in.close();
+    const bool compact=fs::exists(package/"compact.zero-blocks"),packed=magic=="ROOTS_PACKED_1";
+    require(packed||magic=="ROOTS_STRIPE_1","optimized source map format");
+    require(!packed||(compact&&weights.empty()),"adopt packed map requires compact package and no new weights");
+    const auto manifest_hash=digest(package/"package.rct");
+    std::ostringstream material;material<<"RCO1|"<<package.u8string()<<"|"<<manifest_hash<<"|"<<map.u8string()<<"|"<<digest(map);
+    if(compact)material<<"|"<<digest(package/"compact.zero-blocks");
+    for(auto w:weights)material<<"|"<<w;
+    const auto key_data=material.str();
+    const auto key=hash_span(reinterpret_cast<const unsigned char*>(key_data.data()),key_data.size());
+    fs::create_directories(cache);
+    const auto entry=fs::absolute(cache)/key;
+    const auto receipt=entry/"optimized.profile";
+    if(fs::exists(receipt)){
+        auto existing=read_optimized_plan(receipt);
+        require(existing.package==(compact?package:entry/"compact")&&(!packed||existing.map==map),"optimized cache binding");
+        std::cout<<"rct_optimize_ready=yes reused=yes profile="<<std::quoted(receipt.u8string())<<"\n";
+        return receipt;
+    }
+    // One writer per identity. Publish the profile only when everything
+    // exists. On interrupted preparation leave an unreferenced entry for
+    // inspection, never overwrite a previously published cache.
+    require(fs::create_directory(entry),"optimized cache preparation active or incomplete; inspect cache entry");
+    const auto target=compact?package:entry/"compact";
+    const auto target_map=packed?map:entry/"packed.rootsmap";
+    if(!compact)prepare_compact(package,target,1);
+    if(!packed)prepare_packed_map(target,map,target_map,weights);
+    const auto temp=entry/"optimized.profile.tmp";
+    {
+        std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+        out<<"RCO1 "<<std::quoted(target.u8string())<<" "<<std::quoted(target_map.u8string())<<" "<<digest(target/"package.rct")<<"\n";
+        out.close();require(bool(out),"optimized profile write");
+    }
+    (void)read_optimized_plan(temp);
+    fs::rename(temp,receipt);
+    std::cout<<"rct_optimize_ready=yes reused=no profile="<<std::quoted(receipt.u8string())<<"\n";
+    return receipt;
+}
 // Storage-only ceiling probe, using the same unbuffered IOCP reader as
 // production. No model allocation, SHA, CUDA, or decoding in the timer.
 // Each window is read into bounded scratch; omissions are never consumed.
@@ -1279,7 +1347,7 @@ static void bench_map(const fs::path& path,unsigned window_mib,unsigned depth,un
         <<" integrity_checked=no cuda_upload=no physical_device_counters=no\n";
 }
 struct Options{
-    fs::path package;
+    fs::path package,optimized_profile;
     StartupOptions startup;
     unsigned threads=20,threads_batch=24;
     std::string prompt;
@@ -1299,7 +1367,8 @@ static Options options(int argc,char** argv){
     for(int i=1;i<argc;++i){
         std::string a=argv[i];
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
-        if(a=="--package")o.package=val();
+        if(a=="--package")o.package=fs::u8path(val());
+        else if(a=="--optimized-profile")o.optimized_profile=fs::u8path(val());
         else if(a=="--prompt")o.prompt=val();
         else if(a=="--tokens"){o.limit=number(val(),1,2048);o.limit_explicit=true;}
         else if(a=="--ctx"){o.ctx=number(val(),512,8192);o.ctx_explicit=true;}
@@ -1350,6 +1419,18 @@ static Options options(int argc,char** argv){
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
     }
+    if(!o.optimized_profile.empty()){
+        require(!o.legacy_load,"optimized profile incompatible with legacy load");
+        auto plan=read_optimized_plan(o.optimized_profile);
+        o.package=plan.package;
+        // Profile owns the storage configuration. Prompt/context settings remain caller-owned.
+        o.startup=StartupOptions{};o.startup.route="rootsmap";o.startup.map=plan.map;
+        o.startup.direct=1;o.startup.overlap_native=1;o.startup.overlap_slots=4;
+        o.startup.compact_zero_blocks=true;o.startup.packed_map=true;o.startup.prefix_route=2;
+        o.startup.verify_workers=6;o.startup.audit_workers=8;o.startup.native_batch=16;
+        o.startup.audit_split=0;o.startup.shared_batch=1;o.startup.map_chunk_kib=32768;
+        o.startup.validate();
+    }
     require(!(o.smoke&&(!o.prompt.empty()||o.interactive||!o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
     require(!(o.speed_test&&(o.smoke||o.interactive||o.load_test)),"conflicting speed test options");
     require(o.speed_repeat==1||o.speed_test,"speed repeat requires --speed-test");
@@ -1388,7 +1469,9 @@ static void help(){
         <<"         --deferred-window-retire 0|1|2 (existing|deferred|deferred + spare, mode 4)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
         <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n"
-        <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP [LANE_WEIGHT ...]\n";
+        <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP [LANE_WEIGHT ...]\n"
+        <<"         roots-rct.exe optimize-package PACKAGE CACHE MAP_OR_AUTO [LANE_WEIGHT ...]\n"
+        <<"         roots-rct.exe --optimized-profile PROFILE [--prompt TEXT | --interactive | --speed-test]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -1643,7 +1726,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-weighted-packed-v25\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-optimized-api-v26\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -1655,6 +1738,12 @@ int main(int argc,char** argv)try{
         std::vector<unsigned> weights;
         for(int i=5;i<argc;++i)weights.push_back(runnable::number(argv[i],1,1000000));
         runnable::prepare_packed_map(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),weights);return 0;
+    }
+    if(argc>1&&std::string(argv[1])=="optimize-package"){
+        if(argc<5||argc>21)throw std::invalid_argument("optimize-package PACKAGE CACHE MAP_OR_AUTO [LANE_WEIGHT ...]");
+        std::vector<unsigned> weights;for(int i=5;i<argc;++i)weights.push_back(runnable::number(argv[i],1,1000000));
+        runnable::ensure_optimized_package(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),
+            std::string(argv[4])=="auto"?std::filesystem::path{}:std::filesystem::u8path(argv[4]),weights);return 0;
     }
     if(argc>1&&std::string(argv[1])=="bench-map"){
         if(argc!=6)throw std::invalid_argument("bench-map MAP WINDOW_MIB QUEUE_DEPTH CHUNK_KIB");
