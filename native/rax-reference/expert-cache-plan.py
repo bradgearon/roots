@@ -233,6 +233,14 @@ def selftest():
             pass
         else:
             raise ValueError('truncated trace accepted')
+    names = [f'blk.{i}.ffn_gate_up_exps.weight' for i in (26,27)]
+    one = 2816//256*1408*144
+    ts = {n:dict(type=12,cols=2816,rows=1408,experts=128,slots=8,expert_bytes=one,stored_bytes=128*one) for n in names}
+    seq = [((0,0),tuple((n,i) for i in range(8))) for n in names]
+    sub, scoped, plan = page_scope(ts,seq,'26-27')
+    require(len(sub)==2 and len(scoped)==2 and plan['observed_unique_experts']==16 and
+            plan['observed_no_eviction_bytes']==16*one and plan['max_group_bytes']==8*one,
+            'multi-layer page scope identity')
     print('rax_expert_cache_selftest=yes byte_conservation=yes atomic_batches=yes synthetic_trace=yes physical_traffic_measured=no')
 
 
@@ -258,11 +266,42 @@ def write_fabric_fixture(path, file_bytes, tensors, batches, tensor=None, count=
           'weights=original_gguf activations=synthetic')
 
 
+def page_scope(tensors, batches, selector):
+    m = re.fullmatch(r'([0-9]{1,3})-([0-9]{1,3})', selector)
+    require(m is not None, 'page range must be FIRST-LAST (zero-based inclusive)')
+    first, last = map(int, m.groups())
+    require(0 <= first <= last <= 255 and last-first < 32, 'page range bounds')
+    selected = {}
+    for layer in range(first,last+1):
+        name = f'blk.{layer}.ffn_gate_up_exps.weight'
+        require(name in tensors, 'missing selected tensor: ' + name)
+        t = tensors[name]
+        require((t['type'],t['cols'],t['rows'],t['experts'],t['slots']) == (12,2816,1408,128,8),
+                'unqualified page shape: ' + name)
+        selected[name] = t
+    scoped = [(token,keys) for token,keys in batches if keys and keys[0][0] in selected]
+    require(scoped and all(all(k[0] in selected for k in keys) for _,keys in scoped), 'empty/mixed page scope')
+    sizes = {(name,e):t['expert_bytes'] for name,t in selected.items() for e in range(t['experts'])}
+    seen = {k for _,keys in scoped for k in keys}
+    observed = sum(sizes[k] for k in seen)
+    total = sum(sizes.values())
+    peak = max(sum(sizes[k] for k in keys) for _,keys in scoped)
+    mib = 1 << 20
+    rounded = (observed+mib-1)//mib
+    report = dict(first_layer=first,last_layer=last,tensors=len(selected),records=len(scoped),
+                  original_bytes=total,observed_unique_experts=len(seen),
+                  observed_no_eviction_bytes=observed,observed_no_eviction_mib=rounded,
+                  max_group_bytes=peak,rounded_budget_saving_bytes=total-rounded*mib,
+                  live_budget_saves_payload=rounded*mib < total,
+                  trace_only=True,stock_gpu_placement_verified=False)
+    return selected, scoped, report
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('model', type=pathlib.Path, nargs='?')
     p.add_argument('trace', type=pathlib.Path, nargs='?')
-    p.add_argument('--gpu-gib', type=float, default=10.)
+    p.add_argument('--gpu-gib', type=float, help='expert GPU payload GiB (default 10, or observed footprint for --page-range)')
     p.add_argument('--ram-gib', type=float, default=16.)
     p.add_argument('--link-gb-s', type=float, default=32.)
     p.add_argument('--storage-gb-s', type=float, default=12.)
@@ -272,10 +311,14 @@ def main():
     p.add_argument('--fabric-fixture', type=pathlib.Path, help='write bounded real-weight execution fixture')
     p.add_argument('--fixture-tensor', help='exact catalog name (default first Q4_K/Q5_K expert tensor)')
     p.add_argument('--fixture-groups', type=int, default=8)
+    p.add_argument('--page-range', help='restrict replay to exact Q4_K gate/up layer range FIRST-LAST')
     a = p.parse_args()
     if a.self_test:
         selftest(); return
     require(a.model and a.trace, 'model and RMT1 trace required')
+    auto_gpu = a.gpu_gib is None
+    if auto_gpu:
+        a.gpu_gib = 10.
     vals = (a.gpu_gib, a.ram_gib, a.link_gb_s, a.storage_gb_s, a.target_tps)
     require(all(math.isfinite(v) and 0 <= v <= 1e6 for v in vals) and min(a.gpu_gib, a.link_gb_s, a.storage_gb_s, a.target_tps) > 0, 'invalid scenario')
     size, tensors = model_catalog(a.model)
@@ -284,8 +327,20 @@ def main():
     if a.fabric_fixture:
         require(a.fabric_fixture.resolve() not in (a.model.resolve(), a.trace.resolve()), 'fixture would overwrite input')
         write_fabric_fixture(a.fabric_fixture, size, tensors, batches, a.fixture_tensor, a.fixture_groups)
+    page = None
+    if a.page_range:
+        tensors, batches, page = page_scope(tensors,batches,a.page_range)
+        print('rax_expert_page_budget', 'layers='+a.page_range, 'tensors='+str(page['tensors']),
+              'original_bytes='+str(page['original_bytes']), 'observed_unique_experts='+str(page['observed_unique_experts']),
+              'observed_no_eviction_bytes='+str(page['observed_no_eviction_bytes']),
+              'observed_no_eviction_mib='+str(page['observed_no_eviction_mib']),
+              'rounded_budget_saving_bytes='+str(page['rounded_budget_saving_bytes']),
+              'live_budget_saves_payload='+str(page['live_budget_saves_payload']).lower(),
+              'trace_only=yes stock_gpu_placement_verified=no')
     sizes = {(name, e): t['expert_bytes'] for name, t in tensors.items() for e in range(t['experts'])}
     g, r = int(a.gpu_gib * GIB), int(a.ram_gib * GIB)
+    if page and auto_gpu:
+        g = page['observed_no_eviction_mib'] * (1 << 20)
     train = [b for b in batches if b[0][0] == 0]; test = [b for b in batches if b[0][0] == 1]
     peak_batch = max(sum(sizes[k] for k in keys) for _, keys in batches)
     require(g >= peak_batch, 'GPU expert budget below maximum batch')
@@ -313,7 +368,7 @@ def main():
                   gpu_expert_budget_bytes=g, ram_expert_budget_bytes=r, assumed_link_GBps=a.link_gb_s,
                   assumed_storage_GBps=a.storage_gb_s, target_tps=a.target_tps, reports=reports,
                   selected_heldout_scenario=best, trained_pins=sorted(pins), physical_traffic_measured=False,
-                  production_enabled=False)
+                  production_enabled=False, page_scope=page)
     if a.json:
         require(a.json.resolve() not in (a.model.resolve(), a.trace.resolve()), 'output would overwrite input')
         with a.json.open('x', encoding='utf-8') as f:
