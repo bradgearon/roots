@@ -2,6 +2,7 @@
 #include "arena-provider.h"
 #include "segmented-provider.h"
 #include "vulkan-copy.h"
+#include "storage-array-vulkan.h"
 #include <iostream>
 using namespace roots::memory;
 int main() {
@@ -65,6 +66,46 @@ int main() {
             if(copies.copy(f,z,fabric::offset(z,4),in.size()-4))throw std::runtime_error("overlap accepted");
             if(copies.copy(f,fabric::offset(z,1),target,in.size()-4))throw std::runtime_error("unaligned copy accepted");
             f.release(target);f.release(z);
+            {
+                namespace ap=roots::memory::array_pipe;
+                auto destination=f.allocate("vk",in.size());
+                auto consumer=f.allocate("vk",in.size());
+                VkBuffer buffer=VK_NULL_HANDLE;
+                f.with_allocation(destination,in.size(),[&](allocation& a,bytes,bytes){buffer=dynamic_cast<vulkan_allocation&>(a).buffer();});
+                auto submission=std::make_shared<std::mutex>();
+                std::promise<void> later;auto allowed=later.get_future().share();
+                const bytes half=in.size()/2;
+                ap::source src{in.size(),[&](bytes at,void* p,size_t n){
+                    if(at>=half)allowed.wait();
+                    std::memcpy(p,in.data()+host_size(at),n);
+                }};
+                auto sink=ap::to_vulkan(selected,device,native_queue,queue,buffer,in.size(),submission,256*1024);
+                ap::pipe pipe(std::move(src),std::move(sink),[&](bytes at,const void* p,size_t n){
+                    if(std::memcmp(p,in.data()+host_size(at),n))throw std::runtime_error("Vulkan array source mismatch");
+                },{{0,0,half,0},{half,half,half,1}},256*1024);
+                auto producer=std::async(std::launch::async,[&]{pipe.run();});
+                bool released=false;
+                try{
+                    if(!pipe.wait({0})||pipe.ready({1}))throw std::runtime_error("Vulkan array first admission");
+                    {
+                        std::lock_guard<std::mutex> lock(*submission);
+                        if(!copies.copy(f,destination,consumer,half))throw std::runtime_error("Vulkan array consumer copy");
+                    }
+                    f.download(consumer,out.data(),host_size(half));
+                    if(!std::equal(out.begin(),out.begin()+host_size(half),in.begin())||pipe.ready({1}))
+                        throw std::runtime_error("Vulkan array first parity");
+                    later.set_value();released=true;producer.get();
+                    if(!pipe.ready({0,1}))throw std::runtime_error("Vulkan array final admission");
+                    {
+                        std::lock_guard<std::mutex> lock(*submission);
+                        if(!copies.copy(f,destination,consumer,in.size()))throw std::runtime_error("Vulkan array final copy");
+                    }
+                    f.download(consumer,out.data(),out.size());
+                    if(in!=out)throw std::runtime_error("Vulkan array final parity");
+                    std::cout<<"vulkan_array_pipe=yes first_range_consumed_while_later_pending=yes byte_parity=yes compute_queue_barrier=yes\n";
+                }catch(...){pipe.cancel();if(!released)later.set_value();if(producer.valid())try{producer.get();}catch(...){}throw;}
+                f.release(consumer);f.release(destination);
+            }
         }
         std::cout<<"Vulkan mapped allocation and byte round-trip passed (not GPU readback or peer DMA qualification)\n";result=0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<"\n";}
