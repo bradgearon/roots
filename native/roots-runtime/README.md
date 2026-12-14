@@ -83,3 +83,21 @@ adaptive device choice and owner-scoped execution. It also delegates resident
 execution to the existing tiered owner. Wave scheduling does not promise
 concurrency; packed operations are not yet nodes in the tensor subgraph.
 No new allocation registry or speculative retry is introduced.
+
+## Mixed assembly (owner-scoped)
+
+mixed.hpp supports typed RootsMap reads, RCP page unpack, explicit Fabric
+transfer, packed RCT dot and existing tensor programs in one range hazard
+graph. The same dependency builder is shared with tensor subgraphs.
+Bindings map logical objects to live Fabric registrations; overlapping
+aliases across logical IDs are rejected. All ranges and permissions are
+checked before dispatch. Readers remain caller-owned and immutable.
+Reference compressed operations explicitly require RAM and bounded scratch.
+The RCT result is two native int64 words, not a portable file ABI.
+Tensor dispatch uses an explicitly qualified provider; cuda.hpp includes a
+thin adapter over the existing CUDA executor and its RAX options, not a new
+RAX implementation. No GPU route is presumed qualified. Execution is
+synchronous inside the owner's exclusive job, serial by ready wave; failure
+aborts without retry and the caller must not publish partial results.
+No full-model integration, remote ISA, implicit decompression, or async
+overlap claims. The mixed contract test uses real RootsMap and RAM providers.

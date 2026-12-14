@@ -1,6 +1,7 @@
 #pragma once
 #include "roots/compiler.hpp"
 #include "roots/planner.hpp"
+#include "roots/mixed.hpp"
 #include "roots/compression.hpp"
 namespace roots::runtime {
 // Stateless facade. Existing owners retain memory/device lifetimes.
