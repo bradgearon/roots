@@ -28,13 +28,27 @@ class RaxDecoder:
         self.status_data = {}
         self.capacity = 0
         self.vocab = 0
+        self.last_native_record = "startup"
 
         def reader():
             try:
                 for line in self.proc.stdout:
                     if len(line) > 4 * 1024 * 1024:
                         raise ValueError("native response exceeds limit")
-                    self.lines.put(line.strip())
+                    line = line.strip()
+                    if not line:
+                        continue
+                    # Log phase records promptly, even when no HTTP call
+                    # is awaiting a native reply. Never log result payloads.
+                    if line.startswith(("rax_api_ready ", "rax_api_status ",
+                                        "rax_api_result ", "rax_api_error ")):
+                        self.last_native_record = line.split(" ", 1)[0]
+                        self.lines.put(line)
+                    else:
+                        self.last_native_record = line.split(" ", 1)[0][:128]
+                        print(line, flush=True)
+            except (OSError, ValueError) as exc:
+                print("rax_native_reader_failed=" + type(exc).__name__, flush=True)
             finally:
                 self.lines.put(None)
 
@@ -50,6 +64,23 @@ class RaxDecoder:
             self.proc.kill()
             self.proc.wait()
 
+    def exit_error(self, *, stdout_closed=False):
+        code = self.proc.poll()
+        if code is None and stdout_closed:
+            try:
+                code = self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self._abort()
+                return RuntimeError(
+                    f"native stdout closed before exit; terminated pid={self.proc.pid} "
+                    f"last_record={self.last_native_record}")
+        if code is None:
+            return RuntimeError(f"native protocol unavailable pid={self.proc.pid} "
+                                f"last_record={self.last_native_record}")
+        return RuntimeError(
+            f"native model exited pid={self.proc.pid} exit_code={code} "
+            f"exit_hex=0x{code & 0xffffffff:08X} last_record={self.last_native_record}")
+
     def _receive(self, prefix, timeout):
         end = time.monotonic() + timeout
         while True:
@@ -59,7 +90,7 @@ class RaxDecoder:
                 self._abort()
                 raise RuntimeError("native model deadline exceeded") from None
             if line is None:
-                raise RuntimeError("native model exited")
+                raise self.exit_error(stdout_closed=True)
             if line.startswith(prefix + " "):
                 return fields(line)
             if line.startswith("rax_api_error "):
@@ -70,20 +101,20 @@ class RaxDecoder:
             if line.startswith(("rax_api_ready ", "rax_api_status ", "rax_api_result ")):
                 self._abort()
                 raise RuntimeError("native protocol out of sequence")
-            # Diagnostics contain no submitted prompt or completion body.
-            print(line, flush=True)
-            if time.monotonic() >= end:
-                self._abort()
-                raise RuntimeError("native model deadline exceeded")
+            self._abort()
+            raise RuntimeError("unexpected native protocol record")
 
     def _exchange(self, line, prefix, timeout=300):
         if self.proc.poll() is not None:
-            raise RuntimeError("native model exited")
+            raise self.exit_error()
         try:
             self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
         except OSError as exc:
-            raise RuntimeError("native model pipe unavailable") from exc
+            if self.proc.poll() is not None:
+                raise self.exit_error() from exc
+            self._abort()
+            raise RuntimeError("native model pipe unavailable; child terminated") from exc
         return self._receive(prefix, timeout)
 
     def _status(self, record):

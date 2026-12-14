@@ -1103,3 +1103,28 @@ ignored. These heuristics mitigate variable driver free-memory
 estimates; they are not a hard system-wide VRAM reservation.
 Python cleanup no longer masks native exit with a Windows pipe
 close error. No CUDA kernel or RAX archive changes.
+
+
+### RAX 4.3.2 — standalone credentials and exit diagnosis
+
+The standalone Windows launcher defaults to a per-user, per-port
+DPAPI-encrypted key in LocalAppData\Roots\RaxApi. It does not reuse
+an unrelated terminal's environment key. Start with -RotateKey
+after stopping the old service to replace a previously exposed key.
+Use Get-RaxModelApiHeaders.ps1 (assign its output to a variable,
+do not print it) in any shell under the same Windows user. Use
+-Port for nondefault ports. Explicit -EnvironmentKey retains the
+old owner-managed environment workflow, also used by normal Roots
+managed startup. A missing -Model uses ROOTS_RAX_MODEL in the
+current shell if configured; no automatic model discovery.
+The launcher rejects an occupied port without terminating its
+owner; the HTTP adapter binds before launching the native model.
+This local credential is not an Axon authentication mechanism.
+
+The native exit diagnostic now includes child PID, decimal and
+32-bit hexadecimal exit status and last native record name. Log
+native phase records immediately (not completion bodies), and log
+pool retirement and release boundaries. CUDA retirement errors
+are printed before the existing fail-closed abort. These diagnostics
+do not claim to repair an unidentified native crash. No changes
+to CUDA kernels, numerical admission, or the resize policy.

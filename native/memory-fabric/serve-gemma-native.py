@@ -8,8 +8,20 @@ import queue
 import threading
 import os
 import hmac
+import socket
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class LoopbackServer(HTTPServer):
+    # On Windows SO_REUSEADDR can permit an overlapping live bind.
+    # Reserve the actual endpoint before any native model allocation.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
 
 def fields(line):
     return dict(x.split("=",1) for x in line.split() if "=" in x)
@@ -128,10 +140,9 @@ def main():
         if a.temperature!=0:p.error("RAX requires temperature 0")
         if a.plan or a.tokenizer:p.error("RAX owns its native GGUF tokenizer and runtime")
         from rax_http_backend import RaxDecoder
-        decoder=RaxDecoder(a)
     else:
         if not a.plan:p.error("--plan is required for the native plan backend")
-        decoder=Decoder(a)
+    decoder=None
     class Handler(BaseHTTPRequestHandler):
         def reply(self,status,data):
             raw=json.dumps(data).encode()
@@ -182,7 +193,8 @@ def main():
                         "telemetry":result["telemetry"]}
             self.reply(200,result)
     try:
-        with HTTPServer(("127.0.0.1",a.port),Handler) as server:
+        with LoopbackServer(("127.0.0.1",a.port),Handler) as server:
+            decoder=RaxDecoder(a) if rax else Decoder(a)
             if rax:
                 print(f"Roots native model API: http://127.0.0.1:{a.port} backend=rax context={decoder.capacity}",flush=True)
                 # Recheck local owner policy even without incoming HTTP
@@ -197,12 +209,13 @@ def main():
                             decoder.refresh()
                             deadline=time.monotonic()+1
                 except KeyboardInterrupt:pass
-                if decoder.proc.poll() is not None:raise RuntimeError("native model exited")
+                if decoder.proc.poll() is not None:raise decoder.exit_error()
             else:
                 print(f"Roots native decoder: http://127.0.0.1:{a.port} prompt_tokens={decoder.prompt_count} predictions={decoder.predictions}",flush=True)
                 try:server.serve_forever()
                 except KeyboardInterrupt:pass
-    finally:decoder.close()
+    finally:
+        if decoder is not None:decoder.close()
 
 if __name__=="__main__":
     main()

@@ -34,7 +34,13 @@ class MappedExecutor final:public Executor {
         // The borrowed compute stream is owned by the llama context
         // and may already be destroyed during exception unwinding.
         // The retained primary context is still current in the lease.
-        if(cudaDeviceSynchronize()!=cudaSuccess)std::abort();
+        const auto status=cudaDeviceSynchronize();
+        if(status!=cudaSuccess){
+            std::fprintf(stderr,"rax_moe_retirement_failed cuda_error=%d name=%s detail=%s\n",
+                int(status),cudaGetErrorName(status),cudaGetErrorString(status));
+            std::fflush(stderr);
+            std::abort(); // never release leased memory with unknown retirement
+        }
     }
     void cleanup()noexcept{
         retire();
