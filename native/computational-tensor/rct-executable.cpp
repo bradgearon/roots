@@ -809,10 +809,13 @@ public:
         }
     }
     void upload(ggml_backend_t backend,ggml_tensor* tensor,std::uint64_t at,std::size_t n){
-        require(options_.direct&&reader_&&backend&&tensor&&n&&at<=base_.bytes&&n<=base_.bytes-at&&n==ggml_nbytes(tensor),
-            "direct startup upload binding");
+        require(tensor&&n==ggml_nbytes(tensor),"direct startup tensor extent");
+        upload_slice(backend,tensor,at,n,0);
+    }
+    void upload_slice(ggml_backend_t backend,ggml_tensor* tensor,std::uint64_t at,std::size_t n,std::size_t dst){
+        require(options_.direct&&reader_&&backend&&tensor&&n&&at<=base_.bytes&&n<=base_.bytes-at&&
+            dst<=ggml_nbytes(tensor)&&n<=ggml_nbytes(tensor)-dst,"direct startup upload binding");
         require_live_range(at,n);
-        std::size_t dst=0;
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
             auto take=std::size_t(std::min<std::uint64_t>(n,w.n-rel));require(take,"direct startup progress");
@@ -1730,10 +1733,61 @@ struct Generator{
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
     std::uint64_t logical_bytes=0;
+    // The llama loader normally visits one allocation context at a time.
+    // For elastic RCT, CPU backing and GPU destinations interleave in the
+    // GGUF, so that traversal rereads/evicts the same RootsMap windows.
+    // Reuse the existing deferred destination contract, but complete all
+    // payloads synchronously in global physical file order before decoding.
+    void load_sorted_destinations(){
+        auto& tensors=state.deferred;
+        require(p.ahead&&!tensors.empty(),"sorted RootsMap destinations");
+        // Sort window-sized fragments, not whole tensors: tied embedding
+        // destinations may overlap several windows. Visit each window once
+        // and scatter its payload to every consumer before retirement.
+        struct Fragment{ggml_tensor* tensor;std::uint64_t offset,bytes,dst;};
+        const auto window=std::uint64_t(p.startup.window_mib)*1024*1024;
+        std::vector<Fragment> fragments;
+        for(const auto& t:tensors){
+            require(t.tensor&&t.tensor->buffer&&t.tensor->data&&t.bytes==ggml_nbytes(t.tensor)&&
+                t.offset<=p.file_bytes&&t.bytes<=p.file_bytes-t.offset,"sorted destination extent");
+            for(std::uint64_t dst=0;dst<t.bytes;){
+                const auto at=t.offset+dst,n=std::min(t.bytes-dst,window-at%window);
+                fragments.push_back({t.tensor,at,n,dst});dst+=n;
+            }
+        }
+        std::stable_sort(fragments.begin(),fragments.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+        std::vector<roots_rct_load_range> ranges;ranges.reserve(fragments.size());
+        for(const auto& t:fragments)ranges.push_back({t.offset,t.bytes});
+        auto dev=ggml_backend_dev_by_name("CUDA0");require(dev,"sorted ingress CUDA0");
+        auto deleter=[](ggml_backend_t b){if(b){ggml_backend_synchronize(b);ggml_backend_free(b);}};
+        std::unique_ptr<ggml_backend,decltype(deleter)> backend(ggml_backend_dev_init(dev,nullptr),deleter);
+        require(bool(backend),"sorted ingress transfer backend");
+        const auto begin=Clock::now();
+        p.ahead->prepare(ranges.data(),ranges.size());
+        std::uint64_t host_bytes=0,gpu_bytes=0;
+        for(const auto& t:fragments){
+            if(ggml_backend_buffer_is_host(t.tensor->buffer)){
+                p.ahead->read(static_cast<unsigned char*>(t.tensor->data)+std::size_t(t.dst),t.offset,std::size_t(t.bytes));host_bytes+=t.bytes;
+            }else{
+                require(ggml_backend_buffer_get_type(t.tensor->buffer)==ggml_backend_dev_buffer_type(dev),
+                    "sorted ingress unsupported GPU destination");
+                p.ahead->upload_slice(backend.get(),t.tensor,t.offset,std::size_t(t.bytes),std::size_t(t.dst));gpu_bytes+=t.bytes;
+            }
+            state.verified_read_bytes+=t.bytes;++state.verified_read_calls;
+        }
+        ggml_backend_synchronize(backend.get());
+        p.ahead->finish();
+        state.direct_upload_bytes+=gpu_bytes;
+        std::cerr<<"rct_sorted_ingress=yes order=global_file_offset tensors="<<tensors.size()
+            <<" fragments="<<fragments.size()<<" host_bytes="<<host_bytes<<" gpu_bytes="<<gpu_bytes<<" elapsed_ms="<<ms(begin)
+            <<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<"\n";
+        tensors.clear();state.defer_weights=false;
+    }
     explicit Generator(Package& pkg,bool stream=false,bool workers=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
             "CUDA streaming requires authenticated direct RootsMap mode 4");
-        state.defer_weights=stream;
+        const bool sorted_ingress=!stream&&p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&!p.startup.verify_base;
+        state.defer_weights=stream||sorted_ingress;
         require(_putenv_s("ROOTS_RCT_MATRIX_MODE",p.mode.c_str())==0,"package runtime selection");
         require(_putenv_s("ROOTS_RCT_BATCH_TOKENS",std::to_string(p.startup.native_batch).c_str())==0,"native batch selection");
         require(_putenv_s("ROOTS_RCT_SHARED_BATCH",std::to_string(p.startup.shared_batch).c_str())==0,"shared native workspace selection");
@@ -1783,12 +1837,13 @@ struct Generator{
                 auto path=p.base.string();model=open_model(path.c_str());
             }
         }
+        if(sorted_ingress)load_sorted_destinations();
         const auto base_end=Clock::now();
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
         if(mapped&&!stream)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
         const auto finish_begin=Clock::now();
-        if(p.ahead&&!stream)p.ahead->finish();
+        if(p.ahead&&!stream&&!sorted_ingress)p.ahead->finish();
         const auto finish_end=Clock::now();
         if(!stream)p.ahead.reset();
         const auto release_end=Clock::now();
@@ -1816,7 +1871,7 @@ struct Generator{
             pager->resize_rct_budget(worker_budget(free_gpu(),0,1024ull*1024*1024));
             pager->bind(model.get(),256);
             std::cerr<<"rct_worker_ready=yes catalog_bytes="<<pager->catalog_bytes()<<" budget_bytes="<<pager->budget()
-                <<" logical_gpu_layers=all archive_matrices="<<p.list.size()<<" policy=shared_rax_owner next_use=yes dma_prefetch=yes remote_mesh=no\n";
+                <<" mapped_alias_bytes="<<pager->rct_mapped_alias_bytes()<<" logical_gpu_layers=all archive_matrices="<<p.list.size()<<" policy=shared_rax_owner next_use=yes dma_prefetch=yes remote_mesh=no\n";
         }
         const auto native_join_end=Clock::now();
         std::cerr<<"rct_startup_phases=yes base_open_ms="<<std::chrono::duration<double,std::milli>(base_end-base_begin).count()
@@ -1909,7 +1964,7 @@ struct Generator{
         if(memo&&!streaming&&memo->kv_pending()&&input.size()>128){
             std::cerr<<"rct_prompt_memo_qualification=begin actual_prefix_tokens=128"<<std::endl;
             memo->qualify_kv(ctx,input,nv,[&](std::vector<Token>& batch){
-                if(pager)worker_decode(*native,*pager,ctx,batch);else native->decode(ctx,batch);
+                if(pager)worker_decode(*native,*pager,ctx,batch,rax_live.get());else native->decode(ctx,batch);
             });
             if(pager)pager->reset_counts();
         }
@@ -1918,7 +1973,7 @@ struct Generator{
         unsigned batches=0;
         auto decode=[&](std::vector<Token>& batch){
             auto before=native->requests;
-            if(pager)worker_decode(*native,*pager,ctx,batch);else native->decode(ctx,batch);
+            if(pager)worker_decode(*native,*pager,ctx,batch,rax_live.get());else native->decode(ctx,batch);
             ++batches;
             require(native->requests-before==p.list.size(),"generation compressed projection coverage");
             if(native->audit){
@@ -1989,7 +2044,7 @@ struct Generator{
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
             <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0"
             <<" token_sha256="<<hash_span(reinterpret_cast<const unsigned char*>(last_tokens.data()),last_tokens.size()*sizeof(Token))<<"\n";
-        if(pager)pager->report("rct-workers",0);
+        if(pager&&!opt.serve)pager->report("rct-workers",0);
         if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
         return generated;
     }
@@ -2175,6 +2230,12 @@ static int serve(Generator& run,Options o){
             {"residency_mode",run.pager?"dense_dma_next_use":"fixed_rct_placement"},{"context_capacity",o.ctx},
             {"workers_auto",run.pager?"yes":"no"},{"worker_catalog_bytes",run.pager?run.pager->catalog_bytes():0},
             {"worker_resident_bytes",run.pager?run.pager->backing():0},{"worker_budget_bytes",run.pager?run.pager->budget():0},
+            {"worker_mapped_alias_bytes",run.pager?run.pager->rct_mapped_alias_bytes():0},
+            {"worker_direct_gpu_sources",run.pager?run.pager->rct_direct_gpu_nodes():0},
+            {"worker_direct_mapped_sources",run.pager?run.pager->rct_direct_host_nodes():0},
+            {"worker_dma_bytes",run.pager?run.pager->rct_dma_bytes():0},
+            {"worker_prefetch_bytes",run.pager?run.pager->rct_prefetch_bytes():0},
+            {"worker_evictions",run.pager?run.pager->rct_evictions():0},
             {"operation_memo_lookups",0},{"operation_memo_hits",0},{"operation_memo_bytes",0},
             {"persistent_cache","no"},{"persistent_write_failed","no"},
             {"persistent_operation_records_saved",0},{"persistent_operation_records_restored",0},
@@ -2199,7 +2260,7 @@ static int serve(Generator& run,Options o){
     httplib::Server server;
     server.set_payload_max_length(65536);server.set_read_timeout(30);server.set_write_timeout(120);
     auto reply=[](httplib::Response& res,int status,const Json& body){
-        res.status=status;res.set_content(body.dump(-1,' ',false,Json::error_handler_t::replace),"application/json");
+        res.status=status;res.set_content(body.dump(-1,' ',false,Json::error_handler_t::replace),"application/json; charset=utf-8");
     };
     server.set_pre_routing_handler([&](const httplib::Request& req,httplib::Response& res){
         const auto host=req.get_header_value("Host");
@@ -2230,7 +2291,9 @@ static int serve(Generator& run,Options o){
     // Every HTTP request has an observable status, including errors before
     // generation. Do not log prompts, auth headers, or response text by default.
     server.set_logger([](const httplib::Request& req,const httplib::Response& res){
-        std::cerr<<"rct_http_request method="<<req.method<<" path="<<req.path<<" status="<<res.status<<"\n";
+        // Match the established local HTTP console style; never print
+        // credentials or request payloads.
+        std::cerr<<"127.0.0.1 - - \""<<req.method<<" "<<req.path<<" "<<req.version<<"\" "<<res.status<<" -"<<std::endl;
     });
     auto complete=[&](const httplib::Request& req,httplib::Response& res){
         const bool chat_api=req.path=="/v1/chat/completions",openai=chat_api||req.path=="/v1/completions";
@@ -2317,7 +2380,11 @@ static int serve(Generator& run,Options o){
                         {"total_tokens",run.last_prompt_tokens+run.last_generated}}},{"telemetry",metrics}};
             }
             std::cerr<<"rct_http_generation_end=yes generated="<<run.last_generated<<" content_bytes="<<run.last_text.size()
-                <<" decode_tps="<<run.last_tps<<" memo_hits="<<hits<<" memo_lookups="<<lookups<<"\n";
+                <<" decode_tps="<<run.last_tps<<" memo_hits="<<hits<<" memo_lookups="<<lookups
+                <<" dma_bytes="<<(run.pager?run.pager->rct_dma_bytes():0)
+                <<" direct_gpu_sources="<<(run.pager?run.pager->rct_direct_gpu_nodes():0)
+                <<" direct_mapped_sources="<<(run.pager?run.pager->rct_direct_host_nodes():0)
+                <<" evictions="<<(run.pager?run.pager->rct_evictions():0)<<std::endl;
             if(o.log_content)std::cerr<<"rct_http_content="<<Json(run.last_text).dump(-1,' ',false,Json::error_handler_t::replace)<<"\n";
             if(run.last_text.empty())std::cerr<<"rct_http_empty_completion=yes eog="<<run.last_eog<<" generated="<<run.last_generated<<"\n";
             return result;
@@ -2330,7 +2397,7 @@ static int serve(Generator& run,Options o){
             return;
         }
         res.set_header("Cache-Control","no-cache");
-        res.set_chunked_content_provider("text/event-stream",[&,execute,chat_api,openai](std::size_t,httplib::DataSink& sink){
+        res.set_chunked_content_provider("text/event-stream; charset=utf-8",[&,execute,chat_api,openai](std::size_t,httplib::DataSink& sink){
             bool connected=true;
             auto send=[&](const Json& j){
                 if(!connected)return;

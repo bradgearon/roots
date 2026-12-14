@@ -13,6 +13,7 @@
 #include <limits>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <cuda.h>
 struct roots_weight_pool;
 extern "C" roots_weight_pool* roots_cuda_weight_pool_create(ggml_backend_buffer_type_t,size_t);
@@ -41,6 +42,7 @@ class live_paged_weights {
         ggml_tensor* source=nullptr;
         ggml_backend_buffer_t original_buffer=nullptr;
         void* original_data=nullptr;
+        const void* mapped_data=nullptr;
         ggml_context* metadata=nullptr;
         ggml_tensor* gpu=nullptr;
         uint64_t logical=0,extent=0,offset=0;
@@ -69,6 +71,8 @@ class live_paged_weights {
     bool batch_enabled_=false,resident_fast_enabled_=false,fast_active_=false,evict_batch_enabled_=false;
     bool auto_policy_=false,allow_qwen2_=false,resident_only_=false,resident_lean_=false;
     bool rct_catalog_=false; // explicit hybrid catalog; archive-backed and fixed tensors remain separately owned
+    std::function<bool(ggml_backend_buffer_type_t,const ggml_tensor*)> rct_direct_;
+    uint64_t rct_mapped_alias_bytes_=0,rct_direct_gpu_nodes_=0,rct_direct_host_nodes_=0;
     std::vector<std::vector<size_t>> lean_dependencies_;
     uint64_t lean_windows_=0;
     std::string architecture_,auto_strategy_;
@@ -237,12 +241,26 @@ class live_paged_weights {
         if(it!=positions.end())return *it-consumed_nodes_;
         return planned_nodes_-consumed_nodes_+positions.front();
     }
+    const piece* rct_direct_piece(const ggml_tensor* t,size_t* id=nullptr)const{
+        if(!rct_catalog_||!rct_direct_||!t||t->op!=GGML_OP_MUL_MAT||!t->src[0])return nullptr;
+        const auto* e=find(t->src[0],id);
+        if(!e||!rct_direct_(device_buffer_,t))return nullptr;
+        for(const auto& m:e->pieces)
+            if(m->mapped_data&&m->source==t->src[0]&&m->source->data==m->gpu->data&&
+               m->logical==ggml_nbytes(t->src[0]))return m.get();
+        return nullptr;
+    }
     std::set<size_t> dependencies(ggml_tensor* const* nodes,int n)const{
         std::set<size_t> ids;
         for(int i=0;i<n;++i){
             size_t id=0;
             if(find(nodes[i],&id))ids.insert(id);
-            for(const auto* src:nodes[i]->src)if(find(src,&id))ids.insert(id);
+            const auto* direct=rct_direct_piece(nodes[i]);
+            for(int j=0;j<GGML_MAX_SRC;++j){
+                const auto* src=nodes[i]->src[j];
+                if(j==0&&direct)continue;
+                if(find(src,&id))ids.insert(id);
+            }
         }
         return ids;
     }
@@ -445,6 +463,9 @@ class live_paged_weights {
             }
             consumed_nodes_=end;
         }
+        // Direct projections and dependency-free windows cannot trigger
+        // weight promotions. The earlier cursor check still applies.
+        if(rct_catalog_&&required.empty()){++windows_;return;}
         uint64_t missing=0;
         for(auto id:required){
             auto& e=*entries_[id];
@@ -739,6 +760,14 @@ public:
             }
             auto m=std::make_unique<piece>();
             m->source=src;m->original_buffer=src->buffer;m->original_data=src->data;m->logical=bytes;
+            if(rct_catalog_){
+                CUdeviceptr alias=0;CUmemorytype kind{};
+                const auto addr=reinterpret_cast<CUdeviceptr>(src->data);
+                if(cuPointerGetAttribute(&kind,CU_POINTER_ATTRIBUTE_MEMORY_TYPE,addr)==CUDA_SUCCESS&&kind==CU_MEMORYTYPE_HOST&&
+                   cuPointerGetAttribute(&alias,CU_POINTER_ATTRIBUTE_DEVICE_POINTER,addr)==CUDA_SUCCESS&&alias&&alias%4==0){
+                    m->mapped_data=reinterpret_cast<const void*>(alias);rct_mapped_alias_bytes_+=bytes;
+                }
+            }
             m->extent=ggml_backend_buft_get_alloc_size(device_buffer_,src);
             const auto charge=roots_cuda_weight_vmm_size(device_buffer_,m->extent);
             require(m->extent>=bytes&&charge&&charge<=budget_&&charge<=UINT64_MAX-individual_reserved_,"individual paged tensor exceeds budget");
@@ -878,6 +907,24 @@ public:
         scope(const scope&)=delete;scope& operator=(const scope&)=delete;
     };
     roots_live_graph_hook& graph_hook() noexcept{return hook_;}
+    void set_rct_direct(std::function<bool(ggml_backend_buffer_type_t,const ggml_tensor*)> predicate){
+        require(rct_catalog_,"RCT direct predicate owner");rct_direct_=std::move(predicate);
+    }
+    bool rct_direct_candidate(const ggml_tensor* t)const{return rct_direct_piece(t)!=nullptr;}
+    const void* rct_direct_weights(const ggml_tensor* t){
+        size_t id=0;const auto* m=rct_direct_piece(t,&id);
+        if(!m)return nullptr;
+        if(!dma_pending_&&roots_cuda_weight_vmm_backed(entries_[id]->buffer)){
+            ++rct_direct_gpu_nodes_;return m->gpu->data;
+        }
+        ++rct_direct_host_nodes_;return m->mapped_data;
+    }
+    uint64_t rct_mapped_alias_bytes()const noexcept{return rct_mapped_alias_bytes_;}
+    uint64_t rct_direct_gpu_nodes()const noexcept{return rct_direct_gpu_nodes_;}
+    uint64_t rct_direct_host_nodes()const noexcept{return rct_direct_host_nodes_;}
+    uint64_t rct_dma_bytes()const noexcept{return dma_bytes_+dma_fallback_bytes_;}
+    uint64_t rct_prefetch_bytes()const noexcept{return prefetch_bytes_;}
+    uint64_t rct_evictions()const noexcept{return evictions_;}
     uint64_t catalog_bytes()const noexcept{return reserved_;}
     uint64_t budget()const noexcept{return budget_;}
     void resize_rct_budget(uint64_t cap){
@@ -917,6 +964,7 @@ public:
     }
     void reset_counts(){
         wait_dma();verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
+        rct_direct_gpu_nodes_=rct_direct_host_nodes_=0;
         dma_bytes_=dma_batches_=dma_fallback_bytes_=prefetch_bytes_=prefetch_hits_=prefetch_wasted_=0;dma_wait_ms_=0;
         pin_hits_=pin_restores_=pin_demotions_=prefetch_evictions_=0;
         dma_wire_bytes_=dma_copy_submissions_=batched_restores_=copy_submissions_saved_=fast_graphs_=fast_windows_=0;

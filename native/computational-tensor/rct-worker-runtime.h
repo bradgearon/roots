@@ -21,8 +21,9 @@ inline uint64_t worker_budget(uint64_t free,uint64_t resident,uint64_t reserve=0
 // RCT archive operations. Synchronization remains conservative.
 struct RctWorkerHooks {
     roots_live_graph_hook native,page;
+    DensePager& pager;RaxLive* rax;
     roots_live_graph_hook hook{this,check,window,prepare,dispatch,false,after};
-    RctWorkerHooks(roots_live_graph_hook n,roots_live_graph_hook p):native(n),page(p){}
+    RctWorkerHooks(roots_live_graph_hook n,DensePager& p,RaxLive* r):native(n),page(p.graph_hook()),pager(p),rax(r){}
     static bool check(void* u,ggml_backend_t b,ggml_tensor* const* n,int c,ggml_tensor* const* i,int ni)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
         return s.native.check(s.native.user,b,n,c,i,ni)&&s.page.check(s.page.user,b,n,c,i,ni);
@@ -31,7 +32,11 @@ struct RctWorkerHooks {
         auto& s=*static_cast<RctWorkerHooks*>(u);
         const int k=s.native.window(s.native.user,b,n,c);
         if(k<=0||k>c)return -1;
-        return s.page.window(s.page.user,b,n,k);
+        int limit=k;
+        if(s.rax)for(int i=0;i<k;++i)if(s.pager.rct_direct_candidate(n[i])){
+            limit=i?i:1;break;
+        }
+        return s.page.window(s.page.user,b,n,limit);
     }
     static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
@@ -39,6 +44,10 @@ struct RctWorkerHooks {
     }
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
+        if(s.rax&&c==1)if(const auto* weights=s.pager.rct_direct_weights(n[0]))
+            return s.rax->mapped_dispatch(b,n[0],weights);
+        // Excluded weights must never reach an unguarded stock kernel.
+        if(s.rax)for(int i=0;i<c;++i)if(s.pager.rct_direct_candidate(n[i]))return -1;
         return s.native.dispatch(s.native.user,b,n,c);
     }
     static bool after(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
@@ -47,9 +56,11 @@ struct RctWorkerHooks {
             (!s.page.after_stock||s.page.after_stock(s.page.user,b,n,c));
     }
 };
-inline void worker_decode(Whole& native,DensePager& page,llama_context* ctx,std::vector<Token>& batch){
+inline void worker_decode(Whole& native,DensePager& page,llama_context* ctx,std::vector<Token>& batch,RaxLive* rax=nullptr){
     DensePager::scope scope(&page);
-    RctWorkerHooks mux(native.hook,page.graph_hook());
+    if(rax)page.set_rct_direct([rax](auto buft,const auto* node){return rax->mapped_eligible(buft,node);});
+    struct ClearDirect{DensePager& p;~ClearDirect(){p.set_rct_direct({});}} clear{page};
+    RctWorkerHooks mux(native.hook,page,rax);
     struct Restore{Whole& n;roots_live_graph_hook old;~Restore(){n.hook=old;}} restore{native,native.hook};
     native.hook=mux.hook;
     try{native.decode(ctx,batch);}catch(...){page.check_failure();throw;}

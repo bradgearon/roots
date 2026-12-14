@@ -264,6 +264,35 @@ public:
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
     }
+    // The pager supplies immutable mapped host weights or a published
+    // resident address. Only admitted projections may bypass residency.
+    bool mapped_eligible(ggml_backend_buffer_type_t buft,const ggml_tensor* t)const{
+        Plan p{};
+        if(mode_!=4||auditing_||!backend_active_||!geometry_owned(buft,t,p,true))return false;
+        auto it=records_.find(t->src[0]->data);
+        return it!=records_.end()&&it->second.plan==p&&qualified(it->second)&&
+            it->second.name==t->src[0]->name&&filter_accepts(backend_filter_,it->second)&&
+            owner_.match(t)==SIZE_MAX&&
+            !overlaps(t->src[1]->data,ggml_nbytes(t->src[1]),t->data,ggml_nbytes(t));
+    }
+    int mapped_dispatch(ggml_backend_t b,ggml_tensor* t,const void* weights)noexcept{
+        try{
+            auto dev=ggml_backend_get_device(b);
+            require(dev&&weights&&mapped_eligible(ggml_backend_dev_buffer_type(dev),t),"RCT direct projection contract changed");
+            auto& record=records_.at(t->src[0]->data);const auto& p=record.plan;
+            auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
+            require(stream,"RCT direct projection stream");
+            auto* x=static_cast<const float*>(t->src[1]->data);auto* y=static_cast<float*>(t->data);
+            if(record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
+                (!*memo_stream_||*memo_stream_==stream)){
+                *memo_stream_=stream;
+                cuda_ok(roots::rax2::runtime::submit_memo(p,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
+                    y,ggml_nbytes(t),work_,p.workspace_bytes,stream,memo_,record.memo_id));
+            }else cuda_ok(roots::rax2::runtime::submit(p,0,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
+                    y,ggml_nbytes(t),work_,p.workspace_bytes,stream));
+            ++launched_;++record.backend_seen;++record.backend_submitted;return 1;
+        }catch(...){owner_.failure=std::current_exception();return -1;}
+    }
     std::size_t memo_stride()const{
         std::size_t stride=0;
         if(mode_==4&&!auditing_)for(const auto& kv:records_){
