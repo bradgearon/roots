@@ -175,8 +175,8 @@ static std::vector<Packed> compress(const std::vector<float>& w,Shape shape,int 
     samples.resize(samples.size()/2);
     auto residual=train(samples,16,512+shape.bits);
     std::vector<Packed> variants;
-    require(fixed_quota>=-1&&fixed_quota<=64,"fixed correction quota");
-    const std::vector<unsigned> quotas=fixed_quota>=0?std::vector<unsigned>{unsigned(fixed_quota)}:shape.bits==4?
+    require(fixed_quota>=-2&&fixed_quota<=64,"fixed correction quota");
+    const std::vector<unsigned> quotas=fixed_quota==-2?std::vector<unsigned>{2,8,16,64}:fixed_quota>=0?std::vector<unsigned>{unsigned(fixed_quota)}:shape.bits==4?
         std::vector<unsigned>{0,4,8,16,32,64}:std::vector<unsigned>{0,2,8,16,32,64};
     for(unsigned n:quotas){
         auto sh=shape;sh.corrections=n;

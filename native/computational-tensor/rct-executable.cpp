@@ -986,7 +986,7 @@ struct Package{
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
         require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
             (magic=="RPK1"||magic=="RPK2")&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
-            count>0&&count<=217&&file_bytes>0&&file_bytes<=64ull*1024*1024*1024&&selection_bytes<=1024*1024,
+            count>0&&count<=2048&&file_bytes>0&&file_bytes<=64ull*1024*1024*1024&&selection_bytes<=1024*1024,
             "invalid RPK1 package manifest");
         check_digest(dir/"selection.txt",selection_bytes,selection_hash);
         list=specs(dir/"selection.txt");require(list.size()==count,"package selection extent");
@@ -1241,7 +1241,7 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
     std::uint64_t bytes=0,selection_bytes=0,block=0,blocks=0;
     unsigned matrices=0;
     require(bool(in>>magic>>mode>>bytes>>digest_base>>selection_bytes>>digest_selection>>matrices)&&
-        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=64ull*1024*1024*1024&&matrices>0&&matrices<=217&&selection_bytes<=1024*1024,
+        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=64ull*1024*1024*1024&&matrices>0&&matrices<=2048&&selection_bytes<=1024*1024,
         "packed source package header");
     check_digest(dir/"selection.txt",selection_bytes,digest_selection);
     const auto list=specs(dir/"selection.txt");
@@ -1441,7 +1441,8 @@ struct Options{
     bool cuda_streaming=false,workers=false,workers_explicit=false,native_wire=false;
     std::string rax_backend_filter="all";
     float temperature=0;
-    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
+    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false,cold_qualify=false;
+    unsigned min_cold_tps=25;
 };
 static unsigned number(const char* s,unsigned lo,unsigned hi){
     std::size_t pos=0;auto v=std::stoull(s,&pos);
@@ -1519,8 +1520,8 @@ static Options options(int argc,char** argv){
             "--native-batch","--audit-split","--shared-batch-workspace","--map-parallel",
             "--map-workers","--map-pipeline","--map-queue-depth","--map-readers","--map-io-chunk-kib",
             "--upload-depth","--upload-chunk-mib","--threads","--threads-batch","--rax-live",
-            "--rax-backend-filter","--cuda-streaming","--verify-base"};
-        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native";
+            "--rax-backend-filter","--cuda-streaming","--verify-base","--workers-auto"};
+        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native"||std::string(argv[j])=="--cold-qualify";
         for(std::size_t j=0;j<flags.size();j+=2){
             auto flag=flags[j].get<std::string>(),value=flags[j+1].get<std::string>();
             require(allowed.count(flag)&&value.find('\0')==std::string::npos,"unsupported model plan option");
@@ -1542,12 +1543,15 @@ static Options options(int argc,char** argv){
                     ++j;
                 }
             }
-            bool saved_map=false;
-            for(std::size_t j=0;j<flags.size();j+=2)saved_map|=flags[j]=="--map";
+            bool saved_map=false;std::string saved_route;
+            for(std::size_t j=0;j<flags.size();j+=2){
+                saved_map|=flags[j]=="--map";
+                if(flags[j]=="--startup-route")saved_route=flags[j+1].get<std::string>();
+            }
             const auto policy=c.value("storage",std::string("auto"));
             const bool compact=fs::exists(package/"compact.zero-blocks");
             if((explicit_route.empty()||explicit_route=="auto"||explicit_route=="rootsmap")&&
-                (!explicit_map.empty()||policy!="mapped")&&!saved_map&&!compact){
+                (!explicit_map.empty()||(policy!="mapped"&&(saved_route.empty()||saved_route=="auto"||saved_route=="rootsmap")))&&!saved_map&&!compact){
                 auto map=explicit_map.empty()?discover_plan_map(c,package):fs::absolute(explicit_map);
                 if(map.empty()){
                     auto profile=resolve_startup(package,StartupOptions{},false);
@@ -1627,6 +1631,8 @@ static Options options(int argc,char** argv){
         else if(a=="--threads")o.threads=number(val(),1,128);
         else if(a=="--threads-batch")o.threads_batch=number(val(),1,128);
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
+        else if(a=="--cold-qualify"){o.speed=true;o.cold_qualify=true;}
+        else if(a=="--min-cold-tps")o.min_cold_tps=number(val(),1,1000);
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--rax-live")o.rax_live=number(val(),0,4);
         else if(a=="--cuda-streaming")o.cuda_streaming=number(val(),0,1)!=0;
@@ -1669,7 +1675,12 @@ static Options options(int argc,char** argv){
         o.speed=true;
         if(!o.workers_explicit)o.workers=true; // owner policy and DMA workers by default
     }
-    if(o.prompt.empty()&&!o.smoke&&!o.serve&&!o.native_wire)o.interactive=true;
+    if(o.cold_qualify){
+        require(!o.serve&&!o.native_wire&&!o.speed_test&&!o.smoke&&!o.interactive&&!o.load_test&&!o.cuda_streaming&&o.prompt.empty(),"cold qualification mode conflicts");
+        if(!o.workers_explicit)o.workers=true;
+        require(o.limit>=16,"cold qualification requires at least 16 output tokens");o.temperature=0;
+    }
+    if(o.prompt.empty()&&!o.smoke&&!o.serve&&!o.native_wire&&!o.cold_qualify)o.interactive=true;
     require(!o.workers||!o.cuda_streaming,"dense worker paging and first-prompt streaming are distinct ingress modes");
     require(!o.cuda_streaming||o.startup.verify_base,"experimental streaming requires base verification");
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
@@ -1680,7 +1691,7 @@ static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--plan model.plan.json] [--serve --port N | --serve-native] [--selection gpu@auto+elastic+workers --workers-auto 0|1 --gpu-layers N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
-        <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
+        <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--cold-qualify --min-cold-tps N] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
         <<"              [--rax-backend-filter all|attn|ffn|q4|q5|q6] (mode 4)\n"
         <<"              [--cuda-streaming 0|1] (experimental direct authenticated RootsMap first prompt)\n"
@@ -1732,7 +1743,7 @@ struct Generator{
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
-    std::uint64_t logical_bytes=0;
+    std::uint64_t logical_bytes=0,compression_source_bytes=0,compression_device_bytes=0,compression_scratch_bytes=0,compression_lut_tables=0,compression_lut_shared=0,compression_lut_saved_bytes=0;
     // The llama loader normally visits one allocation context at a time.
     // For elastic RCT, CPU backing and GPU destinations interleave in the
     // GGUF, so that traversal rereads/evicts the same RootsMap windows.
@@ -1884,6 +1895,7 @@ struct Generator{
         for(const auto& entry:native->entries){
             const auto m=entry.gpu->metrics();
             packed_bytes+=m.weight_bytes;native_scratch+=m.scratch_bytes;
+            compression_lut_tables+=m.lut_tables;compression_lut_shared+=m.lut_shared_tables;compression_lut_saved_bytes+=m.lut_saved_bytes;
         }
         // cudaMemGetInfo is device-wide; other clients may allocate or free
         // during loading. Native metrics are independent of that delta.
@@ -1894,6 +1906,21 @@ struct Generator{
             <<" process_owned_delta_measured=no\n";
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
         logical_bytes=base_bytes-p.omitted+p.archive_bytes;
+        compression_source_bytes=base_bytes;compression_device_bytes=packed_bytes;compression_scratch_bytes=native_scratch;
+        // Distinguish encoded weight coverage from the size reduction of
+        // the entire hybrid model. A small, fast encoded subset cannot
+        // justify claiming the whole model is compressed.
+        const double coverage=base_bytes?100.0*double(p.omitted)/double(base_bytes):0.0;
+        const double savings=base_bytes?100.0*(1.0-double(logical_bytes)/double(base_bytes)):0.0;
+        std::cerr<<"rct_compression_coverage=yes matrices="<<p.list.size()
+            <<" original_weight_bytes="<<base_bytes<<" encoded_original_bytes="<<p.omitted
+            <<" remaining_stock_bytes="<<base_bytes-p.omitted<<" archive_bytes="<<p.archive_bytes
+            <<" device_packed_bytes="<<packed_bytes<<" native_scratch_bytes="<<native_scratch
+            <<" unique_lut_tables="<<compression_lut_tables<<" shared_lut_tables="<<compression_lut_shared<<" lut_saved_single_token_bytes="<<compression_lut_saved_bytes
+            <<" logical_hybrid_bytes="<<logical_bytes<<" coverage_pct="<<coverage
+            <<" total_savings_pct="<<savings
+            <<" subset_ratio="<<(p.archive_bytes?double(p.omitted)/double(p.archive_bytes):0.0)
+            <<" physical_vram_measured=no"<<std::endl;
         const double load_ms=ms(start);
         if(stream){
             streaming=std::make_unique<StreamingIngress>(*p.ahead,state.deferred);
@@ -2241,6 +2268,15 @@ static int serve(Generator& run,Options o){
             {"worker_direct_gpu_sources",run.pager?run.pager->rct_direct_gpu_nodes():0},
             {"worker_direct_mapped_sources",run.pager?run.pager->rct_direct_host_nodes():0},
             {"worker_ordered_graphs",run.pager?run.pager->rct_ordered_graphs():0},
+            {"compression_matrices",run.p.list.size()},{"compression_original_weight_bytes",run.compression_source_bytes},
+            {"compression_encoded_original_bytes",run.p.omitted},
+            {"compression_remaining_stock_bytes",run.compression_source_bytes-run.p.omitted},
+            {"compression_archive_bytes",run.p.archive_bytes},{"compression_device_packed_bytes",run.compression_device_bytes},
+            {"compression_native_scratch_bytes",run.compression_scratch_bytes},{"compression_logical_hybrid_bytes",run.logical_bytes},
+            {"compression_unique_lut_tables",run.compression_lut_tables},{"compression_shared_lut_tables",run.compression_lut_shared},{"compression_lut_saved_single_token_bytes",run.compression_lut_saved_bytes},
+            {"compression_coverage_pct",run.compression_source_bytes?100.0*double(run.p.omitted)/double(run.compression_source_bytes):0.0},
+            {"compression_total_savings_pct",run.compression_source_bytes?100.0*(1.0-double(run.logical_bytes)/double(run.compression_source_bytes)):0.0},
+            {"compression_subset_ratio",run.p.archive_bytes?double(run.p.omitted)/double(run.p.archive_bytes):0.0},
             {"worker_dma_bytes",run.pager?run.pager->rct_dma_bytes():0},
             {"worker_prefetch_bytes",run.pager?run.pager->rct_prefetch_bytes():0},
             {"worker_evictions",run.pager?run.pager->rct_evictions():0},
@@ -2666,6 +2702,37 @@ int main(int argc,char** argv)try{
         <<" verified_reused_bytes="<<(p.startup.verify_base?run.state.verified_read_bytes:0)
         <<" loaded_reused_bytes="<<run.state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
+    if(o.cold_qualify){
+        // Exercise the actual resident worker route without constructing
+        // GeneralMemo or restoring KV. Admission is outside timed requests.
+        runnable::admit_rax(run,o,"Explain how a clock measures time.");
+        const char* prompts[]={
+            "Explain the tradeoffs of a lock-free queue compared with a mutex-protected queue.",
+            "Describe how changes in ocean salinity affect circulation and climate.",
+            "Explain how a compiler transforms a recursive function into an iterative one."
+        };
+        double minimum=std::numeric_limits<double>::infinity(),seconds=0;
+        std::uint64_t decoded=0,dma=0;
+        bool coverage=!o.workers||bool(run.pager);
+        for(unsigned i=0;i<3;++i){
+            require(!run.memo,"cold benchmark must not restore computational memo");
+            run.generate(o,prompts[i],false);
+            coverage&=run.last_decoded>=std::min(32u,o.limit-1)&&!run.last_text.empty()&&std::isfinite(run.last_tps)&&run.last_tps>0;
+            minimum=std::min(minimum,run.last_tps);
+            if(run.last_tps>0)seconds+=run.last_decoded/run.last_tps;
+            decoded+=run.last_decoded;dma+=run.pager?run.pager->rct_dma_bytes():0;
+            std::cerr<<"rct_cold_sample=yes index="<<i+1<<" decoded_tokens="<<run.last_decoded
+                <<" decode_tps="<<run.last_tps<<" prefill_ms="<<run.last_prefill_ms
+                <<" dma_bytes="<<(run.pager?run.pager->rct_dma_bytes():0)<<" memo=no kv_reused=0\n";
+        }
+        const double aggregate=seconds>0?decoded/seconds:0;
+        const bool passed=coverage&&minimum>=o.min_cold_tps;
+        std::cout<<"rct_cold_qualification=yes passed="<<(passed?"yes":"no")
+            <<" min_tps="<<minimum<<" aggregate_tps="<<aggregate<<" target_tps="<<o.min_cold_tps
+            <<" prompts=3 decoded_tokens="<<decoded<<" dma_bytes="<<dma<<" memo=no kv_reused=0"
+            <<" workers="<<(run.pager?"yes":"no")<<" rax="<<(run.rax_live?"yes":"no")<<std::endl;
+        return passed?0:2;
+    }
     if(o.serve)return runnable::serve(run,o);
     if(o.native_wire){runnable::serve_native(run,o);return 0;}
     if(o.smoke){runnable::functional_test(run,o);}

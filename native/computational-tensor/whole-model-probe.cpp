@@ -6,6 +6,7 @@
 #undef main
 #include "row-feedback.h"
 #include "whole-matrix.h"
+#include "runtime-batch-workspace.h"
 #include "../roots-llama/roots-live-graph-hook.h"
 #include "../roots-llama/roots-rct-omit.h"
 #include <cuda_runtime.h>
@@ -15,6 +16,10 @@
 #include <set>
 #include <iomanip>
 #include <cstring>
+#include <array>
+#include <limits>
+#include <cstdlib>
+#include <string_view>
 namespace fs=std::filesystem;
 namespace ra=roots::rct::assembly;
 extern "C" CUstream roots_cuda_backend_compute_stream(ggml_backend_t);
@@ -64,6 +69,7 @@ struct Capture{
     std::map<std::string,std::size_t> names;
     std::vector<bool> bad;
     std::vector<std::vector<std::vector<float>>> samples;
+    unsigned sample_limit=64;
     std::exception_ptr failure;
     explicit Capture(std::vector<Spec> s):all(std::move(s)),bad(all.size()),samples(all.size()){
         for(std::size_t i=0;i<all.size();++i)names.emplace(all[i].name,i);
@@ -79,11 +85,11 @@ struct Capture{
             auto& s=all[i];auto op=k==0?valid_op(s,t):0;
             if(!op){bad[i]=true;continue;}
             s.ops|=op;
-            if(op!=1||samples[i].size()>=64)continue;
+            if(op!=1||samples[i].size()>=sample_limit)continue;
             auto* x=t->src[1];unsigned n=unsigned(x->ne[1]);
             std::vector<float> a(std::size_t(s.cols)*n);
             ggml_backend_tensor_get(x,a.data(),0,a.size()*sizeof(float));
-            for(unsigned j=0;j<n&&samples[i].size()<64;++j){
+            for(unsigned j=0;j<n&&samples[i].size()<sample_limit;++j){
                 auto it=a.begin()+std::size_t(j)*s.cols;
                 for(auto p=it;p!=it+s.cols;++p)require(std::isfinite(*p),"RWC1 calibration finite");
                 samples[i].emplace_back(it,it+s.cols);
@@ -97,10 +103,11 @@ struct Capture{
         return !p.failure;
     }
 };
-static std::unique_ptr<llama_model,decltype(&llama_model_free)> open_model(const char* path){
+static std::unique_ptr<llama_model,decltype(&llama_model_free)> open_model(const char* path,int override_layers=0){
     auto mp=llama_model_default_params();ggml_backend_dev_t devs[2]={ggml_backend_dev_by_name("CUDA0"),nullptr};
     require(devs[0]&&ggml_backend_dev_type(devs[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     mp.devices=devs;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=256;
+    if(override_layers)mp.n_gpu_layers=override_layers;
     mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> m(llama_model_load_from_file(path,mp),llama_model_free);
     require(bool(m),"whole model load");return m;
@@ -108,10 +115,13 @@ static std::unique_ptr<llama_model,decltype(&llama_model_free)> open_model(const
 static void capture(const char* model,const fs::path& list,const fs::path& dir){
     Capture p(specs(list));auto m=open_model(model);
     auto* vocab=llama_model_get_vocab(m.get());
+    unsigned prompt_index=0;
+    const bool balanced=std::getenv("ROOTS_RCT_BALANCED_CAPTURE")&&std::string_view(std::getenv("ROOTS_RCT_BALANCED_CAPTURE"))=="1";
     for(const char* prompt:{"Explain how a database index improves a lookup query. Give a short example.",
         "Translate this sentence to Japanese: The morning light falls over the quiet river.",
         "Write a C++ function that computes the sum of an integer vector.",
         "Explain the difference between weather and climate in simple language."}){
+        ++prompt_index;if(balanced)p.sample_limit=std::min(64u,prompt_index*16);
         auto cp=llama_context_default_params();cp.n_ctx=512;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
         cp.cb_eval=Capture::cb;cp.cb_eval_user_data=&p;
         std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(m.get(),cp),llama_free);
@@ -172,6 +182,12 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
     std::ifstream f(model,std::ios::binary);require(bool(f),"whole source file");
     ra::MatrixProgram p{s.rows,s.cols,s.ops,{}};
     unsigned feedback_tiles=0;double proxy=0;std::uint64_t weights=0;
+    std::array<unsigned,65> rates{};
+    double target=0;
+    if(const char* env=std::getenv("ROOTS_RCT_ADAPTIVE_ERROR")){
+        std::size_t used=0;target=std::stod(env,&used);
+        require(used==std::strlen(env)&&std::isfinite(target)&&target>=.01&&target<=1,"RCT adaptive error target");
+    }
     // Canonical row-major tile order. Keep only one source tile in memory.
     for(unsigned r=0;r<s.rows;r+=2048)for(unsigned c=0;c<s.cols;c+=4096){
         unsigned rows=std::min(2048u,s.rows-r),cols=std::min(4096u,s.cols-c);
@@ -183,9 +199,24 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
             for(float v:samples.back())energy+=double(v)*v;
         }
         hessian.clear();
-        if(samples.size()>=16&&energy>0)calibrate(samples,cols);
-        auto variants=compress(w,{rows,cols,5,0},2);require(variants.size()==1,"whole preferred quota");
-        auto q=std::move(variants.front());
+        if(samples.size()>=16&&energy>0){
+            if(target>0){std::vector<std::vector<float>> calibration(samples.begin(),samples.begin()+samples.size()*3/4);calibrate(calibration,cols);}
+            else calibrate(samples,cols);
+        }
+        auto variants=compress(w,{rows,cols,5,0},target>0&&samples.size()>=16&&energy>0?-2:2);
+        require(!variants.empty(),"whole preferred quota");
+        std::size_t chosen=0;
+        if(variants.size()>1){
+            std::vector<std::vector<float>> validation(samples.begin()+samples.size()*3/4,samples.end());
+            double best=std::numeric_limits<double>::infinity();
+            for(std::size_t k=0;k<variants.size();++k){
+                const auto& candidate=variants[k];
+                double score=calibrated_error(candidate,w,validation);
+                if(score<best){best=score;chosen=k;}
+                if(score<=target){chosen=k;break;}
+            }
+        }
+        auto q=std::move(variants[chosen]);
         if(samples.size()>=16&&energy>0){
             auto split=samples.size()*3/4, n=std::min<std::size_t>(32,split);
             for(std::size_t j=0;j<n;++j)train.push_back(samples[j*split/n]);
@@ -201,6 +232,7 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
                 proxy+=before*double(w.size());
             }
         }
+        ++rates[q.s.corrections];
         auto o=ra::bind(q.s,q.dict,q.residual,q.scales,q.codes,q.extra);
         // Per-tile parity on one real (or deterministic lookup-only) input.
         std::vector<float> x(cols,.125f);if(!samples.empty())x=samples.front();
@@ -213,7 +245,9 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
     auto bytes=ra::save_matrix(p,out);
     std::cout<<"rct_whole_matrix_encoded=yes id="<<s.id<<" tensor="<<s.name<<" weights="<<weights<<" stored_bytes="<<bytes
         <<" bpw="<<8.0*bytes/weights<<" tiles="<<p.tiles.size()<<" feedback_tiles="<<feedback_tiles
-        <<" calibration_proxy="<<proxy/weights<<" ops="<<s.ops<<std::endl;
+        <<" calibration_proxy="<<proxy/weights<<" ops="<<s.ops
+        <<" adaptive_error_target="<<target<<" quota2_tiles="<<rates[2]<<" quota8_tiles="<<rates[8]
+        <<" quota16_tiles="<<rates[16]<<" quota64_tiles="<<rates[64]<<std::endl;
 }
 static void import_first(const std::vector<Spec>& list,const fs::path& archive,const fs::path& out){
     auto p=ra::load_ffn(archive);
@@ -317,17 +351,18 @@ struct Whole{
     }
 };
 struct Trial {std::vector<Step> steps;double prefill=0,decode=0;};
-static Trial trial(llama_model* model,const char* prompt,Whole* native,const Trial* teacher){
+static Trial trial(llama_model* model,const char* prompt,Whole* native,const Trial* teacher,unsigned steps=12){
+    require(steps>=2&&steps<=12,"quality trial step count");
     auto ctx=context(model,nullptr);auto* v=llama_model_get_vocab(model);auto x=tokens(v,prompt);
     require(x.size()<=128,"whole trial prompt");unsigned nv=llama_vocab_n_tokens(v);require(nv&&nv<1000000,"whole vocab");
     auto go=[&](std::vector<Token>& a){if(native)native->decode(ctx.get(),a);else decode_checked(ctx.get(),a,nullptr);};
     Trial r;auto start=Clock::now();go(x);r.prefill=ms(start);
-    for(unsigned j=0;j<12;++j){
+    for(unsigned j=0;j<steps;++j){
         auto* l=llama_get_logits_ith(ctx.get(),-1);require(l,"whole trial logits");
         std::vector<float> logits(l,l+nv);(void)lse(logits);
         Token t=teacher?teacher->steps.at(j).next:Token(top(logits));
         r.steps.push_back({std::move(logits),t});
-        if(j<11){x={t};start=Clock::now();go(x);r.decode+=ms(start);}
+        if(j+1<steps){x={t};start=Clock::now();go(x);r.decode+=ms(start);}
     }
     return r;
 }
@@ -348,19 +383,27 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
         "Explain what a transaction rollback does.","How does a refrigerator remove heat?",
         "Give three ways a gardener can conserve water.","Write a short description of a mountain at sunrise."};
     const char* warm="Describe the parts of a small sailboat.";
+    const char* policy=std::getenv("ROOTS_RCT_QUALIFICATION");
+    const bool quick=policy&&std::string_view(policy)=="quick";
+    const unsigned prompt_count=quick?2:8,steps=quick?8:12;
+    int candidate_layers=0;
+    if(const char* value=std::getenv("ROOTS_RCT_CANDIDATE_GPU_LAYERS")){
+        std::size_t used=0;candidate_layers=std::stoi(value,&used);
+        require(used==std::strlen(value)&&candidate_layers>=2&&candidate_layers<=256,"RCT candidate placement");
+    }
     std::vector<Trial> teacher;double stock_prefill=0,stock_decode=0;
     auto stock_before=free_gpu();auto stock=open_model(model);auto stock_after=free_gpu();
     auto model_bytes=llama_model_size(stock.get()),params=llama_model_n_params(stock.get());
     (void)trial(stock.get(),warm,nullptr,nullptr);
-    for(auto prompt:prompts){
-        auto t=trial(stock.get(),prompt,nullptr,nullptr);stock_prefill+=t.prefill;stock_decode+=t.decode;teacher.push_back(std::move(t));
+    for(unsigned i=0;i<prompt_count;++i){
+        auto t=trial(stock.get(),prompts[i],nullptr,nullptr,steps);stock_prefill+=t.prefill;stock_decode+=t.decode;teacher.push_back(std::move(t));
     }
     stock.reset();
     auto candidate_before=free_gpu();
     std::unique_ptr<llama_model,decltype(&llama_model_free)> candidate(nullptr,llama_model_free);
     {auto prev=roots_rct_omit_set(&state);
         struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
-        candidate=open_model(model);}
+        candidate=open_model(model,candidate_layers);}
     auto candidate_after=free_gpu();
     require(state.allocations==list.size()&&state.skipped==list.size()&&state.omitted_bytes==omitted&&state.skipped_bytes==omitted,
         "whole omitted loader coverage");
@@ -368,7 +411,9 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
     {auto ctx=context(candidate.get(),nullptr);auto x=tokens(llama_model_get_vocab(candidate.get()),"Test.");
         auto status=llama_decode(ctx.get(),llama_batch_get_one(x.data(),int(x.size())));llama_synchronize(ctx.get());
         require(status!=0,"whole omission must fail closed without hook");}
-    Whole native(list,dir);auto ready=free_gpu();
+    std::shared_ptr<ra::BatchWorkspace> quality_workspace;
+    auto holder=[&]{ra::BatchBuildScope scope(quality_workspace);return std::make_unique<Whole>(list,dir);}();
+    auto& native=*holder;auto ready=free_gpu();
     auto warm_run=trial(candidate.get(),warm,&native,nullptr);
     (void)warm_run;
     for(auto& e:native.entries)require(e.seen==e.s.ops,"whole native audit coverage");
@@ -376,8 +421,8 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
     std::uint64_t replay0=0,d2d0=0,packed_gpu=0,scratch=0;
     for(auto& e:native.entries){auto m=e.gpu->metrics();replay0+=m.graph_replays;d2d0+=m.d2d_bytes;packed_gpu+=m.weight_bytes;scratch+=m.scratch_bytes;}
     unsigned count=0,correct=0;double kl=0,nll=0,prefill=0,decode=0;
-    for(unsigned i=0;i<8;++i){
-        auto t=trial(candidate.get(),prompts[i],&native,&teacher[i]);prefill+=t.prefill;decode+=t.decode;
+    for(unsigned i=0;i<prompt_count;++i){
+        auto t=trial(candidate.get(),prompts[i],&native,&teacher[i],steps);prefill+=t.prefill;decode+=t.decode;
         for(unsigned j=0;j<t.steps.size();++j){
             const auto& a=teacher[i].steps[j].logits;const auto& b=t.steps[j].logits;
             double za=lse(a),zb=lse(b);auto token=unsigned(teacher[i].steps[j].next);
@@ -387,7 +432,7 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
     }
     std::uint64_t replays=0,d2d=0;
     for(auto& e:native.entries){auto m=e.gpu->metrics();replays+=m.graph_replays;d2d+=m.d2d_bytes;}
-    require(count==96&&native.requests>start_requests&&std::isfinite(kl)&&std::isfinite(nll),"whole measured decoder");
+    require(count==prompt_count*steps&&native.requests>start_requests&&std::isfinite(kl)&&std::isfinite(nll),"whole measured decoder");
     auto agreement=double(correct)/count,mean_kl=kl/count,delta=nll/count;
     bool qualified=agreement>=.72&&mean_kl<=.40&&delta<=.55;
     auto signed_delta=[](std::size_t a,std::size_t b){return std::int64_t(a)-std::int64_t(b);};
@@ -402,13 +447,13 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
         <<" stock_load_vram_delta="<<signed_delta(stock_before,stock_after)
         <<" omitted_model_vram_delta="<<signed_delta(candidate_before,candidate_after)
         <<" combined_model_vram_delta="<<signed_delta(candidate_before,ready)
-        <<" no_hook_rejection=yes teacher_tokens="<<count<<" top1_agreement="<<agreement<<" mean_kl="<<mean_kl
+        <<" no_hook_rejection=yes quality_policy="<<(quick?"quick":"full")<<" projection_audit=full teacher_tokens="<<count<<" top1_agreement="<<agreement<<" mean_kl="<<mean_kl
         <<" teacher_nll_delta="<<delta<<" quality_qualified="<<(qualified?"yes":"no")
         <<" native_matmuls="<<native.matmuls-start_matmuls<<" native_lookups="<<native.lookups-start_lookups
         <<" graph_replays="<<replays-replay0<<" d2d_bytes="<<d2d-d2d0<<" audit_host_bytes="<<native.audit_bytes
         <<" measured_native_host_activation_bytes=0 max_audit_relative_error="<<native.max_rel
         <<" stock_prefill_ms="<<stock_prefill<<" compressed_prefill_ms="<<prefill
-        <<" stock_decode_tps="<<88000/stock_decode<<" compressed_decode_tps="<<88000/decode<<std::endl;
+        <<" stock_decode_tps="<<1000.0*prompt_count*(steps-1)/stock_decode<<" compressed_decode_tps="<<1000.0*prompt_count*(steps-1)/decode<<std::endl;
     // Free-running decoder smoke test, not a claim that its generated text is useful.
     auto generated=trial(candidate.get(),"Explain what a tree needs to grow.",&native,nullptr);
     require(generated.steps.size()==12,"whole free running smoke");

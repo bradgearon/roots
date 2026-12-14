@@ -1,5 +1,7 @@
 #pragma once
 #include "ffn-executable.h"
+#include <map>
+#include <tuple>
 #include "../rax-reference/generic-operation-memo.h"
 namespace roots::rct::assembly {
 struct MatrixTile{unsigned row=0,col=0;Object object;};
@@ -17,7 +19,7 @@ inline std::size_t validate_matrix(const MatrixProgram& p){
         const auto& t=p.tiles[i++];auto s=t.object.shape;
         ffn_require(t.row==r&&t.col==c&&s.rows==std::min(2048u,p.rows-r)&&s.cols==std::min(4096u,p.cols-c),"RWM1 tile coverage");
         validate_ffn_object(t.object);
-        ffn_require(s.bits==5&&(s.corrections==2||s.corrections==64),"RWM1 preferred rate");
+        ffn_require(s.bits==5&&(s.corrections==2||s.corrections==8||s.corrections==16||s.corrections==64),"RWM1 preferred rate");
         ffn_require(t.object.bytes()<=ffn_wire::max_file-bytes,"RWM1 byte budget");bytes+=t.object.bytes();
     }
     ffn_require(i==p.tiles.size(),"RWM1 excess tile");return bytes;
@@ -85,10 +87,35 @@ inline std::vector<double> matrix_row(const MatrixProgram& p,unsigned row){
     }
     return y;
 }
+// Compile exact activation-preparation reuse. This is an execution plan,
+// not a new numerical approximation. Only the same input slice, base
+// dictionary and residual dictionary may share a LUT.
+struct MatrixLutLayout {
+    std::vector<unsigned> offsets;
+    std::vector<unsigned char> prepare;
+    std::size_t words=0,unique_tables=0,unshared_words=0;
+};
+inline MatrixLutLayout compile_matrix_lut(const MatrixProgram& p){
+    using Key=std::tuple<unsigned,unsigned,std::vector<I8>,std::vector<I8>>;
+    std::map<Key,unsigned> seen;
+    MatrixLutLayout result;
+    for(const auto& tile:p.tiles){
+        const auto& o=tile.object;
+        ffn_require(o.shape.bits==5&&o.shape.groups()&&o.dict.size()==128&&o.residual.size()==64,"RWM1 LUT dictionary geometry");
+        const auto words=std::size_t(o.shape.groups())*48;
+        ffn_require(result.words<=UINT32_MAX&&words<=UINT32_MAX-result.words,"RWM1 LUT address extent");
+        Key key{tile.col,o.shape.groups(),o.dict,o.residual};
+        const auto [it,inserted]=seen.emplace(std::move(key),unsigned(result.words));
+        result.offsets.push_back(it->second);result.prepare.push_back(inserted?1:0);
+        result.unshared_words+=words;
+        if(inserted){result.words+=words;++result.unique_tables;}
+    }
+    return result;
+}
 class ResidentMatrix {
     struct Impl;std::unique_ptr<Impl> p_;
 public:
-    struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0;};
+    struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0,lut_tables=0,lut_shared_tables=0,lut_saved_bytes=0;};
     explicit ResidentMatrix(const MatrixProgram& p,std::size_t budget);
     ~ResidentMatrix();
     ResidentMatrix(const ResidentMatrix&)=delete;ResidentMatrix& operator=(const ResidentMatrix&)=delete;

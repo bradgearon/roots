@@ -848,7 +848,7 @@ struct MatrixFastTile{
     PageView codes,extra,scales;
     const I8* dict;const I8* residual;
     unsigned col,groups,blocks,corrections,extra_bytes,lut_offset;
-    bool wide;
+    bool wide,prepare;
 };
 template<unsigned B>
 __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,unsigned g){
@@ -863,6 +863,7 @@ __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,u
 __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table,unsigned cols,std::size_t table_stride){
     x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
     const auto t=plan[blockIdx.y];
+    if(!t.prepare)return;
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
     unsigned g=i/48,j=i%48;
@@ -912,6 +913,7 @@ __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
 __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
     const auto t=plan[blockIdx.y];
+    if(!t.prepare)return;
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
     unsigned g=i/48,j=i%48;
@@ -970,8 +972,8 @@ static MatrixMode rwm_mode(){
 // One arena belongs to a single Whole. Its capacity is grown only
 // during construction (before runtime submission), then frozen. Matrix
 // objects keep strong references, never cache a reallocatable raw pointer.
-// A private one-token table remains resident in every matrix so ordinary
-// decode requires neither an arena lock nor an extra event.
+// Share both single-token and batch LUT capacity; each submission owns
+// a stream-ordered lease. No matrix-private LUT when the arena is active.
 struct BatchWorkspace {
     float* data=nullptr;
     std::size_t words=0;
@@ -994,8 +996,8 @@ struct BatchWorkspace {
         if(!retired)ck(cudaEventCreateWithFlags(&retired,cudaEventDisableTiming));
         if(requested<=words)return;
         ffn_require(!recorded,"RWM1 shared arena resize after submit");
-        // No shared kernels are submitted in constructor warmup; only
-        // the private single-token table is used there.
+        // Construction warmup is synchronously retired before the next
+        // matrix can grow this arena.
         if(data){ck(cudaFree(data));data=nullptr;words=0;}
         ck(cudaMalloc(reinterpret_cast<void**>(&data),requested*sizeof(float)));words=requested;
     }
@@ -1048,11 +1050,15 @@ struct ResidentMatrix::Impl{
     Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev),mode(rwm_mode()){
         m.weight_bytes=validate_matrix(p);
         unsigned nl=0,nr=0,mr=0;
-        std::size_t fast_entries=0;
+        MatrixLutLayout lut_layout;
+        if(mode!=MatrixMode::legacy&&(ops&1))lut_layout=compile_matrix_lut(p);
+        const auto fast_entries=lut_layout.words;
+        m.lut_tables=lut_layout.unique_tables;m.lut_shared_tables=lut_layout.offsets.size()-lut_layout.unique_tables;
+        m.lut_saved_bytes=(lut_layout.unshared_words-lut_layout.words)*sizeof(float);
         column_tiles=(cols+4095)/4096;
         for(auto& t:p.tiles){
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
-            max_groups=std::max(max_groups,s.groups());fast_entries+=std::size_t(s.groups())*48;
+            max_groups=std::max(max_groups,s.groups());
         }
         if(mode==MatrixMode::fused_direct){
             const char* value=std::getenv("ROOTS_RCT_BATCH_TOKENS");
@@ -1066,7 +1072,7 @@ struct ResidentMatrix::Impl{
         // Fall back to fewer tokens rather than inflating large-model VRAM.
         table_stride=fast_entries;
         if(fast_entries)batch_tokens=unsigned(std::min<std::size_t>(batch_tokens,std::max<std::size_t>(1,(32ull*1024*1024)/(fast_entries*sizeof(float)))));
-        if(mode==MatrixMode::fused_direct&&(ops&1)&&batch_tokens>1)batch_workspace=construction_batch_workspace;
+        if(mode==MatrixMode::fused_direct&&(ops&1))batch_workspace=construction_batch_workspace;
         if(ops&1){
             m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols);
             if(mode==MatrixMode::legacy)m.scratch_bytes+=sizeof(float)*std::size_t(mr+nl+nr);
@@ -1075,7 +1081,7 @@ struct ResidentMatrix::Impl{
                 // Charge each private table and only the arena's growth
                 // to this matrix. The aggregate Whole budget sums exactly
                 // the final arena capacity plus private allocation bytes.
-                auto private_tokens=batch_workspace?1:batch_tokens;
+                auto private_tokens=batch_workspace?0:batch_tokens;
                 m.scratch_bytes+=fast_entries*private_tokens*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
                 if(batch_workspace)m.scratch_bytes+=batch_workspace->growth(fast_entries*batch_tokens);
             }
@@ -1094,17 +1100,15 @@ struct ResidentMatrix::Impl{
         input.alloc(cols);output.alloc(rows);
         if(mode==MatrixMode::legacy){tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);}
         else{
-            std::vector<MatrixFastTile> descriptors;descriptors.reserve(tiles.size());unsigned offset=0;
-            for(auto& t:tiles){
-                const auto& o=*t.w;auto sh=o.s;
+            std::vector<MatrixFastTile> descriptors;descriptors.reserve(tiles.size());
+            for(std::size_t i=0;i<tiles.size();++i){
+                const auto& t=tiles[i];const auto& o=*t.w;auto sh=o.s;
                 descriptors.push_back({o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,t.col,sh.groups(),sh.tiles(),
-                    sh.corrections,sh.extra_bytes(),offset,o.wide});
-                offset+=sh.groups()*48;
+                    sh.corrections,sh.extra_bytes(),lut_layout.offsets.at(i),o.wide,bool(lut_layout.prepare.at(i))});
             }
-            ffn_require(offset==fast_entries,"RWM1 fused LUT extent");
             fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);
-            fast_table.alloc(fast_entries*(batch_workspace?1:batch_tokens));
             if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
+            else fast_table.alloc(fast_entries*batch_tokens);
         }
         bool capturing=false;
         try{
@@ -1123,19 +1127,25 @@ struct ResidentMatrix::Impl{
         ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
         // Keep the v7 single-token CUDA code and launch geometry exact.
         // Batch only actual multi-token prefill; never change decode.
-        if(tokens==1){
-            dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
-            rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p,memo_hit);
-            rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles,memo_hit);
-            return;
-        }
         auto submit_batch=[&](float* table){
+            if(tokens==1){
+                dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
+                rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,table,memo_hit);
+                rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
+                return;
+            }
             dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
             rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,table,cols,table_stride);
             dim3 output_grid(rows,tokens);
             rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,table_stride);
         };
         if(batch_workspace){
+            // Construction is single-owner and each warmup synchronizes
+            // before another allocation can resize the unsealed arena.
+            if(!batch_workspace->sealed){
+                ffn_require(s==stream.p&&tokens==1,"RWM1 construction lease");
+                submit_batch(batch_workspace->data);ck(cudaGetLastError());return;
+            }
             // Keep both submissions and the lease event under a host lock.
             // CUDA ordering protects the table after the host lock releases.
             std::lock_guard<std::mutex> lock(batch_workspace->mutex);

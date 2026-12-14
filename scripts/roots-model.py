@@ -254,12 +254,13 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(size<=64*1024**3,"RCT package exceeds current runtime limit (64 GiB)")
     layer_ids=sorted({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
     require(layer_ids and layer_ids==list(range(len(layer_ids))),"unsupported model layer directory")
-    first_gpu=max(0,len(layer_ids)-(a.rct_layers-1))
+    first_gpu=0 if a.resident_compile else max(0,len(layer_ids)-(a.rct_layers-1))
     require(a.rct_layers>=2,"RCT requires at least one GPU repeating layer")
-    print(f"rct_tier_plan=yes gpu_layers={a.rct_layers} first_gpu_layer={first_gpu} ordinary_overflow=system_ram execution=cpu_gpu_split dynamic_dma_paging=no",flush=True)
+    print(f"rct_tier_plan=yes reference_gpu_layers={a.capture_layers} candidate_gpu_layers={a.rct_layers} first_encoded_layer={first_gpu} ordinary_overflow=system_ram",flush=True)
     require(meta.get("split.count",1)==1 and not any(v for k,v in meta.items() if k.endswith(".expert_count")),"RCT first version excludes split and MoE models")
     rows=candidates(directory,base,size,a.matrices,first_gpu,a.coverage)
-    require(rows,"no eligible Q6_K/Q8_0/F16/F32/BF16 FFN matrices in GPU suffix; retain ordinary GGUF")
+    require(rows,"no eligible dense projection matrices; retain ordinary GGUF")
+    print(f"rct_compile_coverage_plan=yes candidates={len(rows)} candidate_original_bytes={sum(r[5] for r in rows)} all_layers={a.resident_compile}",flush=True)
     package=entry/"package";package.mkdir();weights=package/"weights";weights.mkdir()
     work=entry/"calibration";work.mkdir()
     cand=work/"candidates.txt";write_selection(cand,rows)
@@ -297,11 +298,14 @@ def encode_rct(a,entry,source,info,engine,probe):
         progress("detail","reuse",f"Reused {len(records)} matrices without reencoding")
     else:
         stage(3,"Calibration","Run the original model and record real FFN activations")
-        run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log")
+        capture_env=dict(os.environ)
+        if a.resident_compile:capture_env["ROOTS_RCT_BALANCED_CAPTURE"]="1"
+        run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log",env=capture_env)
         selected=read_selected(work/"selected.txt",rows)
         selection=package/"selection.txt";write_selection(selection,selected)
         stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
         encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct")
+        if a.resident_compile:encoder_env["ROOTS_RCT_ADAPTIVE_ERROR"]=str(a.adaptive_error)
         for row in selected:
             progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
         def encode(row):
@@ -329,6 +333,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     # against the original model. Native package runs are checked separately.
     stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
+    if a.resident_compile:env.update(ROOTS_RCT_CANDIDATE_GPU_LAYERS="256",ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
     def qualify(label):
         progress("units",0,4 if a.qualification=="quick" else 16,"Loading original model","prompts")
         report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
@@ -339,8 +344,42 @@ def encode_rct(a,entry,source,info,engine,probe):
         ok=q[0].get("quality_qualified")=="yes" and all(math.isfinite(v) for v in values.values()) and \
             values["top1_agreement"]>=a.min_agreement and values["mean_kl"]<=a.max_kl and values["teacher_nll_delta"]<=a.max_nll
         values.update(teacher_tokens=expected,qualification=a.qualification,projection_audit=q[0]["projection_audit"])
+        if a.resident_compile:
+            values.update({k:int(q[0][k]) for k in ("original_model_bytes","omitted_original_bytes","remaining_stock_logical_bytes","archive_bytes","packed_gpu_bytes","scratch_bytes","combined_logical_weight_bytes")})
+            values["execution_representation_bytes"]=values["remaining_stock_logical_bytes"]+values["packed_gpu_bytes"]+values["scratch_bytes"]
+            values["resident_target_bytes"]=a.resident_mib*MIB
+            ok=ok and values["execution_representation_bytes"]<=values["resident_target_bytes"]
         return ok,values
+    if a.resident_compile:
+        # Reject a package that cannot possibly fit before an expensive
+        # decoder test. Exact device allocations are checked after loading.
+        saving=sum(r[5] for r in selected)-sum(r[1] for r in records)
+        require(size-saving<=a.resident_mib*MIB,
+            f"encoded hybrid {size-saving} bytes exceeds resident target {a.resident_mib*MIB}; increase coverage or change precision")
     ok,quality=qualify("quality")
+    if not ok and a.resident_compile:
+        # Drop the least favorable measured calibration-risk/savings
+        # candidates first, never below the requested memory target.
+        # Calibration is a ranking proxy; decoder quality remains authoritative.
+        pairs=list(zip(selected,records))
+        def risk(pair):
+            row,rec=pair
+            encoded=fields((entry/f"encode-{row[0]}.log").read_text(encoding="utf-8",errors="replace"),"rct_whole_matrix_encoded=yes")
+            err=float(encoded[-1]["calibration_proxy"])
+            require(math.isfinite(err) and err>=0,"invalid matrix calibration proxy")
+            saved=row[5]-rec[1]
+            return (err*err*row[5]/max(1,saved),row[-1])
+        pairs.sort(key=risk)
+        initial=len(pairs)
+        for fraction in (.90,.80,.70):
+            keep=max(1,int(initial*fraction))
+            subset=pairs[:keep]
+            if size-sum(row[5]-rec[1] for row,rec in subset)>a.resident_mib*MIB:continue
+            selected=[row for row,_ in subset];records=[rec for _,rec in subset]
+            write_selection(selection,selected)
+            ok,quality=qualify(f"quality-resident-{keep}")
+            if ok:break
+        require(ok,"no resident-sized subset meets decoder quality and measured allocation targets")
     if not ok and len(selected)>1:
         # One bounded fallback: reduce the candidate coverage, reuse the
         # encoded archives, and repeat held-out decoder qualification.
@@ -456,8 +495,11 @@ def main_prepare(a):
         available=max(0,gpu["free"]-2560*MIB)
         layer_count=len({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
         require(layer_count>0 and available>0,"insufficient CUDA memory or unsupported layer directory")
-        a.rct_layers=a.layers or (256 if size<=available else max(2,min(layer_count,int(layer_count*available/size))))
-        os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
+        a.capture_layers=a.layers or (256 if size<=available else max(2,min(layer_count,int(layer_count*available/size))))
+        a.rct_layers=256 if a.resident_compile else a.capture_layers
+        if a.resident_compile:
+            require(a.resident_mib*MIB<=available,"resident target exceeds current VRAM after 2560 MiB headroom")
+        os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
     source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
     requested=preferred_map(source,a.map)
     if requested:progress("detail","storage","Reusing "+str(requested))
@@ -471,7 +513,8 @@ def main_prepare(a):
         prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,qualification=a.qualification,reuse_encoded=str(a.reuse_encoded.resolve()) if a.reuse_encoded else None,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
-        layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
+        layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None,
+        resident_compile=a.resident_compile,resident_mib=a.resident_mib,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps)
     # JSON round trip normalizes tuples for stable comparison.
     config=json.loads(json.dumps(config))
     key=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()[:32]
@@ -509,9 +552,11 @@ def main_prepare(a):
                 arithmetic="stock",compression="original quantization",layer_order="native runtime",quality="exact sampled token parity")
         else:
             package,quality=encode_rct(a,trial,source,info,engine,probe)
+            if a.resident_compile:os.environ["ROOTS_RCT_GPU_LAYERS"]="256"
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
-            reference=rct_trial(engine,package,[],trial,"mapped",a.prompt,a.context,bench_tokens,a.qualification)
+            common=["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
+            reference=rct_trial(engine,package,common,trial,"mapped",a.prompt,a.context,bench_tokens,a.qualification)
             rows=[dict(reference,package=str(package),tokens=a.tokens)]
             failures=[]
             # Reuse the ordinary map, or create one with configured array
@@ -556,11 +601,43 @@ def main_prepare(a):
                 failures.append(str(e));progress("detail","fallback",str(e))
             try_rax(engine,rows,failures,trial,a.prompt,a.context,bench_tokens,a.goal,a.rax,a.qualification,a.storage)
             best=select_route(storage_candidates(rows,a.storage),a.goal)
+            if a.resident_compile:
+                # Speed-test scores alone do not prove server performance.
+                # Qualify the exact saved nonstreaming route with workers,
+                # no KV/operation memo, and distinct held-out prompts.
+                candidates_resident=[r for r in storage_candidates(rows,a.storage) if "--cuda-streaming" not in r["args"] and not r.get("benchmark_only")]
+                candidates_resident.sort(key=lambda r:(-r["decode_tps"],r["startup_ms"]))
+                accepted=None
+                for candidate in candidates_resident:
+                    args=list(candidate["args"])
+                    for flag,value in (("--startup-route","mapped"),("--native-batch","16"),("--shared-batch-workspace","1"),("--workers-auto","1")):
+                        if flag not in args:args.extend([flag,value])
+                    # Store the settings actually measured, including the
+                    # same workers mode the HTTP server will use.
+                    log=trial/("cold-"+candidate["label"]+".log")
+                    try:
+                        report=run([engine,"--package",candidate["package"],*args,
+                            "--cold-qualify","--min-cold-tps",str(a.min_cold_tps),"--ctx",str(a.context),
+                            "--tokens",str(max(32,a.tokens))],log,env=dict(os.environ,ROOTS_RCT_QUALIFICATION=a.qualification))
+                        q=fields(report,"rct_cold_qualification=yes")
+                        require(len(q)==1 and q[0]["passed"]=="yes" and q[0]["memo"]=="no" and
+                            q[0]["kv_reused"]=="0" and q[0]["workers"]=="yes" and int(q[0]["prompts"])==3 and
+                            float(q[0]["min_tps"])>=a.min_cold_tps,"cold resident qualification incomplete")
+                        candidate["args"]=args
+                        candidate["cold_qualification"]=q[0]
+                        accepted=candidate;break
+                    except (ValueError,OSError,subprocess.SubprocessError) as ex:
+                        failures.append(str(ex))
+                require(accepted is not None,"no resident execution route meets uncached throughput target; see cold-* logs in "+str(trial))
+                best=accepted
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
                 placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),arithmetic="RCT hybrid",
                 compression="RWM1 approximate selected projections; raw remaining quantized weights",
                 layer_order="dependency-gated CUDA graph" if best["label"]=="streaming" else "native runtime",quality=quality)
+        if a.resident_compile:
+            result["placement"]=dict(device="CUDA0",requested_gpu_layers=256,overflow="elastic workers",dynamic_dma_paging=True)
+            result["cold_qualification"]=best["cold_qualification"]
         stage(10,"Publish","Verify source identity again and atomically publish the qualified execution plan")
         require(tracked_hash(source,"Final source SHA-256")==source_id,"source changed during qualification")
         atomic_json(plan,result)
@@ -898,18 +975,22 @@ def main():
     q.add_argument("--device",help="Physical GPU UUID; default greatest available VRAM")
     q.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
     q.add_argument("--format",choices=("auto","gguf","rct"))
-    q.add_argument("--goal",choices=("startup","decode","total"),default="total")
+    q.add_argument("--goal",choices=("startup","decode","total"))
     q.add_argument("--context",type=int,default=1024);q.add_argument("--tokens",type=int,default=32)
     q.add_argument("--prompt",default=PROMPT);q.add_argument("--layers",type=int,help="GPU layers including output; default automatic")
-    q.add_argument("--matrices",type=lambda v:217 if v=="all" else int(v),default=20)
-    q.add_argument("--coverage",choices=("ffn","projections"),default="ffn")
-    q.add_argument("--encoder",choices=("cpu","cuda"),default="cpu",help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
+    q.add_argument("--matrices",type=lambda v:2048 if v=="all" else int(v))
+    q.add_argument("--resident-compile",action="store_true",help="Compile all eligible layers; require quality, resident size and cold worker throughput")
+    q.add_argument("--resident-mib",type=int,default=9216)
+    q.add_argument("--adaptive-error",type=float,default=.16)
+    q.add_argument("--min-cold-tps",type=int,default=25)
+    q.add_argument("--coverage",choices=("ffn","projections"))
+    q.add_argument("--encoder",choices=("cpu","cuda"),help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
     q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
     q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
     q.add_argument("--storage",choices=("auto","array","mapped"),default="auto",help="Prefer qualified existing RootsMap, require array, or use mapped storage")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
-    q.add_argument("--qualification",choices=("quick","full"),default="quick",help="16-token sampled validation or 96-token full diagnostic suite")
+    q.add_argument("--qualification",choices=("quick","full"),help="16-token sampled validation or 96-token full diagnostic suite")
     q.add_argument("--reuse-encoded",type=Path,help="Reuse completed archives from an explicitly chosen local attempt; revalidate quality")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
@@ -951,13 +1032,25 @@ def main():
     if a.action in ("treemap","rootsmap"):return treemap(a)
     require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
     a.model=a.model or a.model_pos
+    if a.resident_compile:
+        require(a.format in (None,"rct"),"resident compilation requires RCT format")
+        a.format="rct"
+        require(not a.reuse_encoded,"resident compilation requires adaptive reencoding")
+        require(a.qualification in (None,"full"),"resident compilation requires full decoder quality qualification")
+        require(a.layers is None,"resident compiler chooses reference and candidate placement separately")
+        require(256<=a.resident_mib<=65536 and 0.01<=a.adaptive_error<=1 and 1<=a.min_cold_tps<=1000,"resident compilation policy")
+    a.goal=a.goal or ("decode" if a.resident_compile else "total")
+    a.matrices=a.matrices or (2048 if a.resident_compile else 20)
+    a.coverage=a.coverage or ("projections" if a.resident_compile else "ffn")
+    a.encoder=a.encoder or ("cuda" if a.resident_compile else "cpu")
+    a.qualification=a.qualification or ("full" if a.resident_compile else "quick")
     a.tile_verify=a.tile_verify or ("gpu" if a.encoder=="cuda" else "full")
     require(0<=a.cpu_share<=50,"CPU share must be 0..50")
     if a.action=="compile":
         require(a.format in (None,"rct"),"compile requires RCT format")
         a.format="rct"
     else:a.format=a.format or "auto"
-    require(512<=a.context<=8192 and 16<=a.tokens<=1024 and 1<=a.matrices<=217 and 1<=a.workers<=6
+    require(512<=a.context<=8192 and 16<=a.tokens<=1024 and 1<=a.matrices<=2048 and 1<=a.workers<=6
         and (a.layers is None or 1<=a.layers<=256) and .72<=a.min_agreement<=1 and 0<=a.max_kl<=.40
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
