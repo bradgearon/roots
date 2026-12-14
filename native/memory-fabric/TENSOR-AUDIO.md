@@ -156,26 +156,26 @@ server is needed.
 
 ## Standard Qwen server with selectable inference backend (Windows)
 
-Use the Qwen project's existing \`tts-server.exe\`, not a Roots-owned HTTP
+Use the Qwen project's existing `tts-server.exe`, not a Roots-owned HTTP
 listener. The Windows integration is in
 [bradgearon/qwentts.cpp feature/roots-native-backend](https://github.com/bradgearon/qwentts.cpp/tree/feature/roots-native-backend),
-initial integration commit \`578fa1c7ae41e3780af2e1040d66564ca9eb1125\`.
+initial integration commit `578fa1c7ae41e3780af2e1040d66564ca9eb1125`.
 It is based on the newer upstream server interface with language and subtalker
-sampling fields, not the older immutable Six Stars \`pinned-a8a7716\` tag.
+sampling fields, not the older immutable Six Stars `pinned-a8a7716` tag.
 Use a separate checkout/build; do not replace the existing installed engine
 until qualification succeeds.
 
-- \`tts-server --backend ggml ...\` (or omit the selector) runs normal GGML inference.
-- \`tts-server --backend roots ... -- <controller arguments>\` selects the
+- `tts-server --backend ggml ...` (or omit the selector) runs normal GGML inference.
+- `tts-server --backend roots ... -- <controller arguments>` selects the
   compiled Roots inference workers before any standard model context is
   created. The Qwen server owns HTTP routes, parsing and audio framing;
   RQA1 is a private worker channel, not an HTTP proxy.
 - Roots mode binds only to 127.0.0.1, rejects Origin headers and unrecognized
   Host/model values, and exposes only its preconfigured private voice.
   Dynamic voice registration is unsupported in that mode.
-- The legacy \`roots-rct-audio-server\` remains a comparison harness only.
+- The legacy `roots-rct-audio-server` remains a comparison harness only.
 
-Build the fork's normal \`tts-server\` target, then from the Roots repo:
+Build the fork's normal `tts-server` target, then from the Roots repo:
 
 ~~~powershell
 $env:ROOTS_AUDIO_GROUP_Q8 = "1"
