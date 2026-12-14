@@ -601,6 +601,9 @@ def main():
     p.add_argument("--recalibrate-dac",action="store_true",help="benchmark both DAC routes without using saved calibration")
     p.add_argument("--serial-startup",action="store_true",help="disable overlapping model loading for comparison")
     p.add_argument("--native-predictor",action="store_true",help="one native top-k predictor request per frame; alternate deterministic sampling order")
+    p.add_argument("--map-read-mib",type=int,choices=range(8,129),default=None,metavar="N")
+    p.add_argument("--map-queue-depth",type=int,choices=range(1,33),default=None,metavar="N")
+    p.add_argument("--map-io-chunk-kib",type=int,choices=range(4,65537,4),default=None,metavar="N")
     p.add_argument("--storage-threads",type=int,choices=range(1,9),default=None,help="parallel checkpoint read and DMA workers")
     p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
@@ -610,6 +613,8 @@ def main():
     start=time.perf_counter()
     fingerprints=audio_identity.Fingerprints(a.work/"fingerprints",strict=a.strict_cache)
     if a.storage_threads is not None: os.environ["ROOTS_AUDIO_STORAGE_THREADS"]=str(a.storage_threads)
+    for option,key in ((a.map_read_mib,"ROOTS_AUDIO_MAP_READ_MIB"),(a.map_queue_depth,"ROOTS_AUDIO_MAP_QUEUE_DEPTH"),(a.map_io_chunk_kib,"ROOTS_AUDIO_MAP_IO_CHUNK_KIB")):
+        if option is not None: os.environ[key]=str(option)
     if a.stripe_dir:
         stripe_start=time.perf_counter()
         spec=importlib.util.spec_from_file_location("audio_storage",ROOT/"tests/prepare-audio-storage.py")
