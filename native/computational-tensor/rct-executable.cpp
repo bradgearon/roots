@@ -122,6 +122,7 @@ struct StartupOptions {
     std::string route="auto";
     fs::path map;
     unsigned window_mib=192,lookahead_mib=768,verify_workers=0; // 0 = profile/default, never passed to a worker
+    int audit_workers=-1; // -1 = profile/default, 0 = original synchronous audit
     unsigned map_depth=8,map_chunk_kib=8192;
     unsigned upload_depth=8,upload_chunk_mib=16;
     bool parallel=true,workers=true,pipeline=true;
@@ -130,6 +131,7 @@ struct StartupOptions {
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
         require(verify_workers>=1&&verify_workers<=8,"startup verification workers");
+        require(audit_workers>=0&&audit_workers<=8,"startup audit workers");
         require(map_depth>=1&&map_depth<=32&&map_chunk_kib>=4&&map_chunk_kib<=65536&&map_chunk_kib%4==0&&
             std::uint64_t(map_depth)*map_chunk_kib<=256*1024,"RootsMap completion queue budget");
         require(map_depth==1||(parallel&&workers),"RootsMap queue requires persistent parallel workers");
@@ -142,28 +144,32 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;return o;}
+    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
             std::ifstream f(dir/"startup.profile");
             if(f){
                 std::string magic,path;
-                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6")&&
+                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"||magic=="RSP7")&&
                     (o.route=="mapped"||o.route=="prefetch"||o.route=="rootsmap"),"startup profile");
-                if(magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"){
+                if(magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"||magic=="RSP7"){
                     int direct=0,overlap=0;
                     require(bool(f>>direct>>overlap)&&(direct==0||direct==1)&&(overlap==0||overlap==1),"startup profile flags");
                     if(o.direct<0)o.direct=direct;
                     if(o.overlap_native<0)o.overlap_native=overlap;
                 }
-                if(magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"){
-                    int slots=0;require(bool(f>>slots)&&slots>=0&&slots<=((magic=="RSP5"||magic=="RSP6")?4:magic=="RSP4"?3:1),"startup slot profile");
+                if(magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"||magic=="RSP7"){
+                    int slots=0;require(bool(f>>slots)&&slots>=0&&slots<=((magic=="RSP5"||magic=="RSP6"||magic=="RSP7")?4:magic=="RSP4"?3:1),"startup slot profile");
                     if(o.overlap_slots<0)o.overlap_slots=o.direct==1&&o.pipeline?slots:0;
                 }
-                if(magic=="RSP6"){
+                if(magic=="RSP6"||magic=="RSP7"){
                     unsigned workers=0;require(bool(f>>workers)&&workers>=1&&workers<=8,"startup verification profile");
                     if(!o.verify_workers)o.verify_workers=workers;
+                }
+                if(magic=="RSP7"){
+                    int workers=-1;require(bool(f>>workers)&&workers>=0&&workers<=8,"startup audit profile");
+                    if(o.audit_workers<0)o.audit_workers=workers;
                 }
                 require(!(f>>magic),"startup profile trailing data");
                 o.map=fs::u8path(path);
@@ -175,6 +181,7 @@ static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool 
     if(o.overlap_native<0)o.overlap_native=0;
     if(o.overlap_slots<0)o.overlap_slots=0;
     if(!o.verify_workers)o.verify_workers=4;
+    if(o.audit_workers<0)o.audit_workers=0;
     o.validate();return o;
 }
 
@@ -860,6 +867,7 @@ static Options options(int argc,char** argv){
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
         else if(a=="--verify-workers")o.startup.verify_workers=number(val(),1,8);
+        else if(a=="--audit-workers")o.startup.audit_workers=int(number(val(),0,8));
         else if(a=="--map-parallel")o.startup.parallel=number(val(),0,1)!=0;
         else if(a=="--map-workers")o.startup.workers=number(val(),0,1)!=0;
         else if(a=="--map-pipeline")o.startup.pipeline=number(val(),0,1)!=0;
@@ -889,7 +897,7 @@ static void help(){
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
         <<"Startup: --startup-route auto|mapped|prefetch|rootsmap --map FILE --map-read-mib N --lookahead-mib N\n"
         <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
-        <<"         --verify-workers N --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
+        <<"         --verify-workers N --audit-workers 0..8 --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
         <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
@@ -935,6 +943,7 @@ struct Generator{
             native_work=std::async(std::launch::async,[this]{
                 auto prepared=p.prepared_archives.get();auto t=Clock::now();
                 auto native=std::make_unique<Whole>(p.list,p.weights,&prepared);
+                native->configure_audit(unsigned(p.startup.audit_workers));
                 return PreparedNative{std::move(native),t,Clock::now()};
             });
         }
@@ -965,6 +974,7 @@ struct Generator{
             auto prepared=p.prepared_archives.get();native=std::make_unique<Whole>(p.list,p.weights,&prepared);
             std::cerr<<"rct_startup_archive_prepare=yes matrices="<<p.list.size()<<" complete_integrity=yes\n";
         }else native=std::make_unique<Whole>(p.list,p.weights);
+        if(p.startup.audit_workers&&!native->parallel_audit)native->configure_audit(unsigned(p.startup.audit_workers));
         auto after=free_gpu();
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
         logical_bytes=base_bytes-p.omitted+p.archive_bytes;
@@ -983,6 +993,7 @@ struct Generator{
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
+        const auto request_start=context_start;
         const bool reused=opt.speed&&resident_ctx&&resident_context_size==opt.ctx;
         std::unique_ptr<llama_context,decltype(&llama_free)> local_ctx(nullptr,llama_free);
         llama_context* ctx=nullptr;
@@ -1016,7 +1027,11 @@ struct Generator{
             if(native->audit){
                 for(auto& e:native->entries)require(e.seen==e.s.ops,"generation native audit coverage");
                 native->audit=false;
-                std::cerr<<"rct_exec_native_audit=yes relative_l2="<<native->max_rel<<" audit_host_bytes="<<native->audit_bytes<<"\n";
+                std::cerr<<"rct_exec_native_audit=yes relative_l2="<<native->max_rel<<" audit_host_bytes="<<native->audit_bytes
+                    <<" audit_workers="<<p.startup.audit_workers;
+                if(native->parallel_audit)std::cerr<<" captured="<<native->parallel_audit->captured()<<" retired="<<native->parallel_audit->retired()
+                    <<" cpu_ms_sum="<<native->parallel_audit->cpu_ms()<<" final_join_ms="<<native->parallel_audit->join_ms();
+                std::cerr<<"\n";
             }
         };
         auto start=Clock::now();
@@ -1024,7 +1039,7 @@ struct Generator{
             auto n=std::min<std::size_t>(128,input.size()-i);
             std::vector<Token> batch(input.begin()+i,input.begin()+i+n);decode(batch);
         }
-        double prefill=ms(start),decode_ms=0;
+        double prefill=ms(start),decode_ms=0,ttft_ms=0;
         const auto generation_start=Clock::now();
         unsigned generated=0,decoded=0;
         bool eog=false;
@@ -1039,7 +1054,7 @@ struct Generator{
             std::vector<char> b(256);int n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);
             if(n<0){require(n>=-65536,"token piece extent");b.resize(-n);n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);}
             require(n>=0&&std::size_t(n)<=b.size(),"token piece conversion");
-            if(n){std::cout.write(b.data(),n);std::cout.flush();text_bytes+=n;last_text.append(b.data(),n);}
+            if(n){if(!text_bytes)ttft_ms=ms(request_start);std::cout.write(b.data(),n);std::cout.flush();text_bytes+=n;last_text.append(b.data(),n);}
             ++generated;
             if(j+1<opt.limit){std::vector<Token> one{id};start=Clock::now();decode(one);decode_ms+=ms(start);++decoded;}
         }
@@ -1050,7 +1065,7 @@ struct Generator{
         last_wall_tps=wall>0?generated*1000/wall:0;last_decoded=decoded;last_eog=eog;
         std::cerr<<"rct_exec_generation=yes prompt_tokens="<<input.size()<<" generated_tokens="<<generated
             <<" text_bytes="<<text_bytes<<" eog="<<(eog?"yes":"no")<<" prefill_ms="<<prefill
-            <<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
+            <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
             <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0"
             <<" token_sha256="<<hash_span(reinterpret_cast<const unsigned char*>(last_tokens.data()),last_tokens.size()*sizeof(Token))<<"\n";
         if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
@@ -1106,7 +1121,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-progressive-tuned-v6\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-parallel-audit-v7\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)

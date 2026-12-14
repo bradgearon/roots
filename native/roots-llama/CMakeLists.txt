@@ -118,6 +118,56 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
     message(FATAL_ERROR "RCT prepared program load anchor changed")
   endif()
   string(REPLACE "${rct_whole_read}" "${rct_whole_read_new}" rct_whole_text "${rct_whole_text}")
+
+  # Optional runtime-only audit adapter. Other probe and encoder paths
+  # retain the exact existing serial reference behavior by default.
+  set(rct_audit_header [=[#include "runtime-audit.h"
+struct Whole{]=])
+  string(REPLACE "struct Whole{" "${rct_audit_header}" rct_whole_text "${rct_whole_text}")
+  set(old [=[    roots_live_graph_hook hook;
+    explicit Whole(]=])
+  set(new [=[    roots_live_graph_hook hook;
+    std::unique_ptr<roots::rct::runtime_audit::Batch> parallel_audit;
+    void configure_audit(unsigned workers){
+        if(!workers)return;
+        require(!parallel_audit&&requests==0,"audit already configured");
+        std::vector<const ra::MatrixProgram*> programs;
+        for(auto& e:entries)programs.push_back(&e.program);
+        parallel_audit=std::make_unique<roots::rct::runtime_audit::Batch>(programs,workers);
+    }
+    explicit Whole(]=])
+  string(FIND "${rct_whole_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT async audit member anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_whole_text "${rct_whole_text}")
+  set(old [=[                require(g.audit,"whole new operation after audit");
+                ggml_backend_synchronize(b);]=])
+  set(new [=[                require(g.audit,"whole new operation after audit");
+                if(g.parallel_audit){
+                    g.parallel_audit->capture(e.program,op,x->data,t->data,reinterpret_cast<cudaStream_t>(stream));
+                    e.seen|=op; ++g.requests; return 1;
+                }
+                ggml_backend_synchronize(b);]=])
+  string(FIND "${rct_whole_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT async audit dispatch anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_whole_text "${rct_whole_text}")
+  set(old [=[        llama_synchronize(ctx);if(failure)std::rethrow_exception(failure);
+        require(st==0&&requests>before,"whole native decode");]=])
+  set(new [=[        llama_synchronize(ctx);if(failure)std::rethrow_exception(failure);
+        require(st==0&&requests>before,"whole native decode");
+        if(audit&&parallel_audit){
+            parallel_audit->finish();
+            audit_bytes=parallel_audit->bytes();max_rel=parallel_audit->max_rel();
+            require(parallel_audit->captured()==parallel_audit->retired(),"whole async audit coverage");
+        }]=])
+  string(FIND "${rct_whole_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT async audit decode anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_whole_text "${rct_whole_text}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-whole-shared.h.tmp" "${rct_whole_text}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-whole-shared.h.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-whole-shared.h" COPYONLY)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rct_whole_source}")

@@ -990,3 +990,39 @@ Run the functional gate and exact generated-token comparison
 using the actual selected auto profile before launcher replacement.
 No new computation kernels, weight encodings, or decoder
 placement changes. --version reports RPK2-progressive-tuned-v6.
+
+## RPK2 parallel audit v7
+
+V6 tuning did not publish: six-worker mode 4 measured 560.402 ms
+median vs 571.204 ms installed; local best 526.411 ms, 622,902,016
+early DMA bytes and 166.375 TPS. The first-prompt prefill measured
+454.961 ms versus 32.3324 ms when warm. The original Whole audit
+synchronizes and checks every selected projection serially, using
+the actual first-row activation and GPU output and canonical CPU
+matrix_project/matrix_row reference.
+
+The runtime-only generated Whole adapter now accepts a bounded
+--audit-workers 0..8 setting (0 = unchanged serial reference).
+Allocate a small pinned snapshot slab and events while preparing
+native assembly programs. On first observed operation, enqueue the
+same input/output snapshots on the actual GGML compute stream,
+before following nodes can reuse activation buffers. Independent
+CPU workers wait on those events and run the unchanged canonical
+reference and relative-L2 threshold 2e-4. All captured operations
+must retire and pass before decode returns, logits are sampled or
+text is emitted. Errors abort; leases survive until transfers and
+reference jobs retire. No change to hash-bound encoder sources,
+model weights, device placement or steady-state kernels.
+
+Worker compares installed direct mode3/4 verification workers,
+new mode4/6 verification workers with synchronous audit, and
+new mode4/6 with 4/6/8 audit workers. Three rotated process trials
+per route, exact generated token hash and model/audit byte parity.
+Primary common metric is startup + context + first prefill; actual
+request TTFT is additionally logged by v7. Require >=5% gain over
+both installed and matched serial routes, >=160 decode TPS and
+>=95% installed decode throughput, then all three functional
+answers and exact token parity with the stored auto profile.
+RSP7 extends RSP6 with audit worker count. Full early transformer
+execution and multi-GPU placement remain separate. No 2x result
+claimed until measured.
