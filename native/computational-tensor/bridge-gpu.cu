@@ -5,6 +5,8 @@
 #include "expert-pipeline.h"
 #include "ffn-executable.h"
 #include "whole-matrix.h"
+#include "runtime-batch-workspace.h"
+#include <mutex>
 #include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
@@ -962,6 +964,70 @@ static MatrixMode rwm_mode(){
     throw std::invalid_argument("unknown ROOTS_RCT_MATRIX_MODE");
 }
 }
+// One arena belongs to a single Whole. Its capacity is grown only
+// during construction (before runtime submission), then frozen. Matrix
+// objects keep strong references, never cache a reallocatable raw pointer.
+// A private one-token table remains resident in every matrix so ordinary
+// decode requires neither an arena lock nor an extra event.
+struct BatchWorkspace {
+    float* data=nullptr;
+    std::size_t words=0;
+    int device=-1;
+    bool sealed=false,recorded=false;
+    cudaEvent_t retired=nullptr;
+    cudaStream_t last_stream=nullptr;
+    std::mutex mutex;
+    BatchWorkspace()=default;
+    BatchWorkspace(const BatchWorkspace&)=delete;
+    BatchWorkspace& operator=(const BatchWorkspace&)=delete;
+    std::size_t growth(std::size_t requested)const{
+        ffn_require(!sealed&&requested&&requested<=32ull*1024*1024/sizeof(float),"RWM1 shared batch capacity");
+        return requested>words?(requested-words)*sizeof(float):0;
+    }
+    void ensure(std::size_t requested,int dev){
+        (void)growth(requested);
+        ffn_require(device==-1||device==dev,"RWM1 shared batch device");
+        device=dev;ck(cudaSetDevice(device));
+        if(!retired)ck(cudaEventCreateWithFlags(&retired,cudaEventDisableTiming));
+        if(requested<=words)return;
+        ffn_require(!recorded,"RWM1 shared arena resize after submit");
+        // No shared kernels are submitted in constructor warmup; only
+        // the private single-token table is used there.
+        if(data){ck(cudaFree(data));data=nullptr;words=0;}
+        ck(cudaMalloc(reinterpret_cast<void**>(&data),requested*sizeof(float)));words=requested;
+    }
+    float* acquire(cudaStream_t s,std::size_t required,int dev){
+        ffn_require(sealed&&device==dev&&data&&required<=words&&s,"RWM1 shared batch lease");
+        cudaStreamCaptureStatus status;
+        ck(cudaStreamIsCapturing(s,&status));
+        ffn_require(status==cudaStreamCaptureStatusNone,"RWM1 shared batch cannot enter independent graph capture");
+        if(recorded&&last_stream!=s)ck(cudaStreamWaitEvent(s,retired,0));
+        return data;
+    }
+    void release(cudaStream_t s){
+        ck(cudaEventRecord(retired,s));last_stream=s;recorded=true;
+    }
+    ~BatchWorkspace(){
+        if(device>=0)(void)cudaSetDevice(device);
+        if(recorded&&(cudaEventSynchronize(retired)!=cudaSuccess))std::abort();
+        if(retired)(void)cudaEventDestroy(retired);
+        if(data)(void)cudaFree(data);
+    }
+};
+static thread_local std::shared_ptr<BatchWorkspace> construction_batch_workspace;
+BatchBuildScope::BatchBuildScope(std::shared_ptr<BatchWorkspace>& owner):previous_(construction_batch_workspace){
+    const char* enabled=std::getenv("ROOTS_RCT_SHARED_BATCH");
+    if(enabled&&std::string_view(enabled)=="1")current_=std::make_shared<BatchWorkspace>();
+    owner=current_;construction_batch_workspace=current_;
+}
+BatchBuildScope::~BatchBuildScope(){
+    if(current_)current_->sealed=true;
+    construction_batch_workspace=std::move(previous_);
+}
+std::size_t batch_workspace_bytes(const std::shared_ptr<BatchWorkspace>& owner)noexcept{
+    return owner?owner->words*sizeof(float):0;
+}
+
 struct ResidentMatrix::Impl{
     unsigned rows,cols,ops;int device;Metrics m;
     MatrixMode mode=MatrixMode::legacy;
@@ -974,6 +1040,7 @@ struct ResidentMatrix::Impl{
     Device<GatherTile> gather;
     Device<MatrixFastTile> fast_plan;
     Device<float> fast_table;
+    std::shared_ptr<BatchWorkspace> batch_workspace;
     GraphOwner graph;
     Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev),mode(rwm_mode()){
         m.weight_bytes=validate_matrix(p);
@@ -996,12 +1063,18 @@ struct ResidentMatrix::Impl{
         // Fall back to fewer tokens rather than inflating large-model VRAM.
         table_stride=fast_entries;
         if(fast_entries)batch_tokens=unsigned(std::min<std::size_t>(batch_tokens,std::max<std::size_t>(1,(32ull*1024*1024)/(fast_entries*sizeof(float)))));
+        if(mode==MatrixMode::fused_direct&&(ops&1)&&batch_tokens>1)batch_workspace=construction_batch_workspace;
         if(ops&1){
             m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols);
             if(mode==MatrixMode::legacy)m.scratch_bytes+=sizeof(float)*std::size_t(mr+nl+nr);
             else{
                 ffn_require(fast_entries<=UINT32_MAX&&p.tiles.size()<=65535,"RWM1 fused plan extent");
-                m.scratch_bytes+=fast_entries*batch_tokens*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+                // Charge each private table and only the arena's growth
+                // to this matrix. The aggregate Whole budget sums exactly
+                // the final arena capacity plus private allocation bytes.
+                auto private_tokens=batch_workspace?1:batch_tokens;
+                m.scratch_bytes+=fast_entries*private_tokens*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+                if(batch_workspace)m.scratch_bytes+=batch_workspace->growth(fast_entries*batch_tokens);
             }
         }
         if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
@@ -1026,7 +1099,9 @@ struct ResidentMatrix::Impl{
                 offset+=sh.groups()*48;
             }
             ffn_require(offset==fast_entries,"RWM1 fused LUT extent");
-            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);fast_table.alloc(fast_entries*batch_tokens);
+            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);
+            fast_table.alloc(fast_entries*(batch_workspace?1:batch_tokens));
+            if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
         }
         bool capturing=false;
         try{
@@ -1051,10 +1126,19 @@ struct ResidentMatrix::Impl{
             rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
             return;
         }
-        dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
-        rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p,cols,table_stride);
-        dim3 output_grid(rows,tokens);
-        rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles,table_stride);
+        auto submit_batch=[&](float* table){
+            dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
+            rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,table,cols,table_stride);
+            dim3 output_grid(rows,tokens);
+            rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,table_stride);
+        };
+        if(batch_workspace){
+            // Keep both submissions and the lease event under a host lock.
+            // CUDA ordering protects the table after the host lock releases.
+            std::lock_guard<std::mutex> lock(batch_workspace->mutex);
+            auto* table=batch_workspace->acquire(s,table_stride*tokens,device);
+            submit_batch(table);ck(cudaGetLastError());batch_workspace->release(s);
+        }else submit_batch(fast_table.p);
     }
     void submit(cudaStream_t s){
         if(mode!=MatrixMode::legacy){fused(input.p,output.p,s);return;}

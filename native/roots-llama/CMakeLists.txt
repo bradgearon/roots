@@ -105,7 +105,8 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   # source and accept canonical programs prepared by the startup worker.
   set(rct_whole_ctor [=[explicit Whole(const std::vector<Spec>& list,const fs::path& dir):hook{this,check,window,prepare,dispatch,true}{]=])
   set(rct_whole_ctor_new [=[explicit Whole(const std::vector<Spec>& list,const fs::path& dir,std::vector<ra::MatrixProgram>* prepared=nullptr):hook{this,check,window,prepare,dispatch,true}{
-        require(!prepared||prepared->size()==list.size(),"prepared native program count");]=])
+        require(!prepared||prepared->size()==list.size(),"prepared native program count");
+        ra::BatchBuildScope batch_scope(shared_batch_workspace);]=])
   string(FIND "${rct_whole_text}" "${rct_whole_ctor}" rct_ctor_pos)
   if(rct_ctor_pos EQUAL -1)
     message(FATAL_ERROR "RCT prepared constructor anchor changed")
@@ -122,12 +123,14 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   # Optional runtime-only audit adapter. Other probe and encoder paths
   # retain the exact existing serial reference behavior by default.
   set(rct_audit_header [=[#include "runtime-audit.h"
+#include "runtime-batch-workspace.h"
 struct Whole{]=])
   string(REPLACE "struct Whole{" "${rct_audit_header}" rct_whole_text "${rct_whole_text}")
   set(old [=[    roots_live_graph_hook hook;
     explicit Whole(]=])
   set(new [=[    roots_live_graph_hook hook;
     std::unique_ptr<roots::rct::runtime_audit::Batch> parallel_audit;
+    std::shared_ptr<ra::BatchWorkspace> shared_batch_workspace;
     void configure_audit(unsigned workers,bool split=false){
         if(!workers)return;
         require(!parallel_audit&&requests==0,"audit already configured");

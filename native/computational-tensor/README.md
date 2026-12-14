@@ -1092,3 +1092,38 @@ For a fair local A/B run, let any competing tasks complete, sample
 nvidia-smi, and alternate --native-batch 1 and 16 with
 --audit-split 0, then compare split 0/1 at a fixed batch. The
 published launcher remains untouched unless qualification succeeds.
+
+## v9 — shared multi-token workspace
+
+Clean local v8.1 alternating trials (1,16,16,1,1,16) all met the
+160 TPS decode target with identical token hashes and relative L2
+1.4244e-7. Batch1 versus batch16 medians: startup 550.095/544.292
+ms; cold prefill 115.250/111.959 ms; warm prefill 41.4106/36.3983
+ms; warm decode 166.928/166.770 TPS. Native scratch 16,274,080 /
+244,830,880 bytes; packed weights 137,991,344 bytes in both.
+Batch16 dispatch pairs 37 versus 411. The earlier contention
+regression did not reproduce. Automated v7/v8/v8.1 runs were
+cancelled, so local results alone did not replace the launcher.
+
+Opt-in --shared-batch-workspace 1 binds an arena to each Whole
+during construction. Keep every original private one-token LUT,
+but replace expanded per-matrix prefill LUTs with a single maximum
+required capacity, at most 32 MiB. Arena growth is charged exactly
+once to the aggregate budget. Freeze capacity before inference;
+each matrix holds a strong reference. Multi-token launches hold
+a host lease across both kernels and the retirement event. If
+the stream changes, enqueue a wait on the previous event before
+reuse. Reject independent stream capture in the shared route.
+No extra events/locks on single-token decode. Original private
+path remains selectable; default off unless qualified in RSP9.
+At the observed model size, expected native scratch <=48.6 MiB
+(16,274,080 bytes plus 32 MiB); actual hardware result unmeasured.
+
+Qualify installed auto, batch1 private, batch16 private and batch16
+shared, three alternating trials, eight audit workers, no row split.
+Require >=50% scratch savings vs private batch16, >=5% total speedup
+vs installed, >=5% warm-prefill gain vs batch1, <=5% total and warm
+prefill regression vs private batch16, >=160 decode TPS and >=95%
+of all controls. Retain GPU contention screen and exact token and
+functional parity. RSP9 extends RSP8 with the shared flag. No model
+reencoding, RAX merge, or pre-residency transformer execution.
