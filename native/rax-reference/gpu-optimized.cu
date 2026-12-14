@@ -134,111 +134,211 @@ template<unsigned G> __global__ void activation_sum(const std::uint32_t* x,int* 
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=groups)return;
     int s=0;for(unsigned j=0;j<G/4;++j)s=__dp4a(int(x[i*(G/4)+j]),0x01010101,s);sum[i]=s;
 }
-template<int TYPE> __global__ void quant_matvec(const std::uint8_t* w,const std::uint32_t* x,const int* sums,float* y,unsigned rows,unsigned blocks){
-    constexpr unsigned stride=TYPE==8?34:TYPE==12?144:210;
-    constexpr unsigned groups=TYPE==8?1:TYPE==12?8:16;
-    constexpr unsigned group_width=TYPE==14?16:32;
+// One descriptor for each supported exact GGML block layout.
+template<int T> struct QSpec{
+    static_assert(T==2||T==3||T==6||T==7||T==8||T==12||T==13||T==14);
+    static constexpr unsigned stride=T==2?18:T==3?20:T==6?22:T==7?24:T==8?34:T==12?144:T==13?176:210;
+    static constexpr unsigned groups=T==12||T==13?8:T==14?16:1;
+    static constexpr unsigned gw=T==14?16:32;
+    static constexpr unsigned n=groups*gw;
+    static constexpr bool offset=T!=8;
+};
+__device__ __forceinline__ unsigned spread4(unsigned h){
+    // Four adjacent bits -> bit 4 of each signed-byte DP4A lane.
+    return ((h&1u)<<4)|((h&2u)<<11)|((h&4u)<<18)|((h&8u)<<25);
+}
+template<int T> __device__ __forceinline__ unsigned codes4(const std::uint8_t* p,unsigned g,unsigned j){
+    if constexpr(T==8)return load4(p+2+4*j);
+    else if constexpr(T==2||T==3||T==6||T==7){
+        constexpr unsigned off=T==2?2:T==3?4:T==6?6:8;
+        unsigned q=(load4(p+off+4*(j%4))>>(4*(j/4)))&0x0f0f0f0fu;
+        if constexpr(T==6||T==7){
+            constexpr unsigned hi=T==6?2:4;
+            q|=spread4((load4(p+hi)>>(4*j))&15u);
+        }
+        return q;
+    }else if constexpr(T==12||T==13){
+        constexpr unsigned off=T==12?16:48;
+        unsigned q=(load4(p+off+(g/2)*32+4*j)>>((g%2)*4))&0x0f0f0f0fu;
+        if constexpr(T==13)q|=((load4(p+16+4*j)>>g)&0x01010101u)<<4;
+        return q;
+    }else{
+        unsigned h=g/8,k=(g%8)/2,side=g%2;
+        const auto* ql=p+h*64+(k%2)*32+side*16;
+        const auto* qh=p+128+h*32+side*16;
+        unsigned lo=(load4(ql+4*j)>>(k>=2?4:0))&0x0f0f0f0fu;
+        unsigned hi=((load4(qh+4*j)>>(2*k))&0x03030303u)<<4;
+        return lo|hi;
+    }
+}
+template<int T> __device__ __forceinline__ float finish_group(const std::uint8_t* p,unsigned g,int dot,int sum){
+    if constexpr(T==8)return scale16(p)*float(dot);
+    else if constexpr(T==2||T==6)return scale16(p)*float(dot-(T==2?8:16)*sum);
+    else if constexpr(T==3||T==7)return scale16(p)*float(dot)+scale16(p+2)*float(sum);
+    else if constexpr(T==12||T==13){
+        const auto* s=p+4;unsigned d,m;
+        if(g<4){d=s[g]&63;m=s[g+4]&63;}
+        else{d=(s[g+4]&15)|((s[g-4]>>6)<<4);m=(s[g+4]>>4)|((s[g]>>6)<<4);}
+        return scale16(p)*float(int(d)*dot)-scale16(p+2)*float(int(m)*sum);
+    }else{
+        int sc=int(p[192+g]);if(sc>=128)sc-=256;
+        return scale16(p+208)*float(sc*(dot-32*sum));
+    }
+}
+// Control: one thread per quant group, using the existing external sum
+// preparation. FUSED computes the same sum in registers, no extra launch.
+template<int T,bool FUSED> __global__ void quant_matvec(const std::uint8_t* w,const std::uint32_t* x,const int* sums,float* y,unsigned rows,unsigned blocks){
+    using S=QSpec<T>;
     unsigned r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
     if(r>=rows)return;
     float v=0;
-    for(unsigned gi=lane;gi<blocks*groups;gi+=32){
-        unsigned k=gi/groups,g=gi%groups;const auto* p=w+(std::size_t(r)*blocks+k)*stride;
-        const auto* a=x+std::size_t(gi)*(group_width/4);
-        int dot=0;
-        if constexpr(TYPE==8){
-            for(unsigned j=0;j<8;++j)dot=__dp4a(int(load4(p+2+4*j)),int(a[j]),dot);
-            v+=scale16(p)*float(dot);
-        }else if constexpr(TYPE==12){
-            const auto* s=p+4;unsigned d,m;
-            if(g<4){d=s[g]&63;m=s[g+4]&63;}
-            else{d=(s[g+4]&15)|((s[g-4]>>6)<<4);m=(s[g+4]>>4)|((s[g]>>6)<<4);}
-            for(unsigned j=0;j<8;++j){
-                unsigned q=(load4(p+16+(g/2)*32+4*j)>>((g%2)*4))&0x0f0f0f0fu;
-                dot=__dp4a(int(q),int(a[j]),dot);
-            }
-            v+=scale16(p)*float(int(d)*dot)-scale16(p+2)*float(int(m)*sums[gi]);
-        }else{
-            unsigned h=g/8,j=(g%8)/2,side=g%2;
-            const auto* ql=p+h*64+(j%2)*32+side*16;
-            const auto* qh=p+128+h*32+side*16;
-            for(unsigned t=0;t<4;++t){
-                unsigned lo=(load4(ql+4*t)>>(j>=2?4:0))&0x0f0f0f0fu;
-                unsigned hi=((load4(qh+4*t)>>(2*j))&0x03030303u)<<4;
-                dot=__dp4a(int(lo|hi),int(a[t]),dot);
-            }
-            int sc=int(p[192+g]);if(sc>=128)sc-=256;
-            v+=scale16(p+208)*float(sc*(dot-32*sums[gi]));
+    for(unsigned gi=lane;gi<blocks*S::groups;gi+=32){
+        unsigned k=gi/S::groups,g=gi%S::groups;
+        const auto* p=w+(std::size_t(r)*blocks+k)*S::stride;
+        const auto* a=x+std::size_t(gi)*(S::gw/4);
+        int dot=0,sum=0;
+        for(unsigned j=0;j<S::gw/4;++j){
+            dot=__dp4a(int(codes4<T>(p,g,j)),int(a[j]),dot);
+            if constexpr(FUSED&&S::offset)sum=__dp4a(int(a[j]),0x01010101,sum);
         }
+        if constexpr(!FUSED&&S::offset)sum=sums[gi];
+        v+=finish_group<T>(p,g,dot,sum);
     }
     v=warp_sum(v);if(!lane)y[r]=v;
 }
-// Scalar host audit by logical individual weight index, not the packed
-// GPU dot grouping. Absolute sum bounds cancellation-sensitive error.
+// Cooperative warp: one lane per four weights, contiguous code reads,
+// exact subgroup integer reduction before applying floating-point scales.
+// No dense weight materialization, no global activation-sum scratch.
+template<int T> __global__ void quant_cooperative(const std::uint8_t* w,const std::uint32_t* x,float* y,unsigned rows,unsigned blocks){
+    using S=QSpec<T>;
+    constexpr unsigned L=S::gw/4, groups_per_warp=32/L;
+    unsigned r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
+    if(r>=rows)return; // entire warp exits, not partial subgroups
+    unsigned j=lane%L;float v=0;
+    for(unsigned base=0;base<blocks*S::groups;base+=groups_per_warp){
+        unsigned gi=base+lane/L,g=gi%S::groups,k=gi/S::groups;
+        bool valid=gi<blocks*S::groups;
+        const std::uint8_t* p=nullptr;
+        int dot=0,sum=0;
+        if(valid){
+            p=w+(std::size_t(r)*blocks+k)*S::stride;
+            unsigned a=x[std::size_t(gi)*L+j];
+            dot=__dp4a(int(codes4<T>(p,g,j)),int(a),0);
+            if constexpr(S::offset)sum=__dp4a(int(a),0x01010101,0);
+        }
+        for(unsigned step=L/2;step;step>>=1){
+            dot+=__shfl_down_sync(0xffffffffu,dot,step,L);
+            if constexpr(S::offset)sum+=__shfl_down_sync(0xffffffffu,sum,step,L);
+        }
+        if(valid&&!j)v+=finish_group<T>(p,g,dot,sum);
+    }
+    v=warp_sum(v);if(!lane)y[r]=v;
+}
+// Independent scalar audit by logical weight index, in double precision.
 struct QuantAudit{std::vector<double> y,abs_sum;};
 int sbyte(unsigned v){return v<128?int(v):int(v)-256;}
+unsigned quant_n(unsigned t){return t==12||t==13||t==14?256:32;}
+unsigned quant_stride(unsigned t){
+    switch(t){case 2:return 18;case 3:return 20;case 6:return 22;case 7:return 24;
+    case 8:return 34;case 12:return 144;case 13:return 176;case 14:return 210;
+    default:throw std::runtime_error("unsupported quant type");}
+}
 QuantAudit scalar_quant(std::span<const std::uint8_t> raw,unsigned typ,unsigned rows,unsigned blocks,const std::vector<std::int8_t>& x){
-    unsigned n=typ==8?32:256,stride=typ==8?34:typ==12?144:210;
+    unsigned n=quant_n(typ),stride=quant_stride(typ);
     need(x.size()==std::size_t(blocks)*n&&raw.size()==std::size_t(rows)*blocks*stride,"quant geometry");
     QuantAudit result{std::vector<double>(rows),std::vector<double>(rows)};
+    auto h16=[](auto p,unsigned off){return roots::rax2::half(std::uint16_t(get_le(p,off,2)));};
     for(unsigned r=0;r<rows;++r)for(unsigned k=0;k<blocks;++k){
         auto p=raw.subspan((std::size_t(r)*blocks+k)*stride,stride);
+        double d=h16(p,typ==14?208:0);
         for(unsigned i=0;i<n;++i){
-            double weight=0;
-            if(typ==8)weight=roots::rax2::half(std::uint16_t(get_le(p,0,2)))*sbyte(p[i+2]);
-            else if(typ==12){unsigned s,m;q4_scale(p,i/32,s,m);
-                weight=roots::rax2::half(std::uint16_t(get_le(p,0,2)))*s*q4_id(p,i/32,i%32)-roots::rax2::half(std::uint16_t(get_le(p,2,2)))*m;
+            double main=0,correction=0;
+            if(typ==8)main=d*sbyte(p[i+2]);
+            else if(typ==2||typ==3||typ==6||typ==7){
+                unsigned off=typ==2?2:typ==3?4:typ==6?6:8;
+                int q=(p[off+i%16]>>(4*(i/16)))&15;
+                if(typ==6||typ==7){
+                    unsigned hi=typ==6?2:4;
+                    q|=int((p[hi+i/8]>>(i%8))&1u)<<4;
+                }
+                if(typ==2)q-=8;else if(typ==6)q-=16;
+                main=d*q;if(typ==3||typ==7)correction=h16(p,2);
+            }else if(typ==12||typ==13){
+                unsigned g=i/32,j=i%32,s,m;q4_scale(p,g,s,m);
+                unsigned off=typ==12?16:48;
+                unsigned q=(p[off+(g/2)*32+j]>>(4*(g%2)))&15;
+                if(typ==13)q|=((p[16+j]>>g)&1u)<<4;
+                main=d*s*q;correction=-h16(p,2)*m;
             }else{
                 unsigned h=i/128,j=(i%128)/32,l=i%32;
                 unsigned lo=(p[h*64+(j%2)*32+l]>>(j>=2?4:0))&15;
                 unsigned hi=(p[128+h*32+l]>>(2*j))&3;
-                weight=roots::rax2::half(std::uint16_t(get_le(p,208,2)))*sbyte(p[192+i/16])*(int(lo|hi<<4)-32);
+                main=d*sbyte(p[192+i/16])*(int(lo|hi<<4)-32);
             }
-            double v=weight*x[std::size_t(k)*n+i];result.y[r]+=v;result.abs_sum[r]+=std::abs(v);
-            // Q4_K cancellation may occur within the weight expression too.
-            if(typ==12){unsigned s,m;q4_scale(p,i/32,s,m);
-                result.abs_sum[r]+=std::abs(double(x[std::size_t(k)*n+i]))*
-                    (std::abs(roots::rax2::half(std::uint16_t(get_le(p,0,2)))*s*q4_id(p,i/32,i%32))+
-                     std::abs(roots::rax2::half(std::uint16_t(get_le(p,2,2)))*m));}
+            double a=x[std::size_t(k)*n+i];result.y[r]+=(main+correction)*a;
+            result.abs_sum[r]+=(std::abs(main)+std::abs(correction))*std::abs(a);
         }
     }
     return result;
 }
-template<int TYPE> void run_quant(const std::vector<std::uint8_t>& raw,unsigned rows,unsigned blocks,bool real){
-    constexpr unsigned n=TYPE==8?32:256,gw=TYPE==14?16:32,stride=TYPE==8?34:TYPE==12?144:210;
-    need(rows&&rows<=512&&blocks&&blocks<=128&&std::size_t(rows)*blocks*stride==raw.size(),"quant sample extent");
-    unsigned ng=blocks*n/gw;std::vector<std::int8_t>x(blocks*n);std::mt19937 rng(47);
+template<int T> void run_quant(const std::vector<std::uint8_t>& raw,unsigned rows,unsigned blocks,bool real){
+    using S=QSpec<T>;
+    need(rows&&rows<=4096&&blocks&&blocks<=128&&std::size_t(rows)*blocks*S::stride==raw.size(),"quant sample extent");
+    unsigned ng=blocks*S::groups;std::vector<std::int8_t>x(blocks*S::n);std::mt19937 rng(47);
     Dev<std::uint8_t> weights(raw.size());weights.upload(raw);
     Dev<std::uint32_t> activations(x.size()/4);
-    Dev<int> sums(ng);Dev<float> out(rows);
-    auto run=[&]{
-        if constexpr(TYPE!=8){activation_sum<gw><<<(ng+127)/128,128>>>(activations.p,sums.p,ng);ck(cudaGetLastError());}
-        quant_matvec<TYPE><<<(rows+3)/4,128>>>(weights.p,activations.p,sums.p,out.p,rows,blocks);ck(cudaGetLastError());
+    Dev<int> sums(S::offset?ng:0);Dev<float> out(rows);
+    auto serial=[&]{
+        if constexpr(S::offset){activation_sum<S::gw><<<(ng+127)/128,128>>>(activations.p,sums.p,ng);ck(cudaGetLastError());}
+        quant_matvec<T,false><<<(rows+3)/4,128>>>(weights.p,activations.p,sums.p,out.p,rows,blocks);ck(cudaGetLastError());
     };
-    double maxerr=0,normalized=0;
+    auto fused=[&]{quant_matvec<T,true><<<(rows+3)/4,128>>>(weights.p,activations.p,nullptr,out.p,rows,blocks);ck(cudaGetLastError());};
+    auto coop=[&]{quant_cooperative<T><<<(rows+3)/4,128>>>(weights.p,activations.p,out.p,rows,blocks);ck(cudaGetLastError());};
+    double maxerr[3]{},normalized[3]{};
     for(unsigned trial=0;trial<3;++trial){
         for(auto& v:x)v=std::int8_t(int(rng()%256)-128);
         activations.upload(pack_words<std::uint32_t>(x,1,unsigned(x.size())));
-        auto expected=scalar_quant(raw,TYPE,rows,blocks,x);run();ck(cudaDeviceSynchronize());
-        auto got=out.read();
-        for(unsigned r=0;r<rows;++r){
-            double err=std::abs(double(got[r])-expected.y[r]),den=std::max(1.0,expected.abs_sum[r]);
-            need(std::isfinite(got[r])&&err<=2e-5*den,"quant packed GPU parity");
-            maxerr=std::max(maxerr,err);normalized=std::max(normalized,err/den);
-        }
+        auto expected=scalar_quant(raw,T,rows,blocks,x);
+        auto audit=[&](auto fn,unsigned route){
+            fn();ck(cudaDeviceSynchronize());auto got=out.read();
+            for(unsigned r=0;r<rows;++r){
+                double err=std::abs(double(got[r])-expected.y[r]),den=std::max(1.0,expected.abs_sum[r]);
+                need(std::isfinite(got[r])&&err<=2e-5*den,"quant route GPU parity");
+                maxerr[route]=std::max(maxerr[route],err);normalized[route]=std::max(normalized[route],err/den);
+            }
+        };
+        audit(serial,0);audit(fused,1);audit(coop,2);
     }
-    std::cout<<"quant_gpu_type="<<TYPE<<" actual_model="<<(real?"yes":"no")<<" rows="<<rows<<" cols="<<blocks*n
-      <<" source_bytes="<<raw.size()<<" max_abs_error="<<maxerr<<" normalized_error="<<normalized
-      <<" execution_us="<<time_gpu(run)<<" parity=yes\n";
+    double timings[3][3]{};
+    // Interleave repeated timing windows, median of three; each includes
+    // all kernels for the route. This is resident GEMV, not decoder TPS.
+    for(unsigned i=0;i<3;++i){timings[0][i]=time_gpu(serial,40);timings[1][i]=time_gpu(fused,40);timings[2][i]=time_gpu(coop,40);}
+    double t[3];const char* names[]={"group_serial","group_fused","warp_cooperative"};
+    unsigned best=0;
+    for(unsigned i=0;i<3;++i){
+        std::sort(timings[i],timings[i]+3);t[i]=timings[i][1];
+        if(t[i]<t[best])best=i;
+        std::cout<<"quant_gpu_type="<<T<<" actual_model="<<(real?"yes":"no")<<" rows="<<rows<<" cols="<<blocks*S::n
+          <<" route="<<names[i]<<" source_bytes="<<raw.size()<<" scratch_bytes="<<(i==0?sums.n*sizeof(int):0)
+          <<" max_abs_error="<<maxerr[i]<<" normalized_error="<<normalized[i]
+          <<" execution_us="<<t[i]<<" min_us="<<timings[i][0]<<" max_us="<<timings[i][2]
+          <<" relative_speed="<<t[0]/t[i]<<" parity=yes\n";
+    }
+    // Avoid selecting a noisy marginal improvement. Prefer fused route on
+    // Q8_0 only if it is actually faster than the equivalent control.
+    if(t[best]>0.97*t[0])best=0;
+    std::cout<<"quant_selected type="<<T<<" rows="<<rows<<" cols="<<blocks*S::n
+      <<" route="<<names[best]<<" speedup="<<t[0]/t[best]<<" actual_model="<<(real?"yes":"no")<<"\n";
 }
-template<int TYPE> void fixture(){
-    constexpr unsigned stride=TYPE==8?34:TYPE==12?144:210;
-    std::mt19937 rng(TYPE);std::vector<std::uint8_t> raw(131*7*stride);
+template<int T> void fixture(){
+    using S=QSpec<T>;
+    std::mt19937 rng(T);std::vector<std::uint8_t> raw(131*7*S::stride);
     for(auto& v:raw)v=std::uint8_t(rng());
-    for(std::size_t i=0;i<raw.size();i+=stride){
-        if constexpr(TYPE==14){raw[i+208]=0;raw[i+209]=0x34;}
-        else{raw[i]=0;raw[i+1]=0x34;if constexpr(TYPE==12){raw[i+2]=0;raw[i+3]=0x30;}}
+    for(std::size_t i=0;i<raw.size();i+=S::stride){
+        if constexpr(T==14){raw[i+208]=0;raw[i+209]=0x34;}
+        else{raw[i]=0;raw[i+1]=0x34;if constexpr(T==3||T==7||T==12||T==13){raw[i+2]=0;raw[i+3]=0x30;}}
     }
-    if constexpr(TYPE==14){
+    if constexpr(T==14){
         std::vector<std::uint8_t>b(210);
         std::fill(b.begin(),b.begin()+128,std::uint8_t(0x31));
         std::fill(b.begin()+128,b.begin()+192,std::uint8_t(0xe4));
@@ -248,7 +348,33 @@ template<int TYPE> void fixture(){
         for(unsigned g=0;g<16;++g)expected+=16.0*(g+1)*q[(g%8)/2];
         need(scalar_quant(b,14,1,1,ones).y[0]==expected,"Q6_K known layout");
     }
-    run_quant<TYPE>(raw,131,7,false);
+    if constexpr(T==2||T==3||T==6||T==7){
+        std::vector<std::uint8_t>b(S::stride);b[1]=0x3c;
+        constexpr unsigned off=T==2?2:T==3?4:T==6?6:8;
+        std::fill(b.begin()+off,b.end(),std::uint8_t(0x31));
+        if constexpr(T==3||T==7)b[3]=0x38; // +0.5
+        if constexpr(T==6||T==7){constexpr unsigned hi=T==6?2:4;
+            std::fill(b.begin()+hi,b.begin()+hi+4,std::uint8_t(0xaa));}
+        std::vector<std::int8_t> a(32);
+        double expected=0;
+        for(unsigned i=0;i<32;++i){a[i]=std::int8_t(i-16);
+            int q=i<16?1:3;if constexpr(T==6||T==7)q+=i%2?16:0;
+            if constexpr(T==2)q-=8;else if constexpr(T==6)q-=16;
+            expected+=(q+((T==3||T==7)?0.5:0.0))*a[i];}
+        need(scalar_quant(b,T,1,1,a).y[0]==expected,"legacy quant known layout");
+    }
+    if constexpr(T==12||T==13){
+        std::vector<std::uint8_t>b(S::stride);b[1]=0x3c;b[3]=0x38;
+        for(unsigned j=0;j<4;++j){b[4+j]=std::uint8_t(j+1);b[8+j]=2;b[12+j]=std::uint8_t((j+5)|0x20);}
+        constexpr unsigned off=T==12?16:48;
+        std::fill(b.begin()+off,b.end(),std::uint8_t(0x31));
+        if constexpr(T==13)std::fill(b.begin()+16,b.begin()+48,std::uint8_t(0x55));
+        std::vector<std::int8_t> ones(256,1);double expected=0;
+        for(unsigned g=0;g<8;++g){int q=g%2?3:1;if constexpr(T==13)q+=g%2?0:16;
+            expected+=32.0*((g+1)*q-1);}
+        need(scalar_quant(b,T,1,1,ones).y[0]==expected,"K quant known layout");
+    }
+    run_quant<T>(raw,131,7,false);
 }
 void sample(const char* path){
     std::ifstream f(path,std::ios::binary|std::ios::ate);need(bool(f),"sample open");
@@ -257,8 +383,11 @@ void sample(const char* path){
     need(get_le(b,0,4)==0x31535152,"sample magic");
     unsigned typ=unsigned(get_le(b,4,4)),r=unsigned(get_le(b,8,4)),k=unsigned(get_le(b,12,4));
     std::vector<std::uint8_t> raw(b.begin()+16,b.end());
-    switch(typ){case 8:run_quant<8>(raw,r,k,true);break;case 12:run_quant<12>(raw,r,k,true);break;
-        case 14:run_quant<14>(raw,r,k,true);break;default:throw std::runtime_error("unsupported GPU format");}
+    switch(typ){case 2:run_quant<2>(raw,r,k,true);break;case 3:run_quant<3>(raw,r,k,true);break;
+        case 6:run_quant<6>(raw,r,k,true);break;case 7:run_quant<7>(raw,r,k,true);break;
+        case 8:run_quant<8>(raw,r,k,true);break;case 12:run_quant<12>(raw,r,k,true);break;
+        case 13:run_quant<13>(raw,r,k,true);break;case 14:run_quant<14>(raw,r,k,true);break;
+        default:throw std::runtime_error("unsupported GPU format");}
 }
 int main(int argc,char**argv){
     try{
@@ -270,7 +399,7 @@ int main(int argc,char**argv){
         reference_bench<std::uint32_t>(128,512,1,false);
         reference_bench<std::uint32_t>(4096,4096,32,true);
         reference_bench<std::uint64_t>(4096,4096,32,true);
-        fixture<8>();fixture<12>();fixture<14>();
+        fixture<2>();fixture<3>();fixture<6>();fixture<7>();fixture<8>();fixture<12>();fixture<13>();fixture<14>();
         std::cout<<"rax_optimized_gpu_validated=yes\n";return 0;
     }catch(const std::exception&e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}
 }

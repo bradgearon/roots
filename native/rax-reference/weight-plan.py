@@ -245,11 +245,12 @@ def check():
             else:raise ValueError("corruption accepted")
     print(f"rsp1_exact_roundtrip=yes supported_formats={len(FORMATS)}",flush=True)
 
-def survey(path,sample_kib,samples,gpu_exe=None):
+def survey(path,sample_kib,samples,gpu_exe=None,gpu_rows=1024):
     catalog=runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]/"computational-tensor"/"spark-fixture.py"))["catalog"]
     size,base,entries,_=catalog(path);seen=collections.Counter();unknown=collections.Counter()
     total=collections.defaultdict(lambda:[0,0,0,0]);gpu_samples={}
     inventory=collections.defaultdict(lambda:[0,0,0])
+    gpu_types=(2,3,6,7,8,12,13,14)
     with path.open("rb") as f:
         for name,(dims,typ,offset) in entries.items():
             if typ not in FORMATS:unknown[typ]+=1;continue
@@ -258,8 +259,11 @@ def survey(path,sample_kib,samples,gpu_exe=None):
             n=math.prod(dims)//block
             if base+offset+n*stride>size:raise ValueError("truncated tensor "+name)
             stats=inventory[label];stats[0]+=1;stats[1]+=n*block;stats[2]+=n*stride
-            if typ in (8,12,14) and len(dims)>=2 and dims[1]>=16 and typ not in gpu_samples:
-                gpu_samples[typ]=(name,dims,offset)
+            # One dense and one expert/stacked matrix per type, where
+            # present. A rank-three/four sample is from its first matrix.
+            if typ in gpu_types and len(dims)>=2 and dims[1]>=16:
+                key=(typ,2 if len(dims)==2 else 3)
+                if key not in gpu_samples:gpu_samples[key]=(name,dims,offset)
             if seen[typ]>=samples:continue
             seen[typ]+=1
             count=min(n,max(1,sample_kib*1024//stride))
@@ -277,10 +281,10 @@ def survey(path,sample_kib,samples,gpu_exe=None):
                   f"layout={PH.unpack_from(p)[2]} fields={','.join(modes)} exact=yes",flush=True)
         if gpu_exe:
             with tempfile.TemporaryDirectory(prefix="rax-quant-") as td:
-                for typ,(name,dims,offset) in gpu_samples.items():
+                for (typ,rank),(name,dims,offset) in gpu_samples.items():
                     label,block,stride,_,_=FORMATS[typ]
-                    rows=min(256,dims[1]);full_blocks=dims[0]//block;blocks=min(full_blocks,4096//block)
-                    out=pathlib.Path(td)/f"{label}.bin"
+                    rows=min(gpu_rows,dims[1]);full_blocks=dims[0]//block;blocks=min(full_blocks,4096//block)
+                    out=pathlib.Path(td)/f"{label}-{rank}.bin"
                     with out.open("wb") as q:
                         q.write(struct.pack("<4sIII",b"RQS1",typ,rows,blocks))
                         for r in range(rows):
@@ -288,10 +292,10 @@ def survey(path,sample_kib,samples,gpu_exe=None):
                             raw=f.read(blocks*stride)
                             if len(raw)!=blocks*stride:raise ValueError("short quant sample")
                             q.write(raw)
-                    print(f"gpu_sample={name} type={label} rows={rows} cols={blocks*block}",flush=True)
+                    print(f"gpu_sample={name} type={label} rank={len(dims)} rows={rows} cols={blocks*block}",flush=True)
                     subprocess.run([str(gpu_exe.resolve()),"--quant-sample",str(out)],check=True)
-                for typ in (8,12,14):
-                    if typ not in gpu_samples:print(f"gpu_sample={FORMATS[typ][0]} skipped=no_eligible_matrix",flush=True)
+                for typ in gpu_types:
+                    if typ in seen and not any(k[0]==typ for k in gpu_samples):print(f"gpu_sample={FORMATS[typ][0]} skipped=no_eligible_matrix",flush=True)
     if not total:raise ValueError("no eligible samples")
     known=sum(x[2] for x in inventory.values())
     for label,(tensors,weights,source_bytes) in sorted(inventory.items(),key=lambda x:-x[1][2]):
@@ -308,8 +312,9 @@ if __name__=="__main__":
     p.add_argument("--sample-kib",type=int,default=64)
     p.add_argument("--samples-per-type",type=int,default=2)
     p.add_argument("--gpu-exe",type=pathlib.Path)
+    p.add_argument("--gpu-rows",type=int,default=1024,help="bounded rows per dense/expert matrix, 16..4096")
     a=p.parse_args()
-    if not 1<=a.sample_kib<=1024 or not 1<=a.samples_per_type<=8:raise SystemExit("sample bounds")
+    if not 1<=a.sample_kib<=1024 or not 1<=a.samples_per_type<=8 or not 16<=a.gpu_rows<=4096:raise SystemExit("sample bounds")
     check()
-    if a.model:survey(a.model,a.sample_kib,a.samples_per_type,a.gpu_exe)
+    if a.model:survey(a.model,a.sample_kib,a.samples_per_type,a.gpu_exe,a.gpu_rows)
     elif a.gpu_exe:raise SystemExit('--gpu-exe requires model')
