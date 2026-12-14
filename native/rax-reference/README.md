@@ -185,3 +185,32 @@ Run `rax-live-probe.exe <model> <layers> 8 --compat` to audit the fourth route o
 ## RAX 2.7 — ordered reduction qualification
 
 RAX 2.6 passed all five tests and achieved 7.35e-8 to 1.40e-7 relative L2 against stock on Gemma's 410 shadow projections, and 1.10e-7 on Spark's 432. Yet combined decoder KL was 0.167634 (Gemma) and 0.00128924 (Spark); neither passed. Same-input projection accuracy is insufficient when rounding boundaries or expert selection can amplify tiny changes. The new `q8_1_ordered` candidate uses the generic NVIDIA b11960 unfused single-column MMVQ partial-dot mapping and four-warp summation schedule, with fast approximate activation division corresponding to the pinned backend's fast-math build. It targets RTX 5080-class generic NVIDIA dispatch, not every GGML architecture/fusion variant. It preserves previous modes. Finite unusual-input fallback is not intended to reproduce stock exactly. Compiler contraction/FTZ, different stock dispatch decisions, and downstream sensitivity can still prevent bit parity. The scalar fixture tests both policies. Shadow reports exact float bit counts and exact full projections for all five routes. `--ordered` additionally runs per-format and combined decoder qualification, with per-token KL and max logit difference, preserving the existing smoke gate. No production admission, no model rewrite, no new llama backend source or scheduler changes. Only the RAX runtime, standalone test, and probe are rebuilt.
+
+
+### Avoid duplicate CUDA compilation between build trees
+
+The standalone build already produces roots-rax-runtime.lib (Windows) or
+libroots-rax-runtime.a (Unix). The opt-in live probe can link this archive
+instead of compiling rax-runtime.cu a second time. Build both trees using
+the same compiler/runtime ABI, CUDA toolkit, GPU architecture and build
+configuration. Build the standalone runtime after pulling changes to its
+sources or public headers; a stale archive is not automatically rebuilt
+by the separate live tree.
+
+For existing configured Windows Release builds:
+
+    cmake --build build/rax-reference --config Release --target roots-rax-runtime --parallel 4
+    $raxLib = (Resolve-Path 'build/rax-reference/Release/roots-rax-runtime.lib').Path
+    cmake -S native/roots-llama -B build/rax-live "-DROOTS_LLAMA_RAX_RUNTIME_LIB=$raxLib"
+    cmake --build build/rax-live --config Release --target rax-live-probe --parallel 4
+
+Keep the existing CMake caches and build directories. The first
+configuration with this option regenerates the probe project without its
+CUDA translation unit. Subsequent host-only edits should compile C++ and
+link, not compile the RAX runtime again. Kernel edits require rebuilding
+the standalone archive once, followed by relinking the probe. Build the
+standalone test executables as usual when running CTest. This does not
+prevent real upstream CUDA dependency changes from triggering a rebuild,
+and project-to-library progress messages alone do not indicate a compile.
+Set ROOTS_LLAMA_RAX_RUNTIME_LIB to an empty value to return to the
+self-contained probe build. Ordinary model-host targets are unchanged.
