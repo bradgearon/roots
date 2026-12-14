@@ -9,6 +9,7 @@
 #include <cudaGL.h>
 #include "../memory-fabric/native-cuda-provider.h"
 #include "cuda-gl-preview-ptx.h"
+#include "gpu-video-layout.h"
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -82,42 +83,48 @@ struct window {
     window(const window&)=delete;
 };
 
-enum class layout {rgba,bgra,nv12};
-static const char* format_name(layout f){return f==layout::rgba?"RGBA":f==layout::bgra?"BGRA":"NV12";}
+using gp::layout;
+using gp::format_name;
 struct texture_channel {
     std::shared_ptr<native_cuda_context> context;
+    const gp::frame_layout descriptor;
     const unsigned w,h;
     const layout format;
     const unsigned palette;
     const size_t length,texture_bytes;
     native_cuda_buffer source;
     std::unique_ptr<native_cuda_buffer> rgba;
-    GLuint texture=0;
-    CUgraphicsResource resource=nullptr;
+    struct slot {GLuint texture=0;CUgraphicsResource resource=nullptr;};
+    std::array<slot,2> slots{};
+    const unsigned slot_count;
+    unsigned front=0;
     CUdeviceptr base=0;
     bool initialized=false;
-    texture_channel(std::shared_ptr<native_cuda_context> c,unsigned width,unsigned height,layout f,unsigned color)
-        :context(std::move(c)),w(width),h(height),format(f),palette(color),
-         length(f==layout::nv12?size_t(w)*h*3/2:size_t(w)*h*4),texture_bytes(size_t(w)*h*4),source(context,length){
+    texture_channel(std::shared_ptr<native_cuda_context> c,gp::frame_layout desc,unsigned color,unsigned count)
+        :context(std::move(c)),descriptor(desc),w(desc.width),h(desc.height),format(desc.format),palette(color),
+         length(static_cast<size_t>(desc.allocation_bytes)),texture_bytes(static_cast<size_t>(desc.texture_bytes())),source(context,length),slot_count(count){
         try{
             size_t actual=0;auto p=source.native_range(0,length);
             native_cuda_check(cuMemGetAddressRange(&base,&actual,p),"owned VA extent");
             if(base!=p||actual<length)throw std::runtime_error("owned VA mismatch");
-            if(!w||!h||w>4096||h>4096||(format==layout::nv12&&(w%2||h%2)))throw std::invalid_argument("source geometry");
+            gp::validate(descriptor);
+            if(!slot_count||slot_count>slots.size())throw std::invalid_argument("texture slot count");
             if(format!=layout::rgba)rgba=std::make_unique<native_cuda_buffer>(context,texture_bytes);
-            glGenTextures(1,&texture);glBindTexture(GL_TEXTURE_2D,texture);
+            for(unsigned i=0;i<slot_count;++i){
+            auto& slot=slots[i];
+            glGenTextures(1,&slot.texture);glBindTexture(GL_TEXTURE_2D,slot.texture);
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP);
             glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);gl_check("allocate GL texture");
-            native_cuda_check(cuGraphicsGLRegisterImage(&resource,texture,GL_TEXTURE_2D,CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD),"register GL texture");
+            native_cuda_check(cuGraphicsGLRegisterImage(&slot.resource,slot.texture,GL_TEXTURE_2D,CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD),"register GL texture");
+            }
         }catch(...){cleanup();throw;}
     }
     void cleanup()noexcept{
-        if(resource){
-            if(cuGraphicsUnregisterResource(resource)!=CUDA_SUCCESS)std::abort();
-            resource=nullptr;
+        for(auto& slot:slots){
+            if(slot.resource){if(cuGraphicsUnregisterResource(slot.resource)!=CUDA_SUCCESS)std::abort();slot.resource=nullptr;}
+            if(slot.texture){glDeleteTextures(1,&slot.texture);slot.texture=0;}
         }
-        if(texture){glDeleteTextures(1,&texture);texture=0;}
     }
     ~texture_channel(){cleanup();}
     texture_channel(const texture_channel&)=delete;
@@ -129,15 +136,20 @@ struct texture_channel {
     }
 };
 
+struct timing {double generate=0,convert=0,copy=0,map_host=0,unmap_host=0,wait_host=0,update_host=0,present_host=0;};
+static double since(clock_type::time_point t){return std::chrono::duration<double,std::milli>(clock_type::now()-t).count();}
 class transfer_engine {
     CUmodule module_=nullptr;CUfunction generate_=nullptr,swap_=nullptr,nv12_generate_=nullptr,nv12_convert_=nullptr;CUstream stream_=nullptr;
-    CUevent begin_=nullptr,end_=nullptr;
+    CUevent begin_=nullptr,end_=nullptr,generate_begin_=nullptr,generate_end_=nullptr,convert_end_=nullptr;
 public:
     transfer_engine(){
         try{
             native_cuda_check(cuStreamCreate(&stream_,CU_STREAM_NON_BLOCKING),"create transfer stream");
             native_cuda_check(cuEventCreate(&begin_,0),"copy start event");
             native_cuda_check(cuEventCreate(&end_,0),"copy end event");
+            native_cuda_check(cuEventCreate(&generate_begin_,0),"generate begin event");
+            native_cuda_check(cuEventCreate(&generate_end_,0),"generate end event");
+            native_cuda_check(cuEventCreate(&convert_end_,0),"convert end event");
             native_cuda_check(cuModuleLoadData(&module_,gp::kernels),"load test and conversion PTX");
             native_cuda_check(cuModuleGetFunction(&generate_,module_,"test_card"),"resolve test_card");
             native_cuda_check(cuModuleGetFunction(&swap_,module_,"swap_rb"),"resolve swap_rb");
@@ -151,40 +163,56 @@ public:
         if(module_)cuModuleUnload(module_);
         if(begin_)cuEventDestroy(begin_);
         if(end_)cuEventDestroy(end_);
+        if(generate_begin_)cuEventDestroy(generate_begin_);
+        if(generate_end_)cuEventDestroy(generate_end_);
+        if(convert_end_)cuEventDestroy(convert_end_);
         if(stream_)cuStreamDestroy(stream_);
     }
-    float update(texture_channel& c,unsigned frame){
-        auto src=c.validated_source();unsigned w=c.w,h=c.h,palette=c.palette,bgra=c.format==layout::bgra?1u:0u,n=w*h;
-        void* args[]={&src,&w,&h,&frame,&palette,&bgra};bool mapped=false;
+    timing update(texture_channel& c,unsigned frame){
+        timing t;const auto update_start=clock_type::now();
+        auto base=c.validated_source();auto src=base+c.descriptor.first.offset;
+        auto uv=base+c.descriptor.second.offset;
+        unsigned pitch=c.descriptor.first.pitch,uvpitch=c.descriptor.second.pitch;
+        unsigned w=c.w,h=c.h,palette=c.palette,bgra=c.format==layout::bgra?1u:0u,n=w*h;
+        unsigned back=c.initialized?(c.front+1)%c.slot_count:0;
+        auto& target=c.slots[back];
+        void* args[]={&src,&w,&h,&frame,&palette,&bgra,&pitch};bool mapped=false;
         try{
+            native_cuda_check(cuEventRecord(generate_begin_,stream_),"generate start");
             if(c.format==layout::nv12){
-                void* gen[]={&src,&w,&h,&frame};
+                void* gen[]={&src,&uv,&w,&h,&frame,&pitch,&uvpitch};
                 native_cuda_check(cuLaunchKernel(nv12_generate_,(n+255)/256,1,1,256,1,1,0,stream_,gen,nullptr),"generate NV12 on GPU");
             }else native_cuda_check(cuLaunchKernel(generate_,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"generate owned frame on GPU");
-            auto pixels=src;
+            native_cuda_check(cuEventRecord(generate_end_,stream_),"generate end");
+            auto pixels=src;size_t copy_pitch=pitch;
             if(c.format==layout::bgra){
-                pixels=c.rgba->native_range(0,c.texture_bytes);void* convert[]={&src,&pixels,&n};
+                pixels=c.rgba->native_range(0,c.texture_bytes);copy_pitch=size_t(w)*4;void* convert[]={&src,&pixels,&n,&w,&pitch};
                 native_cuda_check(cuLaunchKernel(swap_,(n+255)/256,1,1,256,1,1,0,stream_,convert,nullptr),"BGRA to RGBA on GPU");
             }else if(c.format==layout::nv12){
-                pixels=c.rgba->native_range(0,c.texture_bytes);void* convert[]={&src,&pixels,&w,&h};
+                pixels=c.rgba->native_range(0,c.texture_bytes);copy_pitch=size_t(w)*4;void* convert[]={&src,&uv,&pixels,&w,&h,&pitch,&uvpitch};
                 native_cuda_check(cuLaunchKernel(nv12_convert_,(n+255)/256,1,1,256,1,1,0,stream_,convert,nullptr),"NV12 BT.601 limited to RGBA on GPU");
             }
             // Map/unmap provide ordered ownership transitions with OpenGL.
-            native_cuda_check(cuGraphicsMapResources(1,&c.resource,stream_),"map texture");mapped=true;
+            native_cuda_check(cuEventRecord(convert_end_,stream_),"convert end");
+            auto host=clock_type::now();
+            native_cuda_check(cuGraphicsMapResources(1,&target.resource,stream_),"map texture");mapped=true;t.map_host=since(host);
             CUarray array=nullptr;
-            native_cuda_check(cuGraphicsSubResourceGetMappedArray(&array,c.resource,0,0),"mapped texture array");
-            CUDA_MEMCPY2D copy{};copy.srcMemoryType=CU_MEMORYTYPE_DEVICE;copy.srcDevice=pixels;copy.srcPitch=size_t(w)*4;
+            native_cuda_check(cuGraphicsSubResourceGetMappedArray(&array,target.resource,0,0),"mapped texture array");
+            CUDA_MEMCPY2D copy{};copy.srcMemoryType=CU_MEMORYTYPE_DEVICE;copy.srcDevice=pixels;copy.srcPitch=copy_pitch;
             copy.dstMemoryType=CU_MEMORYTYPE_ARRAY;copy.dstArray=array;copy.WidthInBytes=size_t(w)*4;copy.Height=h;
             native_cuda_check(cuEventRecord(begin_,stream_),"record copy start");
             native_cuda_check(cuMemcpy2DAsync(&copy,stream_),"GPU range to texture");
             native_cuda_check(cuEventRecord(end_,stream_),"record copy end");
-            auto unmap=cuGraphicsUnmapResources(1,&c.resource,stream_);
-            if(unmap!=CUDA_SUCCESS)std::abort();mapped=false;
-            native_cuda_check(cuStreamSynchronize(stream_),"retire texture transfer");
-            float ms=0;native_cuda_check(cuEventElapsedTime(&ms,begin_,end_),"texture copy interval");
-            c.initialized=true;return ms;
+            host=clock_type::now();
+            auto unmap=cuGraphicsUnmapResources(1,&target.resource,stream_);
+            if(unmap!=CUDA_SUCCESS)std::abort();mapped=false;t.unmap_host=since(host);
+            host=clock_type::now();
+            native_cuda_check(cuStreamSynchronize(stream_),"retire texture transfer");t.wait_host=since(host);
+            auto interval=[](CUevent a,CUevent b){float ms=0;native_cuda_check(cuEventElapsedTime(&ms,a,b),"GPU event interval");return double(ms);};
+            t.generate=interval(generate_begin_,generate_end_);t.convert=interval(generate_end_,convert_end_);t.copy=interval(begin_,end_);
+            c.front=back;c.initialized=true;t.update_host=since(update_start);return t;
         }catch(...){
-            if(mapped&&cuGraphicsUnmapResources(1,&c.resource,stream_)!=CUDA_SUCCESS)std::abort();
+            if(mapped&&cuGraphicsUnmapResources(1,&target.resource,stream_)!=CUDA_SUCCESS)std::abort();
             if(cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
             throw;
         }
@@ -198,7 +226,7 @@ static void draw(const window& win,const texture_channel& c){
         const double scale=std::min(double(w)/c.w,double(h)/c.h);
         const float x=static_cast<float>(c.w*scale/w),y=static_cast<float>(c.h*scale/h);
         glMatrixMode(GL_PROJECTION);glLoadIdentity();glMatrixMode(GL_MODELVIEW);glLoadIdentity();
-        glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,c.texture);glColor4f(1,1,1,1);
+        glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,c.slots[c.front].texture);glColor4f(1,1,1,1);
         glBegin(GL_QUADS);
         glTexCoord2f(0,0);glVertex2f(-x,y);glTexCoord2f(1,0);glVertex2f(x,y);
         glTexCoord2f(1,1);glVertex2f(x,-y);glTexCoord2f(0,1);glVertex2f(-x,-y);
@@ -208,12 +236,17 @@ static void draw(const window& win,const texture_channel& c){
 }
 int main(int argc,char** argv){
     try{
-        unsigned limit=0;
-        if(argc!=1){
-            if(argc!=3||std::string_view(argv[1])!="--frames")throw std::invalid_argument("usage: fabric-video-gl [--frames N]");
-            size_t used=0;auto n=std::stoul(argv[2],&used);
-            if(used!=std::strlen(argv[2])||!n||n>10000)throw std::invalid_argument("frames 1..10000");
-            limit=static_cast<unsigned>(n);
+        unsigned limit=0,slot_count=2;bool pitched=true,uncapped=false;
+        for(int i=1;i<argc;++i){
+            const std::string_view arg=argv[i];
+            if(arg=="--single-buffer")slot_count=1;
+            else if(arg=="--tight")pitched=false;
+            else if(arg=="--uncapped")uncapped=true;
+            else if(arg=="--frames"&&i+1<argc){
+                const auto* value=argv[++i];size_t used=0;auto n=std::stoul(value,&used);
+                if(used!=std::strlen(value)||!n||n>10000)throw std::invalid_argument("frames 1..10000");
+                limit=static_cast<unsigned>(n);
+            }else throw std::invalid_argument("usage: fabric-video-gl [--frames N] [--single-buffer] [--tight] [--uncapped]");
         }
         ui u;window win(u);
         native_cuda_check(cuInit(0),"cuInit");
@@ -223,40 +256,50 @@ int main(int argc,char** argv){
         std::cout<<"GL renderer="<<reinterpret_cast<const char*>(glGetString(GL_RENDERER))<<" cuda_device="<<devices[0]<<'\n';
         auto ctx=std::make_shared<native_cuda_context>(devices[0]);native_cuda_context::scope scope(*ctx);
         std::array<std::unique_ptr<texture_channel>,3> channels;
-        channels[0]=std::make_unique<texture_channel>(ctx,512,512,layout::rgba,0);
-        channels[1]=std::make_unique<texture_channel>(ctx,640,480,layout::bgra,1);
-        channels[2]=std::make_unique<texture_channel>(ctx,1280,720,layout::nv12,2);
+        for(unsigned i=0;i<channels.size();++i)channels[i]=std::make_unique<texture_channel>(ctx,gp::demo_layout(i,pitched),i,slot_count);
         // Engine dies before channels; CUDA and GL contexts outlive both.
         transfer_engine engine;
         uint64_t bytes=0;double copy_ms=0;unsigned frames=0;std::array<unsigned,3> presented{};
+        std::array<timing,3> stage{};double redraw_ms=0;
         auto start=clock_type::now(),next=start,last_title=start-1s;
         unsigned last=ui::count;
-        std::cout<<"source=owned_gpu_test_cards host_frame_upload_bytes=0 host_frame_readback_bytes=0\n";
+        std::cout<<"source=owned_gpu_test_cards texture_slots="<<slot_count<<" pitched="<<(pitched?"yes":"no")<<" uncapped="<<(uncapped?"yes":"no")<<" host_frame_upload_bytes=0 host_frame_readback_bytes=0\n";
         for(unsigned i=0;i<channels.size();++i){const auto& c=*channels[i];
-            std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<std::dec<<" bytes="<<c.length<<" format="<<format_name(c.format)<<" resolution="<<c.w<<"x"<<c.h<<'\n';}
+            std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<std::dec<<" bytes="<<c.length<<" format="<<format_name(c.format)<<" resolution="<<c.w<<"x"<<c.h<<" plane0_offset="<<c.descriptor.first.offset<<" plane0_pitch="<<c.descriptor.first.pitch<<" plane1_offset="<<c.descriptor.second.offset<<" plane1_pitch="<<c.descriptor.second.pitch<<'\n';}
         while(!u.quit){
             MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)u.quit=true;TranslateMessage(&m);DispatchMessageW(&m);}
             if(u.quit)break;
             if(limit&&frames>=limit)break;
             if(limit)u.selected=(frames/30)%ui::count;
             auto now=clock_type::now();auto& c=*channels[u.selected];bool tuned=last!=u.selected;
-            if((!u.paused&&now>=next)||tuned||!c.initialized){
-                const auto ms=engine.update(c,frames);
-                bytes+=c.texture_bytes;copy_ms+=ms;++frames;++presented[u.selected];
-                draw(win,c);last=u.selected;u.dirty=false;next=now+16ms;
-            }else if(u.dirty){draw(win,c);u.dirty=false;}
+            if((!u.paused&&(uncapped||now>=next))||tuned||!c.initialized){
+                auto t=engine.update(c,frames);
+                bytes+=c.texture_bytes;copy_ms+=t.copy;++frames;++presented[u.selected];
+                auto begin=clock_type::now();draw(win,c);t.present_host=since(begin);
+                auto& sum=stage[u.selected];sum.generate+=t.generate;sum.convert+=t.convert;sum.copy+=t.copy;sum.map_host+=t.map_host;sum.unmap_host+=t.unmap_host;sum.wait_host+=t.wait_host;sum.update_host+=t.update_host;sum.present_host+=t.present_host;
+                last=u.selected;u.dirty=false;next=now+16ms;
+            }else if(u.dirty){auto begin=clock_type::now();draw(win,c);redraw_ms+=since(begin);u.dirty=false;}
             if(tuned||now-last_title>=250ms){
                 std::ostringstream title;title<<"Roots CUDA GL | SYNTHETIC "<<u.selected+1<<"/3 | VA 0x"<<std::hex<<c.base<<std::dec
                     <<" | "<<c.w<<"x"<<c.h<<" "<<format_name(c.format)<<" -> RGBA"<<" | copy "<<std::fixed<<std::setprecision(2)
                     <<(copy_ms?bytes/copy_ms/1e6:0)<<" GB/s | "<<(u.paused?"Paused | ":"")<<"Left/Right";
                 SetWindowTextA(win.hwnd,title.str().c_str());last_title=now;
             }
-            std::this_thread::sleep_for(1ms);
+            if(!uncapped||u.paused)std::this_thread::sleep_for(1ms);
         }
         const auto elapsed=std::chrono::duration<double,std::milli>(clock_type::now()-start).count();
         std::cout<<"cuda_gl_preview frames="<<frames<<" channels_presented="<<presented[0]<<","<<presented[1]<<","<<presented[2]
             <<" texture_copy_bytes="<<bytes<<" copy_event_ms="<<copy_ms<<" copy_event_GBps="<<(copy_ms?bytes/copy_ms/1e6:0)
             <<" elapsed_ms="<<elapsed<<" host_frame_upload_bytes=0 host_frame_readback_bytes=0 external_allocations_read=no\n";
+        for(unsigned i=0;i<channels.size();++i)if(presented[i]){
+            const auto& t=stage[i];const auto n=presented[i];
+            std::cout<<"channel_timing="<<i+1<<" frames="<<n
+                <<" gpu_generate_ms="<<t.generate<<" gpu_convert_ms="<<t.convert<<" gpu_copy_ms="<<t.copy
+                <<" host_map_ms="<<t.map_host<<" host_unmap_ms="<<t.unmap_host<<" host_wait_ms="<<t.wait_host
+                <<" host_update_ms="<<t.update_host<<" host_present_ms="<<t.present_host
+                <<" avg_update_ms="<<t.update_host/n<<" avg_present_ms="<<t.present_host/n<<'\n';
+        }
+        std::cout<<"redraw_host_ms="<<redraw_ms<<" texture_slots="<<slot_count<<" async_overlap_claimed=no\n";
         return limit&&frames!=limit?1:0;
     }catch(const std::exception& e){std::cerr<<"CUDA GL preview: "<<e.what()<<'\n';return 1;}
 }
