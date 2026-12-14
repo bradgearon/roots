@@ -40,8 +40,8 @@ runtime.compiler().emit_aot(compiled,"trusted-ptx");
 Use the existing compile-tensor-aot.py / ptxas pipeline and
 ROOTS_TENSOR_AOT_DIR for CUBIN publication. The AOT emitter itself emits PTX
 only. JIT/hybrid use the existing CUDA executor's trusted generated sources,
-exact-source module loading and cache; the facade does not implement strict
-AOT-only or JIT-only GPU module selection. Reference execution currently
+exact-source module loading and cache. The CUDA adapter accepts explicit
+AOT-only and JIT-only module policies on the existing executor. Reference execution currently
 revalidates through the existing interpreter rather than executing the saved
 pass plan directly. Never retain pointers from owner callbacks.
 
@@ -154,7 +154,7 @@ interface. Reference/prepared/AOT can start cold; hot JIT becomes eligible
 after successful calls and only wins if measured steady costs plus setup
 amortize over the expected reuse horizon. AOT mode admits only already ready
 native-AOT providers; those providers must enforce no-JIT themselves.
-Existing CUDA automatic mode is not strict AOT. A failed dispatch is never
+Existing CUDA hybrid mode is not strict AOT. A failed dispatch is never
 retried; only successful completion updates counters and readiness.
 This is a policy/controller over existing backends, not a new code emitter,
 .NET CLR dependency, persistent PGO store or actual hardware qualification.
@@ -165,3 +165,17 @@ and then Fabric Move to a GPU endpoint. Only catalog-declared peer_ingress
 buffers are considered for RM pulls; the executor verifies actual RAM.
 This is bounded two-hop placement using supplied costs, not a global
 network discovery or reservation algorithm.
+
+### CUDA module policies
+
+The existing tensor_module_loader and cuda_executor accept a fixed
+module_load_policy (hybrid, aot_only, jit_only). Hybrid preserves existing
+behavior. AOT-only rejects a missing exact-source CUBIN for the current SM,
+including missing generic interpreter/reduction modules; no PTX fallback.
+JIT-only ignores the AOT directory. The public execute_cuda facade rejects
+mismatched strict compilation/executor modes. MixedCudaProvider can select
+the existing compiled route explicitly for hot JIT specialization. Cache
+entries cannot cross policies because each executor owns its existing cache.
+This policy covers modules loaded by tensor_module_loader, not externally
+linked RAX/cuBLAS libraries or driver internals. Hardware validation and
+complete native artifact inventories remain required.

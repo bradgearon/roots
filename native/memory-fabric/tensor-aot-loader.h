@@ -7,7 +7,9 @@
 namespace roots::memory::compute::tensor {
 // Owner-selected LOCAL build artifacts only; do not point this at an
 // untrusted or writable-by-peers directory. CUBINs execute native GPU code.
+enum class module_load_policy { hybrid, aot_only, jit_only };
 class tensor_module_loader {
+    const module_load_policy policy_;
     std::filesystem::path directory_;
     static std::vector<unsigned char> read(const std::filesystem::path& path,uint64_t limit){
         std::error_code error;auto size=std::filesystem::file_size(path,error);
@@ -20,9 +22,13 @@ class tensor_module_loader {
     }
 public:
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
-    tensor_module_loader(){
-        if(auto* p=std::getenv("ROOTS_TENSOR_AOT_DIR");p&&*p)directory_=std::filesystem::u8path(p);
+    explicit tensor_module_loader(module_load_policy policy=module_load_policy::hybrid):policy_(policy){
+        if(policy!=module_load_policy::hybrid&&policy!=module_load_policy::aot_only&&policy!=module_load_policy::jit_only)
+            throw std::invalid_argument("tensor module loading policy");
+        if(policy_!=module_load_policy::jit_only)
+            if(auto* p=std::getenv("ROOTS_TENSOR_AOT_DIR");p&&*p)directory_=std::filesystem::u8path(p);
     }
+    module_load_policy policy()const noexcept{return policy_;}
     bool available(std::string_view source)const{
         if(directory_.empty())return false;
         CUdevice dev;int major=0,minor=0;
@@ -52,6 +58,8 @@ public:
             }
             ++aot_misses;
         }
+        if(policy_==module_load_policy::aot_only)
+            throw std::runtime_error("strict tensor AOT: missing exact-source architecture CUBIN");
         std::string ptx(source);
         native_cuda_check(cuModuleLoadData(module,ptx.c_str()),"load tensor PTX");
         ++ptx_loads;
