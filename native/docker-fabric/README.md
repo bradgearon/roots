@@ -1162,3 +1162,49 @@ The desktop capture mode is still separate: it previews visible
 motion and excludes the tuner window from capture where supported.
 Neither mode acquires private application VRAM or protected media
 by bypassing OS/decoder restrictions.
+
+
+### GPU-only CUDA/OpenGL texture preview
+
+The separate Windows executable does not link D3D11/DXGI, VLC or the
+GDI pixel rendering path. Configure the memory-fabric CUDA driver build:
+
+    cmake -S native/memory-fabric -B build/memory-fabric -DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON
+    cmake --build build/memory-fabric --config Release --target fabric-video-gl
+    .\build\memory-fabric\Release\fabric-video-gl.exe
+
+Or configure the docker-fabric CMake project with
+-DROOTS_VIDEO_CUDA_PREVIEW=ON and build the same target.
+This requires a desktop OpenGL context backed by a CUDA-capable NVIDIA
+GPU. The executable queries that context with cuGLGetDevices and uses
+the matching device, not an arbitrary CUDA ordinal. If it reports no
+CUDA device, select the NVIDIA high-performance GPU for the executable
+in Windows graphics settings and reopen it.
+
+Three owned, GPU-generated animated sources are used for qualification:
+512x512 RGBA (direct), 640x480 BGRA (GPU channel swap), and 1280x720
+tightly packed NV12 (GPU BT.601 limited-range conversion to RGBA).
+The source ranges are owned and bounds-checked using cuMemGetAddressRange.
+Each source has a persistent registered OpenGL RGBA8 texture.
+The conversion is optional for RGBA, and conversion scratch is device
+memory. CUDA maps the texture, performs cuMemcpy2DAsync from the
+device allocation to the mapped CUarray, unmaps it, retires the stream,
+and OpenGL presents the texture. No frame pixels are generated on,
+uploaded from, or read back to CPU memory by this preview path.
+The host only submits commands and handles the window.
+
+Left/Right changes channels with wraparound, Space pauses, Q/Escape
+closes. The title shows the selected source VA, dimensions, format and
+copy-event throughput. To run a bounded interactive qualification:
+
+    .\build\memory-fabric\Release\fabric-video-gl.exe --frames 90
+
+This automatically presents 30 frames per source and reports the
+number of frames, channels presented, texture copy bytes, CUDA event
+copy interval and wall time. Event throughput excludes source generation,
+pixel conversion and presentation; it is not a physical bus counter.
+This is visual/interop qualification, not byte-for-byte display readback.
+No existing third-party allocations are acquired; addresses are valid
+only for the lifetime of these owned allocations. Arbitrary external
+addresses and unknown tiled/padded/protected textures are not supported.
+There is no automatic desktop or VLC fallback.
