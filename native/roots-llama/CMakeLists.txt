@@ -169,6 +169,38 @@ static std::vector<Packed> compress(]=])
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-spark.cpp.tmp" "${encoder_spark}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-spark.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-spark.cpp" COPYONLY)
   set(encoder_text "${rct_general_text}")
+  # One source tile read/dequantizes on an independent CPU worker while
+  # the current tile encodes and verifies. Only this worker touches the
+  # stream; the future joins before the source file is destroyed.
+  set(old [=[    // Canonical row-major tile order. Keep only one source tile in memory.]=])
+  set(new [=[    const bool prefetch=rct_cuda_encoder_enabled();
+    std::future<std::vector<float>> next_tile;
+    auto read_next=[&](unsigned r,unsigned c){
+        return std::async(std::launch::async,[&,r,c]{
+            return read_tile(f,s,r,c,std::min(2048u,s.rows-r),std::min(4096u,s.cols-c));
+        });
+    };
+    if(prefetch)next_tile=read_next(0,0);
+    // Bounded read-ahead: at most one current and one next source tile.]=])
+  string(FIND "${encoder_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT encoder prefetch loop anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_text "${encoder_text}")
+  set(old [=[        auto w=read_tile(f,s,r,c,rows,cols);]=])
+  set(new [=[        auto w=prefetch?next_tile.get():read_tile(f,s,r,c,rows,cols);
+        if(prefetch){
+            unsigned nr=r,nc=c+4096;
+            if(nc>=s.cols){nc=0;nr+=2048;}
+            if(nr<s.rows)next_tile=read_next(nr,nc);
+        }]=])
+  string(FIND "${encoder_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT encoder prefetch source anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_text "${encoder_text}")
+  string(PREPEND encoder_text "#include <future>\n")
+
   string(REPLACE [=[#include "spark-probe.cpp"]=] [=[#include "rct-encoder-spark.cpp"]=] encoder_text "${encoder_text}")
   string(REPLACE [=[static void encode(const char* model,]=] [=[#include "encoder-verify.h"
 static void encode(const char* model,]=] encoder_text "${encoder_text}")
