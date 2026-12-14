@@ -68,6 +68,7 @@ class live_paged_weights {
     bool pack_enabled_=false,native_ffn_enabled_=false,native_plan_started_=false;
     bool batch_enabled_=false,resident_fast_enabled_=false,fast_active_=false,evict_batch_enabled_=false;
     bool auto_policy_=false,allow_qwen2_=false,resident_only_=false,resident_lean_=false;
+    bool rct_catalog_=false; // explicit hybrid catalog; archive-backed and fixed tensors remain separately owned
     std::vector<std::vector<size_t>> lean_dependencies_;
     uint64_t lean_windows_=0;
     std::string architecture_,auto_strategy_;
@@ -642,6 +643,15 @@ public:
             (void)cuDevicePrimaryCtxRelease(dma_device_);
         }
     }
+    // RCT uses the same dense graph pager, but its immutable catalog
+    // excludes archive-backed tensors and permits separately resident
+    // embeddings/norms/output. No pooled idle physical allocation: owner
+    // cap reductions must actually release VRAM to other clients.
+    void enable_rct_catalog(){
+        require(mode_=="weights"&&!pool_enabled_&&!global_&&!pin_limit_&&!native_pair_enabled_&&
+            !native_ffn_enabled_&&!auto_policy_&&policy_=="next-use","RCT pager configuration");
+        rct_catalog_=true;
+    }
     void configure(llama_model_params& mp,ggml_backend_dev_t device){
         require(device&&budget_,"paged device or budget missing");
         device_=device;
@@ -679,7 +689,8 @@ public:
         char arch[64]={},experts[64]={};
         require(llama_model_meta_val_str(model,"general.architecture",arch,sizeof(arch))>0,"paged model architecture unavailable");
         architecture_=arch;
-        require(architecture_=="gemma4"||(allow_qwen2_&&architecture_=="qwen2"&&mode_=="weights"&&!global_&&!native_pair_enabled_),
+        require(architecture_=="gemma4"||(allow_qwen2_&&architecture_=="qwen2"&&mode_=="weights"&&!global_&&!native_pair_enabled_)||
+            (rct_catalog_&&(architecture_=="llama"||architecture_=="mistral3"||architecture_=="qwen2")),
             "paged mode supports dense Gemma4 or explicitly enabled dense Qwen2 weights");
         const auto expert_key=architecture_+".expert_count";
         int n=llama_model_meta_val_str(model,expert_key.c_str(),experts,sizeof(experts));
@@ -803,7 +814,7 @@ public:
         }
         if(mode_=="weights"){
             require(selected_names==catalog_,"stock GPU catalog not fully resolved");
-            for(const auto& item:model->tensors_by_name){
+            if(!rct_catalog_)for(const auto& item:model->tensors_by_name){
                 auto* t=item.second;
                 if(t&&t->buffer&&!ggml_backend_buffer_is_host(t->buffer)&&
                    ggml_backend_buffer_get_usage(t->buffer)==GGML_BACKEND_BUFFER_USAGE_WEIGHTS)
@@ -834,7 +845,7 @@ public:
         std::cout<<"live_page_setup mode="<<mode_<<" tensors="<<entries_.size()
             <<" reserved_bytes="<<reserved_<<" physical_budget_bytes="<<budget_
             <<" initial_backed_bytes=0 catalog_names="<<selected_names.size()
-            <<" all_stock_gpu_weights="<<(mode_=="weights"?"yes":"no")<<std::endl;
+            <<" all_stock_gpu_weights="<<(mode_=="weights"&&!rct_catalog_?"yes":"no")<<" rct_hybrid_catalog="<<(rct_catalog_?"yes":"no")<<std::endl;
     }
     void restore_bindings()noexcept{
         // Guard runs after context destruction but BEFORE model host storage
@@ -866,6 +877,21 @@ public:
         ~scope(){if(active_)roots_live_graph_set(old_);}
         scope(const scope&)=delete;scope& operator=(const scope&)=delete;
     };
+    roots_live_graph_hook& graph_hook() noexcept{return hook_;}
+    uint64_t catalog_bytes()const noexcept{return reserved_;}
+    uint64_t budget()const noexcept{return budget_;}
+    void resize_rct_budget(uint64_t cap){
+        require(rct_catalog_&&!pool_&&!global_&&!pin_limit_,"RCT elastic budget owner");
+        wait_dma();
+        require(cap>0,"RCT GPU paging capacity unavailable");
+        for(const auto& e:entries_)require(e->charge<=cap,"RCT VRAM policy cannot fit largest indivisible page");
+        while(backed_>cap){
+            entry* victim=nullptr;
+            for(auto& e:entries_)if(roots_cuda_weight_vmm_backed(e->buffer)&&(!victim||e->last<victim->last))victim=e.get();
+            require(victim,"RCT budget reclaim victim");evict(*victim);
+        }
+        budget_=cap;verify();
+    }
     void check_failure(){if(failure_)std::rethrow_exception(failure_);}
     void check_plan_complete()const{if(policy_=="next-use"&&executing_plan_)require(consumed_nodes_==planned_nodes_,"incomplete live lookahead plan");require(!dma_pending_,"DMA publication incomplete at graph end");}
     void link_peer(live_paged_weights& peer){

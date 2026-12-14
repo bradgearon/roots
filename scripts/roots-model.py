@@ -233,6 +233,12 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens,qualificati
         ttft_ms=float(s[0]["ttft_median_ms"]),
         first_token_from_launch_ms=float(boot[0]["startup_ms"])+float(g[0]["request_ttft_ms"]))
     if stream:row["streaming"]=overlap[0]
+    if "--map" in extra and not stream:
+        pipeline=fields(result,"rct_startup_pipeline=yes")
+        require(len(pipeline)==1 and pipeline[0].get("source")=="rootsmap" and
+            pipeline[0].get("complete_integrity")=="yes" and int(pipeline[0].get("direct_upload_bytes",0))>0,
+            "RootsMap direct upload coverage missing")
+        row["ingress"]=pipeline[0]
     if "--rax-live" in extra:
         admission=fields(result,"rax_speed_admission=yes")
         require(len(admission)==1,"RAX admission timing missing; rebuild native runtime")
@@ -378,9 +384,9 @@ def select_route(rows,goal,minimum=5):
         if metric(r)<metric(best)*(1-minimum/100):best=r
     return best
 
-def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualification="full"):
+def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualification="full",storage="auto"):
     if policy=="off":return
-    baseline=select_route([x for x in rows if "--cuda-streaming" not in x["args"]],goal)
+    baseline=select_route(storage_candidates([x for x in rows if "--cuda-streaming" not in x["args"]],storage),goal)
     family="all" if policy in ("auto","all") else policy
     label="rax-"+family
     try:
@@ -463,7 +469,7 @@ def main_prepare(a):
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
         prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,qualification=a.qualification,reuse_encoded=str(a.reuse_encoded.resolve()) if a.reuse_encoded else None,quality=[a.min_agreement,a.max_kl,a.max_nll],
-        map=opt.map_identity(requested) if requested else None,
+        map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
     # JSON round trip normalizes tuples for stable comparison.
@@ -512,8 +518,14 @@ def main_prepare(a):
             # endpoints. The compact path authenticates every consumed block.
             try:
                 stage(8,"Storage array","Reuse or create RootsMap; remove archive-backed blocks and distribute packed shards")
+                if a.storage=="mapped":raise StopIteration
                 chosen=preferred_map(source,requested)
                 if chosen is None:chosen=opt.prepare_map(engine,source,trial/"original.rootsmap",channels)
+                if a.storage!="mapped":
+                    rows.append(dict(array_trial(engine,package,chosen,trial,a.prompt,a.context,bench_tokens,a.qualification,reference),tokens=a.tokens))
+                # Quick mode reuses existing shards instead of allocating another whole model.
+                if a.qualification=="quick" or a.storage=="mapped":
+                    raise StopIteration
                 compact=trial/"compact";packed=trial/"packed.rootsmap"
                 run([engine,"prepare-compact",package,compact,"1"],trial/"compact.log")
                 # Preserve an existing tuned layout unless the operator
@@ -538,10 +550,12 @@ def main_prepare(a):
                         rows.append(dict(streamed,package=str(compact),tokens=a.tokens))
                     except (ValueError,OSError,subprocess.SubprocessError) as e:
                         failures.append(str(e));progress("detail","fallback",str(e))
+            except StopIteration:
+                pass
             except (ValueError,OSError,subprocess.SubprocessError) as e:
                 failures.append(str(e));progress("detail","fallback",str(e))
-            try_rax(engine,rows,failures,trial,a.prompt,a.context,bench_tokens,a.goal,a.rax,a.qualification)
-            best=select_route(rows,a.goal)
+            try_rax(engine,rows,failures,trial,a.prompt,a.context,bench_tokens,a.goal,a.rax,a.qualification,a.storage)
+            best=select_route(storage_candidates(rows,a.storage),a.goal)
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
                 placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),arithmetic="RCT hybrid",
@@ -556,7 +570,7 @@ def main_prepare(a):
     finally:
         lock.unlink(missing_ok=True)
 
-def validate(p,verify_source=False):
+def validate(p,verify_source=False,engine_override=None):
     c=p["config"]
     select_gpu(c["device_uuid"])
     require(c["schema"]==1 and c["format"] in ("gguf","rct"),"unsupported model plan schema or format")
@@ -579,8 +593,13 @@ def validate(p,verify_source=False):
         require(current==expected,"source model identity changed")
     # The native RCT package is self-contained; the original GGUF is not
     # a runtime dependency. Its digest remains in the preparation provenance.
-    require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],
-        "runtime or hardware changed; "+("use roots requalify --plan PLAN (no reencoding)" if c["format"]=="rct" else "replan"))
+    require(opt.hardware()==c["hardware"],"hardware changed; requalify on the current device")
+    if engine_override is None:
+        require(opt.identity(c["engine"]["path"],True)==c["engine"],
+            "runtime changed; "+("use roots requalify --plan PLAN (no reencoding)" if c["format"]=="rct" else "replan"))
+    else:
+        require(c["format"]=="rct" and engine_override.resolve(strict=True).is_file(),"explicit local RCT engine required")
+        print("roots_engine_override=explicit runtime_requalification_required=yes path="+str(engine_override),file=sys.stderr,flush=True)
     if c["format"]=="gguf":
         require(sha(Path(p["profile"]))==p["profile_sha256"],"stock profile changed")
         opt.check_single_profile(json.loads(Path(p["profile"]).read_text(encoding="utf-8")))
@@ -621,26 +640,30 @@ def requalify(a):
     original_hash=next((x["token_sha256"] for x in old["candidates"] if x["label"]==old["route"]),None)
     require(ref["token_sha256"]==original_hash,"requalified runtime token mismatch against prior qualified plan")
     rows=[dict(ref,package=str(package),tokens=tokens)]
-    if not (package/"compact.zero-blocks").exists():
+    if a.storage!="mapped" and not (package/"compact.zero-blocks").exists():
         try:
             stage(8,"Storage array","Prepare compact shards and retain original model files")
             source=Path(c["source"]["path"])
             chosen=preferred_map(source,a.map or (Path(c["map"]["path"]) if c.get("map") else None))
             require(chosen is not None,"original RootsMap unavailable")
-            # Preserve the completed archives; create new compact shards only.
+            rows.append(array_trial(engine,package,chosen,entry,prompt,context,tokens,a.qualification,ref))
+            if a.qualification=="quick":raise StopIteration
+            # Full diagnostic mode can additionally create compact shards.
             compact=entry/"compact";packed=entry/"packed.rootsmap"
             run([engine,"prepare-compact",package,compact,"1"],entry/"compact.log")
             run([engine,"prepare-packed-map",compact,chosen,packed],entry/"packed.log")
             row=rct_trial(engine,compact,packed_flags(packed),entry,"packed",prompt,context,tokens,a.qualification)
             require(row["token_sha256"]==ref["token_sha256"],"packed route token mismatch")
             rows.append(dict(row,package=str(compact),tokens=tokens))
+        except StopIteration:
+            pass
         except (ValueError,OSError,subprocess.SubprocessError) as e:
-            failures.append(str(e));print("Packed route rejected:",e,flush=True)
-    stage(9,"Route qualification","Compare measured packed and audited RAX routes")
-    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax,a.qualification)
-    best=select_route(rows,goal)
+            failures.append(str(e));print("Array/packed route rejected:",e,flush=True)
+    stage(9,"Route qualification","Compare measured array and audited RAX routes")
+    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax,a.qualification,a.storage)
+    best=select_route(storage_candidates(rows,a.storage),goal)
     c.update(engine=opt.identity(engine,True),planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
-        hardware=opt.hardware(),rct_layers=layers,layers=layers,goal=goal,rax=a.rax)
+        hardware=opt.hardware(),rct_layers=layers,layers=layers,goal=goal,rax=a.rax,storage=a.storage)
     result=dict(old,config=c,route=best["label"],package=best["package"],args=best["args"],
         package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
         placement=dict(device="CUDA0",requested_gpu_layers=layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),
@@ -651,41 +674,162 @@ def requalify(a):
     print("roots_model_plan="+json.dumps(dict(path=str(plan),reused=False,format="rct")),flush=True)
     return 0
 
-def replay(a):
-    p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
-    prompt=a.prompt or c["prompt"];tokens=a.tokens or c["tokens"]
-    require(1<=tokens<=1024,"token limit")
+def run_resident(a):
+    # Use exactly the retained server transport and native ResidentModel.
+    # Do not translate an RCT archive plan into a raw GGUF silently.
+    sys.path.insert(0,str(ROOT/"native/memory-fabric"))
+    from rax_http_backend import RaxDecoder
+    require(a.rax in ("plan","all"),"resident RAX uses the server's native execution policy")
+    require(not a.map and not a.verify_source and not a.full_audit,"resident host owns its own ingress and qualification")
     require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
-    if c["format"]=="gguf":
-        require(a.rax in ("plan","off") and not a.benchmark and not a.interactive,"these options require an RCT plan")
-        cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",prompt,"--tokens",tokens]
-    else:
-        flags=profile_args(p)
-        if a.rax!="plan":
-            for flag in ("--rax-live","--rax-backend-filter"):
-                if flag in flags:
-                    i=flags.index(flag);del flags[i:i+2]
-            if a.rax!="off":
-                require("--cuda-streaming" not in flags,"RAX requires non-streaming route; requalify with quick mode")
-                flags+=["--rax-live","4","--rax-backend-filter",a.rax]
+    a.gguf=a.model.resolve(strict=True)
+    require(a.gguf.is_file() and a.gguf.suffix.lower()==".gguf","resident RAX requires a single GGUF")
+    require(a.selection is None or isinstance(a.selection,str),"resident selection")
+    a.selection=a.selection or "gpu@auto+elastic+workers"
+    a.gpu_layers=a.gpu_layers or 30
+    a.context=a.context or 512
+    a.threads=a.threads or 20
+    a.threads_batch=a.threads_batch or 24
+    a.exe=(a.host or ROOT/"build/rct/Release/roots-rax-host.exe").resolve(strict=True)
+    tokens=a.tokens or 128
+    require(1<=tokens<=1024 and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
+        1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
+    print("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api",flush=True)
+    start=time.monotonic()
+    decoder=RaxDecoder(a)
+    try:
+        print("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=(time.monotonic()-start)*1000)),flush=True)
+        def complete(prompt):
+            result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0))
+            print(result["content"],flush=True)
+            print("roots_resident_generation="+json.dumps(dict(result["telemetry"],
+                tokens_predicted=result["tokens_predicted"],tokens_evaluated=result["tokens_evaluated"])),flush=True)
+            return result
         if a.interactive:
-            require("--cuda-streaming" not in flags,"interactive requires non-streaming route")
-        cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--tokens",tokens,*flags]
-        if a.interactive:cmd+=["--interactive"]
-        else:cmd+=["--prompt",prompt]
-        if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
-    env=dict(os.environ)
+            for line in iter(lambda: input("> "),None):
+                if line=="/quit":break
+                if line:complete(line)
+        else:
+            prompt=a.prompt or PROMPT
+            samples=[]
+            for _ in range(a.benchmark or 1):
+                result=complete(prompt)
+                samples.append(result["telemetry"]["tokens_per_second"])
+            if a.benchmark:
+                import statistics
+                print("roots_resident_benchmark="+json.dumps(dict(samples=len(samples),
+                    decode_tps_median=statistics.median(samples),decode_tps_min=min(samples),decode_tps_max=max(samples),
+                    same_retained_model=True)),flush=True)
+        return 0
+    except EOFError:
+        return 0
+    finally:
+        decoder.close()
+
+def rct_launch(a,serve=False):
+    p=json.loads(a.plan.read_text(encoding="utf-8"))
+    c=p["config"];require(c["format"]=="rct","RCT plan required")
+    # An explicit local engine override is experimental; package identity,
+    # device identity and native per-block verification remain mandatory.
+    validate(p,a.verify_source,engine_override=a.host)
+    engine=(a.host.resolve(strict=True) if a.host else c["engine"]["path"])
+    workers=a.selection is not None
+    require(not workers or a.selection in ("gpu@auto+workers","gpu@auto+elastic+workers"),
+        "RCT worker selection must be gpu@auto+workers or gpu@auto+elastic+workers")
+    require(a.gpu_layers is None,"RCT workers own logical placement; do not specify --gpu-layers")
+    flags=profile_args(p)
+    compact=(Path(p["package"])/"compact.zero-blocks").exists()
+    mp=a.map
+    if workers and "--map" not in flags and mp is None and not compact:
+        source=Path(c["source"]["path"])
+        if source.is_file():mp=preferred_map(source)
+        if mp is None and c.get("map"):mp=Path(c["map"]["path"])
+    if mp:
+        require(not compact,"explicit ordinary map requires uncompacted package; retain the saved packed map")
+        flags=array_flags(mp.resolve(strict=True))
+        if a.rax=="plan" and "--rax-live" in p["args"]:
+            for flag in ("--rax-live","--rax-backend-filter"):
+                if flag in p["args"]:
+                    k=p["args"].index(flag);flags+=p["args"][k:k+2]
+    if workers:
+        require("--map" in flags,"RCT workers require existing RootsMap; pass --map PATH")
+        require("--cuda-streaming" not in flags,"RCT workers need the non-streaming array route")
+        flags+=["--workers-auto","1"]
+    if a.rax!="plan" or workers:
+        family=("all" if workers else "plan") if a.rax=="plan" else a.rax
+        for flag in ("--rax-live","--rax-backend-filter"):
+            if flag in flags:
+                k=flags.index(flag);del flags[k:k+2]
+        if family!="off":
+            require("--cuda-streaming" not in flags,"RAX requires non-streaming route")
+            flags+=["--rax-live","4","--rax-backend-filter",family]
+    require(not (serve or a.interactive) or "--cuda-streaming" not in flags,"retained service requires non-streaming route")
+    ctx=a.context or c["context"];tokens=a.tokens or c["tokens"]
+    require(512<=ctx<=8192 and 1<=tokens<=1024,"RCT context/token bounds")
+    cmd=[str(engine),"--package",p["package"],"--speed","--ctx",ctx,"--tokens",tokens,*flags]
+    for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
+        if value is not None:
+            require(1<=value<=128,"thread bounds");cmd += [flag,value]
+    if serve:cmd+=["--serve-native"]
+    elif a.interactive:cmd+=["--interactive"]
+    else:cmd+=["--prompt",a.prompt or c["prompt"]]
+    if a.prompt_mode!="chat":cmd+=["--raw"]
+    if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
+    if "--map" in flags:
+        print("roots_execution_storage=rootsmap map="+str(flags[flags.index("--map")+1]),file=sys.stderr,flush=True)
+    else:print("roots_execution_storage=mapped no_explicit_array=yes",file=sys.stderr,flush=True)
+    chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
+    env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full_audit else chosen.get("qualification","full"))
+    if workers:
+        print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner remote_mesh=no",file=sys.stderr,flush=True)
+    return [str(v) for v in cmd],env
+
+def replay(a):
+    if a.model is not None:return run_resident(a)
+    require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
+    p=json.loads(a.plan.read_text(encoding="utf-8"));c=p["config"]
     if c["format"]=="rct":
-        chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
-        env["ROOTS_RCT_QUALIFICATION"]="full" if a.full_audit else chosen.get("qualification","full")
+        cmd,env=rct_launch(a)
+    else:
+        require(a.selection is None and a.host is None and a.gpu_layers is None and a.context is None and
+            a.threads is None and a.threads_batch is None and a.prompt_mode=="chat" and
+            a.rax in ("plan","off") and not a.benchmark and not a.interactive and not a.map,
+            "these options require an RCT plan")
+        validate(p,a.verify_source)
+        tokens=a.tokens or c["tokens"];require(1<=tokens<=1024,"token limit")
+        cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",a.prompt or c["prompt"],"--tokens",tokens]
+        env=dict(os.environ)
     return subprocess.run([str(v) for v in cmd],check=False,env=env).returncode
 
 
-def packed_flags(packed):
-    return ["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
-        "--startup-overlap-slots","4","--overlap-native","1","--compact-zero-blocks","1","--packed-map","1",
+def array_flags(mp):
+    # Existing authenticated RootsMap ingress, with no new model copy.
+    return ["--startup-route","rootsmap","--map",str(mp),"--startup-direct","1",
+        "--startup-overlap-slots","4","--overlap-native","1",
         "--prefix-route","2","--verify-workers","6","--audit-workers","8","--native-batch","16",
-        "--shared-batch-workspace","1","--map-io-chunk-kib","32768"]
+        "--audit-split","0","--shared-batch-workspace","1","--map-io-chunk-kib","32768",
+        "--map-read-mib","192","--lookahead-mib","768","--map-queue-depth","8"]
+
+def packed_flags(packed):
+    return array_flags(packed)+["--compact-zero-blocks","1","--packed-map","1"]
+
+def array_trial(engine,package,mp,entry,prompt,context,tokens,qualification,reference):
+    row=rct_trial(engine,package,array_flags(mp),entry,"array",prompt,context,tokens,qualification)
+    require(row["token_sha256"]==reference["token_sha256"],"array RCT route token mismatch")
+    row["storage"]=opt.map_identity(mp)
+    return dict(row,package=str(package),tokens=tokens)
+
+def storage_candidates(rows,policy):
+    array=[x for x in rows if "--map" in x["args"] and "--startup-route" in x["args"] and
+        x["args"][x["args"].index("--startup-route")+1]=="rootsmap"]
+    if policy=="array":require(array,"no qualified RootsMap route; see array.log")
+    if policy=="mapped":
+        mapped=[x for x in rows if x not in array]
+        require(mapped,"no qualified mapped route")
+        return mapped
+    if array:return array
+    print("roots_storage_fallback=yes reason=no_qualified_array_route",file=sys.stderr,flush=True)
+    return rows
 
 def qualify_stream(a):
     select_gpu(a.device)
@@ -716,6 +860,31 @@ def self_test():
     assert select_route([baseline,candidate],"startup")==candidate
     assert select_route([baseline,candidate],"decode")==baseline
     assert select_route([baseline,dict(candidate,benchmark_only=True)],"startup")==baseline
+    mapped=dict(baseline,args=[]);array=dict(candidate,args=array_flags("fixture.rootsmap"))
+    assert storage_candidates([mapped,array],"auto")==[array]
+    assert storage_candidates([mapped,array],"mapped")==[mapped]
+    # Regression: the new service and CLI must retain the archive package
+    # even when the explicitly requested worker mode changes placement.
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp:
+        folder=Path(tmp);mp=folder/"tuned.rootsmap";mp.touch()
+        package=folder/"archive";package.mkdir()
+        plan=folder/"model.plan.json"
+        plan.write_text(json.dumps(dict(config=dict(format="rct",engine=dict(path="roots-rct.exe"),
+            context=512,tokens=16,prompt=PROMPT),package=str(package),args=[],route="mapped",
+            candidates=[dict(label="mapped",qualification="quick")])),encoding="utf-8")
+        req=argparse.Namespace(plan=plan,host=None,selection="gpu@auto+elastic+workers",
+            map=mp,rax="all",verify_source=False,full_audit=False,gpu_layers=None,context=None,tokens=16,
+            threads=20,threads_batch=24,interactive=False,benchmark=None,prompt_mode="chat",prompt=None)
+        with patch(__name__+".validate"):
+            cli,_=rct_launch(req);service,_=rct_launch(req,serve=True)
+        for cmd in (cli,service):
+            assert cmd[cmd.index("--package")+1]==str(package)
+            assert cmd[cmd.index("--workers-auto")+1]=="1"
+            assert cmd[cmd.index("--map")+1]==str(mp.resolve())
+            assert cmd[cmd.index("--rax-live")+1]=="4"
+            assert "--gguf" not in cmd
+        assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
     print("roots_model_plan_self_test=yes")
     return 0
 
@@ -737,6 +906,7 @@ def main():
     q.add_argument("--encoder",choices=("cpu","cuda"),default="cpu",help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
     q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
     q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
+    q.add_argument("--storage",choices=("auto","array","mapped"),default="auto",help="Prefer qualified existing RootsMap, require array, or use mapped storage")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--qualification",choices=("quick","full"),default="quick",help="16-token sampled validation or 96-token full diagnostic suite")
@@ -748,12 +918,23 @@ def main():
     b.add_argument("--layers",type=int);b.add_argument("--goal",choices=("startup","decode","total"))
     b.add_argument("--rax",choices=("off","auto","all","q6"),default="auto")
     b.add_argument("--qualification",choices=("quick","full"),default="quick")
-    r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
+    b.add_argument("--storage",choices=("auto","array","mapped"),default="auto")
+    r=sub.add_parser("run")
+    model_input=r.add_mutually_exclusive_group(required=True)
+    model_input.add_argument("--plan",type=Path,help="Qualified RCT/GGUF plan")
+    model_input.add_argument("--model",type=Path,help="Raw GGUF through the same resident RAX host as the server")
+    r.add_argument("--prompt");r.add_argument("--tokens",type=int)
+    r.add_argument("--selection",help="Use gpu@auto+elastic+workers with an RCT plan (experimental dense pager) or raw resident host")
+    r.add_argument("--host",type=Path,help="Explicit local native engine override for RCT tests, or resident RAX host executable")
+    r.add_argument("--gpu-layers",type=int);r.add_argument("--context",type=int)
+    r.add_argument("--threads",type=int);r.add_argument("--threads-batch",type=int)
+    r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="chat")
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
     r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded for independent prompts")
+    r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
     t.add_argument("--device");t.add_argument("--out",type=Path)

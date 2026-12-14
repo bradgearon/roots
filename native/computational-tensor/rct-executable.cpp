@@ -20,6 +20,7 @@
 #include "../memory-fabric/rootsmap-reader.h"
 #include "../memory-fabric/publication-gate.h"
 #include "rax-live.h"
+#include "rct-worker-runtime.h"
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
 struct Sha256{
@@ -1374,7 +1375,7 @@ struct Options{
     unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
     bool limit_explicit=false,ctx_explicit=false;
     unsigned rax_live=0;
-    bool cuda_streaming=false;
+    bool cuda_streaming=false,workers=false,serve=false;
     std::string rax_backend_filter="all";
     float temperature=0;
     bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
@@ -1437,6 +1438,8 @@ static Options options(int argc,char** argv){
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--rax-live")o.rax_live=number(val(),0,4);
         else if(a=="--cuda-streaming")o.cuda_streaming=number(val(),0,1)!=0;
+        else if(a=="--workers-auto")o.workers=number(val(),0,1)!=0;
+        else if(a=="--serve-native"){o.serve=true;o.speed=true;}
         else if(a=="--rax-backend-filter")o.rax_backend_filter=val();
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
@@ -1467,14 +1470,16 @@ static Options options(int argc,char** argv){
         if(!o.ctx_explicit)o.ctx=1024;
         o.temperature=0;
     }
-    if(o.prompt.empty()&&!o.smoke)o.interactive=true;
+    require(!o.workers||(!o.cuda_streaming&&!o.legacy_load&&!o.smoke&&(o.rax_live==0||o.rax_live==4)), "RCT workers require non-streaming dense graph and backend RAX mode");
+    require(!o.serve||(!o.interactive&&!o.speed_test&&!o.smoke&&!o.load_test&&!o.cuda_streaming&&o.prompt.empty()&&o.temperature==0), "native service option conflict");
+    if(o.prompt.empty()&&!o.smoke&&!o.serve)o.interactive=true;
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
         "CUDA streaming requires a known prompt, no isolated/RAX routes or legacy loader");
     return o;
 }
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
-        <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
+        <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw] [--workers-auto 0|1] [--serve-native]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
         <<"              [--rax-backend-filter all|attn|ffn|q4|q5|q6] (mode 4)\n"
@@ -1513,6 +1518,8 @@ struct Generator{
     Package& p;
     roots_rct_omit_state state;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
+    std::unique_ptr<DensePager> pager;
+    DensePager::binding_guard pager_binding{pager};
     std::unique_ptr<Whole> native;
     std::unique_ptr<RaxLive> rax_live;
     std::unique_ptr<llama_context,decltype(&llama_free)> resident_ctx{nullptr,llama_free};
@@ -1522,9 +1529,9 @@ struct Generator{
     std::string last_text;
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
-    unsigned last_decoded=0;
+    unsigned last_decoded=0,last_prompt_tokens=0;
     std::uint64_t logical_bytes=0;
-    explicit Generator(Package& pkg,bool stream=false):p(pkg){
+    explicit Generator(Package& pkg,bool stream=false,bool workers=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
             "CUDA streaming requires authenticated direct RootsMap mode 4");
         state.defer_weights=stream;
@@ -1556,7 +1563,15 @@ struct Generator{
         {
             auto prev=roots_rct_omit_set(&state);
             struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
-            auto path=p.base.string();model=open_model(path.c_str());
+            if(workers){
+                auto catalog=dense_page_catalog(p.base,state);
+                const auto budget=worker_budget(free_gpu(),0,1024ull*1024*1024);
+                require(budget>0,"RCT worker initial VRAM headroom");
+                pager=std::make_unique<DensePager>("weights",0,0,budget,false,catalog,"next-use",
+                    false,true,true,0,false,0,true,false,std::shared_ptr<roots::llama_adapter::live_global_pool>{},
+                    "generic",false,true,false,"block",true,false,false,false,false);
+                pager->enable_rct_catalog();model=open_worker_model(p.base,*pager);
+            }else{auto path=p.base.string();model=open_model(path.c_str());}
         }
         const auto base_end=Clock::now();
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
@@ -1587,6 +1602,12 @@ struct Generator{
             std::cerr<<"rct_startup_archive_prepare=yes matrices="<<p.list.size()<<" complete_integrity=yes\n";
         }else native=std::make_unique<Whole>(p.list,p.weights);
         if(p.startup.audit_workers&&!native->parallel_audit)native->configure_audit(unsigned(p.startup.audit_workers),p.startup.audit_split!=0);
+        if(pager){
+            pager->resize_rct_budget(worker_budget(free_gpu(),0,1024ull*1024*1024));
+            pager->bind(model.get(),256);
+            std::cerr<<"rct_worker_ready=yes catalog_bytes="<<pager->catalog_bytes()<<" budget_bytes="<<pager->budget()
+                <<" logical_gpu_layers=all archive_matrices="<<p.list.size()<<" policy=shared_rax_owner next_use=yes dma_prefetch=yes remote_mesh=no\n";
+        }
         const auto native_join_end=Clock::now();
         std::cerr<<"rct_startup_phases=yes base_open_ms="<<std::chrono::duration<double,std::milli>(base_end-base_begin).count()
             <<" verification_drain_ms="<<std::chrono::duration<double,std::milli>(finish_end-finish_begin).count()
@@ -1627,7 +1648,7 @@ struct Generator{
     }
     unsigned generate(const Options& opt,const std::string& prompt,bool emit=true){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
-        auto input=prompt_tokens(model.get(),prompt,opt.chat);
+        auto input=prompt_tokens(model.get(),prompt,opt.chat);last_prompt_tokens=unsigned(input.size());
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
@@ -1655,6 +1676,9 @@ struct Generator{
         // Each request remains independent: retire previous GPU work and
         // clear logical KV state while retaining context allocations.
         if(reused){llama_synchronize(ctx);auto mem=llama_get_memory(ctx);require(mem,"generation decoder memory");llama_memory_clear(mem,false);}
+        if(pager){llama_synchronize(ctx);auto cap=worker_budget(free_gpu(),pager->backing(),512ull*1024*1024);
+            pager->resize_rct_budget(cap);pager->reset_counts();
+            std::cerr<<"rct_worker_budget=yes cap_bytes="<<cap<<" resident_bytes="<<pager->backing()<<" catalog_bytes="<<pager->catalog_bytes()<<"\n";}
         std::cerr<<"rct_exec_context=yes reused="<<(reused?"yes":"no")<<" context_ms="<<ms(context_start)<<"\n";
         last_tokens.clear();last_text.clear();last_eog=false;last_tps=0;last_wall_tps=0;last_decoded=0;
         auto* v=llama_model_get_vocab(model.get());unsigned nv=llama_vocab_n_tokens(v);
@@ -1673,7 +1697,9 @@ struct Generator{
         std::uint64_t launch_begin=0,token_begin=0;roots_rct_batch_counters(&launch_begin,&token_begin);
         unsigned batches=0;
         auto decode=[&](std::vector<Token>& batch){
-            auto before=native->requests;native->decode(ctx,batch);++batches;
+            auto before=native->requests;
+            if(pager)worker_decode(*native,*pager,ctx,batch);else native->decode(ctx,batch);
+            ++batches;
             require(native->requests-before==p.list.size(),"generation compressed projection coverage");
             if(native->audit){
                 for(auto& e:native->entries)require(e.seen==e.s.ops,"generation native audit coverage");
@@ -1738,6 +1764,7 @@ struct Generator{
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
             <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0"
             <<" token_sha256="<<hash_span(reinterpret_cast<const unsigned char*>(last_tokens.data()),last_tokens.size()*sizeof(Token))<<"\n";
+        if(pager)pager->report("rct-workers",0);
         if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
         return generated;
     }
@@ -1768,6 +1795,74 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
         <<" admission_ms="<<ms(start)<<" scope=per_loaded_model prefill_stock=yes rct_archives_native=yes\n";
 }
 
+// Same bounded text protocol as the retained RAX server. The adapter
+// validates dense status separately from expert-slot accounting.
+static std::string wire_hex(std::string_view input){
+    static constexpr char digits[]="0123456789abcdef";
+    if(input.empty())return "-";
+    std::string out;out.reserve(input.size()*2);
+    for(unsigned char c:input){out+=digits[c>>4];out+=digits[c&15];}
+    return out;
+}
+static std::string wire_unhex(const std::string& h){
+    require(!h.empty()&&h.size()<=131072&&h.size()%2==0,"native prompt hex extent");
+    auto nibble=[](char c)->unsigned{
+        if(c>='0'&&c<='9')return unsigned(c-'0');
+        if(c>='a'&&c<='f')return unsigned(c-'a'+10);
+        throw std::invalid_argument("native prompt hex");
+    };
+    std::string out;out.reserve(h.size()/2);
+    for(size_t i=0;i<h.size();i+=2){auto c=char((nibble(h[i])<<4)|nibble(h[i+1]));require(c!=0,"native prompt NUL");out+=c;}
+    return out;
+}
+static void serve_native(Generator& run,Options& opt){
+    std::uint64_t requests=0;
+    const auto vocab=llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()));
+    auto status=[&](const char* tag){
+        if(run.pager){
+            if(run.resident_ctx)llama_synchronize(run.resident_ctx.get());
+            const auto reserve=(run.resident_ctx?512ull:1024ull)*1024*1024;
+            run.pager->resize_rct_budget(worker_budget(free_gpu(),run.pager->backing(),reserve));
+        }
+        std::cout<<tag<<" version=1 status=ready backend=rct context_capacity="<<opt.ctx
+            <<" vocab="<<vocab<<" archive_matrices="<<run.p.list.size()<<" requests="<<requests
+            <<" logical_weight_bytes="<<run.logical_bytes
+            <<" worker_catalog_bytes="<<(run.pager?run.pager->catalog_bytes():0)
+            <<" worker_resident_bytes="<<(run.pager?run.pager->backing():0)
+            <<" worker_budget_bytes="<<(run.pager?run.pager->budget():0)
+            <<" workers_auto="<<(run.pager?"yes":"no")
+            <<" rax_admitted="<<(run.rax_live?"yes":"no")
+            <<" storage="<<run.p.startup.route<<" remote_mesh=no"<<std::endl;
+    };
+    status("rax_api_ready");
+    for(std::string line;std::getline(std::cin,line);){
+        if(line=="quit")break;
+        if(line=="status"){status("rax_api_status");continue;}
+        std::string prompt,op,h,extra;unsigned n=0;
+        try{
+            require(line.size()<=132096,"native request extent");
+            std::istringstream in(line);
+            require(bool(in>>op>>n>>h)&&!(in>>extra)&&n>=1&&n<=1024&&
+                (op=="complete"||op=="chat"||op=="formatted"),"native request format");
+            prompt=wire_unhex(h);
+            const auto ids=prompt_tokens(run.model.get(),prompt,op=="chat");
+            require(ids.size()+n<=opt.ctx,"native request context extent");
+        }catch(const std::exception&){std::cout<<"rax_api_error code=invalid_request"<<std::endl;continue;}
+        auto request=opt;request.limit=n;request.chat=op=="chat";request.speed=true;
+        // Device/ownership/parity failures terminate the owner, not merely
+        // the request. Never continue with an unqualified CUDA graph.
+        admit_rax(run,request,prompt);
+        const auto generated=run.generate(request,prompt,false);++requests;
+        std::cout<<"rax_api_result tokens=";
+        if(!generated)std::cout<<"-";
+        else for(unsigned i=0;i<generated;++i){if(i)std::cout<<',';std::cout<<run.last_tokens.at(i);}
+        std::cout<<" content_hex="<<wire_hex(run.last_text)<<" prompt_tokens="<<run.last_prompt_tokens
+            <<" generated="<<generated<<" decoded_tokens="<<run.last_decoded
+            <<" stopped="<<(run.last_eog?"yes":"no")<<" prefill_ms="<<run.last_prefill_ms
+            <<" decode_ms="<<(run.last_tps>0?run.last_decoded*1000/run.last_tps:0)
+            <<" tokens_per_second="<<run.last_tps<<std::endl;
+    }
+}
 static std::string normalized_answer(std::string s){
     for(char& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));
     const auto begin=s.find_first_not_of(" \r\n\t");
@@ -1877,7 +1972,7 @@ int main(int argc,char** argv)try{
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto startup_start=Clock::now();
-    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming);
+    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming,o.workers);
     const double startup_ms=ms(startup_start);
     if(o.cuda_streaming){
         std::cerr<<"rct_exec_allocation_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
@@ -1886,6 +1981,7 @@ int main(int argc,char** argv)try{
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
+    if(o.serve){runnable::serve_native(run,o);return 0;}
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
         // Warmup retains the native audit. Every timed request clears its KV

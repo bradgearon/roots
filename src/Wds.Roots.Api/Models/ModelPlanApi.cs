@@ -14,14 +14,18 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
     string? Planner = null, string Python = "python",
     string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false,
-    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto");
+    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto", string StoragePolicy = "auto");
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)
 {
-    public ProcessStartInfo CreateStartInfo(string? prompt = null, int? tokens = null)
+    public ProcessStartInfo CreateStartInfo(string? prompt = null, int? tokens = null,
+        string? map = null, string rax = "plan", string? selection = null, string? host = null)
     {
         if (tokens is < 1 or > 1024) throw new ArgumentOutOfRangeException(nameof(tokens));
+        if (rax is not ("plan" or "off" or "all" or "q6")) throw new ArgumentException("Invalid RAX route.", nameof(rax));
+        if (selection is not (null or "gpu@auto+workers" or "gpu@auto+elastic+workers")) throw new ArgumentException("Invalid RCT worker selection.", nameof(selection));
+        if (Format!="rct" && (map is not null || selection is not null || host is not null || rax is not ("plan" or "off"))) throw new ArgumentException("Explicit ingress, worker or RAX route requires RCT.");
         var start = new ProcessStartInfo(Python) {
             UseShellExecute = false,
             WorkingDirectory = Path.GetDirectoryName(Planner)!
@@ -36,12 +40,78 @@ public sealed record PreparedModelPlan(string Python, string Planner, string Pro
             start.ArgumentList.Add("--tokens");
             start.ArgumentList.Add(tokens.Value.ToString(CultureInfo.InvariantCulture));
         }
+        if (map is not null) { start.ArgumentList.Add("--map");start.ArgumentList.Add(Path.GetFullPath(map)); }
+        if (rax!="plan") { start.ArgumentList.Add("--rax");start.ArgumentList.Add(rax); }
+        if (selection is not null) { start.ArgumentList.Add("--selection");start.ArgumentList.Add(selection); }
+        if (host is not null) { start.ArgumentList.Add("--host");start.ArgumentList.Add(Path.GetFullPath(host)); }
+        return start;
+    }
+
+    /// <summary>Run the authenticated retained RCT API through the same local launcher as RAX.
+    /// Worker mode is opt-in and requires native qualification on the target machine.</summary>
+    public ProcessStartInfo CreateRctServiceStartInfo(string host, string? map = null,
+        int port = 18083, int context = 512, int threads = 20, int threadsBatch = 24,
+        string rax = "all", string selection = "gpu@auto+elastic+workers")
+    {
+        if (Format!="rct" || port is < 1024 or > 65535 || context is < 512 or > 8192 ||
+            threads is < 1 or > 128 || threadsBatch is < 1 or > 128 ||
+            rax is not ("all" or "off" or "q6" or "plan") ||
+            selection is not ("gpu@auto+workers" or "gpu@auto+elastic+workers"))
+            throw new ArgumentException("Invalid retained RCT service policy.");
+        var script=Path.Combine(Path.GetDirectoryName(Planner)!,"Start-RaxModelApi.ps1");
+        if(!File.Exists(script))throw new FileNotFoundException("Roots RAX API launcher",script);
+        var start=new ProcessStartInfo("powershell.exe"){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(Planner)!};
+        foreach(var arg in new[]{"-NoProfile","-File",script,"-Plan",Profile,"-HostExe",Path.GetFullPath(host),
+            "-Selection",selection,"-Rax",rax,"-Port",port.ToString(CultureInfo.InvariantCulture),
+            "-ContextSize",context.ToString(CultureInfo.InvariantCulture),"-Threads",threads.ToString(CultureInfo.InvariantCulture),
+            "-ThreadsBatch",threadsBatch.ToString(CultureInfo.InvariantCulture),"-Python",Python})
+            start.ArgumentList.Add(arg);
+        if(map is not null){start.ArgumentList.Add("-Map");start.ArgumentList.Add(Path.GetFullPath(map));}
         return start;
     }
 }
 
+/// <summary>Local retained RAX session using the same host and transport as the RAX HTTP service.
+/// The host admits only its qualified expert catalog; this is not an RCT archive conversion.</summary>
+public sealed record RaxResidentModelRequest(string Model, string? Host = null,
+    string Selection = "gpu@auto+elastic+workers", int GpuLayers = 30,
+    int Context = 512, int Threads = 20, int ThreadsBatch = 24,
+    string? Planner = null, string Python = "python");
+
 public static partial class ModelOptimizationApi
 {
+    public static ProcessStartInfo CreateRaxResidentStartInfo(RaxResidentModelRequest request,
+        string? prompt = null, int tokens = 128, bool interactive = false,
+        int? benchmark = null, string promptMode = "chat")
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.GpuLayers is < 1 or > 256 || request.Context is < 128 or > 131072 ||
+            request.Threads is < 1 or > 128 || request.ThreadsBatch is < 1 or > 128 ||
+            tokens is < 1 or > 1024 || benchmark is < 1 or > 20 ||
+            string.IsNullOrWhiteSpace(request.Selection) ||
+            promptMode is not ("raw" or "chat" or "formatted") ||
+            (interactive && (prompt is not null || benchmark.HasValue)))
+            throw new ArgumentException("Invalid retained RAX execution policy.", nameof(request));
+        string planner = FindPlanner(request.Planner);
+        string model = Path.GetFullPath(request.Model);
+        if (!File.Exists(model)) throw new FileNotFoundException("GGUF model",model);
+        var start = new ProcessStartInfo(request.Python) {
+            UseShellExecute=false, WorkingDirectory=Path.GetDirectoryName(planner)!
+        };
+        void Add(string key,string value){start.ArgumentList.Add(key);start.ArgumentList.Add(value);}
+        string N(int n)=>n.ToString(CultureInfo.InvariantCulture);
+        start.ArgumentList.Add(planner);start.ArgumentList.Add("run");
+        Add("--model",model);Add("--selection",request.Selection);
+        Add("--gpu-layers",N(request.GpuLayers));Add("--context",N(request.Context));
+        Add("--threads",N(request.Threads));Add("--threads-batch",N(request.ThreadsBatch));
+        Add("--tokens",N(tokens));Add("--prompt-mode",promptMode);
+        if(request.Host is not null)Add("--host",Path.GetFullPath(request.Host));
+        if(prompt is not null)Add("--prompt",prompt);
+        if(interactive)start.ArgumentList.Add("--interactive");
+        if(benchmark.HasValue)Add("--benchmark",N(benchmark.Value));
+        return start;
+    }
+
     private static string FindPlanner(string? configured)
     {
         configured = string.IsNullOrWhiteSpace(configured)
@@ -80,6 +150,7 @@ public static partial class ModelOptimizationApi
             (request.TileVerify is not null && request.TileVerify is not ("full" or "gpu")) ||
             request.CpuShare is < 0 or > 50 || request.Qualification is not ("quick" or "full") ||
             request.RaxPolicy is not ("auto" or "off" or "all" or "q6") ||
+            request.StoragePolicy is not ("auto" or "array" or "mapped") ||
             string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("Invalid model plan policy.", nameof(request));
         var start = new ProcessStartInfo(request.Python) {
@@ -96,6 +167,7 @@ public static partial class ModelOptimizationApi
         Add("--context",N(request.Context));Add("--tokens",N(request.Tokens));
         Add("--matrices",N(request.Matrices));Add("--workers",N(request.Workers));Add("--prompt",request.Prompt);
         Add("--coverage",request.Coverage);Add("--rax",request.BenchmarkQ6Rax?"q6":request.RaxPolicy);
+        Add("--storage",request.StoragePolicy);
         Add("--encoder",request.Encoder);Add("--cpu-share",N(request.CpuShare));Add("--qualification",request.Qualification);
         if(request.TileVerify is not null) Add("--tile-verify",request.TileVerify);
         if (request.Engine is not null) Add("--engine",Path.GetFullPath(request.Engine));

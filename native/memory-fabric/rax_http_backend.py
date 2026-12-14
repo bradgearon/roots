@@ -16,7 +16,7 @@ def fields(line):
 
 
 class RaxDecoder:
-    def __init__(self, args, command=None):
+    def __init__(self, args, command=None, env=None):
         cmd = command or [
             str(args.exe.resolve()), str(args.gguf.resolve()),
             str(args.gpu_layers), str(args.context), str(args.threads),
@@ -30,7 +30,7 @@ class RaxDecoder:
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1,
-                                     creationflags=flags)
+                                     creationflags=flags, env=env)
         self.lines = queue.Queue(maxsize=256)
         self.status_data = {}
         self.capacity = 0
@@ -300,3 +300,52 @@ class RaxDecoder:
                     stream.close()
                 except OSError:
                     pass
+
+class RctDecoder(RaxDecoder):
+    """Same retained transport, but the immutable native owner is an RCT package.
+    Do not invent MoE expert-slot accounting for a dense model.
+    """
+    def __init__(self,args):
+        import argparse
+        import importlib.util
+        from pathlib import Path
+        root=Path(__file__).resolve().parents[2]
+        spec=importlib.util.spec_from_file_location("roots_rct_model_planner",root/"scripts/roots-model.py")
+        planner=importlib.util.module_from_spec(spec);spec.loader.exec_module(planner)
+        request=argparse.Namespace(plan=args.plan,host=args.exe,selection=args.selection,
+            map=args.map,rax=args.rax,verify_source=False,full_audit=False,gpu_layers=None,
+            context=args.context,tokens=128,threads=args.threads,threads_batch=args.threads_batch,
+            interactive=False,benchmark=None,prompt_mode="chat",prompt=None)
+        cmd,env=planner.rct_launch(request,serve=True)
+        super().__init__(args,command=cmd,env=env)
+
+    def _status(self,record):
+        try:
+            keys=("context_capacity","vocab","archive_matrices","requests","logical_weight_bytes",
+                  "worker_catalog_bytes","worker_resident_bytes","worker_budget_bytes")
+            values={key:int(record[key]) for key in keys}
+            if (record.get("version")!="1" or record.get("backend")!="rct" or record.get("status")!="ready" or
+                any(v<0 for v in values.values()) or not 512<=values["context_capacity"]<=8192 or
+                not 0<values["vocab"]<1000000 or not 1<=values["archive_matrices"]<=217 or
+                values["logical_weight_bytes"]<=0 or
+                values["worker_resident_bytes"]>min(values["worker_catalog_bytes"],values["worker_budget_bytes"]) or
+                record.get("workers_auto") not in ("yes","no") or record.get("rax_admitted") not in ("yes","no") or
+                record.get("remote_mesh")!="no" or record.get("storage") not in ("mapped","prefetch","rootsmap")):
+                raise ValueError("invalid RCT status")
+            if record["workers_auto"]=="yes" and (not values["worker_catalog_bytes"] or not values["worker_budget_bytes"] or record["storage"]!="rootsmap"):
+                raise ValueError("missing RCT worker ownership")
+            if self.capacity and (self.capacity!=values["context_capacity"] or self.vocab!=values["vocab"]):
+                raise ValueError("RCT model identity changed")
+        except (KeyError,ValueError,OverflowError) as exc:
+            self._abort()
+            raise RuntimeError("invalid native RCT residency status") from exc
+        self.capacity=values["context_capacity"];self.vocab=values["vocab"]
+        self.status_data=dict(record,**values,total_slots=1)
+        return self.status_data.copy()
+
+    def complete(self,body):
+        if not isinstance(body,dict) or not isinstance(body.get("prompt"),str):
+            raise ValueError("RCT service requires a text prompt")
+        result=super().complete(body)
+        result["telemetry"]["backend"]="rct"
+        return result
