@@ -1,0 +1,32 @@
+#include "generic-operation-memo.cuh"
+#include <iostream>
+#include <stdexcept>
+#include <cstring>
+using namespace roots::rax2;
+static void ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
+static void need(bool b){if(!b)throw std::runtime_error("generic operation memo regression");}
+int main()try{
+    constexpr unsigned slots=8,stride=16;
+    std::uint32_t *rec=nullptr,*dirty=nullptr,*state=nullptr,*x=nullptr,*y=nullptr;
+    std::uint64_t* counters=nullptr;
+    ok(cudaMalloc(&rec,slots*stride*4));ok(cudaMalloc(&dirty,slots*4));ok(cudaMalloc(&state,8));
+    ok(cudaMalloc(&x,16));ok(cudaMalloc(&y,12));ok(cudaMalloc(&counters,16));
+    ok(cudaMemset(rec,0,slots*stride*4));ok(cudaMemset(dirty,0,slots*4));ok(cudaMemset(counters,0,16));
+    generic_memo::View v{rec,dirty,counters,state,slots,stride};
+    const std::uint32_t input[]={0x3f800000,0x80000000,0x7fc00001,0x3f000000};
+    const std::uint32_t output[]={0x40000000,0x80000000,0x3f800000};
+    ok(cudaMemcpy(x,input,16,cudaMemcpyHostToDevice));
+    auto lookup=[&](unsigned tensor,unsigned op,bool hit){
+        ok(generic_memo::lookup(v,tensor,op,reinterpret_cast<const float*>(x),4,reinterpret_cast<float*>(y),3,nullptr));
+        unsigned flags[2];ok(cudaMemcpy(flags,state,8,cudaMemcpyDeviceToHost));need(bool(flags[0])==hit);
+    };
+    lookup(3,1,false);ok(cudaMemcpy(y,output,12,cudaMemcpyHostToDevice));
+    ok(generic_memo::save(v,3,1,reinterpret_cast<const float*>(x),4,reinterpret_cast<const float*>(y),3,nullptr));
+    ok(cudaMemset(y,0,12));lookup(3,1,true);
+    std::uint32_t actual[3];ok(cudaMemcpy(actual,y,12,cudaMemcpyDeviceToHost));need(!std::memcmp(actual,output,12));
+    lookup(3,2,false);lookup(4,1,false);
+    std::uint32_t changed=0;ok(cudaMemcpy(x+1,&changed,4,cudaMemcpyHostToDevice));lookup(3,1,false);
+    std::uint64_t count[2];ok(cudaMemcpy(count,counters,16,cudaMemcpyDeviceToHost));need(count[0]==5&&count[1]==1);
+    cudaFree(counters);cudaFree(y);cudaFree(x);cudaFree(state);cudaFree(dirty);cudaFree(rec);
+    std::cout<<"rax_generic_memo_validated=yes exact_bits=yes tensor_op_identity=yes\n";return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

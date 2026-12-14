@@ -1863,7 +1863,7 @@ static void enable_general_memo(Generator& run,const Options& o){
         int driver=0,runtime=0;cudaDeviceProp prop{};
         require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
             cudaGetDeviceProperties(&prop,0)==cudaSuccess,"memo device identity");
-        key<<"RCT-MEMO-1|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
+        key<<"RCT-MEMO-2|"<<run.p.manifest_identity<<'|'<<o.ctx<<'|'<<o.threads<<'|'<<o.threads_batch
            <<'|'<<o.rax_live<<'|'<<o.rax_backend_filter<<'|'<<run.p.mode<<'|'<<budget
            <<'|'<<driver<<'|'<<runtime<<'|'<<run.p.startup.native_batch<<'|'<<run.p.startup.shared_batch;
         if(auto* layers=std::getenv("ROOTS_RCT_GPU_LAYERS"))key<<'|'<<layers;
@@ -1874,7 +1874,23 @@ static void enable_general_memo(Generator& run,const Options& o){
         fs::path dir;
         if(auto* value=std::getenv("ROOTS_RAX_PERSIST_DIR");value&&*value)dir=fs::u8path(value);
         else if(auto* local=std::getenv("LOCALAPPDATA");local&&*local)dir=fs::u8path(local)/"Roots"/"RaxCache";
-        run.memo=std::make_unique<GeneralMemo>(*run.native,dir,h.finish(),run.p.file_bytes,budget);
+        // Stable tensor IDs are the immutable GGUF directory positions,
+        // not the set/order of projections visited during startup audit.
+        std::map<std::string,unsigned> identities;
+        if(run.rax_live){
+            gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
+            const auto base=run.p.base.string();
+            std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(base.c_str(),params),gguf_free);
+            require(g&&gguf_get_n_tensors(g.get())<0x7fffffffull,"memo tensor directory");
+            for(int64_t t=0;t<gguf_get_n_tensors(g.get());++t){
+                const auto* name=gguf_get_tensor_name(g.get(),t);
+                require(name&&identities.emplace(name,0x80000000u+unsigned(t)).second,"memo tensor identity");
+            }
+        }
+        // Retire captured nonmemo graphs before binding the mapped table.
+        if(run.resident_ctx){llama_synchronize(run.resident_ctx.get());run.resident_ctx.reset();run.resident_context_size=0;}
+        if(run.rax_live)run.rax_live->reset_backend_stream();
+        run.memo=std::make_unique<GeneralMemo>(*run.native,run.rax_live.get(),identities,dir,h.finish(),run.p.file_bytes,budget);
     }catch(const std::exception& e){std::cerr<<"rct_operation_memo=no reason="<<e.what()<<"\n";}
 }
 static std::atomic<httplib::Server*> active_server{nullptr};
