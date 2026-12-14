@@ -1,4 +1,5 @@
 #include "tensor-audio.h"
+#include "qwen-shared-dac.h"
 #include "tensor-cuda-executor.h"
 #include "tensor-ggml-lowering.h"
 #include "gguf-cuda-range-loader.h"
@@ -31,8 +32,9 @@ struct object{
 int main(int argc,char** argv){
     int devices=0;if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&devices)!=CUDA_SUCCESS||!devices)return 77;
     try{
-        const bool serve=argc==5&&std::string(argv[4])=="--serve";
-        require(argc==4||serve,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT [--serve]");
+        const bool shared=argc>=6&&argc<=10&&std::string(argv[4])=="--serve-shared-dac";
+        const bool serve=shared||(argc==5&&std::string(argv[4])=="--serve");
+        require(argc==4||serve,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT [--serve | --serve-shared-dac DAC_FIXTURE ...]");
 #ifdef _WIN32
         if(serve){_setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);}
 #endif
@@ -191,8 +193,13 @@ int main(int argc,char** argv){
         uint16_t token=t::none;if(!codec){token=out(1,1);a::emit(p,t::op::argmax_token,token,logits);}
         require(!r.remaining,"Qwen fixture trailing bytes");
         auto work=t::validate(p);auto scheduled=t::schedule_subgraph(p);
+        a::shared_dac dac;
+        if(shared){
+            require(codes&&vocab==1024,"shared DAC codec geometry");
+            for(int arg=5;arg<argc;++arg)dac.add(argv[arg]);
+        }
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
-        uint64_t total=0;for(const auto& o:objects)total+=o.bytes;
+        uint64_t total=0;for(const auto& o:objects)total+=o.bytes;total+=dac.budget();
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
         std::vector<gguf_cuda_range_loader::range_request> weights;
         std::vector<t::cuda_binding> bindings;
@@ -210,6 +217,12 @@ int main(int argc,char** argv){
             <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
         diag<<"qwen_filesystem_array="<<(loader.array_reader?"yes":"no")<<" queue_requests="<<loader.queue_requests
             <<" worker_jobs="<<loader.worker_jobs<<" read_ahead_bytes="<<loader.read_ahead<<" fallback_bytes="<<loader.queue_fallback<<"\n";
+        if(shared){
+            const auto v=t::reg(p,logits);
+            const auto latent=fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);
+            mem.publish("qwen.codec.latent",latent);
+            dac.bind(mem,mem.resolve("qwen.codec.latent"),rows);
+        }
         diag<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
             <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
         // All model loads may overlap; the controller releases graph warmup
@@ -218,7 +231,7 @@ int main(int argc,char** argv){
             std::cout.write("RQL1",4).flush();
             char go=0;require(bool(std::cin.get(go))&&go=='G',"audio warmup gate");
         }
-        t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
+        t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;opts.graph_cache_limit=32;
         t::cuda_executor::prepared_graph prepared;
         for(unsigned i=0;i<repeat;++i){
             t::cuda_stats stats{};
@@ -255,12 +268,28 @@ int main(int argc,char** argv){
             require(prepared.ready(),"codec graph warmup failed");
             std::vector<float> ids(rows*16),latent(rows*vocab);
             auto addr=[&](uint16_t reg){auto v=t::reg(p,reg);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
-            std::cout.write("RQC1",4).flush();
+            if(shared)dac.qualify(exec);
+            std::cout.write(shared?"RQS1":"RQC1",4).flush();
+            std::vector<float> pcm;
             for(char command;std::cin.get(command)&&command!='Q';){
-                require(command=='S'&&bool(std::cin.read(reinterpret_cast<char*>(ids.data()),ids.size()*4)),"codec session input");
+                require(command=='S',"codec session command");
+                uint32_t valid=uint32_t(rows);
+                if(shared)require(bool(std::cin.read(reinterpret_cast<char*>(&valid),4))&&valid&&valid<=rows,"shared codec frame count");
+                require(bool(std::cin.read(reinterpret_cast<char*>(ids.data()),ids.size()*4)),"codec session input");
                 for(float id:ids)require(std::isfinite(id)&&id>=0&&id<2048&&std::floor(id)==id,"codec session code");
+                auto start=std::chrono::steady_clock::now();
                 mem.upload(addr(live_codes),ids.data(),ids.size()*4);
                 t::cuda_stats stats{};require(exec.replay(mem,prepared,stats)&&!stats.payload_h2d&&!stats.payload_d2h,"codec graph replay");
+                if(shared){
+                    const auto mid=std::chrono::steady_clock::now();
+                    const uint32_t shape=dac.run(valid,pcm);
+                    const std::array<double,2> timing{std::chrono::duration<double,std::milli>(mid-start).count(),
+                        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-mid).count()};
+                    std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(&shape),4);
+                    std::cout.write(reinterpret_cast<const char*>(timing.data()),sizeof(timing));
+                    std::cout.write(reinterpret_cast<const char*>(pcm.data()),pcm.size()*4).flush();
+                    continue;
+                }
                 mem.download(addr(logits),latent.data(),latent.size()*4);
                 for(float v:latent)require(std::isfinite(v),"codec session nonfinite latent");
                 std::cout.put('K');std::cout.write(reinterpret_cast<char*>(latent.data()),latent.size()*4).flush();
