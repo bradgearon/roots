@@ -1576,3 +1576,15 @@ predicted_promotions, predicted_useful and predicted_late track
 prediction-assisted promotions and first subsequent executed uses.
 These are not isolated causal speedups. Benchmark unseen prompts
 with exact memo disabled to measure prediction independently.
+
+
+The HTTP parent gives a persistent child its own Windows process group
+and allows up to 300 seconds for an explicit quit/drain (rather than
+the original five-second termination deadline). A forced kill, closing
+the console or power loss can still lose unflushed work. Saved record
+counters count successful writes, not a power-loss durability guarantee.
+Use the existing Ctrl+C graceful server shutdown. The final native
+rax_persistent_cache_shutdown=flushed record indicates writer drain.
+Predictive prefetch bytes are counted when the DMA submission actually
+occurs, not when an admission is queued. CPU restart/torn-record and
+profile regression: ctest -R "rax-persistent-memo|rax-ready-groups".

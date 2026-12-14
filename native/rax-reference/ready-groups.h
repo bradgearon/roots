@@ -8,7 +8,7 @@
 #include <cstring>
 
 namespace roots::rax2::ready {
-// Process-local model-scoped access memo. No activations, prompt text,
+// Model-scoped access memo (optionally restored from a local profile). No activations, prompt text,
 // native addresses or computed projection outputs are retained here.
 class Groups {
     static constexpr std::size_t experts=128,group_limit=64;

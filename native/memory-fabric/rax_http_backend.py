@@ -4,6 +4,7 @@ The native process alone owns model allocation, qualification, packed
 RAM, routing and policy. HTTP never accepts paths or memory addresses.
 """
 import math
+import os
 import queue
 import subprocess
 import threading
@@ -21,9 +22,15 @@ class RaxDecoder:
             str(args.gpu_layers), str(args.context), str(args.threads),
             str(args.threads_batch), args.selection,
         ]
+        self.persistent_requested = bool(os.environ.get("ROOTS_RAX_PERSIST_DIR"))
+        # Ctrl+C belongs to the parent. The child should retire its
+        # CUDA leases and finish its write queue on the explicit quit.
+        flags = (subprocess.CREATE_NEW_PROCESS_GROUP
+                 if os.name == "nt" and self.persistent_requested else 0)
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, text=True,
-                                     encoding="utf-8", errors="replace", bufsize=1)
+                                     encoding="utf-8", errors="replace", bufsize=1,
+                                     creationflags=flags)
         self.lines = queue.Queue(maxsize=256)
         self.status_data = {}
         self.capacity = 0
@@ -280,7 +287,7 @@ class RaxDecoder:
             try:
                 self.proc.stdin.write("quit\n")
                 self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
+                self.proc.wait(timeout=300 if self.persistent_requested else 5)
             except (OSError, subprocess.TimeoutExpired):
                 self._abort()
         # Windows can report EINVAL/BrokenPipe while closing a pipe
