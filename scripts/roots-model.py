@@ -108,6 +108,13 @@ def run(args,log,timeout=1800,env=None):
                         if line.startswith("rct_tile_progress="):
                             kv=dict(part.split("=",1) for part in line.split() if "=" in part)
                             progress("tile",kv.get("id","?"),kv.get("done","0"),kv.get("total","0"),kv.get("phase","encoding"))
+                        elif line.startswith("rct_quality_progress=yes"):
+                            kv=opt.fields(line)
+                            phase=kv.get("phase","quality")
+                            if phase in ("stock","compressed") and "done" in kv and "total" in kv:
+                                n=int(kv["total"]);done=int(kv["done"])+(n if phase=="compressed" else 0)
+                                progress("units",done,2*n,("Original model" if phase=="stock" else "Compressed model")+" prompt checks","prompts")
+                            progress("detail",log.name,line[:500])
                         elif line.startswith(("rct_","roots_","single_map_")) or "failed" in line.lower() or "error" in line.lower():
                             progress("detail",log.name,line[:500])
                     # Limit pathological native lines; full original log retained.
@@ -271,7 +278,8 @@ def encode_rct(a,entry,source,info,engine,probe):
             shutil.copyfile(src,dst)
             digest=sha(dst);require(digest==sha(src),"reuse archive changed during copy")
             records.append((i,n,digest))
-            progress("units",j+1,len(selected),"Copying completed archives")
+            shutil.copyfile(prior/f"encode-{i}.log",entry/f"encode-{i}.log")
+            progress("units",j+1,len(selected),"Copying completed archives","matrices")
         stage(4,"Tensor encoding","Skipped: completed local archives reused; native quality and integrity checks still required")
         progress("detail","reuse",f"Reused {len(records)} matrices without reencoding")
     else:
@@ -309,6 +317,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
     def qualify(label):
+        progress("units",0,4 if a.qualification=="quick" else 16,"Loading original model","prompts")
         report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
         q=fields(report,"rct_whole_validated=yes")
         expected=16 if a.qualification=="quick" else 96
@@ -374,7 +383,7 @@ def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualifi
         require(candidate["token_sha256"]==baseline["token_sha256"],"Q6 RAX token parity rejected")
         # The native RAX audit currently requires independent warmup and
         # speed-test mode. Do not silently select it as a one-shot route.
-        rows.append(dict(candidate,package=baseline["package"],tokens=tokens,benchmark_only=True,
+        rows.append(dict(candidate,package=baseline["package"],tokens=baseline["tokens"],benchmark_only=True,
             admission="qualified benchmark; single-request RAX runtime pending"))
     except (ValueError,OSError,subprocess.SubprocessError) as e:
         failures.append(str(e));progress("detail","RAX fallback",str(e))
@@ -624,7 +633,11 @@ def replay(a):
         cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",prompt,"--tokens",tokens]
     else:
         cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--prompt",prompt,"--tokens",tokens,*profile_args(p)]
-    return subprocess.run([str(v) for v in cmd],check=False).returncode
+    env=dict(os.environ)
+    if c["format"]=="rct":
+        chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
+        env["ROOTS_RCT_QUALIFICATION"]="full" if a.full_audit else chosen.get("qualification","full")
+    return subprocess.run([str(v) for v in cmd],check=False,env=env).returncode
 
 def packed_flags(packed):
     return ["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
@@ -695,6 +708,7 @@ def main():
     b.add_argument("--qualification",choices=("quick","full"),default="quick")
     r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
+    r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
     t.add_argument("--device");t.add_argument("--out",type=Path)
