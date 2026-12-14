@@ -4,6 +4,7 @@ Never upload fixture data, token text or raw fixture logs. The fixture is
 read in place, and the raw diagnostic log is retained on the worker only.
 """
 import os
+import importlib.util
 import pathlib
 import re
 import shutil
@@ -16,6 +17,7 @@ BUILD = ROOT / "build" / "audio-worker"
 FIXTURE = pathlib.Path(os.environ.get("ROOTS_AUDIO_FIXTURE") or r"U:\roots-vulkan\build\elusiaa-full-context.bin")
 PATTERNS = tuple(map(re.compile, (
     r"registers=\d+ objects=\d+",
+    r"whisper_weight_ingress workers=\d+ lanes=\d+ bytes=\d+ ms=[\d.eE+-]+",
     r"resident_execution_phases=\d+",
     r"dynamic_decode_programs=1 replay_steps=\d+",
     r"whisper_checkpoint_ranges_loaded=yes tensors=\d+ fp16_bytes=\d+ staged_dma_bytes=\d+ physical_read=\d+ unbuffered=\d+ setup_ms=[\d.eE+-]+",
@@ -65,7 +67,7 @@ def main():
          "-G", "Visual Studio 17 2022", "-A", "x64",
          f"-DPython3_EXECUTABLE={sys.executable}", "-DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON"])
     run([cmake, "--build", BUILD, "--config", "Release", "--target",
-         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "roots-qwen-native-recurrent", "roots-audio-stripe-ingress-check", "--parallel", "12"])
+         "roots-tensor-audio-check", "roots-tensor-audio-cuda-check", "roots-audio-range-projection-check", "roots-qwen-native-stack-check", "roots-qwen-native-recurrent", "roots-audio-stripe-ingress-check", "roots-striped-hello", "--parallel", "12"])
     result = subprocess.run([ctest, "--test-dir", str(BUILD), "-C", "Release",
                              "-R", "memory-fabric-(tensor-audio|audio-model-ranges)",
                              "--no-tests=error", "--output-on-failure"],
@@ -90,6 +92,15 @@ def main():
     codec = models / "tts" / "qwen-tokenizer-12hz-Q8_0.gguf"
     if not all(p.is_file() for p in (whisper,talker,codec)):
         raise SystemExit("Native checkpoint files not visible to worker; configure ROOTS_AUDIO_MODEL_DIR")
+    stripe_dirs=[pathlib.Path(p.strip()) for p in os.environ.get("ROOTS_AUDIO_STRIPE_DIRS","").split(";") if p.strip()]
+    if stripe_dirs:
+        spec=importlib.util.spec_from_file_location("audio_storage",ROOT/"tests/prepare-audio-storage.py")
+        storage=importlib.util.module_from_spec(spec);spec.loader.exec_module(storage)
+        prepared=storage.prepare(BUILD/"Release/roots-striped-hello.exe",local.parent/"roots-audio-storage-cache",
+                                 [whisper,talker,codec],stripe_dirs)
+        os.environ["ROOTS_AUDIO_ROOTSMAP_DIR"]=str(prepared)
+    else:
+        print("audio_rootsmap_preparation=not_configured threaded_source=yes",flush=True)
     run([sys.executable, ROOT / "tests/native-audio-range-projections.py",
          "--exe",BUILD / "Release/roots-audio-range-projection-check.exe",
          "--whisper",whisper,"--talker",talker,"--codec",codec])
@@ -148,6 +159,11 @@ def main():
                     cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
             for diagnostic in session.glob("*.log"):
                 shutil.copyfile(diagnostic,log.with_suffix(".tts-"+diagnostic.name))
+                if diagnostic.name in ("talker.log","code_pred.log","codec.log"):
+                    for line in diagnostic.read_text(encoding="utf-8",errors="replace").splitlines():
+                        if re.fullmatch(r"qwen_weight_ingress workers=\d+ lanes=\d+ bytes=\d+ physical_read=\d+ unbuffered=\d+ requests=\d+ ms=[\d.eE+-]+ GBps=[\d.eE+-]+",line):
+                            print(f"qwen_session_{diagnostic.stem} "+line,flush=True)
+
             dac_log=session/"dac.log"
             if dac_log.is_file():
                 for line in dac_log.read_text(encoding="utf-8",errors="replace").splitlines():
