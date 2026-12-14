@@ -16,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <array>
+#include <bit>
 #include <utility>
 #include <map>
 #include <memory>
@@ -36,11 +37,11 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual,shadow,compat};
+enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered};
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
     case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
-    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";}
+    case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -64,6 +65,7 @@ static bool owned(const ggml_tensor* t,ggml_backend_buffer_type_t bt){
 // operations remain stock. Use FP32 for short inputs (notably 704-wide
 // Q8_0 expert-down if a future adapter can support it).
 static rt::Route route(Mode mode,unsigned cols){
+    if(mode==Mode::ordered)return rt::Route::q8_1_ordered;
     if(mode==Mode::compat)return rt::Route::q8_1_compat;
     return mode==Mode::residual&&cols>=1024?rt::Route::digit8_residual:rt::Route::fp32;
 }
@@ -94,19 +96,25 @@ struct Counters{
 struct ShadowError{
     double se=0,ss=0,max_abs=0,worst_l2=0;
     std::string worst_tensor;
+    std::uint64_t exact_values{},total_values{},exact_nodes{},total_nodes{};
     void add(const std::vector<float>& stock,const std::vector<float>& candidate,const char* name){
         need(stock.size()==candidate.size(),"shadow output shape");
-        double e=0,s=0;
+        double e=0,s=0;bool exact=true;
         for(std::size_t i=0;i<stock.size();++i){
+            bool same=std::bit_cast<std::uint32_t>(stock[i])==std::bit_cast<std::uint32_t>(candidate[i]);
+            exact_values+=same;++total_values;exact&=same;
             need(std::isfinite(stock[i])&&std::isfinite(candidate[i]),"shadow output finite");
             double d=double(stock[i])-candidate[i];
             e+=d*d;s+=double(stock[i])*stock[i];max_abs=std::max(max_abs,std::abs(d));
         }
+        exact_nodes+=exact;++total_nodes;
         se+=e;ss+=s;
         double rel=std::sqrt(e/std::max(s,1e-30));
         if(rel>worst_l2||worst_tensor.empty()){worst_l2=rel;worst_tensor=name;}
     }
     void merge(const ShadowError& b){
+        exact_values+=b.exact_values;total_values+=b.total_values;
+        exact_nodes+=b.exact_nodes;total_nodes+=b.total_nodes;
         se+=b.se;ss+=b.ss;max_abs=std::max(max_abs,b.max_abs);
         if(b.worst_l2>worst_l2||worst_tensor.empty()){worst_l2=b.worst_l2;worst_tensor=b.worst_tensor;}
     }
@@ -115,20 +123,20 @@ struct ShadowError{
 struct ShadowStat{
     unsigned nodes{},math_rows{};
     std::uint64_t outputs{};
-    ShadowError error[4];
+    ShadowError error[5];
     unsigned compat_nodes{};
     double stock_math_max{},native_math_max{};
     void merge(const ShadowStat& b){
         nodes+=b.nodes;math_rows+=b.math_rows;outputs+=b.outputs;
         compat_nodes+=b.compat_nodes;
-        for(unsigned i=0;i<4;++i)error[i].merge(b.error[i]);
+        for(unsigned i=0;i<5;++i)error[i].merge(b.error[i]);
         stock_math_max=std::max(stock_math_max,b.stock_math_max);
         native_math_max=std::max(native_math_max,b.native_math_max);
     }
 };
 using ShadowStats=std::map<unsigned,ShadowStat>;
 static const char* digit_label(unsigned k){
-    static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat"};return n[k];
+    static const char* n[]={"fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered"};return n[k];
 }
 struct Live {
     Mode mode;
@@ -147,7 +155,7 @@ struct Live {
     Counters count;
     explicit Live(Mode m,unsigned type=0):mode(m),only_type(type),
         hook{this,check,window,prepare,dispatch,true,m==Mode::shadow?after_stock:nullptr}{
-        if(m==Mode::residual||m==Mode::shadow||m==Mode::compat){
+        if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered){
             ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));
         }
         if(m==Mode::shadow){
@@ -238,10 +246,10 @@ struct Live {
             ggml_backend_tensor_get(t,stock.data(),0,stock.size()*sizeof(float));
             ggml_backend_tensor_get(x,input.data(),0,input.size()*sizeof(float));
             auto& stat=s.shadow_stats[p.type];
-            const rt::Route routes[]={rt::Route::fp32,rt::Route::digit8,rt::Route::digit8_residual,rt::Route::q8_1_compat};
-            for(unsigned k=0;k<4;++k){
+            const rt::Route routes[]={rt::Route::fp32,rt::Route::digit8,rt::Route::digit8_residual,rt::Route::q8_1_compat,rt::Route::q8_1_ordered};
+            for(unsigned k=0;k<5;++k){
                 rt::Plan q;
-                if(!rt::prepare(q,p.type,p.rows,p.cols,1,routes[k])){need(k==3,"shadow plan");continue;}
+                if(!rt::prepare(q,p.type,p.rows,p.cols,1,routes[k])){need(k>=3,"shadow plan");continue;}
                 if(k==3)++stat.compat_nodes;
                 need(q.workspace_bytes<=scratch_bytes&&q.rows<=shadow_rows,"shadow capacity");
                 ck(rt::submit(q,0,w->data,ggml_nbytes(w),static_cast<const float*>(x->data),ggml_nbytes(x),
@@ -383,11 +391,13 @@ struct Compare{
     }
 };
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat]");
+    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc==5?argv[4]:"";
-    bool strict=option=="--require-quality",compat=option=="--compat",diagnose=option=="--diagnose"||compat,shadow=option=="--shadow";
+    bool strict=option=="--require-quality",ordered=option=="--ordered",compat=option=="--compat"||ordered,
+        diagnose=option=="--diagnose"||compat,shadow=option=="--shadow";
+    Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
     need(argc<5||strict||diagnose||shadow,"unknown option");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
@@ -435,11 +445,13 @@ int main(int argc,char** argv)try{
             std::cout<<"rax_shadow type="<<type<<" projections="<<s.nodes<<" outputs="<<s.outputs
                 <<" math_rows="<<s.math_rows<<" stock_vs_math_max_normalized="<<s.stock_math_max
                 <<" fp32_vs_math_max_normalized="<<s.native_math_max<<std::endl;
-            for(unsigned k=0;k<4;++k){
-                if(k==3&&!s.compat_nodes)continue;
+            for(unsigned k=0;k<5;++k){
+                if(k>=3&&!s.compat_nodes)continue;
                 const auto& e=s.error[k];
                 std::cout<<"rax_shadow_route type="<<type<<" route="<<digit_label(k)
                     <<" relative_l2_vs_stock="<<e.rel()<<" max_abs_vs_stock="<<e.max_abs
+                    <<" exact_values="<<e.exact_values<<" total_values="<<e.total_values
+                    <<" exact_projections="<<e.exact_nodes<<" total_projections="<<e.total_nodes
                     <<" worst_projection_l2="<<e.worst_l2<<" worst_tensor="<<e.worst_tensor<<std::endl;
             }
         }
@@ -460,7 +472,7 @@ int main(int argc,char** argv)try{
             if(compat&&!s.compat_nodes)continue;
             Compare comp;Counters cnt;double ms=0;unsigned timed=0;
             for(unsigned j=0;j<2;++j){
-                auto t=run(model.get(),prompts[j],steps,compat?Mode::compat:Mode::residual,&teacher[j],type);
+                auto t=run(model.get(),prompts[j],steps,candidate,&teacher[j],type);
                 comp.add(teacher[j],t);cnt.merge(t.count);ms+=t.decode_ms;timed+=t.timed_steps;
             }
             need(cnt.projections&&comp.steps&&ms>0&&timed,"ablation did not execute");
@@ -468,7 +480,7 @@ int main(int argc,char** argv)try{
             bool pass=agreement==1.0&&kl<=1e-4;
             bool speed=ms<stock_ms*0.97;
             quality+=pass;faster+=pass&&speed;
-            std::cout<<"rax_ablation type="<<type<<" mode="<<label(compat?Mode::compat:Mode::residual)<<" teacher_tokens="<<comp.steps
+            std::cout<<"rax_ablation type="<<type<<" mode="<<label(candidate)<<" teacher_tokens="<<comp.steps
                 <<" top1_agreement="<<agreement<<" mean_kl="<<kl<<" max_abs_logit_diff="<<comp.max_diff
                 <<" tokens_per_second="<<1000*timed/ms<<" speedup_vs_stock="<<stock_ms/ms
                 <<" speedup_vs_all_windowed="<<wms/ms<<" native_projections="<<cnt.projections
@@ -480,13 +492,21 @@ int main(int argc,char** argv)try{
         if(compat){
             Compare comp;Counters cnt;double ms=0;unsigned timed=0;
             for(unsigned j=0;j<2;++j){
-                auto t=run(model.get(),prompts[j],steps,Mode::compat,&teacher[j]);
+                auto t=run(model.get(),prompts[j],steps,candidate,&teacher[j]);
+                if(ordered){
+                    for(unsigned i=0;i<steps;++i){
+                        Trial a,b;a.steps.push_back(teacher[j].steps[i]);b.steps.push_back(t.steps[i]);
+                        Compare one;one.add(a,b);
+                        std::cout<<"rax_ordered_step prompt="<<j<<" token="<<i<<" top1_match="<<one.matches
+                            <<" kl="<<one.kl<<" max_abs_logit_diff="<<one.max_diff<<std::endl;
+                    }
+                }
                 comp.add(teacher[j],t);cnt.merge(t.count);ms+=t.decode_ms;timed+=t.timed_steps;
             }
             need(cnt.projections&&comp.steps&&timed&&ms>0,"combined compat coverage");
             double agreement=double(comp.matches)/comp.steps,kl=comp.kl/comp.steps;
             bool pass=agreement==1.0&&kl<=1e-4;
-            std::cout<<"rax_compat_combined=yes teacher_tokens="<<comp.steps
+            std::cout<<"rax_compat_combined=yes route="<<label(candidate)<<" teacher_tokens="<<comp.steps
                 <<" top1_agreement="<<agreement<<" mean_kl="<<kl<<" max_abs_logit_diff="<<comp.max_diff
                 <<" teacher_nll_delta="<<comp.nll_delta/comp.steps
                 <<" tokens_per_second="<<1000*timed/ms<<" speedup_vs_stock="<<stock_ms/ms

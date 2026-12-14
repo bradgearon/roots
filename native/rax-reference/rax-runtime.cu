@@ -4,6 +4,7 @@
 #include <limits>
 namespace roots::rax2::runtime {
 using namespace roots::rax2::packed_cuda;
+static constexpr bool q8_policy(Route r){return r==Route::q8_1_compat||r==Route::q8_1_ordered;}
 bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,std::uint32_t experts,Route route) noexcept {
     out={};
     unsigned block=32,stride=0,gw=32;
@@ -14,8 +15,8 @@ bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,
         case 14:block=256;stride=210;gw=16;break;default:return false;
     }
     if(!rows||rows>65536||!cols||cols>65536||cols%block||!experts||experts>1024||
-       (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual&&route!=Route::q8_1_compat))return false;
-    if(route==Route::q8_1_compat){
+       (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual&&!q8_policy(route)))return false;
+    if(q8_policy(route)){
         if(type!=6&&type!=8&&type!=12&&type!=13&&type!=14)return false;
         gw=32;
     }
@@ -24,7 +25,7 @@ bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,
     out.type=type;out.rows=rows;out.cols=cols;out.experts=experts;out.route=route;
     out.group_width=gw;out.group_count=cols/gw;out.packed_words=cols/4;
     out.expert_bytes=std::size_t(one);out.weight_bytes=out.expert_bytes*experts;
-    if(route==Route::q8_1_compat){
+    if(q8_policy(route)){
         out.scale_offset=cols;
         out.workspace_bytes=std::size_t(cols)+std::size_t(cols/32)*sizeof(float2);
     }else if(route!=Route::fp32){
@@ -143,7 +144,7 @@ template<int T,int DIGITS> __global__ void projection(const std::uint8_t* w,cons
 // Same 32-wide activation groups for both Q6_K 16-wide weight groups.
 // Formula follows pinned b11960 CUDA MMVQ quantize_q8_1 / vecdotq.
 // No promise of identical floating reduction order.
-__global__ void prepare_q8_1(const float* x,unsigned cols,std::uint32_t* q,float2* ds){
+template<bool ORDERED> __global__ void prepare_q8_1(const float* x,unsigned cols,std::uint32_t* q,float2* ds){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     float v=i<cols?x[i]:0.0f;
     unsigned bad=!isfinite(v);
@@ -153,13 +154,16 @@ __global__ void prepare_q8_1(const float* x,unsigned cols,std::uint32_t* q,float
         sum+=__shfl_xor_sync(0xffffffffu,sum,k);
         bad|=__shfl_xor_sync(0xffffffffu,bad,k);
     }
-    float d=a/127.0f;
+    float d=ORDERED?a*(1.0f/127.0f):a/127.0f;
     float hd=__half2float(__float2half_rn(d)),hs=__half2float(__float2half_rn(sum));
     // For values outside the normal finite Q8_1 range use the original
     // FP32 group. This is an explicit exception to stock semantics.
     bool fallback=bad||!isfinite(hd)||!isfinite(hs)||(a>0&&d==0);
     int z=0;
-    if(!fallback&&a>0)z=int(roundf(fminf(127.0f,fmaxf(-127.0f,v/d))));
+    if(!fallback&&a>0){
+        float ratio=ORDERED?__fdividef(v,d):v/d;
+        z=int(roundf(fminf(127.0f,fmaxf(-127.0f,ratio))));
+    }
     unsigned packed=join4(byte4(z));
     if(i<cols){
         if(i%4==0)q[i/4]=packed;
@@ -207,17 +211,117 @@ template<int T> __global__ void projection_q8_1(const std::uint8_t* w,const floa
     for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffffu,v,step);
     if(!lane)y[row]=v;
 }
+// Reproduce the generic NVIDIA MMVQ numerical schedule for an
+// unfused, single-column matvec (pinned b11960). Each logical thread
+// owns two packed 32-bit words for each of its partial groups. Keep
+// separate accumulators for the affine scale and minimum terms until
+// the same reduction boundary as the reference. Four warps contribute
+// to one output row, including small-K shapes. No dense weight staging.
+template<int T> __device__ __forceinline__ float ordered_partial(
+        const std::uint8_t* p,unsigned part,const std::uint32_t* a,
+        const float2* ds,const float* x){
+    if constexpr(T==8||T==6){
+        if(ds[0].x<0.0f)return part?0.0f:direct_group<T>(p,0,x);
+        int dot=0;
+        if constexpr(T==8){
+            unsigned j=2*part;
+            dot=__dp4a(int(codes4<T>(p,0,j)),int(a[j]),0);
+            dot=__dp4a(int(codes4<T>(p,0,j+1)),int(a[j+1]),dot);
+            return (scale16(p)*ds[0].x)*float(dot);
+        }else{
+            unsigned j=2*part;
+            for(unsigned k=0;k<2;++k){
+                dot=__dp4a(int(codes4<T>(p,0,j+k)),int(a[j+k]),dot);
+                dot=__dp4a(int(codes4<T>(p,0,j+k+4)),int(a[j+k+4]),dot);
+            }
+            // Each of the two partial sums carries half the full 16*x sum correction.
+            return scale16(p)*(float(dot)*ds[0].x-8.0f*ds[0].y);
+        }
+    }else if constexpr(T==12||T==13){
+        unsigned g0=2*(part/4),j=part%4;
+        float scaled_dot=0.0f,scaled_min=0.0f,exception=0.0f;
+        for(unsigned i=0;i<2;++i){
+            unsigned g=g0+i;
+            if(ds[g].x<0.0f){
+                if(!j)exception+=direct_group<T>(p,g,x+32*g);
+                continue;
+            }
+            unsigned u=a[8*g+j],v=a[8*g+j+4];
+            int dot=__dp4a(int(codes4<T>(p,g,j)),int(u),0);
+            dot=__dp4a(int(codes4<T>(p,g,j+4)),int(v),dot);
+            int sum=__dp4a(0x01010101,int(u),0);
+            sum=__dp4a(0x01010101,int(v),sum);
+            const auto* s=p+4;unsigned d,m;
+            if(g<4){d=s[g]&63;m=s[g+4]&63;}
+            else{d=(s[g+4]&15)|((s[g-4]>>6)<<4);m=(s[g+4]>>4)|((s[g]>>6)<<4);}
+            scaled_dot+=ds[g].x*float(int(d)*dot);
+            scaled_min+=ds[g].x*float(int(m)*sum);
+        }
+        if(exception!=0.0f)return scale16(p)*scaled_dot-scale16(p+2)*scaled_min+exception;
+        return scale16(p)*scaled_dot-scale16(p+2)*scaled_min;
+    }else if constexpr(T==14){
+        unsigned g0=8*(part/8)+2*((part%8)/4)+(part%4)/2;
+        unsigned j=2*(part%2);
+        float scaled_dot=0.0f,exception=0.0f;
+        for(unsigned i=0;i<2;++i){
+            unsigned g=g0+4*i;
+            if(ds[g/2].x<0.0f){
+                if(!j)exception+=direct_group<T>(p,g,x+16*g);
+                continue;
+            }
+            int dot=0;
+            for(unsigned k=0;k<2;++k){
+                unsigned u=a[4*g+j+k];
+                dot=__dp4a(int(codes4<T>(p,g,j+k)),int(u),dot);
+                dot=__dp4a(int(0xe0e0e0e0u),int(u),dot);
+            }
+            int sc=int(p[192+g]);if(sc>=128)sc-=256;
+            scaled_dot+=ds[g/2].x*float(sc*dot);
+        }
+        if(exception!=0.0f)return scale16(p+208)*scaled_dot+exception;
+        return scale16(p+208)*scaled_dot;
+    }else return 0.0f;
+}
+template<int T> __global__ void projection_ordered(const std::uint8_t* w,const float* x,
+        const std::uint32_t* q,const float2* ds,float* y,unsigned rows,unsigned blocks){
+    using S=QSpec<T>;
+    constexpr unsigned PARTS=T==6?2:T==8?4:16;
+    constexpr unsigned STEP=128/PARTS;
+    unsigned row=blockIdx.x,tid=threadIdx.x,lane=tid%32,part=tid%PARTS;
+    if(row>=rows)return;
+    float v=0;
+    for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
+        const auto* p=w+(std::size_t(row)*blocks+b)*S::stride;
+        v+=ordered_partial<T>(p,part,q+std::size_t(b)*(S::n/4),
+                                ds+std::size_t(b)*(S::n/32),x+std::size_t(b)*S::n);
+    }
+    __shared__ float partials[96];
+    if(tid>=32)partials[tid-32]=v;
+    __syncthreads();
+    if(tid>=32)return;
+    v+=partials[lane];
+    v+=partials[lane+32];
+    v+=partials[lane+64];
+    for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
+    if(!lane)y[row]=v;
+}
 template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream){
     using S=QSpec<T>;unsigned blocks=p.cols/S::n;
     const dim3 grid((p.rows+3)/4),threads(128);
     if(p.route==Route::fp32){
         projection<T,0><<<grid,threads,0,stream>>>(w,x,nullptr,nullptr,nullptr,y,p.rows,blocks);
-    }else if(p.route==Route::q8_1_compat){
+    }else if(q8_policy(p.route)){
         auto* q=reinterpret_cast<std::uint32_t*>(scratch+p.high_offset);
         auto* ds=reinterpret_cast<float2*>(scratch+p.scale_offset);
-        prepare_q8_1<<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds);
-        auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
-        projection_q8_1<T><<<grid,threads,0,stream>>>(w,x,q,ds,y,p.rows,blocks);
+        if(p.route==Route::q8_1_ordered){
+            prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds);
+            auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+            projection_ordered<T><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks);
+        }else{
+            prepare_q8_1<false><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds);
+            auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+            projection_q8_1<T><<<grid,threads,0,stream>>>(w,x,q,ds,y,p.rows,blocks);
+        }
     }else{
         auto* hi=reinterpret_cast<std::uint32_t*>(scratch+p.high_offset);
         auto* lo=p.route==Route::digit8_residual?reinterpret_cast<std::uint32_t*>(scratch+p.low_offset):nullptr;
@@ -250,7 +354,7 @@ cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t
        weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)
         return cudaErrorInvalidValue;
     const auto xn=std::size_t(p.cols)*4,yn=std::size_t(p.rows)*4,sn=p.workspace_bytes;
-    if(!span_ok(weights,p.weight_bytes,1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,p.route==Route::q8_1_compat?alignof(float2):4)||
+    if(!span_ok(weights,p.weight_bytes,1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,q8_policy(p.route)?alignof(float2):4)||
        overlaps(y,yn,weights,p.weight_bytes)||overlaps(y,yn,x,xn)||
        overlaps(scratch,sn,weights,p.weight_bytes)||overlaps(scratch,sn,x,xn)||overlaps(scratch,sn,y,yn))
         return cudaErrorInvalidValue;

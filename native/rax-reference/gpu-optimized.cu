@@ -441,8 +441,9 @@ template<int T> void runtime_test(const std::vector<std::uint8_t>& raw,unsigned 
             <<" parity=yes\n";
     }
     if constexpr(T==6||T==8||T==12||T==13||T==14){
+        for(auto policy:{rt::Route::q8_1_compat,rt::Route::q8_1_ordered}){
         rt::Plan compat;
-        need(rt::prepare(compat,T,rows,cols,experts,rt::Route::q8_1_compat),"compat plan");
+        need(rt::prepare(compat,T,rows,cols,experts,policy),"compat plan");
         need(compat.group_width==32&&compat.workspace_bytes<=scratch.n,"compat workspace");
         double max_norm=0;
         for(unsigned trial=0;trial<(real?1u:2u);++trial){
@@ -480,7 +481,7 @@ template<int T> void runtime_test(const std::vector<std::uint8_t>& raw,unsigned 
                     int want=int(std::round(z)),actual=sbyte(packed[i]);
                     // Division can differ by an ulp near a half boundary;
                     // exact binary tie fixtures must use round-away.
-                    need(actual==want||(g>2&&std::abs(actual-want)==1&&std::abs(std::abs(z-std::trunc(z))-0.5f)<2e-5f),"Q8_1 code parity");
+                    need(actual==want||((g>2||policy==rt::Route::q8_1_ordered)&&std::abs(actual-want)==1&&std::abs(std::abs(z-std::trunc(z))-0.5f)<2e-5f),"Q8_1 code parity");
                     xq[i]=hd*actual;qs+=xq[i];qa+=std::abs(xq[i]);
                 }
                 delta[g]=hs-qs;offset_bound[g]=std::abs(hs)+qa;
@@ -505,11 +506,14 @@ template<int T> void runtime_test(const std::vector<std::uint8_t>& raw,unsigned 
         double us=stream_us([&]{ck(call(compat,0));},stream.s);
         std::cout<<"q8_1_runtime type="<<T<<" actual_model="<<(real?"yes":"no")
             <<" rows="<<rows<<" cols="<<cols<<" execution_us="<<us
+            <<" route="<<(policy==rt::Route::q8_1_ordered?"q8_1_ordered":"q8_1_compat")
             <<" workspace_bytes="<<compat.workspace_bytes<<" normalized_error="<<max_norm
             <<" half_metadata_parity=yes code_parity=yes projection_parity=yes\n";
+        }
     }else{
         rt::Plan rejected;
         need(!rt::prepare(rejected,T,rows,cols,experts,rt::Route::q8_1_compat),"unqualified compat format");
+        need(!rt::prepare(rejected,T,rows,cols,experts,rt::Route::q8_1_ordered),"unqualified ordered format");
     }
     if constexpr(T==12){
         if(!real){
