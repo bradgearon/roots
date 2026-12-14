@@ -1588,3 +1588,53 @@ rax_persistent_cache_shutdown=flushed record indicates writer drain.
 Predictive prefetch bytes are counted when the DMA submission actually
 occurs, not when an admission is queued. CPU restart/torn-record and
 profile regression: ctest -R "rax-persistent-memo|rax-ready-groups".
+
+
+### Unified RAX indexed archive v1
+
+The persistent store now creates one model.rax in its compatibility
+directory. No separate memo, KV, profile or lock files are written.
+The little-endian header contains explicit offsets, dimensions and
+a checksum. Operation slot N has a direct index entry and payload
+address. Variable-length KV records carry indexed keys, generation,
+length and payload checksum; two bounded banks permit compaction
+without overwriting the committed bank. Startup reads the index
+headers and validates payloads before loading them. Expert profile
+has two generation-stamped copies. Only one writer can open the
+archive. The Windows backend uses native 64-bit offsets, requests
+sparse-file support and calls FlushFileBuffers; POSIX uses
+pread/pwrite/fsync. Logical file size includes reserved address
+ranges and may exceed actual allocated disk blocks. KV space uses
+two banks each of the configured checkpoint budget. Operation data
+is updated in place; torn records become misses, not recovered results.
+Flushed counters report successful OS flushes, not absolute guarantees
+against hardware power-loss behavior. The archive is trusted local
+storage and is not encrypted/authenticated.
+
+This format is a cache package, not yet a self-executing model. The
+directory can evolve to carry model weights, executable sections,
+execution graph, ABI and entry-point metadata. No GGUF or compiled
+kernel is embedded yet. Old multi-file caches are left untouched:
+the existing full host binary compatibility fingerprint intentionally
+changes on rebuild, so there is no unsafe automatic import.
+
+The v1 header embeds the 64-character compatibility SHA256 and original
+GGUF byte length. The identity must match even if the archive was
+renamed or copied into another directory. The identity is still
+computed against an externally supplied GGUF and host executable;
+this does not make the cache executable without those dependencies.
+
+### Stable numerical compatibility identity
+
+For Windows builds using the separately built static RAX runtime, the host
+now hashes the actual linked llama, GGML CPU/CUDA and RAX libraries, selected
+host arithmetic/state contracts, compiler settings and routed dispatch body.
+The model key also retains full model contents, hardware/driver, context,
+selection and memo geometry checks. Host-only archive or API changes need
+not invalidate the cache. Bump the resident-sequence ABI on semantic changes
+to sequence state/reset/capture/restore/decode; bump the routed ABI for
+changes to the exact operation binding contract not covered by the digest.
+Library rebuilds may still conservatively change identity, even if outputs
+are identical. Builds without the verified static library inventory keep
+the full executable identity fallback. This one-time identity policy change
+starts a new cache; do not import older archives without exact compatibility.
