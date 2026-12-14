@@ -11,6 +11,7 @@ param(
     [ValidateRange(1024,65535)][int]$Port=18083,
     [string]$HostExe,
     [string]$Python='python',
+    [switch]$LogContent,
     [switch]$EnvironmentKey,
     [switch]$RotateKey
 )
@@ -59,6 +60,7 @@ try{
         elseif($Rax -eq 'all'){$launch+=@('--rax-live','4','--rax-backend-filter','all')}
         elseif($Rax -eq 'q6'){$launch+=@('--rax-live','4','--rax-backend-filter','q6')}
         if($Map){$launch+=@('--map',$Map)}
+        if($LogContent){$launch+='--log-content'}
     }else{
         $env:ROOTS_RAX_MODEL=$gguf
         $launch=@('--backend','rax','--gguf',$gguf,'--gpu-layers',$GpuLayers)+$common

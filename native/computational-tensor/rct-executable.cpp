@@ -2040,6 +2040,7 @@ static int serve(Generator& run,Options o){
         auto warm=o;warm.limit=1;warm.temperature=0;
         run.generate(warm,"Explain why light travels through a vacuum.",false);
     }
+    std::cerr<<"rct_http_startup_phase=memo_qualification\n";
     qualify_general_memo(run,o);
     auto telemetry=[&](){
         Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
@@ -2076,7 +2077,8 @@ static int serve(Generator& run,Options o){
     };
     server.set_pre_routing_handler([&](const httplib::Request& req,httplib::Response& res){
         const auto host=req.get_header_value("Host");
-        if(req.has_header("Origin")||(host!="localhost:"+std::to_string(o.port)&&host!="127.0.0.1:"+std::to_string(o.port))){
+        const auto origin=req.get_header_value("Origin");
+        if((req.has_header("Origin")&&origin!="http://"+host)||(host!="localhost:"+std::to_string(o.port)&&host!="127.0.0.1:"+std::to_string(o.port))){
             reply(res,403,{{"error","local clients only"}});return httplib::Server::HandlerResponse::Handled;
         }
         const auto value=req.get_header_value("Authorization");
