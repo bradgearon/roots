@@ -46,6 +46,11 @@ class MappedExecutor final:public Executor {
     void* materialized_weights_=nullptr;
     std::size_t compact_entries_=0;
     std::uint32_t* operation_records_=nullptr;
+    std::uint8_t* operation_host_=nullptr;
+    roots::rax2::persist::Store* persistent_=nullptr;
+    std::set<std::size_t> dirty_records_;
+    std::vector<unsigned char> predicted_;
+    std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
     std::size_t operation_layer_bytes_=0;
     std::uint64_t operation_hits_=0,operation_lookups_=0,memo_slots_=0;
     std::uint64_t rcp_promotion_bytes_=0,rcp_materialized_slots_=0,ram_stored_bytes_=0;
@@ -221,14 +226,15 @@ class MappedExecutor final:public Executor {
 public:
     Stats stats;
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
-        const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr):
+        const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr,
+        roots::rax2::persist::Store* persistent=nullptr):
         catalog_(catalog),ready_(ready),entries_(catalog.specs.size()*experts),
         one_(mem::host_size(catalog.specs.front().expert_bytes)),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
-        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0),protected_slots_(entries_,0){
+        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),predicted_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
         need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
@@ -284,6 +290,7 @@ public:
                 mem::native_cuda_check(cuMemHostGetDevicePointer(&alias,ram->mapped_write(0,1),0),"map operation memo");
                 need(alias&&alias%4==0&&r.length<=UINT64_MAX-alias,"operation memo alias");
                 operation_records_=reinterpret_cast<std::uint32_t*>(alias);
+                operation_host_=static_cast<std::uint8_t*>(ram->mapped_write(0,r.length));
                 operation_layer_bytes_=mem::host_size(r.length)/catalog_.specs.size();
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
@@ -386,6 +393,8 @@ public:
             if(operation_records_){
                 need(packet[2*slots+1]<=1&&packet[2*slots+2]<catalog_.operation_memo_slots,"operation memo audit");
                 ++operation_lookups_;operation_hits_+=memo_hit;
+                if(persistent_&&request_active_&&!memo_hit)
+                    dirty_records_.insert(i*std::size_t(catalog_.operation_memo_slots)+packet[2*slots+2]);
             }
             for(std::size_t j=0;j<slots;++j){
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
@@ -393,6 +402,10 @@ public:
                 ++demand_[index];
                 if(catalog_.elastic_workers&&request_active_&&!memo_hit&&recent_[index]!=UINT64_MAX)++recent_[index];
                 if(request_active_&&catalog_.adaptive_backfill&&!ready_)++request_demand_[index];
+                if(!memo_hit&&predicted_[index]){
+                    if(resident_[index])++predicted_useful_;else ++predicted_late_;
+                    predicted_[index]=0;
+                }
                 if(memo_hit)++memo_slots_;
                 else if(resident_[index]){++gpu_slots_;if(catalog_.elastic_workers&&request_active_)++recent_gpu_;}
                 else{
@@ -422,6 +435,25 @@ public:
             }
         }
     }
+    // Only call at retired token/request boundaries. The worker owns
+    // its copies; the next GPU token can overwrite live records safely.
+    void restore_operations(){
+        if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
+    }
+    void persist_operations(bool drain=false){
+        if(!persistent_||!operation_host_||active_)return;
+        const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+        std::size_t budget=32ull*1024*1024;
+        for(auto i=dirty_records_.begin();i!=dirty_records_.end();){
+            if(!drain&&stride>budget)break;
+            if(!persistent_->operation(*i,operation_host_+*i*stride,drain))break;
+            if(!drain)budget-=stride;i=dirty_records_.erase(i);
+        }
+    }
+    std::uint64_t predicted_promotions()const noexcept{return predicted_promotions_;}
+    std::uint64_t predicted_useful()const noexcept{return predicted_useful_;}
+    std::uint64_t predicted_late()const noexcept{return predicted_late_;}
+    std::size_t dirty_records()const noexcept{return dirty_records_.size();}
     void ready_refill(){
         if(!ready_||active_||request_active_||!pending_.empty()||!queued_.empty())return;
         std::size_t admitted=0;
@@ -460,8 +492,17 @@ public:
         unsigned batch=worker_batch_;
         if(recent_host_>recent_gpu_)batch=16;
         else if(recent_host_<recent_gpu_/8)batch=4;
+        auto ranked_recent=recent_;
+        std::vector<std::uint64_t> predicted;
+        // Predict later layers of the next token using the just-retired
+        // token. No additional synchronization or speculative arithmetic.
+        if(online&&ready_&&ready_->predictive()&&recent_host_){
+            predicted=ready_->predict();
+            for(std::size_t i=0;i<entries_;++i)
+                if(!resident_[i]&&predicted[i])ranked_recent[i]=std::min<std::uint64_t>(UINT64_MAX-predicted[i],ranked_recent[i])+predicted[i];
+        }
         const auto changes=catalog_.elastic_workers?
-            roots::rax2::backfill::choose_interleaved(heat_,recent_,resident_,protected_slots_,
+            roots::rax2::backfill::choose_interleaved(heat_,ranked_recent,resident_,protected_slots_,
                 online?std::min(batch,worker_request_cap_-worker_swaps_):32u,online):
             roots::rax2::backfill::choose(heat_,resident_);
         if(changes.empty())return;
@@ -504,6 +545,10 @@ public:
         for(const auto& change:changes){
             enqueue(change.incoming);
             if(catalog_.elastic_workers)protected_slots_[change.incoming]=1;
+            if(!predicted.empty()&&predicted[change.incoming]){
+                predicted_[change.incoming]=1;++predicted_promotions_;
+                ready_prefetch_bytes_+=one_;
+            }
         }
         need(queued_.size()==changes.size(),"mapped replacement reservation");
         submit_queued();++rebalance_batches_;rebalance_ms_+=elapsed(start);
@@ -529,7 +574,7 @@ public:
     void idle_backfill(){
         need(!active_,"idle backfill during token");
         service_promotions(false);
-        rebalance();ready_refill();
+        rebalance();ready_refill();persist_operations();
         if(!catalog_.workers||capacity_!=entries_||!pending_.empty())return;
         unsigned admitted=0;
         for(std::size_t i=0;i<entries_&&admitted<32;++i){

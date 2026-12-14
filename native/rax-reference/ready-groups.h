@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include <cstring>
 
 namespace roots::rax2::ready {
 // Process-local model-scoped access memo. No activations, prompt text,
@@ -16,18 +17,30 @@ class Groups {
     std::vector<std::vector<Group>> groups_;
     std::vector<std::uint64_t> heat_,current_;
     std::vector<std::size_t> ranked_;
+    // Adjacent layer transitions, learned from observed ordered routes.
+    // Prediction uses the previous token as a hint, never a routing override.
+    bool predictive_;
+    std::vector<std::uint32_t> transitions_,last_;
+    std::size_t last_layer_=SIZE_MAX;
+    void rank(){
+        ranked_.clear();
+        for(std::size_t i=0;i<heat_.size();++i)if(heat_[i])ranked_.push_back(i);
+        std::sort(ranked_.begin(),ranked_.end(),[&](auto a,auto b){return heat_[a]!=heat_[b]?heat_[a]>heat_[b]:a<b;});
+    }
     bool active_=false;
     std::uint64_t lookups_=0,hits_=0,retired_=0;
     static std::uint64_t add(std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;}
     static bool has(const Mask& mask,std::size_t id){return (mask[id/64]>>(id%64))&1;}
 public:
-    explicit Groups(std::size_t layers):groups_(layers),heat_(layers*experts),current_(layers*experts){
+    explicit Groups(std::size_t layers,bool predictive=false):groups_(layers),heat_(layers*experts),current_(layers*experts),
+        predictive_(predictive){
         if(!layers||layers>32)throw std::invalid_argument("ready group layer extent");
         for(auto& layer:groups_)layer.reserve(group_limit);
+        if(predictive_){transitions_.resize((layers-1)*experts*experts);last_.resize(layers*8);}
     }
     void begin(){
         if(active_)throw std::logic_error("ready group request already active");
-        active_=true;std::fill(current_.begin(),current_.end(),0);
+        active_=true;last_layer_=SIZE_MAX;std::fill(current_.begin(),current_.end(),0);
     }
     void observe(std::size_t layer,const std::uint32_t* ids,std::size_t count){
         if(!active_||layer>=groups_.size()||!ids||count!=8)throw std::invalid_argument("ready group observation");
@@ -35,6 +48,15 @@ public:
         for(std::size_t j=0;j<count;++j){
             if(ids[j]>=experts)throw std::invalid_argument("ready group expert ID");
             mask[ids[j]/64]|=std::uint64_t(1)<<(ids[j]%64);
+        }
+        if(predictive_){
+            if(layer&&last_layer_==layer-1){
+                for(unsigned a=0;a<8;++a)for(unsigned b=0;b<8;++b){
+                    auto& n=transitions_[((layer-1)*experts+last_[(layer-1)*8+a])*experts+ids[b]];
+                    if(n!=UINT32_MAX)++n;
+                }
+            }
+            std::copy_n(ids,8,last_.begin()+layer*8);last_layer_=layer;
         }
         for(std::size_t j=0;j<count;++j){auto& n=current_[layer*experts+ids[j]];n=add(n,1);}
         lookups_=add(lookups_,1);
@@ -53,10 +75,48 @@ public:
         if(!active_)throw std::logic_error("ready group request not active");
         active_=false;ranked_.clear();
         for(std::size_t i=0;i<heat_.size();++i){
-            heat_[i]=add(heat_[i]/2,current_[i]);if(heat_[i])ranked_.push_back(i);
+            heat_[i]=add(heat_[i]/2,current_[i]);
         }
         for(auto& layer:groups_)for(auto& g:layer){g.heat=add(g.heat/2,g.current);g.current=0;}
-        std::sort(ranked_.begin(),ranked_.end(),[&](auto a,auto b){return heat_[a]!=heat_[b]?heat_[a]>heat_[b]:a<b;});
+        rank();
+    }
+    bool predictive()const noexcept{return predictive_;}
+    std::vector<std::uint64_t> predict()const{
+        std::vector<std::uint64_t> out(heat_.size());
+        if(!predictive_||!active_||last_layer_!=groups_.size()-1)return out;
+        for(std::size_t layer=1;layer<groups_.size();++layer){
+            std::array<std::uint64_t,experts> score{};
+            std::array<std::size_t,experts> order{};
+            std::uint64_t total=0;
+            for(std::size_t e=0;e<experts;++e){
+                order[e]=e;
+                for(unsigned j=0;j<8;++j)score[e]+=transitions_[((layer-1)*experts+last_[(layer-1)*8+j])*experts+e];
+                total+=score[e];
+            }
+            if(total<512)continue;
+            std::partial_sort(order.begin(),order.begin()+8,order.end(),[&](auto a,auto b){
+                return score[a]!=score[b]?score[a]>score[b]:a<b;
+            });
+            for(unsigned j=0;j<8;++j){
+                const auto e=order[j];if(score[e]*32>=total)out[layer*experts+e]=score[e]*16>=total?4:2;
+            }
+        }
+        return out;
+    }
+    // Version and geometry are part of the enclosing model identity.
+    // Only heat and transition counts; no prompt tokens or addresses.
+    std::size_t profile_bytes()const noexcept{return heat_.size()*8+transitions_.size()*4;}
+    std::vector<std::uint8_t> profile()const{
+        std::vector<std::uint8_t> out(profile_bytes());
+        std::memcpy(out.data(),heat_.data(),heat_.size()*8);
+        if(!transitions_.empty())std::memcpy(out.data()+heat_.size()*8,transitions_.data(),transitions_.size()*4);
+        return out;
+    }
+    bool restore_profile(const std::vector<std::uint8_t>& data){
+        if(active_||data.size()!=profile_bytes())return false;
+        std::memcpy(heat_.data(),data.data(),heat_.size()*8);
+        if(!transitions_.empty())std::memcpy(transitions_.data(),data.data()+heat_.size()*8,transitions_.size()*4);
+        rank();return true;
     }
     // First select the hottest fitting experts, then arrange that same
     // set into historically co-accessed batches. Group hints never

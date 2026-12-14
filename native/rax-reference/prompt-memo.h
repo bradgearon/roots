@@ -19,6 +19,7 @@ public:
     std::size_t limit()const noexcept{return limit_;}
     std::size_t bytes()const noexcept{return valid_?state_.size()+prefix_.size()*sizeof(std::int32_t):0;}
     std::size_t allocated_bytes()const noexcept{return state_.capacity()+prefix_.capacity()*sizeof(std::int32_t);}
+    const std::vector<std::int32_t>& prefix()const noexcept{return prefix_;}
     std::size_t prefix_size()const noexcept{return valid_?prefix_.size():0;}
     void clear()noexcept{
         valid_=false;
@@ -75,6 +76,10 @@ public:
     }
     std::size_t entry_count()const noexcept{return entries_.size()-(pending_?1u:0u);}
     std::uint64_t evictions()const noexcept{return evictions_;}
+    const Memo* selected()const noexcept{return pending_?nullptr:selected_;}
+    template<class F> void visit(F&& fn)const{
+        for(const auto& entry:entries_)if(entry.prefix_size())fn(entry);
+    }
     void clear()noexcept{selected_=nullptr;pending_=false;entries_.clear();}
     std::size_t match(const std::vector<std::int32_t>& input)noexcept{
         abandon();
