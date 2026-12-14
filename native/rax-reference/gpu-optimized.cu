@@ -603,6 +603,78 @@ template<int T> void runtime_fixture(){
     runtime_test<T>(raw,129,3,false);
 }
 
+template<int T> void routed_fixture(){
+    using S=QSpec<T>;
+    constexpr unsigned rows=129,blocks=3,cols=blocks*S::n,experts=5,slots=3;
+    std::mt19937 rng(891+T);
+    std::vector<std::uint8_t> raw(std::size_t(rows)*blocks*S::stride*experts);
+    for(auto& v:raw)v=std::uint8_t(rng());
+    for(std::size_t i=0;i<raw.size();i+=S::stride){
+        raw[i]=0;raw[i+1]=0x34;raw[i+2]=0;raw[i+3]=0x30;
+    }
+    Dev<std::uint8_t> weights(raw.size());weights.upload(raw);
+    Dev<float> input(cols*slots),out(rows*slots),reference(rows);
+    Dev<std::int32_t> ids(slots);
+    Dev<std::uint32_t> status(slots);
+    rt::Plan dense;
+    need(rt::prepare(dense,T,rows,cols,experts,rt::Route::q8_1_shared),"routed dense plan");
+    Dev<std::uint8_t> scratch(dense.workspace_bytes*slots),ref_scratch(dense.workspace_bytes);
+    Stream stream;
+    rt::RoutedPlan rejected;
+    need(!rt::prepare_routed(rejected,T,rows,cols,experts,0,1,rt::Route::q8_1_shared),"zero routes");
+    need(!rt::prepare_routed(rejected,T,rows,cols,experts,slots,2,rt::Route::q8_1_shared),"bad input vector count");
+    need(!rt::prepare_routed(rejected,T,rows,cols,experts,experts+1,1,rt::Route::q8_1_shared),"too many routes");
+    need(!rt::prepare_routed(rejected,8,rows,cols,experts,slots,1,rt::Route::q8_1_shared),"unsupported routed format");
+    for(auto route:{rt::Route::q8_1_shared,rt::Route::q8_1_paired})for(unsigned vectors:{1u,slots}){
+        rt::RoutedPlan p;
+        need(rt::prepare_routed(p,T,rows,cols,experts,slots,vectors,route),"routed plan");
+        need(p.workspace_bytes==dense.workspace_bytes*vectors&&p.input_bytes==std::size_t(cols)*vectors*4&&
+             p.output_bytes==std::size_t(rows)*slots*4,"routed geometry");
+        auto call=[&](const rt::RoutedPlan& plan,std::size_t scratch_size){
+            return rt::submit_routed(plan,weights.p,weights.n,input.p,input.n*4,
+                ids.p,ids.n*4,out.p,out.n*4,status.p,status.n*4,scratch.p,scratch_size,stream.s);
+        };
+        auto bad=p;++bad.matrix.rows;
+        need(call(bad,scratch.n)==cudaErrorInvalidValue,"tampered route");
+        need(call(p,p.workspace_bytes-1)==cudaErrorInvalidValue,"routed short scratch");
+        need(rt::submit_routed(p,weights.p,weights.n,input.p,input.n*4,ids.p,ids.n*4,
+            out.p,out.n*4,reinterpret_cast<std::uint32_t*>(out.p),status.n*4,
+            scratch.p,scratch.n,stream.s)==cudaErrorInvalidValue,"routed output/status overlap");
+        for(unsigned trial=0;trial<4;++trial){
+            std::vector<float> x(cols*slots);
+            for(auto& v:x)v=float(int(rng()%2049)-1024)/511.0f;
+            if(!trial)std::fill(x.begin(),x.begin()+32,0.0f);
+            std::vector<std::int32_t> selected=trial==0?std::vector<std::int32_t>{4,0,2}:
+                trial==1?std::vector<std::int32_t>{1,1,3}:
+                trial==2?std::vector<std::int32_t>{-1,2,5}:std::vector<std::int32_t>{0,4,1};
+            ck(cudaMemcpyAsync(input.p,x.data(),input.n*4,cudaMemcpyHostToDevice,stream.s));
+            ck(cudaMemcpyAsync(ids.p,selected.data(),ids.n*4,cudaMemcpyHostToDevice,stream.s));
+            ck(call(p,scratch.n));ck(cudaStreamSynchronize(stream.s));
+            auto got=out.read();auto flags=status.read();
+            for(unsigned slot=0;slot<slots;++slot){
+                int id=selected[slot];
+                bool valid=id>=0&&unsigned(id)<experts;
+                need(flags[slot]==(valid?0u:1u),"routed ID status");
+                if(!valid){
+                    for(unsigned r=0;r<rows;++r)need(std::isnan(got[slot*rows+r]),"invalid route not NaN");
+                    continue;
+                }
+                auto* a=input.p+std::size_t(vectors==1?0:slot)*cols;
+                ck(rt::submit(dense,unsigned(id),weights.p,weights.n,a,cols*4,
+                    reference.p,reference.n*4,ref_scratch.p,ref_scratch.n,stream.s));
+                ck(cudaStreamSynchronize(stream.s));
+                auto ref=reference.read();
+                for(unsigned r=0;r<rows;++r)
+                    need(std::bit_cast<std::uint32_t>(got[slot*rows+r])==
+                         std::bit_cast<std::uint32_t>(ref[r]),"routed bitwise dense parity");
+            }
+        }
+        std::cout<<"rax_routed type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":"paired")
+            <<" resident_experts="<<experts<<" selected_slots="<<slots<<" input_vectors="<<vectors
+            <<" projection_launches=1 preparation_launches=1 workspace_bytes="<<p.workspace_bytes
+            <<" device_ids=yes duplicate_slots=yes invalid_id_guard=yes bitwise_dense=yes\n";
+    }
+}
 void sample(const char* path,bool runtime_only){
     std::ifstream f(path,std::ios::binary|std::ios::ate);need(bool(f),"sample open");
     auto n=f.tellg();need(n>=16&&n<=64*1024*1024,"sample size");f.seekg(0);
@@ -626,12 +698,16 @@ int main(int argc,char**argv){
         int count=0;ck(cudaGetDeviceCount(&count));need(count>0,"CUDA device required");
         if(argc==3&&std::string(argv[1])=="--quant-sample"){sample(argv[2],false);return 0;}
         if(argc==3&&std::string(argv[1])=="--runtime-sample"){sample(argv[2],true);return 0;}
+        if(argc==2&&std::string(argv[1])=="--routed-self-test"){
+            routed_fixture<12>();routed_fixture<13>();
+            std::cout<<"rax_routed_validated=yes production_enabled=no\n";return 0;
+        }
         if(argc==2&&std::string(argv[1])=="--runtime-self-test"){
             runtime_fixture<2>();runtime_fixture<3>();runtime_fixture<6>();runtime_fixture<7>();
             runtime_fixture<8>();runtime_fixture<12>();runtime_fixture<13>();runtime_fixture<14>();
             std::cout<<"rax_runtime_validated=yes\n";return 0;
         }
-        need(argc==1,"usage: rax-optimized-gpu [--quant-sample path | --runtime-sample path | --runtime-self-test]");
+        need(argc==1,"usage: rax-optimized-gpu [--quant-sample path | --runtime-sample path | --runtime-self-test | --routed-self-test]");
         reference_bench<std::uint32_t>(257,509,17,false);
         reference_bench<std::uint64_t>(257,509,17,false);
         reference_bench<std::uint32_t>(128,512,1,false);

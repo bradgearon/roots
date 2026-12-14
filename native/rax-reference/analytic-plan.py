@@ -357,6 +357,31 @@ def plan_tensor(t,dims,bandwidth,activation_reuse=1,rates=None):
     d["scenario_preferred_transform"]=best
     return d
 
+def expert_accounting(t,dims,name,meta):
+    if len(dims)!=3 or not any(name.endswith(s) for s in (
+        ".ffn_gate_exps.weight",".ffn_up_exps.weight",
+        ".ffn_gate_up_exps.weight",".ffn_down_exps.weight")):
+        return None
+    counts={v for k,v in meta.items() if k.endswith(".expert_count")}
+    used={v for k,v in meta.items() if k.endswith(".expert_used_count")}
+    e=dims[2]
+    if counts!={e} or len(used)!=1:return None
+    k=next(iter(used))
+    if not isinstance(k,int) or not 1<=k<=e:return None
+    _,block,stride,_,_=FORMATS[t]
+    if dims[0]%block:raise ValueError("expert geometry")
+    one=dims[0]//block*dims[1]*stride
+    return {"resident_experts":e,"selected_experts":k,
+        "one_expert_bytes":one,"all_expert_bytes":e*one,
+        "selected_expert_weight_bytes":k*one,
+        "inactive_weight_bytes_not_needed_for_this_projection":(e-k)*one,
+        "active_fraction":k/e,
+        "broadcast_preparation_workspace_bytes":dims[0]*3//2 if t in LIVE_EXACT else None,
+        "per_slot_preparation_workspace_bytes":k*dims[0]*3//2 if t in LIVE_EXACT else None,
+        "routed_runtime_candidate":t in LIVE_EXACT,
+        "ggml_moe_parity_validated":False,
+        "assumption":"one token, metadata top-k distinct valid experts; compulsory packed bytes, not observed traffic"}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",nargs="?",type=pathlib.Path)
@@ -382,6 +407,10 @@ def main():
             p.error("supply all three positive finite scenario resource rates")
         rates=dict(dot4=inputs[0],extract=inputs[1],local=inputs[2],launch=a.launch_us)
     verified=prove()
+    e=expert_accounting(12,[2816,1408,128],"blk.0.ffn_gate_up_exps.weight",{"test.expert_count":128,"test.expert_used_count":8})
+    assert e and e["all_expert_bytes"]==16*e["selected_expert_weight_bytes"]
+    assert e["per_slot_preparation_workspace_bytes"]==8*e["broadcast_preparation_workspace_bytes"]
+    assert expert_accounting(12,[2816,1408,128],"unrelated.weight",{"test.expert_count":128,"test.expert_used_count":8}) is None
     # Pure arithmetic regression on a representative real matrix.
     candidates,_=alternatives(12,2112,2816,960,2,None)
     packed_row=next(x for x in candidates if x["method"]=="packed_row_sum")
@@ -400,14 +429,17 @@ def main():
         out["tensors"].append(plan_tensor(t,[c,r],a.bandwidth_gbps,a.share,rates))
     if a.model:
         catalog=runpy.run_path(str(HERE.parent/"computational-tensor"/"spark-fixture.py"))["catalog"]
-        size,base,entries,_=catalog(a.model)
+        size,base,entries,meta=catalog(a.model)
         unknown=collections.Counter()
         for name,(dims,t,offset) in entries.items():
             if t not in FORMATS:unknown[t]+=1;continue
             d=plan_tensor(t,dims,a.bandwidth_gbps,a.share,rates)
             if offset<0 or base+offset+d["tensor_bytes"]>size:
                 raise ValueError("tensor extent "+name)
-            d["name"]=name;out["tensors"].append(d)
+            d["name"]=name
+            expert=expert_accounting(t,dims,name,meta)
+            if expert:d["expert_accounting"]=expert
+            out["tensors"].append(d)
         out["unknown_types"]=dict(unknown)
     if a.json:
         a.json.write_text(json.dumps(out,indent=2,allow_nan=False)+"\n",encoding="utf-8")
@@ -421,6 +453,16 @@ def main():
     counts=collections.Counter()
     for t in out["tensors"]:counts[t["type"]]+=t["tensor_bytes"]
     for name,bytes_ in counts.most_common():print(f"rap_inventory={name} bytes={bytes_}")
+    expert_totals=collections.defaultdict(lambda:[0,0,0,0])
+    for d in out["tensors"]:
+        e=d.get("expert_accounting")
+        if e:
+            a_=expert_totals[d["type"]];a_[0]+=1;a_[1]+=e["all_expert_bytes"]
+            a_[2]+=e["selected_expert_weight_bytes"];a_[3]+=int(e["routed_runtime_candidate"])
+    for typ,(n,stored,selected,candidates) in sorted(expert_totals.items()):
+        print(f"rap_expert_inventory={typ} tensors={n} stored_bytes={stored} "
+              f"selected_weight_bytes={selected} routed_candidate_tensors={candidates} "
+              "metadata_scenario=yes ggml_moe_parity_validated=no")
     if a.shape:print(json.dumps(out["tensors"][0],indent=2))
     print("rap_proof_validated=yes formats="+str(verified["formats"]),
           "quantized_formats="+str(verified["quantized_formats"]),
