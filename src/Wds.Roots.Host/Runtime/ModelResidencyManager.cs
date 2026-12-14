@@ -32,6 +32,9 @@ internal sealed record ModelLoadPlan(string Arguments,string FallbackArguments,b
 // asynchronous backend uploads. No duplicate CUDA allocator, no guessed offsets or tensor rewriting.
 internal sealed class ModelResidencyManager
 {
+    internal static Task<Wds.Roots.Api.Models.OptimizedModel> PrepareCompressedAsync(
+        Wds.Roots.Api.Models.ModelOptimizationRequest request,CancellationToken ct)
+        => Wds.Roots.Api.Models.ModelOptimizationApi.PrepareAsync(request,ct);
     const long MiB=1024L*1024;
     readonly Dictionary<string,ModelEngineCapabilities> capabilities=new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> warm=new(StringComparer.OrdinalIgnoreCase);
