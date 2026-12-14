@@ -34,7 +34,7 @@ int main(int argc,char** argv){
     try{
         const bool shared=argc>=6&&argc<=10&&std::string(argv[4])=="--serve-shared-dac";
         const bool serve=shared||(argc==5&&std::string(argv[4])=="--serve");
-        require(argc==4||serve,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT [--serve | --serve-shared-dac DAC_FIXTURE ...]");
+        require(argc==4||serve,"usage: roots-qwen-native-stack-check MODEL FIXTURE REPEAT [--serve | --serve-shared-dac DAC_FIXTURE [PREFIX_ROWS ...]]");
 #ifdef _WIN32
         if(serve){_setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);}
 #endif
@@ -196,7 +196,12 @@ int main(int argc,char** argv){
         a::shared_dac dac;
         if(shared){
             require(codes&&vocab==1024,"shared DAC codec geometry");
-            for(int arg=5;arg<argc;++arg)dac.add(argv[arg]);
+            dac.add(argv[5]);
+            for(int arg=6;arg<argc;++arg){
+                size_t used=0;const auto n=std::stoul(argv[arg],&used);
+                require(used==std::strlen(argv[arg])&&n>=1&&n<rows,"shared DAC shape argument");
+                dac.add(argv[5],uint32_t(n));
+            }
         }
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         uint64_t total=0;for(const auto& o:objects)total+=o.bytes;total+=dac.budget();

@@ -74,6 +74,7 @@ def compare_one(a,kind,exe,work):
              "--map-io-chunk-kib","8192","--frames","32","--native-predictor",
              "--stream-first-frames","1","--stream-chunk-frames","8"]
         if kind=="roots-overlap": cmd+=["--stream-overlap"]
+        if kind=="roots-shared": cmd+=["--shared-stream"]
         for stripe in a.stripe_dir: cmd+=["--stripe-dir",str(stripe)]
     else:
         cmd=[str(exe),"--model",str(talker),"--codec",str(codec),"--alias","compare-tts",
@@ -128,6 +129,8 @@ def compare_one(a,kind,exe,work):
                 if fmt: record["format"]=fmt[1]
                 calls=re.search(r"\bcodec_calls=(\d+)\b",line)
                 if calls: record["codec_calls"]=int(calls[1])
+                rows=re.search(r"\bdac_rows=(\d+)\b",line)
+                if rows: record["dac_rows"]=int(rows[1])
                 stage_rows.append(record);print(json.dumps(record),flush=True)
     pred=cache/"code_pred.log"
     graph_active=bool(native and pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace"))
@@ -138,6 +141,15 @@ def compare_one(a,kind,exe,work):
             if log.exists():
                 warp_counts.extend(int(x) for x in re.findall(r"grouped_warp_reductions=(\d+)",log.read_text(errors="replace")))
     warp_verified=bool(warp_counts and max(warp_counts)>0)
+    shared_verified=False
+    if kind=="roots-shared":
+        shared_log=cache/"codec-dac-shared.log"
+        shared_text=shared_log.read_text(errors="replace")
+        shared_verified="qwen_shared_dac_storage=yes" in shared_text and "latent_alias=yes" in shared_text
+        for line in shared_text.splitlines():
+            if line.startswith(("qwen_shared_dac_storage=", "qwen_shared_dac_shape_ready=")):
+                print(line,flush=True)
+        if not shared_verified: raise RuntimeError("shared codec/DAC storage was not verified")
     if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active,
                                 "warp_reduction_verified":warp_verified,"grouped_warp_reductions":warp_counts}),flush=True)
     summaries={}
@@ -146,7 +158,7 @@ def compare_one(a,kind,exe,work):
         summaries[fmt]={k:statistics.mean(r[k] for r in selected) for k in
                         ("first_byte_ms","elapsed_ms","audio_seconds","rtf")}
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
-            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"formats":summaries,
+            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"formats":summaries,
             "stages":stage_rows,
             "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
 
@@ -162,6 +174,7 @@ def main():
     p.add_argument("--native-cache",type=P,help="reuse an existing controller work directory; stop other sessions first")
     p.add_argument("--compare-overlap",action="store_true",help="run an additional Roots session with bounded codec/acoustic overlap")
     p.add_argument("--compare-warp",action="store_true",help="test grouped warp-reduction kernel route in a separate serial Roots session")
+    p.add_argument("--compare-shared",action="store_true",help="compare the combined codec/DAC shared-storage route")
     p.add_argument("--repeat",type=int,default=10)
     p.add_argument("--text",default="Welcome to the light.")
     a=p.parse_args()
@@ -169,7 +182,7 @@ def main():
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
     if a.native_cache: a.native_cache=a.native_cache.resolve()
-    elif a.compare_overlap or a.compare_warp: a.native_cache=a.work/"roots"/"native-cache"
+    elif a.compare_overlap or a.compare_warp or a.compare_shared: a.native_cache=a.work/"roots"/"native-cache"
     baseline=executable(a.baseline);roots=executable(a.roots_server)
     for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
         if not path.is_file(): raise FileNotFoundError(path)
@@ -178,12 +191,15 @@ def main():
     cases=[("ggml",baseline),("roots",roots)]
     if a.compare_overlap: cases.append(("roots-overlap",roots))
     if a.compare_warp: cases.append(("roots-warp",roots))
+    if a.compare_shared: cases.append(("roots-shared",roots))
     for kind,exe in cases:
         result[kind]=compare_one(a,kind,exe,a.work/kind)
     if a.compare_overlap:
         result["overlap_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-overlap"]["pcm_hashes"])
     if a.compare_warp:
         result["warp_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-warp"]["pcm_hashes"])
+    if a.compare_shared:
+        result["shared_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-shared"]["pcm_hashes"])
     print("COMPARISON "+json.dumps(result),flush=True)
     (a.work/"comparison.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
 

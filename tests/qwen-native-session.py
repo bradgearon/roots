@@ -442,6 +442,15 @@ class CodecProcess:
     startup_handshake=Recurrent.startup_handshake
     await_loaded=Recurrent.await_loaded
     await_ready=Recurrent.await_ready
+    def run_shared(self,values,valid):
+        if self.magic!=b"RQS1" or not 1<=valid<=self.input_count//16: raise ValueError("shared audio extent")
+        x=np.asarray(values,dtype="<f4").reshape(self.input_count)
+        self.proc.stdin.write(b"S"+struct.pack("<I",valid)+x.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("shared codec response")
+        rows,codec_ms,dac_ms=struct.unpack("<Idd",read_exact(self.proc.stdout,20))
+        if not valid<=rows<=self.input_count//16: raise RuntimeError("shared DAC response shape")
+        pcm=np.frombuffer(read_exact(self.proc.stdout,valid*1920*4),dtype="<f4").copy()
+        return pcm,dict(codec_graph_ms=codec_ms,dac_graph_ms=dac_ms,codec_calls=1,dac_rows=rows)
     def run(self,values):
         x=np.asarray(values,dtype="<f4").reshape(self.input_count)
         self.proc.stdin.write(b"S"+x.tobytes());self.proc.stdin.flush()
@@ -503,8 +512,8 @@ def cached_codec_plans(codec,work,frames,fingerprints=None):
         return a.result(),b.result()
 
 class TTS:
-    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False,parallel_startup=True,fingerprints=None,recalibrate_dac=False):
-        self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
+    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False,parallel_startup=True,fingerprints=None,recalibrate_dac=False,shared_stream=False,stream_first=1,stream_chunk=8):
+        self.work=work;self.frames=frames;self.shared_stream=shared_stream;self.stack=contextlib.ExitStack()
         try:
             total_workers=int(os.environ.get("ROOTS_AUDIO_STORAGE_THREADS") or 4)
             if not 1<=total_workers<=8: raise ValueError("storage thread budget")
@@ -528,16 +537,26 @@ class TTS:
             else:
                 self.acoustic=start_acoustic();cp,dp=start_plans()
             print("qwen_tts_startup_stage=codec_graph",flush=True)
-            self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log",parallel_startup,workers))
-            print("qwen_tts_startup_stage=dac_graph",flush=True)
-            dac_profile=None
-            if not recalibrate_dac:
-                digest=fingerprints.digest if fingerprints is not None else file_digest
-                key=hashlib.sha256((digest(dp)+digest(build/"roots-tensor-audio-cuda-check.exe")).encode()).hexdigest()
-                dac_profile=dp.parent/("dac-route-"+key+".txt")
-            self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers,dac_profile))
-            if parallel_startup:
+            if shared_stream:
+                # Right-size the first and subsequent prefix shapes. All
+                # shapes are built from the same cached full DAC fixture.
+                buckets=sorted({min(frames,stream_first+i*stream_chunk) for i in range(4)}-{frames})
+                self.codec=self.stack.enter_context(CodecProcess(
+                    [build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve-shared-dac",dp,*buckets],
+                    b"RQS1",frames*16,frames*1920,work/"codec-dac-shared.log",parallel_startup,workers))
+                stages=(self.acoustic.talker,self.acoustic.pred,self.codec)
+                print(f"qwen_shared_codec_dac=yes prefix_shapes={buckets+[frames]}",flush=True)
+            else:
+                self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log",parallel_startup,workers))
+                print("qwen_tts_startup_stage=dac_graph",flush=True)
+                dac_profile=None
+                if not recalibrate_dac:
+                    digest=fingerprints.digest if fingerprints is not None else file_digest
+                    key=hashlib.sha256((digest(dp)+digest(build/"roots-tensor-audio-cuda-check.exe")).encode()).hexdigest()
+                    dac_profile=dp.parent/("dac-route-"+key+".txt")
+                self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers,dac_profile))
                 stages=(self.acoustic.talker,self.acoustic.pred,self.codec,self.dac)
+            if parallel_startup:
                 for stage in stages: stage.await_loaded()
                 print(f"qwen_startup_all_loaded=yes elapsed_ms={(time.perf_counter()-load_start)*1000:.3f}",flush=True)
                 # Avoid concurrent GPU calibration corrupting route timing.
@@ -560,13 +579,10 @@ class TTS:
         limit=min(2,self.frames) if warmup else self.frames
         codes,stats=self.acoustic.generate(text,max_frames=limit,seed=seed,min_frames=limit if warmup else 0,language=language)
         if not len(codes): raise RuntimeError("no acoustic frames generated")
-        padded=np.zeros((self.frames,16),dtype=np.float32);padded[:len(codes)]=codes
         mid=time.perf_counter()
-        # Right padding is causal: discard padded tail after waveform decode.
-        latent=self.codec.run(padded)
-        dac_start=time.perf_counter()
-        pcm=self.dac.run(latent)[:len(codes)*1920].copy()
-        stats.update(codec_graph_ms=(dac_start-mid)*1000,dac_graph_ms=(time.perf_counter()-dac_start)*1000,codec_calls=1)
+        timing=dict(codec_graph_ms=0.,dac_graph_ms=0.,codec_calls=0,dac_rows=0)
+        pcm=self.decode_prefix(codes,timing)
+        stats.update(timing)
         if not np.isfinite(pcm).all() or not len(pcm) or np.max(np.abs(pcm))<1e-7:
             raise RuntimeError("invalid synthesized waveform")
         self.requests+=1
@@ -579,12 +595,15 @@ class TTS:
         if not 1<=n<=self.frames: raise ValueError("codec prefix frame bounds")
         padded=np.zeros((self.frames,16),dtype=np.float32)
         padded[:n]=codes
-        codec_start=time.perf_counter();latent=self.codec.run(padded)
-        dac_start=time.perf_counter();pcm=self.dac.run(latent)[:n*1920].copy()
+        if self.shared_stream:
+            pcm,measured=self.codec.run_shared(padded,n)
+        else:
+            codec_start=time.perf_counter();latent=self.codec.run(padded)
+            dac_start=time.perf_counter();pcm=self.dac.run(latent)[:n*1920].copy()
+            measured=dict(codec_graph_ms=(dac_start-codec_start)*1000,
+                          dac_graph_ms=(time.perf_counter()-dac_start)*1000,codec_calls=1,dac_rows=self.frames)
         if timing is not None:
-            timing['codec_graph_ms']+=(dac_start-codec_start)*1000
-            timing['dac_graph_ms']+=(time.perf_counter()-dac_start)*1000
-            timing['codec_calls']+=1
+            for key,value in measured.items(): timing[key]=timing.get(key,0)+value
         if not np.isfinite(pcm).all(): raise RuntimeError("nonfinite PCM")
         return pcm
     def qualify_stream(self,chunk_frames=4,first_frames=None,overlap=False):
@@ -597,7 +616,11 @@ class TTS:
         for _ in range(2):
             codes=rng.integers(0,2048,(self.frames,16),dtype=np.int32)
             full=self.decode_prefix(codes)
-            for n in range(first_frames,self.frames,chunk_frames):
+            boundaries=set(range(first_frames,self.frames,chunk_frames))
+            if self.shared_stream:
+                boundaries.update(min(self.frames,n+1) for n in tuple(boundaries))
+                boundaries.add(max(1,self.frames-1))
+            for n in sorted(boundaries):
                 partial=self.decode_prefix(codes[:n])
                 error=float(np.max(np.abs(partial-full[:len(partial)])))
                 max_error=max(max_error,error)
@@ -610,7 +633,7 @@ class TTS:
         if not hasattr(self,"stream_chunk"): raise RuntimeError("stream route not qualified")
         start=time.perf_counter();first_pcm=None;submitted=0;codec_ms=0.;parts=[]
         pending=None
-        decode_timing=dict(codec_graph_ms=0.,dac_graph_ms=0.,codec_calls=0)
+        decode_timing=dict(codec_graph_ms=0.,dac_graph_ms=0.,codec_calls=0,dac_rows=0)
         # Keep a single in-flight codec/DAC job. Separate native processes
         # own their graphs; only this worker touches the codec pipes. The
         # talker can progress while it runs, but the next chunk must retire
@@ -721,7 +744,7 @@ def native_channel(engine,output):
             # Write a single stage record before releasing the request to the HTTP host.
             # Timings include native channel waits; overlapping stages are not additive.
             fields=' '.join(f'{k}={v:.3f}' for k,v in stats.items() if k.endswith('_ms'))
-            print(f"roots_native_channel_complete=yes format={'pcm' if stream else 'wav'} frames={stats['frames']} codec_calls={stats['codec_calls']} elapsed_ms={stats['total_ms']:.3f} {fields} stop={stats['stop']}",flush=True)
+            print(f"roots_native_channel_complete=yes format={'pcm' if stream else 'wav'} frames={stats['frames']} codec_calls={stats['codec_calls']} dac_rows={stats['dac_rows']} elapsed_ms={stats['total_ms']:.3f} {fields} stop={stats['stop']}",flush=True)
             output.write(b"D");output.flush()
         except (BrokenPipeError,EOFError): return
         except Exception as exc:
@@ -749,6 +772,7 @@ def main():
     p.add_argument("--stream-chunk-frames",type=int,default=4)
     p.add_argument("--stream-first-frames",type=int,help="independent initial PCM chunk size; defaults to steady chunk size")
     p.add_argument("--stream-overlap",action="store_true",help="experimental bounded codec/acoustic overlap; compare latency and parity")
+    p.add_argument("--shared-stream",action="store_true",help="share resident codec/DAC storage and qualify right-sized DAC graphs")
     p.add_argument("--stream-test",action="store_true",help="compare incrementally delivered PCM with full decode")
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
     p.add_argument("--strict-cache",action="store_true",help="rehash trusted local cache inputs on every launch")
@@ -791,7 +815,8 @@ def main():
     voice=cached_voice(a,fingerprints)
     print(f"qwen_startup_voice_ms={(time.perf_counter()-stage)*1000:.3f}",flush=True)
     with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor,parallel_startup=not a.serial_startup,
-             fingerprints=fingerprints,recalibrate_dac=a.recalibrate_dac) as engine:
+             fingerprints=fingerprints,recalibrate_dac=a.recalibrate_dac,shared_stream=a.shared_stream,
+             stream_first=a.stream_first_frames or a.stream_chunk_frames,stream_chunk=a.stream_chunk_frames) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         if a.serve or a.stream_test or a.native_channel:
             engine.qualify_stream(a.stream_chunk_frames,a.stream_first_frames,a.stream_overlap)

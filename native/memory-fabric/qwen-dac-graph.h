@@ -16,7 +16,7 @@ struct dac_graph_result {
     std::vector<std::vector<float>> expected;
 };
 template<class Fixture>
-inline dac_graph_result build_dac_graph(Fixture& f,const char* path,bool serve){
+inline dac_graph_result build_dac_graph(Fixture& f,const char* path,bool serve,uint32_t active_rows=0){
     std::ifstream file(path,std::ios::binary);char magic[8]{};uint32_t rows=0;
     file.read(magic,8);file.read(reinterpret_cast<char*>(&rows),4);
     const bool upsample=!std::memcmp(magic,"RFQDAC2",8);
@@ -28,9 +28,17 @@ inline dac_graph_result build_dac_graph(Fixture& f,const char* path,bool serve){
         for(float x:v)dac_require(std::isfinite(x),"nonfinite DAC fixture");
         return v;
     };
+    const uint32_t stored_rows=rows;
+    if(active_rows){dac_require(active_rows<=stored_rows,"DAC active row extent");rows=active_rows;}
+    // Causal taps have a row-major prefix shared with the full fixture.
+    // Reuse one on-disk fixture, including its original immutable weights.
+    auto read_prefix=[&](uint64_t n){
+        dac_require(n%rows==0&&n/rows<=t::max_work/stored_rows,"DAC prefix extent");
+        auto v=read(n/rows*stored_rows);v.resize(size_t(n));return v;
+    };
     f.p.register_budget=t::max_batch_registers;f.p.work_budget=t::max_program_work;
     std::vector<uint16_t> taps;std::vector<std::vector<float>> expected;
-    auto capture=[&](uint16_t reg){taps.push_back(reg);expected.push_back(read(t::reg(f.p,reg).elements()));};
+    auto capture=[&](uint16_t reg){taps.push_back(reg);expected.push_back(read_prefix(t::reg(f.p,reg).elements()));};
     auto bias=[&](uint16_t input,std::vector<float> b){
         auto v=t::reg(f.p,input);auto nr=v.shape[0],nc=v.shape[1];
         auto gain=f.add(1,nc,std::move(b)),ones=f.add(nr,1,std::vector<float>(nr,1)),tmp=f.add(nr,nc);
@@ -112,7 +120,7 @@ inline dac_graph_result build_dac_graph(Fixture& f,const char* path,bool serve){
         a::emit(f.p,t::op::mul,h,h,gain);
         auto y=f.add(nr,c);a::emit(f.p,t::op::add,y,input,h);return y;
     };
-    auto input=f.add(rows,1024,read(uint64_t(rows)*1024));auto x=input;
+    auto input=f.add(rows,1024,read_prefix(uint64_t(rows)*1024));auto x=input;
     if(upsample)for(unsigned i=0;i<2;++i){x=convnext(transconv(x,1024,2,2));capture(x);}
     x=conv(x,1536,7);capture(x);
     const uint64_t channels[]={768,384,192,96},strides[]={8,5,4,3};

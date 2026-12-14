@@ -65,9 +65,9 @@ class shared_dac {
     }
 public:
     shared_dac()=default;
-    void add(const char* path){
+    void add(const char* path,uint32_t active_rows=0){
         auto r=std::make_unique<route>();
-        r->plan=build_dac_graph(r->f,path,true);
+        r->plan=build_dac_graph(r->f,path,true,active_rows);
         dac_require(r->plan.upsample,"shared DAC requires complete upsample fixture");
         for(auto n:r->f.extent)logical_bytes_+=n;
         r->scheduled=t::schedule_subgraph(r->f.p);
