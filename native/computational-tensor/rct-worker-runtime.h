@@ -1,0 +1,93 @@
+#pragma once
+// Dense RCT adapter: reuse the existing graph pager, owner residency
+// policy and immutable DMA publication. No raw-model substitution.
+#include "../roots-llama/live-paged-weights.h"
+#include "../rax-reference/residency-policy.h"
+
+namespace runnable {
+namespace rp=roots::rax2::policy;
+using DensePager=roots::llama_adapter::live_paged_weights;
+
+inline uint64_t worker_budget(uint64_t free,uint64_t resident,uint64_t reserve=0){
+    const auto policy=rp::runtime_limits(rp::local_limits(),rp::rule_path());
+    const auto available=rp::add_saturated(free,resident);
+    const auto floor=rp::add_saturated(policy.floor,reserve);
+    return std::min(policy.cap,available>floor?available-floor:0);
+}
+
+// Compose—not replace—the RCT and RAX hooks. Every ordinary page is
+// acquired before the corresponding stock or native compute window.
+// The graph pager's exact next-use cursor sees every node, including
+// RCT archive operations. Synchronization remains conservative.
+struct RctWorkerHooks {
+    roots_live_graph_hook native,page;
+    roots_live_graph_hook hook{this,check,window,prepare,dispatch,false,after};
+    RctWorkerHooks(roots_live_graph_hook n,roots_live_graph_hook p):native(n),page(p){}
+    static bool check(void* u,ggml_backend_t b,ggml_tensor* const* n,int c,ggml_tensor* const* i,int ni)noexcept{
+        auto& s=*static_cast<RctWorkerHooks*>(u);
+        return s.native.check(s.native.user,b,n,c,i,ni)&&s.page.check(s.page.user,b,n,c,i,ni);
+    }
+    static int window(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& s=*static_cast<RctWorkerHooks*>(u);
+        const int k=s.native.window(s.native.user,b,n,c);
+        if(k<=0||k>c)return -1;
+        return s.page.window(s.page.user,b,n,k);
+    }
+    static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& s=*static_cast<RctWorkerHooks*>(u);
+        return s.page.prepare(s.page.user,b,n,c)&&s.native.prepare(s.native.user,b,n,c);
+    }
+    static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& s=*static_cast<RctWorkerHooks*>(u);
+        return s.native.dispatch(s.native.user,b,n,c);
+    }
+    static bool after(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
+        auto& s=*static_cast<RctWorkerHooks*>(u);
+        return (!s.native.after_stock||s.native.after_stock(s.native.user,b,n,c))&&
+            (!s.page.after_stock||s.page.after_stock(s.page.user,b,n,c));
+    }
+};
+inline void worker_decode(Whole& native,DensePager& page,llama_context* ctx,std::vector<Token>& batch){
+    DensePager::scope scope(&page);
+    RctWorkerHooks mux(native.hook,page.graph_hook());
+    struct Restore{Whole& n;roots_live_graph_hook old;~Restore(){n.hook=old;}} restore{native,native.hook};
+    native.hook=mux.hook;
+    try{native.decode(ctx,batch);}catch(...){page.check_failure();throw;}
+    page.check_failure();page.check_plan_complete();
+}
+inline std::vector<std::string> dense_page_catalog(const fs::path& base,const roots_rct_omit_state& omit){
+    const auto path=base.string();
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(gguf_init_from_file(path.c_str(),gguf_init_params{true,nullptr}),gguf_free);
+    require(bool(meta),"RCT worker metadata");
+    const auto arch_id=gguf_find_key(meta.get(),"general.architecture");
+    require(arch_id>=0&&gguf_get_kv_type(meta.get(),arch_id)==GGUF_TYPE_STRING,"RCT worker architecture");
+    const std::string arch=gguf_get_val_str(meta.get(),arch_id);
+    require(arch=="llama"||arch=="mistral3"||arch=="qwen2"||arch=="gemma4","RCT worker dense architecture not qualified");
+    const auto experts=gguf_find_key(meta.get(),(arch+".expert_count").c_str());
+    require(experts<0||(gguf_get_kv_type(meta.get(),experts)==GGUF_TYPE_UINT32&&gguf_get_val_u32(meta.get(),experts)==0),"RCT worker requires dense model");
+    const std::regex projection(R"(^blk\.[0-9]+\.(ffn_(gate|up|down)|attn_(q|k|v|qkv|output))\.weight$)");
+    std::vector<std::string> names;
+    for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
+        const std::string name=gguf_get_tensor_name(meta.get(),i);
+        if(omit.weights.count(name)||!std::regex_match(name,projection))continue;
+        const auto* ne=gguf_get_tensor_ne(meta.get(),i);
+        require(ne&&ne[0]>0&&ne[1]>0&&ne[2]==1&&ne[3]==1,"RCT dense page tensor geometry");
+        names.push_back(name);
+    }
+    require(!names.empty()&&names.size()<=4096,"RCT worker ordinary projection catalog");
+    return names;
+}
+inline std::unique_ptr<llama_model,decltype(&llama_model_free)> open_worker_model(
+    const fs::path& base,DensePager& pager){
+    auto mp=llama_model_default_params();
+    ggml_backend_dev_t devices[]={ggml_backend_dev_by_name("CUDA0"),nullptr};
+    require(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"RCT worker CUDA0");
+    mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=256;
+    mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
+    pager.configure(mp,devices[0]);
+    const auto path=base.string();
+    std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(path.c_str(),mp),llama_model_free);
+    require(bool(model),"RCT worker model load");
+    return model;
+}
+}
