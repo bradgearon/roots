@@ -437,8 +437,10 @@ static LoadedModel load_omitted(const char* path,const Catalog& catalog,llama_mo
         out.omission.weights.emplace(spec.name,roots_rct_weight_spec{spec.rows,spec.cols,spec.weight_bytes,int(spec.type),4,spec.experts});
     // The same eager omission path as the qualified probe. No model
     // loader can read or allocate the original omitted payload.
-    mp.use_mmap=false;mp.use_mlock=false;mp.check_tensors=false;
-    mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
+    // b11960 selects mapping/locking through load_mode, not the
+    // older use_mmap/use_mlock boolean fields. Keep the eager route.
+    mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;
+    mp.check_tensors=false;mp.use_extra_bufts=false;
     {
         auto prev=roots_rct_omit_set(&out.omission);
         struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};

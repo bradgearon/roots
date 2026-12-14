@@ -59,8 +59,12 @@ public:
         // backend reads their activations and routing IDs.
         ggml_backend_synchronize(b);
         if(!weights_)bind(b,t->src[0]);
-        need(ggml_nbytes(&weight_)==spec.weight_bytes&&ggml_are_same_layout(&weight_,t->src[0]),
-            "oracle original weight layout");
+        // b11960 exposes shape and stride comparisons separately.
+        // Preserve the exact original type, dimensions, strides and extent.
+        const auto* original=t->src[0];
+        need(weight_.type==original->type&&ggml_are_same_shape(&weight_,original)&&
+            ggml_are_same_stride(&weight_,original)&&ggml_nbytes(&weight_)==spec.weight_bytes&&
+            ggml_nbytes(original)==spec.weight_bytes,"oracle original weight layout");
         // Full original tensor, no compact remapping or RAX arithmetic.
         ggml_backend_tensor_set(&weight_,slabs_[i],0,mem::host_size(spec.weight_bytes));
         out_=*t;out_.src[0]=&weight_;
