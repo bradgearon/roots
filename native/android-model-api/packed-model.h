@@ -76,6 +76,7 @@ public:
         require((p_.ops&1)!=0,"RWM1 projection not admitted");
     }
     PackedMatrix(const fs::path& package,unsigned id):p_(PackageIndex(package).open(id)){}
+    const rct::MatrixProgram& program()const{return p_;}
     unsigned rows()const{return p_.rows;}
     unsigned cols()const{return p_.cols;}
     std::vector<double> project(const std::vector<float>& x)const{
