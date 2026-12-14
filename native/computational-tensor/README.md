@@ -819,3 +819,311 @@ are not ported by this change. No early decoder execution before
 the verified model is ready is claimed. Use the current qualified
 all-GPU Spark model as the speed/quality control for subsequent
 architecture-specific work.
+
+## Global consumer planning and registered-window DMA
+
+The published RootsMap route (run 49202261200) passed three chat
+checks at 1105.87 ms startup versus 1208.44 ms mapped. The
+subsequent terminal trace measured 1081.78 ms, 3,002,878,208
+RootsMap bytes for a 2,600,225,024-byte base, and 211.21 ms host
+copy time. The likely duplicate source is repeated tensor ranges
+across loader contexts (including tied output/embedding).
+
+Prepare one consumer schedule from all actual allocated contexts,
+in loader visitation order with per-context file-offset sorting.
+Count every byte consumer, retain each authenticated window until
+its final use, and reuse bounded aligned slots rather than
+allocating a new scratch region each time. If the working set
+exceeds the pool, explicitly evict and reauthenticate on demand.
+Report repeated read bytes and forced evictions. Verify every base
+block, including skipped original payloads and padding.
+
+Opt-in --startup-direct 1 registers the reusable RootsMap windows
+with CUDA. The disk reads and SHA-256 verification target the same
+host window used by ggml_backend_tensor_set_async. No intermediate
+host memcpy for eligible GPU tensors. Per-window CUDA backend events
+retire before slot reuse or unregistration; host tensors and
+unsupported backend cases retain checked copies. This is still
+host-staged DMA, not GPUDirect Storage. --overlap-native 1 verifies
+and parses actual compressed RWM1 archives in parallel with base
+loading and prepares their resident GPU execution plans on a separate
+worker. Decoder execution still requires complete model publication.
+The normal encoder source and existing compressed weights are unchanged.
+
+The focused worker measures the actual prior published executable,
+one globally planned staged route, and one direct registered-window
+route. All variants use the identical 20-matrix package and three
+answer checks. Publish only if faster by at least 5% and redundant
+source reads decrease; report actual direct bytes and host-copy
+bytes. Unsupported pin registration rejects only the direct variant.
+RSP2 records the selected route and overlap flags. Existing RSP1
+profiles remain readable. No full-model re-encoding, general
+early transformer layer execution or RAC1 transport-format change.
+
+## RPK2 slot pipeline v3 — earlier reads and deferred transfer retirement
+
+Run 49207885981 published the direct-window executable from c9aa878.
+Local traces showed 674–678 ms startup, zero repeated reads, about
+2.266 GB direct uploads and only 275 MB host copies. The subsequent
+window sweep measured 920, 771, 706 and 909 ms for 96,128,192 and
+256 MiB windows respectively. Keep 192 MiB / 768 MiB lookahead.
+
+The opt-in --startup-overlap-slots 1 path starts a bounded first
+wave of read-ahead before authenticating the local metadata prefix.
+The prefix still must pass before GGUF parsing. A window is verified
+then registered with CUDA on its load worker the first time that
+slot is used. Subsequent windows reuse the same registered storage.
+The caller does not wait for all slots to register before reading.
+A separate event retirement task releases each GPU source lease
+only after the existing GGML event completes. The next prefetch
+is submitted when a slot is actually free. No extra pinned payload
+buffers or asynchronous upload from unverified data. On capacity
+pressure wait for a retired lease before evicting shared weights.
+
+All original bounds, canonical archive integrity, full base-block
+coverage and upload accounting remain. The new logs separate slot
+setup, initial vs lazy pin durations, metadata hash duration, early
+read count, deferred retirement count and time actually blocked
+on events. Worker durations overlap; do not sum them as wall time.
+
+The worker compares the exact previously published direct runtime
+against this candidate, with explicit identical direct/overlap and
+192/768 parameters, in three alternating trials. Require at least
+5% median startup improvement, zero duplicate reads, exact byte
+accounting, and all three functional answers plus identical
+generated token SHA-256 hashes between candidate flags 0 and 1.
+Only then publish RSP3; otherwise preserve the current launcher.
+--version prints RPK2-slot-pipeline-v3 so test binaries are
+distinguishable. RSP1/RSP2 remain supported; explicit flags
+override a profile. No RAX integration, early decoder execution,
+new model encoding, or physical 12 GB/s claim in this pass.
+
+## RPK2 ordered ingress v4
+
+The v3 slot experiment was not published: worker median 745.909 ms
+versus 675.178 ms for the previous direct executable. Local v3
+results were 702.194 ms versus 697.9 ms, despite package preparation
+falling from 208.813 to 102.408 ms. Local lazy registration was only
+4.1315 ms against 82.3633 ms of initial registration for the new
+eager control; prepared-window waiting grew from 233 to 369 ms.
+All complete-base integrity and direct upload accounting passed.
+Three repeated local greedy requests produced the same token hash
+at 162–169 TPS with a 4096-token context.
+
+RootsMap serializes window reads under an internal mutex. Multiple
+asynchronous submitters need not acquire that mutex in consumer
+order, and deferred retirement can leave the next disk submission
+waiting for the loader thread. Separate these mechanisms instead
+of increasing lookahead blindly. Keep the original window geometry
+and independent per-window hash lanes. Modes of --startup-overlap-slots:
+0 = eager registration and synchronous retirement, unchanged;
+1 = prior lazy registration, full early wave, deferred retirement;
+2 = lazy registration, one early window, FIFO read admission and
+synchronous retirement; 3 = as mode 2 with a full early wave.
+The FIFO ticket is advanced even if reading throws. Authentication
+and pinning occur outside the ordered I/O section; a source is never
+uploaded before its authenticated window is ready. Deferred event
+retirement is disabled for modes 2/3. Same bounded slots, full
+integrity, no new compressed model data or RAX changes.
+
+Worker: three balanced serial trials per route (-1 previous binary,
+0 eager control, 2 and 3), same direct DMA and 192/768 MiB settings.
+Require zero repeated bytes, direct upload accounting and observed
+FIFO/registration behavior. Only a >=5% median gain against the
+published executable plus exact generated token parity and three
+functional answers admits the best of modes 2/3. RSP4 stores the
+chosen mode. On rejection preserve the launcher. No automatic
+retry; --version reports RPK2-ordered-ingress-v4.
+
+## RPK2 progressive ingress v5
+
+Mode 3 was qualified and published in run 49214214948 (586.163 ms
+median, exact token parity). The local depth/chunk sweep found
+approximately 577 ms for 8/8 MiB and 4/16 MiB, with no decisive
+gain from larger queues. Retain depth8/chunk8 MiB and 192/768 MiB.
+
+Mode 4 keeps FIFO window read order, lazy slot registration and
+synchronous CUDA lease retirement. First use of a slot retains the
+whole-window integrity barrier. A reused registered slot accepts exact
+successful disk completions from the existing independent shard workers.
+A shared bounded CPU verification pool accumulates each block's exact
+completed extent and checks its RPK2 SHA-256 before publication. GPU
+uploads and ordinary host consumers can consume contiguous verified
+blocks before the rest of the window completes. No new pinned payload
+buffers, staging copies, model data or RAX changes. An observed failed
+raw batch aborts and drains rather than replay into potentially consumed
+RAM. Existing non-progressive readers retain their buffered fallback.
+Full window verification and CUDA event retirement are still required
+before releasing a slot, and complete-base verification is mandatory
+before generation. Counters report actual early GPU/host bytes, verified
+blocks, CPU pool width and blocked time. Worker sum timings can overlap.
+
+Qualification compares the exact published v4 executable with v5
+mode 3 and mode 4 in three alternating trials. Require at least 5%
+median improvement over both controls, full integrity, no repeated
+reads, exact transfer accounting, actual early DMA and exact generated
+token parity plus all three functional tests. RSP5 records mode 4
+only on success; otherwise keep the published v4. This is concurrent
+CPU verification and assembly preparation, multi-disk I/O and CUDA
+transfer, not an early transformer execution or multi-GPU decoder.
+
+## RPK2 progressive tuned v6
+
+V5 four-worker qualification did not publish (559.526 vs 575.346 ms
+median for the installed mode 3). Subsequent local single trials:
+mode 3/4, four workers 583.615/627.708 ms, six workers
+564.385/543.293 ms, eight workers 561.970/543.832 ms.
+Reused pinned windows verified 214 blocks and up to 608,200,960
+bytes were submitted to the GPU before their full window completed.
+All six completed whole-base integrity with no repeated reads.
+
+Qualify the current published executable at its four-worker
+default against mode 3 and mode 4 at six and eight workers.
+Three rotated trials per candidate, same 192/768 MiB windows and
+8/8 MiB storage queues. Retain >=5% speedup over the installed
+control and, for mode 4, >=5% over the equally tuned mode 3.
+A faster mode 3 can independently qualify. Store the actual
+winner as RSP6 (RSP5 fields followed by verification worker
+count). RSP1-RSP5 remain readable. Explicit CLI flags override
+the auto profile; absent verification count defaults to four.
+Run the functional gate and exact generated-token comparison
+using the actual selected auto profile before launcher replacement.
+No new computation kernels, weight encodings, or decoder
+placement changes. --version reports RPK2-progressive-tuned-v6.
+
+## RPK2 parallel audit v7
+
+V6 tuning did not publish: six-worker mode 4 measured 560.402 ms
+median vs 571.204 ms installed; local best 526.411 ms, 622,902,016
+early DMA bytes and 166.375 TPS. The first-prompt prefill measured
+454.961 ms versus 32.3324 ms when warm. The original Whole audit
+synchronizes and checks every selected projection serially, using
+the actual first-row activation and GPU output and canonical CPU
+matrix_project/matrix_row reference.
+
+The runtime-only generated Whole adapter now accepts a bounded
+--audit-workers 0..8 setting (0 = unchanged serial reference).
+Allocate a small pinned snapshot slab and events while preparing
+native assembly programs. On first observed operation, enqueue the
+same input/output snapshots on the actual GGML compute stream,
+before following nodes can reuse activation buffers. Independent
+CPU workers wait on those events and run the unchanged canonical
+reference and relative-L2 threshold 2e-4. All captured operations
+must retire and pass before decode returns, logits are sampled or
+text is emitted. Errors abort; leases survive until transfers and
+reference jobs retire. No change to hash-bound encoder sources,
+model weights, device placement or steady-state kernels.
+
+Worker compares installed direct mode3/4 verification workers,
+new mode4/6 verification workers with synchronous audit, and
+new mode4/6 with 4/6/8 audit workers. Three rotated process trials
+per route, exact generated token hash and model/audit byte parity.
+Primary common metric is startup + context + first prefill; actual
+request TTFT is additionally logged by v7. Require >=5% gain over
+both installed and matched serial routes, >=160 decode TPS and
+>=95% installed decode throughput, then all three functional
+answers and exact token parity with the stored auto profile.
+RSP7 extends RSP6 with audit worker count. Full early transformer
+execution and multi-GPU placement remain separate. No 2x result
+claimed until measured.
+
+## RPK2 batched native v8
+
+The local v7 audit passed all 20 projections with unchanged relative
+L2 1.4244e-7. A 17-token test measured 534.633 ms startup, 106.281 ms
+first prefill and 114.086 ms request TTFT, then 32.19 ms warm prefill.
+The 27-token comparison improved first prefill from 499.055 to
+129.234 ms. Warm decode remains approximately 155–166 TPS.
+
+The fused-direct CUDA path previously issued two kernels for every
+projection token, even during prompt prefill. --native-batch 1..16
+(default 1) gives each token a disjoint LUT/output slice and uses
+CUDA grid token dimensions. Same packed code indices, FMA order,
+warp reduction, scales and per-column accumulation for each token.
+Each matrix caps its expanded LUT allocation at 32 MiB or the
+one-token requirement, whichever is larger; the existing aggregate
+resident budget and actual free VRAM check remain authoritative.
+Single-token decode still uses the original two-kernel sequence.
+Counters report projection tokens, dispatched kernel pairs and
+actual pairs avoided. RAX kernels/encoders are not imported.
+
+--audit-split 1 partitions the canonical CPU reference at 2048-row
+tile boundaries. Each task waits for the same recorded GPU snapshot
+event, reads the same input, and accumulates all column tiles in
+original order into an exclusive row band. Reduce in original row
+order after every task passes. No nested worker pools, no relaxed
+tolerance, no unverified token output. Mode 0 retains v7 behavior.
+
+Compare installed auto profile, v8 batch1/split0, batch1/split1,
+batch4/split1 and batch8/split1 in three rotated fresh-process
+speed tests. Compare actual first prefill and warm prefill, launch
+pairs, identical generated token hash, audit coverage and warmed
+decode TPS. Require >=5% gain against installed and matched
+controls, >=160 warmed decode TPS and >=95% matched decode rate,
+then all three functional answers with exact token parity. RSP8
+stores the selected batch and audit split. Earlier profiles remain
+readable. No actual pre-residency transformer execution, new
+accelerator placement, or demonstrated 2x steady-state decode.
+
+## v8.1 — separate single-token decode and contention diagnostics
+
+The local v8 build passed exact token parity with all eight batch/
+audit configurations. Batch 16 reduced 411 native projection
+dispatch pairs to 37. However, even batch 1 had 7.26–7.51 GB
+device-wide free-memory delta and 60–66 TPS warm decode in several
+runs, versus the earlier 2.44 GB and 155–166 TPS. Batch 16/split0
+reached 155.326 TPS. Other GPU/CPU work was suspected; this is not
+a controlled regression measurement. The v7/v8 qualification runs
+were cancelled, so neither is published.
+
+Keep original v7 CUDA kernel bodies and launch geometry for exactly
+one token, including constructor warmup and ordinary decode. The
+batched kernels are only used when multiple tokens are submitted.
+The existing device-wide free-memory delta is explicitly labeled;
+new counters sum native packed bytes and scratch allocation budgets,
+not the total process-owned VRAM. Report nvidia-smi device utilization,
+memory, clocks and temperature before each qualification trial and
+afterward. Reject publication if idle readings are unavailable, show
+over 20% GPU use, or memory use varies materially between trials.
+This is a conservative contamination screen, not a guarantee of
+exclusive GPU use; no other processes or workflows are stopped.
+
+For a fair local A/B run, let any competing tasks complete, sample
+nvidia-smi, and alternate --native-batch 1 and 16 with
+--audit-split 0, then compare split 0/1 at a fixed batch. The
+published launcher remains untouched unless qualification succeeds.
+
+## v9 — shared multi-token workspace
+
+Clean local v8.1 alternating trials (1,16,16,1,1,16) all met the
+160 TPS decode target with identical token hashes and relative L2
+1.4244e-7. Batch1 versus batch16 medians: startup 550.095/544.292
+ms; cold prefill 115.250/111.959 ms; warm prefill 41.4106/36.3983
+ms; warm decode 166.928/166.770 TPS. Native scratch 16,274,080 /
+244,830,880 bytes; packed weights 137,991,344 bytes in both.
+Batch16 dispatch pairs 37 versus 411. The earlier contention
+regression did not reproduce. Automated v7/v8/v8.1 runs were
+cancelled, so local results alone did not replace the launcher.
+
+Opt-in --shared-batch-workspace 1 binds an arena to each Whole
+during construction. Keep every original private one-token LUT,
+but replace expanded per-matrix prefill LUTs with a single maximum
+required capacity, at most 32 MiB. Arena growth is charged exactly
+once to the aggregate budget. Freeze capacity before inference;
+each matrix holds a strong reference. Multi-token launches hold
+a host lease across both kernels and the retirement event. If
+the stream changes, enqueue a wait on the previous event before
+reuse. Reject independent stream capture in the shared route.
+No extra events/locks on single-token decode. Original private
+path remains selectable; default off unless qualified in RSP9.
+At the observed model size, expected native scratch <=48.6 MiB
+(16,274,080 bytes plus 32 MiB); actual hardware result unmeasured.
+
+Qualify installed auto, batch1 private, batch16 private and batch16
+shared, three alternating trials, eight audit workers, no row split.
+Require >=50% scratch savings vs private batch16, >=5% total speedup
+vs installed, >=5% warm-prefill gain vs batch1, <=5% total and warm
+prefill regression vs private batch16, >=160 decode TPS and >=95%
+of all controls. Retain GPU contention screen and exact token and
+functional parity. RSP9 extends RSP8 with the shared flag. No model
+reencoding, RAX merge, or pre-residency transformer execution.

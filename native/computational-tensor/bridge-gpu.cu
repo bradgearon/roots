@@ -5,11 +5,15 @@
 #include "expert-pipeline.h"
 #include "ffn-executable.h"
 #include "whole-matrix.h"
+#include "runtime-batch-workspace.h"
+#include <mutex>
 #include "../memory-fabric/native-cuda-provider.h"
 #include <chrono>
 #include <string>
 #include <cstdlib>
 namespace roots::rct::assembly {
+static thread_local std::uint64_t rwm_direct_batches=0,rwm_direct_tokens=0;
+extern "C" void roots_rct_batch_counters(std::uint64_t* launches,std::uint64_t* tokens){if(launches)*launches=rwm_direct_batches;if(tokens)*tokens=rwm_direct_tokens;}
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 template<class T>struct Device {
     T* p=nullptr;
@@ -855,7 +859,8 @@ __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,u
     if(shift+B>32)v|=p.get(idx+1)<<(32-shift);
     return v&((1u<<B)-1);
 }
-__global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table){
+__global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table,unsigned cols,std::size_t table_stride){
+    x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
     const auto t=plan[blockIdx.y];
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
@@ -866,6 +871,54 @@ __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* ta
     table[t.lut_offset+i]=v;
 }
 __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles,std::size_t table_stride){
+    table+=std::size_t(blockIdx.y)*table_stride;out+=std::size_t(blockIdx.y)*rows;
+    unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
+    if(row>=rows)return;
+    unsigned first=(row/2048)*column_tiles,local=row%2048;
+    float total=0;
+    __shared__ float partial[4];
+    for(unsigned c=0;c<column_tiles;++c){
+        auto t=plan[first+c];const float* lut=table+t.lut_offset;
+        float sum=0;
+        for(unsigned b0=warp;b0<t.blocks;b0+=4){
+            unsigned b=local*t.blocks+b0,g=b0*64+lane;
+            unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
+            unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
+            float v=lut[g*48+a]+lut[(g+32)*48+h];
+            if(t.corrections==64){
+                unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
+                unsigned w=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
+                v+=lut[g*48+32+u]+lut[(g+32)*48+32+w];
+            }else{
+                for(unsigned j=lane;j<t.corrections;j+=32){
+                    unsigned id=t.extra.bits(b*t.extra_bytes,j,10);
+                    v+=lut[(b0*64+(id>>4))*48+32+(id&15)];
+                }
+            }
+            for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
+            if(!lane){auto s=scale_at(t.scales,b,t.wide);sum+=ldexpf(v*float(64+(s&127)),int(s>>7)-262);}
+        }
+        if(!lane)partial[warp]=sum;
+        __syncthreads();
+        if(!threadIdx.x)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
+        // Preserve legacy column-tile accumulation order, without a
+        // temporary output matrix or per-tile accumulation launch.
+        __syncthreads();
+    }
+    if(!threadIdx.x)out[row]=total;
+}
+__global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table){
+    const auto t=plan[blockIdx.y];
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=t.groups*48)return;
+    unsigned g=i/48,j=i%48;
+    const I8* d=j<32?t.dict+j*4:t.residual+(j-32)*4;
+    float v=0;
+    for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
+    table[t.lut_offset+i]=v;
+}
+__global__ void rwm_single_rows(const MatrixFastTile* plan,const float* table,
                              float* out,unsigned rows,unsigned column_tiles){
     unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
     if(row>=rows)return;
@@ -911,10 +964,75 @@ static MatrixMode rwm_mode(){
     throw std::invalid_argument("unknown ROOTS_RCT_MATRIX_MODE");
 }
 }
+// One arena belongs to a single Whole. Its capacity is grown only
+// during construction (before runtime submission), then frozen. Matrix
+// objects keep strong references, never cache a reallocatable raw pointer.
+// A private one-token table remains resident in every matrix so ordinary
+// decode requires neither an arena lock nor an extra event.
+struct BatchWorkspace {
+    float* data=nullptr;
+    std::size_t words=0;
+    int device=-1;
+    bool sealed=false,recorded=false;
+    cudaEvent_t retired=nullptr;
+    cudaStream_t last_stream=nullptr;
+    std::mutex mutex;
+    BatchWorkspace()=default;
+    BatchWorkspace(const BatchWorkspace&)=delete;
+    BatchWorkspace& operator=(const BatchWorkspace&)=delete;
+    std::size_t growth(std::size_t requested)const{
+        ffn_require(!sealed&&requested&&requested<=32ull*1024*1024/sizeof(float),"RWM1 shared batch capacity");
+        return requested>words?(requested-words)*sizeof(float):0;
+    }
+    void ensure(std::size_t requested,int dev){
+        (void)growth(requested);
+        ffn_require(device==-1||device==dev,"RWM1 shared batch device");
+        device=dev;ck(cudaSetDevice(device));
+        if(!retired)ck(cudaEventCreateWithFlags(&retired,cudaEventDisableTiming));
+        if(requested<=words)return;
+        ffn_require(!recorded,"RWM1 shared arena resize after submit");
+        // No shared kernels are submitted in constructor warmup; only
+        // the private single-token table is used there.
+        if(data){ck(cudaFree(data));data=nullptr;words=0;}
+        ck(cudaMalloc(reinterpret_cast<void**>(&data),requested*sizeof(float)));words=requested;
+    }
+    float* acquire(cudaStream_t s,std::size_t required,int dev){
+        ffn_require(sealed&&device==dev&&data&&required<=words&&s,"RWM1 shared batch lease");
+        cudaStreamCaptureStatus status;
+        ck(cudaStreamIsCapturing(s,&status));
+        ffn_require(status==cudaStreamCaptureStatusNone,"RWM1 shared batch cannot enter independent graph capture");
+        if(recorded&&last_stream!=s)ck(cudaStreamWaitEvent(s,retired,0));
+        return data;
+    }
+    void release(cudaStream_t s){
+        ck(cudaEventRecord(retired,s));last_stream=s;recorded=true;
+    }
+    ~BatchWorkspace(){
+        if(device>=0)(void)cudaSetDevice(device);
+        if(recorded&&(cudaEventSynchronize(retired)!=cudaSuccess))std::abort();
+        if(retired)(void)cudaEventDestroy(retired);
+        if(data)(void)cudaFree(data);
+    }
+};
+static thread_local std::shared_ptr<BatchWorkspace> construction_batch_workspace;
+BatchBuildScope::BatchBuildScope(std::shared_ptr<BatchWorkspace>& owner):previous_(construction_batch_workspace){
+    const char* enabled=std::getenv("ROOTS_RCT_SHARED_BATCH");
+    if(enabled&&std::string_view(enabled)=="1")current_=std::make_shared<BatchWorkspace>();
+    owner=current_;construction_batch_workspace=current_;
+}
+BatchBuildScope::~BatchBuildScope(){
+    if(current_)current_->sealed=true;
+    construction_batch_workspace=std::move(previous_);
+}
+std::size_t batch_workspace_bytes(const std::shared_ptr<BatchWorkspace>& owner)noexcept{
+    return owner?owner->words*sizeof(float):0;
+}
+
 struct ResidentMatrix::Impl{
     unsigned rows,cols,ops;int device;Metrics m;
     MatrixMode mode=MatrixMode::legacy;
-    unsigned column_tiles=0,max_groups=0;
+    unsigned column_tiles=0,max_groups=0,batch_tokens=1;
+    std::size_t table_stride=0;
     StreamOwner stream;
     struct Entry{unsigned row,col;std::unique_ptr<ResidentWeights> w;};
     std::vector<Entry> tiles;
@@ -922,6 +1040,7 @@ struct ResidentMatrix::Impl{
     Device<GatherTile> gather;
     Device<MatrixFastTile> fast_plan;
     Device<float> fast_table;
+    std::shared_ptr<BatchWorkspace> batch_workspace;
     GraphOwner graph;
     Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev),mode(rwm_mode()){
         m.weight_bytes=validate_matrix(p);
@@ -932,12 +1051,30 @@ struct ResidentMatrix::Impl{
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
             max_groups=std::max(max_groups,s.groups());fast_entries+=std::size_t(s.groups())*48;
         }
+        if(mode==MatrixMode::fused_direct){
+            const char* value=std::getenv("ROOTS_RCT_BATCH_TOKENS");
+            if(value){
+                std::string text(value);std::size_t end=0;auto count=std::stoul(text,&end);
+                ffn_require(end==text.size()&&count>=1&&count<=16,"RWM1 native batch extent");
+                batch_tokens=unsigned(count);
+            }
+        }
+        // Bound each additional token LUT to a 32 MiB per-matrix budget.
+        // Fall back to fewer tokens rather than inflating large-model VRAM.
+        table_stride=fast_entries;
+        if(fast_entries)batch_tokens=unsigned(std::min<std::size_t>(batch_tokens,std::max<std::size_t>(1,(32ull*1024*1024)/(fast_entries*sizeof(float)))));
+        if(mode==MatrixMode::fused_direct&&(ops&1)&&batch_tokens>1)batch_workspace=construction_batch_workspace;
         if(ops&1){
             m.scratch_bytes=sizeof(float)*(std::size_t(rows)+cols);
             if(mode==MatrixMode::legacy)m.scratch_bytes+=sizeof(float)*std::size_t(mr+nl+nr);
             else{
                 ffn_require(fast_entries<=UINT32_MAX&&p.tiles.size()<=65535,"RWM1 fused plan extent");
-                m.scratch_bytes+=fast_entries*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+                // Charge each private table and only the arena's growth
+                // to this matrix. The aggregate Whole budget sums exactly
+                // the final arena capacity plus private allocation bytes.
+                auto private_tokens=batch_workspace?1:batch_tokens;
+                m.scratch_bytes+=fast_entries*private_tokens*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+                if(batch_workspace)m.scratch_bytes+=batch_workspace->growth(fast_entries*batch_tokens);
             }
         }
         if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
@@ -962,7 +1099,9 @@ struct ResidentMatrix::Impl{
                 offset+=sh.groups()*48;
             }
             ffn_require(offset==fast_entries,"RWM1 fused LUT extent");
-            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);fast_table.alloc(fast_entries);
+            fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);
+            fast_table.alloc(fast_entries*(batch_workspace?1:batch_tokens));
+            if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
         }
         bool capturing=false;
         try{
@@ -977,10 +1116,29 @@ struct ResidentMatrix::Impl{
             if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
         }
     }
-    void fused(const float* x,float* y,cudaStream_t s){
-        dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
-        rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p);
-        rwm_fast_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
+    void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1){
+        ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
+        // Keep the v7 single-token CUDA code and launch geometry exact.
+        // Batch only actual multi-token prefill; never change decode.
+        if(tokens==1){
+            dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
+            rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p);
+            rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
+            return;
+        }
+        auto submit_batch=[&](float* table){
+            dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
+            rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,table,cols,table_stride);
+            dim3 output_grid(rows,tokens);
+            rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,table_stride);
+        };
+        if(batch_workspace){
+            // Keep both submissions and the lease event under a host lock.
+            // CUDA ordering protects the table after the host lock releases.
+            std::lock_guard<std::mutex> lock(batch_workspace->mutex);
+            auto* table=batch_workspace->acquire(s,table_stride*tokens,device);
+            submit_batch(table);ck(cudaGetLastError());batch_workspace->release(s);
+        }else submit_batch(fast_table.p);
     }
     void submit(cudaStream_t s){
         if(mode!=MatrixMode::legacy){fused(input.p,output.p,s);return;}
@@ -1008,7 +1166,12 @@ void ResidentMatrix::matmul(const float* input,float* output,unsigned tokens,voi
     auto& g=*p_;ffn_require((g.ops&1)&&tokens&&tokens<=128&&stream&&input&&output,"RWM1 matmul request");
     ck(cudaSetDevice(g.device));g.ptr(input);g.ptr(output);auto s=reinterpret_cast<cudaStream_t>(stream);
     if(g.mode==MatrixMode::fused_direct){
-        for(unsigned j=0;j<tokens;++j)g.fused(input+std::size_t(j)*g.cols,output+std::size_t(j)*g.rows,s);
+        for(unsigned j=0;j<tokens;){
+            auto n=std::min(g.batch_tokens,tokens-j);
+            g.fused(input+std::size_t(j)*g.cols,output+std::size_t(j)*g.rows,s,n);
+            ++rwm_direct_batches;rwm_direct_tokens+=n;
+            j+=n;
+        }
         ck(cudaGetLastError());
     }else{
         for(unsigned j=0;j<tokens;++j){
