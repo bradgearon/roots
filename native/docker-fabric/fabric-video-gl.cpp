@@ -100,8 +100,9 @@ struct texture_channel {
     unsigned front=0;
     CUdeviceptr base=0;
     bool initialized=false;
+    static gp::frame_layout checked(gp::frame_layout d){gp::validate(d);return d;}
     texture_channel(std::shared_ptr<native_cuda_context> c,gp::frame_layout desc,unsigned color,unsigned count)
-        :context(std::move(c)),descriptor(desc),w(desc.width),h(desc.height),format(desc.format),palette(color),
+        :context(std::move(c)),descriptor(checked(desc)),w(desc.width),h(desc.height),format(desc.format),palette(color),
          length(static_cast<size_t>(desc.allocation_bytes)),texture_bytes(static_cast<size_t>(desc.texture_bytes())),source(context,length),slot_count(count){
         try{
             size_t actual=0;auto p=source.native_range(0,length);
@@ -265,7 +266,7 @@ int main(int argc,char** argv){
         unsigned last=ui::count;
         std::cout<<"source=owned_gpu_test_cards texture_slots="<<slot_count<<" pitched="<<(pitched?"yes":"no")<<" uncapped="<<(uncapped?"yes":"no")<<" host_frame_upload_bytes=0 host_frame_readback_bytes=0\n";
         for(unsigned i=0;i<channels.size();++i){const auto& c=*channels[i];
-            std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<std::dec<<" bytes="<<c.length<<" format="<<format_name(c.format)<<" resolution="<<c.w<<"x"<<c.h<<" plane0_offset="<<c.descriptor.first.offset<<" plane0_pitch="<<c.descriptor.first.pitch<<" plane1_offset="<<c.descriptor.second.offset<<" plane1_pitch="<<c.descriptor.second.pitch<<'\n';}
+            std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<" plane0_va=0x"<<(c.base+c.descriptor.first.offset)<<std::dec<<" bytes="<<c.length<<" format="<<format_name(c.format)<<" resolution="<<c.w<<"x"<<c.h<<" plane0_offset="<<c.descriptor.first.offset<<" plane0_pitch="<<c.descriptor.first.pitch<<" plane1_offset="<<c.descriptor.second.offset<<" plane1_pitch="<<c.descriptor.second.pitch<<'\n';}
         while(!u.quit){
             MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)u.quit=true;TranslateMessage(&m);DispatchMessageW(&m);}
             if(u.quit)break;

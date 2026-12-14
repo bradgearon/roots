@@ -791,3 +791,46 @@ No existing third-party allocations are acquired; addresses are valid
 only for the lifetime of these owned allocations. Arbitrary external
 addresses and unknown tiled/padded/protected textures are not supported.
 There is no automatic desktop or VLC fallback.
+
+
+#### Pitched planes and alternating textures (GPU-only preview v2)
+
+The default qualification now deliberately uses nonzero source-plane
+offsets, padded pitches and a disjoint NV12 UV plane with its own pitch.
+The owned descriptor validates each active row extent against the actual
+allocation, rejects overlapping planes and malformed geometry, and
+keeps allocation identity and lifetime separate from pixel metadata.
+CUDA generation and conversion honor these pitches. RGBA uses a direct
+2D GPU-to-array copy; BGRA/NV12 use a GPU-only conversion scratch buffer.
+NV12 remains BT.601 limited range, not an inferred color space. The
+descriptor describes linear planes, not arbitrary tiled surfaces.
+
+Two persistent registered textures per channel alternate by default;
+--single-buffer reuses one for comparison. The stream still retires
+before a texture is presented: alternating storage alone is not proof
+of concurrent conversion/copy/presentation. No frame pixels cross the
+CPU. --tight restores the original tightly packed layout for comparison.
+--uncapped removes the application's 16 ms pacing and sleep in the
+active loop, but does not disable driver/display vertical sync.
+
+    cmake --build build/memory-fabric --config Release --target fabric-video-gl gpu-video-layout-check
+    ctest --test-dir build/memory-fabric -C Release -R gpu-video-layout-contract -V
+    .\build\memory-fabric\Release\fabric-video-gl.exe --frames 90
+    .\build\memory-fabric\Release\fabric-video-gl.exe --frames 90 --single-buffer
+    .\build\memory-fabric\Release\fabric-video-gl.exe --frames 90 --tight --single-buffer
+    .\build\memory-fabric\Release\fabric-video-gl.exe --frames 90 --uncapped
+
+Compare per-channel generation, conversion and copy CUDA event times,
+host map/unmap call time, synchronization wait, total update and
+presentation-call times. The host subintervals are included in
+host_update_ms; GPU timings and host timings overlap and must not
+be added together. Present time includes draw/SwapBuffers calls, not
+actual panel scanout. These measurements distinguish pacing and
+synchronization from texture-copy bandwidth.
+
+The portable geometry contract tests invalid plane bounds, alignment,
+overlap and odd NV12 dimensions. Windows interoperability, pitched
+texture copy and visual correctness require hardware qualification.
+No arbitrary external addresses, acquisition of private video
+allocations, GPU-side content discovery, or Vulkan backend are added
+by this change.
