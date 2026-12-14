@@ -8,7 +8,7 @@ import struct
 shared = runpy.run_path(str(pathlib.Path(__file__).with_name("spark-fixture.py")))
 catalog, tile = shared["catalog"], shared["tile"]
 
-def extract(path, out, raw_out=None, exclude=None, rows_limit=2048, cols_limit=4096):
+def extract(path, out, raw_out=None, exclude=None, rows_limit=2048, cols_limit=4096, tensor=None):
     if not 256 <= rows_limit <= 2048 or not 256 <= cols_limit <= 4096 or cols_limit % 256:
         raise ValueError("fixture limits")
     destinations = [out.resolve()] + ([raw_out.resolve()] if raw_out is not None else [])
@@ -17,7 +17,7 @@ def extract(path, out, raw_out=None, exclude=None, rows_limit=2048, cols_limit=4
     size, base, directory, _ = catalog(path)
     candidates = [(0 if "ffn" in name.lower() else 1, name)
         for name, (dims, typ, offset) in directory.items()
-        if name != exclude and typ == 8 and len(dims) == 2
+        if name != exclude and (tensor is None or name == tensor) and typ == 8 and len(dims) == 2
         and dims[0] % 256 == 0 and dims[0] >= 256 and dims[1] >= 256]
     if not candidates:
         raise ValueError("no suitable Q8_0 matrix")
@@ -45,10 +45,11 @@ if __name__ == "__main__":
     parser.add_argument("float_output", type=pathlib.Path)
     parser.add_argument("q8_output", type=pathlib.Path, nargs="?")
     parser.add_argument("--exclude")
+    parser.add_argument("--tensor",help="explicit checkpoint matrix name")
     parser.add_argument("--rows", type=int, default=2048)
     parser.add_argument("--cols", type=int, default=4096)
     args = parser.parse_args()
     path = pathlib.Path(os.environ.get("ROOTS_LLAMA_SPARK") or r"R:\models\llm\Spark-X2.6-4B-Q8_0.gguf")
     if not path.is_file():
         raise SystemExit("local Spark GGUF not visible to worker")
-    extract(path, args.float_output, args.q8_output, args.exclude, args.rows, args.cols)
+    extract(path, args.float_output, args.q8_output, args.exclude, args.rows, args.cols, args.tensor)
