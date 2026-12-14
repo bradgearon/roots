@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 ROOT=Path(__file__).resolve().parents[1]
 MIB=1024**2
@@ -29,8 +31,41 @@ gguf=module("roots_catalog",ROOT/"native/computational-tensor/spark-fixture.py")
 def require(ok,message):
     if not ok:raise ValueError(message)
 
+_progress_enabled=os.environ.get("ROOTS_PROGRESS")=="1"
+_progress_lock=threading.Lock()
+def progress(kind,*values):
+    if not _progress_enabled:return
+    with _progress_lock:
+        print("roots_progress\t"+kind+"\t"+"\t".join(str(v).replace("\t"," ").replace("\r"," ").replace("\n"," ") for v in values),flush=True)
+
+def stage(number,title,detail):
+    progress("stage",number,10,title,detail)
+
 def sha(path):
     return opt.identity(path,True)["sha256"]
+
+def tracked_hash(path,detail):
+    # Preserve the existing identity schema, while exposing actual bytes hashed.
+    p=Path(path).resolve(strict=True)
+    before=opt.identity(p);h=hashlib.sha256();done=0;last=0
+    with p.open("rb") as f:
+        for data in iter(lambda:f.read(8*MIB),b""):
+            h.update(data);done+=len(data)
+            now=time.monotonic()
+            if now-last>=.25 or done==before["bytes"]:
+                progress("units",done,before["bytes"],detail);last=now
+    require(done==before["bytes"] and opt.identity(p)==before,"file changed during hashing")
+    return dict(before,sha256=h.hexdigest())
+
+def snapshot_copy(source,destination,size):
+    done=0;last=0
+    with source.open("rb") as src,destination.open("xb") as dst:
+        for data in iter(lambda:src.read(8*MIB),b""):
+            dst.write(data);done+=len(data)
+            now=time.monotonic()
+            if now-last>=.25 or done==size:
+                progress("units",done,size,"Copying immutable GGUF snapshot");last=now
+    require(done==size,"snapshot extent changed")
 
 def atomic_json(path,value):
     fd,name=tempfile.mkstemp(prefix=path.name+".",dir=path.parent)
@@ -42,8 +77,44 @@ def atomic_json(path,value):
         Path(name).unlink(missing_ok=True)
 
 def run(args,log,timeout=1800,env=None):
+    # Native workers write directly to their own logs. A separate observer
+    # tails complete lines without blocking the actual child process or
+    # changing the exact qualification report. All subprocesses stay joined.
+    if not _progress_enabled:
+        with log.open("w",encoding="utf-8") as f:
+            p=subprocess.run([str(v) for v in args],stdout=f,stderr=subprocess.STDOUT,timeout=timeout,env=env)
+        require(p.returncode==0,f"native operation failed ({p.returncode}); see {log}")
+        return log.read_text(encoding="utf-8",errors="replace")
+    progress("log",log.name,str(log))
+    stop=threading.Event()
+    def observe():
+        with log.open("rb") as f:
+            pending=b""
+            while True:
+                data=f.read(65536)
+                if data:
+                    pending+=data
+                    lines=pending.split(b"\n");pending=lines.pop()
+                    for raw in lines:
+                        line=raw.decode("utf-8",errors="replace").rstrip("\r")
+                        if line.startswith("rct_tile_progress="):
+                            kv=dict(part.split("=",1) for part in line.split() if "=" in part)
+                            progress("tile",kv.get("id","?"),kv.get("done","0"),kv.get("total","0"),kv.get("phase","encoding"))
+                        elif line.startswith(("rct_","roots_","single_map_")) or "failed" in line.lower() or "error" in line.lower():
+                            progress("detail",log.name,line[:500])
+                    # Limit pathological native lines; full original log retained.
+                    if len(pending)>65536:pending=pending[-65536:]
+                    continue
+                if stop.is_set():
+                    if pending:progress("detail",log.name,pending.decode("utf-8",errors="replace")[:500])
+                    return
+                stop.wait(.12)
     with log.open("w",encoding="utf-8") as f:
-        p=subprocess.run([str(v) for v in args],stdout=f,stderr=subprocess.STDOUT,timeout=timeout,env=env)
+        watcher=threading.Thread(target=observe,daemon=True);watcher.start()
+        try:
+            p=subprocess.run([str(v) for v in args],stdout=f,stderr=subprocess.STDOUT,timeout=timeout,env=env)
+        finally:
+            stop.set();watcher.join()
     require(p.returncode==0,f"native operation failed ({p.returncode}); see {log}")
     return log.read_text(encoding="utf-8",errors="replace")
 
@@ -162,23 +233,32 @@ def encode_rct(a,entry,source,info,engine,probe):
     work=entry/"calibration";work.mkdir()
     cand=work/"candidates.txt";write_selection(cand,rows)
     # Private, immutable local copy; no hard-link to a mutable original.
-    shutil.copyfile(source,package/"base.gguf")
-    require(sha(package/"base.gguf")==sha(source),"source changed during snapshot")
+    stage(2,"Snapshot","Create an independent immutable copy of the original weights")
+    snapshot_copy(source,package/"base.gguf",size)
+    require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
+    stage(3,"Calibration","Run the original model and record real FFN activations")
     run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log")
     selected=read_selected(work/"selected.txt",rows)
     selection=package/"selection.txt";write_selection(selection,selected)
+    stage(4,"Tensor encoding","Compress selected projections into executable RWM1 tiles; verify each tile")
+    for row in selected:
+        progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
     def encode(row):
         i=row[0];image=weights/f"{i}.rwm"
+        progress("matrix_state",i,"encoding")
         run([probe,"encode",package/"base.gguf",selection,i,work,image],entry/f"encode-{i}.log",timeout=7200)
         n=image.stat().st_size
         require(0<n<=256*MIB,"RCT archive exceeds runtime bound")
-        return (i,n,sha(image))
+        result=(i,n,sha(image))
+        progress("matrix_state",i,"complete")
+        return result
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
         records=list(pool.map(encode,selected))
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
     # Held-out teacher forcing checks the actual native decoder, not just
     # a matrix reconstruction score. This is approximate, not token parity
     # against the original model. Native package runs are checked separately.
+    stage(5,"Quality validation","Compare original and compressed decoder logits, KL, NLL and free-running generation")
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct")
     def qualify(label):
         report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
@@ -192,6 +272,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     if not ok and len(selected)>1:
         # One bounded fallback: reduce the candidate coverage, reuse the
         # encoded archives, and repeat held-out decoder qualification.
+        progress("detail","quality","Initial coverage rejected; retry with a smaller compressed subset")
         keep=max(1,len(selected)//2)
         selected=selected[:keep];records=records[:keep]
         write_selection(selection,selected)
@@ -200,11 +281,15 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"qualified RCT subset does not save resident weight bytes")
     quality["selected_matrices"]=len(selected)
     quality["teacher_tokens"]=96
-    block=MIB;hashes=[];whole=hashlib.sha256()
+    stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
+    block=MIB;hashes=[];whole=hashlib.sha256();done=0;last=0
     with (package/"base.gguf").open("rb") as f:
         for data in iter(lambda:f.read(block),b""):
-            whole.update(data);hashes.append(hashlib.sha256(data).hexdigest())
-    require(whole.hexdigest()==sha(source),"model snapshot identity changed")
+            whole.update(data);hashes.append(hashlib.sha256(data).hexdigest());done+=len(data)
+            now=time.monotonic()
+            if now-last>=.25 or done==size:
+                progress("units",done,size,"Hashing package integrity blocks");last=now
+    require(whole.hexdigest()==a.source_sha,"model snapshot identity changed")
     lines=[f"RPK2 fused-direct {size} {whole.hexdigest()} {selection.stat().st_size} {sha(selection)} {len(records)}"]
     lines += [f"{i} {n} {h}" for i,n,h in records]
     lines += [f"{block} {len(hashes)}",*hashes]
@@ -257,6 +342,7 @@ def treemap(a):
     return 0
 
 def main_prepare(a):
+    stage(1,"Inventory","Inspect GGUF tensors, identify GPU capacity, hash source and discover RootsMap")
     source=a.model.resolve(strict=True)
     require(source.is_file() and source.suffix.lower()==".gguf","single GGUF required")
     info=gguf.catalog(source);size,base,directory,meta=info
@@ -274,8 +360,9 @@ def main_prepare(a):
         require(layer_count>0 and available>0,"insufficient CUDA memory or unsupported layer directory")
         a.rct_layers=a.layers or (256 if size<=available else max(2,min(layer_count,int(layer_count*available/size))))
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
-    source_id=opt.identity(source,True)
+    source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
     requested=preferred_map(source,a.map)
+    if requested:progress("detail","storage","Reusing "+str(requested))
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
     # Keep source model, runtime and policy in the cache identity. An exact
     # source hash is required even on reuse. Free memory is admission, not ID.
@@ -296,6 +383,8 @@ def main_prepare(a):
         saved=json.loads(plan.read_text(encoding="utf-8"))
         require(saved["config"]==config,"model plan identity mismatch")
         validate(saved)
+        stage(10,"Complete","Existing qualified model plan reused")
+        progress("complete","reused")
         print("roots_model_plan="+json.dumps({"path":str(plan),"reused":True,"format":fmt}),flush=True)
         return 0
     # Exclusive writer. An interrupted candidate is not a published plan.
@@ -305,7 +394,9 @@ def main_prepare(a):
         # Failed/incomplete attempts are retained as diagnostics. Never reuse
         # their output or overwrite a previously qualified plan.
         trial=Path(tempfile.mkdtemp(prefix="attempt-",dir=entry))
+        progress("detail","workspace",str(trial))
         if fmt=="gguf":
+            stage(2,"Route qualification","Benchmark supported original GGUF execution routes")
             layers=a.layers or layers_for(directory,size,gpu_free())
             args=[sys.executable,ROOT/"scripts/roots-optimize.py","optimize","--engine",engine,
                 "--model",source,"--output",trial/"stock.profile.json","--layers",layers,
@@ -320,12 +411,14 @@ def main_prepare(a):
                 arithmetic="stock",compression="original quantization",layer_order="native runtime",quality="exact sampled token parity")
         else:
             package,quality=encode_rct(a,trial,source,info,engine,probe)
+            stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             reference=rct_trial(engine,package,[],trial,"mapped",a.prompt,a.context,a.tokens)
             rows=[dict(reference,package=str(package),tokens=a.tokens)]
             failures=[]
             # Reuse the ordinary map, or create one with configured array
             # endpoints. The compact path authenticates every consumed block.
             try:
+                stage(8,"Storage array","Reuse or create RootsMap; remove archive-backed blocks and distribute packed shards")
                 chosen=preferred_map(source,requested)
                 if chosen is None:chosen=opt.prepare_map(engine,source,trial/"original.rootsmap",channels)
                 compact=trial/"compact";packed=trial/"packed.rootsmap"
@@ -340,6 +433,7 @@ def main_prepare(a):
                         "packed weights must cover each existing shard volume")
                     weights=[roots[Path(x["path"]).anchor.casefold()] for x in shard_paths]
                 run([engine,"prepare-packed-map",compact,chosen,packed,*weights],trial/"packed.log")
+                stage(9,"Route qualification","Compare packed and streamed execution with the baseline token hash")
                 flags=packed_flags(packed)
                 row=rct_trial(engine,compact,flags,trial,"packed",a.prompt,a.context,a.tokens)
                 require(row["token_sha256"]==reference["token_sha256"],"packed RCT route token mismatch")
@@ -349,17 +443,19 @@ def main_prepare(a):
                     require(streamed["token_sha256"]==reference["token_sha256"],"streaming RCT route token mismatch")
                     rows.append(dict(streamed,package=str(compact),tokens=a.tokens))
                 except (ValueError,OSError,subprocess.SubprocessError) as e:
-                    failures.append(str(e))
+                    failures.append(str(e));progress("detail","fallback",str(e))
             except (ValueError,OSError,subprocess.SubprocessError) as e:
-                failures.append(str(e))
+                failures.append(str(e));progress("detail","fallback",str(e))
             best=select_route(rows,a.goal)
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
                 placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),arithmetic="RCT hybrid",
                 compression="RWM1 approximate selected projections; raw remaining quantized weights",
                 layer_order="dependency-gated CUDA graph" if best["label"]=="streaming" else "native runtime",quality=quality)
-        require(opt.identity(source,True)==source_id,"source changed during qualification")
+        stage(10,"Publish","Verify source identity again and atomically publish the qualified execution plan")
+        require(tracked_hash(source,"Final source SHA-256")==source_id,"source changed during qualification")
         atomic_json(plan,result)
+        progress("complete","qualified")
         print("roots_model_plan="+json.dumps({"path":str(plan),"reused":False,"format":fmt}),flush=True)
         return 0
     finally:
@@ -477,4 +573,5 @@ def main():
 if __name__=="__main__":
     try:sys.exit(main())
     except (ValueError,OSError,KeyError,subprocess.SubprocessError) as e:
+        progress("failure",str(e))
         print("roots-model: "+str(e),file=sys.stderr);sys.exit(1)
