@@ -137,17 +137,19 @@ public:
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
-        need(entries_&&capacity_>=slots&&capacity_<entries_&&pool_bytes==capacity_*one_&&
-            spans.size()==entries_+1,"mapped session geometry");
+        need(entries_&&capacity_<=entries_&&pool_bytes==capacity_*one_&&
+            spans.size()==entries_+(capacity_?1:0),"mapped session geometry");
         CUdevice device=0;int uva=0,can_map=0;
         mem::native_cuda_check(cuCtxGetDevice(&device),"mapped session device");
         mem::native_cuda_check(cuDeviceGetAttribute(&uva,CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING,device),"mapped UVA support");
         mem::native_cuda_check(cuDeviceGetAttribute(&can_map,CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,device),"mapped host support");
         need(uva&&can_map,"CUDA device does not support mapped pinned backing");
-        const auto& dst=spans.back();auto* gpu=dynamic_cast<mem::native_cuda_buffer*>(dst.data);
-        need(gpu&&gpu->context()==&context&&dst.length==pool_bytes,"mapped GPU pool binding");
-        pool_=reinterpret_cast<std::uint8_t*>(gpu->native_range(dst.offset,dst.length));
-        need(reinterpret_cast<std::uintptr_t>(pool_)%4==0&&one_%4==0,"mapped slot alignment");
+        if(capacity_){
+            const auto& dst=spans.back();auto* gpu=dynamic_cast<mem::native_cuda_buffer*>(dst.data);
+            need(gpu&&gpu->context()==&context&&dst.length==pool_bytes,"mapped GPU pool binding");
+            pool_=reinterpret_cast<std::uint8_t*>(gpu->native_range(dst.offset,dst.length));
+            need(reinterpret_cast<std::uintptr_t>(pool_)%4==0&&one_%4==0,"mapped slot alignment");
+        }
         try{
             ck(cudaStreamCreateWithFlags(&transfer_,cudaStreamNonBlocking));
             ck(cudaEventCreate(&copy_begin_));ck(cudaEventCreate(&copy_ready_));
@@ -246,6 +248,25 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         service_promotions(false);
     }
+    // Fill otherwise unused capacity during idle service calls only
+    // when the entire catalog fits. A capped append-only pool must
+    // preserve its slots for observed demand, not arbitrary prefetch.
+    void idle_backfill(){
+        need(!active_,"idle backfill during token");
+        service_promotions(false);
+        if(!catalog_.workers||capacity_!=entries_||!pending_.empty())return;
+        unsigned admitted=0;
+        for(std::size_t i=0;i<entries_&&admitted<32;++i){
+            if(!requested_[i]){
+                enqueue(i);++admitted;
+            }
+        }
+        submit_queued();
+    }
+    std::uint64_t pool_bytes()const noexcept{return capacity_*one_;}
+    std::uint64_t populated_bytes()const noexcept{return std::uint64_t(std::count(resident_.begin(),resident_.end(),static_cast<unsigned char>(1)))*one_;}
+    std::uint64_t selected_slots()const noexcept{return stats.slots;}
+    std::uint64_t gpu_slots()const noexcept{return gpu_slots_;}
     void report(){
         need(!active_,"mapped report during token");
         // No extra uploads merely to improve the final counters. Drain

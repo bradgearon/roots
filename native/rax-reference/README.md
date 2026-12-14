@@ -989,3 +989,95 @@ worker staging, not multi-disk RootsMap or remote mesh worker
 integration. Worker preload completes before decoding; GPU
 backfill is asynchronous during decoding. No CUDA code, loader,
 scheduler or ABI changes; rebuild the C++ probe only.
+
+
+## RAX 4.3 — retained loading and execution API
+
+The worker route in 4.2 reached 23.4673 tokens/s at 24 requested GPU
+layers, versus 20.594 at the 20-layer stock reference. It was exact
+against the mapped control at the higher placement, but not against
+the 20-layer stock model (KL 0.149692); production admission remains
+disabled. The independent stock CUDA projection oracle now copies
+one complete original Q4_K expert tensor at a time into a reusable
+ordinary GGML buffer, using the actual live input and IDs. It
+executes GGML's own CUDA graph node on an independent backend,
+then retires before graph continuation. It does not allocate a full
+higher-offload stock model. The probe retains its strict original
+cross-placement parity gate and reports placement drift separately.
+
+The shared live-moe-runtime.h, live-runtime-common.h,
+model-runtime-api.h and WorkerBacking are the native loading and
+execution layer, used by both rax-live-probe and roots-rax-host.
+The host owns one omitted-weight model, one context, one immutable
+packed RAM backing and a versioned GPU pool. Before readiness, two
+short fixed prompts and one continuation each must match independent
+stock CUDA projections bit-for-bit at the actual placement. This
+limited admission test is not full-model or general quality proof.
+
+    roots-rax-host model.gguf 24 512 20 24 "16-29@auto+workers"
+
+@auto admits the largest whole-expert pool that fits the selected
+packed tensors, measured free VRAM after model/context allocation,
+and local owner caps/reserve. @8192 is an explicit 8 GiB upper cap,
+not an additional 8 GiB on top of model allocations. A zero-sized
+pool is legal (mapped RAM execution); a fully resident selected
+pool is also legal. The default free-memory floor matches Astro's
+1500 MiB setting; leave an additional 64 MiB for adapter allocations.
+ROOTS_RAX_GPU_CAP_MIB (auto or 0..65536) and
+ROOTS_RAX_VRAM_FLOOR_MIB configure the local profile. Trusted local
+owner code can also supply ROOTS_RAX_AXON_CAP_MIB and
+ROOTS_RAX_AXON_FLOOR_MIB; they may only restrict the profile.
+ROOTS_RAX_RUNTIME_RULE may name an owner-controlled local file:
+RAXP1 <cap_mib_or_auto> <floor_mib>. Re-read at safe request/status
+boundaries; malformed configured files fail closed. An owner can
+shrink the pool to zero without freeing the model or rereading the
+packed slabs. A substantial budget increase can recreate the pool;
+clean GPU copies are discarded and demand backfilled again. If the
+core model alone violates the floor, refuse inference; unloading the
+core model is still the supervising owner's responsibility.
+There is no remote Axon rule protocol or automatic approval here.
+
+Four source readers, original packed Q4_K pinned host slabs, mapped
+fallback, persistent per-layer tables, two transfer queues,
+demand-ranked append-only backfill, exact IDs/status auditing and
+asynchronous publication all use the same underlying execution API.
+No FP32 expansion of unused weights. No new CUDA kernel compilation
+when using the prebuilt archive. GPU eviction/replacement in a full
+pool is not implemented beyond safe whole-pool policy resize.
+
+
+### Start the retained loopback API
+
+The existing native HTTP adapter accepts --backend rax, using the
+shared C++ model runtime (not a new model per request). A local key
+is mandatory; it is inherited through the environment, never a URL
+or argument. The API accepts text or token IDs at /completion and
+a nonstreaming greedy subset of /v1/completions. GET /health and
+/props expose actual packed RAM, device pool capacity, published
+residency, exact startup logit count and policy. No chat template,
+remote model loading, arbitrary device memory RPC, or automatic
+remote Axon grant. Status checks at idle boundaries apply owner
+caps even without completion requests. When the whole selected
+catalog fits, idle backfill fills otherwise unused slots in
+bounded batches; capped append-only pools retain slots for observed
+demand. A pool resize retains all original packed RAM slabs.
+The native decoder remains single-request and single-token prefill.
+
+    cmake --build build/rax-live --config Release --target roots-rax-host rax-live-probe --parallel 4
+    $env:ROOTS_RESIDENT_API_KEY = [guid]::NewGuid().ToString('N')
+    .\scripts\Start-RaxModelApi.ps1 -Model $model -Selection "16-29@auto+workers" -GpuLayers 24
+
+For a model owned by normal Roots desktop startup instead, configure
+ROOTS_RAX_MODEL, ROOTS_RAX_SELECTION and ROOTS_RAX_GPU_LAYERS, then
+launch.cmd. The optional API is supervised by ManagedModelProcess
+in the ordinary desktop host, separately from its PLaMo service.
+No unconditional model download, no automatic replacement of PLaMo,
+and no unmanaged detached process. A failing numerical admission
+or native child fails the explicitly requested startup.
+
+Only the tested Q4_K gate/up layout is implemented in the RAX
+paging API. Existing RootsMap/RCT/dense model routes retain their
+separate adapters; they do not yet share this native session,
+and an RCT-compressed expert source has not been qualified. No
+whole-model production qualification is implied by the startup
+stock projection comparison.

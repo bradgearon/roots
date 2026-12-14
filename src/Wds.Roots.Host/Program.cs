@@ -24,6 +24,7 @@ bool lan = !args.Contains("--local-only");
 string aiRoot = AiRuntimeRoot.Resolve();
 using var supervisor = new ServiceSupervisor(root, aiRoot, http);
 ManagedModelProcess? engine = null;
+ManagedModelProcess? raxEngine = null;
 DesktopRootsHost? roots = null;
 LocalTranslationGateway? gateway = null;
 ExternalNodeWorker? node = null;
@@ -187,17 +188,25 @@ try
     }catch(Exception ex) when(!quit.IsCancellationRequested){
         Console.WriteLine("PLaMo inference slot diagnostics unavailable: "+ex.GetType().Name);
     }
+    raxEngine = await RaxModelApi.StartConfiguredAsync(root, readiness, quit.Token);
     roots = DesktopRootsHost.TryOpen(root,lan);
     if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
     gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots, astroProfile);
     await gateway.StartAsync(quit.Token);
     Task shutdown = Task.Delay(Timeout.Infinite, quit.Token);
-    if (engine != null)
+    var ownedExitTasks = new List<Task> { shutdown };
+    if (engine != null) ownedExitTasks.Add(engine.ExitTask);
+    if (raxEngine != null) ownedExitTasks.Add(raxEngine.ExitTask);
+    if (ownedExitTasks.Count > 1)
     {
-        // A later model crash must close the gateway rather than leave a healthy
-        // looking desktop bridge whose model process has already disappeared.
-        await Task.WhenAny(shutdown, engine.ExitTask);
-        if (!quit.IsCancellationRequested) await engine.ThrowIfExitedAsync();
+        // An opted-in model service must not leave the host reporting
+        // readiness after its owned child has exited.
+        await Task.WhenAny(ownedExitTasks);
+        if (!quit.IsCancellationRequested)
+        {
+            if (engine != null) await engine.ThrowIfExitedAsync();
+            if (raxEngine != null) await raxEngine.ThrowIfExitedAsync();
+        }
     }
     await shutdown;
 }
@@ -219,9 +228,10 @@ finally
         // blocked inference request finishes draining the gateway.
         var stopping = quit.CancelAsync();
         var modelStop = engine == null ? Task.CompletedTask : engine.DisposeAsync().AsTask();
+        var raxStop = raxEngine == null ? Task.CompletedTask : raxEngine.DisposeAsync().AsTask();
         var gatewayStop = gateway == null ? Task.CompletedTask : Task.Run(async () => await gateway.DisposeAsync());
         var nodeStop = node == null ? Task.CompletedTask : node.DisposeAsync().AsTask();
-        try { await Task.WhenAll(stopping, modelStop, gatewayStop,nodeStop).WaitAsync(TimeSpan.FromSeconds(12)); }
+        try { await Task.WhenAll(stopping, modelStop, raxStop, gatewayStop,nodeStop).WaitAsync(TimeSpan.FromSeconds(12)); }
         catch (Exception e)
         {
             exitCode = 1;
