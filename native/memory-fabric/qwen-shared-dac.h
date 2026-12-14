@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <memory>
 #include <iostream>
+#include <filesystem>
+#include <cstdlib>
 namespace roots::memory::compute::tensor::audio {
 // Each shape has its own logical tensor IDs. Sequential replays share the
 // full-shape immutable weights and compatible scratch ranges. The input is
@@ -117,12 +119,46 @@ public:
         std::cerr<<"qwen_shared_dac_storage=yes graphs="<<routes_.size()<<" logical_bytes="<<logical_bytes_
                  <<" allocated_bytes="<<allocated_bytes_<<" reused_bytes="<<reused_bytes_<<" latent_alias=yes\n";
     }
-    void qualify(t::cuda_executor& exec){
+    void qualify(t::cuda_executor& exec,const native_cuda_context& ctx){
         dac_require(mem_&&!exec_,"shared DAC qualify state");exec_=&exec;
+        // The controller scopes this profile to the exact executable and
+        // fixture fingerprints. Device/driver and shape are checked here.
+        std::filesystem::path profile;
+        std::string signature;
+        if(const char* value=std::getenv("ROOTS_AUDIO_DAC_PROFILE")){
+            profile=std::filesystem::u8path(value);
+            native_cuda_context::scope scope(ctx);
+            CUdevice device{};CUuuid uuid{};int driver=0;
+            native_cuda_check(cuCtxGetDevice(&device),"shared DAC profile device");
+            native_cuda_check(cuDeviceGetUuid(&uuid,device),"shared DAC profile UUID");
+            native_cuda_check(cuDriverGetVersion(&driver),"shared DAC profile driver");
+            signature="RQSDAC1-"+std::to_string(driver)+"-";
+            constexpr char hex[]="0123456789abcdef";
+            for(unsigned char ch:uuid.bytes){signature+=hex[ch>>4];signature+=hex[ch&15];}
+        }
         for(auto& entry:routes_){
             auto& r=*entry;
             const auto& input=r.f.data[object(r,r.plan.input)];
             mem_->upload(latent_,input.data(),input.size()*4);
+            std::filesystem::path shape_profile;
+            bool cached=false;
+            if(!profile.empty()){
+                shape_profile=profile;
+                shape_profile+=std::string(".")+std::to_string(r.plan.rows);
+                std::ifstream in(shape_profile);
+                std::string key,choice,extra;
+                if(in>>key>>choice&&key==signature&&(choice=="tiled"||choice=="baseline")&&!(in>>extra)){
+                    r.selected=choice=="tiled"?1:0;
+                    const auto stats=launch(r,r.selected);
+                    cached=(!r.selected||stats.audio_f32_tile_launches)&&parity(r);
+                    if(cached){
+                        const auto warm=launch(r,r.selected);
+                        std::cerr<<"qwen_shared_dac_shape_ready=yes rows="<<r.plan.rows<<" selected="<<choice
+                                 <<" cache=hit kernel_ms="<<warm.kernel_ms<<" parity=yes\n";
+                        continue;
+                    }
+                }
+            }
             launch(r,0);dac_require(parity(r),"shared DAC baseline numerical mismatch");
             const auto tiled=launch(r,1);
             const bool tiled_ok=tiled.audio_f32_tile_launches&&parity(r);
@@ -133,7 +169,15 @@ public:
             const auto baseline=median(0);const auto tiled_ms=tiled_ok?median(1):0.;
             r.selected=tiled_ok&&tiled_ms<baseline*.98?1:0;
             std::cerr<<"qwen_shared_dac_shape_ready=yes rows="<<r.plan.rows<<" baseline_ms="<<baseline
-                     <<" tiled_ms="<<tiled_ms<<" selected="<<(r.selected?"tiled":"baseline")<<" parity=yes\n";
+                     <<" tiled_ms="<<tiled_ms<<" selected="<<(r.selected?"tiled":"baseline")<<" cache=miss parity=yes\n";
+            if(!shape_profile.empty()){
+                // Reject truncated/invalid records on the next launch. The
+                // cached route is always requalified against the fixture.
+                std::ofstream out(shape_profile,std::ios::trunc);
+                if(out)out<<signature<<' '<<(r.selected?"tiled":"baseline")<<'\n';
+                if(out)out.close();
+                std::cerr<<"qwen_shared_dac_profile="<<(out?"saved":"unavailable")<<" rows="<<r.plan.rows<<"\n";
+            }
         }
         // The original fixture values are no longer necessary after all
         // immutable deduplication and per-shape validation have completed.

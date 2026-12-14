@@ -170,7 +170,7 @@ def compare_one(a,kind,exe,work):
         shared_text=shared_log.read_text(errors="replace")
         shared_verified="qwen_shared_dac_storage=yes" in shared_text and "latent_alias=yes" in shared_text
         for line in shared_text.splitlines():
-            if line.startswith(("qwen_shared_dac_storage=", "qwen_shared_dac_shape_ready=")):
+            if line.startswith(("qwen_shared_dac_storage=", "qwen_shared_dac_shape_ready=", "qwen_shared_dac_profile=")):
                 print(line,flush=True)
         if not shared_verified: raise RuntimeError("shared codec/DAC storage was not verified")
     if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active,
