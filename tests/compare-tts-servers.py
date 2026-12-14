@@ -2,6 +2,7 @@
 No reference audio, generated audio or raw engine logs are uploaded.
 """
 import argparse
+import array
 import base64
 import hashlib
 import http.client
@@ -47,14 +48,26 @@ def request(port,method,path,payload=None):
         return b"".join(parts),first,(time.perf_counter()-start)*1000
     finally: conn.close()
 
-def pcm_result(raw,fmt):
+def pcm_bytes(raw,fmt):
     if fmt=="wav":
         with wave.open(io.BytesIO(raw),"rb") as f:
             if (f.getframerate(),f.getnchannels(),f.getsampwidth())!=(24000,1,2):
                 raise RuntimeError("expected 24kHz mono PCM16")
             raw=f.readframes(f.getnframes())
     if not raw or len(raw)%2 or raw.startswith(b"RIFF"): raise RuntimeError("invalid PCM")
+    return raw
+
+def pcm_result(raw,fmt):
+    raw=pcm_bytes(raw,fmt)
     return len(raw)/48000,hashlib.sha256(raw).hexdigest()
+
+def pcm_difference(left,right):
+    if len(left)!=len(right): return {"same_length":False,"max_lsb":None,"changed_samples":None}
+    x=array.array('h');x.frombytes(left)
+    y=array.array('h');y.frombytes(right)
+    if sys.byteorder!='little': x.byteswap();y.byteswap()
+    diff=[abs(a-b) for a,b in zip(x,y)]
+    return {"same_length":True,"max_lsb":max(diff,default=0),"changed_samples":sum(v!=0 for v in diff)}
 
 def compare_one(a,kind,exe,work):
     port=free_port(); work.mkdir(parents=True,exist_ok=True)
@@ -74,12 +87,13 @@ def compare_one(a,kind,exe,work):
              "--map-io-chunk-kib","8192","--frames","32","--native-predictor",
              "--stream-first-frames","1","--stream-chunk-frames","8"]
         if kind=="roots-overlap": cmd+=["--stream-overlap"]
+        if kind=="roots-shared": cmd+=["--shared-stream"]
         for stripe in a.stripe_dir: cmd+=["--stripe-dir",str(stripe)]
     else:
         cmd=[str(exe),"--model",str(talker),"--codec",str(codec),"--alias","compare-tts",
              "--host","127.0.0.1","--port",str(port),"--lang","english"]
     log_path=work/"server.log"
-    rows=[]
+    rows=[]; first_pcm={}; parity=[]
     with log_path.open("wb") as log:
         start=time.perf_counter()
         proc=subprocess.Popen(cmd,env=env,cwd=str(exe.parent),stdout=log,stderr=subprocess.STDOUT)
@@ -103,7 +117,13 @@ def compare_one(a,kind,exe,work):
             for i in range(a.repeat):
                 for fmt in ("pcm","wav"):
                     raw,first,elapsed=request(port,"POST","/v1/audio/speech",{**payload,"response_format":fmt})
-                    seconds,digest=pcm_result(raw,fmt)
+                    samples=pcm_bytes(raw,fmt)
+                    seconds,digest=len(samples)/48000,hashlib.sha256(samples).hexdigest()
+                    first_pcm.setdefault(fmt,samples)
+                    if native and kind!='roots' and fmt in a.reference_pcm:
+                        check=pcm_difference(a.reference_pcm[fmt],samples)
+                        parity.append({"format":fmt,"index":i+1,**check})
+                        print(json.dumps({"backend":kind,"reference_parity":check,"format":fmt,"index":i+1}),flush=True)
                     row={"backend":kind,"index":i+1,"format":fmt,"first_byte_ms":first,
                          "elapsed_ms":elapsed,"audio_seconds":seconds,"rtf":elapsed/1000/seconds,
                          "pcm_sha256":digest}
@@ -112,6 +132,8 @@ def compare_one(a,kind,exe,work):
             if proc.poll() is None: proc.terminate()
             try: proc.wait(timeout=15)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
+    if kind=='roots': a.reference_pcm.update(first_pcm)
+    format_parity=pcm_difference(first_pcm['pcm'],first_pcm['wav'])
     # Print numeric-only per-stage timing records, never raw text or audio.
     stage_rows=[]
     for line in log_path.read_text(errors="replace").splitlines():
@@ -128,6 +150,8 @@ def compare_one(a,kind,exe,work):
                 if fmt: record["format"]=fmt[1]
                 calls=re.search(r"\bcodec_calls=(\d+)\b",line)
                 if calls: record["codec_calls"]=int(calls[1])
+                rows=re.search(r"\bdac_rows=(\d+)\b",line)
+                if rows: record["dac_rows"]=int(rows[1])
                 stage_rows.append(record);print(json.dumps(record),flush=True)
     pred=cache/"code_pred.log"
     graph_active=bool(native and pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace"))
@@ -138,6 +162,15 @@ def compare_one(a,kind,exe,work):
             if log.exists():
                 warp_counts.extend(int(x) for x in re.findall(r"grouped_warp_reductions=(\d+)",log.read_text(errors="replace")))
     warp_verified=bool(warp_counts and max(warp_counts)>0)
+    shared_verified=False
+    if kind=="roots-shared":
+        shared_log=cache/"codec-dac-shared.log"
+        shared_text=shared_log.read_text(errors="replace")
+        shared_verified="qwen_shared_dac_storage=yes" in shared_text and "latent_alias=yes" in shared_text
+        for line in shared_text.splitlines():
+            if line.startswith(("qwen_shared_dac_storage=", "qwen_shared_dac_shape_ready=")):
+                print(line,flush=True)
+        if not shared_verified: raise RuntimeError("shared codec/DAC storage was not verified")
     if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active,
                                 "warp_reduction_verified":warp_verified,"grouped_warp_reductions":warp_counts}),flush=True)
     summaries={}
@@ -146,8 +179,8 @@ def compare_one(a,kind,exe,work):
         summaries[fmt]={k:statistics.mean(r[k] for r in selected) for k in
                         ("first_byte_ms","elapsed_ms","audio_seconds","rtf")}
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
-            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"formats":summaries,
-            "stages":stage_rows,
+            "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"formats":summaries,
+            "stages":stage_rows,"format_parity":format_parity,"reference_parity":parity,
             "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
 
 def main():
@@ -162,6 +195,7 @@ def main():
     p.add_argument("--native-cache",type=P,help="reuse an existing controller work directory; stop other sessions first")
     p.add_argument("--compare-overlap",action="store_true",help="run an additional Roots session with bounded codec/acoustic overlap")
     p.add_argument("--compare-warp",action="store_true",help="test grouped warp-reduction kernel route in a separate serial Roots session")
+    p.add_argument("--compare-shared",action="store_true",help="compare the combined codec/DAC shared-storage route")
     p.add_argument("--repeat",type=int,default=10)
     p.add_argument("--text",default="Welcome to the light.")
     a=p.parse_args()
@@ -169,21 +203,26 @@ def main():
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
     if a.native_cache: a.native_cache=a.native_cache.resolve()
-    elif a.compare_overlap or a.compare_warp: a.native_cache=a.work/"roots"/"native-cache"
+    elif a.compare_overlap or a.compare_warp or a.compare_shared: a.native_cache=a.work/"roots"/"native-cache"
     baseline=executable(a.baseline);roots=executable(a.roots_server)
     for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
         if not path.is_file(): raise FileNotFoundError(path)
     a.work.mkdir(parents=True,exist_ok=True)
-    result={}
+    result={};a.reference_pcm={}
     cases=[("ggml",baseline),("roots",roots)]
     if a.compare_overlap: cases.append(("roots-overlap",roots))
     if a.compare_warp: cases.append(("roots-warp",roots))
+    if a.compare_shared: cases.append(("roots-shared",roots))
     for kind,exe in cases:
         result[kind]=compare_one(a,kind,exe,a.work/kind)
     if a.compare_overlap:
         result["overlap_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-overlap"]["pcm_hashes"])
     if a.compare_warp:
         result["warp_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-warp"]["pcm_hashes"])
+    if a.compare_shared:
+        result["shared_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-shared"]["pcm_hashes"])
+        checks=result["roots-shared"]["reference_parity"]
+        result["shared_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
     print("COMPARISON "+json.dumps(result),flush=True)
     (a.work/"comparison.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
 
