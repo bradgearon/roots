@@ -1529,7 +1529,7 @@ struct Generator{
     std::string last_text;
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
-    unsigned last_decoded=0;
+    unsigned last_decoded=0,last_prompt_tokens=0;
     std::uint64_t logical_bytes=0;
     explicit Generator(Package& pkg,bool stream=false,bool workers=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
@@ -1648,7 +1648,7 @@ struct Generator{
     }
     unsigned generate(const Options& opt,const std::string& prompt,bool emit=true){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
-        auto input=prompt_tokens(model.get(),prompt,opt.chat);
+        auto input=prompt_tokens(model.get(),prompt,opt.chat);last_prompt_tokens=unsigned(input.size());
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
@@ -1795,6 +1795,74 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
         <<" admission_ms="<<ms(start)<<" scope=per_loaded_model prefill_stock=yes rct_archives_native=yes\n";
 }
 
+// Same bounded text protocol as the retained RAX server. The adapter
+// validates dense status separately from expert-slot accounting.
+static std::string wire_hex(std::string_view input){
+    static constexpr char digits[]="0123456789abcdef";
+    if(input.empty())return "-";
+    std::string out;out.reserve(input.size()*2);
+    for(unsigned char c:input){out+=digits[c>>4];out+=digits[c&15];}
+    return out;
+}
+static std::string wire_unhex(const std::string& h){
+    require(!h.empty()&&h.size()<=131072&&h.size()%2==0,"native prompt hex extent");
+    auto nibble=[](char c)->unsigned{
+        if(c>='0'&&c<='9')return unsigned(c-'0');
+        if(c>='a'&&c<='f')return unsigned(c-'a'+10);
+        throw std::invalid_argument("native prompt hex");
+    };
+    std::string out;out.reserve(h.size()/2);
+    for(size_t i=0;i<h.size();i+=2){auto c=char((nibble(h[i])<<4)|nibble(h[i+1]));require(c!=0,"native prompt NUL");out+=c;}
+    return out;
+}
+static void serve_native(Generator& run,Options& opt){
+    std::uint64_t requests=0;
+    const auto vocab=llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()));
+    auto status=[&](const char* tag){
+        if(run.pager){
+            if(run.resident_ctx)llama_synchronize(run.resident_ctx.get());
+            const auto reserve=(run.resident_ctx?512ull:1024ull)*1024*1024;
+            run.pager->resize_rct_budget(worker_budget(free_gpu(),run.pager->backing(),reserve));
+        }
+        std::cout<<tag<<" version=1 status=ready backend=rct context_capacity="<<opt.ctx
+            <<" vocab="<<vocab<<" archive_matrices="<<run.p.list.size()<<" requests="<<requests
+            <<" logical_weight_bytes="<<run.logical_bytes
+            <<" worker_catalog_bytes="<<(run.pager?run.pager->catalog_bytes():0)
+            <<" worker_resident_bytes="<<(run.pager?run.pager->backing():0)
+            <<" worker_budget_bytes="<<(run.pager?run.pager->budget():0)
+            <<" workers_auto="<<(run.pager?"yes":"no")
+            <<" rax_admitted="<<(run.rax_live?"yes":"no")
+            <<" storage="<<run.p.startup.route<<" remote_mesh=no"<<std::endl;
+    };
+    status("rax_api_ready");
+    for(std::string line;std::getline(std::cin,line);){
+        if(line=="quit")break;
+        if(line=="status"){status("rax_api_status");continue;}
+        std::string prompt,op,h,extra;unsigned n=0;
+        try{
+            require(line.size()<=132096,"native request extent");
+            std::istringstream in(line);
+            require(bool(in>>op>>n>>h)&&!(in>>extra)&&n>=1&&n<=1024&&
+                (op=="complete"||op=="chat"||op=="formatted"),"native request format");
+            prompt=wire_unhex(h);
+            const auto ids=prompt_tokens(run.model.get(),prompt,op=="chat");
+            require(ids.size()+n<=opt.ctx,"native request context extent");
+        }catch(const std::exception&){std::cout<<"rax_api_error code=invalid_request"<<std::endl;continue;}
+        auto request=opt;request.limit=n;request.chat=op=="chat";request.speed=true;
+        // Device/ownership/parity failures terminate the owner, not merely
+        // the request. Never continue with an unqualified CUDA graph.
+        admit_rax(run,request,prompt);
+        const auto generated=run.generate(request,prompt,false);++requests;
+        std::cout<<"rax_api_result tokens=";
+        if(!generated)std::cout<<"-";
+        else for(unsigned i=0;i<generated;++i){if(i)std::cout<<',';std::cout<<run.last_tokens.at(i);}
+        std::cout<<" content_hex="<<wire_hex(run.last_text)<<" prompt_tokens="<<run.last_prompt_tokens
+            <<" generated="<<generated<<" decoded_tokens="<<run.last_decoded
+            <<" stopped="<<(run.last_eog?"yes":"no")<<" prefill_ms="<<run.last_prefill_ms
+            <<" decode_ms="<<(run.last_tps>0?run.last_decoded*1000/run.last_tps:0)
+            <<" tokens_per_second="<<run.last_tps<<std::endl;
+    }
+}
 static std::string normalized_answer(std::string s){
     for(char& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));
     const auto begin=s.find_first_not_of(" \r\n\t");
@@ -1913,6 +1981,7 @@ int main(int argc,char** argv)try{
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
+    if(o.serve){runnable::serve_native(run,o);return 0;}
     if(o.smoke){runnable::functional_test(run,o);}
     else if(o.speed_test){
         // Warmup retains the native audit. Every timed request clears its KV
