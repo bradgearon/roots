@@ -79,12 +79,13 @@ def main():
                 base={"model":"roots-qwen","voice":"elusiaa","input":"fixture"}
                 for _ in range(2):
                     status,headers,raw=call(port,"POST","/v1/audio/speech",{**base,"response_format":"pcm"})
-                    assert status==200 and raw==expected and headers.get("Transfer-Encoding","").lower()=="chunked"
+                    assert status==200 and raw==expected and {k.lower():v for k,v in headers.items()}.get("transfer-encoding","").lower()=="chunked"
                 status,_,raw=call(port,"POST","/v1/audio/speech",{**base,"response_format":"wav"})
                 assert status==200
                 with wave.open(io.BytesIO(raw),"rb") as wav:
                     assert (wav.getframerate(),wav.getnchannels(),wav.getsampwidth())==(24000,1,2)
-                    assert wav.readframes(3840)==expected
+                    # Qwen uses truncation for WAV and nearest for streamed PCM.
+                    assert wav.readframes(3840)==struct.pack("<3840h",*([8191,-8191]*1920))
                 status,_,raw=call(port,"POST","/v1/audio/speech",{**base,"model":"unknown","response_format":"pcm"})
                 assert status==400 and "error" in json.loads(raw)
                 status,_,raw=call(port,"POST","/v1/audio/speech",{**base,"voice":"unknown","response_format":"pcm"})
