@@ -153,6 +153,9 @@ inline size_t copy_completed(void * destination,const void * source,size_t bytes
     std::memcpy(dst,src,bytes);
     return 0;
 }
+// Optional exact-completion observer for direct ordinary-host reads only.
+// Callbacks must not throw, modify the data, or retain queue metadata.
+using completion_observer=bool (*)(void*,const unsigned char*,size_t) noexcept;
 class queue {
     struct slot {
         OVERLAPPED ov{};
@@ -277,13 +280,13 @@ public:
         return true;
     }
     bool run_many(HANDLE file,const range * regions,size_t count,
-                  size_t alignment,settings cfg,stats & out) noexcept {
+                  size_t alignment,settings cfg,stats & out,completion_observer observer=nullptr,void* user=nullptr) noexcept {
         out={};
         if (!count) return true;
         if (!regions || count>max_stream_ranges || !file || file==INVALID_HANDLE_VALUE ||
             !alignment || alignment>16*MiB || !cfg.depth || cfg.depth>max_depth ||
             !cfg.chunk || cfg.chunk>max_model_request || cfg.budget<max_inflight ||
-            cfg.budget>max_experimental_inflight || cfg.chunk>cfg.budget) {
+            cfg.budget>max_experimental_inflight || cfg.chunk>cfg.budget || (observer&&cfg.stage_to_destination)) {
             out.error=ERROR_INVALID_PARAMETER; return false;
         }
         const size_t chunk=std::max(alignment,(cfg.chunk/alignment)*alignment);
@@ -361,6 +364,7 @@ public:
                 out.staged_bytes+=got;
             }
             out.completed+=got;
+            if(observer&&!observer(user,s.destination,got)){out.error=ERROR_INVALID_DATA;return false;}
             return true;
         };
         auto abort=[&]()->bool { drain(file); if(split)worker.account(out); if (cfg.stage_to_destination) _mm_sfence(); return false; };

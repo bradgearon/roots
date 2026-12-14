@@ -14,6 +14,8 @@
 #include <thread>
 #include <windows.h>
 #include <iomanip>
+#include <deque>
+#include <functional>
 #include "../memory-fabric/rootsmap-reader.h"
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
@@ -133,7 +135,7 @@ struct StartupOptions {
         require(map_depth==1||(parallel&&workers),"RootsMap queue requires persistent parallel workers");
         require(!workers||parallel,"RootsMap workers require parallel reads");
         require(direct==0||(direct==1&&route=="rootsmap"),"direct upload requires RootsMap");
-        require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=3&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
+        require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
             std::uint64_t(upload_depth)*upload_chunk_mib<=2048,"pinned upload staging budget");
@@ -147,16 +149,16 @@ static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool 
             std::ifstream f(dir/"startup.profile");
             if(f){
                 std::string magic,path;
-                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3"||magic=="RSP4")&&
+                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5")&&
                     (o.route=="mapped"||o.route=="prefetch"||o.route=="rootsmap"),"startup profile");
-                if(magic=="RSP2"||magic=="RSP3"||magic=="RSP4"){
+                if(magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"){
                     int direct=0,overlap=0;
                     require(bool(f>>direct>>overlap)&&(direct==0||direct==1)&&(overlap==0||overlap==1),"startup profile flags");
                     if(o.direct<0)o.direct=direct;
                     if(o.overlap_native<0)o.overlap_native=overlap;
                 }
-                if(magic=="RSP3"||magic=="RSP4"){
-                    int slots=0;require(bool(f>>slots)&&slots>=0&&slots<=(magic=="RSP4"?3:1),"startup slot profile");
+                if(magic=="RSP3"||magic=="RSP4"||magic=="RSP5"){
+                    int slots=0;require(bool(f>>slots)&&slots>=0&&slots<=(magic=="RSP5"?4:magic=="RSP4"?3:1),"startup slot profile");
                     if(o.overlap_slots<0)o.overlap_slots=o.direct==1&&o.pipeline?slots:0;
                 }
                 require(!(f>>magic),"startup profile trailing data");
@@ -205,13 +207,139 @@ class VerifiedAhead {
         ggml_backend_event_t event=nullptr;
         ~Window(){if(event){ggml_backend_event_synchronize(event);ggml_backend_event_free(event);}}
     };
+
+    // One bounded CPU pool for all live progressive windows. Jobs
+    // never own GPU contexts and never write model payloads.
+    class HashPool {
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::deque<std::function<void()>> jobs_;
+        std::vector<std::thread> workers_;
+        bool stop_=false;
+        std::size_t limit_;
+        void shutdown()noexcept{
+            {std::lock_guard<std::mutex> lock(mutex_);stop_=true;}
+            cv_.notify_all();
+            for(auto& t:workers_)if(t.joinable())t.join();
+        }
+    public:
+        HashPool(unsigned count,std::size_t limit):limit_(limit){
+            try{
+                for(unsigned i=0;i<count;++i)workers_.emplace_back([this]{
+                    for(;;){
+                        std::function<void()> job;
+                        {std::unique_lock<std::mutex> lock(mutex_);
+                         cv_.wait(lock,[&]{return stop_||!jobs_.empty();});
+                         if(jobs_.empty()&&stop_)return;
+                         job=std::move(jobs_.front());jobs_.pop_front();}
+                        job();
+                    }
+                });
+            }catch(...){shutdown();throw;}
+        }
+        ~HashPool(){shutdown();}
+        void submit(std::function<void()> job){
+            {std::lock_guard<std::mutex> lock(mutex_);
+             require(!stop_&&jobs_.size()<limit_,"progressive hash queue bounds");
+             jobs_.push_back(std::move(job));}
+            cv_.notify_one();
+        }
+    };
+    // IO completion callbacks run on independent disk lanes. They report
+    // disjoint exact destination spans. A hash becomes eligible only
+    // after every byte of that integrity block has completed.
+    struct Progress {
+        HashPool& pool;
+        const std::vector<std::string>& hashes;
+        std::uint64_t start,block;
+        Window view;
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::vector<std::uint64_t> arrived;
+        std::vector<unsigned char> ready;
+        std::exception_ptr failure;
+        std::size_t jobs=0;
+        double hash_ms=0;
+        Progress(HashPool& p,const std::vector<std::string>& h,std::uint64_t at,
+                 std::uint64_t b,const unsigned char* data,std::uint64_t n):
+            pool(p),hashes(h),start(at),block(b),arrived(std::size_t((n+b-1)/b),0),ready(arrived.size(),0){
+            view.data=data;view.n=n;
+        }
+        std::uint64_t extent(std::size_t i)const{return std::min(block,view.n-std::uint64_t(i)*block);}
+        void hash_one(std::size_t i)noexcept{
+            auto t=Clock::now();std::exception_ptr err;
+            try{
+                require(hash_span(view.data+i*block,std::size_t(extent(i)))==hashes.at(std::size_t(start/block+i)),
+                        "progressive block SHA-256 mismatch");
+            }catch(...){err=std::current_exception();}
+            {std::lock_guard<std::mutex> lock(mutex);
+             if(err&&!failure)failure=err;
+             if(!err)ready[i]=1;
+             hash_ms+=ms(t);--jobs;cv.notify_all();}
+        }
+        bool complete(const unsigned char* data,std::size_t n)noexcept{
+            try{
+                std::lock_guard<std::mutex> lock(mutex);
+                if(failure)return false;
+                auto p=reinterpret_cast<std::uintptr_t>(data),base=reinterpret_cast<std::uintptr_t>(view.data);
+                require(n&&p>=base&&p-base<=view.n&&n<=view.n-(p-base),"progressive completion range");
+                auto at=std::uint64_t(p-base),left=std::uint64_t(n);
+                while(left){
+                    auto i=std::size_t(at/block);auto take=std::min(left,extent(i)-at%block);
+                    require(take&&arrived[i]<=extent(i)&&take<=extent(i)-arrived[i],"progressive completion coverage");
+                    arrived[i]+=take;
+                    if(arrived[i]==extent(i)){
+                        ++jobs;
+                        try{pool.submit([this,i]{hash_one(i);});}
+                        catch(...){--jobs;throw;}
+                    }
+                    at+=take;left-=take;
+                }
+                return true;
+            }catch(...){
+                {std::lock_guard<std::mutex> lock(mutex);if(!failure)failure=std::current_exception();}
+                cv.notify_all();return false;
+            }
+        }
+        static bool callback(void* u,const unsigned char* data,std::size_t n)noexcept{
+            return static_cast<Progress*>(u)->complete(data,n);
+        }
+        std::size_t available(std::uint64_t rel,std::size_t wanted){
+            require(wanted&&rel<view.n&&wanted<=view.n-rel,"progressive consumer range");
+            std::unique_lock<std::mutex> lock(mutex);
+            auto i=std::size_t(rel/block);
+            cv.wait(lock,[&]{return ready[i]||failure;});
+            if(failure)std::rethrow_exception(failure);
+            std::uint64_t end=std::min(view.n,(std::uint64_t(i)+1)*block);
+            while(end<rel+wanted&&i+1<ready.size()&&ready[i+1]){
+                ++i;end=std::min(view.n,(std::uint64_t(i)+1)*block);
+            }
+            return std::size_t(std::min<std::uint64_t>(wanted,end-rel));
+        }
+        double finish(){
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock,[&]{return jobs==0;});
+            if(failure)std::rethrow_exception(failure);
+            require(std::all_of(ready.begin(),ready.end(),[](auto v){return v==1;}),"progressive whole-window integrity");
+            return hash_ms;
+        }
+        void abort(std::exception_ptr err)noexcept{
+            std::unique_lock<std::mutex> lock(mutex);
+            if(!failure)failure=err;
+            cv.notify_all();
+            cv.wait(lock,[&]{return jobs==0;});
+        }
+    };
+
     struct Pending{
         std::future<std::unique_ptr<Window>> job;
         std::unique_ptr<Window> ready;
+        std::shared_ptr<Progress> progress;
         std::size_t slot=SIZE_MAX;
         bool ahead=false;
     };
     std::vector<std::unique_ptr<Slot>> slots_;
+    std::unique_ptr<HashPool> hash_pool_;
     std::vector<unsigned char> verified_;
     std::vector<std::uint64_t> remaining_,plan_;
     bool planned_=false;
@@ -226,6 +354,8 @@ class VerifiedAhead {
     std::mutex order_mutex_;
     std::condition_variable order_cv_;
     std::uint64_t next_ticket_=0,serving_ticket_=0;
+    std::uint64_t progressive_windows_=0,progressive_blocks_=0,early_upload_bytes_=0,early_host_bytes_=0;
+    double block_wait_ms_=0;
     // Futures and events must die before the pinned storage and reader.
     std::map<std::uint64_t,Pending> pending_;
     std::vector<std::future<double>> retiring_;
@@ -246,7 +376,8 @@ class VerifiedAhead {
         for(unsigned i=1;i<lanes;++i)jobs.emplace_back(std::async(std::launch::async,work));
         work();for(auto& j:jobs)j.get();
     }
-    std::unique_ptr<Window> load(std::uint64_t index,std::size_t slot,std::uint64_t ticket){
+    std::unique_ptr<Window> load(std::uint64_t index,std::size_t slot,std::uint64_t ticket,std::shared_ptr<Progress> progress){
+        try{
         std::unique_ptr<Window> w;
         auto read=[&]{
             require(index<windows_,"startup window index");
@@ -254,7 +385,7 @@ class VerifiedAhead {
             auto t=Clock::now();
             if(reader_){
                 require(slot<slots_.size(),"startup slot binding");
-                auto* p=slots_[slot]->storage.data();reader_->read_at(at,p,std::size_t(w->n));w->data=p;
+                auto* p=slots_[slot]->storage.data();reader_->read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());w->data=p;
             }else w->data=base_.data+std::size_t(at);
             w->io_ms=ms(t);
         };
@@ -270,11 +401,14 @@ class VerifiedAhead {
             ++serving_ticket_;lock.unlock();order_cv_.notify_all();
             w->order_wait_ms=waited;
         }else read();
-        auto t=Clock::now();check_hashes(w->data,index*window_,w->n);w->hash_ms=ms(t);
+        auto t=Clock::now();
+        if(progress)w->hash_ms=progress->finish();
+        else{check_hashes(w->data,index*window_,w->n);w->hash_ms=ms(t);}
         // Disk reading of subsequent slots overlaps the previous slot's
         // authentication and registration. DMA cannot see it until ready.
         if(reader_&&options_.direct&&options_.overlap_slots)w->pin_ms=slots_[slot]->pin();
         return w;
+        }catch(...){if(progress)progress->abort(std::current_exception());throw;}
     }
     bool can_submit()const{
         if(pending_.size()>=capacity_)return false;
@@ -307,9 +441,17 @@ class VerifiedAhead {
             slots_[p.slot]->used=true;
         }
         auto slot=p.slot;
-        const auto ticket=next_ticket_++;
+        // First use of a slot retains the proven whole-window lazy pin
+        // path; only already registered storage is eligible for early DMA.
         try{
-            p.job=std::async(std::launch::async,[this,index,slot,ticket]{return load(index,slot,ticket);});
+            if(hash_pool_&&slot!=SIZE_MAX&&slots_[slot]->pinned){
+                auto at=index*window_,n=std::min(window_,base_.bytes-at);
+                p.progress=std::make_shared<Progress>(*hash_pool_,hashes_,at,block_,slots_[slot]->storage.data(),n);
+            }
+            const auto ticket=next_ticket_;
+            auto progress=p.progress;
+            p.job=std::async(std::launch::async,[this,index,slot,ticket,progress]{return load(index,slot,ticket,progress);});
+            ++next_ticket_;
             pending_.emplace(index,std::move(p));
         }catch(...){if(p.job.valid())p.job.wait();if(slot!=SIZE_MAX)slots_[slot]->used=false;throw;}
         peak_slots_=std::max(peak_slots_,pending_.size());
@@ -320,6 +462,10 @@ class VerifiedAhead {
         if(!p.ready){
             auto t=Clock::now();p.ready=p.job.get();wait_ms_+=ms(t);
             auto& w=*p.ready;
+            if(p.progress){
+                w.event=p.progress->view.event;p.progress->view.event=nullptr;
+                ++progressive_windows_;progressive_blocks_+=p.progress->ready.size();p.progress.reset();
+            }
             if(!verified_[std::size_t(it->first)]){verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;}
             else repeat_bytes_+=w.n;
             if(p.ahead)read_ahead_bytes_+=w.n;
@@ -366,7 +512,17 @@ class VerifiedAhead {
             }
             submit(index,false);it=pending_.find(index);
         }else ++cache_hits_;
-        auto& w=retire(it);fill();return w;
+        auto& w=it->second.progress&&!it->second.ready?it->second.progress->view:retire(it);
+        fill();return w;
+    }
+    std::size_t ready_bytes(std::uint64_t index,std::uint64_t rel,std::size_t wanted,bool upload){
+        auto& p=pending_.at(index);
+        if(!p.progress||p.ready)return wanted;
+        auto t=Clock::now();auto n=p.progress->available(rel,wanted);block_wait_ms_+=ms(t);
+        if(p.job.wait_for(std::chrono::seconds(0))!=std::future_status::ready){
+            if(upload)early_upload_bytes_+=n;else early_host_bytes_+=n;
+        }
+        return n;
     }
     void consumed(std::uint64_t index,std::uint64_t n){
         auto& left=remaining_.at(std::size_t(index));
@@ -376,6 +532,43 @@ class VerifiedAhead {
         fill();
     }
 public:
+    // Actual publication logic, without GPU or filesystem. Partial and
+    // out-of-order completions must not release an unverified block.
+    static void progressive_check(){
+        constexpr std::size_t b=4096;
+        std::vector<unsigned char> data(3*b);
+        for(std::size_t i=0;i<data.size();++i)data[i]=static_cast<unsigned char>((i*17+i/b)%251);
+        std::vector<std::string> hashes;
+        for(std::size_t i=0;i<3;++i)hashes.push_back(hash_span(data.data()+i*b,b));
+        HashPool pool(2,3);
+        {
+            Progress p(pool,hashes,0,b,data.data(),data.size());
+            try{
+                require(p.complete(data.data()+b,b),"progressive test second block");
+                require(p.available(b,b)==b,"progressive test out-of-order publication");
+                require(p.complete(data.data(),b/2),"progressive test partial completion");
+                {std::lock_guard<std::mutex> lock(p.mutex);
+                 require(!p.ready[0]&&p.arrived[0]==b/2,"partial block became ready");}
+                require(p.complete(data.data()+b/2,b/2),"progressive test block completion");
+                require(p.available(0,2*b)==2*b,"progressive test contiguous ready extent");
+                require(p.complete(data.data()+2*b,b),"progressive test final block");
+                (void)p.finish();
+            }catch(...){p.abort(std::current_exception());throw;}
+        }
+        data.back()^=1;
+        {
+            Progress p(pool,hashes,0,b,data.data(),data.size());
+            bool rejected=false;
+            try{
+                require(p.complete(data.data()+2*b,b),"progressive test corrupted completion");
+                (void)p.available(2*b,b);
+            }catch(...){p.abort(std::current_exception());rejected=true;}
+            require(rejected,"progressive test corruption published");
+            {std::lock_guard<std::mutex> lock(p.mutex);
+             require(!p.ready[2]&&p.jobs==0,"progressive test failed block lease");}
+        }
+        std::cout<<"rct_progressive_check=yes partial_block_held=yes out_of_order=yes corruption_rejected=yes\n";
+    }
     VerifiedAhead(const VerifiedMapping& base,std::uint64_t block,
         std::vector<std::string> hashes,StartupOptions options)
         :base_(base),options_(std::move(options)),block_(block),
@@ -397,6 +590,7 @@ public:
                 slots_.push_back(std::move(slot));
             }
             retiring_.resize(capacity_);
+            if(options_.overlap_slots==4)hash_pool_=std::make_unique<HashPool>(options_.verify_workers,capacity_*std::size_t(window_/block_));
             slot_setup_ms_=ms(t);
         }
         // Start the first read-ahead wave before parsing metadata. The
@@ -443,6 +637,7 @@ public:
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
             auto take=std::size_t(std::min<std::uint64_t>(n,w.n-rel));require(take,"startup read progress");
+            take=ready_bytes(index,rel,take,false);
             auto t=Clock::now();std::memcpy(out,w.data+std::size_t(rel),take);copy_ms_+=ms(t);host_copy_bytes_+=take;
             out+=take;at+=take;n-=take;consumed(index,take);
         }
@@ -454,6 +649,7 @@ public:
         while(n){
             auto index=at/window_;auto& w=acquire(index);auto rel=at%window_;
             auto take=std::size_t(std::min<std::uint64_t>(n,w.n-rel));require(take,"direct startup progress");
+            take=ready_bytes(index,rel,take,true);
             if(!w.event){w.event=ggml_backend_event_new(ggml_backend_get_device(backend));require(w.event,"direct startup event");}
             // The source is the same authenticated, registered window that
             // the IOCP reader wrote. No intermediate pinned-buffer memcpy.
@@ -490,6 +686,9 @@ public:
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
             <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
             <<" read_tickets_completed="<<(options_.overlap_slots>=2?serving_ticket_:0)
+            <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
+            <<" early_upload_bytes="<<early_upload_bytes_<<" early_host_bytes="<<early_host_bytes_
+            <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
             <<" worker_io_ms_sum="<<read_ms_<<" worker_hash_ms_sum="<<hash_ms_;
         if(reader_)std::cerr<<" rootsmap_read_bytes="<<reader_->read_bytes()<<" raw_read_bytes="<<reader_->raw_bytes()
             <<" parallel_reads="<<reader_->parallel_reads()<<" disk_workers="<<reader_->worker_count()
@@ -650,7 +849,7 @@ static Options options(int argc,char** argv){
         else if(a=="--startup-route")o.startup.route=val();
         else if(a=="--startup-direct")o.startup.direct=int(number(val(),0,1));
         else if(a=="--overlap-native")o.startup.overlap_native=int(number(val(),0,1));
-        else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,3));
+        else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,4));
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -679,14 +878,14 @@ static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--load-test] [--legacy-load] [--self-test] [--help]\n"
-        <<"              [--version]\n"
+        <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
         <<"Startup: --startup-route auto|mapped|prefetch|rootsmap --map FILE --map-read-mib N --lookahead-mib N\n"
         <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
         <<"         --verify-workers N --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
-        <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3\n"
-        <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave\n"
+        <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
+        <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
@@ -901,7 +1100,8 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-ordered-ingress-v4\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-progressive-ingress-v5\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
                 throw std::invalid_argument("prepare-map requires source, manifest, directory/weight pairs");

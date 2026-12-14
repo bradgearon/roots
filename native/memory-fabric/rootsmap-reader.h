@@ -102,7 +102,10 @@ public:
     double read_ms()const{std::lock_guard<std::mutex> lock(mutex_);return read_ms_;}
     // Exact read; on failure the destination may be partly written and
     // must not be published. Each piece is bounded by the stripe size.
-    void read_at(bytes offset,void* destination,size_t count){
+    using completion_observer=bool (*)(void*,const unsigned char*,size_t) noexcept;
+    // Once a completion is observed it may already have a DMA consumer.
+    // A failed observed batch must abort, never replay published RAM.
+    void read_at(bytes offset,void* destination,size_t count,completion_observer observer=nullptr,void* user=nullptr){
         check_range(map_.size,offset,count);
         if(!count)return;
         if(!destination)throw std::invalid_argument("RootsMap destination");
@@ -120,6 +123,7 @@ public:
             if(parallel_)lanes[r.lane].push_back({r.physical+rel,host_size(n),out});
             else{
                 if(files_[r.lane]->read(r.physical+rel,out,host_size(n)))raw_bytes_+=n;
+                if(observer&&!observer(user,out,host_size(n)))throw std::runtime_error("RootsMap completion rejected span");
                 read_bytes_=n>UINT64_MAX-read_bytes_?UINT64_MAX:read_bytes_+n;
             }
             at+=n;out+=host_size(n);left-=n;
@@ -152,10 +156,10 @@ public:
                             const auto n=std::min(wds_nvme::max_stream_ranges,ranges.size()-at);
                             wds_nvme::stats result{};
                             auto account=[&]{st.requests+=result.requests;st.pending=std::max<bytes>(st.pending,result.peak_pending);};
-                            auto ok=queue.run_many(unbuffered?file.unbuffered_handle():file.buffered_handle(),ranges.data()+at,n,unbuffered?align:1,cfg,result);
+                            auto ok=queue.run_many(unbuffered?file.unbuffered_handle():file.buffered_handle(),ranges.data()+at,n,unbuffered?align:1,cfg,result,observer,user);
                             account();
                             if(ok&&unbuffered)raw+=result.completed;
-                            if(!ok&&unbuffered){
+                            if(!ok&&unbuffered&&!observer){
                                 // run_many drains before returning. Replay
                                 // the entire batch, never publish partial IO.
                                 ok=queue.run_many(file.buffered_handle(),ranges.data()+at,n,1,cfg,result);account();
@@ -168,7 +172,10 @@ public:
                     run(direct,true);run(buffered,false);return raw;
                 }
 #endif
-                for(const auto& p:lanes[i])if(files_[i]->read(p.physical,p.dest,p.n))raw+=p.n;
+                for(const auto& p:lanes[i]){
+                    if(files_[i]->read(p.physical,p.dest,p.n))raw+=p.n;
+                    if(observer&&!observer(user,p.dest,p.n))throw std::runtime_error("RootsMap completion rejected span");
+                }
                 return raw;
             };
             // One outstanding reader per shard: striped::file owns a

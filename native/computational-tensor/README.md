@@ -934,3 +934,35 @@ published executable plus exact generated token parity and three
 functional answers admits the best of modes 2/3. RSP4 stores the
 chosen mode. On rejection preserve the launcher. No automatic
 retry; --version reports RPK2-ordered-ingress-v4.
+
+## RPK2 progressive ingress v5
+
+Mode 3 was qualified and published in run 49214214948 (586.163 ms
+median, exact token parity). The local depth/chunk sweep found
+approximately 577 ms for 8/8 MiB and 4/16 MiB, with no decisive
+gain from larger queues. Retain depth8/chunk8 MiB and 192/768 MiB.
+
+Mode 4 keeps FIFO window read order, lazy slot registration and
+synchronous CUDA lease retirement. First use of a slot retains the
+whole-window integrity barrier. A reused registered slot accepts exact
+successful disk completions from the existing independent shard workers.
+A shared bounded CPU verification pool accumulates each block's exact
+completed extent and checks its RPK2 SHA-256 before publication. GPU
+uploads and ordinary host consumers can consume contiguous verified
+blocks before the rest of the window completes. No new pinned payload
+buffers, staging copies, model data or RAX changes. An observed failed
+raw batch aborts and drains rather than replay into potentially consumed
+RAM. Existing non-progressive readers retain their buffered fallback.
+Full window verification and CUDA event retirement are still required
+before releasing a slot, and complete-base verification is mandatory
+before generation. Counters report actual early GPU/host bytes, verified
+blocks, CPU pool width and blocked time. Worker sum timings can overlap.
+
+Qualification compares the exact published v4 executable with v5
+mode 3 and mode 4 in three alternating trials. Require at least 5%
+median improvement over both controls, full integrity, no repeated
+reads, exact transfer accounting, actual early DMA and exact generated
+token parity plus all three functional tests. RSP5 records mode 4
+only on success; otherwise keep the published v4. This is concurrent
+CPU verification and assembly preparation, multi-disk I/O and CUDA
+transfer, not an early transformer execution or multi-GPU decoder.
