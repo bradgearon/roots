@@ -35,6 +35,17 @@ public:
         states_[id]=state::visible;
         changed_.notify_all();
     }
+    // Import a notification from a backend which has already retired the
+    // transfer AND established the consumer queue dependency. Never call
+    // from a raw disk completion callback or a mere GPU transfer fence.
+    void publish_acquired(std::size_t id,bool host) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        check(id);
+        if(failed_||host_[id]!=host||states_[id]!=state::pending)
+            throw std::logic_error("invalid acquired publication");
+        states_[id]=state::visible;
+        changed_.notify_all();
+    }
     bool ready(const std::vector<std::size_t>& ids) const {
         std::lock_guard<std::mutex> lock(mutex_);
         validate(ids);
