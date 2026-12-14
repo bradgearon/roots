@@ -1465,3 +1465,28 @@ on the same diverse prompts, same VRAM budget and memo settings.
 This is a bounded experimental scheduling policy, not a performance
 guarantee or an additional host-thread pool. The existing fixed
 32-expert request-boundary policy remains for historical adaptation.
+
+
+### RAX multi-prompt checkpoint memo
+
+The retained API now uses a byte-bounded LRU of up to 64 exact prefix
+snapshots instead of replacing the only previous checkpoint. Set
+ROOTS_RAX_PROMPT_MEMO_MIB=256 for a multi-question experiment (the
+existing maximum). Actual state sizes determine how many entries fit.
+Longest exact token prefix wins, always leaving a live token to
+regenerate logits. No cached answers, approximate matches, disk
+persistence or generated continuation states. Capture/restore uses the
+same full sequence state and existing numerical startup qualification.
+Allocation is bounded by aggregate vector payload capacities; container
+metadata is additional. Invalid/partial snapshots are not published;
+restore failure still clears/disables memo and resets the decoder.
+Status adds prompt_memo_entries and prompt_memo_evictions.
+The original single-snapshot Memo remains a tested building block.
+Operation-result memo is separately controlled by
+ROOTS_RAX_OPERATION_MEMO_MIB; do not infer its hit rate from prefix hits.
+
+Native fusion timing log now also includes per-check means; the legacy
+split_projection_ms and fused_ms values are sums of valid comparisons
+and split timings exclude preparation. The program cache key changes
+when the implementation digest changes, so an initial recompile after
+this build is expected.

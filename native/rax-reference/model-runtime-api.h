@@ -53,7 +53,7 @@ class ResidentModel {
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
-    std::unique_ptr<roots::rax2::prompt::Memo> memo_;
+    std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
     bool memo_qualified_=false;
     std::uint64_t memo_hits_=0,memo_reused_tokens_=0;
     const llama_vocab* vocab_=nullptr;
@@ -245,7 +245,7 @@ public:
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_mib(setting,false);
             need(limit<=256*policy::mib,"prompt memo maximum 256 MiB");
-            if(limit)memo_=std::make_unique<roots::rax2::prompt::Memo>(std::size_t(limit));
+            if(limit)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
         }
         if(const char* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB")){
             const auto limit=policy::parse_mib(setting,false);
@@ -548,6 +548,8 @@ public:
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
+            <<" prompt_memo_entries="<<(memo_?memo_->entry_count():0)
+            <<" prompt_memo_evictions="<<(memo_?memo_->evictions():0)
             <<" prompt_memo_hits="<<memo_hits_
             <<" prompt_memo_reused_tokens="<<memo_reused_tokens_
             <<" exact_startup_logits="<<qualification_values_

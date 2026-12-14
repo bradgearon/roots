@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <list>
 #include <stdexcept>
 
 namespace roots::rax2::prompt {
@@ -17,6 +18,7 @@ public:
     explicit Memo(std::size_t limit):limit_(limit){}
     std::size_t limit()const noexcept{return limit_;}
     std::size_t bytes()const noexcept{return valid_?state_.size()+prefix_.size()*sizeof(std::int32_t):0;}
+    std::size_t allocated_bytes()const noexcept{return state_.capacity()+prefix_.capacity()*sizeof(std::int32_t);}
     std::size_t prefix_size()const noexcept{return valid_?prefix_.size():0;}
     void clear()noexcept{
         valid_=false;
@@ -46,6 +48,68 @@ public:
     bool commit(std::size_t actual)noexcept{
         if(prefix_.empty()||!actual||actual!=state_.size()){clear();return false;}
         valid_=true;return true;
+    }
+};
+// Bounded in-process LRU of independent full sequence snapshots.
+// Matching is longest exact token prefix, never text similarity or hash.
+// No cached logits, generated answers, or disk persistence.
+class MultiMemo {
+    static constexpr std::size_t max_entries=64;
+    std::size_t limit_;
+    std::list<Memo> entries_; // most recently used first
+    Memo* selected_=nullptr;
+    bool pending_=false;
+    std::uint64_t evictions_=0;
+    std::size_t allocated()const noexcept{
+        std::size_t n=0;for(const auto& e:entries_)n+=e.allocated_bytes();return n;
+    }
+    void abandon()noexcept{
+        if(pending_){entries_.pop_front();pending_=false;}
+        selected_=nullptr;
+    }
+    void evict()noexcept{entries_.pop_back();++evictions_;}
+public:
+    explicit MultiMemo(std::size_t limit):limit_(limit){}
+    std::size_t limit()const noexcept{return limit_;}
+    std::size_t bytes()const noexcept{
+        std::size_t n=0;for(const auto& e:entries_)n+=e.bytes();return n;
+    }
+    std::size_t entry_count()const noexcept{return entries_.size()-(pending_?1u:0u);}
+    std::uint64_t evictions()const noexcept{return evictions_;}
+    void clear()noexcept{selected_=nullptr;pending_=false;entries_.clear();}
+    std::size_t match(const std::vector<std::int32_t>& input)noexcept{
+        abandon();
+        auto best=entries_.end();std::size_t count=0;
+        for(auto i=entries_.begin();i!=entries_.end();++i){
+            const auto n=i->match(input);if(n>count){count=n;best=i;}
+        }
+        if(best!=entries_.end()){
+            entries_.splice(entries_.begin(),entries_,best);
+            selected_=&entries_.front();
+        }
+        return count;
+    }
+    bool prepare(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes){
+        abandon();
+        if(!count||count>=input.size()||count>limit_/sizeof(std::int32_t)||!bytes||
+            bytes>limit_-count*sizeof(std::int32_t))return false;
+        const auto required=bytes+count*sizeof(std::int32_t);
+        // Reserve before allocating, rather than exceeding the payload
+        // budget and evicting afterward. Account actual vector capacities.
+        while(!entries_.empty()&&(entries_.size()>=max_entries||allocated()>limit_-required))evict();
+        const auto available=limit_-allocated();
+        entries_.emplace_front(available);
+        pending_=true;selected_=&entries_.front();
+        if(!selected_->prepare(input,count,bytes)){abandon();return false;}
+        return true;
+    }
+    std::uint8_t* write_data()noexcept{return pending_?selected_->write_data():nullptr;}
+    const std::uint8_t* data()const noexcept{return selected_?selected_->data():nullptr;}
+    std::size_t state_size()const noexcept{return selected_?selected_->state_size():0;}
+    bool commit(std::size_t actual)noexcept{
+        if(!pending_||!selected_)return false;
+        if(!selected_->commit(actual)){abandon();return false;}
+        pending_=false;return true;
     }
 };
 } // namespace roots::rax2::prompt
