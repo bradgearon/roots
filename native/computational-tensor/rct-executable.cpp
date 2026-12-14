@@ -1450,7 +1450,7 @@ static Options options(int argc,char** argv){
     require(!(o.speed_test&&(o.smoke||o.interactive||o.load_test)),"conflicting speed test options");
     require(o.speed_repeat==1||o.speed_test,"speed repeat requires --speed-test");
     require(!o.rax_live||o.speed_test,"RAX live requires --speed-test for stock parity");
-    require(o.rax_backend_filter=="all"||o.rax_backend_filter=="attn"||o.rax_backend_filter=="ffn"||o.rax_backend_filter=="q4"||o.rax_backend_filter=="q5","RAX backend filter");
+    require(o.rax_backend_filter=="all"||o.rax_backend_filter=="attn"||o.rax_backend_filter=="ffn"||o.rax_backend_filter=="q4"||o.rax_backend_filter=="q5"||o.rax_backend_filter=="q6","RAX backend filter");
     require(o.rax_live==4||o.rax_backend_filter=="all","RAX backend filter requires mode 4");
     if(o.smoke){o.limit=64;o.temperature=0;o.ctx=512;o.speed=true;}
     if(o.speed_test){
@@ -1469,7 +1469,7 @@ static void help(){
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX).\n"
-        <<"              [--rax-backend-filter all|attn|ffn|q4|q5] (mode 4)\n"
+        <<"              [--rax-backend-filter all|attn|ffn|q4|q5|q6] (mode 4)\n"
         <<"              [--cuda-streaming 0|1] (experimental direct authenticated RootsMap first prompt)\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
@@ -1783,7 +1783,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-tiered-plan-v28\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-coverage-plan-v29\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
