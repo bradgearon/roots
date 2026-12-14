@@ -22,6 +22,7 @@ P=pathlib.Path
 def executable(path):
     path=P(path)
     if path.is_dir(): path=path/"tts-server.exe"
+    elif not path.is_file() and path.suffix.lower()!=".exe": path=path.with_suffix(".exe")
     if not path.is_file(): raise FileNotFoundError(path)
     return path.resolve()
 
@@ -112,7 +113,7 @@ def compare_one(a,kind,exe,work):
     for line in log_path.read_text(errors="replace").splitlines():
         m=re.search(r"\[Perf\] (PromptBuild|CodecDecode|Total) ([0-9.]+) ms",line)
         if m: print(json.dumps({"backend":kind,"stage":m[1],"ms":float(m[2])}),flush=True)
-        if line.startswith(("qwen_startup_","qwen_native_tts_request=","roots_audio_host_request=")):
+        if line.startswith(("qwen_startup_","qwen_native_tts_request=","roots_native_channel_complete=","roots_audio_host_request=")):
             fields={k:float(v) for k,v in re.findall(r"(\w+_ms)=([0-9.]+)",line)}
             if fields: print(json.dumps({"backend":kind,"stage":line.split()[0].split("=")[0],**fields}),flush=True)
     pred=work/"native-cache"/"code_pred.log"
