@@ -546,3 +546,13 @@ A graph with any missing dependency keeps the original synchronized paging
 path. No physical mapping changes are allowed in an ordered resident graph.
 The worker compares matched controls and requires actual warm fast-path
 coverage. Both features are opt-in.
+
+
+## Shared RAX retained model API
+
+With ROOTS_LLAMA_RAX_PROBE=ON, ROOTS_LLAMA_LIVE_GRAPH=ON and the
+existing RAX runtime library, build roots-rax-host alongside
+rax-live-probe. It uses the same native graph, omission and packed
+worker backing API rather than reloading a probe for each request.
+See ../rax-reference/README.md for the actual scope and policies.
+The existing roots-llama dense and RootsMap routes remain unchanged.

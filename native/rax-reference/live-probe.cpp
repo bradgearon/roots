@@ -3,45 +3,7 @@
 // read-only; the explicit MoE-native experiment substitutes only exact
 // shadow-qualified resident shapes and validates held-out decoder logits.
 // All model weights remain backed by their original GGUF storage.
-#include "rax-runtime.h"
-#include "../roots-llama/roots-live-graph-hook.h"
-#include "../roots-llama/roots-rct-omit.h"
-#include "llama.h"
-#include <cuda.h>
-#include <cuda_runtime_api.h>
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <exception>
-#include <iostream>
-#include <fstream>
-#include <filesystem>
-#include <limits>
-#include <array>
-#include <bit>
-#include <utility>
-#include <tuple>
-#include <map>
-#include <memory>
-#include <set>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <vector>
-
-extern "C" CUstream roots_cuda_backend_compute_stream(ggml_backend_t);
-namespace rt=roots::rax2::runtime;
-using Clock=std::chrono::steady_clock;
-using Token=llama_token;
-static void need(bool b,const char* why){if(!b)throw std::runtime_error(why);}
-static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
-static double elapsed(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
-static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
-    std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
-    need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
-}
+#include "live-runtime-common.h"
 enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired,moe_windowed,moe_shadow,moe_native,moe_access};
 static bool moe_mode(Mode m){return m==Mode::moe_windowed||m==Mode::moe_shadow||m==Mode::moe_native;}
 static bool shared_mode(Mode m){return m==Mode::shared||m==Mode::paired;}
@@ -52,22 +14,9 @@ static const char* label(Mode m){
     case Mode::moe_windowed:return "moe_windowed_stock";case Mode::moe_shadow:return "moe_shadow_stock";case Mode::moe_native:return "moe_native_shared";case Mode::moe_access:return "moe_access_stock";}
     return "unknown";
 }
-static bool cuda0(ggml_backend_t b){
-    auto d=ggml_backend_get_device(b);
-    return d&&std::string_view(ggml_backend_dev_name(d))=="CUDA0";
-}
 static bool matrix_2d(const ggml_tensor* t){
     return t&&t->ne[0]>0&&t->ne[1]>0&&t->ne[0]<=65536&&t->ne[1]<=65536&&
         t->ne[2]==1&&t->ne[3]==1&&ggml_is_contiguous(t);
-}
-static bool owned(const ggml_tensor* t,ggml_backend_buffer_type_t bt){
-    if(!t||!t->buffer||!t->data||roots_rct_omitted(t)||
-       ggml_backend_buffer_is_host(t->buffer)||ggml_backend_buffer_get_type(t->buffer)!=bt)return false;
-    auto base=reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
-    auto ptr=reinterpret_cast<std::uintptr_t>(t->data);
-    auto extent=ggml_backend_buffer_get_size(t->buffer),bytes=ggml_nbytes(t);
-    return base&&ptr>=base&&ptr-base<=extent&&bytes&&bytes<=extent-(ptr-base)&&
-        bytes<=std::numeric_limits<std::uintptr_t>::max()-ptr;
 }
 // Scope is deliberately narrow. Native GGML MoE dispatch and all other
 // operations remain stock. Use FP32 for short inputs (notably 704-wide
@@ -91,54 +40,6 @@ static bool eligible(ggml_backend_t b,const ggml_tensor* t,Mode mode,rt::Plan& p
     if(mode==Mode::paired&&reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
     if(!rt::prepare(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,route(mode,unsigned(w->ne[0]))))return false;
     return p.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(p.cols)*4&&ggml_nbytes(t)==std::size_t(p.rows)*4;
-}
-// A single-token GGML MUL_MAT_ID has weights [K,M,E,1],
-// input [K,V,1,1], ids [S,1,1,1], output [M,S,1,1].
-// The pinned GGML contract permits general divisors V of S; the
-// resident RAX primitive deliberately accepts only V=1 or V=S.
-// All byte extents must agree with the primitive, not just shapes.
-static constexpr std::size_t moe_workspace_cap=512*1024;
-static constexpr std::size_t moe_output_cap=2*1024*1024;
-static constexpr unsigned moe_status_cap=1024,moe_observation_cap=512;
-static bool tensor_overlap(const ggml_tensor* a,const ggml_tensor* b){
-    // Used only after owned() has validated non-overflowing extents.
-    const auto x=reinterpret_cast<std::uintptr_t>(a->data),y=reinterpret_cast<std::uintptr_t>(b->data);
-    return x<y+ggml_nbytes(b)&&y<x+ggml_nbytes(a);
-}
-static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::RoutedPlan& p){
-    if(!cuda0(b)||!t||t->op!=GGML_OP_MUL_MAT_ID)return "not_cuda_moe";
-    const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
-    if(!w||!x||!ids)return "missing_source";
-    if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K)return "unsupported_type";
-    if(x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||ids->type!=GGML_TYPE_I32)return "unsupported_activation_or_id_type";
-    for(unsigned i=3;i<GGML_MAX_SRC;++i)if(t->src[i])return "extra_source";
-    if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
-       w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
-       x->ne[0]!=w->ne[0]||x->ne[2]!=1||x->ne[3]!=1||
-       ids->ne[0]<=0||ids->ne[0]>w->ne[2]||ids->ne[1]!=1||ids->ne[2]!=1||ids->ne[3]!=1||
-       t->ne[0]!=w->ne[1]||t->ne[1]!=ids->ne[0]||t->ne[2]!=1||t->ne[3]!=1)
-        return "not_supported_single_token_shape";
-    if(x->ne[1]!=1&&x->ne[1]!=ids->ne[0])return "unsupported_broadcast";
-    if(!ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(ids)||!ggml_is_contiguous(t))
-        return "noncontiguous";
-    if(!rt::prepare_routed(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),
-                           unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),rt::Route::q8_1_shared))
-        return "invalid_routed_plan";
-    if(p.workspace_bytes>moe_workspace_cap||p.output_bytes>moe_output_cap||p.slots>moe_status_cap)
-        return "diagnostic_capacity";
-    auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
-    if(!owned(w,bt)||!owned(x,bt)||!owned(ids,bt)||!owned(t,bt))return "not_owned_cuda0";
-    if(w->nb[0]!=ggml_type_size(w->type)||w->nb[1]!=p.matrix.expert_bytes/p.matrix.rows||
-       (p.matrix.experts>1&&w->nb[2]!=p.matrix.expert_bytes)||
-       x->nb[0]!=4||(p.input_vectors>1&&x->nb[1]!=std::size_t(p.matrix.cols)*4)||
-       ids->nb[0]!=4||t->nb[0]!=4||(p.slots>1&&t->nb[1]!=std::size_t(p.matrix.rows)*4)||
-       ggml_nbytes(w)!=p.matrix.weight_bytes||ggml_nbytes(x)!=p.input_bytes||
-       ggml_nbytes(ids)!=p.id_bytes||ggml_nbytes(t)!=p.output_bytes)
-        return "stride_or_extent";
-    if(reinterpret_cast<std::uintptr_t>(x->data)%4||reinterpret_cast<std::uintptr_t>(ids->data)%4||
-       reinterpret_cast<std::uintptr_t>(t->data)%4)return "unaligned";
-    if(tensor_overlap(w,t)||tensor_overlap(x,t)||tensor_overlap(ids,t))return "stock_output_alias";
-    return nullptr;
 }
 // A qualification key is a type and exact matrix geometry, not a
 // pointer or the identity of a tensor from a previous graph.
@@ -1045,7 +946,7 @@ static int capture_moe_access(llama_model* model,unsigned steps,const char* cons
 }
 #include "live-moe-page.h"
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt | --moe-page tensor-name | FIRST-LAST@GPU_MiB[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers]]");
+    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt | --moe-page tensor-name | FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers]]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc>=5?argv[4]:"";

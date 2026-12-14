@@ -6,6 +6,9 @@ import pathlib
 import subprocess
 import queue
 import threading
+import os
+import hmac
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 def fields(line):
@@ -96,7 +99,15 @@ class Decoder:
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for name in ("exe","plan","gguf"):p.add_argument("--"+name,type=pathlib.Path,required=True)
+    p.add_argument("--backend",choices=("native","rax"),default="native")
+    for name in ("exe","gguf"):p.add_argument("--"+name,type=pathlib.Path,required=True)
+    p.add_argument("--plan",type=pathlib.Path)
+    p.add_argument("--selection",default="26-29@auto+workers")
+    p.add_argument("--gpu-layers",type=int,default=20)
+    p.add_argument("--context",type=int,default=512)
+    p.add_argument("--threads",type=int,default=20)
+    p.add_argument("--threads-batch",type=int,default=24)
+    p.add_argument("--instance",default="standalone")
     p.add_argument("--tokenizer",type=pathlib.Path)
     p.add_argument("--port",type=int,default=8081)
     p.add_argument("--temperature",type=float,default=0)
@@ -110,7 +121,17 @@ def main():
     p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
     if a.gpu_greedy and a.temperature!=0:p.error("GPU greedy requires temperature 0")
-    decoder=Decoder(a)
+    rax=a.backend=="rax"
+    key=os.environ.get("ROOTS_RESIDENT_API_KEY","") if rax else ""
+    if rax:
+        if not key:p.error("ROOTS_RESIDENT_API_KEY is required for RAX")
+        if a.temperature!=0:p.error("RAX requires temperature 0")
+        if a.plan or a.tokenizer:p.error("RAX owns its native GGUF tokenizer and runtime")
+        from rax_http_backend import RaxDecoder
+        decoder=RaxDecoder(a)
+    else:
+        if not a.plan:p.error("--plan is required for the native plan backend")
+        decoder=Decoder(a)
     class Handler(BaseHTTPRequestHandler):
         def reply(self,status,data):
             raw=json.dumps(data).encode()
@@ -118,13 +139,30 @@ def main():
             self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
         def setup(self):
             super().setup();self.connection.settimeout(15)
+        def authorized(self):
+            if not rax:return True
+            actual=self.headers.get("Authorization","").encode("utf-8")
+            if hmac.compare_digest(actual,("Bearer "+key).encode("utf-8")):return True
+            self.reply(401,{"error":"authentication required"})
+            return False
         def do_GET(self):
+            if not self.authorized():return
+            if rax:
+                if self.path not in ("/health","/props"):return self.reply(404,{"error":"not found"})
+                try:
+                    status=decoder.refresh()
+                except (RuntimeError,OSError,ValueError):
+                    return self.reply(503,{"status":"failed","backend":"rax","instance":a.instance})
+                status["instance"]=a.instance
+                return self.reply(200 if status["status"]=="ready" else 503,status)
             if self.path!="/health":return self.reply(404,{"error":"not found"})
             ok=decoder.proc.poll() is None
             self.reply(200 if ok else 503,{"status":"ready" if ok else "failed",
                 "prompt_tokens":decoder.prompt_count,"predictions":decoder.predictions,"context_capacity":decoder.capacity,"reusable_position":bool(decoder.reusable)})
         def do_POST(self):
-            if self.path!="/completion":return self.reply(404,{"error":"not found"})
+            if not self.authorized():return
+            compatible=rax and self.path=="/v1/completions"
+            if self.path!="/completion" and not compatible:return self.reply(404,{"error":"not found"})
             try:
                 n=int(self.headers.get("Content-Length","0"))
                 if not 0<n<=65536:raise ValueError("request size")
@@ -134,12 +172,36 @@ def main():
                 result=decoder.complete(body)
             except (ValueError,TypeError) as e:return self.reply(400,{"error":str(e)})
             except (RuntimeError,OSError) as e:return self.reply(503,{"error":str(e)})
+            if compatible:
+                prompt_tokens=result["tokens_evaluated"];completion_tokens=result["tokens_predicted"]
+                result={"object":"text_completion","model":"roots-rax",
+                        "choices":[{"index":0,"text":result["content"],
+                                    "finish_reason":"stop" if result["stop"] else "length"}],
+                        "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,
+                                 "total_tokens":prompt_tokens+completion_tokens},
+                        "telemetry":result["telemetry"]}
             self.reply(200,result)
     try:
         with HTTPServer(("127.0.0.1",a.port),Handler) as server:
-            print(f"Roots native decoder: http://127.0.0.1:{a.port} prompt_tokens={decoder.prompt_count} predictions={decoder.predictions}",flush=True)
-            try:server.serve_forever()
-            except KeyboardInterrupt:pass
+            if rax:
+                print(f"Roots native model API: http://127.0.0.1:{a.port} backend=rax context={decoder.capacity}",flush=True)
+                # Recheck local owner policy even without incoming HTTP
+                # requests. The single native owner serializes requests
+                # and resize/idle operations; no per-token HTTP calls.
+                server.timeout=1
+                deadline=time.monotonic()+1
+                try:
+                    while decoder.proc.poll() is None:
+                        server.handle_request()
+                        if time.monotonic()>=deadline:
+                            decoder.refresh()
+                            deadline=time.monotonic()+1
+                except KeyboardInterrupt:pass
+                if decoder.proc.poll() is not None:raise RuntimeError("native model exited")
+            else:
+                print(f"Roots native decoder: http://127.0.0.1:{a.port} prompt_tokens={decoder.prompt_count} predictions={decoder.predictions}",flush=True)
+                try:server.serve_forever()
+                except KeyboardInterrupt:pass
     finally:decoder.close()
 
 if __name__=="__main__":

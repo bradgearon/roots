@@ -1,0 +1,183 @@
+"""Retained RAX native-model transport for the existing loopback API.
+
+The native process alone owns model allocation, qualification, packed
+RAM, routing and policy. HTTP never accepts paths or memory addresses.
+"""
+import math
+import queue
+import subprocess
+import threading
+import time
+
+
+def fields(line):
+    return dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+
+
+class RaxDecoder:
+    def __init__(self, args, command=None):
+        cmd = command or [
+            str(args.exe.resolve()), str(args.gguf.resolve()),
+            str(args.gpu_layers), str(args.context), str(args.threads),
+            str(args.threads_batch), args.selection,
+        ]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True,
+                                     encoding="utf-8", errors="replace", bufsize=1)
+        self.lines = queue.Queue(maxsize=256)
+        self.status_data = {}
+        self.capacity = 0
+        self.vocab = 0
+
+        def reader():
+            try:
+                for line in self.proc.stdout:
+                    if len(line) > 4 * 1024 * 1024:
+                        raise ValueError("native response exceeds limit")
+                    self.lines.put(line.strip())
+            finally:
+                self.lines.put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+        try:
+            self._status(self._receive("rax_api_ready", 600))
+        except BaseException:
+            self.close()
+            raise
+
+    def _abort(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+    def _receive(self, prefix, timeout):
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0, end-time.monotonic()))
+            except queue.Empty:
+                self._abort()
+                raise RuntimeError("native model deadline exceeded") from None
+            if line is None:
+                raise RuntimeError("native model exited")
+            if line.startswith(prefix + " "):
+                return fields(line)
+            if line.startswith("rax_api_error "):
+                code = fields(line).get("code")
+                if code in ("vram_pressure", "policy_changed"):
+                    raise RuntimeError("owner VRAM pressure policy")
+                raise ValueError("native model rejected request")
+            if line.startswith(("rax_api_ready ", "rax_api_status ", "rax_api_result ")):
+                self._abort()
+                raise RuntimeError("native protocol out of sequence")
+            # Diagnostics contain no submitted prompt or completion body.
+            print(line, flush=True)
+            if time.monotonic() >= end:
+                self._abort()
+                raise RuntimeError("native model deadline exceeded")
+
+    def _exchange(self, line, prefix, timeout=300):
+        if self.proc.poll() is not None:
+            raise RuntimeError("native model exited")
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise RuntimeError("native model pipe unavailable") from exc
+        return self._receive(prefix, timeout)
+
+    def _status(self, record):
+        numeric = (
+            "context_capacity", "vocab", "pool_bytes", "populated_bytes",
+            "ram_packed_bytes", "source_read_bytes", "trial_source_bytes",
+            "gpu_free_bytes", "floor_bytes", "effective_cap_bytes", "requests",
+            "pool_epochs", "selected_slots", "gpu_slots", "exact_startup_logits",
+            "workers", "transfer_queues",
+        )
+        try:
+            values = {k: int(record[k]) for k in numeric}
+            if (record.get("version") != "1" or
+                record.get("status") not in ("ready", "pressure") or
+                any(v < 0 for v in values.values()) or
+                not values["exact_startup_logits"] or
+                values["trial_source_bytes"] != 0 or
+                values["source_read_bytes"] != values["ram_packed_bytes"] or
+                values["populated_bytes"] > values["pool_bytes"] or
+                values["pool_bytes"] > values["ram_packed_bytes"] or
+                values["gpu_slots"] > values["selected_slots"] or
+                not 0 < values["vocab"] < 1000000 or
+                not 0 < values["context_capacity"] <= 131072 or
+                record.get("packed_format") != "Q4_K"):
+                raise ValueError("inconsistent native residency status")
+            if self.capacity and (self.capacity != values["context_capacity"] or
+                                  self.vocab != values["vocab"]):
+                raise ValueError("native model identity changed")
+        except (KeyError, ValueError, OverflowError) as exc:
+            self._abort()
+            raise RuntimeError("invalid native residency status") from exc
+        self.capacity = values["context_capacity"]
+        self.vocab = values["vocab"]
+        self.status_data = dict(record, **values, backend="rax", total_slots=1)
+        return self.status_data.copy()
+
+    def refresh(self):
+        return self._status(self._exchange("status", "rax_api_status"))
+
+    def complete(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("JSON object required")
+        if body.get("stream", False):
+            raise ValueError("streaming HTTP is not implemented")
+        if body.get("temperature", 0) != 0:
+            raise ValueError("RAX native API uses greedy sampling")
+        for key in ("stop", "logprobs", "logit_bias"):
+            if body.get(key):
+                raise ValueError("unsupported option: " + key)
+        if body.get("n", 1) != 1 or body.get("echo", False):
+            raise ValueError("one completion without prompt echo is supported")
+        count = body.get("n_predict", body.get("max_tokens", 32))
+        if type(count) is not int or not 1 <= count <= min(1024, self.capacity):
+            raise ValueError("prediction count")
+        prompt = body.get("prompt")
+        if isinstance(prompt, str):
+            raw = prompt.encode("utf-8")
+            if not raw or len(raw) > 65536 or b"\0" in raw:
+                raise ValueError("prompt extent")
+            command = f"complete {count} " + raw.hex()
+        elif isinstance(prompt, list):
+            if (not prompt or len(prompt) + count > self.capacity or
+                any(type(x) is not int or not 0 <= x < self.vocab for x in prompt)):
+                raise ValueError("invalid token IDs or context extent")
+            command = f"tokens {count} " + " ".join(map(str, prompt))
+        else:
+            raise ValueError("prompt must be text or token IDs")
+        data = self._exchange(command, "rax_api_result")
+        try:
+            tokens = [] if data["tokens"] == "-" else [int(t) for t in data["tokens"].split(",")]
+            content = "" if data["content_hex"] == "-" else bytes.fromhex(data["content_hex"]).decode("utf-8", "replace")
+            evaluated, generated = int(data["prompt_tokens"]), int(data["generated"])
+            decoded = int(data["decoded_tokens"])
+            metrics = {k: float(data[k]) for k in ("prefill_ms", "decode_ms", "tokens_per_second")}
+            if (generated != len(tokens) or generated > count or not 0 <= decoded <= generated or
+                not 0 < evaluated <= self.capacity-count or
+                any(t < 0 or t >= self.vocab for t in tokens) or
+                data.get("stopped") not in ("yes", "no") or
+                any(not math.isfinite(v) or v < 0 for v in metrics.values())):
+                raise ValueError("inconsistent native completion")
+        except (KeyError, ValueError, OverflowError) as exc:
+            self._abort()
+            raise RuntimeError("invalid native completion") from exc
+        return {"content": content, "tokens": tokens, "tokens_predicted": generated,
+                "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
+                "telemetry": dict(metrics, decoded_tokens=decoded, backend="rax")}
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.write("quit\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                self._abort()
+        self.proc.stdin.close()
+        self.proc.stdout.close()
