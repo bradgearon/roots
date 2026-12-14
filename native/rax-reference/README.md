@@ -712,3 +712,47 @@ compute-stream retirement. The new loop control uses the same
 pinned staging/retirement policy. Report actual wall time; reduced
 submission calls are not proof of a speedup. Use the existing RFX
 and build only the host rax-fabric-check target.
+
+
+## RAX 3.7 — event-ordered expert transfer/compute replay
+
+RAX 3.6.2 passed all 360,448 exact values. Its pinned-packet
+indirect hot phase measured 1.9869 ms, versus 2.5393 ms for the
+matched loop. This is a single fixture measurement, not a universal
+route selection or a full-model speed result.
+
+    rax-fabric-check model.gguf gemma.rfx --pipeline
+
+The optional replay runs after the original cold/hot/repromotion
+checks. It trims device residency and holds the bounded, already
+warm RAM working set in one existing fabric use_many lease. It
+allocates one temporary device region per distinct observed expert,
+within the same trimmed device payload budget. These are scratch
+promotion destinations, not adopted cache entries. Each expert is
+uploaded exactly once per phase on its first use. Independently
+allocated weights are never concatenated. Both phases use identical
+regions, input packets, original expert IDs, RAX routed operations
+and reference outputs. Only cross-stream ordering changes.
+
+Use a nonblocking transfer stream and the existing compute stream.
+Two device ingress slots alternate; each group has a distinct pinned
+host input and result packet (64 MiB total diagnostic cap). Compute
+waits for the group's upload-complete event. Serial control blocks
+the next transfer until the previous group's result retires.
+Overlapped scheduling waits only for the previous consumer of the
+same ingress slot (g-2). First-use weight copies are FIFO and never
+overwrite a weight within a phase. The existing workspace and
+egress device packet are shared on the ordered compute stream.
+Clear device tables before recording slot retirement. Both streams
+retire before any lease or allocation is released, even on error.
+
+Report actual CUDA upload payload, copy calls, exact results,
+wall time, GPU timeline and intersection of HtoD submission
+intervals with preparation/projection intervals. A nonzero
+intersection indicates overlapping event intervals, not direct
+hardware occupancy counters. Speed or overlap is not a correctness
+gate. This is a real CUDA transfer replay of a known independent
+sequence, with synthetic activations. No live future routing
+prediction, asynchronous cache adoption, NVMe DMA, decoder paging
+or compressed-source integration. No upstream CUDA, RAX CUDA,
+headers or ABI changes: build only rax-fabric-check.
