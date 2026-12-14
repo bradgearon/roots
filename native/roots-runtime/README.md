@@ -215,3 +215,14 @@ RAM ingress + Fabric transfer. load explicitly selects a storage source.
 The same RAM ingress flag applies to both storage and remote reads; it
 does not authorize either source. execute_intent receives owner readers
 and authenticated peer sessions separately. Route search is bounded.
+
+CLI demo now uses the reusable chain method by default.
+`roots runtime intent-catalog` prints its authorized synthetic catalog;
+`roots runtime intent-demo --plan` compiles without allocating weights or
+opening a peer session. `--file FILE` accepts a method source, and
+`--aot-dir DIR` emits the existing tensor PTX inventory (not native
+binaries). The intent contract executes the same method against a real
+RootsMap fixture at a nonzero offset as well as in-process authenticated RPC.
+The existing private REP/2 DesktopMemoryRpcChannel supports ordered window
+exchange; binding a live negotiated channel to PeerSource is still host
+integration work, not a new public wire operation.

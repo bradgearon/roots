@@ -3,7 +3,8 @@
 namespace rt=roots::runtime;namespace l=rt::language;namespace m=rt::mixed;namespace t=rt::isa;namespace mem=roots::memory;
 static void check(bool ok){if(!ok)throw std::runtime_error("intent contract");}
 template<class F>void rejects(F f){bool caught=false;try{f();}catch(const std::exception&){caught=true;}check(caught);}
-int main()try{
+int main(int argc,char** argv)try{
+    check(argc==2);
     rt::Runtime runtime;
     const l::Port a{l::Role::activation,"shared.embedding.v1",16},w1{l::Role::weight,"modelA.group1.v1",16},w2{l::Role::weight,"modelB.group2.v1",16};
     t::program stage{{{{1,0,16},t::dtype::f32,1,{4,0,0,0}},{{2,0,16},t::dtype::f32,1,{4,0,0,0}},{{3,0,16},t::dtype::f32,1,{4,0,0,0}}},{{t::op::mul,2,0,1}}};
@@ -67,6 +68,17 @@ int main()try{
     float output[4];local.download(bindings[5].base,output,16);
     for(size_t i=0;i<4;++i)check(output[i]==6*input[i]);
     rejects([&]{runtime.execute_mixed(local,compiled.program,bindings,{},&cpu,peers);}); // one-use lease
+    // Actual RootsMap path wins against the peer route. Immutable fixture
+    // starts at a nonzero logical offset; no new lease is needed.
+    auto dir=std::filesystem::absolute(std::filesystem::u8path(argv[1]));std::filesystem::create_directories(dir);
+    mem::striped::layout map;map.size=32;map.stripe=32;
+    map.files={dir/"weights.bin"};map.regions={{0,0,32,0}};
+    float stored[]={0,0,0,0,2,2,2,2};
+    {std::ofstream file(map.files[0],std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(stored),sizeof(stored));check(bool(file));}
+    auto reader=std::make_shared<mem::rootsmap_reader>(map);
+    auto disk_invocation=runtime.execute_intent(local,storage_plan,bindings,&cpu,{}, {reader});
+    check(disk_invocation.stats.read_bytes==16&&disk_invocation.stats.peer_bytes==0&&reader->read_bytes()==16);
+    local.download(bindings[5].base,output,16);for(size_t i=0;i<4;++i)check(output[i]==6*input[i]);
     for(auto& b:bindings)local.release(b.base);peer.release(source);
     std::cout<<"roots_intent=yes stages=2 peer_bytes=16 moved_bytes=16 parity=yes\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
