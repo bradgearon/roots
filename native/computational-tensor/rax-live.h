@@ -18,6 +18,7 @@ class RaxLive {
         std::string name;
         unsigned audited=0,exact=0;
         double max_rel=0;
+        std::uint64_t backend_seen=0,backend_submitted=0;
     };
     Whole& owner_;
     roots_live_graph_hook stock_;
@@ -33,6 +34,8 @@ class RaxLive {
     roots_rax_backend_hook* previous_backend_=nullptr;
     cudaStream_t backend_stream_=nullptr;
     bool backend_active_=false;
+    std::string backend_filter_="all";
+    std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
     static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan){
@@ -63,21 +66,34 @@ class RaxLive {
         auto dev=ggml_backend_get_device(b);
         return dev&&std::string_view(ggml_backend_dev_name(dev))=="CUDA0"&&geometry_owned(ggml_backend_dev_buffer_type(dev),t,plan);
     }
+    static bool filter_accepts(std::string_view filter,const Record& r){
+        if(filter=="all")return true;
+        if(filter=="q4")return r.plan.type==GGML_TYPE_Q4_K;
+        if(filter=="q5")return r.plan.type==GGML_TYPE_Q5_K;
+        if(filter=="attn")return r.name.find(".attn_")!=std::string::npos;
+        if(filter=="ffn")return r.name.find(".ffn_")!=std::string::npos;
+        return false;
+    }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<RaxLive*>(u);
         try{
             Plan p{};
-            if(!s.backend_active_||s.auditing_||!stream||!geometry_owned(buft,t,p))return 0;
+            if(!s.backend_active_||s.auditing_)return 0;
+            if(!stream||!geometry_owned(buft,t,p)){++s.backend_geometry_rejected_;return 0;}
             auto it=s.records_.find(t->src[0]->data);
-            if(it==s.records_.end()||it->second.plan!=p||it->second.audited!=3||it->second.exact!=3||it->second.name!=t->src[0]->name)return 0;
-            if(s.backend_stream_&&s.backend_stream_!=stream)return 0; // exclusive scratch on one stream
-            if(s.owner_.match(t)!=SIZE_MAX)return 0;
+            if(it==s.records_.end()||it->second.plan!=p||it->second.audited!=3||it->second.exact!=3||it->second.name!=t->src[0]->name){
+                ++s.backend_unqualified_;return 0;
+            }
+            auto& record=it->second;++record.backend_seen;
+            if(!filter_accepts(s.backend_filter_,record)){++s.backend_filtered_;return 0;}
+            if(s.backend_stream_&&s.backend_stream_!=stream){++s.backend_stream_rejected_;return 0;}
+            if(s.owner_.match(t)!=SIZE_MAX){++s.backend_unqualified_;return 0;}
             // No allocation, sync, host copies or activation caching inside capture.
             s.backend_stream_=stream;
             cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
                 static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
                 static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
-            ++s.launched_;return 1;
+            ++s.launched_;++record.backend_submitted;return 1;
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }
     bool candidate(ggml_backend_t b,const ggml_tensor* t,Plan& plan)const{
@@ -188,7 +204,9 @@ class RaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return false;}
     }
 public:
-    explicit RaxLive(Whole& owner,unsigned mode=1):owner_(owner),stock_(owner.hook),mode_(mode){
+    explicit RaxLive(Whole& owner,unsigned mode=1,std::string filter="all"):owner_(owner),stock_(owner.hook),mode_(mode),backend_filter_(std::move(filter)){
+        require(backend_filter_=="all"||backend_filter_=="attn"||backend_filter_=="ffn"||backend_filter_=="q4"||backend_filter_=="q5","RAX backend filter");
+        require(mode==4||backend_filter_=="all","RAX filter requires backend mode 4");
         require(mode>=1&&mode<=4,"RAX live mode");
         require(stock_.ordered_only,"RAX requires ordered live graph");
         try{
@@ -225,6 +243,31 @@ public:
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
+    }
+    void report_backend()const{
+        require(mode_==4&&backend_active_,"RAX coverage report state");
+        std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,submissions=0;
+        for(const auto& kv:records_){
+            const auto& r=kv.second;
+            if(r.audited!=3||r.exact!=3)continue;
+            ++qualified;seen+=r.backend_seen!=0;
+            if(r.backend_submitted){
+                ++used;bytes+=r.plan.weight_bytes;submissions+=r.backend_submitted;
+                attn+=filter_accepts("attn",r);ffn+=filter_accepts("ffn",r);
+                q4+=filter_accepts("q4",r);q5+=filter_accepts("q5",r);
+            }
+            std::cerr<<"rax_backend_tensor=yes tensor="<<r.name<<" type="<<r.plan.type
+                <<" rows="<<r.plan.rows<<" cols="<<r.plan.cols<<" weight_bytes="<<r.plan.weight_bytes
+                <<" eligible_host_visits="<<r.backend_seen<<" host_submissions="<<r.backend_submitted
+                <<" route="<<(r.backend_submitted?"rax":r.backend_seen?"stock":"not_observed")<<"\n";
+        }
+        require(submissions==launched_,"RAX backend coverage submission accounting");
+        std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified
+            <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes
+            <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5
+            <<" host_submissions="<<submissions<<" geometry_rejected="<<backend_geometry_rejected_
+            <<" unqualified="<<backend_unqualified_<<" filtered="<<backend_filtered_
+            <<" stream_rejected="<<backend_stream_rejected_<<" count_scope=host_only_excludes_graph_replay\n";
     }
     std::uint64_t launches()const{return launched_;}
     std::uint64_t fallbacks()const{return fallback_;}
