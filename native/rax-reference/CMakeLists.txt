@@ -30,6 +30,7 @@ if(ROOTS_RAX_CUDA)
   set_target_properties(rax-optimized-gpu PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   add_test(NAME rax-optimized-gpu COMMAND rax-optimized-gpu)
   add_test(NAME rax-runtime-gpu COMMAND rax-optimized-gpu --runtime-self-test)
+  add_test(NAME rax-routed-gpu COMMAND rax-optimized-gpu --routed-self-test)
   # Host-only bridge to existing fabric provider and compiled RAX archive.
   find_package(CUDAToolkit REQUIRED)
   find_package(Threads REQUIRED)

@@ -75,4 +75,25 @@ cudaError_t submit_routed(const RoutedPlan& plan,
     float* output,std::size_t output_bytes,
     std::uint32_t* status,std::size_t status_bytes,
     void* workspace,std::size_t workspace_bytes,cudaStream_t stream) noexcept;
+// Indirect resident projection. The device table is indexed by ORIGINAL
+// expert ID, not by execution slot; it has matrix.experts entries.
+// Missing entries are zero. Each published entry is a borrowed immutable
+// device range of at least expert_bytes, aligned to four bytes.
+// The trusted owner must prove actual allocation extent, context, lifetime,
+// nonaliasing with writable spans and publication before submit. The API
+// cannot authenticate device pointer values or detect stale allocations.
+// Status: 0=success, 1=invalid ID, 2=missing/malformed region. Invalid
+// entries write NaNs without reading weights. IDs and table remain
+// immutable until the stream retires. No allocation, transfer or wait.
+struct alignas(8) ExpertRegion {
+    std::uint64_t address{},length{};
+};
+static_assert(sizeof(ExpertRegion)==16&&alignof(ExpertRegion)==8);
+cudaError_t submit_routed_indirect(const RoutedPlan& plan,
+    const ExpertRegion* table,std::size_t table_bytes,
+    const float* input,std::size_t input_bytes,
+    const std::int32_t* ids,std::size_t id_bytes,
+    float* output,std::size_t output_bytes,
+    std::uint32_t* status,std::size_t status_bytes,
+    void* workspace,std::size_t workspace_bytes,cudaStream_t stream) noexcept;
 } // namespace roots::rax2::runtime

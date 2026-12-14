@@ -615,3 +615,50 @@ promotion, not direct NVMe DMA. The owner queue is serialized.
 The compiled CUDA runtime is unchanged; only a new C++ consumer is
 built. A single address-table projection dispatch, live decode paging,
 asynchronous promotion, and compressed sources remain follow-ons.
+
+
+## RAX 3.6 — indirect resident expert address tables
+
+RAX 3.5's real packed-weight fabric fixture passed cold, hot and
+RAM repromotion with all 270,336 output values exact. Eight groups
+of eight experts used 36 unique regions (80,289,792 bytes). The hot
+phase uploaded zero weights; RAM repromotion read zero source bytes.
+The full 64-token simulation also reported zero GPU evictions, so
+predictive replacement is not the priority for that trace.
+
+submit_routed_indirect uses a device-resident array of 16-byte
+ExpertRegion descriptors, indexed by original logical expert ID.
+A valid entry contains an already resident immutable packed device
+address and length. Existing device routing IDs select these entries,
+with the same slot order, broadcast/per-slot activations, integer
+arithmetic and floating-point reduction schedule as the contiguous
+routed kernel. One preparation launch and one projection launch
+serve all selected experts. No weight copies or concatenation.
+
+The table is a trusted, temporary fabric binding, not a serialized
+pointer manifest. Host span validation checks its geometry and
+nonaliasing of explicit buffers. Kernel guards invalid IDs, missing,
+short, unaligned or arithmetically overflowing entries (status 1 or
+2 and NaN output without reading the malformed region). Actual
+allocation validity, generation, context and nonaliasing with
+writable spans remain the trusted owner's responsibility. No arbitrary
+device address is authenticated by the kernel.
+
+The existing routed self-test now allocates each expert independently,
+compares both indirect routes bitwise to contiguous outputs for both
+input layouts (including duplicates and invalid IDs), and exercises
+malformed entries and table bounds. The real GGUF fabric-check fixture
+publishes the table only inside the existing use_many lease, executes
+one routed group, clears its table on-stream and retires before release.
+Cold/hot/repromotion use indirect execution, with an extra matched hot
+per-expert loop control. Reports actual projection/preparation launch
+counts, pointer/ID metadata bytes, table clears, and exact parity.
+For eight groups and 128 logical experts, the table+IDs upload is
+8*(128*16+8*4)=16,640 bytes; no extra packed weight payload. The
+fixture remains serialized and uses synthetic activations with actual
+GGUF weights and captured IDs. Its timing includes validation, metadata
+publication and retirement; no inference throughput claim.
+
+One RAX CUDA library rebuild is necessary to add the indirect address
+operation. No upstream CUDA shaders, live scheduler, RootsMap or
+production decoder paths changed. Reuse existing gemma.rfx.
