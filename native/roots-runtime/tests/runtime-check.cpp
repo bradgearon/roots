@@ -17,6 +17,15 @@ int main(int argc,char** argv) {
         builder.emit({t::op::scale,b,a,t::none,2}).emit({t::op::relu,b,b});
         auto program=runtime.compiler().compile(builder.build());
         check(program.plan().passes.size()==1);
+        auto dependencies=runtime.planner().dependencies(program);
+        check(dependencies.nodes.size()==1 && dependencies.waves.size()==1);
+        auto independent=builder.build();
+        independent.code.push_back({t::op::sum,2,b});
+        independent.registers.push_back({{3,0,4},t::dtype::f32,1,{1,0,0,0}});
+        auto dependent=runtime.compiler().compile(independent);
+        auto dag=runtime.planner().dependencies(dependent);
+        check(dag.nodes.size()==2 && dag.nodes[1].predecessors==std::vector<size_t>{0});
+        check(runtime.planner().schedule(dependent).code.size()==3);
         float src[]={1,-2,3,-4},dst[4]={};
         auto s=runtime.execute_reference(program,{{1,reinterpret_cast<unsigned char*>(src),sizeof(src),false},
                                                   {2,reinterpret_cast<unsigned char*>(dst),sizeof(dst),true}});

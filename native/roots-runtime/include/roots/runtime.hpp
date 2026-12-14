@@ -1,5 +1,6 @@
 #pragma once
 #include "roots/compiler.hpp"
+#include "roots/planner.hpp"
 #include "roots/compression.hpp"
 namespace roots::runtime {
 // Stateless facade. Existing owners retain memory/device lifetimes.
@@ -7,7 +8,9 @@ namespace roots::runtime {
 class Runtime {
     Compiler compiler_;
     Compression compression_;
+    Planner planner_;
 public:
+    const Planner& planner() const noexcept {return planner_;}
     const Compiler& compiler() const noexcept {return compiler_;}
     const Compression& compression() const noexcept {return compression_;}
     compressed_isa::dyadic execute(compressed_isa::dot_instruction instruction,

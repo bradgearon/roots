@@ -69,3 +69,17 @@ No candidate may mutate the original.
 
 No new remote executable payloads, unrestricted native pointers or approximate
 execution defaults are enabled by this milestone.
+
+## Native CLI and owner planning
+
+Build target roots-runtime-cli. Commands are info, assembly [--aot-dir DIR],
+rcp-probe FILE --capacity (or measured --bandwidth-mbps N --decode-us N),
+and rct-probe FILE [--allow-error N]. The probes are bounded little-endian
+u32/f32 files, never whole model conversion. MB/s here is decimal bytes/us.
+Existing roots compile/optimize/treemap/run remain the model planner.
+
+Planner exposes the existing tensor subgraph hazard analyzer, wave ordering,
+adaptive device choice and owner-scoped execution. It also delegates resident
+execution to the existing tiered owner. Wave scheduling does not promise
+concurrency; packed operations are not yet nodes in the tensor subgraph.
+No new allocation registry or speculative retry is introduced.
