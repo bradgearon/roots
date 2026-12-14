@@ -32,6 +32,15 @@ def main():
         meta.write(f"QWFFN1 {hidden} {inner}\n")
         for role,entry in enumerate(entries):
             cols,rows=entry[0]
+            raw_bytes=rows*(cols//32)*34
+            if base+entry[2]+raw_bytes>size: raise ValueError("Q8 extent")
+            f.seek(base+entry[2])
+            with (a.output/f"q8-{role}.bin").open("wb") as raw:
+                left=raw_bytes
+                while left:
+                    data=f.read(min(left,8*1024*1024))
+                    if not data: raise ValueError("Q8 short read")
+                    raw.write(data);left-=len(data)
             for r in range(0,rows,2048):
                 for c in range(0,cols,4096):
                     tile(f,size,base,entry,a.output/f"w-{role}-{r}-{c}.bin",
