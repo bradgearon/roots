@@ -1,6 +1,7 @@
 // Native Win32 video tuner. No Python, OpenCV or external GUI toolkit.
 #include "windows-video-scan.h"
 #include "video-navigation.h"
+#include "desktop-preview.h"
 #ifdef ROOTS_VIDEO_CUDA_PREVIEW
 #include "cuda-preview-demo.h"
 #endif
@@ -68,7 +69,7 @@ static image decode(const std::vector<unsigned char>& data,const candidate& c,IW
 struct app{
     std::string pipe;
     std::atomic<bool> stop{false};
-    bool cuda_test=false;int cuda_device=0;
+    bool cuda_test=false,desktop=false;int cuda_device=0;unsigned output=0;
     std::mutex action_lock;std::deque<int> actions;
     void enqueue(int code){std::lock_guard guard(action_lock);if(actions.size()<128)actions.push_back(code);}
     std::deque<int> take_actions(){std::lock_guard guard(action_lock);std::deque<int> out;out.swap(actions);return out;}
@@ -82,7 +83,54 @@ struct app{
         {std::lock_guard guard(lock);frame=std::move(im);status=std::move(text);}
         PostMessageW(hwnd,WM_APP+1,0,0);
     }
+    void run_desktop(){
+        namespace dp=roots::memory::desktop_preview;
+        std::unique_ptr<dp::source> source;
+        std::vector<roots::memory::desktop_motion::channel> regions;
+        size_t index=0;bool rescan=true;
+        auto retry=std::chrono::steady_clock::now();
+        while(!stop){
+            try{
+                auto pending=take_actions();
+                if(std::find(pending.begin(),pending.end(),5)!=pending.end()){
+                    rescan=true;paused=false;retry=std::chrono::steady_clock::now();
+                }
+                if(rescan&&std::chrono::steady_clock::now()>=retry){
+                    show({},"DESKTOP | Sampling visible motion; keep the video playing...");
+                    source.reset();regions.clear();
+                    source=std::make_unique<dp::source>(output);
+                    regions=source->discover(hwnd,stop);index=0;rescan=false;
+                    if(regions.empty()&&!stop){rescan=true;retry=std::chrono::steady_clock::now()+1s;}
+                }
+                bool tuned=false;
+                for(int action:pending)if(!regions.empty()&&(action==1||action==2)){
+                    index=(index+(action==1?regions.size()-1:1))%regions.size();
+                    paused=false;tuned=true;
+                }
+                if(source&&!regions.empty()&&!paused&&!stop){
+                    auto w=source->frame().w,h=source->frame().h;
+                    const bool fresh=source->capture(50);
+                    if(w!=source->frame().w||h!=source->frame().h){rescan=true;continue;}
+                    const auto& r=regions[index];
+                    auto im=source->crop(r.area,hwnd);
+                    std::ostringstream text;
+                    text<<"DESKTOP | Output "<<output<<" | "<<index+1<<"/"<<regions.size()
+                        <<" | x="<<r.area.x<<" y="<<r.area.y<<" "<<r.area.w<<"x"<<r.area.h
+                        <<" BGRA | "<<(r.hits?"motion candidate":"whole output fallback");
+                    if(source->masked())text<<" | protected pixels masked";
+                    show(std::move(im),text.str());
+                    (void)fresh;(void)tuned;
+                }
+            }catch(const std::exception& e){
+                source.reset();regions.clear();rescan=true;
+                retry=std::chrono::steady_clock::now()+2s;
+                show({},std::string("DESKTOP | ")+e.what());
+            }
+            std::this_thread::sleep_for(30ms);
+        }
+    }
     void run(){
+        if(desktop){run_desktop();return;}
         auto hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         ComPtr<IWICImagingFactory> factory;
         if(SUCCEEDED(hr))CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));
@@ -173,7 +221,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
         SetTextColor(dc,RGB(230,230,230));SetBkMode(dc,TRANSPARENT);
         auto line=(a->paused?"PAUSED | ":"")+a->status;
         TextOutA(dc,8,6,line.c_str(),static_cast<int>(line.size()));
-        const char* help="Left/Right: tune   Up/Down: format   R: rescan   Space: pause   Q: quit";
+        const char* help=a->desktop?"Left/Right: motion region   R: rescan   Space: pause   Q: quit":"Left/Right: tune   Up/Down: format   R: rescan   Space: pause   Q: quit";
         TextOutA(dc,8,std::max<LONG>(24,rc.bottom-20),help,static_cast<int>(std::strlen(help)));
         EndPaint(hwnd,&ps);return 0;
     }
@@ -184,7 +232,16 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
 int main(int argc,char** argv){
     try{
         app a;
-        if(argc>=2&&std::string_view(argv[1])=="--cuda-test"){
+        if(argc>=2&&std::string_view(argv[1])=="--desktop"){
+            if(argc!=2&&argc!=4)throw std::invalid_argument("usage: fabric-video --desktop [--output N]");
+            a.desktop=true;
+            if(argc==4){
+                if(std::string_view(argv[2])!="--output")throw std::invalid_argument("expected --output");
+                size_t consumed=0;auto n=std::stoul(argv[3],&consumed);
+                if(consumed!=std::strlen(argv[3])||n>255)throw std::invalid_argument("output index");
+                a.output=static_cast<unsigned>(n);
+            }
+        }else if(argc>=2&&std::string_view(argv[1])=="--cuda-test"){
             if(argc!=2&&argc!=4)throw std::invalid_argument("usage: fabric-video --cuda-test [--cuda-device N]");
             a.cuda_test=true;
             if(argc==4){
@@ -200,11 +257,13 @@ int main(int argc,char** argv){
             if(argc>3||(argc==3&&std::string_view(argv[2])!="--scan-only"))throw std::invalid_argument("usage: fabric-video [PIPE_NAME] [--scan-only]");
             a.pipe=argc>=2?argv[1]:"video";(void)job::pipe_name(a.pipe);
         }
-        if(!a.cuda_test&&argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
+        if(!a.cuda_test&&!a.desktop&&argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
+        if(a.desktop)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RootsFabricVideo";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
         job::check(RegisterClassW(&wc)!=0,"register window");
         a.hwnd=CreateWindowExW(0,wc.lpszClassName,L"Roots Video Tuner",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,1000,650,nullptr,nullptr,wc.hInstance,&a);
         job::check(a.hwnd!=nullptr,"create window");
+        if(a.desktop)(void)SetWindowDisplayAffinity(a.hwnd,0x11); // WDA_EXCLUDEFROMCAPTURE on supported Windows
         a.worker=std::thread([&]{a.run();});
         MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
         a.stop=true;a.worker.join();return 0;
