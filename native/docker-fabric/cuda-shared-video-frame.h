@@ -29,7 +29,7 @@ public:
         try{
             validate_share(desc_);CUuuid uuid{};native_cuda_check(cuDeviceGetUuid(&uuid,device),"CUDA device UUID");
             if(uuid_hex(uuid.bytes)!=desc_.uuid)throw std::runtime_error("shared source GPU UUID differs from GL device");
-            viewer_=win_handle(CreateMutexW(nullptr,FALSE,object_name(desc_.name,L"-viewer").c_str()));
+            viewer_=win_handle(OpenMutexW(SYNCHRONIZE|MUTEX_MODIFY_STATE,FALSE,object_name(desc_.name,L"-viewer").c_str()));
             auto lock=WaitForSingleObject(viewer_.value,0);
             if(lock==WAIT_ABANDONED){ReleaseMutex(viewer_.value);throw std::runtime_error("previous viewer abandoned share; restart producer");}
             if(lock!=WAIT_OBJECT_0)throw std::runtime_error("share already has a viewer");
