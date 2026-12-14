@@ -4,7 +4,7 @@ inline constexpr char kernels[]=R"PTX(
 .version 7.0
 .target sm_52
 .address_size 64
-.visible .entry test_card(.param .u64 dst,.param .u32 w,.param .u32 h,.param .u32 frame,.param .u32 palette,.param .u32 bgra) {
+.visible .entry test_card(.param .u64 dst,.param .u32 w,.param .u32 h,.param .u32 frame,.param .u32 palette,.param .u32 bgra,.param .u32 pitch) {
  .reg .pred %p<4>;
  .reg .b32 %r<24>;
  .reg .b64 %d<4>;
@@ -47,16 +47,19 @@ inline constexpr char kernels[]=R"PTX(
  or.b32 %r17,%r17,0xff000000;
  setp.ne.u32 %p2,%r4,0;
  @%p2 prmt.b32 %r17,%r17,0,0x3012;
- mul.wide.u32 %d1,%r8,4;
+ ld.param.u32 %r18,[pitch];
+ mad.lo.u32 %r19,%r10,4,0;
+ mad.lo.u32 %r19,%r11,%r18,%r19;
+ cvt.u64.u32 %d1,%r19;
  add.u64 %d2,%d0,%d1;
  st.global.u32 [%d2],%r17;
 DONE:
  ret;
 }
-.visible .entry swap_rb(.param .u64 src,.param .u64 dst,.param .u32 n) {
+.visible .entry swap_rb(.param .u64 src,.param .u64 dst,.param .u32 n,.param .u32 w,.param .u32 pitch) {
  .reg .pred %p;
- .reg .b32 %r<6>;
- .reg .b64 %d<5>;
+ .reg .b32 %r<12>;
+ .reg .b64 %d<6>;
  ld.param.u64 %d0,[src];
  ld.param.u64 %d1,[dst];
  ld.param.u32 %r0,[n];
@@ -67,7 +70,14 @@ DONE:
  setp.ge.u32 %p,%r4,%r0;
  @%p bra DONE;
  mul.wide.u32 %d2,%r4,4;
- add.u64 %d3,%d0,%d2;
+ ld.param.u32 %r6,[w];
+ ld.param.u32 %r7,[pitch];
+ rem.u32 %r8,%r4,%r6;
+ div.u32 %r9,%r4,%r6;
+ mul.lo.u32 %r8,%r8,4;
+ mad.lo.u32 %r10,%r9,%r7,%r8;
+ cvt.u64.u32 %d5,%r10;
+ add.u64 %d3,%d0,%d5;
  add.u64 %d4,%d1,%d2;
  ld.global.u32 %r5,[%d3];
  prmt.b32 %r5,%r5,0,0x3012;
@@ -76,10 +86,10 @@ DONE:
  ret;
 }
 
-.visible .entry nv12_card(.param .u64 dst,.param .u32 w,.param .u32 h,.param .u32 frame) {
+.visible .entry nv12_card(.param .u64 dst,.param .u64 uv,.param .u32 w,.param .u32 h,.param .u32 frame,.param .u32 ypitch,.param .u32 uvpitch) {
  .reg .pred %p<3>;
- .reg .b32 %r<20>;
- .reg .b64 %d<5>;
+ .reg .b32 %r<24>;
+ .reg .b64 %d<6>;
  ld.param.u64 %d0,[dst];
  ld.param.u32 %r0,[w];
  ld.param.u32 %r1,[h];
@@ -99,7 +109,11 @@ DONE:
  add.u32 %r9,%r9,16;
  setp.lt.u32 %p1,%r8,24;
  @%p1 mov.u32 %r9,235;
- cvt.u64.u32 %d1,%r6;
+ ld.param.u32 %r19,[ypitch];
+ rem.u32 %r20,%r6,%r0;
+ div.u32 %r21,%r6,%r0;
+ mad.lo.u32 %r22,%r21,%r19,%r20;
+ cvt.u64.u32 %d1,%r22;
  add.u64 %d2,%d0,%d1;
  st.global.u8 [%d2],%r9;
  shr.u32 %r10,%r7,2;
@@ -117,17 +131,20 @@ DONE:
  add.u32 %r16,%r16,72;
  shl.b32 %r16,%r16,8;
  or.b32 %r17,%r15,%r16;
- mad.lo.u32 %r18,%r6,2,%r7;
+ ld.param.u32 %r23,[uvpitch];
+ mul.lo.u32 %r18,%r12,2;
+ mad.lo.u32 %r18,%r13,%r23,%r18;
  cvt.u64.u32 %d3,%r18;
- add.u64 %d4,%d0,%d3;
+ ld.param.u64 %d5,[uv];
+ add.u64 %d4,%d5,%d3;
  st.global.u16 [%d4],%r17;
 DONE:
  ret;
 }
-.visible .entry nv12_rgba(.param .u64 src,.param .u64 dst,.param .u32 w,.param .u32 h) {
+.visible .entry nv12_rgba(.param .u64 src,.param .u64 uv,.param .u64 dst,.param .u32 w,.param .u32 h,.param .u32 ypitch,.param .u32 uvpitch) {
  .reg .pred %p;
  .reg .b32 %r<28>;
- .reg .b64 %d<8>;
+ .reg .b64 %d<9>;
  ld.param.u64 %d0,[src];
  ld.param.u64 %d1,[dst];
  ld.param.u32 %r0,[w];
@@ -139,17 +156,20 @@ DONE:
  mul.lo.u32 %r6,%r0,%r1;
  setp.ge.u32 %p,%r5,%r6;
  @%p bra DONE;
- cvt.u64.u32 %d2,%r5;
- add.u64 %d3,%d0,%d2;
- ld.global.u8 %r7,[%d3];
  rem.u32 %r8,%r5,%r0;
  div.u32 %r9,%r5,%r0;
+ ld.param.u32 %r18,[ypitch];
+ mad.lo.u32 %r19,%r9,%r18,%r8;
+ cvt.u64.u32 %d2,%r19;
+ add.u64 %d3,%d0,%d2;
+ ld.global.u8 %r7,[%d3];
  and.b32 %r8,%r8,0xfffffffe;
  shr.u32 %r9,%r9,1;
- mad.lo.u32 %r10,%r9,%r0,%r8;
- add.u32 %r10,%r10,%r6;
+ ld.param.u32 %r20,[uvpitch];
+ mad.lo.u32 %r10,%r9,%r20,%r8;
  cvt.u64.u32 %d4,%r10;
- add.u64 %d5,%d0,%d4;
+ ld.param.u64 %d8,[uv];
+ add.u64 %d5,%d8,%d4;
  ld.global.u8 %r11,[%d5];
  ld.global.u8 %r12,[%d5+1];
  sub.s32 %r7,%r7,16;
