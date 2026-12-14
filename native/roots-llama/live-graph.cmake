@@ -9,6 +9,23 @@ set(pre_new [=[    int prev_backend_id = -1;
 
     // Reject unsupported consumers before any split input copy or compute.
     auto * roots_hook = roots_live_graph_current;
+    // Fail closed before split copies or kernels can touch an omitted weight.
+    for (int i = 0; i < sched->n_splits; ++i) {
+        auto & s = splits[i];
+        for (int j = 0; j < s.n_inputs; ++j) {
+            if (roots_rct_omitted(s.inputs[j])) return GGML_STATUS_FAILED;
+        }
+        for (int j = 0; j < s.graph.n_nodes; ++j) {
+            auto * t = s.graph.nodes[j];
+            if (roots_rct_omitted(t)) return GGML_STATUS_FAILED;
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (!roots_rct_omitted(t->src[k])) continue;
+                if (!roots_hook || k != 0 || t->src[k]->view_src ||
+                    (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_GET_ROWS))
+                    return GGML_STATUS_FAILED;
+            }
+        }
+    }
     if (roots_hook) {
         for (int i = 0; i < sched->n_splits; ++i) {
             auto & s = splits[i];
@@ -34,9 +51,14 @@ set(new [=[        if (roots_hook) {
                 int native = roots_hook->dispatch(roots_hook->user, split_backend, nodes, n);
                 if (native < 0) return GGML_STATUS_FAILED;
                 if (!native) {
+                    for (int k = 0; k < n; ++k)
+                        for (int a = 0; a < GGML_MAX_SRC; ++a)
+                            if (roots_rct_omitted(nodes[k]->src[a])) return GGML_STATUS_FAILED;
                     struct ggml_cgraph gv = ggml_graph_view(&split->graph, j, j+n);
                     enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                     if (ec != GGML_STATUS_SUCCESS) return ec;
+                    if (roots_hook->after_stock && !roots_hook->after_stock(roots_hook->user, split_backend, nodes, n))
+                        return GGML_STATUS_FAILED;
                 }
                 // The next window may unmap weights used by this one.
                 if (!roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
@@ -53,6 +75,7 @@ endforeach()
 string(REPLACE "${pre}" "${pre_new}" source "${source}")
 string(REPLACE "${old}" "${new}" source "${source}")
 set(prefix [=[#include "roots-live-graph-hook.h"
+#include "roots-rct-omit.h"
 static thread_local roots_live_graph_hook * roots_live_graph_current = nullptr;
 extern "C" roots_live_graph_hook * roots_live_graph_set(roots_live_graph_hook * next) noexcept {
     auto * old = roots_live_graph_current;

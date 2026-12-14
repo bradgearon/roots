@@ -8,6 +8,7 @@ set(new [=[    size_t roots_reserved=0;
     roots_weight_pool* roots_pool=nullptr;
     CUmemGenericAllocationHandle roots_handle{};
     bool roots_mapped=false;
+    bool roots_omitted=false;
 
     ~ggml_backend_cuda_buffer_context() {
         if(roots_reserved){

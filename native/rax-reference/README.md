@@ -1,0 +1,339 @@
+# RAX 2 — reference-native execution prototype
+
+Isolated extension of the compressed tensor branch. Existing RCT/RAX/RCP,
+the qualified Spark package, loader, GGUF and worker are unchanged. This
+prototype is not a drop-in replacement for llama.cpp or a full decoder.
+
+## Build and run
+
+Windows (Visual Studio 2022, CUDA installed for the optional GPU test):
+
+    cmake -S native/rax-reference -B build/rax-reference -G "Visual Studio 17 2022" -A x64 -DROOTS_RAX_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+    cmake --build build/rax-reference --config Release --parallel 4
+    ctest --test-dir build/rax-reference -C Release -V
+    python native/rax-reference/gguf-sample.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --exe build/rax-reference/Release/rax-reference-check.exe
+
+CPU only: omit the CUDA flags (or explicitly set ROOTS_RAX_CUDA=OFF).
+Linux: omit the Visual Studio generator and -A x64; set CMAKE_BUILD_TYPE=Release.
+
+## What is implemented
+
+* RNR2 exact fixed-width local dictionaries for 8/16/32/64-bit words:
+  only observed values, canonical IDs, arbitrary bit widths, constant
+  zero-bit stream, raw fallback after accounting for dictionary bytes.
+  Preserves float payloads, including NaNs and signed zero. Explicit
+  finite FP32 mantissa/exponent extraction. No decimal conversion.
+* Sparse method bank: intern exact signed 64-bit constants, compile checked
+  add/sub/mul/shift once, execute cached method to return another ID
+  without numerical arithmetic. Commutative keys are canonical. Compiled
+  instructions can use a dense method handle for a single result-table read.
+  Unprepared methods and overflow fail; no unbounded automatic cache growth.
+* Exact vectors: four or eight signed int8 values per reference; choose
+  packed versus literal representation. Reuse dot products across output
+  rows for the same activation group. CPU chooses LUT where small and
+  amortizable; CUDA LUT generation uses DP4A with parallel row reduction.
+  New input = new LUT. No dense weight array needed by reference path.
+* RNR2 checked little-endian word-bank archive: bounds, widths, valid IDs,
+  distinct dictionary values, tail padding and FNV checksum. Header plus
+  checksum adds 36 bytes. FNV is not cryptographic authentication.
+  Matrix geometry is held by the caller, not in this word-bank archive.
+* Real GGUF Q4_K execution: keep nibble IDs and packed scales/minima;
+  build shared activation*ID results, reduce each 32-weight group, apply
+  exact half-scale and affine correction. Compare to scalar evaluation
+  on the same raw bytes with signed int8 activations. Preserves existing
+  quantized representation, not original unquantized weights.
+  Q4_K kernel here is CPU only, not a GGML backend. Actual scale/minimum
+  fields and packed patterns also pass exact RNR2 archive round-trip tests.
+* Local survey: at most two 256 KiB samples per supported GGUF type; counts
+  and entropy for actual numbers, exponents, mantissas, scale fields and
+  packed patterns. RNR2 estimates are field-local; exponent/mantissa
+  figures are not combined model compression claims. Q4_K fixture
+  limited to 256 rows x 4096 columns. No weight/activation payload uploaded.
+
+## Qualification
+
+One CTest suite builds and runs both CPU and GPU checks. Includes all
+16-bit patterns, exact 32-bit special values, 64-bit extremes, constant
+dictionaries, non-power-of-two widths, raw fallback, archive corruption
+and invalid IDs, method cache hits/misses, checked arithmetic boundaries,
+odd vector tails, negative inputs, different input versions, and CPU/GPU
+integer parity. The GPU timed comparison uses the same packed original
+int8 values and a native DP4A dense kernel (not an optimized vendor GEMM).
+Includes LUT construction and row reduction; excludes compilation,
+allocations and transfers. CPU baseline is scalar integer dot.
+Both report results, not a forced speed win.
+
+Q4_K includes a known scale/minimum layout fixture and scalar comparison.
+Survey real models locally after CTest. No decoder logits, token rate,
+full-model compression or quality claim is made. A lookup table is not
+a substitute for arbitrary LLM behavior: novel activation values still
+need arithmetic and reference patterns must encode the original model
+(or pass a quality gate for lossy changes).
+
+## Next integration boundary
+
+Lower reference descriptors into existing RCT/RAC1 matrix plans only after
+a measured win. Preserve the qualified hybrid and original GGUF.
+Add shape-bound archive descriptors, versioned activation/cache identities,
+GPU Q4_K backend and comparison with stock CUDA kernels. Then test actual
+Spark/Gemma model coverage, logits and answers, and use existing RootsMap/
+RCP1 transport for authenticated reference pages. Variable-length entropy
+coding, learned predictors, tensor cores, cross-matrix reuse, KV compression,
+remote execution and model-level scheduling are not implemented by this
+standalone milestone.
+
+## RAX 2.1 — format-specific planning and warp execution
+
+The first qualification measured 5.27x scalar CPU speedup for eight-value references, but the original CUDA LUT route was slower than dense DP4A. Real Gemma Q4_K patterns were nearly all unique. Therefore storage and execution are separate choices. `weight-plan.py` tests exact whole-value dictionaries, base/delta, split sign/exponent/mantissa fields, and quant-block field layouts for 18 GGML types. RSP1 serializes the smallest candidate, includes field metadata and SHA-256 checksum, and verifies complete sampled byte equality. Literal fallback is always available; the SHA-256 checksum is not authentication. zlib is reported as an archive-only comparison, never selected as an executable layout. Samples are bounded, not whole-model estimates. RSP1 is a Python reference format; the CUDA kernels do not yet read RSP1 fields directly.
+
+CUDA tests compare warp-per-row native DP4A to transposed lookup tables and fused shared-bank DP4A, with packed or byte-addressable IDs, for 4/8-value vectors. Timing includes per-activation LUT creation, excludes load/compilation, and accounts for resident weight bytes and scratch separately. Byte IDs are an intentional speed/space trade-off. Exact integer parity is required for every route, including odd tails and changing activations. No benchmark forces a speed win.
+
+New Q8_0, Q4_K and Q6_K kernels consume the original GGUF packed bytes with signed int8 inputs, without dense weight expansion. Q4_K/Q6_K factor input sums into a shared preparation kernel. Synthetic and actual-model samples compare FP32 GPU outputs against independent scalar double accumulation with a cancellation-aware tolerance. The new kernels are not yet GGML backend replacements or measured token throughput. Q2_K/Q3_K/Q5_K and other listed types have tested byte-preserving storage planning and proposed native routes, not new GPU kernels. Unknown types are reported, not guessed.
+
+    python native/rax-reference/weight-plan.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --gpu-exe build/rax-reference/Release/rax-optimized-gpu.exe
+
+Run this once after the same configure/build/CTest commands above. The worker runs it on each available local model without modifying or uploading weights.
+
+## RAX 2.2 — per-format packed execution tuning
+
+The RTX 5080 qualification measured 8.139 us for fused eight-value packed references versus 9.173 us for native DP4A on a synthetic dictionary-compatible matrix. Actual Gemma 4 sampled Q4_K codes were almost all unique; exact storage savings were small. Prioritize its dominant actual formats instead of forcing vector dictionaries. RAX now implements the eight packed CUDA families Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K. The five quantized formats found in the recorded Gemma inventory are all covered (99.7294% of known tensor bytes); FP32 is left to native floating point.
+
+Each format is tested in three routes: group-serial with shared input sums (control), fused group execution with sums in registers, and a cooperative warp using four or eight lanes per integer dot group. All consume the same original packed bytes; no dense reconstruction, lossy conversion, or additional resident weight storage. Compare against double scalar audits for three changing signed int8 activations; known code layout fixtures also check legacy and K formats. Each route reports the median/min/max of three 40-iteration GPU-event timing windows, complete per-activation prep cost, scratch bytes and parity. Report a faster candidate only if the median is at least 3% below control. Selection is diagnostic, not a saved runtime profile; baseline is our packed route, not llama.cpp. It does not measure model logits, real activation quantization error, tokens/sec or cold loading.
+
+The survey now samples up to 1024 rows x 4096 columns per type and rank category, including the first expert of rank-three/four tensors, in addition to bounded storage samples. Override with --gpu-rows 256 for comparison with the earlier microbench, or --gpu-rows 4096 for larger working sets. Every sample is temporary and local. Q2_K and Q3_K retain tested lossless storage planning but have no new CUDA kernels yet. No change to the working model runtime or installed package.
+
+## RAX 2.3 — borrowed FP32 activation runtime
+
+The larger real Gemma qualification favored fused group execution for Q4_K, Q5_K, Q5_0 and Q6_K; Q8_0 gains were small. A reusable CUDA static library (`roots-rax-runtime`) now accepts contiguous original GGUF packed weight buffers and FP32 input/output on a caller-owned stream. `rax-runtime.h` provides checked prepared shape/type/route descriptors, byte extents, non-overlapping output/scratch checks and a host-selected expert offset. Dispatch does not allocate, synchronize, copy activations or own model memory. The caller must provide valid device pointers, a matching CUDA context and stream lifetime. This is an experimental C++ API, not an exported stable ABI or an integrated GGML hook.
+
+Three explicit activation routes:
+
+- `fp32`: preserve FP32 input values, use the original packed numerical codes and affine group scales directly. Floating arithmetic is regrouped, not promised bit-identical to stock GGML.
+- `digit8`: one signed int8 activation digit per group, with a shared FP32 scale and DP4A. This approximates activations, not weights.
+- `digit8_residual`: an additional signed int8 residual at 1/128 of the first digit scale. The two dot products are fused; expected activation reconstruction resolution is about 128 times finer. Nonfinite or underflowing groups fall back to the FP32 calculation; no integer conversion of NaN/Inf. Supported inputs should produce finite outputs for qualification. No silent quantization in FP32 mode.
+
+CTest adds a borrowed-stream runtime test for all eight existing packed CUDA formats. It checks malformed plans, extent and alias rejection, two expert matrices, changing activations, zero groups, activation reconstruction error and scalar double arithmetic parity. Q4_K also captures the full residual route in a CUDA Graph and replays it with changed inputs and expert offset. All tests use synthetic FP32 activations, even when actual local GGUF weights are sampled. Output error versus original FP32 input is reported separately from arithmetic error against the reconstructed input. No model-quality threshold, stock llama.cpp benchmark or TPS claim yet. Runtime timings include per-dispatch activation preparation but exclude transfers and compilation. No Q2_K/Q3_K compute path or full decoder integration yet.
+
+    python native/rax-reference/weight-plan.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --gpu-exe build/rax-reference/Release/rax-optimized-gpu.exe --runtime-only --gpu-rows 4096
+
+Use --runtime-only to avoid repeating the previous real-model int8 route benchmarks. Existing int8 tests and the working Spark model are unchanged. Next gate: capture real activations and compare model-level logits against the current stock backend before enabling a fast route in the host.
+
+
+## RAX 2.4 — real decoder smoke qualification
+
+The RAX 2.3 qualification passed all five tests. On the recorded Gemma
+samples, the two-digit residual route was up to 3.22x faster than the
+direct FP32 packed kernel, with projection relative L2 about 3e-5.
+Those are not stock llama.cpp speedups. The next gate is the actual
+decoder and real FP32 inputs.
+
+Build the opt-in probe with the existing pinned clean llama.cpp b11960
+checkout (worker default U:\llama-roots-stock):
+
+    cmake -S native/roots-llama -B build/rax-live -G "Visual Studio 17 2022" -A x64 -DROOTS_LLAMA_SOURCE=U:/llama-roots-stock -DROOTS_LLAMA_CUDA=ON -DROOTS_LLAMA_VMM=ON -DROOTS_LLAMA_LIVE_GRAPH=ON -DROOTS_LLAMA_RAX_PROBE=ON -DCMAKE_CUDA_ARCHITECTURES=120
+    cmake --build build/rax-live --config Release --target rax-live-probe --parallel 4
+    build/rax-live/Release/rax-live-probe.exe "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" 24 8
+
+Arguments: model path, number of GPU layers (1..256, default 24), single
+token decode steps per prompt (2..32, default 8), optional
+--require-quality (nonzero if no candidate passes the smoke criterion).
+Reduce GPU layers if the model/context does not fit; the 26B GGUF plus
+runtime allocations may exceed a 16 GB GPU. Run Spark with a suitable
+higher GPU-layer count separately. The test loads each model only once.
+
+The probe runs stock prefill, then teacher-forced single-token decode
+on two fixed prompts. It compares stock, stock with the same isolated
+matvec windows, direct FP32 native replacement, and a mixed residual
+route (FP32 for inputs narrower than 1024, otherwise two digits).
+The native hook borrows the existing backend stream and original
+resident weight/activation/output buffers, with bounded scratch;
+no hidden host copies or allocation per dispatch. Unsupported or
+nonresident tensors, prefill, all MUL_MAT_ID expert routing, attention
+and other graph operations remain stock. Only contiguous CUDA0
+quantized 2D single-token MUL_MAT nodes can be replaced. Stream changes
+or active capture fall back to stock. No model mutation or installed
+runtime change.
+
+Warmup on each prompt audits up to eight rows per observed format using
+actual model activations and independent GGML dequantization. Excludes
+the first decode step (including audit and warmup) from timing.
+Reports top1 agreement, mean KL, teacher NLL delta, logit error, measured
+decode tokens/sec vs stock and vs windowed control, native call count,
+source bytes dispatched (logical, not physical traffic), and remaining
+stock MoE node count. The smoke threshold is 100% top1 agreement and
+mean KL <= 1e-4 over the selected teacher tokens, not a full quality
+benchmark or automatic production admission. Windowed control isolates
+some scheduler fragmentation cost; timings include decode and
+synchronization, not model loading or sampling. If no native projection
+executes the probe fails rather than reporting a false speed win.
+No generated text or private model contents are uploaded.
+
+## RAX 2.5 — same-activation shadow and weight-type ablation
+
+Live 2.4 measured Spark stock 162.13 t/s vs RAX residual 127.11 t/s (all 16 teacher top-1 tokens match, KL 0.001723), Gemma stock 26.46 t/s vs residual 27.43 t/s (75% agreement, KL 0.185973). Neither passed the smoke gate. FP32 failed too; mathematical dot accuracy is not proof of stock backend parity. Keep production disabled. Do not treat the low-memory partial-offload Gemma run as an all-GPU benchmark.
+
+`rax-live-probe <model> <layers> <steps> --shadow` runs the existing stock graph windows and observes the first single-token decode after prefill. An optional scheduler after-stock observer runs before the next window reuses buffers. On identical resident FP32 input and original weight bytes it compares complete stock outputs with FP32, digit8 and digit8_residual outputs in private device scratch. It never writes the actual graph output. Independently dequantizes up to three source rows (first/middle/last) via pinned GGML and compares stock and native FP32 against double dot products. Reports aggregate relative L2 to stock, worst tensor, max absolute difference, and math-normalized errors by GGML type. Bounded to 512 observed nodes per prompt; skipped nodes are counted. The first two teacher tokens must have identical stock logits with shadow enabled. This is diagnostic, not timed inference.
+
+`--diagnose` additionally replaces one observed quantized type at a time with the previous residual-mixed route; all other types and MoE operations remain stock. Each ablation is teacher-forced with the full existing decode step count; reports quality and end-to-end speed vs stock and all-windowed stock. A type passing this small independent trial is not automatically enabled and does not imply that combined types pass. No new CUDA kernels: this patch changes the host probe and scheduler observer only, so use the same incremental build. No model rewrite, saved policy, or production activation.
+
+## RAX 2.6 — Q8_1 numerical compatibility policy
+
+Same-activation shadow auditing validated 410 Gemma and 432 Spark projections without changing the stock logits. RAX FP32 normalized dot error was below 1e-7, but mathematical output does not reproduce the quantized backend. The pinned b11960 CUDA quantize_q8_1 and MMVQ vecdot formulas use 32-element activation groups, roundf (ties away from zero), half-rounded scale and original input sum. Q5_0 uses the latter for its offset subtraction; Q6_K shares each activation scale across two weight groups of 16. Q4_K/Q5_K instead use integer code sums in the affine correction. The new q8_1_compat route implements these numerical rules for Q5_0/Q8_0/Q4_K/Q5_K/Q6_K, retaining packed weights and a bounded 1.25 bytes/input-element workspace. It is not a promise of bit-identical floating reduction or identical behavior on unusual out-of-range input. Nonfinite/overflowing/underflowing preparation groups explicitly fall back to direct FP32. Unsupported types remain stock. Other runtime routes are unchanged.
+
+Run `rax-live-probe.exe <model> <layers> 8 --compat` to audit the fourth route on the same real inputs, then run per-type and all-supported-type decoder replacements against the original stock teacher. This is diagnostic only; retain the original quality gate and report throughput versus stock. --shadow also includes the fourth route; --diagnose retains the prior residual ablations. No modifications to the pinned llama backend source or scheduler in this change; only the RAX runtime and probe need recompilation. Do not enable a route merely because its shadow error improves. The independent fused compressed RCT package is untouched.
+
+## RAX 2.7 — ordered reduction qualification
+
+RAX 2.6 passed all five tests and achieved 7.35e-8 to 1.40e-7 relative L2 against stock on Gemma's 410 shadow projections, and 1.10e-7 on Spark's 432. Yet combined decoder KL was 0.167634 (Gemma) and 0.00128924 (Spark); neither passed. Same-input projection accuracy is insufficient when rounding boundaries or expert selection can amplify tiny changes. The new `q8_1_ordered` candidate uses the generic NVIDIA b11960 unfused single-column MMVQ partial-dot mapping and four-warp summation schedule, with fast approximate activation division corresponding to the pinned backend's fast-math build. It targets RTX 5080-class generic NVIDIA dispatch, not every GGML architecture/fusion variant. It preserves previous modes. Finite unusual-input fallback is not intended to reproduce stock exactly. Compiler contraction/FTZ, different stock dispatch decisions, and downstream sensitivity can still prevent bit parity. The scalar fixture tests both policies. Shadow reports exact float bit counts and exact full projections for all five routes. `--ordered` additionally runs per-format and combined decoder qualification, with per-token KL and max logit difference, preserving the existing smoke gate. No production admission, no model rewrite, no new llama backend source or scheduler changes. Only the RAX runtime, standalone test, and probe are rebuilt.
+
+
+### Avoid duplicate CUDA compilation between build trees
+
+The standalone build already produces roots-rax-runtime.lib (Windows) or
+libroots-rax-runtime.a (Unix). The opt-in live probe can link this archive
+instead of compiling rax-runtime.cu a second time. Build both trees using
+the same compiler/runtime ABI, CUDA toolkit, GPU architecture and build
+configuration. Build the standalone runtime after pulling changes to its
+sources or public headers; a stale archive is not automatically rebuilt
+by the separate live tree.
+
+For existing configured Windows Release builds:
+
+    cmake --build build/rax-reference --config Release --target roots-rax-runtime --parallel 4
+    $raxLib = (Resolve-Path 'build/rax-reference/Release/roots-rax-runtime.lib').Path
+    cmake -S native/roots-llama -B build/rax-live "-DROOTS_LLAMA_RAX_RUNTIME_LIB=$raxLib"
+    cmake --build build/rax-live --config Release --target rax-live-probe --parallel 4
+
+Keep the existing CMake caches and build directories. The first
+configuration with this option regenerates the probe project without its
+CUDA translation unit. Subsequent host-only edits should compile C++ and
+link, not compile the RAX runtime again. Kernel edits require rebuilding
+the standalone archive once, followed by relinking the probe. Build the
+standalone test executables as usual when running CTest. This does not
+prevent real upstream CUDA dependency changes from triggering a rebuild,
+and project-to-library progress messages alone do not indicate a compile.
+Set ROOTS_LLAMA_RAX_RUNTIME_LIB to an empty value to return to the
+self-contained probe build. Ordinary model-host targets are unchanged.
+
+
+## RAX 2.8 — exact-shape hybrid policy qualification (host only)
+
+Ordered RAX 2.7 matched every observed Q4_K and Q5_K projection bit
+for bit (152 and 60 projections respectively) and each isolated
+decoder ablation had zero KL and zero maximum logit difference.
+The remaining formats and all-format combination failed. Do not
+substitute them by default.
+
+Run rax-live-probe <model> <gpu_layers> 16 --qualified to calibrate
+on the two existing prompts and independently qualify the combined
+allowlist on two new prompts. Admit only types with every observed
+ordered projection bit-identical, and shapes observed at least
+twice with exact outputs. Any skipped shadow projection conservatively
+disables admission. If none qualifies (expected for the recorded
+Spark Q8_0 run), report stock-only. Three paired rounds compare
+stock, stock with the identical selected windows, and ordered RAX
+with the exact shape allowlist. Demand bit-identical full decoder
+logits and native coverage in all rounds, report median decode
+TPS and a 3% speed gate. This is a bounded experiment, not a
+general quality guarantee or a persisted model policy.
+
+Count adjacent selected projections sharing the same input tensor
+within a scheduler split. The count and workspace-byte sum are
+opportunities for future shared activation preparation only; no
+reuse is implemented or claimed. All CUDA kernels, headers, scheduler
+and production host targets remain unchanged. If configured with
+ROOTS_LLAMA_RAX_RUNTIME_LIB, rebuild only the C++ probe and relink
+against the already qualified standalone archive.
+
+
+## RAP1 — analytical execution planner
+
+Stop selecting numerical policies by GPU sweeps. The latest combined
+Q4_K/Q5_K validation completed two visible rounds with 16,777,216
+bit-identical decoder logits, 736 adjacent shared-input opportunities
+per 3392 native projections per round. Free VRAM was zero, so the
+throughput observations are not useful for kernel optimization.
+
+analytic-plan.py consumes the existing 18-format geometry table and
+proves logical partial coverage and conservative accumulator widths
+for all ten listed quant formats. Q2_K/Q3_K have proposed algebraic
+schedules, not compiled or pinned-MMVQ-equivalent implementations.
+Original-sum offsets are kept separate from integer sums. RAP1
+describes packed storage, metadata, integer operations, partial-sum
+reuse, 128-byte tile alignment and compulsory weight traffic for each
+tensor. Only two previously qualified format types are marked as
+candidates; all remaining types and stacked/MoE execution stay stock.
+No hardware is queried, no kernel is run, no weights are read.
+This is a method planning report, not a production execution format.
+
+    python native/rax-reference/analytic-plan.py
+    python native/rax-reference/analytic-plan.py --shape 12 2112 2816 --share 2
+    python native/rax-reference/analytic-plan.py model.gguf --json model.rap1.json
+
+Bandwidth is a user-supplied or example assumption, not measured
+throughput. A memory traffic lower bound is not an execution time
+prediction. The --share option is an assumed reuse factor, not a
+graph-derived result. Expanded INT8 preserves code values and
+metadata, but changes memory traffic. Do not select it solely from
+the ratio if compute cost dominates. The integer proofs do not
+establish floating-point reduction equivalence or decoder quality.
+The method list describes intended lowering, not newly installed
+GPU kernels. This change adds no CUDA sources or headers.
+
+
+RAP1 also enumerates packed vs exact expanded INT8 code storage and,
+where applicable, row-local vs shared integer partial sums. Reports the
+nondominated alternatives in compulsory global bytes, integer dot4
+count, logical extraction words, extra local sum traffic and workspace.
+It will not select a fastest method solely from memory bandwidth.
+Optional --dot4-gops, --extract-gwords, --local-gbps and --launch-us
+supply a hypothetical resource profile; the minimum modeled cost
+among enumerated alternatives is reported, not measured or guaranteed
+runtime. A dot4 instruction denotes four integer multiply-accumulates,
+not one scalar FLOP. Cost omits many secondary effects. Actual
+execution requires lowering and qualification. A format candidate
+does not apply to every shape: the tensor policy keeps non-observed
+geometries and MoE on stock. This is not a cached production allowlist.
+
+
+## RAX 2.9 — shared ordered affine execution
+
+RAP1 recognized all 658 Gemma tensors, with all 18 format descriptors and
+10 quantized integer proofs passing. The completed hybrid qualification
+had 25,165,824 identical logits and zero KL across all three rounds.
+10,176 native projections contained 2,208 adjacent preparation
+opportunities. Zero reported free VRAM invalidates speed conclusions.
+
+The q8_1_shared route implements the mathematically derived Q4_K/Q5_K
+optimization. Prepare each 32-code activation group once; store four
+signed 16-bit sums, each covering four adjacent codes and the four codes
+16 lanes away. Each sum is in [-1016,1016]. The ordered dot kernel
+substitutes this integer for two per-row DP4A sum operations, leaving
+scale multiplications, minimum terms and floating reduction order
+unchanged. The actual workspace is 48 bytes/32 activations (codes,
+existing float2 metadata, four int16 sums); RAP1's compact 44-byte
+estimate uses a hypothetical half2 metadata representation. No weight
+expansion or model rewrite.
+
+submit prepares and projects. submit_prepared skips preparation for a
+shared-route plan using the same unmodified input, scratch, column count
+and stream. The caller owns freshness. Live reuse is restricted to the
+next exact scheduler node slot within a split, the same input tensor/data
+and stream, with no intervening stock work; every dispatch consumes the
+capability and every decode clears it. All other formats stay stock in
+the shared policy. Existing ordered/compat routes unchanged.
+
+The standalone runtime test checks the new partial sums independently
+from the packed codes, exact bit parity to ordered on finite inputs,
+new activation generations, expert offsets, read-only reuse and invalid
+spans. The live --shared mode calibrates the existing ordered route and
+then tests the new combined route on the held-out prompts with the same
+windowed control. It uses one round instead of another three-round
+sweep; exact decoder parity remains mandatory. Preparation launch and
+reuse counts are actual submitted operations, not projected savings.
+No production enablement. Timing under memory pressure is not valid.
+
+One necessary CUDA library rebuild adds the new operation. Reuse that
+archive in the existing live build (ROOTS_LLAMA_RAX_RUNTIME_LIB); no
+upstream llama.cpp CUDA shader or scheduler changes. Rebuild the
+standalone optimized test executable to include the new fixture.
