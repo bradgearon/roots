@@ -84,6 +84,7 @@ inline std::string describe(const Catalog& catalog){
     out<<"roots-intent-v2\n";
     for(auto& b:catalog.buffers){port(b.port);out<<"buffer "<<name(b.name)<<" "<<role(b.port.role)<<" "<<name(b.port.contract)<<" "<<b.port.bytes<<" "<<name(b.endpoint)<<" "<<(b.initialized?"ready":"empty")<<" "<<(b.writable?"write":"read")<<"\n";}
     for(auto& r:catalog.remotes){port(r.port);out<<"remote "<<name(r.name)<<" "<<name(r.port.contract)<<" "<<r.port.bytes<<" "<<name(r.endpoint)<<"\n";}
+    for(auto& r:catalog.storage){port(r.port);out<<"storage "<<name(r.name)<<" "<<name(r.port.contract)<<" "<<r.port.bytes<<" "<<name(r.endpoint)<<"\n";}
     for(auto& s:catalog.stages){validate_stage(s);out<<"stage "<<name(s.name)<<" "<<name(s.input.contract)<<" "<<name(s.weight.contract)<<" "<<name(s.output.contract)<<"\n";}
     for(auto& l:catalog.links)if(l.qualified)out<<"link "<<name(l.from)<<" "<<name(l.to)<<"\n";
     return out.str();
@@ -95,14 +96,15 @@ struct Invocation {mixed::Stats stats;std::vector<uint64_t> outputs;};
 // request, returned only after successful completion, not network export.
 inline Invocation execute(roots::memory::fabric& owner,const PreparedIntent& method,
         const std::vector<mixed::Binding>& bindings,mixed::TensorProvider* provider,
-        const std::vector<mixed::PeerSource>& peers={}){
+        const std::vector<mixed::PeerSource>& peers={},
+        const std::vector<std::shared_ptr<roots::memory::rootsmap_reader>>& readers={}){
     if(bindings.size()!=method.catalog.buffers.size())throw std::invalid_argument("intent binding catalog size");
     for(auto& b:method.catalog.buffers){
         const auto& actual=mixed::binding(bindings,b.object);
         if(actual.extent!=b.port.bytes||actual.base.hardware_id!=b.endpoint||actual.writable!=b.writable)
             throw std::invalid_argument("intent binding signature mismatch");
     }
-    auto stats=mixed::execute(owner,method.lowered.program,bindings,{},provider,peers);
+    auto stats=mixed::execute(owner,method.lowered.program,bindings,readers,provider,peers);
     return {stats,method.lowered.outputs};
 }
 }

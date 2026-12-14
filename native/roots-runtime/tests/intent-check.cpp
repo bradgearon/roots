@@ -39,6 +39,13 @@ int main()try{
     rejects([&]{runtime.prepare_intent(high,catalog,{1000,31,8});});
     rejects([&]{runtime.prepare_intent("method loop x\ncall loop x\nend\ncall loop input",catalog);});
     rejects([&]{runtime.prepare_intent("invoke modelA.group1 input hidden\npublish output",catalog);});
+    auto disk=catalog;
+    disk.storage.push_back({"diskA",0,16,w1,"nvme"});
+    disk.links.push_back({"nvme","ram",2000,0.1,true});
+    auto storage_plan=runtime.prepare_intent(high,disk);
+    check(std::holds_alternative<m::Read>(storage_plan.lowered.program[0])&&
+        std::get<m::Read>(storage_plan.lowered.program[0]).offset==16);
+    rejects([&]{runtime.prepare_intent("load unknown remote_weight",disk);});
     mem::fabric peer,local;
     peer.add_device("peer",std::make_shared<mem::ram_provider>(),1024);
     local.add_device("ram",std::make_shared<mem::ram_provider>(),1024);

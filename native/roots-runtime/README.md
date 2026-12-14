@@ -207,3 +207,11 @@ extent and access flags against the catalog before execution. Host remains
 responsible for actual content identity and initialized state. describe
 exposes a line-oriented catalog for an LLM without native pointers or leases.
 Methods expand to existing assembly, not independent native code bodies.
+
+Weight groups can also be supplied as trusted Storage catalog entries
+(RootsMap reader index and logical offset). ensure/invoke compare
+qualified local resident, peer and RootsMap costs, including preallocated
+RAM ingress + Fabric transfer. load explicitly selects a storage source.
+The same RAM ingress flag applies to both storage and remote reads; it
+does not authorize either source. execute_intent receives owner readers
+and authenticated peer sessions separately. Route search is bounded.
