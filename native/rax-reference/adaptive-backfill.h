@@ -47,6 +47,16 @@ public:
         for(std::size_t i=capacity;i>0;--i)free_.push_back(i-1);
     }
     std::size_t size()const noexcept{return owner_.size()-free_.size();}
+    std::size_t capacity()const noexcept{return owner_.size();}
+    // Caller retires every owner in the removed suffix before shrinking.
+    // Keep all retained slot identities unchanged. Rebuild only free list.
+    void resize(std::size_t capacity){
+        if(capacity>expert_slot_.size())throw std::invalid_argument("backfill resize capacity");
+        for(std::size_t s=capacity;s<owner_.size();++s)
+            if(owner_[s]!=none)throw std::logic_error("backfill live tail slot");
+        owner_.resize(capacity,none);free_.clear();free_.reserve(capacity);
+        for(std::size_t s=capacity;s>0;--s)if(owner_[s-1]==none)free_.push_back(s-1);
+    }
     std::size_t slot(std::size_t expert)const{return expert_slot_.at(expert);}
     std::size_t claim(std::size_t expert){
         if(expert_slot_.at(expert)!=none||free_.empty())throw std::logic_error("backfill slot claim");

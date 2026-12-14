@@ -32,7 +32,7 @@ static Trial trial(llama_model* model,const char* prompt,unsigned steps,const Tr
 
 static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned steps,const char* tensor){
     using namespace rax_page;
-    auto catalog=inspect_catalog(path,tensor);
+    auto catalog=inspect_catalog(path,tensor,unsigned(mp.n_gpu_layers));
     need(!catalog.ready_memo,"+ready requires the retained model API and request boundaries");
     auto source=std::make_shared<Source>(path,catalog.file_bytes);
     auto reference_mp=mp;

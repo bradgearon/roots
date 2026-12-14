@@ -214,7 +214,7 @@ class ResidentModel {
     }
 public:
     ResidentModel(const char* path,const char* selection,llama_model_params mp,unsigned capacity,unsigned threads,unsigned batch_threads):
-        catalog_(inspect_catalog(path,selection)),source_(std::make_shared<Source>(path,catalog_.file_bytes)),
+        catalog_(inspect_catalog(path,selection,unsigned(mp.n_gpu_layers))),source_(std::make_shared<Source>(path,catalog_.file_bytes)),
         threads_(threads),batch_threads_(batch_threads),requested_(catalog_.budget),
         limits_(policy::local_limits()),rule_(policy::rule_path()){
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
@@ -450,8 +450,8 @@ public:
         std::cout<<"rax_api_pool_admission=yes requested_ceiling_bytes="<<ceiling
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
-        backing_->with_pool(pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
-            MappedExecutor executor(epoch,context,spans,capacity,ready_.get());
+        backing_->with_pool(epoch.elastic?0:pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
+            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get());
             ++epochs_;
             if(!qualified_)qualify(epoch,executor);
             fn(epoch,executor);
@@ -485,6 +485,11 @@ public:
             <<" ready_retired_experts="<<(ready_?ready_->retired():0)
             <<" ready_prefetch_bytes="<<executor.ready_prefetch_bytes()
             <<" prepared_projection_plans="<<catalog_.specs.size()
+            <<" elastic_pool="<<(executor.elastic_pool()?"yes":"no")
+            <<" pool_segments="<<executor.pool_segments()
+            <<" pool_resizes="<<executor.pool_resizes()
+            <<" pool_retired_slots="<<executor.pool_retired_slots()
+            <<" pool_preserved_slots="<<executor.pool_preserved_slots()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)

@@ -46,7 +46,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
-    bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false;
+    bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false;
     unsigned reference_layers=0;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
@@ -64,9 +64,10 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
     }
     need(n>=lo,"page selection numeric bounds");return unsigned(n);
 }
-static Catalog inspect_catalog(const char* path,std::string_view text){
+static Catalog inspect_catalog(const char* path,std::string_view text,unsigned gpu_layers=0){
     Catalog out;
-    if(text.ends_with("+ready")){out.ready_memo=true;out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
+    if(text.ends_with("+elastic")){out.elastic=true;out.ready_memo=true;out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(8);}
+    else if(text.ends_with("+ready")){out.ready_memo=true;out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
     else if(text.ends_with("+adaptive")){out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(9);}
     else if(text.ends_with("+workers")){out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(8);}
     else if(text.ends_with("+async")){out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
@@ -86,7 +87,9 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
     }
     need(!out.auto_budget||out.workers,"@auto requires +workers");
     std::vector<std::string> names;
-    if(selector.starts_with("blk.")){
+    if(selector=="gpu"){
+        need(out.workers&&gpu_layers&&at!=std::string_view::npos,"gpu selector requires GPU placement and worker budget");
+    }else if(selector.starts_with("blk.")){
         constexpr std::string_view suffix=".ffn_gate_up_exps.weight";
         need(selector.ends_with(suffix)&&selector.size()>4+suffix.size(),"select exact gate/up expert tensor");
         auto layer=decimal(selector.substr(4,selector.size()-4-suffix.size()),0,255);
@@ -94,7 +97,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
-        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive|+ready]");
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive|+ready|+elastic]");
         auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
         need(first<=last&&last-first<32,"page layer range bounds (max 32)");
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
@@ -103,6 +106,30 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
     std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
         gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
     need(bool(meta),"open GGUF metadata");
+    if(selector=="gpu"){
+        // Match the pinned llama suffix placement: select all supported
+        // gate/up expert tensors within the requested GPU layer suffix.
+        // Actual CUDA graph ownership is still checked by Hook.
+        const auto arch=gguf_find_key(meta.get(),"general.architecture");
+        need(arch>=0&&gguf_get_kv_type(meta.get(),arch)==GGUF_TYPE_STRING,"GGUF architecture");
+        const std::string count_key=std::string(gguf_get_val_str(meta.get(),arch))+".block_count";
+        const auto key=gguf_find_key(meta.get(),count_key.c_str());
+        need(key>=0&&gguf_get_kv_type(meta.get(),key)==GGUF_TYPE_UINT32,"GGUF block count");
+        const auto layers=gguf_get_val_u32(meta.get(),key);
+        need(layers&&layers<=256,"GGUF layer count");
+        const auto first=layers-std::min(layers,gpu_layers);
+        for(unsigned l=first;l<layers;++l){
+            const auto name="blk."+std::to_string(l)+".ffn_gate_up_exps.weight";
+            const auto index=gguf_find_tensor(meta.get(),name.c_str());
+            if(index<0)continue;
+            const auto* ne=gguf_get_tensor_ne(meta.get(),index);
+            if(ne&&gguf_get_tensor_type(meta.get(),index)==GGML_TYPE_Q4_K&&
+                ne[0]==2816&&ne[1]==1408&&ne[2]==128&&ne[3]==1)names.push_back(name);
+        }
+        need(!names.empty()&&names.size()<=32,"GPU suffix has no supported bounded expert catalog");
+        std::cout<<"rax_gpu_suffix_selection=yes requested_gpu_layers="<<gpu_layers
+            <<" model_layers="<<layers<<" first_layer="<<first<<" selected_tensors="<<names.size()<<std::endl;
+    }
     const auto split=gguf_find_key(meta.get(),"split.count");
     need(split<0||(gguf_get_kv_type(meta.get(),split)==GGUF_TYPE_UINT16&&gguf_get_val_u16(meta.get(),split)==1),
         "paging fixture requires single GGUF");

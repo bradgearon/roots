@@ -1327,3 +1327,32 @@ and lifetime memo hits. Prefill includes checkpoint costs. Expert
 slot/group counts include only actually executed operations.
 Actual performance and CUDA/KV restore parity must be measured.
 RCT re-encoding and exact activation-result caching remain separate.
+
+
+### RAX 4.7 — GPU suffix and incremental expert pool
+
+    Start-RaxModelApi.ps1 -Model model.gguf -Selection "gpu@auto+elastic" -GpuLayers 30
+
+The gpu selector reads GGUF architecture and block count, selecting
+the supported Q4_K gate/up geometry within the requested suffix.
+Actual CUDA placement and every node's coverage still must qualify.
+For this 30-layer Gemma catalog, all 30 gate/up tensors can be
+selected when requesting 30 GPU layers. This is not a proof that
+all remaining weights/KV fit, or that changed placement matches a
+lower-offload model. Startup fails closed if the actual model or
+projection qualification fails.
+
++elastic extends +ready. A retained executor owns bounded CUDA
+segments (up to 64 expert slots each) within the shared Fabric RAM
+lease. Grow appends segments; shrink demotes only owners of removed
+suffix segments, publishes their RAM aliases, retires table upload,
+then releases those segments. All retained slot addresses and both
+device table buffers survive. Discard queued/unsubmitted hints,
+drain prior submitted promotions, preserve learned group/operation
+memo and prompt checkpoint. Shrink can round below target by at
+most one segment; allocation pressure stops growth at admitted
+capacity. The resource policy still decides all limits, and rechecks
+actual free memory. Existing modes retain whole-pool resize.
+This is not a new global Fabric allocation API: the exclusive
+trusted executor owns private CUDA segments under its RAM lease.
+No CUDA kernel changes in this step.

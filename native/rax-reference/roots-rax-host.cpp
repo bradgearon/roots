@@ -46,7 +46,7 @@ void reply(const Completion& c){
 }
 int main(int argc,char** argv)try{
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
-    need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST@auto+workers|+adaptive|+ready [--verify-completion COUNT raw|chat|formatted PROMPT]");
+    need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic [--verify-completion COUNT raw|chat|formatted PROMPT]");
     const auto layers=arg_uint(argv[2],1,256),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
@@ -102,13 +102,20 @@ int main(int argc,char** argv)try{
                     <<" target_pool_bytes="<<target<<" packed_ram_retained=yes"
                     <<" observed_plan_bytes="<<next.pool<<std::endl;
             };
-            if(!announced){
-                // Qualification may cause lazy backend allocations.
-                // Reconcile pressure before exposing the ready record.
-                if(auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),true)){
-                    resize_to(*target);return;
+            auto reconcile=[&](bool resumed){
+                // A command may shrink several times under real driver
+                // pressure. For elastic mode retain all safe segments.
+                for(;;){
+                    next=model.plan(executor.pool_bytes());
+                    const auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),resumed);
+                    if(!target){resize.settled();return true;}
+                    if(!executor.elastic_pool()){resize_to(*target);return false;}
+                    executor.resize_pool(*target);
+                    resumed=true; // monotone shrink only during this command
                 }
-                resize.settled();
+            };
+            if(!announced){
+                if(!reconcile(true))return;
                 model.status("rax_api_ready",executor,next);announced=true;
             }
             for(;;){
@@ -124,12 +131,9 @@ int main(int argc,char** argv)try{
                     !line.starts_with("chat ")&&!line.starts_with("formatted ")){
                     error("unknown_command");continue;
                 }
-                next=model.plan(executor.pool_bytes());
-                if(auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),resumed)){
-                    pending=std::move(line);resize_to(*target);
-                    return; // retire executor and free pool, not model/RAM
+                if(!reconcile(resumed)){
+                    pending=std::move(line);return; // legacy whole-pool route
                 }
-                resize.settled();
                 if(line=="status"){
                     model.status("rax_api_status",executor,next);
                     if(free_gpu()>=next.floor)executor.idle_backfill();
