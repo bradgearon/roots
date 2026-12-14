@@ -1,0 +1,46 @@
+#pragma once
+#include "tensor-assembly.h"
+namespace roots::memory::compute::tensor {
+// AOT/JIT shared symbolic lowering. Adjacent independent single-token
+// Q8 projections can become one projection when both packed weights and
+// output rows are contiguous views of the same respective allocations.
+// No copies, arithmetic conversion, pointer identities or new storage.
+// The owning loader may arrange these layouts before compilation.
+struct projection_group_result {program graph;size_t groups=0,removed=0;};
+inline projection_group_result lower_contiguous_q8_groups(const program& p){
+    (void)validate(p);
+    projection_group_result result{p};auto& out=result.graph;
+    out.code.clear();
+    for(size_t i=0;i<p.code.size();){
+        const auto first=p.code[i];
+        if(first.code!=op::matmul_quantized||reg(p,first.b).type!=dtype::q8_0||
+           reg(p,first.a).shape[0]!=1){
+            out.code.push_back(first);++i;continue;
+        }
+        auto w=reg(p,first.b),d=reg(p,first.dst);size_t end=i+1;
+        auto input=reg(p,first.a);
+        while(end<p.code.size()&&end-i<8){
+            auto next=p.code[end];
+            if(next.code!=first.code||next.matrix!=first.matrix||next.imm!=first.imm||
+               !same_view(input,reg(p,next.a)))break;
+            auto nw=reg(p,next.b),nd=reg(p,next.dst);
+            if(nw.type!=w.type||nw.shape[1]!=w.shape[1]||nd.shape[0]!=1||
+               nw.address.object!=w.address.object||nd.address.object!=d.address.object||
+               nw.address.offset!=w.address.offset+w.address.bytes||
+               nd.address.offset!=d.address.offset+d.address.bytes||
+               overlaps(nd.address,input.address)||overlaps(nd.address,w.address)||
+               overlaps(d.address,nw.address)||
+               nw.elements()>max_work-w.elements())break;
+            w.address.bytes+=nw.address.bytes;w.shape[0]+=nw.shape[0];
+            d.address.bytes+=nd.address.bytes;d.shape[1]+=nd.shape[1];++end;
+        }
+        if(end-i<2||out.registers.size()+2>out.register_budget||
+           out.registers.size()+2>=none){out.code.push_back(first);++i;continue;}
+        auto wi=uint16_t(out.registers.size());out.registers.push_back(w);
+        auto di=uint16_t(out.registers.size());out.registers.push_back(d);
+        auto merged=first;merged.b=wi;merged.dst=di;out.code.push_back(merged);
+        ++result.groups;result.removed+=end-i-1;i=end;
+    }
+    (void)validate(out);return result;
+}
+}
