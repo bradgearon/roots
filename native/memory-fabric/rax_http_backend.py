@@ -133,7 +133,8 @@ class RaxDecoder:
                       "ram_ready_bytes", "ready_group_entries", "ready_group_lookups",
                       "ready_group_hits", "ready_retired_experts", "ready_prefetch_bytes",
                       "prepared_projection_plans", "prompt_memo_bytes", "prompt_memo_cap_bytes",
-                      "prompt_memo_hits", "prompt_memo_reused_tokens"):
+                      "prompt_memo_hits", "prompt_memo_reused_tokens", "ram_logical_bytes",
+                      "rcp_compressed_experts", "pool_segments", "pool_resizes", "pool_retired_slots", "pool_preserved_slots"):
                 if k in record:
                     values[k] = int(record[k])
             if (record.get("version") != "1" or
@@ -141,9 +142,10 @@ class RaxDecoder:
                 any(v < 0 for v in values.values()) or
                 not values["exact_startup_logits"] or
                 values["trial_source_bytes"] != 0 or
-                values["source_read_bytes"] != values["ram_packed_bytes"] or
+                values["source_read_bytes"] != values.get("ram_logical_bytes", values["ram_packed_bytes"]) or
+                values["ram_packed_bytes"] > values.get("ram_logical_bytes", values["ram_packed_bytes"]) or
                 values["populated_bytes"] > values["pool_bytes"] or
-                values["pool_bytes"] > values["ram_packed_bytes"] or
+                values["pool_bytes"] > values.get("ram_logical_bytes", values["ram_packed_bytes"]) or
                 values["gpu_slots"] > values["selected_slots"] or
                 not 0 < values["vocab"] < 1000000 or
                 not 0 < values["context_capacity"] <= 131072 or
@@ -228,6 +230,11 @@ class RaxDecoder:
                 ready["ready_group_hit_rate"] = (ready["ready_group_hits"] / ready["ready_group_lookups"]
                                                 if ready["ready_group_lookups"] else 0.0)
                 cache.update(ready)
+            if "rcp_promotion_source_bytes" in data or "rcp_materialized_slots" in data:
+                rcp = {k: int(data[k]) for k in ("rcp_promotion_source_bytes", "rcp_materialized_slots")}
+                if any(v < 0 for v in rcp.values()):
+                    raise ValueError("invalid RCP accounting")
+                cache.update(rcp)
             memo_fields = ("prefill_tokens_reused", "prefill_tokens_executed", "prompt_memo_bytes")
             if any(k in data for k in memo_fields):
                 memo = {k: int(data[k]) for k in memo_fields}

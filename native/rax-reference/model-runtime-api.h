@@ -25,6 +25,7 @@ struct Completion {
     bool prompt_memo_enabled=false;
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
+    std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -353,6 +354,7 @@ private:
         const auto uploads=executor.upload_bytes(),evictions=executor.evictions();
         const auto group_lookups=ready_?ready_->lookups():0,group_hits=ready_?ready_->hits():0;
         const auto prefetched=executor.ready_prefetch_bytes();
+        const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
         executor.begin_request();
         auto out=generate(epoch,executor,input,n,observe,true);
         const auto boundary=Clock::now();
@@ -365,6 +367,8 @@ private:
         out.expert_evictions=executor.evictions()-evictions;
         out.expert_pool_bytes=executor.pool_bytes();
         out.expert_populated_bytes=executor.populated_bytes();
+        out.rcp_promotion_bytes=executor.rcp_promotion_bytes()-rcp_bytes;
+        out.rcp_materialized_slots=executor.rcp_materialized_slots()-rcp_slots;
         if(ready_){
             out.ready_telemetry=true;
             out.ready_group_lookups=ready_->lookups()-group_lookups;
@@ -470,7 +474,10 @@ public:
         std::cout<<prefix<<" version=1 status="<<(free>=next.floor?"ready":"pressure")
             <<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()
-            <<" ram_packed_bytes="<<catalog_.weight_bytes<<" source_read_bytes="<<backing_->source_bytes()
+            <<" ram_packed_bytes="<<backing_->stored_bytes()<<" ram_logical_bytes="<<catalog_.weight_bytes
+            <<" rcp_compressed_experts="<<backing_->compressed_experts()
+            <<" ram_encoding="<<(catalog_.compact?"RCP1_mixed":"raw_Q4_K")
+            <<" source_read_bytes="<<backing_->source_bytes()
             <<" trial_source_bytes=0 gpu_free_bytes="<<free<<" floor_bytes="<<next.floor
             <<" effective_cap_bytes="<<next.cap<<" requests="<<completed_<<" pool_epochs="<<epochs_
             <<" selected_slots="<<executor.selected_slots()<<" gpu_slots="<<executor.gpu_slots()
@@ -478,7 +485,7 @@ public:
             <<" adaptive_backfill="<<(executor.adaptive_backfill()?"yes":"no")
             <<" rebalance_batches="<<executor.rebalance_batches()
             <<" ready_group_memo="<<(ready_?"yes":"no")
-            <<" ram_ready_bytes="<<catalog_.weight_bytes
+            <<" ram_ready_bytes="<<backing_->stored_bytes()
             <<" ready_group_entries="<<(ready_?ready_->group_count():0)
             <<" ready_group_lookups="<<(ready_?ready_->lookups():0)
             <<" ready_group_hits="<<(ready_?ready_->hits():0)

@@ -1,4 +1,5 @@
 #include "rax-runtime.h"
+#include "ready-rcp-reader.h"
 #include "rax-packed.cuh"
 #include <cmath>
 #include <limits>
@@ -587,5 +588,79 @@ cudaError_t submit_routed_indirect(const RoutedPlan& p,
         void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     return submit_routed_impl<true>(p,table,table_bytes,x,input_bytes,ids,id_bytes,
         y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream);
+}
+namespace {
+__device__ bool ready_region(ExpertRegion r,std::size_t bytes){
+    return r.address&&!(r.address%4)&&r.length&&!(r.length%4)&&r.length<=bytes&&
+        r.length<=~std::uint64_t(0)-r.address;
+}
+__global__ void expand_one_ready(ExpertRegion r,std::uint32_t* out,unsigned words,std::uint32_t* error){
+    const auto* src=reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(r.address));
+    for(unsigned j=blockIdx.x*blockDim.x+threadIdx.x;j<words;j+=blockDim.x*gridDim.x){
+        std::uint32_t v=0;
+        if(!rcp_ready::read_word(src,r.length/4,words,j,v))atomicOr(error,1u);
+        out[j]=v;
+    }
+}
+__global__ void expand_selected_ready(const ExpertRegion* table,ExpertRegion* materialized,
+        const std::int32_t* ids,std::uint32_t* staged,unsigned words,unsigned experts,std::uint32_t* error){
+    const unsigned slot=blockIdx.y;
+    const int id=ids[slot];
+    if(id<0||unsigned(id)>=experts)return; // stock routed kernel audits invalid IDs
+    for(unsigned s=0;s<slot;++s)if(ids[s]==id)return; // one writer per original ID
+    const auto r=table[id];const auto bytes=std::uint64_t(words)*4;
+    const bool valid=ready_region(r,bytes);
+    auto* out=staged+std::size_t(slot)*words;
+    if(!blockIdx.x&&!threadIdx.x){
+        if(!valid){materialized[id]={};atomicOr(error,1u);}
+        else if(r.length==bytes)materialized[id]=r;
+        else materialized[id]={std::uint64_t(reinterpret_cast<std::uintptr_t>(out)),bytes};
+    }
+    if(!valid||r.length==bytes)return;
+    const auto* src=reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(r.address));
+    for(unsigned j=blockIdx.x*blockDim.x+threadIdx.x;j<words;j+=blockDim.x*gridDim.x){
+        std::uint32_t v=0;
+        if(!rcp_ready::read_word(src,r.length/4,words,j,v))atomicOr(error,1u);
+        out[j]=v;
+    }
+}
+}
+cudaError_t expand_ready_rcp1(ExpertRegion source,void* output,std::size_t logical_bytes,
+        std::uint32_t* error,cudaStream_t stream) noexcept{
+    if(!source.address||source.address%4||!source.length||source.length%4||
+       !logical_bytes||logical_bytes%4||logical_bytes/4>0xffffffffu||source.length>logical_bytes||
+       source.length>UINT64_MAX-source.address||!span_ok(output,logical_bytes,4)||!span_ok(error,4,4)||
+       overlaps(output,logical_bytes,reinterpret_cast<const void*>(std::uintptr_t(source.address)),std::size_t(source.length))||
+       overlaps(output,logical_bytes,error,4))return cudaErrorInvalidValue;
+    expand_one_ready<<<128,256,0,stream>>>(source,static_cast<std::uint32_t*>(output),unsigned(logical_bytes/4),error);
+    return cudaPeekAtLastError();
+}
+cudaError_t submit_routed_indirect_compact(const RoutedPlan& p,const ExpertRegion* table,std::size_t table_bytes,
+        const float* x,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
+        float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
+        void* scratch,std::size_t scratch_bytes,ExpertRegion* materialized,std::size_t materialized_table_bytes,
+        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream) noexcept{
+    RoutedPlan canonical;const auto& m=p.matrix;
+    if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||!(p==canonical)||
+       p.slots>1024||m.expert_bytes%4||m.expert_bytes/4>0xffffffffu||
+       m.expert_bytes>SIZE_MAX/p.slots||table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion)||
+       materialized_table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion)||staged_bytes<m.expert_bytes*p.slots||
+       input_bytes<p.input_bytes||id_bytes<p.id_bytes||output_bytes<p.output_bytes||
+       status_bytes<p.status_bytes||scratch_bytes<p.workspace_bytes)return cudaErrorInvalidValue;
+    struct Span{const void* ptr;std::size_t bytes,align;};
+    const Span spans[]={{table,std::size_t(m.experts)*sizeof(ExpertRegion),8},{x,p.input_bytes,4},{ids,p.id_bytes,4},
+        {y,p.output_bytes,4},{status,p.status_bytes,4},{scratch,p.workspace_bytes,8},
+        {materialized,std::size_t(m.experts)*sizeof(ExpertRegion),8},{staged,m.expert_bytes*p.slots,4},{error,4,4}};
+    for(unsigned i=0;i<9;++i){
+        if(!span_ok(spans[i].ptr,spans[i].bytes,spans[i].align))return cudaErrorInvalidValue;
+        for(unsigned j=0;j<i;++j)if(i>=3&&overlaps(spans[i].ptr,spans[i].bytes,spans[j].ptr,spans[j].bytes))
+            return cudaErrorInvalidValue;
+    }
+    auto err=cudaMemsetAsync(error,0,4,stream);if(err!=cudaSuccess)return err;
+    expand_selected_ready<<<dim3(32,p.slots),256,0,stream>>>(table,materialized,ids,static_cast<std::uint32_t*>(staged),
+        unsigned(m.expert_bytes/4),m.experts,error);
+    err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+    return submit_routed_indirect(p,materialized,materialized_table_bytes,x,input_bytes,ids,id_bytes,y,output_bytes,
+        status,status_bytes,scratch,scratch_bytes,stream);
 }
 } // namespace roots::rax2::runtime

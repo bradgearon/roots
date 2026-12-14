@@ -30,6 +30,11 @@ class MappedExecutor final:public Executor {
     cudaStream_t lane_=nullptr;
     std::uint64_t lane_bytes_=0,backfill_batches_=0;
     std::uint32_t* host_audit_=nullptr,*audit_=nullptr;
+    std::uint32_t* promotion_error_=nullptr,*host_promotion_error_=nullptr;
+    rt::ExpertRegion* materialized_table_=nullptr;
+    void* materialized_weights_=nullptr;
+    std::size_t compact_entries_=0;
+    std::uint64_t rcp_promotion_bytes_=0,rcp_materialized_slots_=0,ram_stored_bytes_=0;
     void* scratch_=nullptr;
     std::uint8_t* pool_=nullptr;
     struct Segment{std::uint8_t* base;std::size_t first,count;};
@@ -74,7 +79,7 @@ class MappedExecutor final:public Executor {
     std::uint64_t promotion_batches_=0,promotion_bytes_=0,distinct_host_uses_=0;
     std::uint64_t published_batches_=0,tokens_pending_at_entry_=0,pending_at_finish_=0;
     double audit_ms_=0,promotion_ms_=0,submit_ms_=0,promotion_event_ms_=0,final_drain_ms_=0;
-    static constexpr std::size_t experts=128,slots=8,packet_words=2*slots;
+    static constexpr std::size_t experts=128,slots=8,packet_words=2*slots+1;
     void retire()noexcept{
         // The borrowed compute stream is owned by the llama context
         // and may already be destroyed during exception unwinding.
@@ -97,6 +102,10 @@ class MappedExecutor final:public Executor {
         if(transfer_)(void)cudaStreamDestroy(transfer_);
         if(scratch_)(void)cudaFree(scratch_);
         if(audit_)(void)cudaFree(audit_);
+        if(promotion_error_)(void)cudaFree(promotion_error_);
+        if(host_promotion_error_)(void)cudaFreeHost(host_promotion_error_);
+        if(materialized_table_)(void)cudaFree(materialized_table_);
+        if(materialized_weights_)(void)cudaFree(materialized_weights_);
         for(auto* table:tables_)if(table)(void)cudaFree(table);
         if(host_audit_)(void)cudaFreeHost(host_audit_);
         if(host_table_)(void)cudaFreeHost(host_table_);
@@ -123,6 +132,7 @@ class MappedExecutor final:public Executor {
             if(status==cudaErrorNotReady)return false;
             ck(status);
         }
+        if(promotion_error_)need(*host_promotion_error_==0,"compressed promotion failed validation");
         float duration=0;ck(cudaEventElapsedTime(&duration,copy_begin_,copy_ready_));
         promotion_event_ms_+=duration;
         need(active_table_!=pending_table_,"mapped inactive table identity");
@@ -147,6 +157,7 @@ class MappedExecutor final:public Executor {
         pending_.swap(queued_);
         pending_table_=1-active_table_;
         if(catalog_.workers)++backfill_batches_;
+        if(promotion_error_)ck(cudaMemsetAsync(promotion_error_,0,4,transfer_));
         ck(cudaEventRecord(copy_begin_,transfer_));
         if(lane_)ck(cudaStreamWaitEvent(lane_,copy_begin_,0));
         std::size_t ordinal=0;
@@ -156,7 +167,11 @@ class MappedExecutor final:public Executor {
             need(slot<capacity_,"mapped slot extent");
             auto* dst=slot_address(slot);
             auto stream=lane_&&(ordinal++%2)?lane_:transfer_;
-            ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,stream));
+            if(ram_table_[index].length<one_){
+                need(promotion_error_!=nullptr,"compressed promotion state");
+                ck(rt::expand_ready_rcp1(ram_table_[index],dst,one_,promotion_error_,stream));
+                rcp_promotion_bytes_+=ram_table_[index].length;
+            }else ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,stream));
             if(stream==lane_)lane_bytes_+=one_;
             host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
             ++used_;promotion_bytes_+=one_;
@@ -164,6 +179,7 @@ class MappedExecutor final:public Executor {
         if(lane_){ck(cudaEventRecord(lane_ready_,lane_));ck(cudaStreamWaitEvent(transfer_,lane_ready_,0));}
         ck(cudaMemcpyAsync(tables_[pending_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
         table_upload_bytes_+=table_bytes_;
+        if(promotion_error_)ck(cudaMemcpyAsync(host_promotion_error_,promotion_error_,4,cudaMemcpyDeviceToHost,transfer_));
         ck(cudaEventRecord(copy_ready_,transfer_));++promotion_batches_;
         // The legacy mapped route is the matched synchronous control.
         if(!catalog_.async_promotions)(void)publish_pending(true);
@@ -223,15 +239,23 @@ public:
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_));
             for(std::size_t i=0;i<entries_;++i){
                 const auto& r=spans[i];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
-                need(ram&&ram->context()==&context&&r.length==one_,"mapped RAM binding");
+                need(ram&&ram->context()==&context&&r.length&&r.length%4==0&&r.length<=one_&&
+                    (catalog_.compact||r.length==one_),"mapped RAM binding");
                 auto* host=ram->mapped_write(r.offset,r.length);CUdeviceptr alias=0;
                 // cuMemAllocHost allocations are directly accessible in
                 // UVA contexts. Query the actual device alias instead of
                 // assuming a CPU pointer is a valid device address.
                 mem::native_cuda_check(cuMemHostGetDevicePointer(&alias,ram->mapped_write(0,1),0),"map pinned expert device alias");
                 need(alias&&r.offset<=UINT64_MAX-alias,"mapped host offset");alias+=r.offset;
-                need(alias%4==0&&one_<=UINT64_MAX-alias,"mapped host address extent");
-                hosts_[i]=host;ram_table_[i]={std::uint64_t(alias),one_};host_table_[i]=ram_table_[i];
+                need(alias%4==0&&r.length<=UINT64_MAX-alias,"mapped host address extent");
+                hosts_[i]=host;ram_table_[i]={std::uint64_t(alias),r.length};host_table_[i]=ram_table_[i];
+                ram_stored_bytes_+=r.length;compact_entries_+=r.length<one_;
+            }
+            if(compact_entries_){
+                ck(cudaMalloc(reinterpret_cast<void**>(&promotion_error_),4));
+                ck(cudaMallocHost(reinterpret_cast<void**>(&host_promotion_error_),4));
+                ck(cudaMalloc(reinterpret_cast<void**>(&materialized_table_),experts*sizeof(rt::ExpertRegion)));
+                ck(cudaMalloc(&materialized_weights_,slots*one_));
             }
             publish_initial(); // every entry has a valid immutable RAM fallback
             if(catalog_.elastic){grow_segments(mem::host_size(pool_bytes)/one_);if(ready_)refill_order_=ready_->refill_order(capacity_);}
@@ -242,7 +266,8 @@ public:
             <<" table_buffers=2 async_promotions="<<(catalog_.async_promotions?"yes":"no")
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
             <<" ready_group_memo="<<(ready_?"yes":"no")<<" ready_refill_candidates="<<refill_order_.size()
-            <<" elastic_pool="<<(catalog_.elastic?"yes":"no")<<" pool_segments="<<segments_.size()<<std::endl;
+            <<" elastic_pool="<<(catalog_.elastic?"yes":"no")<<" pool_segments="<<segments_.size()
+            <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_<<std::endl;
     }
     ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
@@ -272,10 +297,18 @@ public:
         // ordered stream. They never travel through the CPU here.
         auto* packet=audit_+i*packet_words;
         ck(cudaMemcpyAsync(packet+slots,t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
+        if(compact_entries_){
+            ck(rt::submit_routed_indirect_compact(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
+                static_cast<const float*>(t->src[1]->data),p.input_bytes,
+                static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
+                packet,p.status_bytes,scratch_,moe_workspace_cap,materialized_table_,experts*sizeof(rt::ExpertRegion),
+                materialized_weights_,slots*one_,packet+2*slots,stream));
+        }else{
         ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
             static_cast<const float*>(t->src[1]->data),p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
             packet,p.status_bytes,scratch_,moe_workspace_cap,stream));
+        }
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
         // Deliberately no host synchronization, table update or
@@ -293,6 +326,7 @@ public:
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
         for(std::size_t i=0;i<catalog_.specs.size();++i){
             const auto* packet=host_audit_+i*packet_words;
+            if(compact_entries_)need(packet[2*slots]==0,"compressed routed materialization error");
             for(std::size_t j=0;j<slots;++j){
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
                 const auto index=i*experts+packet[slots+j];
@@ -300,7 +334,7 @@ public:
                 if(request_active_&&catalog_.adaptive_backfill&&!ready_)++request_demand_[index];
                 if(resident_[index])++gpu_slots_;
                 else{
-                    ++host_slots_;
+                    ++host_slots_;rcp_materialized_slots_+=ram_table_[index].length<one_;
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
@@ -457,6 +491,8 @@ public:
     std::uint64_t selected_slots()const noexcept{return stats.slots;}
     std::uint64_t gpu_slots()const noexcept{return gpu_slots_;}
     std::uint64_t upload_bytes()const noexcept{return promotion_bytes_;}
+    std::uint64_t rcp_promotion_bytes()const noexcept{return rcp_promotion_bytes_;}
+    std::uint64_t rcp_materialized_slots()const noexcept{return rcp_materialized_slots_;}
     std::uint64_t evictions()const noexcept{return evictions_;}
     std::uint64_t rebalance_batches()const noexcept{return rebalance_batches_;}
     bool adaptive_backfill()const noexcept{return catalog_.adaptive_backfill;}
@@ -498,6 +534,8 @@ public:
             <<" original_omitted_bytes="<<catalog_.weight_bytes
             <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-capacity_*one_
             <<" uploaded_weight_bytes="<<promotion_bytes_<<" promotion_batches="<<promotion_batches_
+            <<" rcp_promotion_source_bytes="<<rcp_promotion_bytes_<<" rcp_materialized_slots="<<rcp_materialized_slots_
+            <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_
             <<" metadata_upload_bytes="<<table_upload_bytes_<<" id_read_bytes="<<stats.id_read_bytes
             <<" status_read_bytes="<<stats.status_read_bytes<<" audit_reads="<<token_count_
             <<" adapter_projection_host_waits=0 token_boundary_audit_ms="<<audit_ms_

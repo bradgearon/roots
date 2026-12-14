@@ -1356,3 +1356,31 @@ actual free memory. Existing modes retain whole-pool resize.
 This is not a new global Fabric allocation API: the exclusive
 trusted executor owns private CUDA segments under its RAM lease.
 No CUDA kernel changes in this step.
+
+
+### RAX 4.8 — lossless compact RAM-ready backing
+
++compact extends +elastic. Use the existing RCP1 transfer assembly
+with optional reversible Q4_K word-plane layout. Encode one layer at
+a time with four source/codec workers, keep only an actually smaller
+encoded expert or its exact raw fallback in pinned RAM. Verify every
+encoded expert by full CPU roundtrip before publication. No lossy
+RVQ/DICT conversion and no second full expanded catalog. The
+independent stock projection oracle reconstructs at most one original
+tensor in its scratch when needed. Original source reads and stored
+RAM bytes are distinct measurements.
+
+The CUDA adapter directly reads the mapped RCP1 representation into
+a bounded eight-expert materialization buffer for actual selected
+compressed misses, then calls the existing qualified raw arithmetic.
+Duplicate IDs share the first selected staging range. Promotion
+expands directly into the destination GPU slot; both copy queues
+retire and an error flag is checked before table publication.
+GPU-resident weights and raw RAM entries continue to use original
+Q4_K. When there are no compressed entries, the normal indirect
+projection is unchanged. This is staged lossless compressed-RAM
+execution, NOT fused arithmetic on RVQ/DICT codes. It may produce
+little or no compression on high-entropy quantized weights; startup
+reports compressed expert count and actual savings. No physical
+traffic or performance claim. Rebuild roots-rax-runtime once for the
+new CUDA materialization functions.
