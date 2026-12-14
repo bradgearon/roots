@@ -671,3 +671,39 @@ The normal fabric-video PIPE_NAME mode continues to use published
 Fabric memory and the heuristic scanner. The owned CUDA fixture is
 not a scan of existing third-party allocations. No raw address or
 process selection is accepted by the fixture.
+
+
+### Preview existing visible video (no application launch or injection)
+
+    cmake --build build/memory-fabric --config Release --target fabric-video desktop-motion-check
+    .\build\memory-fabric\Release\fabric-video.exe --desktop
+
+The explicit desktop mode uses D3D11/DXGI Desktop Duplication on an
+already attached display output. It does not start the Fabric owner or
+create synthetic CUDA video. A GPU texture is copied to a CPU-readable
+staging texture; reported BGRA format, dimensions and row pitch are
+honored. The window displays actual visible pixels. It does not
+identify or read private application GPU allocations.
+
+Keep a video playing and press R to sample sustained motion again.
+The motion detector samples 128x128 cells and groups adjacent cells
+that change repeatedly; candidates are ranked by observed activity.
+Left/Right cycles through the resulting crops (wraparound); Space
+pauses, Q/Escape closes. If no sustained-motion regions are detected,
+the whole output is offered as a fallback. Movement of other UI can
+also be detected; candidates are not proof of video content.
+
+--output N selects the zero-based attached display index, enumerated
+across DXGI adapters (not the CUDA ordinal or GPU telemetry index).
+Move the tuner to another monitor when possible, or out of the source
+region. The tuner's own rectangle is excluded from motion scoring
+and masked in the preview to avoid feedback. Protected pixels remain
+masked by DXGI. No video is saved or sent over the network; capture
+stops when the window closes. Rotated outputs are not supported in
+this initial implementation. R reconnects after display changes.
+
+    ctest --test-dir build/memory-fabric -C Release -R desktop-motion-contract -V
+
+The portable contract checks sustained motion, distinct connected
+regions, masking and rejection of static regions. Native DXGI
+capture and GUI operation require Windows hardware qualification.

@@ -87,7 +87,7 @@ struct app{
         namespace dp=roots::memory::desktop_preview;
         std::unique_ptr<dp::source> source;
         std::vector<roots::memory::desktop_motion::channel> regions;
-        size_t index=0;bool rescan=true;
+        size_t index=0;bool rescan=true,needs_paint=true;
         auto retry=std::chrono::steady_clock::now();
         while(!stop){
             try{
@@ -99,7 +99,7 @@ struct app{
                     show({},"DESKTOP | Sampling visible motion; keep the video playing...");
                     source.reset();regions.clear();
                     source=std::make_unique<dp::source>(output);
-                    regions=source->discover(hwnd,stop);index=0;rescan=false;
+                    regions=source->discover(hwnd,stop);index=0;rescan=false;needs_paint=true;
                     if(regions.empty()&&!stop){rescan=true;retry=std::chrono::steady_clock::now()+1s;}
                 }
                 bool tuned=false;
@@ -111,6 +111,7 @@ struct app{
                     auto w=source->frame().w,h=source->frame().h;
                     const bool fresh=source->capture(50);
                     if(w!=source->frame().w||h!=source->frame().h){rescan=true;continue;}
+                    if(!fresh&&!tuned&&!needs_paint){std::this_thread::sleep_for(30ms);continue;}
                     const auto& r=regions[index];
                     auto im=source->crop(r.area,hwnd);
                     std::ostringstream text;
@@ -119,7 +120,7 @@ struct app{
                         <<" BGRA | "<<(r.hits?"motion candidate":"whole output fallback");
                     if(source->masked())text<<" | protected pixels masked";
                     show(std::move(im),text.str());
-                    (void)fresh;(void)tuned;
+                    needs_paint=false;
                 }
             }catch(const std::exception& e){
                 source.reset();regions.clear();rescan=true;

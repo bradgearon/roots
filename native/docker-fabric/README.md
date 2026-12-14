@@ -1112,3 +1112,15 @@ clients rejected and client-side owner SID verification. Bounded
 overlapped reads/writes and an acknowledgment before disconnect protect
 the serial owner from incomplete replies. This is not a cross-tenant
 security boundary. As on Linux, watch is opt-in.
+
+
+### Preview existing visible desktop motion on Windows
+
+    fabric-video.exe --desktop [--output N]
+
+This explicit mode uses DXGI Desktop Duplication and a D3D11 staging
+texture, with automatic motion-region discovery and Left/Right tuning.
+It uses actual visible frames, not the synthetic CUDA fixture or
+arbitrary application VRAM. No owner or pipe is needed. Press R to
+rescan while video plays; move the tuner away from the video to avoid
+the self-exclusion mask. Protected content stays masked.

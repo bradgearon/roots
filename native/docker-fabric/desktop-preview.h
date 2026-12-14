@@ -107,11 +107,12 @@ public:
         for(unsigned i=0;i<12&&!stop&&!current_.w;++i)capture(100);
         if(stop||!current_.w)return {};
         auto previous=current_.pixels;
-        motion::detector detector(current_.w,current_.h);
+        const auto width=current_.w,height=current_.h;
+        motion::detector detector(width,height);
         for(unsigned i=0;i<8&&!stop;++i){
             std::this_thread::sleep_for(std::chrono::milliseconds(65));
             if(!capture(50))continue;
-            if(previous.size()!=current_.pixels.size())throw std::runtime_error("output resized; rescan");
+            if(width!=current_.w||height!=current_.h||previous.size()!=current_.pixels.size())throw std::runtime_error("output resized; rescan");
             detector.compare(previous,current_.pixels,exclusion(preview));
             previous=current_.pixels;
         }
