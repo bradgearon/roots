@@ -155,7 +155,7 @@ def main():
                 result=subprocess.run([sys.executable,str(ROOT/"tests/qwen-native-session.py"),
                     "--build",str(BUILD/"Release"),"--model",str(talker),"--codec",str(codec),
                     "--voice",str(voice_embedding),"--work",str(session),"--frames","16",
-                    "--text","Hello.","--repeat","2","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-elusiaa.wav"))],
+                    "--text","Hello.","--repeat","2","--native-predictor","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-elusiaa.wav"))],
                     cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
             for diagnostic in session.glob("*.log"):
                 shutil.copyfile(diagnostic,log.with_suffix(".tts-"+diagnostic.name))
@@ -174,7 +174,9 @@ def main():
             for line in tts_log.read_text(encoding="utf-8",errors="replace").splitlines():
                 if re.fullmatch(r"qwen_tts_startup_stage=(acoustic|tokenizer|conditioning_weights|codec_plans|codec_graph|dac_graph|warm_utterance)",line):
                     print(line,flush=True)
-                if re.fullmatch(r"qwen_tts_plan_(started|ready)=(codec-plan|dac-plan)",line) or re.fullmatch(r"qwen_tts_plan_failed=(codec-plan|dac-plan) exit=-?\d+",line):
+                if line=="qwen_native_predictor_validated=yes greedy_and_topk=yes":
+                    print(line,flush=True)
+                if re.fullmatch(r"qwen_tts_plan_(started|ready|cache_hit)=(codec-plan|dac-plan)",line) or re.fullmatch(r"qwen_tts_plan_failed=(codec-plan|dac-plan) exit=-?\d+",line):
                     print(line,flush=True)
                 if re.fullmatch(r"qwen_tts_error_type=(ValueError|KeyError|IndexError|RuntimeError|MemoryError|CalledProcessError|OSError|FileNotFoundError|TypeError|OverflowError|BrokenPipeError|NameError|ImportError|AttributeError|AssertionError)",line):
                     print(line,flush=True)
