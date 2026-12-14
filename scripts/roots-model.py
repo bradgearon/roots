@@ -669,7 +669,63 @@ def requalify(a):
     print("roots_model_plan="+json.dumps(dict(path=str(plan),reused=False,format="rct")),flush=True)
     return 0
 
+def run_resident(a):
+    # Use exactly the retained server transport and native ResidentModel.
+    # Do not translate an RCT archive plan into a raw GGUF silently.
+    sys.path.insert(0,str(ROOT/"native/memory-fabric"))
+    from rax_http_backend import RaxDecoder
+    require(a.rax in ("plan","all"),"resident RAX uses the server's native execution policy")
+    require(not a.map and not a.verify_source and not a.full_audit,"resident host owns its own ingress and qualification")
+    require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
+    a.gguf=a.model.resolve(strict=True)
+    require(a.gguf.is_file() and a.gguf.suffix.lower()==".gguf","resident RAX requires a single GGUF")
+    require(a.selection is None or isinstance(a.selection,str),"resident selection")
+    a.selection=a.selection or "gpu@auto+elastic+workers"
+    a.gpu_layers=a.gpu_layers or 30
+    a.context=a.context or 512
+    a.threads=a.threads or 20
+    a.threads_batch=a.threads_batch or 24
+    a.exe=(a.host or ROOT/"build/rct/Release/roots-rax-host.exe").resolve(strict=True)
+    tokens=a.tokens or 128
+    require(1<=tokens<=1024 and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
+        1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
+    print("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api",flush=True)
+    start=time.monotonic()
+    decoder=RaxDecoder(a)
+    try:
+        print("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=(time.monotonic()-start)*1000)),flush=True)
+        def complete(prompt):
+            result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0))
+            print(result["content"],flush=True)
+            print("roots_resident_generation="+json.dumps(dict(result["telemetry"],
+                tokens_predicted=result["tokens_predicted"],tokens_evaluated=result["tokens_evaluated"])),flush=True)
+            return result
+        if a.interactive:
+            for line in iter(lambda: input("> "),None):
+                if line=="/quit":break
+                if line:complete(line)
+        else:
+            prompt=a.prompt or PROMPT
+            samples=[]
+            for _ in range(a.benchmark or 1):
+                result=complete(prompt)
+                samples.append(result["telemetry"]["tokens_per_second"])
+            if a.benchmark:
+                import statistics
+                print("roots_resident_benchmark="+json.dumps(dict(samples=len(samples),
+                    decode_tps_median=statistics.median(samples),decode_tps_min=min(samples),decode_tps_max=max(samples),
+                    same_retained_model=True)),flush=True)
+        return 0
+    except EOFError:
+        return 0
+    finally:
+        decoder.close()
+
 def replay(a):
+    if a.model is not None:return run_resident(a)
+    require(a.selection is None and a.host is None and a.gpu_layers is None and a.context is None and
+        a.threads is None and a.threads_batch is None and a.prompt_mode=="chat",
+        "resident worker selections apply to raw GGUF --model; RCT plans use their own qualified dense scheduler")
     p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
     prompt=a.prompt or c["prompt"];tokens=a.tokens or c["tokens"]
     require(1<=tokens<=1024,"token limit")
@@ -806,7 +862,16 @@ def main():
     b.add_argument("--rax",choices=("off","auto","all","q6"),default="auto")
     b.add_argument("--qualification",choices=("quick","full"),default="quick")
     b.add_argument("--storage",choices=("auto","array","mapped"),default="auto")
-    r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
+    r=sub.add_parser("run")
+    model_input=r.add_mutually_exclusive_group(required=True)
+    model_input.add_argument("--plan",type=Path,help="Qualified RCT/GGUF plan")
+    model_input.add_argument("--model",type=Path,help="Raw GGUF through the same resident RAX host as the server")
+    r.add_argument("--prompt");r.add_argument("--tokens",type=int)
+    r.add_argument("--selection",help="Resident host selection, default gpu@auto+elastic+workers")
+    r.add_argument("--host",type=Path,help="Resident RAX host executable")
+    r.add_argument("--gpu-layers",type=int);r.add_argument("--context",type=int)
+    r.add_argument("--threads",type=int);r.add_argument("--threads-batch",type=int)
+    r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="chat")
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
