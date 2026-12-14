@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <chrono>
+#include <numeric>
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
@@ -170,11 +171,85 @@ int main(int argc,char** argv){
                  <<" warm_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-warm_start).count()<<"\n";
         std::cout.write("RQT1",4).flush();
         std::vector<float> value(d),h(d),scores(vocab);
+        // Optional native predictor controller: keep projected embedding
+        // tables in this process, execute a complete acoustic frame per IPC.
+        // Sampling uses a deterministic score-descending top-k ordering.
+        std::vector<float> predictor_tables;
+        auto pick=[&](double uniform,double temp){
+            require(std::isfinite(uniform)&&uniform>=0&&uniform<1&&std::isfinite(temp)&&temp>=0&&temp<=10,"predictor sampling input");
+            std::vector<uint32_t> ids(vocab);std::iota(ids.begin(),ids.end(),0u);
+            for(float x:scores)require(std::isfinite(x),"nonfinite predictor scores");
+            const auto count=std::min<size_t>(50,ids.size());
+            auto order=[&](uint32_t a,uint32_t b){return scores[a]>scores[b]||(scores[a]==scores[b]&&a<b);};
+            std::partial_sort(ids.begin(),ids.begin()+count,ids.end(),order);
+            if(temp==0)return ids.front();
+            double weights[50]{},sum=0;
+            for(size_t j=0;j<count;++j){weights[j]=std::exp((double(scores[ids[j]])-scores[ids[0]])/temp);sum+=weights[j];}
+            double threshold=uniform*sum;
+            for(size_t j=0;j<count;++j){threshold-=weights[j];if(threshold<0)return ids[j];}
+            return ids[count-1];
+        };
+
         for(;;){
             char command=0;if(!std::cin.get(command)||command=='Q')break;
             if(command=='R'){position=0;prefix=0;std::cout.put('K').flush();continue;}
             if(command=='M'){require(position>0,"empty session prefix");prefix=position;std::cout.put('K').flush();continue;}
             if(command=='B'){require(prefix>0,"session prefix not initialized");position=prefix;std::cout.put('K').flush();continue;}
+            if(command=='T'){
+                require(heads==15&&vocab==2048&&predictor_tables.empty(),"predictor table configuration");
+                const uint64_t n=heads*vocab*d;
+                require(n<=64ull*1024*1024,"predictor table budget");
+                predictor_tables.resize(host_size(n));
+                require(bool(std::cin.read(reinterpret_cast<char*>(predictor_tables.data()),n*4)),"truncated predictor tables");
+                for(float x:predictor_tables)require(std::isfinite(x),"nonfinite predictor table");
+                std::cout.put('K').flush();continue;
+            }
+            if(command=='C'){
+                require(heads==15&&vocab==2048&&!predictor_tables.empty(),"predictor frame not configured");
+                uint32_t first=0;double temperature=0;std::array<double,15> uniforms{};
+                require(bool(std::cin.read(reinterpret_cast<char*>(&first),4))&&first<vocab&&
+                        bool(std::cin.read(reinterpret_cast<char*>(&temperature),8))&&
+                        bool(std::cin.read(reinterpret_cast<char*>(uniforms.data()),sizeof(uniforms)))&&
+                        bool(std::cin.read(reinterpret_cast<char*>(value.data()),d*4)),"truncated predictor frame");
+                for(float x:value)require(std::isfinite(x),"nonfinite predictor frame input");
+                require(std::isfinite(temperature)&&temperature>=0&&temperature<=10,"predictor temperature");
+                for(double u:uniforms)require(std::isfinite(u)&&u>=0&&u<1,"predictor uniform");
+                position=0;prefix=0;step(value,0,false);
+                std::array<uint32_t,15> result{};uint32_t token=first;
+                for(uint32_t g=0;g<heads;++g){
+                    const size_t offset=(size_t(g)*vocab+token)*d;
+                    std::copy_n(predictor_tables.data()+offset,d,value.data());
+                    step(value,g);
+                    mem.download(ptr(logits[g]),scores.data(),vocab*4);
+                    token=pick(uniforms[g],temperature);result[g]=token;
+                }
+                std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(result.data()),sizeof(result)).flush();
+                continue;
+            }
+            // One bounded packet for prompt ingestion, one acknowledgment.
+            // Last-row output is optional; arithmetic and graph order are
+            // identical to the individual P/S commands.
+            if(command=='A'||command=='F'){
+                uint32_t count=0;
+                require(bool(std::cin.read(reinterpret_cast<char*>(&count),4))&&count&&count<=capacity-position,"batch prefill count");
+                std::vector<float> batch(size_t(count)*d);
+                require(bool(std::cin.read(reinterpret_cast<char*>(batch.data()),batch.size()*4)),"truncated batch prefill");
+                for(float x:batch)require(std::isfinite(x),"nonfinite batch prefill");
+                for(uint32_t i=0;i<count;++i){
+                    std::copy_n(batch.data()+size_t(i)*d,d,value.data());
+                    step(value,0,command=='F'&&i+1==count);
+                }
+                std::cout.put('K');
+                if(command=='F'){
+                    mem.download(ptr(hidden),h.data(),d*4);
+                    mem.download(ptr(logits[0]),scores.data(),vocab*4);
+                    for(float x:h)require(std::isfinite(x),"nonfinite batch hidden");
+                    for(float x:scores)require(std::isfinite(x),"nonfinite batch logits");
+                    std::cout.write(reinterpret_cast<const char*>(h.data()),d*4);
+                    std::cout.write(reinterpret_cast<const char*>(scores.data()),vocab*4);
+                }
+                std::cout.flush();continue;
+            }
             // P advances KV without a projection/readback. L returns logits
             // only; the predictor does not consume its final hidden state.
             require(command=='S'||command=='P'||command=='L',"session command");
