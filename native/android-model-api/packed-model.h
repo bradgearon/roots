@@ -23,7 +23,7 @@ struct PackageIndex {
     struct Entry {unsigned id,rows,cols,type,ops;uint64_t offset,bytes,archive_bytes;std::string name,hash;};
     fs::path dir;
     std::string version,mode,base_hash,selection_hash;
-    uint64_t base_bytes=0,selection_bytes=0;
+    uint64_t base_bytes=0,selection_bytes=0,block_bytes=0,block_count=0;
     std::vector<Entry> entries;
     explicit PackageIndex(fs::path p):dir(fs::absolute(p)){
         require(fs::is_directory(dir),"RCT package directory required");
@@ -54,6 +54,7 @@ struct PackageIndex {
             uint64_t block=0,blocks=0;
             require(bool(f>>block>>blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
                 !(block&(block-1))&&blocks==(base_bytes+block-1)/block&&blocks<=65536,"RCT block table");
+            block_bytes=block;block_count=blocks;
             for(uint64_t i=0;i<blocks;++i)require(bool(f>>tag)&&sha_field(tag),"RCT block digest field");
         }
         require(!(f>>tag),"RCT manifest trailing data");
