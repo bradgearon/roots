@@ -13,7 +13,7 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     string? DeviceUuid = null, StorageArrayEndpoint[]? Endpoints = null,
     int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
     string? Planner = null, string Python = "python",
-    string Prompt = "Write a short C++ hello world.");
+    string Prompt = "Write a short C++ hello world.", int? GpuLayers = null);
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)
@@ -73,6 +73,7 @@ public static partial class ModelOptimizationApi
             request.Goal is not ("startup" or "decode" or "total") ||
             request.Context is < 512 or > 8192 || request.Tokens is < 16 or > 1024 ||
             request.Matrices is < 1 or > 217 || request.Workers is < 1 or > 6 ||
+            request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
             string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("Invalid model plan policy.", nameof(request));
         var start = new ProcessStartInfo(request.Python) {
@@ -92,6 +93,7 @@ public static partial class ModelOptimizationApi
         if (request.Probe is not null) Add("--probe",Path.GetFullPath(request.Probe));
         if (request.Map is not null) Add("--map",Path.GetFullPath(request.Map));
         if (request.DeviceUuid is not null) Add("--device",request.DeviceUuid);
+        if (request.GpuLayers.HasValue) Add("--layers",N(request.GpuLayers.Value));
         var endpoints=request.Endpoints ?? [];
         if(endpoints.Length>16)throw new ArgumentException("Too many storage endpoints.",nameof(request));
         foreach(var endpoint in endpoints) {
