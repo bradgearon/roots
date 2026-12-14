@@ -1,6 +1,7 @@
 #include "rax-reference.hpp"
 #include "rax-packed.cuh"
 #include "rax-runtime.h"
+#include <array>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <fstream>
@@ -438,6 +439,77 @@ template<int T> void runtime_test(const std::vector<std::uint8_t>& raw,unsigned 
             <<" arithmetic_normalized_error="<<arith[k]<<" original_relative_l2="<<original_rel[k]
             <<" original_normalized_error="<<original_norm[k]<<" activation_max_abs_error="<<activation[k]
             <<" parity=yes\n";
+    }
+    if constexpr(T==6||T==8||T==12||T==13||T==14){
+        rt::Plan compat;
+        need(rt::prepare(compat,T,rows,cols,experts,rt::Route::q8_1_compat),"compat plan");
+        need(compat.group_width==32&&compat.workspace_bytes<=scratch.n,"compat workspace");
+        double max_norm=0;
+        for(unsigned trial=0;trial<(real?1u:2u);++trial){
+            unsigned expert=trial%experts;
+            // Exactly representable tie cases, zero block, and nontrivial
+            // half-rounded scale. Independent host quantization oracle.
+            for(unsigned g=0;g<cols/32;++g){
+                float m=g==0?0.0f:g==1?127.0f:g==2?63.5f:1.1234567f;
+                for(unsigned j=0;j<32;++j){
+                    float v=g<=2?m/127.0f*(float(int((j*13+trial*7)%125)-62)+0.5f):
+                        m*float(int(rng()%199)-99)/100.0f;
+                    x[g*32+j]=g==0?0.0f:v;
+                }
+                x[g*32]=m;
+            }
+            ck(cudaMemcpyAsync(input.p,x.data(),input.n*4,cudaMemcpyHostToDevice,stream.s));
+            ck(call(compat,expert));ck(cudaStreamSynchronize(stream.s));
+            auto packed=scratch.read();auto got=out.read();
+            std::vector<double> xq(cols),delta(cols/32),offset_bound(cols/32);
+            for(unsigned g=0;g<cols/32;++g){
+                float m=0;std::array<float,32> sum{};
+                for(unsigned j=0;j<32;++j){sum[j]=x[g*32+j];m=std::max(m,std::abs(sum[j]));}
+                for(unsigned k=16;k;k>>=1){
+                    auto old=sum;
+                    for(unsigned j=0;j<32;++j)sum[j]=old[j]+old[j^k];
+                }
+                float d=m/127.0f;
+                double hd=__half2float(__float2half_rn(d)),hs=__half2float(__float2half_rn(sum[0]));
+                auto getf=[&](std::size_t off){return std::bit_cast<float>(std::uint32_t(get_le(packed,off,4)));};
+                need(getf(compat.scale_offset+g*8)==hd&&getf(compat.scale_offset+g*8+4)==hs,"Q8_1 half metadata parity");
+                double qs=0,qa=0;
+                for(unsigned j=0;j<32;++j){
+                    unsigned i=g*32+j;
+                    float z=m?x[i]/d:0.0f;
+                    int want=int(std::round(z)),actual=sbyte(packed[i]);
+                    // Division can differ by an ulp near a half boundary;
+                    // exact binary tie fixtures must use round-away.
+                    need(actual==want||(g>2&&std::abs(actual-want)==1&&std::abs(std::abs(z-std::trunc(z))-0.5f)<2e-5f),"Q8_1 code parity");
+                    xq[i]=hd*actual;qs+=xq[i];qa+=std::abs(xq[i]);
+                }
+                delta[g]=hs-qs;offset_bound[g]=std::abs(hs)+qa;
+            }
+            auto w=std::span<const std::uint8_t>(resident).subspan(expert*raw.size(),raw.size());
+            auto expected=scalar_quant(w,T,rows,blocks,xq);
+            if constexpr(T==6){
+                // The original-sum offset is independent of the integer
+                // reconstruction. Check it independently of the CUDA loop.
+                for(unsigned r=0;r<rows;++r)for(unsigned k=0;k<blocks;++k){
+                    double d=roots::rax2::half(std::uint16_t(get_le(w,(std::size_t(r)*blocks+k)*S::stride,2)));
+                    expected.y[r]-=16*d*delta[k];
+                    expected.abs_sum[r]+=16*std::abs(d)*offset_bound[k];
+                }
+            }
+            for(unsigned r=0;r<rows;++r){
+                double err=std::abs(double(got[r])-expected.y[r])/std::max(1.0,expected.abs_sum[r]);
+                need(std::isfinite(got[r])&&err<=2e-5,"Q8_1 projection parity");
+                max_norm=std::max(max_norm,err);
+            }
+        }
+        double us=stream_us([&]{ck(call(compat,0));},stream.s);
+        std::cout<<"q8_1_runtime type="<<T<<" actual_model="<<(real?"yes":"no")
+            <<" rows="<<rows<<" cols="<<cols<<" execution_us="<<us
+            <<" workspace_bytes="<<compat.workspace_bytes<<" normalized_error="<<max_norm
+            <<" half_metadata_parity=yes code_parity=yes projection_parity=yes\n";
+    }else{
+        rt::Plan rejected;
+        need(!rt::prepare(rejected,T,rows,cols,experts,rt::Route::q8_1_compat),"unqualified compat format");
     }
     if constexpr(T==12){
         if(!real){

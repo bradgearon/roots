@@ -250,7 +250,7 @@ cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t
        weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)
         return cudaErrorInvalidValue;
     const auto xn=std::size_t(p.cols)*4,yn=std::size_t(p.rows)*4,sn=p.workspace_bytes;
-    if(!span_ok(weights,p.weight_bytes,1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,4)||
+    if(!span_ok(weights,p.weight_bytes,1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,p.route==Route::q8_1_compat?alignof(float2):4)||
        overlaps(y,yn,weights,p.weight_bytes)||overlaps(y,yn,x,xn)||
        overlaps(scratch,sn,weights,p.weight_bytes)||overlaps(scratch,sn,x,xn)||overlaps(scratch,sn,y,yn))
         return cudaErrorInvalidValue;
