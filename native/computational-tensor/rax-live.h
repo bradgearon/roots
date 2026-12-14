@@ -1,0 +1,164 @@
+#pragma once
+// Included after the generated Whole runtime. Preserve the original RCT
+// hook, borrow only CUDA0 stream and resident, non-omitted GGML weights.
+// Audit against the actual stock kernel before replacing any projection.
+#include "../rax-reference/rax-runtime.h"
+#include <cstring>
+#include <cmath>
+#include <map>
+#include <string_view>
+
+namespace runnable {
+class RaxLive {
+    using Plan=roots::rax2::runtime::Plan;
+    using Route=roots::rax2::runtime::Route;
+    struct Record {
+        Plan plan{};
+        std::string name;
+        unsigned audited=0,exact=0;
+        double max_rel=0;
+    };
+    Whole& owner_;
+    roots_live_graph_hook stock_;
+    std::map<const void*,Record> records_;
+    void* work_=nullptr;
+    float* shadow_=nullptr;
+    static constexpr std::size_t work_bytes_=128*1024,shadow_bytes_=65536*4;
+    ggml_tensor* pending_=nullptr;
+    Record* pending_record_=nullptr;
+    bool auditing_=true;
+    std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0;
+    static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
+    static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan){
+        if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return false;
+        const auto* w=t->src[0];const auto* x=t->src[1];
+        if(roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
+           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K)||
+           w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
+           w->ne[2]!=1||w->ne[3]!=1||x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||
+           x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1]||
+           x->ne[1]!=1||x->ne[2]!=1||x->ne[3]!=1||t->ne[1]!=1||t->ne[2]!=1||t->ne[3]!=1||
+           !ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(t)||
+           !w->data||!x->data||!t->data||reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
+        for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
+        const std::string_view name(w->name);
+        if(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight")return false;
+        auto dev=ggml_backend_get_device(b);
+        if(!dev||std::string_view(ggml_backend_dev_name(dev))!="CUDA0")return false;
+        auto owned=[&](const ggml_tensor* a){
+            while(a&&!a->buffer)a=a->view_src;
+            return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==ggml_backend_dev_buffer_type(dev);
+        };
+        if(!owned(w)||!owned(x)||!owned(t))return false;
+        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,Route::q8_1_paired))return false;
+        return plan.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(plan.cols)*4&&
+            ggml_nbytes(t)==std::size_t(plan.rows)*4&&plan.workspace_bytes<=work_bytes_;
+    }
+    bool candidate(ggml_backend_t b,const ggml_tensor* t,Plan& plan)const{
+        if(!geometry(b,t,plan))return false;
+        auto it=records_.find(t->src[0]->data);
+        if(auditing_)return it==records_.end()||it->second.audited<3;
+        return it!=records_.end()&&it->second.plan==plan&&it->second.audited==3&&it->second.exact==3;
+    }
+    void launch(ggml_backend_t b,ggml_tensor* t,const Plan& plan,float* dest){
+        auto stream=roots_cuda_backend_compute_stream(b);
+        require(stream,"RAX live ordered CUDA stream");
+        cuda_ok(roots::rax2::runtime::submit(plan,0,t->src[0]->data,plan.weight_bytes,
+            static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),dest,ggml_nbytes(t),
+            work_,plan.workspace_bytes,reinterpret_cast<cudaStream_t>(stream)));
+    }
+    static bool check(void* u,ggml_backend_t b,ggml_tensor* const* n,int count,ggml_tensor* const* in,int ni)noexcept{
+        auto& s=*static_cast<RaxLive*>(u);return s.stock_.check(s.stock_.user,b,n,count,in,ni);
+    }
+    static int window(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+        auto& s=*static_cast<RaxLive*>(u);
+        try{
+            auto stock_count=s.stock_.window(s.stock_.user,b,n,count);
+            if(stock_count<=0||stock_count>count)return stock_count;
+            for(int i=0;i<stock_count;++i){Plan p{};if(s.candidate(b,n[i],p))return i?i:1;}
+            return stock_count;
+        }catch(...){s.owner_.failure=std::current_exception();return 0;}
+    }
+    static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+        auto& s=*static_cast<RaxLive*>(u);return s.stock_.prepare(s.stock_.user,b,n,count);
+    }
+    static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+        auto& s=*static_cast<RaxLive*>(u);
+        try{
+            require(!s.pending_,"RAX live pending stock audit");
+            Plan p{};
+            if(count!=1||!s.candidate(b,n[0],p)){
+                if(!s.auditing_&&count==1&&geometry(b,n[0],p))++s.fallback_;
+                return s.stock_.dispatch(s.stock_.user,b,n,count);
+            }
+            auto* t=n[0];
+            require(s.owner_.match(t)==SIZE_MAX,"RAX may not replace RCT archive");
+            if(s.auditing_){
+                auto& rec=s.records_[t->src[0]->data];
+                if(!rec.audited){rec.plan=p;rec.name=t->src[0]->name;}
+                require(rec.plan==p&&rec.name==t->src[0]->name,"RAX audit weight identity");
+                s.launch(b,t,p,s.shadow_);
+                s.pending_=t;s.pending_record_=&rec;
+                // Stock remains authoritative; compare before the next window.
+                return 0;
+            }
+            s.launch(b,t,p,static_cast<float*>(t->data));++s.launched_;
+            return 1;
+        }catch(...){s.owner_.failure=std::current_exception();return -1;}
+    }
+    static bool after_stock(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+        auto& s=*static_cast<RaxLive*>(u);
+        try{
+            if(s.pending_){
+                require(count==1&&n[0]==s.pending_&&s.pending_record_,"RAX audit output identity");
+                ggml_backend_synchronize(b);
+                auto& r=*s.pending_record_;
+                std::vector<float> a(r.plan.rows),v(r.plan.rows);
+                ggml_backend_tensor_get(n[0],a.data(),0,a.size()*4);
+                cuda_ok(cudaMemcpy(v.data(),s.shadow_,v.size()*4,cudaMemcpyDeviceToHost));
+                double err=0,norm=0;bool finite=true;
+                for(std::size_t i=0;i<a.size();++i){
+                    if(!std::isfinite(a[i])||!std::isfinite(v[i])){finite=false;break;}
+                    double d=double(a[i])-v[i];err+=d*d;norm+=double(a[i])*a[i];
+                }
+                const bool exact=finite&&!std::memcmp(a.data(),v.data(),a.size()*4);
+                ++r.audited;++s.audited_;if(exact){++r.exact;++s.exact_;}
+                r.max_rel=finite?std::max(r.max_rel,std::sqrt(err/std::max(norm,1e-30))):std::numeric_limits<double>::infinity();
+                s.pending_=nullptr;s.pending_record_=nullptr;
+            }
+            return !s.stock_.after_stock||s.stock_.after_stock(s.stock_.user,b,n,count);
+        }catch(...){s.owner_.failure=std::current_exception();return false;}
+    }
+public:
+    explicit RaxLive(Whole& owner):owner_(owner),stock_(owner.hook){
+        require(stock_.ordered_only,"RAX requires ordered live graph");
+        try{
+            cuda_ok(cudaSetDevice(0));cuda_ok(cudaMalloc(&work_,work_bytes_));
+            cuda_ok(cudaMalloc(reinterpret_cast<void**>(&shadow_),shadow_bytes_));
+        }catch(...){if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);throw;}
+        owner_.hook={this,check,window,prepare,dispatch,true,after_stock};
+    }
+    ~RaxLive(){
+        owner_.hook=stock_;
+        if(work_||shadow_){cudaSetDevice(0);cudaDeviceSynchronize();}
+        if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
+    }
+    RaxLive(const RaxLive&)=delete;RaxLive& operator=(const RaxLive&)=delete;
+    void finish_audit(){
+        require(auditing_&&!pending_&&audited_,"RAX live audit coverage");
+        std::size_t accepted=0;double rel=0;
+        for(const auto& pair:records_){
+            const auto& r=pair.second;const bool pass=r.audited==3&&r.exact==3;
+            accepted+=pass;rel=std::max(rel,r.max_rel);
+            std::cerr<<"rax_live_tensor_audit=yes tensor="<<r.name<<" samples="<<r.audited
+                <<" bitwise_samples="<<r.exact<<" relative_l2_max="<<r.max_rel<<" selected="<<(pass?"rax":"stock")<<"\n";
+        }
+        std::cerr<<"rax_live_audit=yes matrices="<<records_.size()<<" accepted="<<accepted
+            <<" comparisons="<<audited_<<" exact="<<exact_<<" relative_l2_max="<<rel
+            <<" stock_authoritative=yes prefill_unchanged=yes\n";
+        auditing_=false;
+    }
+    std::uint64_t launches()const{return launched_;}
+    std::uint64_t fallbacks()const{return fallback_;}
+};
+}
