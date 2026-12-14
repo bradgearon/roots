@@ -369,3 +369,44 @@ round as --shared, with the existing bitwise quality gate.
 No scheduler or upstream CUDA edits. Only the RAX library and its
 test/host consumers need rebuilding. This is a candidate, not a
 production route or a guarantee of faster physical memory traffic.
+
+
+## RAX 3.1 — resident routed expert primitive
+
+The paired live decoder qualification passed all 4,194,304 logit bits,
+with 304 preparation reuses and zero KL. Its 1.744% speed difference
+versus stock is below the speed gate, and it was slower than the
+matched-window control. Keep both verified dense candidates; do not
+select paired as a universal winner.
+
+prepare_routed / submit_routed introduce a single-token resident expert
+projection for Q4_K/Q5_K, using the shared or paired ordered method.
+Device int32 IDs select contiguous expert matrices in original routing
+slot order. One activation vector broadcasts to every selected expert,
+or one input vector per slot is used. One batched preparation launch
+and one routed projection launch replace host loops. Each valid slot
+reads only its selected packed matrix, without expansion; invalid IDs
+write NaNs and a nonzero per-slot status before reading any expert
+weights. The caller must check status after stream completion. Duplicate
+IDs are supported without reordering or deduplication. All buffers are
+borrowed, immutable inputs and disjoint outputs/scratch/status, with
+checked canonical geometry and extent. No allocation, ID download,
+implicit wait, weight paging or routing decision occurs inside submit.
+
+The dedicated --routed-self-test uses 5 resident experts and 3 slots,
+both input layouts, both methods, changed inputs and IDs, duplicates,
+invalid IDs, malformed plans and overlap rejection. Compares every
+valid output bit to the existing single-expert shared route. The
+separate live GGML MUL_MAT_ID adapter is NOT implemented or qualified:
+MoE stock may use a different reduction/fusion schedule. Existing
+live probe and production paths are untouched. Q5_0/Q8_0 experts remain
+stock until their stock numerical compatibility is solved.
+
+RAP1 reports recognized rank-three named expert projections using the
+model's explicit expert_count and expert_used_count metadata. It keeps
+total stored bytes distinct from the top-k selected packed-byte
+scenario; only matching metadata and tensor geometry are counted.
+This is not a measurement of model traffic or a cache policy. The
+next integration is a stock-shadow MoE adapter and residency planning,
+not another dense-kernel sweep. One new RAX CUDA compile is necessary;
+the upstream llama CUDA sources are unchanged.

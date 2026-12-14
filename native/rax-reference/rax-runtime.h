@@ -52,4 +52,27 @@ cudaError_t submit_prepared(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
+// Resident, single-token routed projection. Device IDs select expert
+// matrices in routing order, not weight order. One input broadcasts
+// across all slots; otherwise input_vectors == slots. Output and status
+// have one row-vector and one uint32 per slot. Status 0=valid ID,
+// 1=out of range (that slot receives NaNs, no expert memory read).
+// No host ID copy, allocation, synchronization, expert paging or top-k.
+// This is an experimental primitive, not a GGML MUL_MAT_ID adapter.
+struct RoutedPlan {
+    Plan matrix{};
+    std::uint32_t slots{},input_vectors{};
+    std::size_t input_bytes{},output_bytes{},id_bytes{},status_bytes{},workspace_bytes{};
+    bool operator==(const RoutedPlan&) const = default;
+};
+bool prepare_routed(RoutedPlan& out,std::uint32_t type,std::uint32_t rows,
+    std::uint32_t cols,std::uint32_t experts,std::uint32_t slots,
+    std::uint32_t input_vectors,Route route) noexcept;
+cudaError_t submit_routed(const RoutedPlan& plan,
+    const void* weights,std::size_t weight_bytes,
+    const float* input,std::size_t input_bytes,
+    const std::int32_t* ids,std::size_t id_bytes,
+    float* output,std::size_t output_bytes,
+    std::uint32_t* status,std::size_t status_bytes,
+    void* workspace,std::size_t workspace_bytes,cudaStream_t stream) noexcept;
 } // namespace roots::rax2::runtime
