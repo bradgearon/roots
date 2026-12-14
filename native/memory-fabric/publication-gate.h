@@ -59,6 +59,12 @@ public:
         changed_.wait(lock,[&]{return failed_ || ready_locked(ids);});
         return !failed_;
     }
+    template<class Rep,class Period>
+    bool wait_for(const std::vector<std::size_t>& ids,const std::chrono::duration<Rep,Period>& limit) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        validate(ids);
+        return changed_.wait_for(lock,limit,[&]{return failed_||ready_locked(ids);})&&!failed_;
+    }
     void fail() {
         std::lock_guard<std::mutex> lock(mutex_);
         failed_=true;
