@@ -9,6 +9,7 @@
 #include "ready-groups.h"
 #include "ready-rcp.h"
 #include "operation-memo-layout.h"
+#include "persistent-memo.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include <thread>

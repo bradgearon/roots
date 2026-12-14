@@ -54,6 +54,7 @@ class ResidentModel {
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
+    std::unique_ptr<roots::rax2::persist::Store> persistent_;
     bool memo_qualified_=false;
     std::uint64_t memo_hits_=0,memo_reused_tokens_=0;
     const llama_vocab* vocab_=nullptr;
@@ -91,7 +92,12 @@ class ResidentModel {
             // use PARTIAL_ONLY for Gemma's mixed attention caches.
             const auto bytes=llama_state_seq_get_size(ctx,0);
             if(!memo_->prepare(input,count,bytes))return false;
-            return memo_->commit(llama_state_seq_get_data(ctx,memo_->write_data(),memo_->state_size(),0));
+            const bool saved=memo_->commit(llama_state_seq_get_data(ctx,memo_->write_data(),memo_->state_size(),0));
+            if(saved&&memo_qualified_&&persistent_){
+                const auto* entry=memo_->selected();
+                if(entry)try{(void)persistent_->kv(entry->prefix(),entry->data(),entry->state_size());}catch(const std::exception&){}
+            }
+            return saved;
         }catch(const std::bad_alloc&){
             memo_->clear();return false;
         }
@@ -271,7 +277,32 @@ public:
             <<" packed_format=Q4_K"<<std::endl;
         probe_chat_template();
         backing_=std::make_unique<WorkerBacking>(catalog_,source_,path);
-        if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size());
+        const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
+        const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
+        if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive);
+#ifdef _WIN32
+        if(const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");dir&&*dir){
+            try{
+                int driver=0,version=0,device=0;cudaDeviceProp props{};
+                ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
+                ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+                std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<capacity_<<'|'<<threads_<<'|'<<batch_threads_
+                    <<'|'<<mp.n_gpu_layers<<'|'<<catalog_.operation_memo_slots<<'|'<<driver<<'|'<<version
+                    <<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
+                key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+                for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
+                    const auto* value=std::getenv(env);key<<'|'<<env<<'='<<(value?value:"default");
+                }
+                for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
+                const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str());
+                const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
+                persistent_=std::make_unique<roots::rax2::persist::Store>(std::filesystem::path(dir)/id,records,
+                    records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0);
+                if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
+                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes"<<std::endl;
+            }catch(const std::exception&){persistent_.reset();std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";}
+        }
+#endif
         build_reference();
     }
     ResidentModel(const ResidentModel&)=delete;ResidentModel& operator=(const ResidentModel&)=delete;
@@ -425,6 +456,12 @@ public:
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
         auto out=generate_mapped(epoch,executor,input,n);
         ++completed_;
+        if(persistent_){
+            try{
+                executor.persist_operations();
+                if(ready_)(void)persistent_->profile(ready_->profile());
+            }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_checkpoint\n";}
+        }
         return out;
     }
     // Local diagnostic, not an HTTP request. Reuse the immutable RAM
@@ -495,10 +532,27 @@ public:
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
         backing_->with_pool(epoch.elastic?0:pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
-            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get());
+            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get());
             ++epochs_;
-            if(!qualified_)qualify(epoch,executor);
+            if(!qualified_){
+                qualify(epoch,executor);
+                if(persistent_)try{
+                    executor.restore_operations();
+                    if(memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+                        if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
+                        if(!memo_->prepare(input,count,n))return false;
+                        std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
+                    });
+                }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore\n";}
+            }
             fn(epoch,executor);
+            if(persistent_)try{
+                executor.persist_operations(true);
+                if(memo_qualified_&&memo_)memo_->visit([&](const auto& entry){
+                    (void)persistent_->kv(entry.prefix(),entry.data(),entry.state_size(),true);
+                });
+                if(ready_)(void)persistent_->profile(ready_->profile(),true);
+            }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=shutdown_checkpoint\n";}
             if(executor.stats.nodes)executor.report();
             executor.retire_ready();
             std::cout<<"rax_api_pool_retiring=yes epoch="<<epochs_
@@ -554,6 +608,19 @@ public:
             <<" prompt_memo_evictions="<<(memo_?memo_->evictions():0)
             <<" prompt_memo_hits="<<memo_hits_
             <<" prompt_memo_reused_tokens="<<memo_reused_tokens_
+            <<" persistent_cache="<<(persistent_?"yes":"no")
+            <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
+            <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
+            <<" persistent_operation_records_saved="<<(persistent_?persistent_->op_saved():0)
+            <<" persistent_operation_records_dirty="<<executor.dirty_records()
+            <<" persistent_kv_restored="<<(persistent_?persistent_->kv_restored():0)
+            <<" persistent_kv_saved="<<(persistent_?persistent_->kv_saved():0)
+            <<" persistent_profile_restored="<<(persistent_&&persistent_->profile_restored()?"yes":"no")
+            <<" persistent_profile_saved="<<(persistent_?persistent_->profile_saved():0)
+            <<" cross_layer_predict="<<(ready_&&ready_->predictive()?"yes":"no")
+            <<" predicted_promotions="<<executor.predicted_promotions()
+            <<" predicted_useful="<<executor.predicted_useful()
+            <<" predicted_late="<<executor.predicted_late()
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")

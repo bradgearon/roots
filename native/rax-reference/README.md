@@ -1537,3 +1537,42 @@ end-to-end performance; genuinely novel activations will miss.
 Example: 4096 MiB operation and 1024 MiB prompt budgets if sufficient
 physical RAM is available. Existing 256 MiB configuration remains
 valid but will not retain a full 15-question decode cycle.
+
+
+### Persistent memo and cross-layer routing prediction (experimental Windows host)
+
+Opt in with ROOTS_RAX_PERSIST_DIR pointing to a private local directory.
+ROOTS_RAX_CROSS_LAYER_PREDICT=1 enables advisory adjacent-layer routing
+prediction in +elastic+workers mode. Both are independent opt-ins.
+Cache identity binds the full GGUF and statically linked host executable
+SHA256, selection, context, thread counts, placement, operation table
+geometry, device UUID, CUDA versions and native dispatch settings.
+The model identity scan is an additional full model read at startup.
+A rebuild or configuration change deliberately selects a new directory.
+
+The background writer receives only copied retired operation records.
+Each record uses its fixed table slot on disk with a torn-write checksum;
+no full 8 GiB snapshot per request. Up to 32 MiB of dirty records are
+staged per request/idle poll, with 64 MiB total queued/in-flight payload.
+Graceful epoch retirement drains dirty records and writes retained KV
+checkpoints and expert profiles; abrupt termination may lose unflushed
+records. KV blobs are individually written and atomically replaced, with
+old files pruned to the configured KV budget. Checkpoints larger than
+the staging limit are not persisted. Operation file size is bounded by
+the configured slot count and record size. The cache is not encrypted
+or authenticated; use only a trusted owner-local directory, never
+import another user's cache. The lock prevents simultaneous Windows
+writers to a model directory. Integrity checks detect accidental
+corruption, not malicious modification. Persistence does not replace
+startup qualification, and does not guarantee every prior record remains.
+
+The profile retains expert heat and adjacent-layer transition counts
+(not individual co-access group masks). The predictor uses the last
+retired token's upstream route to score likely later layers of the
+next token, adding a small bonus to the existing online promotion
+ranking. It uses the same two DMA lanes and replacement limits; no
+extra graph synchronization or change to actual router IDs. Counters
+predicted_promotions, predicted_useful and predicted_late track
+prediction-assisted promotions and first subsequent executed uses.
+These are not isolated causal speedups. Benchmark unseen prompts
+with exact memo disabled to measure prediction independently.

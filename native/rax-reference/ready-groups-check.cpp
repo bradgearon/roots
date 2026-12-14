@@ -14,6 +14,20 @@ int main()try{
     memo.retire(12);need(memo.retired()==12&&memo.refill_order(256)==full);
     memo.begin();memo.observe(1,c,8);memo.finish();need(memo.heat()[0]==1&&memo.heat()[128]==0);
     bool bad=false;memo.begin();a[0]=128;try{memo.observe(0,a,8);}catch(const std::invalid_argument&){bad=true;}need(bad);memo.finish();
+    {
+        Groups learner(2,true);
+        std::uint32_t from[]={0,1,2,3,4,5,6,7},to[]={40,41,42,43,44,45,46,47};
+        learner.begin();
+        for(unsigned token=0;token<20;++token){learner.observe(0,from,8);learner.observe(1,to,8);}
+        auto p=learner.predict();
+        for(unsigned e=0;e<128;++e)need((p[128+e]>0)==(e>=40&&e<48));
+        learner.finish();auto saved=learner.profile();
+        Groups restored(2,true);need(restored.restore_profile(saved));
+        need(restored.heat()==learner.heat()&&restored.refill_order(16)==learner.refill_order(16));
+        restored.begin();restored.observe(0,from,8);restored.observe(1,to,8);
+        need(restored.predict()==p);restored.finish();
+        saved.pop_back();need(!restored.restore_profile(saved));
+    }
     std::uint64_t cases=0;
     for(std::size_t layers=1;layers<=32;++layers){
         Groups g(layers);
