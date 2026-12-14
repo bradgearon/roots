@@ -943,3 +943,49 @@ wait added; token-boundary status audit remains synchronous.
 The final drain is outside trial decode timing and separately
 reported. Same stock guard and exact-logit/per-layer coverage.
 No new CUDA code or loader/scheduler changes; rebuild host probe.
+
+
+## RAX 4.2 — worker-backed offload and demand-ranked backfill
+
+4.1 passed 8,388,608 exact logits, 18.8474 tokens/s vs 20.5914
+stock, with 2.3946 ms host promotion service time vs 22.1739 ms
+in the prior synchronous run. Eight tokens entered with pending
+promotion; physical copy/compute overlap was not measured.
+
+    rax-live-probe model.gguf 20 8 --moe-page "26-29@768+workers"
+    rax-live-probe model.gguf 24 8 --moe-page "16-29@1536~20+workers"
+
+The worker route retains the exact Q4_K gate/up restriction and
+immutable host fallback. It allocates one fabric-owned pinned slab
+per selected tensor instead of 128 separate allocations per tensor.
+Four bounded CPU readers (independent persistent read-only handles)
+fill nonoverlapping eight-expert ranges, under one fabric write
+lease. Join all readers and verify exact byte/count coverage before
+publishing any mapped device aliases. Keep the slabs alive under
+the read lease through decoding; each entry uses its actual slab
+device alias plus checked byte offset. No extra full payload copy.
+Two nonblocking CUDA copy queues fill disjoint unused slots.
+A fan-in event orders both lanes before publishing the inactive
+table. These are two submission queues, not two guaranteed physical
+HtoD engines. Rank queued observed misses by demand; append-only
+backfill into free slots, no eviction, no future IDs, no speculative
+unobserved expert uploads. Direct mapped reads remain available.
+
+Optional ~REFERENCE_LAYERS explicitly permits a higher-offload
+diagnostic without loading a full stock model at that higher
+placement. Ordinary lower-offload stock provides teacher tokens
+and cross-placement logits. Run a synchronous mapped control at
+the higher placement on the same omitted model and backing, then
+the worker route with the same pool reset. Check exact parity
+against that control separately. It is NOT a stock reference at
+the higher placement. Cross-placement differences can arise from
+CPU versus CUDA arithmetic/attention. Do not relax the original
+exact-stock gate: if cross-placement logits differ, report
+not_qualified even if the same-placement comparison passes.
+No higher-offload speed or memory-fit guarantee; allocation and
+actual placement checks remain mandatory. Flash Attention may
+still be disabled for partial CPU offload. This is local file
+worker staging, not multi-disk RootsMap or remote mesh worker
+integration. Worker preload completes before decoding; GPU
+backfill is asynchronous during decoding. No CUDA code, loader,
+scheduler or ABI changes; rebuild the C++ probe only.

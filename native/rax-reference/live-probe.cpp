@@ -1045,7 +1045,7 @@ static int capture_moe_access(llama_model* model,unsigned steps,const char* cons
 }
 #include "live-moe-page.h"
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt | --moe-page tensor-name | FIRST-LAST@GPU_MiB[+warm|+mapped|+async]]");
+    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt | --moe-page tensor-name | FIRST-LAST@GPU_MiB[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers]]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc>=5?argv[4]:"";
