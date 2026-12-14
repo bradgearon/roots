@@ -6,6 +6,7 @@
 #endif
 
 namespace roots::memory {
+using vulkan_native_copy = std::function<bool(allocation&,bytes,allocation&,bytes,bytes)>;
 // Caller owns the physical/logical device and must keep them alive longer
 // than the fabric. All use of these buffers is exclusive to the fabric.
 // Native callbacks must submit, synchronize, and make GPU writes visible
@@ -16,6 +17,7 @@ class vulkan_allocation final : public allocation {
     VkDeviceMemory memory_=VK_NULL_HANDLE;
     void* mapping_=nullptr;
     bytes size_;
+    vulkan_native_copy copy_;
     std::shared_ptr<vulkan_readback_context> readback_;
     void cleanup() noexcept {
         if(mapping_) vkUnmapMemory(device_,memory_);
@@ -23,8 +25,8 @@ class vulkan_allocation final : public allocation {
         if(memory_) vkFreeMemory(device_,memory_,nullptr);
     }
 public:
-    vulkan_allocation(VkPhysicalDevice physical,VkDevice device,bytes n,std::shared_ptr<vulkan_readback_context> readback={},bool unmapped_local=false)
-        :device_(device),size_(n),readback_(std::move(readback)) {
+    vulkan_allocation(VkPhysicalDevice physical,VkDevice device,bytes n,std::shared_ptr<vulkan_readback_context> readback={},bool unmapped_local=false,vulkan_native_copy copy={})
+        :device_(device),size_(n),copy_(std::move(copy)),readback_(std::move(readback)) {
         host_size(n);
         if(!physical || !device || !n || (readback_&&readback_->device()!=device)) throw std::invalid_argument("invalid Vulkan allocation");
         try {
@@ -55,6 +57,9 @@ public:
     vulkan_allocation(const vulkan_allocation&)=delete;
     vulkan_allocation& operator=(const vulkan_allocation&)=delete;
     ~vulkan_allocation() override {cleanup();}
+    bool copy_from(allocation& src,bytes so,bytes dst,bytes n) override {
+        check_range(size_,dst,n);return copy_&&copy_(src,so,*this,dst,n);
+    }
     VkBuffer buffer() const noexcept {return buffer_;}
     VkDevice device() const noexcept {return device_;}
     void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return mapping_?static_cast<unsigned char*>(mapping_)+host_size(o):nullptr;}
@@ -92,11 +97,12 @@ class vulkan_provider final : public provider {
     VkDevice device_;
     std::shared_ptr<vulkan_readback_context> readback_;
     bool unmapped_local_;
+    vulkan_native_copy copy_;
 public:
-    vulkan_provider(VkPhysicalDevice physical,VkDevice device,std::shared_ptr<vulkan_readback_context> readback={},bool unmapped_local=false):physical_(physical),device_(device),readback_(std::move(readback)),unmapped_local_(unmapped_local) {
+    vulkan_provider(VkPhysicalDevice physical,VkDevice device,std::shared_ptr<vulkan_readback_context> readback={},bool unmapped_local=false,vulkan_native_copy copy={}):physical_(physical),device_(device),readback_(std::move(readback)),unmapped_local_(unmapped_local),copy_(std::move(copy)) {
         if(!physical || !device || (readback_&&readback_->device()!=device)) throw std::invalid_argument("invalid Vulkan device");
     }
     address_space space() const noexcept override {return address_space::device_memory;}
-    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<vulkan_allocation>(physical_,device_,n,readback_,unmapped_local_);}
+    std::unique_ptr<allocation> allocate(bytes n) override {return std::make_unique<vulkan_allocation>(physical_,device_,n,readback_,unmapped_local_,copy_);}
 };
 }
