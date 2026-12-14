@@ -108,3 +108,9 @@ reference adapter; the caller must supply real RAM allocations that support
 direct_host_destination. AOT collects existing tensor PTX modules, not
 storage or RCT/RCP binaries. One bounded RootsMap pipeline is reused per
 submission; no new persistent storage owner is constructed.
+
+Run `roots runtime mixed` (or the native CLI directly) for a no-file
+reference demonstration of RCP unpack -> Fabric move -> tensor execution
+alongside independent RCT dot. Add --aot-dir DIR for the existing tensor
+module inventory. The separate mixed contract test exercises actual
+RootsMap ingress and alias/permission preflight. Neither is a GPU benchmark.
