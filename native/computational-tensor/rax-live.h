@@ -3,6 +3,7 @@
 // hook, borrow only CUDA0 stream and resident, non-omitted GGML weights.
 // Audit against the actual stock kernel before replacing any projection.
 #include "../rax-reference/rax-runtime.h"
+#include "../roots-llama/roots-rax-backend-hook.h"
 #include <cstring>
 #include <cmath>
 #include <map>
@@ -27,10 +28,15 @@ class RaxLive {
     ggml_tensor* pending_=nullptr;
     Record* pending_record_=nullptr;
     bool auditing_=true;
-    unsigned mode_=1; // 1=isolated RAX, 2=isolated stock control, 3=grouped RAX
+    unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
+    roots_rax_backend_hook backend_hook_{this,backend_submit};
+    roots_rax_backend_hook* previous_backend_=nullptr;
+    cudaStream_t backend_stream_=nullptr;
+    bool backend_active_=false;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
-    static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan){
+    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan){
+        if(!buft)return false;
         if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return false;
         const auto* w=t->src[0];const auto* x=t->src[1];
         if(roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
@@ -44,16 +50,35 @@ class RaxLive {
         for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
         const std::string_view name(w->name);
         if(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight")return false;
-        auto dev=ggml_backend_get_device(b);
-        if(!dev||std::string_view(ggml_backend_dev_name(dev))!="CUDA0")return false;
         auto owned=[&](const ggml_tensor* a){
             while(a&&!a->buffer)a=a->view_src;
-            return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==ggml_backend_dev_buffer_type(dev);
+            return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==buft;
         };
         if(!owned(w)||!owned(x)||!owned(t))return false;
         if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,Route::q8_1_paired))return false;
         return plan.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(plan.cols)*4&&
             ggml_nbytes(t)==std::size_t(plan.rows)*4&&plan.workspace_bytes<=work_bytes_;
+    }
+    static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan){
+        auto dev=ggml_backend_get_device(b);
+        return dev&&std::string_view(ggml_backend_dev_name(dev))=="CUDA0"&&geometry_owned(ggml_backend_dev_buffer_type(dev),t,plan);
+    }
+    static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
+        auto& s=*static_cast<RaxLive*>(u);
+        try{
+            Plan p{};
+            if(!s.backend_active_||s.auditing_||!stream||!geometry_owned(buft,t,p))return 0;
+            auto it=s.records_.find(t->src[0]->data);
+            if(it==s.records_.end()||it->second.plan!=p||it->second.audited!=3||it->second.exact!=3||it->second.name!=t->src[0]->name)return 0;
+            if(s.backend_stream_&&s.backend_stream_!=stream)return 0; // exclusive scratch on one stream
+            if(s.owner_.match(t)!=SIZE_MAX)return 0;
+            // No allocation, sync, host copies or activation caching inside capture.
+            s.backend_stream_=stream;
+            cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
+                static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
+                static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
+            ++s.launched_;return 1;
+        }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }
     bool candidate(ggml_backend_t b,const ggml_tensor* t,Plan& plan)const{
         if(!geometry(b,t,plan))return false;
@@ -164,7 +189,7 @@ class RaxLive {
     }
 public:
     explicit RaxLive(Whole& owner,unsigned mode=1):owner_(owner),stock_(owner.hook),mode_(mode){
-        require(mode>=1&&mode<=3,"RAX live mode");
+        require(mode>=1&&mode<=4,"RAX live mode");
         require(stock_.ordered_only,"RAX requires ordered live graph");
         try{
             cuda_ok(cudaSetDevice(0));cuda_ok(cudaMalloc(&work_,work_bytes_));
@@ -173,6 +198,7 @@ public:
         owner_.hook={this,check,window,prepare,dispatch,true,after_stock};
     }
     ~RaxLive(){
+        if(backend_active_)roots_rax_backend_set(previous_backend_);
         owner_.hook=stock_;
         if(work_||shadow_){cudaSetDevice(0);cudaDeviceSynchronize();}
         if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
@@ -193,6 +219,12 @@ public:
         std::cerr<<"rax_live_mode="<<mode_<<" grouped="<<(mode_==3?"yes":"no")
             <<" stock_control="<<(mode_==2?"yes":"no")<<"\n";
         auditing_=false;
+        if(mode_==4)owner_.hook=stock_; // restore original graph windows
+    }
+    void activate_backend(){
+        require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
+        previous_backend_=roots_rax_backend_set(&backend_hook_);
+        backend_active_=true;
     }
     std::uint64_t launches()const{return launched_;}
     std::uint64_t fallbacks()const{return fallback_;}
