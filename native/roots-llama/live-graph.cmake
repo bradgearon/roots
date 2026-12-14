@@ -9,6 +9,7 @@ set(pre_new [=[    int prev_backend_id = -1;
 
     // Reject unsupported consumers before any split input copy or compute.
     auto * roots_hook = roots_live_graph_current;
+    auto * roots_stream = roots_stream_graph_current;
     // Fail closed before split copies or kernels can touch an omitted weight.
     for (int i = 0; i < sched->n_splits; ++i) {
         auto & s = splits[i];
@@ -38,17 +39,19 @@ set(pre_new [=[    int prev_backend_id = -1;
     for (int split_id = 0;]=])
 set(old [=[        if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);]=])
-set(new [=[        if (roots_hook) {
+set(new [=[        if (roots_hook || roots_stream) {
             for (int j = 0; j < split->graph.n_nodes;) {
                 auto ** nodes = split->graph.nodes + j;
-                int n = roots_hook->window(roots_hook->user, split_backend, nodes, split->graph.n_nodes-j);
+                int n = roots_hook ? roots_hook->window(roots_hook->user, split_backend, nodes, split->graph.n_nodes-j) : split->graph.n_nodes-j;
+                if (roots_stream && n > 0 && n <= split->graph.n_nodes-j)
+                    n = roots_stream->limit(roots_stream->user,nodes,n);
                 if (n <= 0 || n > split->graph.n_nodes-j) return GGML_STATUS_FAILED;
                 // Retire input copies and previous consumers before mapping
                 // changes or dispatch on an independent native CUDA stream.
-                if (!roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
-                if (!roots_hook->prepare(roots_hook->user, split_backend, nodes, n))
+                if (roots_hook && !roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
+                if (roots_hook && !roots_hook->prepare(roots_hook->user, split_backend, nodes, n))
                     return GGML_STATUS_FAILED;
-                int native = roots_hook->dispatch(roots_hook->user, split_backend, nodes, n);
+                int native = roots_hook ? roots_hook->dispatch(roots_hook->user, split_backend, nodes, n) : 0;
                 if (native < 0) return GGML_STATUS_FAILED;
                 if (!native) {
                     for (int k = 0; k < n; ++k)
@@ -57,11 +60,12 @@ set(new [=[        if (roots_hook) {
                     struct ggml_cgraph gv = ggml_graph_view(&split->graph, j, j+n);
                     enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                     if (ec != GGML_STATUS_SUCCESS) return ec;
-                    if (roots_hook->after_stock && !roots_hook->after_stock(roots_hook->user, split_backend, nodes, n))
+                    if (roots_hook && roots_hook->after_stock && !roots_hook->after_stock(roots_hook->user, split_backend, nodes, n))
                         return GGML_STATUS_FAILED;
                 }
                 // The next window may unmap weights used by this one.
-                if (!roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
+                if (roots_stream && !roots_stream->completed(roots_stream->user,split_backend,nodes,n)) return GGML_STATUS_FAILED;
+                if (roots_hook && !roots_hook->ordered_only) ggml_backend_synchronize(split_backend);
                 j += n;
             }
         } else if (!sched->callback_eval) {
@@ -74,9 +78,24 @@ foreach(anchor IN ITEMS pre old)
 endforeach()
 string(REPLACE "${pre}" "${pre_new}" source "${source}")
 string(REPLACE "${old}" "${new}" source "${source}")
+set(copy_anchor [=[        // copy the input tensors to the split backend]=])
+set(copy_new [=[        if (roots_stream) {
+            for (int i=0;i<split->n_inputs;++i)
+                if (!roots_stream->wait_input(roots_stream->user,split->inputs[i])) return GGML_STATUS_FAILED;
+        }
+        // copy the input tensors to the split backend]=])
+string(FIND "${source}" "${copy_anchor}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "Pinned scheduler split copy anchor changed")
+endif()
+string(REPLACE "${copy_anchor}" "${copy_new}" source "${source}")
 set(prefix [=[#include "roots-live-graph-hook.h"
 #include "roots-rct-omit.h"
 static thread_local roots_live_graph_hook * roots_live_graph_current = nullptr;
+static thread_local roots_stream_graph_hook * roots_stream_graph_current = nullptr;
+extern "C" roots_stream_graph_hook * roots_stream_graph_set(roots_stream_graph_hook * next) noexcept {
+    auto * old=roots_stream_graph_current;roots_stream_graph_current=next;return old;
+}
 extern "C" roots_live_graph_hook * roots_live_graph_set(roots_live_graph_hook * next) noexcept {
     auto * old = roots_live_graph_current;
     roots_live_graph_current = next;
