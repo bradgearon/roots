@@ -129,7 +129,7 @@ def compare_one(a,kind,exe,work):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--baseline",type=P,default=P(r"U:\six-stars-solution-2\engines\tts\tts-server"))
+    p.add_argument("--baseline",type=P,default=P(r"U:\six-stars-solution-2\engines\tts\qwenttscpp-nvidia-win-x64\tts-server.exe"))
     p.add_argument("--roots-server",type=P,default=P(r"U:\qwentts-roots-server\build-transport\Release\tts-server.exe"))
     p.add_argument("--native-build",type=P,default=P(r"U:\roots-vulkan\build\memory-fabric-native\Release"))
     p.add_argument("--models",type=P,default=P(os.environ.get("ROOTS_AUDIO_MODEL_DIR") or r"U:\six-stars-solution-2\models"))

@@ -99,7 +99,7 @@ def main():
                 status,_,_=call(port,"GET","/health",headers={"Origin":"https://example.invalid"})
                 assert status==403
                 if a.upstream:
-                    for payload in ({**base,"input":"bad\\u0000text"},{**base,"language":123}):
+                    for payload in ({**base,"input":"bad"+chr(0)+"text"},{**base,"language":123}):
                         status,_,raw=call(port,"POST","/v1/audio/speech",payload)
                         assert status==400 and "error" in json.loads(raw)
                 print("roots_rct_audio_http_contract=yes qwen_core=yes pcm=yes wav=yes model_list=yes voice_validation=yes persistent=yes upstream="+("yes" if a.upstream else "no"))
