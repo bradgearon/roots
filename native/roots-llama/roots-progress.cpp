@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <process.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -50,7 +51,8 @@ std::string safe(std::string s){
 }
 std::string clip(std::string s,size_t n){
     s=safe(std::move(s));if(s.size()<=n)return s;
-    size_t i=n>3?n-3:0;while(i&&(static_cast<unsigned char>(s[i])&0xc0)==0x80)--i;
+    if(n<=3)return std::string(n,'.');
+    size_t i=n-3;while(i&&(static_cast<unsigned char>(s[i])&0xc0)==0x80)--i;
     return s.substr(0,i)+"...";
 }
 std::string duration(double sec){
@@ -87,11 +89,74 @@ struct State{
         if(!line.empty())last=safe(line);
     }
 };
-void render(State& s,Clock::time_point started,bool vt,bool final=false,bool success=false){
-    std::lock_guard<std::mutex> guard(s.mutex);
+using Lines=std::array<std::string,3>;
+// Cursor starts and finishes at column zero immediately below the reserved
+// rows. Update only changed rows, in a single output batch. Do not erase a
+// line before writing its replacement; erase only a stale trailing suffix.
+std::string patch_rows(const Lines& before,const Lines& after,bool force=false){
+    std::string out;
+    for(size_t i=0;i<after.size();++i){
+        if(!force&&before[i]==after[i])continue;
+        const auto distance=std::to_string(after.size()-i);
+        out+="\x1b["+distance+"A\r";
+        out+=after[i];
+        if(force||before[i].size()>after[i].size())out+="\x1b[K";
+        out+="\r\x1b["+distance+"B";
+    }
+    return out;
+}
+struct Renderer{
+    bool vt;
+    bool initialized=false;
+    Lines previous{};
+    size_t width=0;
+    uint64_t last_stage=UINT64_MAX;
+    Clock::time_point last_plain{};
+    explicit Renderer(bool use_vt):vt(use_vt){}
+    void write(const Lines& lines,size_t columns,uint64_t stage,bool final){
+        if(vt){
+            const auto patch=patch_rows(previous,lines,!initialized||width!=columns);
+            if(!patch.empty())std::cout.write(patch.data(),static_cast<std::streamsize>(patch.size())).flush();
+        }else{
+            // Legacy console: one carriage-return progress row. Print the
+            // description once at stage transitions, not on every tick.
+            const bool new_stage=!initialized||stage!=last_stage;
+            if(new_stage){
+                if(initialized)std::cout<<"\r"<<std::string(std::min(previous[0].size(),columns),' ')<<"\r\n";
+                std::cout<<lines[1]<<"\n";
+            }
+            const auto now=Clock::now();
+            if(new_stage||final||(lines[0]!=previous[0]&&now-last_plain>=std::chrono::seconds(1))){
+                std::cout<<"\r"<<lines[0];
+                if(!new_stage&&previous[0].size()>lines[0].size())
+                    std::cout<<std::string(std::min(previous[0].size(),columns)-std::min(lines[0].size(),columns),' ');
+                std::cout.flush();last_plain=now;
+                previous[0]=lines[0];
+            }
+            if(final)std::cout<<"\n"<<lines[2]<<"\n";
+        }
+        if(vt)previous=lines;
+        width=columns;last_stage=stage;initialized=true;
+    }
+};
+int render_self_test(){
+    const Lines a{"ROOTS [===---] 50%","Encoding","tile 2"};
+    const Lines b{"ROOTS [====--] 66%","Encoding","tile 3"};
+    if(!patch_rows(a,a).empty())return 1;
+    const auto delta=patch_rows(a,b);
+    if(delta.find("Encoding")!=std::string::npos||delta.find("\x1b[2K")!=std::string::npos||
+       delta.find('\n')!=std::string::npos||delta.find("tile 3")==std::string::npos)return 1;
+    auto shorter=b;shorter[2]="ok";
+    if(patch_rows(b,shorter)!="\x1b[1A\rok\x1b[K\r\x1b[1B")return 1;
+    if(patch_rows(a,a,true).empty()||clip("abcde",1)!=".")return 1;
+    std::cout<<"roots_progress_render_self_test=yes changed_rows_only=yes no_clear_before_write=yes stable_cursor=yes\n";
+    return 0;
+}
+void render(State& s,Clock::time_point started,Renderer& renderer,bool final=false,bool success=false){
+    std::unique_lock<std::mutex> guard(s.mutex);
     CONSOLE_SCREEN_BUFFER_INFO info{};size_t width=100;
     if(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE),&info))
-        width=static_cast<size_t>(std::max<int>(20,info.srWindow.Right-info.srWindow.Left));
+        width=static_cast<size_t>(std::max<int>(1,info.srWindow.Right-info.srWindow.Left));
     double secs=std::chrono::duration<double>(Clock::now()-started).count();
     uint64_t d=s.done,t=s.total,active=0,complete=0;
     if(s.stage==4){
@@ -103,7 +168,7 @@ void render(State& s,Clock::time_point started,bool vt,bool final=false,bool suc
     size_t bw=std::max<size_t>(8,std::min<size_t>(30,width/4));
     std::string bar(bw,'-');
     if(t){auto n=static_cast<size_t>(bw*std::min(1.,double(d)/double(t)));std::fill_n(bar.begin(),n,'=');}
-    else if(!final)bar[static_cast<size_t>(secs*5)%bw]='>';
+    else if(!final)bar[0]='>'; // no artificial animation while waiting
     std::ostringstream top;top<<"ROOTS ["<<bar<<"] ";
     if(final)top<<(success?"COMPLETE":"FAILED");
     else if(t)top<<std::fixed<<std::setprecision(0)<<100.*std::min(1.,double(d)/double(t))<<"% stage";
@@ -116,11 +181,13 @@ void render(State& s,Clock::time_point started,bool vt,bool final=false,bool suc
     }else if(t>1)desc+=" | "+std::to_string(d/1048576)+"/"+std::to_string(t/1048576)+" MiB";
     std::string last=s.activity.empty()?s.detail:s.activity;
     if(final){if(!s.error.empty())last=s.error;else if(success)last="Qualified plan "+s.completed;else if(!s.last.empty())last=s.last;}
-    if(vt)std::cout<<"\x1b[3A\r\x1b[2K\x1b[96m"<<clip(top.str(),width)<<"\x1b[0m\n\r\x1b[2K"<<clip(desc,width)<<"\n\r\x1b[2K"<<clip(last,width)<<"\n";
-    else std::cout<<clip(top.str(),width)<<"\n"<<clip(desc,width)<<"\n"<<clip(last,width)<<"\n";
-    std::cout.flush();
+    const Lines lines{clip(top.str(),width),clip(desc,width),clip(last,width)};
+    const auto stage=s.stage;
+    guard.unlock(); // Never block the native output reader on console I/O.
+    renderer.write(lines,width,stage,final);
 }
 int run(int argc,wchar_t** argv){
+    if(argc==2&&std::wstring(argv[1])==L"--self-test-render")return render_self_test();
     if(argc<2){std::cerr<<"Usage: roots-progress PLANNER [arguments]\n";return 2;}
     std::vector<const wchar_t*> args{L"python",L"-u"};
     for(int i=1;i<argc;++i)args.push_back(argv[i]);args.push_back(nullptr);
@@ -172,18 +239,20 @@ int run(int argc,wchar_t** argv){
         if(!pending.empty())state.consume(pending);
     });
     auto start=Clock::now(),last=start-std::chrono::seconds(10);
-    if(vt)std::cout<<"\n\n\n";
+    Renderer renderer(vt);
+    if(vt)std::cout<<"\n\n\n"<<std::flush;
+    render(state,start,renderer);
     for(;;){
         if(WaitForSingleObject(process.h,125)!=WAIT_TIMEOUT)break;
         if(cancelled){TerminateJobObject(job.h,130);WaitForSingleObject(process.h,INFINITE);break;}
         auto now=Clock::now();
-        if(vt||now-last>=std::chrono::seconds(5)){render(state,start,vt);last=now;}
+        if(now-last>=std::chrono::milliseconds(250)){render(state,start,renderer);last=now;}
     }
     DWORD code=1;GetExitCodeProcess(process.h,&code);
     // Closing job also closes any orphaned worker pipe writers.
     job.close();drain.join();
     bool ok=code==0&&!state.receipt.empty()&&!state.completed.empty();
-    render(state,start,vt,true,ok);
+    render(state,start,renderer,true,ok);
     if(!state.receipt.empty())std::cout<<state.receipt<<"\n";
     if(!ok&&!state.error.empty())std::cerr<<safe(state.error)<<"\n";
     if(cancelled)std::cerr<<"Compilation cancelled; unpublished attempt retained for inspection.\n";
