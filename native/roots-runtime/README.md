@@ -73,7 +73,7 @@ execution defaults are enabled by this milestone.
 ## Native CLI and owner planning
 
 Build target roots-runtime-cli. Commands are info, assembly [--aot-dir DIR],
-rcp-probe FILE --capacity (or measured --bandwidth-mbps N --decode-us N),
+rcp-probe FILE --capacity (or measured --bandwidth-mb-s N --decode-us N),
 and rct-probe FILE [--allow-error N]. The probes are bounded little-endian
 u32/f32 files, never whole model conversion. MB/s here is decimal bytes/us.
 Existing roots compile/optimize/treemap/run remain the model planner.

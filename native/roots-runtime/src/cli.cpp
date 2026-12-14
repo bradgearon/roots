@@ -9,7 +9,7 @@ namespace t=rt::isa;
 static void help() {
     std::cout<<"roots runtime info\n"
              <<"roots runtime assembly [--aot-dir DIRECTORY]\n"
-             <<"roots runtime rcp-probe FILE [--capacity | --bandwidth-mbps N --decode-us N]\n"
+             <<"roots runtime rcp-probe FILE [--capacity | --bandwidth-mb-s N --decode-us N]\n"
              <<"roots runtime rct-probe FILE [--allow-error N]\n"
              <<"Probe files: little-endian u32 or f32; bounded, read-only, no model conversion.\n";
 }
@@ -65,7 +65,7 @@ static int run(const std::vector<std::string>& args) {
         bool have_bandwidth=false,have_decode=false,capacity=false;
         for(size_t i=2;i<args.size();++i) {
             if(args[i]=="--capacity"&&!capacity){capacity=true;p.objective=rt::Objective::capacity;}
-            else if(args[i]=="--bandwidth-mbps"&&!have_bandwidth&&i+1<args.size()){
+            else if(args[i]=="--bandwidth-mb-s"&&!have_bandwidth&&i+1<args.size()){
                 p.transfer_bytes_per_us=number(args[++i]);have_bandwidth=true;
             } else if(args[i]=="--decode-us"&&!have_decode&&i+1<args.size()){
                 p.decode_us=number(args[++i]);have_decode=true;
@@ -91,6 +91,10 @@ static int run(const std::vector<std::string>& args) {
     throw std::invalid_argument("unknown runtime command or invalid arguments");
 }
 int main(int argc,char** argv) {
-    try {return run(std::vector<std::string>(argv+1,argv+argc));}
+    try {
+        // roots.cmd forwards its original argument vector without SHIFT/requoting.
+        int first=argc>1&&std::string_view(argv[1])=="runtime"?2:1;
+        return run(std::vector<std::string>(argv+first,argv+argc));
+    }
     catch(const std::exception& e){std::cerr<<"roots-runtime: "<<e.what()<<"\n";return 1;}
 }
