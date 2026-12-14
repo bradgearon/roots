@@ -90,10 +90,17 @@ does not require the original GGUF at replay. Calibration and candidate
 artifacts remain local for inspection; disk space must accommodate them.
 
 Conversion v1 is deliberately bounded: single-file eager non-MoE GGUF,
-Q8_0/F16/F32/BF16 ordinary two-dimensional FFN projections, current 16 GiB
-package limit, full CUDA device residency plus headroom. Archive selection
+Q6_K/Q8_0/F16/F32/BF16 ordinary two-dimensional FFN projections, current 64 GiB
+logical package limit, and either full or partial CUDA residency. Partial
+residency selects compressed projections only from the CUDA layer suffix;
+ordinary overflow layers remain in system RAM and execute on the CPU.
+The selected layer count is persisted. It is an admission estimate, not
+a guarantee that all runtime allocations fit. Dynamic per-token DMA paging
+is not yet combined with the RCT dispatch hook. The existing Gemma4 pager
+uses that same hook and cannot be enabled alongside RCT by setting a flag. Archive selection
 defaults to a maximum of 20 matrices; one smaller subset can be qualified if
-the first fails quality. A failed conversion publishes no model plan. Other
+the first fails quality. A failed conversion publishes no model plan. The source tuned RootsMap
+can still be discovered independently through treemap. Other
 quant types/architectures require a new encoder/runtime capability before
 automatic conversion. The chosen native package can still have stock tensors.
 
