@@ -1,0 +1,154 @@
+"""Sequential local comparison of installed GGML and Roots transport-only TTS.
+No reference audio, generated audio or raw engine logs are uploaded.
+"""
+import argparse
+import base64
+import hashlib
+import http.client
+import io
+import json
+import os
+import pathlib
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+P=pathlib.Path
+def executable(path):
+    path=P(path)
+    if path.is_dir(): path=path/"tts-server.exe"
+    if not path.is_file(): raise FileNotFoundError(path)
+    return path.resolve()
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1",0)); return s.getsockname()[1]
+
+def request(port,method,path,payload=None):
+    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=180)
+    try:
+        start=time.perf_counter()
+        conn.request(method,path,body=None if payload is None else json.dumps(payload).encode(),
+                     headers={"Content-Type":"application/json"} if payload is not None else {})
+        response=conn.getresponse()
+        if response.status!=200: raise RuntimeError(f"{path}: HTTP {response.status}")
+        parts=[]; first=None
+        while True:
+            chunk=response.read1(8192)
+            if not chunk: break
+            if first is None: first=(time.perf_counter()-start)*1000
+            parts.append(chunk)
+        return b"".join(parts),first,(time.perf_counter()-start)*1000
+    finally: conn.close()
+
+def pcm_result(raw,fmt):
+    if fmt=="wav":
+        with wave.open(io.BytesIO(raw),"rb") as f:
+            if (f.getframerate(),f.getnchannels(),f.getsampwidth())!=(24000,1,2):
+                raise RuntimeError("expected 24kHz mono PCM16")
+            raw=f.readframes(f.getnframes())
+    if not raw or len(raw)%2 or raw.startswith(b"RIFF"): raise RuntimeError("invalid PCM")
+    return len(raw)/48000,hashlib.sha256(raw).hexdigest()
+
+def compare_one(a,kind,exe,work):
+    port=free_port(); work.mkdir(parents=True,exist_ok=True)
+    native=kind=="roots"
+    env=dict(os.environ,ROOTS_AUDIO_GROUP_Q8="1",ROOTS_AUDIO_FUSE_SWIGLU="1",ROOTS_AUDIO_FRAME_GRAPH="1")
+    talker=a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf"
+    codec=a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf"
+    if native:
+        cmd=[str(exe),"--backend","roots","--roots-python",sys.executable,
+             "--roots-controller",str(P(__file__).with_name("qwen-native-session.py").resolve()),
+             "--alias","compare-tts","--port",str(port),"--",
+             "--build",str(a.native_build),"--model",str(talker),"--codec",str(codec),
+             "--reference",str(a.reference),"--work",str(work/"native-cache"),
+             "--storage-threads","8","--map-read-mib","128","--map-queue-depth","8",
+             "--map-io-chunk-kib","8192","--frames","32","--native-predictor",
+             "--stream-first-frames","1","--stream-chunk-frames","8"]
+        for stripe in a.stripe_dir: cmd+=["--stripe-dir",str(stripe)]
+    else:
+        cmd=[str(exe),"--model",str(talker),"--codec",str(codec),"--alias","compare-tts",
+             "--host","127.0.0.1","--port",str(port),"--lang","english"]
+    log_path=work/"server.log"
+    rows=[]
+    with log_path.open("wb") as log:
+        start=time.perf_counter()
+        proc=subprocess.Popen(cmd,env=env,cwd=str(exe.parent),stdout=log,stderr=subprocess.STDOUT)
+        try:
+            while True:
+                if proc.poll() is not None: raise RuntimeError(f"{kind} server exited {proc.returncode}; inspect private log")
+                if time.perf_counter()-start>600: raise RuntimeError(f"{kind} startup timeout")
+                try:
+                    request(port,"GET","/health"); break
+                except (OSError,RuntimeError): time.sleep(.05)
+            startup=(time.perf_counter()-start)*1000
+            voice_ms=None
+            if not native:
+                _,_,voice_ms=request(port,"POST","/v1/audio/voices",
+                    {"name":"elusiaa","wav_b64":base64.b64encode(a.reference.read_bytes()).decode()})
+            payload={"model":"compare-tts","voice":"elusiaa","input":a.text,"language":"english","seed":42}
+            warm,_,warm_ms=request(port,"POST","/v1/audio/speech",{**payload,"response_format":"wav"})
+            pcm_result(warm,"wav")
+            print(json.dumps({"backend":kind,"startup_ms":startup,"voice_registration_ms":voice_ms,
+                              "warmup_ms":warm_ms}),flush=True)
+            for i in range(a.repeat):
+                for fmt in ("pcm","wav"):
+                    raw,first,elapsed=request(port,"POST","/v1/audio/speech",{**payload,"response_format":fmt})
+                    seconds,digest=pcm_result(raw,fmt)
+                    row={"backend":kind,"index":i+1,"format":fmt,"first_byte_ms":first,
+                         "elapsed_ms":elapsed,"audio_seconds":seconds,"rtf":elapsed/1000/seconds,
+                         "pcm_sha256":digest}
+                    rows.append(row);print(json.dumps(row),flush=True)
+        finally:
+            if proc.poll() is None: proc.terminate()
+            try: proc.wait(timeout=15)
+            except subprocess.TimeoutExpired: proc.kill();proc.wait()
+    # Print numeric-only per-stage timing records, never raw text or audio.
+    for line in log_path.read_text(errors="replace").splitlines():
+        m=re.search(r"\[Perf\] (PromptBuild|CodecDecode|Total) ([0-9.]+) ms",line)
+        if m: print(json.dumps({"backend":kind,"stage":m[1],"ms":float(m[2])}),flush=True)
+        if line.startswith(("qwen_startup_","qwen_native_tts_request=","roots_audio_host_request=")):
+            fields={k:float(v) for k,v in re.findall(r"(\w+_ms)=([0-9.]+)",line)}
+            if fields: print(json.dumps({"backend":kind,"stage":line.split()[0].split("=")[0],**fields}),flush=True)
+    pred=work/"native-cache"/"code_pred.log"
+    graph_active=pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace")
+    if native: print(json.dumps({"backend":kind,"frame_graph_verified":graph_active}),flush=True)
+    summaries={}
+    for fmt in ("pcm","wav"):
+        selected=[r for r in rows if r["format"]==fmt]
+        summaries[fmt]={k:statistics.mean(r[k] for r in selected) for k in
+                        ("first_byte_ms","elapsed_ms","audio_seconds","rtf")}
+    return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
+            "frame_graph_verified":graph_active if native else None,"formats":summaries}
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--baseline",type=P,default=P(r"U:\six-stars-solution-2\engines\tts\tts-server"))
+    p.add_argument("--roots-server",type=P,default=P(r"U:\qwentts-roots-server\build-transport\Release\tts-server.exe"))
+    p.add_argument("--native-build",type=P,default=P(r"U:\roots-vulkan\build\memory-fabric-native\Release"))
+    p.add_argument("--models",type=P,default=P(os.environ.get("ROOTS_AUDIO_MODEL_DIR") or r"U:\six-stars-solution-2\models"))
+    p.add_argument("--reference",type=P,default=P(r"U:\roots-vulkan\elusiaa_clone.wav"))
+    p.add_argument("--work",type=P,default=P(r"U:\roots-vulkan\build\tts-server-comparison"))
+    p.add_argument("--stripe-dir",type=P,action="append",default=[])
+    p.add_argument("--repeat",type=int,default=10)
+    p.add_argument("--text",default="Welcome to the light.")
+    a=p.parse_args()
+    if not 1<=a.repeat<=50: p.error("repeat 1..50")
+    a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
+    a.stripe_dir=[x.resolve() for x in a.stripe_dir]
+    baseline=executable(a.baseline);roots=executable(a.roots_server)
+    for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
+        if not path.is_file(): raise FileNotFoundError(path)
+    a.work.mkdir(parents=True,exist_ok=True)
+    result={}
+    for kind,exe in (("ggml",baseline),("roots",roots)):
+        result[kind]=compare_one(a,kind,exe,a.work/kind)
+    print("COMPARISON "+json.dumps(result),flush=True)
+    (a.work/"comparison.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+
+if __name__=="__main__": main()
