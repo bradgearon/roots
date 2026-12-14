@@ -1,7 +1,20 @@
 # Private pinned model-loader replacement; never mutate the source checkout.
 set(loader "${ROOTS_LLAMA_SOURCE}/src/llama-model-loader.cpp")
 set(model "${ROOTS_LLAMA_SOURCE}/src/llama-model.cpp")
-file(READ "${loader}" source)
+# RootsMap may already have registered a generated model-loader replacement
+# in a merged checkout. Compose its changes with RCT instead of compiling
+# two complete definitions of llama_model_loader. Only use the mapped
+# file when it is actually registered in this configure (not a stale file).
+set(roots_mapped_loader "${CMAKE_CURRENT_BINARY_DIR}/roots-mapped-llama-model-loader.cpp")
+get_target_property(roots_loader_sources llama SOURCES)
+list(FIND roots_loader_sources "${roots_mapped_loader}" roots_mapped_loader_index)
+if(NOT roots_mapped_loader_index EQUAL -1)
+  file(READ "${roots_mapped_loader}" source)
+  set_source_files_properties("${roots_mapped_loader}" TARGET_DIRECTORY llama PROPERTIES HEADER_FILE_ONLY TRUE)
+  message(STATUS "Roots loader: composing RootsMap and RCT into one translation unit")
+else()
+  file(READ "${loader}" source)
+endif()
 set(old [=[    ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one]=])
