@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <array>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -98,8 +99,10 @@ static bool same(const std::vector<float>& a,const std::vector<float>& b){
         return std::isfinite(x)&&std::isfinite(y)&&std::bit_cast<std::uint32_t>(x)==std::bit_cast<std::uint32_t>(y);
     });
 }
+#include "fabric-pipeline.h"
 int main(int argc,char** argv)try{
-    need(argc==3,"usage: rax-fabric-check model.gguf fixture.rfx");
+    need(argc==3||(argc==4&&std::string(argv[3])=="--pipeline"),"usage: rax-fabric-check model.gguf fixture.rfx [--pipeline]");
+    const bool pipeline=argc==4;
     const auto a=read_fixture(argv[2]);auto source=std::make_shared<Source>(argv[1],a.file_bytes);
     std::cout<<"rax_fabric_source_validated=yes expected_model_bytes="<<a.file_bytes
         <<" persistent_read_handle=yes"<<std::endl;
@@ -287,6 +290,10 @@ int main(int argc,char** argv)try{
     cache.trim(tier::device).get();
     auto warm=phase("ram_repromotion");
     need(warm.source_bytes==cold.source_bytes&&warm.promoted_bytes==2*payload&&warm.provider_copy_bytes==2*payload,"RAM repromotion accounting");
+    if(pipeline){
+        cache.trim(tier::device).get();
+        comparisons+=run_fabric_pipeline(cache,ctx,a,scratch,unique,input,fill_input,expected);
+    }
     source->check();
     std::cout<<"rax_fabric_validated=yes type="<<a.type<<" groups="<<a.groups.size()
         <<" unique_experts="<<unique.size()<<" expert_payload_bytes="<<payload<<" exact_values="<<comparisons
