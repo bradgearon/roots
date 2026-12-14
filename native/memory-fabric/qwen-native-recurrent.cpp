@@ -5,6 +5,7 @@
 #include "tensor-cuda-executor.h"
 #include "tensor-ggml-lowering.h"
 #include "gguf-cuda-range-loader.h"
+#include "tensor-projection-group.h"
 #include <fstream>
 #include <iostream>
 #include <chrono>
@@ -29,6 +30,8 @@ struct reader{
 struct object{
     uint64_t bytes,offset=0;bool source=false,writable=false;
     std::vector<float> initial;address allocation{};
+    struct source_part{uint64_t file_offset,length,dest_offset;};
+    std::vector<source_part> parts;
 };
 int main(int argc,char** argv){
 #ifdef _WIN32
@@ -59,14 +62,53 @@ int main(int argc,char** argv){
             auto weight=allocate(t::dtype::f32,1,nc,r.floats(nc),true),dest=out(nr,nc);
             a::emit(p,t::op::rmsnorm,dest,input,weight,eps);return dest;
         };
-        auto projection=[&](uint16_t input,uint64_t n){
-            auto iv=t::reg(p,input);auto k=iv.shape[1],m=iv.shape[0];
+        const bool group_q8=[]{
+            auto v=std::getenv("ROOTS_AUDIO_GROUP_Q8");return v&&std::string(v)=="1";
+        }();
+        struct projection_source{t::dtype type;uint64_t rows,offset,length;};
+        auto read_projection=[&](uint16_t input,uint64_t n){
+            auto k=t::reg(p,input).shape[1];
             auto type=t::ggml_dtype(r.u32());auto offset=r.u64(),bytes=r.u64();
             require((type==t::dtype::f32||type==t::dtype::f16||type==t::dtype::q8_0)&&bytes==t::storage_bytes(type,n*k)&&(!t::is_quantized(type)||k%32==0),"session projection format");
             check_range(size,offset,bytes);
-            auto w=allocate(type,n,k,{},false,true,offset),dest=out(m,n);
-            auto op=type==t::dtype::f16?t::op::matmul_f16_weight:type==t::dtype::f32?t::op::matmul_f32_t:t::op::matmul_quantized;
+            return projection_source{type,n,offset,bytes};
+        };
+        auto emit_projection=[&](uint16_t input,projection_source src){
+            auto iv=t::reg(p,input);auto k=iv.shape[1],m=iv.shape[0];
+            auto w=allocate(src.type,src.rows,k,{},false,true,src.offset),dest=out(m,src.rows);
+            auto op=src.type==t::dtype::f16?t::op::matmul_f16_weight:src.type==t::dtype::f32?t::op::matmul_f32_t:t::op::matmul_quantized;
             a::emit(p,op,dest,input,w);return dest;
+        };
+        auto projection=[&](uint16_t input,uint64_t n){return emit_projection(input,read_projection(input,n));};
+        auto projection_group=[&](uint16_t input,std::initializer_list<uint64_t> sizes){
+            auto iv=t::reg(p,input);auto k=iv.shape[1],m=iv.shape[0];
+            std::vector<projection_source> sources;
+            uint64_t rows=0;bool eligible=group_q8&&m==1;
+            for(auto n:sizes){auto src=read_projection(input,n);sources.push_back(src);rows+=n;eligible=eligible&&src.type==t::dtype::q8_0;}
+            std::vector<uint16_t> results;
+            if(!eligible||rows>t::max_work/k){
+                for(auto src:sources)results.push_back(emit_projection(input,src));
+                return results;
+            }
+            // The grouped layout is chosen before loading. Original source
+            // offsets need not be adjacent; the same RootsMap loader scatters
+            // each immutable range to its packed destination.
+            auto w=allocate(t::dtype::q8_0,rows,k,{},false,true,sources[0].offset);
+            auto dest=out(1,rows);
+            auto weight=t::reg(p,w),output=t::reg(p,dest);
+            auto& object=objects.at(weight.address.object-1);
+            uint64_t row=0,offset=0;
+            for(auto src:sources){
+                object.parts.push_back({src.offset,src.length,offset});
+                require(p.registers.size()+2<=p.register_budget,"projection group register budget");
+                uint16_t wi=uint16_t(p.registers.size()),di=wi+1;
+                p.registers.push_back({{weight.address.object,offset,src.length},t::dtype::q8_0,2,{src.rows,k,0,0}});
+                p.registers.push_back({{output.address.object,row*4,src.rows*4},t::dtype::f32,2,{1,src.rows,0,0}});
+                a::emit(p,t::op::matmul_quantized,di,input,wi);results.push_back(di);
+                row+=src.rows;offset+=src.length;
+            }
+            require(row==rows&&offset==object.bytes,"projection group coverage");
+            return results;
         };
         auto input=out(1,d),pos=out(1,1);
         auto rope_table=[&](uint64_t count){
@@ -98,7 +140,8 @@ int main(int argc,char** argv){
         auto x=input;
         for(uint64_t layer=0;layer<layers;++layer){
             auto h=norm(x,1,d);
-            auto q=projection(h,qw),k=projection(h,kw),v=projection(h,kw);
+            auto qkv=projection_group(h,{qw,kw,kw});
+            auto q=qkv[0],k=qkv[1],v=qkv[2];
             q=qk(q,nq,qt);k=expand(qk(k,nk,kt));v=expand(v);
             auto packed=out(1+2*capacity,qw);
             auto qrow=a::slice(p,packed,0,qw,1,qw);
@@ -109,7 +152,7 @@ int main(int argc,char** argv){
             auto att=out(1,qw);a::emit(p,t::op::attention_window,att,packed,pos,float(nq));
             x=residual(x,projection(att,d));
             h=norm(x,1,d);
-            auto gate=projection(h,ff),up=projection(h,ff);
+            auto gu=projection_group(h,{ff,ff});auto gate=gu[0],up=gu[1];
             a::emit(p,t::op::silu,gate,gate);a::emit(p,t::op::mul,gate,gate,up);
             x=residual(x,projection(gate,d));
         }
@@ -118,9 +161,12 @@ int main(int argc,char** argv){
         std::vector<uint16_t> logits;
         for(uint64_t i=0;i<heads;++i)logits.push_back(projection(hidden,vocab));
         require(!r.remaining,"session plan trailing bytes");
+        size_t grouped=0,removed=0;
         auto phase=[&](size_t begin,size_t end){
             t::program q;q.registers=p.registers;q.register_budget=p.register_budget;q.work_budget=p.work_budget;
-            q.code.assign(p.code.begin()+begin,p.code.begin()+end);return t::schedule_subgraph(q);
+            q.code.assign(p.code.begin()+begin,p.code.begin()+end);
+            if(group_q8){auto lowered=t::lower_contiguous_q8_groups(q);grouped+=lowered.groups;removed+=lowered.removed;q=std::move(lowered.graph);}
+            return t::schedule_subgraph(q);
         };
         std::vector<t::program> programs;programs.push_back(phase(0,trunk_end));
         for(size_t h=0;h<heads;++h)programs.push_back(phase(trunk_end+h,trunk_end+h+1));
@@ -131,14 +177,18 @@ int main(int argc,char** argv){
         std::vector<t::cuda_binding> bindings;
         for(size_t i=0;i<objects.size();++i){
             auto& o=objects[i];o.allocation=mem.allocate("gpu",o.bytes);
-            if(o.source)weights.push_back({o.allocation,o.offset,o.bytes});
+            if(o.source){
+                if(o.parts.empty())weights.push_back({o.allocation,o.offset,o.bytes});
+                else for(auto part:o.parts)weights.push_back({fabric::offset(o.allocation,part.dest_offset),part.file_offset,part.length});
+            }
             else if(!o.writable)mem.upload(o.allocation,o.initial.data(),o.bytes);
             // Initializing mutable buffers also avoids speculative loads of uninitialized KV.
             else {std::vector<unsigned char> zero(host_size(o.bytes));mem.upload(o.allocation,zero.data(),o.bytes);}
             bindings.push_back({i+1,o.allocation,o.bytes,o.writable});
         }
         const auto loader=gguf_cuda_range_loader::load_batch(ctx,mem,model,weights,
-            gguf_cuda_range_loader::configured_workers(),gguf_cuda_range_loader::configured_map(model));
+            gguf_cuda_range_loader::configured_workers(),gguf_cuda_range_loader::configured_map(model),true,group_q8);
+        std::cerr<<"qwen_projection_grouping="<<(group_q8?"yes":"no")<<" groups="<<grouped<<" removed_projections="<<removed<<"\n";
         std::cerr<<"qwen_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes
             <<" bytes="<<loader.uploaded<<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
             <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";

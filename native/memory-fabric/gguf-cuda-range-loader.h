@@ -77,6 +77,22 @@ public:
         });
     }
     struct range_request{address dest;uint64_t offset,length;};
+    // Grouped loading is opt-in. Independent ranges in one allocation
+    // may be populated in parallel, but overlapping writes never may.
+    static void validate_destinations(const std::vector<range_request>& ranges,bool slices){
+        for(size_t i=0;i<ranges.size();++i){
+            const auto& a=ranges[i];
+            if(!a.length||a.length>UINT64_MAX-a.dest.offset)throw std::invalid_argument("GGUF destination extent");
+            for(size_t j=0;j<i;++j){
+                const auto& b=ranges[j];
+                if(a.dest.hardware_id!=b.dest.hardware_id||a.dest.registration_id!=b.dest.registration_id)continue;
+                if(!slices||a.dest.generation!=b.dest.generation||
+                   (a.dest.offset<b.dest.offset+b.length&&b.dest.offset<a.dest.offset+a.length))
+                    throw std::invalid_argument("duplicate or overlapping GGUF destination object");
+            }
+        }
+    }
+
     // One lease for all destinations. Each worker owns a separate file,
     // aligned staging pair and DMA stream. No callback re-enters fabric.
     // All workers join and all streams retire before any tensor is published.
@@ -97,7 +113,8 @@ public:
     // file windows with pinned CUDA DMA. Audio currently uses trusted local
     // RootsMap generations, not RCT's full VerifiedAhead block hashes.
     static batch_stats load_array(std::shared_ptr<native_cuda_context> ctx,fabric& mem,
-            striped::layout layout,const std::vector<range_request>& ranges){
+            striped::layout layout,const std::vector<range_request>& ranges,bool slices=false){
+        validate_destinations(ranges,slices);
         const auto started=std::chrono::steady_clock::now();
         const auto depth=env_integer("ROOTS_AUDIO_MAP_QUEUE_DEPTH",
 #ifdef _WIN32
@@ -117,8 +134,6 @@ public:
         for(size_t i=0;i<ranges.size();++i){
             auto& r=ranges[i];check_range(reader.size(),r.offset,r.length);
             if(!r.length)throw std::invalid_argument("empty GGUF range");
-            for(size_t j=0;j<i;++j)if(r.dest.registration_id==ranges[j].dest.registration_id&&r.dest.hardware_id==ranges[j].dest.hardware_id)
-                throw std::invalid_argument("duplicate GGUF destination object");
             bindings.push_back({r.dest,r.length,true});order.push_back(i);
         }
         std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return ranges[a].offset<ranges[b].offset;});
@@ -182,7 +197,7 @@ public:
     }
     static batch_stats load_batch(std::shared_ptr<native_cuda_context> ctx,fabric& mem,
             const std::filesystem::path& original,const std::vector<range_request>& ranges,
-            unsigned workers=4,const std::filesystem::path& trusted_map={},bool use_array=true){
+            unsigned workers=4,const std::filesystem::path& trusted_map={},bool use_array=true,bool slices=false){
         if(ranges.empty())return {};
         if(!workers||workers>8||ranges.size()>16384)throw std::invalid_argument("GGUF batch limits");
         const auto size=std::filesystem::file_size(original);
@@ -195,7 +210,8 @@ public:
         if(layout.size!=size)throw std::invalid_argument("GGUF RootsMap source size mismatch");
         for(size_t i=0;i<lengths.size();++i)
             if(std::filesystem::file_size(layout.files[i])!=lengths[i])throw std::runtime_error("GGUF RootsMap shard length mismatch");
-        if(use_array&&!trusted_map.empty())return load_array(ctx,mem,std::move(layout),ranges);
+        if(use_array&&!trusted_map.empty())return load_array(ctx,mem,std::move(layout),ranges,slices);
+        validate_destinations(ranges,slices);
         std::vector<fabric::native_binding> bindings;
         struct task{size_t destination,lane;uint64_t offset,relative,length;};
         std::vector<task> tasks;
@@ -203,9 +219,6 @@ public:
         for(size_t i=0;i<ranges.size();++i){
             const auto& r=ranges[i];check_range(size,r.offset,r.length);
             if(!r.length)throw std::invalid_argument("empty GGUF range");
-            // This entry point is for disjoint whole objects, not aliases.
-            for(size_t j=0;j<i;++j)if(r.dest.registration_id==ranges[j].dest.registration_id&&r.dest.hardware_id==ranges[j].dest.hardware_id)
-                throw std::invalid_argument("duplicate GGUF destination object");
             bindings.push_back({r.dest,r.length,true});
             auto it=std::lower_bound(layout.regions.begin(),layout.regions.end(),r.offset,
                 [](const striped::region& x,uint64_t value){return x.logical+x.length<=value;});

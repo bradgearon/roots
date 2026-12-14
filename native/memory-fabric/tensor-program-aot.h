@@ -1,6 +1,7 @@
 #pragma once
 #include "tensor-cuda-ptx.h"
 #include "tensor-source-id.h"
+#include "tensor-projection-group.h"
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -34,7 +35,15 @@ inline void emit_program_modules(const std::vector<program>& programs,const std:
         }
         if(!in.eof())throw std::runtime_error("read PTX inventory");
     }
-    for(auto& p:programs)for(bool fuse:{false,true}){
+    // Include both original and safely grouped graph specializations.
+    // Static projection kernels are emitted by tensor-emit-ptx.cpp.
+    std::vector<program> variants;
+    for(const auto& p:programs){
+        variants.push_back(p);
+        auto grouped=lower_contiguous_q8_groups(p);
+        if(grouped.groups)variants.push_back(std::move(grouped.graph));
+    }
+    for(auto& p:variants)for(bool fuse:{false,true}){
         auto plan=compile(p,fuse);
         std::vector<cuda_detail::encoded> words;words.reserve(p.code.size());
         for(auto i:p.code)words.push_back(cuda_detail::encode(i));

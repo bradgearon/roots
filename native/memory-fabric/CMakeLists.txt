@@ -128,6 +128,13 @@ add_test(NAME memory-fabric-tensor-range-dependencies COMMAND roots-tensor-range
 add_executable(roots-tiered-residency-check tiered-residency-check.cpp)
 target_link_libraries(roots-tiered-residency-check PRIVATE roots-memory-fabric)
 add_test(NAME memory-fabric-tiered-residency COMMAND roots-tiered-residency-check)
+add_executable(roots-adaptive-execution-check adaptive-execution-check.cpp)
+target_link_libraries(roots-adaptive-execution-check PRIVATE roots-memory-fabric)
+if(WIN32)
+  target_compile_definitions(roots-adaptive-execution-check PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+endif()
+add_test(NAME memory-fabric-adaptive-execution COMMAND roots-adaptive-execution-check "${CMAKE_CURRENT_BINARY_DIR}/adaptive-execution-fixture")
+
 
 # Native NVIDIA driver only. Independent of Vulkan, cudart and nvcc.
 option(ROOTS_MEMORY_FABRIC_CUDA_DRIVER "Build direct CUDA driver residency/compute test" OFF)
