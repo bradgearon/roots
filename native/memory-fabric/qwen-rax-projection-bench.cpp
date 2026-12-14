@@ -63,15 +63,16 @@ int main(int argc,char** argv)try{
     t::cuda_executor::prepared_graph ticket,split_ticket;
     t::program split=p;auto split_bindings=bindings;
     if(!segments.empty()){
-        split.registers.resize(1);split.code.clear();split_bindings.resize(1);
+        // Register each physical allocation once (input=1, weights=2,
+        // output=3). Individual projections are bounded register views,
+        // not extra bindings to the same fabric registration.
+        split.registers.resize(1);split.code.clear();
         uint64_t row=0;
         for(auto n:segments){
             const uint64_t bytes=n*cols/32*34,out_bytes=n*4;
             uint16_t wi=uint16_t(split.registers.size()),yi=wi+1;
-            split.registers.push_back({{uint64_t(wi)+1,0,bytes},t::dtype::q8_0,2,{n,cols,0,0}});
-            split.registers.push_back({{uint64_t(yi)+1,0,out_bytes},t::dtype::f32,2,{1,n,0,0}});
-            split_bindings.push_back({uint64_t(wi)+1,fabric::offset(w,row*cols/32*34),bytes,false});
-            split_bindings.push_back({uint64_t(yi)+1,fabric::offset(y,row*4),out_bytes,true});
+            split.registers.push_back({{2,row*cols/32*34,bytes},t::dtype::q8_0,2,{n,cols,0,0}});
+            split.registers.push_back({{3,row*4,out_bytes},t::dtype::f32,2,{1,n,0,0}});
             split.code.push_back({t::op::matmul_quantized,yi,0,wi});row+=n;
         }
     }
