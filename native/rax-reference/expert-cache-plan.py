@@ -107,7 +107,7 @@ def select_pins(training, sizes, budget):
     return pins
 
 
-def replay(batches, sizes, gpu_budget, ram_budget, pins=frozenset()):
+def replay(batches, sizes, gpu_budget, ram_budget, pins=frozenset(), warm_ram=False):
     require(batches and gpu_budget > 0 and ram_budget >= 0, 'invalid replay budget or empty trace')
     require(all(sizes[k] > 0 for _, keys in batches for k in keys), 'empty region')
     peak_batch = max(sum(sizes[k] for k in keys) for _, keys in batches)
@@ -115,7 +115,13 @@ def replay(batches, sizes, gpu_budget, ram_budget, pins=frozenset()):
     require(sum(sizes[k] for k in pins) + peak_batch <= gpu_budget, 'pins leave insufficient batch headroom')
     gpu, ram = collections.OrderedDict(), collections.OrderedDict()
     gbytes = rbytes = 0
+    if warm_ram:
+        require(sum(sizes.values()) <= ram_budget, 'complete immutable RAM backing exceeds budget')
+        ram.update((k, None) for k in sorted(sizes))
+        rbytes = sum(sizes.values())
+    initial_ram_bytes = rbytes
     m = collections.Counter()
+    m['peak_ram_bytes'] = rbytes
     tokens = collections.defaultdict(collections.Counter)
     seen = set()
     for token, keys in batches:
@@ -152,7 +158,7 @@ def replay(batches, sizes, gpu_budget, ram_budget, pins=frozenset()):
     unique = sum(sizes[k] for k in seen)
     require(m['upload_bytes'] >= unique, 'cold compulsory upload lower bound')
     return dict(m, tokens=len(tokens), batches=len(batches), max_group_bytes=peak_batch,
-                unique_cold_bytes=unique, pinned_budget_bytes=sum(sizes[k] for k in pins),
+                unique_cold_bytes=unique, startup_ram_preload_bytes=initial_ram_bytes, warm_ram=warm_ram, pinned_budget_bytes=sum(sizes[k] for k in pins),
                 gpu_resident_bytes=gbytes, ram_resident_bytes=rbytes, gpu_download_bytes=0,
                 worst_token_upload_bytes=max(t['upload_bytes'] for t in tokens.values()),
                 worst_token_source_read_bytes=max(t['source_read_bytes'] for t in tokens.values())) | {
@@ -178,6 +184,14 @@ def selftest():
     require((r['selected_bytes'], r['upload_bytes'], r['source_read_bytes'], r['gpu_hit_bytes'], r['gpu_download_bytes']) == (26, 19, 12, 7, 0), 'known LRU counts')
     r = replay(batches, sizes, 12, 0)
     require(r['upload_bytes'] == r['source_read_bytes'] == 12, 'fully resident cold bound')
+    r = replay(batches, sizes, 9, 12, warm_ram=True)
+    require(r['source_read_bytes'] == 0 and r['upload_bytes'] == r['ram_hit_bytes'] == 19 and r['startup_ram_preload_bytes'] == 12, 'warm immutable backing')
+    try:
+        replay(batches, sizes, 9, 11, warm_ram=True)
+    except ValueError:
+        pass
+    else:
+        raise ValueError('overbudget warm preload accepted')
     require(select_pins(batches, sizes, 4) == {'A'}, 'deterministic pins')
     for cap in (0, 8):
         try:
@@ -222,6 +236,28 @@ def selftest():
     print('rax_expert_cache_selftest=yes byte_conservation=yes atomic_batches=yes synthetic_trace=yes physical_traffic_measured=no')
 
 
+def write_fabric_fixture(path, file_bytes, tensors, batches, tensor=None, count=8):
+    """Bounded real-weight fixture: use observed IDs, synthetic activations.
+    No weight reads or payload duplication. The runtime will use real ranges.
+    """
+    candidates = sorted(n for n,t in tensors.items() if t['type'] in (12,13))
+    require(candidates, 'no shared-route expert tensor')
+    name = tensor or candidates[0]
+    require(name in candidates, 'fixture requires Q4_K/Q5_K expert tensor')
+    t = tensors[name]
+    selected = [keys for _,keys in batches if keys and keys[0][0] == name][:count]
+    require(selected and all(all(k[0] == name for k in keys) for keys in selected), 'fixture observations missing')
+    # Replay keys are unique; fixture qualifies region addressing and
+    # broadcast preparation, not duplicate routing semantics.
+    with path.open('x', encoding='utf-8') as f:
+        f.write('RFX1 ' + ' '.join(str(x) for x in (file_bytes,t['file_offset'],t['type'],t['rows'],t['cols'],t['experts'],t['expert_bytes'],len(selected))) + '\n')
+        for keys in selected:
+            f.write('B ' + str(len(keys)) + ' ' + ' '.join(str(k[1]) for k in keys) + '\n')
+        f.write('END\n')
+    print('rax_fabric_fixture=yes tensor=' + name, 'groups=' + str(len(selected)),
+          'weights=original_gguf activations=synthetic')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('model', type=pathlib.Path, nargs='?')
@@ -233,6 +269,9 @@ def main():
     p.add_argument('--target-tps', type=float, default=160.)
     p.add_argument('--json', type=pathlib.Path)
     p.add_argument('--self-test', action='store_true')
+    p.add_argument('--fabric-fixture', type=pathlib.Path, help='write bounded real-weight execution fixture')
+    p.add_argument('--fixture-tensor', help='exact catalog name (default first Q4_K/Q5_K expert tensor)')
+    p.add_argument('--fixture-groups', type=int, default=8)
     a = p.parse_args()
     if a.self_test:
         selftest(); return
@@ -241,6 +280,10 @@ def main():
     require(all(math.isfinite(v) and 0 <= v <= 1e6 for v in vals) and min(a.gpu_gib, a.link_gb_s, a.storage_gb_s, a.target_tps) > 0, 'invalid scenario')
     size, tensors = model_catalog(a.model)
     batches = read_trace(a.trace, size, tensors)
+    require(1 <= a.fixture_groups <= 32, 'fixture group limit')
+    if a.fabric_fixture:
+        require(a.fabric_fixture.resolve() not in (a.model.resolve(), a.trace.resolve()), 'fixture would overwrite input')
+        write_fabric_fixture(a.fabric_fixture, size, tensors, batches, a.fixture_tensor, a.fixture_groups)
     sizes = {(name, e): t['expert_bytes'] for name, t in tensors.items() for e in range(t['experts'])}
     g, r = int(a.gpu_gib * GIB), int(a.ram_gib * GIB)
     train = [b for b in batches if b[0][0] == 0]; test = [b for b in batches if b[0][0] == 1]
@@ -248,9 +291,12 @@ def main():
     require(g >= peak_batch, 'GPU expert budget below maximum batch')
     pins = select_pins(train, sizes, g - peak_batch)
     policies = [('lru_all', batches, set()), ('lru_heldout_cold', test, set()), ('trained_lazy_pins_heldout_cold', test, pins)]
+    policies = [(name, seq, locked, False) for name, seq, locked in policies]
+    if sum(sizes.values()) <= r:
+        policies += [('lru_all_warm_ram', batches, set(), True), ('lru_heldout_warm_ram', test, set(), True)]
     reports = {}
-    for name, seq, locked in policies:
-        m = scenario(replay(seq, sizes, g, r, locked), a.link_gb_s * 1e9, a.storage_gb_s * 1e9, a.target_tps)
+    for name, seq, locked, warm in policies:
+        m = scenario(replay(seq, sizes, g, r, locked, warm_ram=warm), a.link_gb_s * 1e9, a.storage_gb_s * 1e9, a.target_tps)
         reports[name] = m
         print('rax_expert_cache', 'policy=' + name, 'tokens=' + str(m['tokens']),
               'mean_upload_MB=' + f"{m['mean_upload_bytes_per_token']/1e6:.3f}",
@@ -258,7 +304,9 @@ def main():
               'gpu_byte_hit_rate=' + f"{m['gpu_byte_hit_rate']:.6f}",
               'required_gpu_byte_hit_rate=' + f"{m['required_gpu_byte_hit_rate']:.6f}",
               'optimistic_transfer_only_tps=' + str(m['optimistic_transfer_only_tps']),
-              'mean_transfer_budget_pass=' + str(m['mean_transfer_budget_pass']).lower())
+              'mean_transfer_budget_pass=' + str(m['mean_transfer_budget_pass']).lower(),
+              'startup_ram_preload_MB=' + f"{m['startup_ram_preload_bytes']/1e6:.3f}",
+              'gpu_evictions=' + str(m.get('gpu_evictions',0)))
     best = min(('lru_heldout_cold', 'trained_lazy_pins_heldout_cold'), key=lambda k: (max(reports[k]['mean_upload_bytes_per_token']/(a.link_gb_s*1e9), reports[k]['mean_source_bytes_per_token']/(a.storage_gb_s*1e9)), reports[k]['upload_bytes'], reports[k]['source_read_bytes']))
     report = dict(format='RMP1', model_file_bytes=size, identity='extent_and_geometry_only', tensors=tensors,
                   expert_storage_bytes=sum(t['stored_bytes'] for t in tensors.values()), max_group_bytes=peak_batch,
