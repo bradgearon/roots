@@ -1244,6 +1244,16 @@ static OptimizedPlan read_optimized_plan(const fs::path& path){
         digest(result.package/"package.rct")==identity,"optimized plan package identity");
     auto packed=roots::memory::striped::read_packed_map(result.map);
     require(fs::file_size(result.package/"base.gguf")==packed.logical.size,"optimized plan base extent");
+    std::ifstream z(result.package/"compact.zero-blocks",std::ios::binary);
+    std::string zero_tag,zero_extra;std::uint64_t block=0,count=0;
+    require(bool(z>>zero_tag>>block>>count)&&zero_tag=="RCZ1"&&block==packed.block&&count<=packed.zeros.size(),
+        "optimized plan compact mask geometry");
+    std::vector<unsigned char> mask(packed.zeros.size(),0);
+    for(std::uint64_t j=0;j<count;++j){
+        std::uint64_t i=0;require(bool(z>>i)&&i<mask.size()&&!mask[std::size_t(i)],"optimized plan compact mask index");
+        mask[std::size_t(i)]=1;
+    }
+    require(!(z>>zero_extra)&&mask==packed.zeros,"optimized plan compact mask binding");
     for(std::size_t i=0;i<packed.lengths.size();++i)
         require(fs::file_size(packed.logical.files[i])==packed.lengths[i],"optimized plan shard extent");
     return result;
