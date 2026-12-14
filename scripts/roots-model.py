@@ -233,6 +233,13 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens,qualificati
         ttft_ms=float(s[0]["ttft_median_ms"]),
         first_token_from_launch_ms=float(boot[0]["startup_ms"])+float(g[0]["request_ttft_ms"]))
     if stream:row["streaming"]=overlap[0]
+    if "--rax-live" in extra:
+        admission=fields(result,"rax_speed_admission=yes")
+        require(len(admission)==1,"RAX admission timing missing; rebuild native runtime")
+        cost=float(admission[0]["elapsed_ms"])
+        require(math.isfinite(cost) and cost>=0,"invalid RAX admission time")
+        row["rax_admission_ms"]=cost
+        row["first_token_from_launch_ms"]=row["startup_ms"]+cost+row["ttft_ms"]
     require(all(math.isfinite(v) and v>0 for k,v in row.items() if k in ("startup_ms","decode_tps","prefill_ms","ttft_ms")),"bad RCT timings")
     return row
 
@@ -374,19 +381,24 @@ def select_route(rows,goal,minimum=5):
 def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualification="full"):
     if policy=="off":return
     baseline=select_route([x for x in rows if "--cuda-streaming" not in x["args"]],goal)
+    family="all" if policy in ("auto","all") else policy
+    label="rax-"+family
     try:
-        candidate=rct_trial(engine,Path(baseline["package"]),[*baseline["args"],"--rax-live","4","--rax-backend-filter","q6"],
-            entry,"rax-q6",prompt,context,tokens,qualification)
-        log=(entry/"rax-q6.log").read_text(encoding="utf-8",errors="replace")
+        candidate=rct_trial(engine,Path(baseline["package"]),[*baseline["args"],"--rax-live","4","--rax-backend-filter",family],
+            entry,label,prompt,context,tokens,qualification)
+        log=(entry/(label+".log")).read_text(encoding="utf-8",errors="replace")
         coverage=fields(log,"rax_backend_coverage=yes")
-        require(coverage and int(coverage[-1].get("q6_matrices",0))>0,"Q6 RAX has no live backend submissions")
-        require(candidate["token_sha256"]==baseline["token_sha256"],"Q6 RAX token parity rejected")
-        # The native RAX audit currently requires independent warmup and
-        # speed-test mode. Do not silently select it as a one-shot route.
-        rows.append(dict(candidate,package=baseline["package"],tokens=baseline["tokens"],benchmark_only=True,
-            admission="qualified benchmark; single-request RAX runtime pending"))
+        require(len(coverage)==1 and int(coverage[0].get("submitted_matrices",0))>0 and
+            int(coverage[0].get("host_submissions",0))>0,"RAX has no live backend submissions")
+        require(candidate["token_sha256"]==baseline["token_sha256"],"RAX token parity rejected")
+        # Benchmark and ordinary requests use the same per-loaded-model
+        # audited backend. Retain a stock candidate and charge admission.
+        candidate["rax_coverage"]=coverage[0]
+        rows.append(dict(candidate,package=baseline["package"],tokens=baseline["tokens"],
+            admission="per-loaded-model shadow audit and fresh backend context"))
     except (ValueError,OSError,subprocess.SubprocessError) as e:
         failures.append(str(e));progress("detail","RAX fallback",str(e))
+
 
 def preferred_map(model, explicit=None):
     if explicit:
@@ -643,15 +655,31 @@ def replay(a):
     p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
     prompt=a.prompt or c["prompt"];tokens=a.tokens or c["tokens"]
     require(1<=tokens<=1024,"token limit")
+    require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
     if c["format"]=="gguf":
+        require(a.rax in ("plan","off") and not a.benchmark and not a.interactive,"these options require an RCT plan")
         cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",prompt,"--tokens",tokens]
     else:
-        cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--prompt",prompt,"--tokens",tokens,*profile_args(p)]
+        flags=profile_args(p)
+        if a.rax!="plan":
+            for flag in ("--rax-live","--rax-backend-filter"):
+                if flag in flags:
+                    i=flags.index(flag);del flags[i:i+2]
+            if a.rax!="off":
+                require("--cuda-streaming" not in flags,"RAX requires non-streaming route; requalify with quick mode")
+                flags+=["--rax-live","4","--rax-backend-filter",a.rax]
+        if a.interactive:
+            require("--cuda-streaming" not in flags,"interactive requires non-streaming route")
+        cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--tokens",tokens,*flags]
+        if a.interactive:cmd+=["--interactive"]
+        else:cmd+=["--prompt",prompt]
+        if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
     env=dict(os.environ)
     if c["format"]=="rct":
         chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
         env["ROOTS_RCT_QUALIFICATION"]="full" if a.full_audit else chosen.get("qualification","full")
     return subprocess.run([str(v) for v in cmd],check=False,env=env).returncode
+
 
 def packed_flags(packed):
     return ["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
@@ -708,7 +736,7 @@ def main():
     q.add_argument("--coverage",choices=("ffn","projections"),default="ffn")
     q.add_argument("--encoder",choices=("cpu","cuda"),default="cpu",help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
     q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
-    q.add_argument("--rax",choices=("off","q6"),default="off")
+    q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--qualification",choices=("quick","full"),default="quick",help="16-token sampled validation or 96-token full diagnostic suite")
@@ -718,11 +746,14 @@ def main():
     b=sub.add_parser("requalify",help="Benchmark an existing RCT package without reencoding")
     b.add_argument("--plan",type=Path,required=True);b.add_argument("--engine",type=Path);b.add_argument("--map",type=Path)
     b.add_argument("--layers",type=int);b.add_argument("--goal",choices=("startup","decode","total"))
-    b.add_argument("--rax",choices=("off","q6"),default="off")
+    b.add_argument("--rax",choices=("off","auto","all","q6"),default="auto")
     b.add_argument("--qualification",choices=("quick","full"),default="quick")
     r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
+    r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
+    r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
+    r.add_argument("--interactive",action="store_true",help="Keep the native model loaded for independent prompts")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
     t.add_argument("--device");t.add_argument("--out",type=Path)
