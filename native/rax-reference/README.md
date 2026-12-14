@@ -497,10 +497,10 @@ gate/up and down projections, across two stock prompt continuations:
 
     rax-live-probe model.gguf 20 32 --moe-trace gemma.rmt
 
-This is a read-only stock diagnostic. It isolates each CUDA0
+This is a read-only stock diagnostic. It isolates each CPU or CUDA0
 MUL_MAT_ID, synchronizes and reads IDs before the next node can reuse
 the buffers. No RAX or paging output is installed. Complete stock
-decoder bit parity, all observed CUDA nodes captured, no other-device
+decoder bit parity, all observed CPU and CUDA0 nodes captured, no unsupported-device
 MoE nodes, and at least one observation per token are required before
 writing an RMT1 trace. The footer is mandatory. No CUDA change.
 The trace contains tensor geometry, original graph tensor names,
@@ -514,7 +514,7 @@ It is not a production identity or authenticated source manifest.
 Use the same immutable model file. The CPU replay verifies every
 record against the exact cataloged expert tensor shapes, byte extents,
 and top-k metadata, rejects split GGUF and incomplete/duplicate
-projections, and normalizes the known CUDA0 temporary-name decoration.
+projections, and normalizes the known CPU/CUDA0 temporary-name decorations.
 Each expert region starts at tensor file_offset + expert_id *
 expert_bytes. Model data is not read. RMP1 contains source range
 geometry and modeled counters, not live allocation handles or an
@@ -551,3 +551,23 @@ step is attaching these ranges to real RootsMap/fabric leases and a
 routed slot-address table. This commit implements neither DMA paging
 nor compressed tensor admission. Existing --moe-native is unchanged;
 reuse the already compiled RAX archive and build the C++ probe only.
+
+
+### RAX 3.4.1 — mixed CPU/CUDA routing capture
+
+The 20-layer Gemma run had 2432 CUDA MoE nodes, 1408 nodes on
+other backends, zero skipped CUDA observations and all 16,777,216
+decoder logits bit-identical. The original trace gate rejected this
+partially offloaded model because it captured CUDA0 only.
+
+Record CPU and CUDA0 nodes in the same ordered RMT1 stream. CPU
+capture accepts bounded host-backed tensors (including pinned host
+buffers) and reads IDs through the existing backend API after stock
+execution. Native RAX ownership and numerical gates are unchanged.
+Require matching per-backend counts on each prompt; unsupported
+devices, skipped records, incomplete coverage or altered stock logits
+still prevent publication. The replay keeps full GGUF catalog coverage
+mandatory. It resolves known CPU/CUDA0 copy names and rejects unknown
+or mismatched geometry. The trace describes hypothetical placement,
+not actual GPU residency or DMA. No need to raise GPU layers or compile
+any CUDA files. A missing trace now yields an actionable CLI error.
