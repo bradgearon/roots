@@ -175,12 +175,26 @@ def encode_rct(a,entry,source,info,engine,probe):
     # a matrix reconstruction score. This is approximate, not token parity
     # against the original model. Native package runs are checked separately.
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct")
-    report=run([probe,"test",package/"base.gguf",selection,weights],entry/"quality.log",env=env)
-    q=fields(report,"rct_whole_validated=yes")
-    require(len(q)==1 and q[0].get("quality_qualified")=="yes","RCT teacher-forced quality rejected")
-    quality={k:float(q[0][k]) for k in ("top1_agreement","mean_kl","teacher_nll_delta")}
-    require(all(math.isfinite(v) for v in quality.values()) and quality["top1_agreement"]>=a.min_agreement
-        and quality["mean_kl"]<=a.max_kl and quality["teacher_nll_delta"]<=a.max_nll,"RCT requested quality policy rejected")
+    def qualify(label):
+        report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
+        q=fields(report,"rct_whole_validated=yes")
+        require(len(q)==1,"missing RCT teacher-forced quality report")
+        values={k:float(q[0][k]) for k in ("top1_agreement","mean_kl","teacher_nll_delta")}
+        ok=q[0].get("quality_qualified")=="yes" and all(math.isfinite(v) for v in values.values()) and \
+            values["top1_agreement"]>=a.min_agreement and values["mean_kl"]<=a.max_kl and values["teacher_nll_delta"]<=a.max_nll
+        return ok,values
+    ok,quality=qualify("quality")
+    if not ok and len(selected)>1:
+        # One bounded fallback: reduce the candidate coverage, reuse the
+        # encoded archives, and repeat held-out decoder qualification.
+        keep=max(1,len(selected)//2)
+        selected=selected[:keep];records=records[:keep]
+        write_selection(selection,selected)
+        ok,quality=qualify("quality-reduced")
+    require(ok,"RCT teacher-forced quality policy rejected; no package published")
+    require(sum(r[1] for r in records)<sum(r[5] for r in selected),"qualified RCT subset does not save resident weight bytes")
+    quality["selected_matrices"]=len(selected)
+    quality["teacher_tokens"]=96
     block=MIB;hashes=[];whole=hashlib.sha256()
     with (package/"base.gguf").open("rb") as f:
         for data in iter(lambda:f.read(block),b""):
@@ -300,9 +314,13 @@ def main_prepare(a):
 def validate(p,verify_source=False):
     c=p["config"]
     select_gpu(c["device_uuid"])
-    current=opt.identity(c["source"]["path"],verify_source)
-    expected=c["source"] if verify_source else {k:v for k,v in c["source"].items() if k!="sha256"}
-    require(c["schema"]==1 and current==expected,"source model identity changed")
+    require(c["schema"]==1 and c["planner"]==sha(Path(__file__)) and c["optimizer"]==sha(ROOT/"scripts/roots-optimize.py"),"model plan schema or planner changed; replan")
+    if c["format"]=="gguf" or verify_source:
+        current=opt.identity(c["source"]["path"],verify_source)
+        expected=c["source"] if verify_source else {k:v for k,v in c["source"].items() if k!="sha256"}
+        require(current==expected,"source model identity changed")
+    # The native RCT package is self-contained; the original GGUF is not
+    # a runtime dependency. Its digest remains in the preparation provenance.
     require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],"runtime or hardware changed; replan")
     if c["format"]=="gguf":
         require(sha(Path(p["profile"]))==p["profile_sha256"],"stock profile changed")
