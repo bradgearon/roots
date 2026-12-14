@@ -117,3 +117,53 @@ CTest adds a borrowed-stream runtime test for all eight existing packed CUDA for
     python native/rax-reference/weight-plan.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --gpu-exe build/rax-reference/Release/rax-optimized-gpu.exe --runtime-only --gpu-rows 4096
 
 Use --runtime-only to avoid repeating the previous real-model int8 route benchmarks. Existing int8 tests and the working Spark model are unchanged. Next gate: capture real activations and compare model-level logits against the current stock backend before enabling a fast route in the host.
+
+
+## RAX 2.4 — real decoder smoke qualification
+
+The RAX 2.3 qualification passed all five tests. On the recorded Gemma
+samples, the two-digit residual route was up to 3.22x faster than the
+direct FP32 packed kernel, with projection relative L2 about 3e-5.
+Those are not stock llama.cpp speedups. The next gate is the actual
+decoder and real FP32 inputs.
+
+Build the opt-in probe with the existing pinned clean llama.cpp b11960
+checkout (worker default U:\llama-roots-stock):
+
+    cmake -S native/roots-llama -B build/rax-live -G "Visual Studio 17 2022" -A x64 -DROOTS_LLAMA_SOURCE=U:/llama-roots-stock -DROOTS_LLAMA_CUDA=ON -DROOTS_LLAMA_VMM=ON -DROOTS_LLAMA_LIVE_GRAPH=ON -DROOTS_LLAMA_RAX_PROBE=ON -DCMAKE_CUDA_ARCHITECTURES=120
+    cmake --build build/rax-live --config Release --target rax-live-probe --parallel 4
+    build/rax-live/Release/rax-live-probe.exe "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" 24 8
+
+Arguments: model path, number of GPU layers (1..256, default 24), single
+token decode steps per prompt (2..32, default 8), optional
+--require-quality (nonzero if no candidate passes the smoke criterion).
+Reduce GPU layers if the model/context does not fit; the 26B GGUF plus
+runtime allocations may exceed a 16 GB GPU. Run Spark with a suitable
+higher GPU-layer count separately. The test loads each model only once.
+
+The probe runs stock prefill, then teacher-forced single-token decode
+on two fixed prompts. It compares stock, stock with the same isolated
+matvec windows, direct FP32 native replacement, and a mixed residual
+route (FP32 for inputs narrower than 1024, otherwise two digits).
+The native hook borrows the existing backend stream and original
+resident weight/activation/output buffers, with bounded scratch;
+no hidden host copies or allocation per dispatch. Unsupported or
+nonresident tensors, prefill, all MUL_MAT_ID expert routing, attention
+and other graph operations remain stock. Only contiguous CUDA0
+quantized 2D single-token MUL_MAT nodes can be replaced. Stream changes
+or active capture fall back to stock. No model mutation or installed
+runtime change.
+
+Warmup on each prompt audits up to eight rows per observed format using
+actual model activations and independent GGML dequantization. Excludes
+the first decode step (including audit and warmup) from timing.
+Reports top1 agreement, mean KL, teacher NLL delta, logit error, measured
+decode tokens/sec vs stock and vs windowed control, native call count,
+source bytes dispatched (logical, not physical traffic), and remaining
+stock MoE node count. The smoke threshold is 100% top1 agreement and
+mean KL <= 1e-4 over the selected teacher tokens, not a full quality
+benchmark or automatic production admission. Windowed control isolates
+some scheduler fragmentation cost; timings include decode and
+synchronization, not model loading or sampling. If no native projection
+executes the probe fails rather than reporting a false speed win.
+No generated text or private model contents are uploaded.

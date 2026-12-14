@@ -160,3 +160,17 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   target_compile_definitions(rct-generation-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(rct-generation-check PRIVATE llama ggml roots-rct-jinja CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
 endif()
+
+# Opt-in RAX live decoder qualification. No changes to the ordinary host.
+option(ROOTS_LLAMA_RAX_PROBE "Build experimental RAX packed matvec decoder probe" OFF)
+if(ROOTS_LLAMA_RAX_PROBE)
+  if(NOT ROOTS_LLAMA_CUDA OR NOT ROOTS_LLAMA_LIVE_GRAPH OR NOT ROOTS_LLAMA_VMM)
+    message(FATAL_ERROR "RAX probe requires CUDA and the pinned live graph/VMM adapter")
+  endif()
+  enable_language(CUDA)
+  add_executable(rax-live-probe ../rax-reference/live-probe.cpp ../rax-reference/rax-runtime.cu)
+  target_compile_features(rax-live-probe PRIVATE cxx_std_20)
+  set_target_properties(rax-live-probe PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  target_compile_definitions(rax-live-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(rax-live-probe PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
+endif()
