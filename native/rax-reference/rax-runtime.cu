@@ -2,6 +2,9 @@
 #include "ready-rcp-reader.h"
 #include "operation-memo-layout.h"
 #include "rax-packed.cuh"
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+#include "native-executable-cache.cuh"
+#endif
 #include <cmath>
 #include <limits>
 namespace roots::rax2::runtime {
@@ -454,12 +457,22 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     dim3 grid(m.rows,p.slots);
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    auto* executable=native_cache::find(p,INDIRECT);
+    if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream))
+        return cudaSuccess;
+#endif
     if(m.route==Route::q8_1_paired)
         projection_routed<T,true,INDIRECT><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
             m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes,memo_hit);
     else projection_routed<T,false,INDIRECT><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
             m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes,memo_hit);
-    return cudaPeekAtLastError();
+    const auto result=cudaPeekAtLastError();
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    if(result==cudaSuccess&&executable)
+        native_cache::qualify(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream);
+#endif
+    return result;
 }
 template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream,bool reuse){
     using S=QSpec<T>;unsigned blocks=p.cols/S::n;

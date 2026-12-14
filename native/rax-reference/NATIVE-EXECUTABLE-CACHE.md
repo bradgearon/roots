@@ -1,0 +1,46 @@
+# Persistent RAX native executable cache
+
+The optional CMake feature ROOTS_RAX_NATIVE_EXECUTABLE_CACHE defaults on
+for the standalone CUDA RAX runtime and the direct RAX host/probe build.
+The normal packed reference projection remains the fallback. No model weights,
+routing IDs, user prompts, activation values, or device pointers are written to
+the cache. This is a CUDA CUBIN, not a result memo or a serialized CUDA graph.
+
+Each observed routed projection geometry queues one bounded worker job.
+The worker reads an existing image or compiles exact checked-in device source
+with NVRTC for the actual SM, specializing geometry and packing policy.
+The cache key incorporates the generated source hash and CUDA toolkit version.
+The worker writes a checksummed, size-bounded .rax container and atomically
+renames the temporary file. Only local, user-controlled cache directories are
+used; the checksum detects corruption, not malicious modification.
+
+On Windows the cache is under %LOCALAPPDATA%/Roots/RaxExecutableCache/v1.
+On Linux it is under XDG_CACHE_HOME/roots/rax-executable/v1 or ~/.cache.
+Every fresh context must qualify the executable on a real non-memoized
+projection: reference output and status are compared bit for bit before using
+the new kernel. Qualification adds a one-time stream wait and bounded scratch.
+Compile/disk work is asynchronous. Failed or unavailable optional paths keep
+the original reference projection. Set ROOTS_RAX_NATIVE_CACHE=0 to disable
+runtime discovery and dispatch. Rebuild both the standalone static archive
+and host if ROOTS_LLAMA_RAX_RUNTIME_LIB is in use.
+
+## Validation on CUDA hardware
+
+1. Build the existing roots-rax-runtime and roots-rax-host targets.
+2. Run the existing routed GPU self-test and the host completion verifier.
+3. Start the host, send a longer non-memoized prompt, and look for stderr:
+   rax_native_executable=compiled ... persisted=yes
+   rax_native_qualification=exact ...
+   rax_native_dispatch=yes ...
+4. Stop the host, start the same model again and send a different prompt.
+   Expect rax_native_executable=disk_hit, qualification and native dispatch.
+5. Compare output tokens and logits against ROOTS_RAX_NATIVE_CACHE=0 and
+   measure new prompts independently of prompt memoization.
+
+Scope: routed Q4_K/Q5_K projection, including indirect tables and memo-aware
+dispatch. Activation preparation still uses the existing kernel. This does
+not yet fuse layers, materialize RCP backing or compile a separate binary per
+expert ID. The cache is bounded to 64 geometries per process; automatic
+cross-version disk pruning and asynchronous GPU shadow validation are future
+work. Native performance must be measured; shape specialization alone does
+not guarantee a speedup.
