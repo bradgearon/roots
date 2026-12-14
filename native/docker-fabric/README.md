@@ -1305,3 +1305,48 @@ CUDA VA, not the producer's address. This does not discover or read
 private application VRAM, nor intercept another application's video.
 Native external-memory/semaphore interoperability and publisher
 playback still need Windows GPU qualification.
+
+
+#### Automatic GPU video channel discovery
+
+A publisher now registers its explicitly exported GPU buffer automatically
+in %LOCALAPPDATA%\Roots\VideoSources. A registration includes the
+validated RGV1 descriptor, producer process ID and creation timestamp.
+Registration is atomic and removed when the publisher exits normally.
+The viewer ignores malformed records, dead producers and PID reuse.
+The process query is limited to identity and liveness; it never reads
+the process's address space. The catalog is intended for trusted,
+cooperative producers in the current Windows user session.
+
+    cmake --build build/memory-fabric --config Release --target fabric-video-gl fabric-video-publish video-source-registry-check
+    ctest --test-dir build/memory-fabric -C Release -R video-source-registry-contract -V
+
+Start the viewer without specifying a manifest:
+
+    .\build\memory-fabric\Release\fabric-video-gl.exe
+
+The viewer can be opened before or after the publishers. The default
+mode and explicit --discover refresh the catalog every 750 ms, import
+up to eight compatible sources, preserve the selected source across
+catalog changes, and remove disconnected sources. Press R to refresh
+immediately. Left/Right select the source, Space freezes the preview,
+Q/Escape exits. The title displays the actual imported address, format,
+resolution, source name and frame-arrival count. LIVE refers to recent
+frame arrivals, not image-motion classification. Unselected and paused
+sources have their handoff semaphores acknowledged without reading or
+copying their pixels, preventing the discovery viewer from stalling
+them. The selected source is rendered using the existing GPU-only
+texture-copy path. No DirectX or desktop capture is used.
+
+    .\build\memory-fabric\Release\fabric-video-gl.exe --list-sources
+
+The explicit --shared manifest mode remains available. --frames N and
+--demo retain the synthetic qualification modes; a bare invocation no
+longer produces synthetic frames. Publisher processes built before
+this change must be restarted with the updated registration support.
+Independent GPU-native producers can use video_registration with an
+RGV1 export and the existing ready/done protocol. This discovers
+published GPU buffers, not private allocations of unrelated apps.
+Chrome/VLC or other independent applications must explicitly export
+a supported resource to appear in this catalog. Windows build, live
+source switching and registry lifecycle qualification are pending.
