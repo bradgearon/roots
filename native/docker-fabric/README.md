@@ -1251,3 +1251,57 @@ texture copy and visual correctness require hardware qualification.
 No arbitrary external addresses, acquisition of private video
 allocations, GPU-side content discovery, or Vulkan backend are added
 by this change.
+
+
+#### Actual shared GPU video frames (RGV1)
+
+The GPU-only OpenGL viewer accepts a cooperative producer's manifest:
+fabric-video-gl.exe --shared video.rgv
+Repeat --shared for up to eight explicitly selected channels. The
+viewer imports the named dedicated opaque Win32 external memory and
+two binary semaphores, verifies the CUDA/Vulkan device UUID, validates
+plane extents and maps the exported linear buffer. The producer
+releases queue ownership and completes its ready semaphore signal
+before setting a local Win32 event. The viewer polls that event,
+waits on the GPU semaphore, copies/converts the frame into its existing
+GL texture, signals the done semaphore and completes the CUDA stream
+before acknowledging the producer. A single viewer mutex protects
+the handoff. The producer must be trusted and implement this protocol;
+do not use manifests from untrusted sources. Objects are local to
+the Windows session, with the publisher's default security attributes.
+The consumer never writes the input buffer. Left/Right switches
+sources, Space pauses, Q exits. Unselected producers wait for their
+frame to be consumed; restart a producer after an interrupted handoff.
+NV12 assumes BT.601 limited-range metadata.
+
+For qualification with real content, build the optional Vulkan publisher:
+
+    cmake -S native/memory-fabric -B build/memory-fabric -DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON -DROOTS_MEMORY_FABRIC_VULKAN=ON
+    cmake --build build/memory-fabric --config Release --target fabric-video-gl fabric-video-publish shared-video-frame-check
+    ctest --test-dir build/memory-fabric -C Release -R shared-video-frame-contract -V
+
+In terminal one, with FFmpeg on PATH, select a real video you may play:
+
+    cmd /c 'ffmpeg -hide_banner -loglevel error -re -i "R:\videos\sample.mp4" -an -vf scale=1280:720 -pix_fmt rgba -f rawvideo - | build\memory-fabric\Release\fabric-video-publish.exe clip 1280 720 clip.rgv'
+
+After the publisher reports the manifest, run in terminal two:
+
+    .\build\memory-fabric\Release\fabric-video-gl.exe --shared clip.rgv
+
+Or supply a raw RGBA file as the publisher's fifth argument rather
+than piping stdin. Use different unique names and manifest paths
+for multiple producers. The publisher selects the first NVIDIA Vulkan
+device supporting the required export extensions. It waits up to 120 s
+for each frame acknowledgement. The preview freezes the last frame
+on normal publisher exit. The sample publisher uploads decoded CPU
+frames to GPU memory; the viewer does no host pixel upload/readback.
+A GPU-native producer can instead fill and export its own buffer
+under the same protocol, without the sample upload path. The manifest
+RGV1 line is: magic, share name, lowercase 32-digit device UUID, format,
+width, height, logical buffer bytes, plane0 offset, plane0 pitch,
+plane1 offset, plane1 pitch, exported memory allocation bytes, 1
+(dedicated). All numbers decimal. The shared mapping has its own
+CUDA VA, not the producer's address. This does not discover or read
+private application VRAM, nor intercept another application's video.
+Native external-memory/semaphore interoperability and publisher
+playback still need Windows GPU qualification.
