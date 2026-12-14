@@ -61,7 +61,7 @@ int main(){
             auto producer=std::async(std::launch::async,[&]{pipe.run();});
             bool released=false;
             try{
-                require(pipe.wait({0})&&!pipe.ready({1}));
+                require(pipe.wait_for({0},std::chrono::seconds(30))&&!pipe.ready({1}));
                 {
                     std::lock_guard<std::mutex> lock(*submission);
                     cuda_destination_check(cudaMemcpyAsync(out,dst,2*sizeof(int),cudaMemcpyDeviceToHost,compute),"array consumer read");
