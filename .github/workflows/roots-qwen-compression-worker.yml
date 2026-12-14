@@ -1,0 +1,66 @@
+name: Qwen RAX RCT qualification
+on:
+  push:
+    branches: [feature/gpu-transfer-compression]
+    paths:
+      - '.github/workflows/roots-qwen-compression-worker.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-qwen-compression-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/gpu-transfer-compression' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Confirm runner
+        run: |
+          if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+          nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv || exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and compare actual Qwen packed projections
+        env:
+          ROOTS_AUDIO_MODEL_DIR: ${{ vars.ROOTS_AUDIO_MODEL_DIR }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set "CUDA_VISIBLE_DEVICES="
+          set "ROOTS_RCP_REQUIRE_5080=1"
+          set "WORK=%RUNNER_TEMP%\roots-qwen-compression-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "CMAKE_EXE=cmake"
+          if exist "C:\Program Files\CMake\bin\cmake.exe" set "CMAKE_EXE=C:\Program Files\CMake\bin\cmake.exe"
+          set "PYTHON_EXE=python"
+          if exist "C:\Python312\python.exe" set "PYTHON_EXE=C:\Python312\python.exe"
+          if not defined ROOTS_AUDIO_MODEL_DIR set "ROOTS_AUDIO_MODEL_DIR=U:\six-stars-solution-2\models"
+          set "ROOTS_LLAMA_SPARK=%ROOTS_AUDIO_MODEL_DIR%\tts\qwen-talker-0.6b-base-Q8_0.gguf"
+          if not exist "%ROOTS_LLAMA_SPARK%" exit /b 1
+          mkdir "%WORK%" || exit /b 1
+          "%CMAKE_EXE%" -S native/memory-fabric/transfer-compression -B "%WORK%\rax" -G "Visual Studio 17 2022" -A x64 -DROOTS_MEMORY_FABRIC_TRANSFER_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%CMAKE_EXE%" --build "%WORK%\rax" --config Release --target roots-affine-spark-check --parallel 4 || exit /b 1
+          for %%P in (gate up down) do (
+            "%PYTHON_EXE%" -u native/computational-tensor/spark-affine-fixture.py "%WORK%\%%P-fp32.bin" "%WORK%\%%P-q8.bin" --tensor code_pred.blk.0.ffn_%%P.weight --rows 2048 --cols 4096 || exit /b 1
+            "%WORK%\rax\Release\roots-affine-spark-check.exe" "%WORK%\%%P-fp32.bin" "%WORK%\%%P-q8.bin" --prepared || exit /b 1
+          )
+          "%CMAKE_EXE%" -S native/computational-tensor -B "%WORK%\rct" -G "Visual Studio 17 2022" -A x64 -DROOTS_RCT_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 || exit /b 1
+          "%CMAKE_EXE%" --build "%WORK%\rct" --config Release --target roots-qwen-rct-ffn-check --parallel 4 || exit /b 1
+          "%PYTHON_EXE%" -u native/computational-tensor/qwen-rct-ffn-fixture.py "%ROOTS_LLAMA_SPARK%" "%WORK%\predictor" --stack code_pred --layer 0 || exit /b 1
+          "%WORK%\rct\Release\roots-qwen-rct-ffn-check.exe" "%WORK%\predictor" "%WORK%\predictor.rff1" || exit /b 1
+          echo qwen_compressed_routes_qualification_complete=yes
+      - name: Remove only temporary qualification weight fixtures
+        if: always()
+        run: |
+          set "WORK=%RUNNER_TEMP%\roots-qwen-compression-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          if exist "%WORK%\predictor" rmdir /s /q "%WORK%\predictor"
+          if exist "%WORK%\predictor.rff1" del "%WORK%\predictor.rff1"
+          for %%P in (gate up down) do (
+            if exist "%WORK%\%%P-fp32.bin" del "%WORK%\%%P-fp32.bin"
+            if exist "%WORK%\%%P-q8.bin" del "%WORK%\%%P-q8.bin"
+          )
