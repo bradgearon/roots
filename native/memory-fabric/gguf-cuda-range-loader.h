@@ -103,7 +103,7 @@ public:
             const auto& r=ranges[i];check_range(size,r.offset,r.length);
             if(!r.length)throw std::invalid_argument("empty GGUF range");
             // This entry point is for disjoint whole objects, not aliases.
-            for(size_t j=0;j<i;++j)if(r.dest.object==ranges[j].dest.object)
+            for(size_t j=0;j<i;++j)if(r.dest.registration_id==ranges[j].dest.registration_id&&r.dest.hardware_id==ranges[j].dest.hardware_id)
                 throw std::invalid_argument("duplicate GGUF destination object");
             bindings.push_back({r.dest,r.length,true});
             auto it=std::lower_bound(layout.regions.begin(),layout.regions.end(),r.offset,
@@ -159,6 +159,15 @@ public:
         if(result.uploaded!=expected)throw std::runtime_error("GGUF batch incomplete");
         result.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         return result;
+    }
+    static std::filesystem::path configured_map(const std::filesystem::path& original){
+        // Explicitly configured trusted local maps only. V1 maps do not
+        // authenticate source contents: the owner must use the unchanged
+        // source paired with its exact stripe generation.
+        const char* dir=std::getenv("ROOTS_AUDIO_ROOTSMAP_DIR");
+        if(!dir||!*dir)return {};
+        auto path=std::filesystem::u8path(dir)/original.filename();path+=L".rootsmap";
+        return std::filesystem::is_regular_file(path)?path:std::filesystem::path{};
     }
     static unsigned configured_workers(){
         const char* s=std::getenv("ROOTS_AUDIO_STORAGE_THREADS");if(!s||!*s)return 4;
