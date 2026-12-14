@@ -26,6 +26,7 @@ struct Completion {
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
     std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
+    std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -207,6 +208,26 @@ class ResidentModel {
             }
         }
         need(qualification_values_>0,"empty native qualification");
+        if(catalog_.operation_memo_slots){
+            // A one-token replay guarantees no intervening collision
+            // within its layer-local record table. Verify the hit path
+            // independently against the already recorded stock logits.
+            const auto& q=teachers_.front();
+            std::uint64_t exact=0;
+            for(unsigned pass=0;pass<2;++pass){
+                reset();Hook hook(epoch,&executor);
+                const auto before=executor.operation_hits();
+                const auto* logits=decode(hook,q.inputs.front());
+                for(unsigned j=0;j<nv_;++j){
+                    need(std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(q.logits.front()[j]),
+                        "operation memo independent stock parity");
+                    ++exact;
+                }
+                if(pass)need(executor.operation_hits()-before==catalog_.specs.size(),"operation memo hit qualification coverage");
+            }
+            std::cout<<"rax_operation_memo_qualification=exact exact_logits="<<exact
+                <<" replayed_nodes="<<catalog_.specs.size()<<" ordered_ids=yes activation_bits=yes"<<std::endl;
+        }
         qualify_prompt_memo(epoch,executor);
         reset();teachers_.clear();teachers_.shrink_to_fit();qualified_=true;
         std::cout<<"rax_api_qualification=exact_candidate exact_logits="<<qualification_values_
@@ -225,6 +246,19 @@ public:
             const auto limit=policy::parse_mib(setting,false);
             need(limit<=256*policy::mib,"prompt memo maximum 256 MiB");
             if(limit)memo_=std::make_unique<roots::rax2::prompt::Memo>(std::size_t(limit));
+        }
+        if(const char* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB")){
+            const auto limit=policy::parse_mib(setting,false);
+            need(limit<=512*policy::mib,"operation memo maximum 512 MiB");
+            if(limit){
+                need(catalog_.ready_memo,"operation memo requires retained ready mode");
+                const auto& p=catalog_.specs.front().ready_plan;
+                const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+                const auto slots=roots::rax2::operation_memo::slots_for(limit,catalog_.specs.size(),stride);
+                need(slots>0,"operation memo budget cannot hold one record per tensor");
+                catalog_.operation_memo_slots=slots;
+                catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
+            }
         }
         auto start=Clock::now();loaded_=load_omitted(path,catalog_,mp);
         guard_stock(loaded_.model.get());
@@ -355,6 +389,7 @@ private:
         const auto group_lookups=ready_?ready_->lookups():0,group_hits=ready_?ready_->hits():0;
         const auto prefetched=executor.ready_prefetch_bytes();
         const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
+        const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         executor.begin_request();
         auto out=generate(epoch,executor,input,n,observe,true);
         const auto boundary=Clock::now();
@@ -369,6 +404,9 @@ private:
         out.expert_populated_bytes=executor.populated_bytes();
         out.rcp_promotion_bytes=executor.rcp_promotion_bytes()-rcp_bytes;
         out.rcp_materialized_slots=executor.rcp_materialized_slots()-rcp_slots;
+        out.expert_memo_slots=executor.memo_slots()-memo_slots;
+        out.operation_memo_lookups=executor.operation_lookups()-op_lookups;
+        out.operation_memo_hits=executor.operation_hits()-op_hits;
         if(ready_){
             out.ready_telemetry=true;
             out.ready_group_lookups=ready_->lookups()-group_lookups;
@@ -378,7 +416,9 @@ private:
                 "request ready group accounting");
         }
         need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens)*epoch.specs.size()*8&&
-            out.expert_gpu_slots<=out.expert_slots,"request expert accounting");
+            out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
+            out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*8,
+            "request expert accounting");
         return out;
     }
 public:
@@ -497,6 +537,11 @@ public:
             <<" pool_resizes="<<executor.pool_resizes()
             <<" pool_retired_slots="<<executor.pool_retired_slots()
             <<" pool_preserved_slots="<<executor.pool_preserved_slots()
+            <<" operation_memo_bytes="<<catalog_.operation_memo_bytes
+            <<" operation_memo_slots_per_tensor="<<catalog_.operation_memo_slots
+            <<" operation_memo_lookups="<<executor.operation_lookups()
+            <<" operation_memo_hits="<<executor.operation_hits()
+            <<" memo_slots="<<executor.memo_slots()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)

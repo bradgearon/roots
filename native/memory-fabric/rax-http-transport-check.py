@@ -88,7 +88,8 @@ for line in sys.stdin:
         cache = (" expert_slots=64 expert_gpu_slots=48 expert_mapped_slots=16"
                  " expert_upload_bytes=2230272 expert_evictions=1"
                  " expert_pool_bytes=4460544 expert_populated_bytes=2230272"
-                 " backfill_ms=0.25 ready_group_lookups=8 ready_group_hits=6 ready_prefetch_bytes=2230272")
+                 " backfill_ms=0.25 ready_group_lookups=8 ready_group_hits=6 ready_prefetch_bytes=2230272"
+                 " expert_memo_slots=0 operation_memo_lookups=8 operation_memo_hits=0")
         code = f"""
 import sys
 print({READY!r})

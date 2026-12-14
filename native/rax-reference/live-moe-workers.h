@@ -10,6 +10,7 @@ class WorkerBacking {
     mem::fabric fabric_;
     std::vector<mem::address> slabs_;
     std::vector<mem::fabric::native_binding> ready_bindings_;
+    std::optional<mem::address> memo_ram_;
     std::uint64_t read_bytes_=0,stored_bytes_=0,compressed_experts_=0;
     double preload_ms_=0;
     void prepare_compact(){
@@ -81,6 +82,18 @@ public:
         // This is a logical upper bound; each epoch is separately
         // admitted by policy and actual free VRAM before allocation.
         fabric_.add_device("gpu",std::make_shared<mem::native_cuda_provider>(context_,false),catalog_.weight_bytes);
+        if(catalog_.operation_memo_bytes){
+            fabric_.add_device("memo",std::make_shared<mem::native_cuda_provider>(context_,true),catalog_.operation_memo_bytes);
+            memo_ram_=fabric_.allocate("memo",catalog_.operation_memo_bytes);
+            fabric_.with_allocations({{*memo_ram_,catalog_.operation_memo_bytes,true}},[&](const std::vector<mem::fabric::native_span>& spans){
+                auto* ram=dynamic_cast<mem::native_cuda_ram*>(spans.front().data);
+                need(ram&&ram->context()==context_.get(),"operation memo RAM provider");
+                std::memset(ram->mapped_write(0,catalog_.operation_memo_bytes),0,mem::host_size(catalog_.operation_memo_bytes));
+                ram->finish_mapped_write();
+            });
+            std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
+                <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"<<std::endl;
+        }
         if(catalog_.compact){prepare_compact();return;}
         const auto one=catalog_.specs.front().expert_bytes;
         const auto start=Clock::now();
@@ -162,6 +175,7 @@ public:
         const auto one=catalog_.specs.front().expert_bytes;
         need(capacity<=catalog_.weight_bytes&&capacity%one==0,"worker device pool capacity");
         auto bindings=ready_bindings_;
+        if(memo_ram_)bindings.push_back({*memo_ram_,catalog_.operation_memo_bytes,true});
         if(capacity){
             auto pool=fabric_.allocate("gpu",capacity);
             try{

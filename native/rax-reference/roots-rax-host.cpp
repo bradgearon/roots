@@ -29,7 +29,9 @@ void reply(const Completion& c){
     if(c.tokens.empty())std::cout<<"-";
     for(std::size_t i=0;i<c.tokens.size();++i){if(i)std::cout<<',';std::cout<<c.tokens[i];}
     if(c.cache_telemetry)std::cout<<" expert_slots="<<c.expert_slots<<" expert_gpu_slots="<<c.expert_gpu_slots
-        <<" expert_mapped_slots="<<c.expert_slots-c.expert_gpu_slots
+        <<" expert_mapped_slots="<<c.expert_slots-c.expert_gpu_slots-c.expert_memo_slots
+        <<" expert_memo_slots="<<c.expert_memo_slots
+        <<" operation_memo_lookups="<<c.operation_memo_lookups<<" operation_memo_hits="<<c.operation_memo_hits
         <<" expert_upload_bytes="<<c.expert_upload_bytes<<" expert_evictions="<<c.expert_evictions
         <<" expert_pool_bytes="<<c.expert_pool_bytes<<" expert_populated_bytes="<<c.expert_populated_bytes
         <<" backfill_ms="<<c.backfill_ms;

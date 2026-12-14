@@ -134,7 +134,8 @@ class RaxDecoder:
                       "ready_group_hits", "ready_retired_experts", "ready_prefetch_bytes",
                       "prepared_projection_plans", "prompt_memo_bytes", "prompt_memo_cap_bytes",
                       "prompt_memo_hits", "prompt_memo_reused_tokens", "ram_logical_bytes",
-                      "rcp_compressed_experts", "pool_segments", "pool_resizes", "pool_retired_slots", "pool_preserved_slots"):
+                      "rcp_compressed_experts", "pool_segments", "pool_resizes", "pool_retired_slots", "pool_preserved_slots",
+                      "operation_memo_bytes", "operation_memo_slots_per_tensor", "operation_memo_lookups", "operation_memo_hits", "memo_slots"):
                 if k in record:
                     values[k] = int(record[k])
             if (record.get("version") != "1" or
@@ -212,12 +213,20 @@ class RaxDecoder:
             cache = {}
             if any(k in data for k in cache_fields):
                 cache = {k: int(data[k]) for k in cache_fields}
+                if any(k in data for k in ("expert_memo_slots", "operation_memo_lookups", "operation_memo_hits")):
+                    cache.update({k: int(data[k]) for k in ("expert_memo_slots", "operation_memo_lookups", "operation_memo_hits")})
+                    if (cache["operation_memo_hits"] > cache["operation_memo_lookups"] or
+                        cache["expert_memo_slots"] != 8 * cache["operation_memo_hits"]):
+                        raise ValueError("invalid operation memo accounting")
+                    cache["operation_memo_hit_rate"] = (cache["operation_memo_hits"] / cache["operation_memo_lookups"]
+                                                        if cache["operation_memo_lookups"] else 0.0)
                 if (any(v < 0 for v in cache.values()) or
-                    cache["expert_slots"] != cache["expert_gpu_slots"] + cache["expert_mapped_slots"] or
+                    cache["expert_slots"] != cache["expert_gpu_slots"] + cache["expert_mapped_slots"] + cache.get("expert_memo_slots", 0) or
                     cache["expert_populated_bytes"] > cache["expert_pool_bytes"]):
                     raise ValueError("invalid request expert accounting")
-                cache["expert_gpu_hit_rate"] = (cache["expert_gpu_slots"] / cache["expert_slots"]
-                                                if cache["expert_slots"] else 0.0)
+                executed = cache["expert_slots"] - cache.get("expert_memo_slots", 0)
+                cache["expert_gpu_hit_rate"] = cache["expert_gpu_slots"] / executed if executed else 0.0
+                cache["expert_executed_slots"] = executed
                 metrics["backfill_ms"] = float(data["backfill_ms"])
             ready_fields = ("ready_group_lookups", "ready_group_hits", "ready_prefetch_bytes")
             if any(k in data for k in ready_fields):

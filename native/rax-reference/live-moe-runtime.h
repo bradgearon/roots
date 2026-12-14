@@ -8,6 +8,7 @@
 #include "adaptive-backfill.h"
 #include "ready-groups.h"
 #include "ready-rcp.h"
+#include "operation-memo-layout.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include <thread>
@@ -48,7 +49,8 @@ struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
-    unsigned reference_layers=0;
+    unsigned reference_layers=0,operation_memo_slots=0;
+    std::uint64_t operation_memo_bytes=0;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
         const std::string_view name=ggml_get_name(w);

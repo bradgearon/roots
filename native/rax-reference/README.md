@@ -1384,3 +1384,59 @@ little or no compression on high-entropy quantized weights; startup
 reports compressed expert count and actual savings. No physical
 traffic or performance claim. Rebuild roots-rax-runtime once for the
 new CUDA materialization functions.
+
+
+### RAX 4.9 — exact activation-result memo
+
+Set ROOTS_RAX_OPERATION_MEMO_MIB=256 (unset/0 disables, max 512).
+Requires +ready, +elastic or +compact. Allocate one bounded mapped
+pinned-RAM record area under the same retained Fabric owner, split
+by immutable model tensor. Each record contains exact FP32 activation
+bits, ordered router IDs and original FP32 projection output. A hash
+only selects a candidate record; compare every key word before reuse.
+Never infer equality from group membership, approximate activations,
+or the hash alone. Records are process-local and may contain sensitive
+activation data; no disk persistence or mesh sharing.
+
+A CUDA lookup kernel on the borrowed ordered decoder stream copies a
+hit's result; the prepared activation and routed projection kernels
+return early, without reading expert weights. On miss run the same
+qualified arithmetic, optionally materializing RCP1 sources, then
+publish a record only after valid status and materialization checks.
+Use system-visible writes before the valid flag; the entire model
+session is single-threaded for decode. No per-projection host wait.
+Kernel dispatch still occurs on hits; speed depends on hit rate and
+mapped-memory costs. The startup qualification repeats an exact
+one-token input and compares all output logits against independent
+stock projections, requiring every selected node to hit on the second
+pass. Failure is fail-closed for the opt-in mode. The cache survives
+expert-pool resizing with its RAM backing.
+
+Telemetry splits logical selected expert slots into GPU, mapped RAM,
+and memo-reused slots. expert_gpu_hit_rate is over executed weight
+slots only; expert_executed_slots and expert_memo_slots are explicit.
+operation_memo_hits/lookups are projection-node counts. Group memo
+still observes actual router IDs even on operation hits. Prompt
+checkpoint reuse is separate. This does not cache complete answers,
+change sampling, or promise faster novel-token decode. Recompile the
+RAX runtime archive; no upstream GGML CUDA rebuild required.
+
+
+### Validation commands for 4.7–4.9
+
+Rebuild the standalone roots-rax-runtime archive and relink the
+retained host/probe against it. Do not rebuild the upstream GGML
+CUDA archive merely for these extensions. The CPU tests exercise
+the slot ledger, lossless RCP reader/codec, and exact memo keys.
+The opt-in rax-ready-extensions-gpu fixture checks mapped RCP
+expansion, raw versus compact routed output, actual memo hits,
+activation/ordered-ID changes under a forced single-record
+collision, duplicate routing IDs, and failure to publish corrupt
+compact input. It does not need a model file.
+
+    cmake --build build/rax-reference --config Release --target roots-rax-runtime rax-ready-extensions-gpu --parallel 4
+    build/rax-reference/Release/rax-ready-extensions-gpu.exe
+
+Then relink roots-rax-host, first try gpu@auto+elastic at 30 GPU
+layers with operation memo unset, then enable the memo, then
++compact. This isolates placement, resizing, memo and representation.

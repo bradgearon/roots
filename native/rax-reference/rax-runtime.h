@@ -111,4 +111,22 @@ cudaError_t submit_routed_indirect_compact(const RoutedPlan& plan,
     void* workspace,std::size_t workspace_bytes,ExpertRegion* materialized_table,
     std::size_t materialized_table_bytes,void* materialized_weights,std::size_t materialized_bytes,
     std::uint32_t* error,cudaStream_t stream) noexcept;
+// Optional exact routed-result memo. Records belong to one immutable
+// model tensor and one canonical operation geometry. Caller initializes
+// them to zero; no sharing across models/layers or concurrent streams.
+// state is two device uint32 words (hit, selected record). error is
+// another device uint32. Optional materialization buffers are supplied
+// together when the source table contains compact RCP1 entries.
+struct OperationMemoView{
+    std::uint32_t* records=nullptr;
+    std::size_t bytes=0;
+    unsigned slots=0;
+};
+cudaError_t submit_routed_indirect_memo(const RoutedPlan& plan,
+    const ExpertRegion* table,std::size_t table_bytes,
+    const float* input,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
+    float* output,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
+    void* workspace,std::size_t workspace_bytes,OperationMemoView memo,std::uint32_t* state,
+    ExpertRegion* materialized_table,std::size_t materialized_table_bytes,
+    void* materialized_weights,std::size_t materialized_bytes,std::uint32_t* error,cudaStream_t stream) noexcept;
 } // namespace roots::rax2::runtime
