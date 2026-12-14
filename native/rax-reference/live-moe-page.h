@@ -38,7 +38,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
-    bool warm_ram=false,mapped=false;
+    bool warm_ram=false,mapped=false,async_promotions=false;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
         const std::string_view name=ggml_get_name(w);
@@ -57,7 +57,8 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
 }
 static Catalog inspect_catalog(const char* path,std::string_view text){
     Catalog out;
-    if(text.ends_with("+mapped")){out.mapped=true;out.warm_ram=true;text.remove_suffix(7);}
+    if(text.ends_with("+async")){out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
+    else if(text.ends_with("+mapped")){out.mapped=true;out.warm_ram=true;text.remove_suffix(7);}
     else if(text.ends_with("+warm")){out.warm_ram=true;text.remove_suffix(5);}
     const auto at=text.find('@');
     auto selector=text.substr(0,at);
@@ -71,7 +72,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
-        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[+warm|+mapped]");
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[+warm|+mapped|+async]");
         auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
         need(first<=last&&last-first<32,"page layer range bounds (max 32)");
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
@@ -439,7 +440,7 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
     std::cout<<"rax_moe_page_plan=yes tensors="<<catalog.specs.size()<<" original_bytes="<<catalog.weight_bytes
         <<" gpu_budget_bytes="<<catalog.budget<<" ram_budget_bytes="<<catalog.weight_bytes
         <<" warm_ram="<<(catalog.warm_ram?"yes":"no")<<" mapped_backing="<<(catalog.mapped?"yes":"no")
-        <<" exact_placement_required=yes"<<std::endl;
+        <<" async_promotions="<<(catalog.async_promotions?"yes":"no")<<" exact_placement_required=yes"<<std::endl;
     const char* prompts[]={"Explain how a river delta forms.","Give an example of binary search."};
     using Model=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
     auto before=free_gpu();Model stock(llama_model_load_from_file(path,mp),llama_model_free);
@@ -491,7 +492,7 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
             std::cout<<"rax_moe_page_prompt prompt="<<i<<" prefill_ms="<<t.prefill_ms
                 <<" decode_ms="<<t.decode_ms<<" timed_steps="<<t.timed_steps
                 <<" paged_tps="<<(t.decode_ms>0?1000*t.timed_steps/t.decode_ms:0)
-                <<" mapped_backing="<<(catalog.mapped?"yes":"no")<<std::endl;
+                <<" mapped_backing="<<(catalog.mapped?"yes":"no")<<" async_promotions="<<(catalog.async_promotions?"yes":"no")<<std::endl;
         }
     };
     if(catalog.mapped){
@@ -515,7 +516,8 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
         <<" stock_guard=yes prompt_mode=single_token live_decoder=yes"
         <<" mapped_backing="<<(catalog.mapped?"yes":"no")
         <<" promotion_boundary="<<(catalog.mapped?"token":"projection")
-        <<" serialized_promotion=yes"
+        <<" serialized_promotion="<<(catalog.async_promotions?"no":"yes")
+        <<" async_promotions="<<(catalog.async_promotions?"yes":"no")
         <<" full_expert_tensor_backed=no production_enabled=no"<<std::endl;
     return pass?0:2;
 }

@@ -899,3 +899,47 @@ remains. This experiment is not automatic production selection,
 unified-memory migration, disk DMA, or overlapped live paging.
 The original +warm mode is retained. No CUDA kernels, loader,
 scheduler or RAX ABI changed; rebuild only the host probe.
+
+
+## RAX 4.1 — nonblocking token-boundary publication
+
+4.0 passed 8,388,608 exact decoder logits on four gate/up tensors.
+Mapped execution was 18.06 t/s versus 20.2782 stock and 20.477
+matched-window stock, up from 10.7448 t/s in the prior serial-demand
+run. The 269 distinct experts were promoted once, with 755 GPU
+slots, 269 mapped-host slots and zero evictions. The allocated pool
+saved 336,771,072 bytes of original packed payload. The mapped
+route's 22.1739 ms token-boundary promotion time over 32 tokens is
+not the entire remaining performance gap.
+
+    rax-live-probe model.gguf 20 8 --moe-page "26-29@768+async"
+
+The new opt-in +async route keeps the same immutable mapped host
+backing and append-only device pool, but has two device address
+tables. The transfer stream writes only unused device slots and
+then uploads the complete new inactive table. Record a ready event
+after those copies. The host may publish the new table only between
+retired decoder tokens and only when the event is complete. A busy
+transfer never forces the next token to wait: the active table is
+still valid, including mapped RAM for every missing expert. GPU
+slot hit accounting uses the table that actually executed the
+token, not the eventual table. One batch may be in flight; requests
+that arrive meanwhile are deduplicated and queued within the
+unreserved slot capacity. No address updates or overwrite during
+a token, no future router prediction, no evictions. Reuse pinned
+table staging only after its prior transfer event retires.
+The +mapped route uses the same implementation but synchronously
+retires every promotion batch as a control.
+
+Final report drains already-submitted work before releasing the
+lease, without issuing artificial final queued promotions. Report
+published batches, pending-at-entry/finish counts, unsubmitted
+requests, GPU transfer event interval sum and final drain time.
+Pending-at-entry is a scheduling observation, not measured
+copy-engine/compute overlap; concurrent CUDA work and mapped RAM
+reads may contend for PCIe or be implicitly serialized by the
+backend. Speed improvement is not assumed. No per-projection host
+wait added; token-boundary status audit remains synchronous.
+The final drain is outside trial decode timing and separately
+reported. Same stock guard and exact-logit/per-layer coverage.
+No new CUDA code or loader/scheduler changes; rebuild host probe.
