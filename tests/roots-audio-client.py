@@ -16,12 +16,13 @@ async def main(a):
             for i in range(a.repeat):
                 path=a.output if i==0 else a.output.with_name(a.output.stem+f"-{i+1}"+a.output.suffix)
                 path.parent.mkdir(parents=True,exist_ok=True)
-                start=time.perf_counter();first=None;chunks=0;size=0;done=None;begun=False
+                first=None;chunks=0;size=0;done=None;begun=False
                 player=None
                 if a.play:
                     player=await asyncio.create_subprocess_exec("ffplay","-hide_banner","-loglevel","error",
                         "-nodisp","-autoexit","-f","s16le","-ar","24000","-ac","1","-i","pipe:0",
                         stdin=asyncio.subprocess.PIPE)
+                start=time.perf_counter()
                 try:
                     with wave.open(str(path),"wb") as wav:
                         wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000)
@@ -39,6 +40,7 @@ async def main(a):
                                 elif event.get("type")=="done": done=event;break
                                 elif event.get("type")=="error": raise RuntimeError(event.get("error","server error"))
                             else: raise RuntimeError("audio channel closed")
+                    elapsed=(time.perf_counter()-start)*1000
                 finally:
                     if player is not None:
                         player.stdin.close()
@@ -47,7 +49,6 @@ async def main(a):
                             player.kill();await player.wait()
                 if done is None or first is None or size!=done["frames"]*1920*2:
                     raise RuntimeError("incomplete PCM channel")
-                elapsed=(time.perf_counter()-start)*1000
                 print(f"roots_audio_ws_complete=yes index={i+1} chunks={chunks} samples={size//2} first_pcm_ms={first:.3f} elapsed_ms={elapsed:.3f} server_first_pcm_ms={done['first_pcm_ms']:.3f} stop={done['stop']}",flush=True)
 
 if __name__=="__main__":
