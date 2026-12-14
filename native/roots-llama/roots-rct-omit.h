@@ -16,6 +16,8 @@ struct roots_rct_omit_state {
     void* verified_user=nullptr;
     void (*verified_read)(void*,void*,uint64_t,size_t)=nullptr;
     void (*prepare_ranges)(void*,const roots_rct_load_range*,size_t)=nullptr;
+    void (*upload_direct)(void*,ggml_backend_t,ggml_tensor*,uint64_t,size_t)=nullptr;
+    uint64_t direct_upload_bytes=0;
     unsigned upload_depth=8;
     uint64_t upload_bytes=8ull*1024*1024;
 };

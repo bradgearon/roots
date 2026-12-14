@@ -150,6 +150,72 @@ endif()
 string(REPLACE "${old}" "${new}" source "${source}")
 
 
+
+set(old [=[        for (size_t idx = 0; idx < n_buffers; ++idx) {]=])
+set(new [=[        for (size_t idx = 0; idx < ((roots_verified && roots_state->upload_direct) ? 0 : n_buffers); ++idx) {]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT direct window staging anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[                if (upload_backend) {
+                    size_t offset = weight->offs;]=])
+set(new [=[                if (upload_backend && roots_verified && roots_state->upload_direct) {
+                    roots_state->upload_direct(roots_state->verified_user,upload_backend,cur,weight->offs,n_size);
+                    roots_state->direct_upload_bytes += n_size;
+                    roots_state->verified_read_bytes += n_size;
+                    ++roots_state->verified_read_calls;
+                } else if (upload_backend) {
+                    size_t offset = weight->offs;]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT direct upload anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+# In the direct path the usual events array is empty. Always retire the
+# backend's stream before freeing the backend, including cancellation
+# or a verification exception, so the window lease cannot outlive it.
+set(old [=[    if (upload_backend) {
+        LLAMA_LOG_DEBUG]=])
+set(new [=[    struct roots_upload_cleanup {
+        ggml_backend_t backend;
+        std::vector<ggml_backend_buffer_t>& buffers;
+        std::vector<ggml_backend_event_t>& events;
+        ~roots_upload_cleanup() {
+            if (backend) ggml_backend_synchronize(backend);
+            for (auto * event : events) {
+                ggml_backend_event_synchronize(event);
+                ggml_backend_event_free(event);
+            }
+            for (auto * buf : buffers) ggml_backend_buffer_free(buf);
+            if (backend) ggml_backend_free(backend);
+        }
+    } roots_cleanup{upload_backend,host_buffers,events};
+    if (upload_backend) {
+        LLAMA_LOG_DEBUG]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT upload cleanup anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+set(old [=[    // free temporary resources used for async uploads
+    for (auto * event : events) {
+        ggml_backend_event_synchronize(event);
+        ggml_backend_event_free(event);
+    }
+    for (auto * buf : host_buffers) {
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_backend_free(upload_backend);]=])
+set(new [=[    // Retire all asynchronous data before validation/progress. The
+    // scope guard frees resources also on cancellation and exceptions.
+    if (upload_backend) ggml_backend_synchronize(upload_backend);]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT upload retirement anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+
 # Read planned payloads in logical file order rather than largest-first
 # when a bounded authenticated lookahead provider is attached. This
 # prefetches actual upcoming data, not synthetic storage traffic.
@@ -163,13 +229,7 @@ set(new [=[    if (roots_verified && roots_state->prepare_ranges) {
             if (wa->idx != wb->idx) return wa->idx < wb->idx;
             return wa->offs < wb->offs;
         });
-        std::vector<roots_rct_load_range> ranges;
-        for (auto * t : tensors) {
-            if (roots_rct_omitted(t)) continue;
-            const auto * w = get_weight(ggml_get_name(t));
-            if (w) ranges.push_back({uint64_t(w->offs),uint64_t(ggml_nbytes(t))});
-        }
-        roots_state->prepare_ranges(roots_state->verified_user,ranges.data(),ranges.size());
+        // The model builds one global consumer schedule before this call.
     }
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));]=])
@@ -229,6 +289,39 @@ if(found EQUAL -1)
   message(FATAL_ERROR "RCT pinned model allocation anchor changed")
 endif()
 string(REPLACE "${old}" "${new}" source "${source}")
+
+# Preserve context visitation order and sort within each context exactly
+# as load_all_data does. Count repeated ranges rather than deduplicating
+# tensor names: the tied embedding has multiple destination consumers.
+set(old [=[    // load tensor data
+    for (auto & [ctx, bufs] : ctx_bufs) {]=])
+set(new [=[    if (auto * state = roots_rct_omit_current(); state && state->prepare_ranges) {
+        std::vector<roots_rct_load_range> ranges;
+        for (auto & entry : ctx_bufs) {
+            std::vector<ggml_tensor*> tensors;
+            for (auto * t = ggml_get_first_tensor(entry.first); t; t = ggml_get_next_tensor(entry.first,t)) {
+                if (!roots_rct_omitted(t) && ml.get_weight(ggml_get_name(t))) tensors.push_back(t);
+            }
+            std::stable_sort(tensors.begin(),tensors.end(),[&](const ggml_tensor* a,const ggml_tensor* b) {
+                const auto * wa=ml.get_weight(ggml_get_name(a)),*wb=ml.get_weight(ggml_get_name(b));
+                if(wa->idx!=wb->idx)return wa->idx<wb->idx;
+                return wa->offs<wb->offs;
+            });
+            for(auto* t:tensors) {
+                const auto* w=ml.get_weight(ggml_get_name(t));
+                ranges.push_back({uint64_t(w->offs),uint64_t(ggml_nbytes(t))});
+            }
+        }
+        state->prepare_ranges(state->verified_user,ranges.data(),ranges.size());
+    }
+    // load tensor data
+    for (auto & [ctx, bufs] : ctx_bufs) {]=])
+string(FIND "${source}" "${old}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "RCT global consumer plan anchor changed")
+endif()
+string(REPLACE "${old}" "${new}" source "${source}")
+
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-rct-model.cpp")
 file(WRITE "${generated}.tmp" "#include \"roots-rct-omit.h\"\n${source}")
 configure_file("${generated}.tmp" "${generated}" COPYONLY)

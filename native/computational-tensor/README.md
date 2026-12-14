@@ -819,3 +819,43 @@ are not ported by this change. No early decoder execution before
 the verified model is ready is claimed. Use the current qualified
 all-GPU Spark model as the speed/quality control for subsequent
 architecture-specific work.
+
+## Global consumer planning and registered-window DMA
+
+The published RootsMap route (run 49202261200) passed three chat
+checks at 1105.87 ms startup versus 1208.44 ms mapped. The
+subsequent terminal trace measured 1081.78 ms, 3,002,878,208
+RootsMap bytes for a 2,600,225,024-byte base, and 211.21 ms host
+copy time. The likely duplicate source is repeated tensor ranges
+across loader contexts (including tied output/embedding).
+
+Prepare one consumer schedule from all actual allocated contexts,
+in loader visitation order with per-context file-offset sorting.
+Count every byte consumer, retain each authenticated window until
+its final use, and reuse bounded aligned slots rather than
+allocating a new scratch region each time. If the working set
+exceeds the pool, explicitly evict and reauthenticate on demand.
+Report repeated read bytes and forced evictions. Verify every base
+block, including skipped original payloads and padding.
+
+Opt-in --startup-direct 1 registers the reusable RootsMap windows
+with CUDA. The disk reads and SHA-256 verification target the same
+host window used by ggml_backend_tensor_set_async. No intermediate
+host memcpy for eligible GPU tensors. Per-window CUDA backend events
+retire before slot reuse or unregistration; host tensors and
+unsupported backend cases retain checked copies. This is still
+host-staged DMA, not GPUDirect Storage. --overlap-native 1 verifies
+and parses actual compressed RWM1 archives in parallel with base
+loading and prepares their resident GPU execution plans on a separate
+worker. Decoder execution still requires complete model publication.
+The normal encoder source and existing compressed weights are unchanged.
+
+The focused worker measures the actual prior published executable,
+one globally planned staged route, and one direct registered-window
+route. All variants use the identical 20-matrix package and three
+answer checks. Publish only if faster by at least 5% and redundant
+source reads decrease; report actual direct bytes and host-copy
+bytes. Unsupported pin registration rejects only the direct variant.
+RSP2 records the selected route and overlap flags. Existing RSP1
+profiles remain readable. No full-model re-encoding, general
+early transformer layer execution or RAC1 transport-format change.
