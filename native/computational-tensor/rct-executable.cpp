@@ -1521,7 +1521,7 @@ static Options options(int argc,char** argv){
             "--map-workers","--map-pipeline","--map-queue-depth","--map-readers","--map-io-chunk-kib",
             "--upload-depth","--upload-chunk-mib","--threads","--threads-batch","--rax-live",
             "--rax-backend-filter","--cuda-streaming","--verify-base"};
-        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native";
+        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native"||std::string(argv[j])=="--cold-qualify";
         for(std::size_t j=0;j<flags.size();j+=2){
             auto flag=flags[j].get<std::string>(),value=flags[j+1].get<std::string>();
             require(allowed.count(flag)&&value.find('\0')==std::string::npos,"unsupported model plan option");
