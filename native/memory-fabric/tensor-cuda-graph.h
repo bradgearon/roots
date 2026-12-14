@@ -56,6 +56,13 @@ public:
         native_cuda_check(cuGraphAddKernelNode(&n,graph_,edges_.data(),edges_.size(),&p),"add tensor graph kernel");
         append(n);
     }
+    // Captured RAX submissions are child graphs with the same dependency
+    // and scratch ordering as native tensor passes. CUDA clones the child.
+    void child(CUgraph graph){
+        CUgraphNode n=nullptr;
+        native_cuda_check(cuGraphAddChildGraphNode(&n,graph_,edges_.data(),edges_.size(),graph),"add resident RAX subgraph");
+        append(n);
+    }
     void copy(CUdeviceptr dst,CUdeviceptr src,size_t bytes){
         CUDA_MEMCPY3D p{};p.srcMemoryType=CU_MEMORYTYPE_DEVICE;p.srcDevice=src;p.srcPitch=bytes;p.srcHeight=1;
         p.dstMemoryType=CU_MEMORYTYPE_DEVICE;p.dstDevice=dst;p.dstPitch=bytes;p.dstHeight=1;

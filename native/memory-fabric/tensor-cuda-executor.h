@@ -17,6 +17,9 @@
 #include "tensor-kv-ptx.h"
 #include <map>
 #include <tuple>
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+#include "rax-runtime.h"
+#endif
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
 namespace roots::memory::compute::tensor {
 // Only a trusted owner can bind symbolic IDs to Fabric allocations.
@@ -32,6 +35,7 @@ struct cuda_stats {
     size_t prepared_hits=0,graph_hits=0,graph_misses=0,graph_launches=0,graph_waves=0,graph_max_width=0,graph_fused_groups=0;
     size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0,vector_gemv_launches=0,multi_row_gemv_launches=0,dynamic_attention_heads=0,dynamic_attention_groups=0;
     size_t audio_f32_tile_launches=0;
+    size_t rax_projections=0,rax_preparations=0,rax_prepared_reuses=0,rax_fallbacks=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
@@ -56,6 +60,10 @@ class cuda_executor {
     std::map<std::tuple<dtype,dtype,bool,bool,bool>,kernel> gelu_modules_;
     std::map<dtype,kernel> residual_modules_;
     CUdeviceptr code_=0,scratch_=0;
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+    CUdeviceptr rax_scratch_=0;
+    static constexpr size_t rax_scratch_bytes_=256*1024;
+#endif
     std::map<std::string,kernel> cache_;
     std::map<std::string,unsigned> seen_;
     std::mutex mutex_;bool failed_=false;
@@ -70,6 +78,9 @@ class cuda_executor {
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+        if(rax_scratch_)(void)cuMemFree(rax_scratch_);
+#endif
         for(auto& item:gelu_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:residual_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
         for(auto& item:gated_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
@@ -390,6 +401,9 @@ public:
     }
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
                        cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={},CUevent timeline_origin=nullptr,prepared_graph* prepared=nullptr){
+#ifndef ROOTS_TENSOR_RAX_RUNTIME
+        if(options.rax_projection!=rax_projection_policy::off)throw std::invalid_argument("RAX runtime not linked into tensor executor");
+#endif
         if(options.group_contiguous_q8){
             auto lowered=lower_contiguous_q8_groups(p,options.fuse_projection_activation&&(!options.graph||options.fuse_graph));
             options.group_contiguous_q8=false;
@@ -460,12 +474,62 @@ public:
             native_cuda_check(cuCtxGetDevice(&dev),"projection device");
             native_cuda_check(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,dev),"projection capability");
             bool need_metadata=false;
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+            namespace rt=roots::rax2::runtime;
+            std::vector<rt::Plan> rax_plans(plan.passes.size());
+            std::vector<unsigned char> rax_members(plan.passes.size(),0);
+            auto rax_plan=[&](size_t index,rt::Plan& result){
+                const auto pass=plan.passes[index];const auto& i=p.code[pass.first];
+                if(pass.count!=1||!quantized_matmul(i.code)||major<7||options.projection!=projection_policy::automatic)return false;
+                const auto shape=quant_geometry(p,i);
+                if(!rax_q8_eligible(shape,reg(p,i.b).type,options.rax_projection,options.launch_mac_budget))return false;
+                // Enum is not a serialized ABI: map the explicit policy.
+                rt::Route r=rt::Route::fp32;
+                switch(options.rax_projection){
+                    case rax_projection_policy::fp32:break;
+                    case rax_projection_policy::digit8:r=rt::Route::digit8;break;
+                    case rax_projection_policy::digit8_residual:r=rt::Route::digit8_residual;break;
+                    case rax_projection_policy::q8_1_compat:r=rt::Route::q8_1_compat;break;
+                    case rax_projection_policy::q8_1_ordered:r=rt::Route::q8_1_ordered;break;
+                    default:return false;
+                }
+                if(!rt::prepare(result,8,shape.n,shape.k,1,r))return false;
+                const auto& w=reg(p,i.b);const auto& x=reg(p,i.a);const auto& y=reg(p,i.dst);
+                return result.weight_bytes==w.address.bytes&&x.address.bytes==size_t(shape.k)*4&&
+                       y.address.bytes==size_t(shape.n)*4&&result.workspace_bytes<=rax_scratch_bytes_&&
+                       ptr[i.a]%4==0&&ptr[i.dst]%4==0;
+            };
+            auto rax_check=[](cudaError_t status){if(status!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(status));};
+            if(options.rax_projection!=rax_projection_policy::off&&!rax_scratch_){
+                // Initialize the CUDA runtime in this retained primary
+                // context before entering stream capture.
+                rax_check(cudaFree(nullptr));
+                native_cuda_check(cuMemAlloc(&rax_scratch_,rax_scratch_bytes_),"resident RAX workspace");
+            }
+#endif
             // All JIT and selection completes before any destination write.
             for(auto pass:plan.passes){
                 const auto& i=p.code[pass.first];CUfunction fn=nullptr;
                 tensor_paths.push_back(false);
                 auto index=pass_index++;
                 if(paired[index]==3){kernels.push_back(nullptr);continue;}
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                if(rax_plan(index,rax_plans[index])){
+                    rax_members[index]=1;
+                    // The RAX preparation can be reused only for an
+                    // immediately adjacent, commuting pair with the same
+                    // activation and policy. Other passes never reuse it.
+                    const auto r=rax_plans[index].route;
+                    if(fuse&&(r==rt::Route::q8_1_compat||r==rt::Route::q8_1_ordered)&&
+                       index+1<plan.passes.size()&&rax_plan(index+1,rax_plans[index+1])&&
+                       groupable(p,i,p.code[plan.passes[index+1].first])){
+                        rax_members[index]=2;paired[index+1]=3;
+                    }
+                    kernels.push_back(nullptr);continue;
+                }
+                if(options.rax_projection!=rax_projection_policy::off&&quantized_matmul(i.code)&&
+                   reg(p,i.b).type==dtype::q8_0)++out.rax_fallbacks;
+#endif
                 if(fuse&&(!options.graph||options.fuse_graph)&&options.projection==projection_policy::automatic&&pass.count==1&&index+1<plan.passes.size()&&plan.passes[index+1].count==1){
                     const auto& next=p.code[plan.passes[index+1].first];
                     const bool can_group=groupable(p,i,next);
@@ -653,7 +717,7 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);key(options.audio_f32_tiles);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);key(options.audio_f32_tiles);key(options.rax_projection);
                 key(p.work_budget);key(p.register_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -662,6 +726,10 @@ public:
                 for(auto& i:p.code){key(i.code);key(i.dst);key(i.a);key(i.b);key(i.imm);key(i.matrix);}
                 for(auto fn:kernels)key(fn);
                 for(auto pair:paired)key(pair);
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                for(auto count:rax_members)key(count);
+                if(options.rax_projection!=rax_projection_policy::off)key(rax_scratch_);
+#endif
                 for(auto count:head_counts)key(count);
                 for(auto rows:vector_rows)key(rows);
                 for(auto pass:plan.passes){key(pass.first);key(pass.count);}
@@ -687,8 +755,46 @@ public:
                     if(paired[j]==3)continue;
                     auto pass=plan.passes[j];const auto& i=p.code[pass.first];
                     size_t members=(paired[j]==5||paired[j]==7)?4:paired[j]==6?3*head_counts[j]:paired[j]==10?4*head_counts[j]:paired[j]?2:1;
+                    bool shared_scratch=i.code==op::sum_parallel;
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                    if(rax_members[j]){members=rax_members[j];shared_scratch=true;}
+#endif
                     if(options.graph&&members>1)++out.graph_fused_groups;
-                    if(builder)builder->begin(j,i.code==op::sum_parallel,members);
+                    if(builder)builder->begin(j,shared_scratch,members);
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                    if(rax_members[j]){
+                        auto submit=[&]{
+                            for(size_t h=0;h<rax_members[j];++h){
+                                const auto& op=p.code[plan.passes[j+h].first];const auto& rp=rax_plans[j+h];
+                                auto fn=h?rt::submit_prepared:rt::submit;
+                                rax_check(fn(rp,0,reinterpret_cast<const void*>(ptr[op.b]),reg(p,op.b).address.bytes,
+                                    reinterpret_cast<const float*>(ptr[op.a]),reg(p,op.a).address.bytes,
+                                    reinterpret_cast<float*>(ptr[op.dst]),reg(p,op.dst).address.bytes,
+                                    reinterpret_cast<void*>(rax_scratch_),rax_scratch_bytes_,reinterpret_cast<cudaStream_t>(stream_)));
+                            }
+                        };
+                        if(!cached){
+                            if(builder){
+                                CUgraph child=nullptr;
+                                native_cuda_check(cuStreamBeginCapture(stream_,CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),"capture RAX projection");
+                                try{submit();}
+                                catch(...){(void)cuStreamEndCapture(stream_,&child);if(child)(void)cuGraphDestroy(child);throw;}
+                                native_cuda_check(cuStreamEndCapture(stream_,&child),"finish RAX projection capture");
+                                try{builder->child(child);}catch(...){(void)cuGraphDestroy(child);throw;}
+                                native_cuda_check(cuGraphDestroy(child),"retire captured RAX child");
+                            }else submit();
+                        }
+                        const size_t count=rax_members[j];const bool packed=rax_plans[j].workspace_bytes!=0;
+                        out.rax_projections+=count;out.rax_preparations+=packed?1:0;
+                        out.rax_prepared_reuses+=count-1;out.quantized_projections+=count;
+                        out.launches+=count+(packed?1:0);out.transformer_passes+=count;
+                        for(size_t h=0;h<count;++h){
+                            const auto& op=p.code[plan.passes[j+h].first];
+                            out.logical_bytes+=reg(p,op.dst).address.bytes+reg(p,op.a).address.bytes+reg(p,op.b).address.bytes;
+                        }
+                        continue;
+                    }
+#endif
                     auto d=ptr[i.dst];CUdeviceptr a=i.a==none?0:ptr[i.a],b=i.b==none?0:ptr[i.b];
                     auto n=static_cast<uint32_t>(reg(p,i.dst).elements());
                     if(paired[j]==8||paired[j]==9){
