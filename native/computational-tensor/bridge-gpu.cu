@@ -848,7 +848,7 @@ struct MatrixFastTile{
     PageView codes,extra,scales;
     const I8* dict;const I8* residual;
     unsigned col,groups,blocks,corrections,extra_bytes,lut_offset;
-    bool wide;
+    bool wide,prepare;
 };
 template<unsigned B>
 __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,unsigned g){
@@ -863,6 +863,7 @@ __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,u
 __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table,unsigned cols,std::size_t table_stride){
     x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
     const auto t=plan[blockIdx.y];
+    if(!t.prepare)return;
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
     unsigned g=i/48,j=i%48;
@@ -912,6 +913,7 @@ __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
 __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
     const auto t=plan[blockIdx.y];
+    if(!t.prepare)return;
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
     unsigned g=i/48,j=i%48;
@@ -1048,11 +1050,15 @@ struct ResidentMatrix::Impl{
     Impl(const MatrixProgram& p,std::size_t budget,int dev):rows(p.rows),cols(p.cols),ops(p.ops),device(dev),mode(rwm_mode()){
         m.weight_bytes=validate_matrix(p);
         unsigned nl=0,nr=0,mr=0;
-        std::size_t fast_entries=0;
+        MatrixLutLayout lut_layout;
+        if(mode!=MatrixMode::legacy&&(ops&1))lut_layout=compile_matrix_lut(p);
+        const auto fast_entries=lut_layout.words;
+        m.lut_tables=lut_layout.unique_tables;m.lut_shared_tables=lut_layout.offsets.size()-lut_layout.unique_tables;
+        m.lut_saved_bytes=(lut_layout.unshared_words-lut_layout.words)*sizeof(float);
         column_tiles=(cols+4095)/4096;
         for(auto& t:p.tiles){
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
-            max_groups=std::max(max_groups,s.groups());fast_entries+=std::size_t(s.groups())*48;
+            max_groups=std::max(max_groups,s.groups());
         }
         if(mode==MatrixMode::fused_direct){
             const char* value=std::getenv("ROOTS_RCT_BATCH_TOKENS");
@@ -1094,14 +1100,12 @@ struct ResidentMatrix::Impl{
         input.alloc(cols);output.alloc(rows);
         if(mode==MatrixMode::legacy){tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);}
         else{
-            std::vector<MatrixFastTile> descriptors;descriptors.reserve(tiles.size());unsigned offset=0;
-            for(auto& t:tiles){
-                const auto& o=*t.w;auto sh=o.s;
+            std::vector<MatrixFastTile> descriptors;descriptors.reserve(tiles.size());
+            for(std::size_t i=0;i<tiles.size();++i){
+                const auto& t=tiles[i];const auto& o=*t.w;auto sh=o.s;
                 descriptors.push_back({o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,t.col,sh.groups(),sh.tiles(),
-                    sh.corrections,sh.extra_bytes(),offset,o.wide});
-                offset+=sh.groups()*48;
+                    sh.corrections,sh.extra_bytes(),lut_layout.offsets.at(i),o.wide,bool(lut_layout.prepare.at(i))});
             }
-            ffn_require(offset==fast_entries,"RWM1 fused LUT extent");
             fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);
             if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
             else fast_table.alloc(fast_entries*batch_tokens);

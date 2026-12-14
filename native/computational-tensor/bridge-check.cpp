@@ -4,6 +4,7 @@
 #include "resident-graph.h"
 #include "fabric-paged.h"
 #include "expert-pipeline.h"
+#include "whole-matrix.h"
 #include <chrono>
 namespace ra=roots::rct::assembly;
 static void qualify_bridge(const Packed& p,const char* label){
@@ -268,7 +269,20 @@ static void qualify_pipeline(const Packed& first,const std::filesystem::path& pr
 #endif
 }
 
+static void qualify_lut_layout(){
+    auto a=object(fixture(5,2)),b=object(fixture(5,8)),c=object(fixture(5,16));
+    // Same exact dictionaries may share across residual quotas, not
+    // across different columns or changed dictionary bytes.
+    ra::MatrixProgram matrix{512,1024,1,{{0,0,a},{128,0,b},{256,512,c},{384,0,a}}};
+    matrix.tiles.back().object.dict[4]^=1;
+    auto l=ra::compile_matrix_lut(matrix);
+    require(l.unique_tables==3&&l.prepare==std::vector<unsigned char>({1,0,1,1}),"RWM1 exact LUT sharing");
+    require(l.offsets[0]==l.offsets[1]&&l.offsets[0]!=l.offsets[2]&&l.offsets[0]!=l.offsets[3],"RWM1 LUT input/dictionary identity");
+    require(l.words*4==l.unshared_words*3,"RWM1 LUT accounting");
+    std::cout<<"rct_lut_layout_validated=yes exact_dictionary_reuse=yes\n";
+}
 int main(int argc,char**argv)try{
+    qualify_lut_layout();
     std::cout<<std::setprecision(9);
     require(argc==2,"usage: rct-rcp-bridge --self-test | rvq.bin");
     if(std::string_view(argv[1])=="--self-test"){

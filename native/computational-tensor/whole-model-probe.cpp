@@ -16,6 +16,10 @@
 #include <set>
 #include <iomanip>
 #include <cstring>
+#include <array>
+#include <limits>
+#include <cstdlib>
+#include <string_view>
 namespace fs=std::filesystem;
 namespace ra=roots::rct::assembly;
 extern "C" CUstream roots_cuda_backend_compute_stream(ggml_backend_t);
@@ -65,6 +69,7 @@ struct Capture{
     std::map<std::string,std::size_t> names;
     std::vector<bool> bad;
     std::vector<std::vector<std::vector<float>>> samples;
+    unsigned sample_limit=64;
     std::exception_ptr failure;
     explicit Capture(std::vector<Spec> s):all(std::move(s)),bad(all.size()),samples(all.size()){
         for(std::size_t i=0;i<all.size();++i)names.emplace(all[i].name,i);
@@ -80,11 +85,11 @@ struct Capture{
             auto& s=all[i];auto op=k==0?valid_op(s,t):0;
             if(!op){bad[i]=true;continue;}
             s.ops|=op;
-            if(op!=1||samples[i].size()>=64)continue;
+            if(op!=1||samples[i].size()>=sample_limit)continue;
             auto* x=t->src[1];unsigned n=unsigned(x->ne[1]);
             std::vector<float> a(std::size_t(s.cols)*n);
             ggml_backend_tensor_get(x,a.data(),0,a.size()*sizeof(float));
-            for(unsigned j=0;j<n&&samples[i].size()<64;++j){
+            for(unsigned j=0;j<n&&samples[i].size()<sample_limit;++j){
                 auto it=a.begin()+std::size_t(j)*s.cols;
                 for(auto p=it;p!=it+s.cols;++p)require(std::isfinite(*p),"RWC1 calibration finite");
                 samples[i].emplace_back(it,it+s.cols);
@@ -110,10 +115,13 @@ static std::unique_ptr<llama_model,decltype(&llama_model_free)> open_model(const
 static void capture(const char* model,const fs::path& list,const fs::path& dir){
     Capture p(specs(list));auto m=open_model(model);
     auto* vocab=llama_model_get_vocab(m.get());
+    unsigned prompt_index=0;
+    const bool balanced=std::getenv("ROOTS_RCT_BALANCED_CAPTURE")&&std::string_view(std::getenv("ROOTS_RCT_BALANCED_CAPTURE"))=="1";
     for(const char* prompt:{"Explain how a database index improves a lookup query. Give a short example.",
         "Translate this sentence to Japanese: The morning light falls over the quiet river.",
         "Write a C++ function that computes the sum of an integer vector.",
         "Explain the difference between weather and climate in simple language."}){
+        ++prompt_index;if(balanced)p.sample_limit=std::min(64u,prompt_index*16);
         auto cp=llama_context_default_params();cp.n_ctx=512;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
         cp.cb_eval=Capture::cb;cp.cb_eval_user_data=&p;
         std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(m.get(),cp),llama_free);
@@ -191,7 +199,10 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
             for(float v:samples.back())energy+=double(v)*v;
         }
         hessian.clear();
-        if(samples.size()>=16&&energy>0)calibrate(samples,cols);
+        if(samples.size()>=16&&energy>0){
+            if(target>0){std::vector<std::vector<float>> calibration(samples.begin(),samples.begin()+samples.size()*3/4);calibrate(calibration,cols);}
+            else calibrate(samples,cols);
+        }
         auto variants=compress(w,{rows,cols,5,0},target>0&&samples.size()>=16&&energy>0?-2:2);
         require(!variants.empty(),"whole preferred quota");
         std::size_t chosen=0;

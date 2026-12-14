@@ -256,7 +256,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(layer_ids and layer_ids==list(range(len(layer_ids))),"unsupported model layer directory")
     first_gpu=0 if a.resident_compile else max(0,len(layer_ids)-(a.rct_layers-1))
     require(a.rct_layers>=2,"RCT requires at least one GPU repeating layer")
-    print(f"rct_tier_plan=yes gpu_layers={a.rct_layers} first_gpu_layer={first_gpu} ordinary_overflow=system_ram execution=cpu_gpu_split dynamic_dma_paging=no",flush=True)
+    print(f"rct_tier_plan=yes reference_gpu_layers={a.capture_layers} candidate_gpu_layers={a.rct_layers} first_encoded_layer={first_gpu} ordinary_overflow=system_ram",flush=True)
     require(meta.get("split.count",1)==1 and not any(v for k,v in meta.items() if k.endswith(".expert_count")),"RCT first version excludes split and MoE models")
     rows=candidates(directory,base,size,a.matrices,first_gpu,a.coverage)
     require(rows,"no eligible dense projection matrices; retain ordinary GGUF")
@@ -298,7 +298,9 @@ def encode_rct(a,entry,source,info,engine,probe):
         progress("detail","reuse",f"Reused {len(records)} matrices without reencoding")
     else:
         stage(3,"Calibration","Run the original model and record real FFN activations")
-        run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log")
+        capture_env=dict(os.environ)
+        if a.resident_compile:capture_env["ROOTS_RCT_BALANCED_CAPTURE"]="1"
+        run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log",env=capture_env)
         selected=read_selected(work/"selected.txt",rows)
         selection=package/"selection.txt";write_selection(selection,selected)
         stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
