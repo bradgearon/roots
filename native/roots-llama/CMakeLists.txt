@@ -92,7 +92,63 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
 endif()
 
 if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
-  add_executable(rct-whole-probe ../computational-tensor/whole-model-probe.cpp ../computational-tensor/bridge-gpu.cu)
+  # Extend the generated probe, keeping the original hash-bound encoder source intact.
+  set(rct_general_source "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor/whole-model-probe.cpp")
+  file(READ "${rct_general_source}" rct_general_text)
+  set(old [=[(s.type==0||s.type==1||s.type==8||s.type==30)]=])
+  set(new [=[(s.type==0||s.type==1||s.type==8||s.type==12||s.type==13||s.type==14||s.type==30)]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT general codec anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[mp.n_gpu_layers=256;]=])
+  set(new [=[mp.n_gpu_layers=256;
+    if(const char* value=std::getenv("ROOTS_RCT_GPU_LAYERS")){
+        std::size_t used=0;const int layers=std::stoi(value,&used);
+        require(used==std::strlen(value)&&layers>=2&&layers<=256,"RCT GPU layer placement");
+        mp.n_gpu_layers=layers;
+    }]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT general placement anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  # Instrument only the generated probe; keep the original encoder source stable.
+  set(old [=[    // Canonical row-major tile order. Keep only one source tile in memory.]=])
+  set(new [=[    const auto total_tiles=uint64_t((s.rows+2047u)/2048u)*((s.cols+4095u)/4096u);
+    const bool progress=std::getenv("ROOTS_PROGRESS")&&std::string(std::getenv("ROOTS_PROGRESS"))=="1";
+    auto tile_progress=[&](const char* phase){
+        if(progress)std::cout<<"rct_tile_progress=yes id="<<s.id<<" done="<<p.tiles.size()
+            <<" total="<<total_tiles<<" phase="<<phase<<std::endl;
+    };
+    // Canonical row-major tile order. Keep only one source tile in memory.]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT progress tile anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        auto w=read_tile(f,s,r,c,rows,cols);]=])
+  set(new [=[        tile_progress("read-and-calibrate");
+        auto w=read_tile(f,s,r,c,rows,cols);]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        auto variants=compress(w,{rows,cols,5,0},2);]=])
+  set(new [=[        tile_progress("compress");
+        auto variants=compress(w,{rows,cols,5,0},2);]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[                auto trial=feedback::refine(q,w,train,2.0,2);]=])
+  set(new [=[                tile_progress("refine");
+                auto trial=feedback::refine(q,w,train,2.0,2);]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        p.tiles.push_back({r,c,std::move(o)});weights+=w.size();]=])
+  set(new [=[        p.tiles.push_back({r,c,std::move(o)});weights+=w.size();
+        tile_progress("verified");]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  string(PREPEND rct_general_text "#include <cstdlib>\n")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${rct_general_text}")
+  configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" COPYONLY)
+  add_executable(rct-whole-probe "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" ../computational-tensor/bridge-gpu.cu)
+  target_include_directories(rct-whole-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor")
   target_compile_features(rct-whole-probe PRIVATE cxx_std_17)
   set_target_properties(rct-whole-probe PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(rct-whole-probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -103,7 +159,7 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   # Reuse the exact prior probe implementation without modifying its
   # hash-bound encoding source or nesting its main-renaming macro.
   set(rct_whole_source "${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor/whole-model-probe.cpp")
-  file(READ "${rct_whole_source}" rct_whole_text)
+  set(rct_whole_text "${rct_general_text}")
   set(rct_main_anchor "int main(int argc,char** argv)try{")
   string(FIND "${rct_whole_text}" "${rct_main_anchor}" rct_main_pos)
   if(rct_main_pos EQUAL -1)
@@ -258,6 +314,23 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   set_target_properties(rax-ingress-check PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(rax-ingress-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(rax-ingress-check PRIVATE ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
+endif()
+
+# Native CUDA consumer contract using the same pinned backend as RCT.
+if(WIN32 AND ROOTS_LLAMA_VMM AND ROOTS_LLAMA_CUDA)
+  add_executable(roots-array-graph-check array-graph-check.cpp)
+  target_compile_features(roots-array-graph-check PRIVATE cxx_std_17)
+  target_compile_definitions(roots-array-graph-check PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+  target_link_libraries(roots-array-graph-check PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
+endif()
+
+if(WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(roots-progress roots-progress.cpp)
+  target_compile_features(roots-progress PRIVATE cxx_std_17)
+  target_compile_definitions(roots-progress PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+  target_link_libraries(roots-progress PRIVATE Threads::Threads)
+  install(TARGETS roots-progress RUNTIME DESTINATION bin)
 endif()
 
 # Opt-in RAX live decoder qualification. No changes to the ordinary host.

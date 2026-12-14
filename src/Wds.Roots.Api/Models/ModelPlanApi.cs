@@ -1,0 +1,131 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+
+namespace Wds.Roots.Api.Models;
+
+public sealed record StorageArrayEndpoint(string Directory, int Weight = 1);
+
+/// <summary>Trusted local model preparation request. Auto preserves the original
+/// GGUF arithmetic; selecting rct explicitly authorizes an approximate conversion.</summary>
+public sealed record ModelPlanRequest(string Model, string Cache, string Format = "auto",
+    string Goal = "total", string? Engine = null, string? Probe = null, string? Map = null,
+    string? DeviceUuid = null, StorageArrayEndpoint[]? Endpoints = null,
+    int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
+    string? Planner = null, string Python = "python",
+    string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false);
+
+public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
+    string Format, bool Reused)
+{
+    public ProcessStartInfo CreateStartInfo(string? prompt = null, int? tokens = null)
+    {
+        if (tokens is < 1 or > 1024) throw new ArgumentOutOfRangeException(nameof(tokens));
+        var start = new ProcessStartInfo(Python) {
+            UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(Planner)!
+        };
+        foreach (string arg in new[] { Planner, "run", "--plan", Profile })
+            start.ArgumentList.Add(arg);
+        if (prompt is not null) {
+            if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("Empty prompt.", nameof(prompt));
+            start.ArgumentList.Add("--prompt");start.ArgumentList.Add(prompt);
+        }
+        if (tokens.HasValue) {
+            start.ArgumentList.Add("--tokens");
+            start.ArgumentList.Add(tokens.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        return start;
+    }
+}
+
+public static partial class ModelOptimizationApi
+{
+    private static string FindPlanner(string? configured)
+    {
+        configured = string.IsNullOrWhiteSpace(configured)
+            ? Environment.GetEnvironmentVariable("ROOTS_MODEL_PLANNER") : configured;
+        if (!string.IsNullOrWhiteSpace(configured)) {
+            string path = Path.GetFullPath(configured);
+            if (File.Exists(path)) return path;
+            throw new FileNotFoundException("Roots model planner", path);
+        }
+        foreach (string root in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() }) {
+            var directory = new DirectoryInfo(root);
+            for (int i = 0; i < 8 && directory is not null; i++, directory = directory.Parent) {
+                string candidate = Path.Combine(directory.FullName, "scripts", "roots-model.py");
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        throw new FileNotFoundException("Configure ROOTS_MODEL_PLANNER or ModelPlanRequest.Planner.");
+    }
+
+    /// <summary>Prepare a model from GGUF, optionally build a qualified RCT
+    /// package, and persist the selected physical GPU and execution route.</summary>
+    public static async Task<PreparedModelPlan> PrepareAsync(ModelPlanRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string planner = FindPlanner(request.Planner);
+        string source = Path.GetFullPath(request.Model), cache = Path.GetFullPath(request.Cache);
+        if (!File.Exists(source)) throw new FileNotFoundException("GGUF model", source);
+        if (request.Format is not ("auto" or "gguf" or "rct") ||
+            request.Goal is not ("startup" or "decode" or "total") ||
+            request.Context is < 512 or > 8192 || request.Tokens is < 16 or > 1024 ||
+            request.Matrices is < 1 or > 217 || request.Workers is < 1 or > 6 ||
+            request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
+            request.Coverage is not ("ffn" or "projections") ||
+            string.IsNullOrWhiteSpace(request.Prompt))
+            throw new ArgumentException("Invalid model plan policy.", nameof(request));
+        var start = new ProcessStartInfo(request.Python) {
+            UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = Path.GetDirectoryName(planner)!,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8
+        };
+        void Add(string key, string value) { start.ArgumentList.Add(key);start.ArgumentList.Add(value); }
+        string N(int n) => n.ToString(CultureInfo.InvariantCulture);
+        start.ArgumentList.Add(planner);start.ArgumentList.Add("prepare");
+        Add("--model",source);Add("--cache",cache);Add("--format",request.Format);Add("--goal",request.Goal);
+        Add("--context",N(request.Context));Add("--tokens",N(request.Tokens));
+        Add("--matrices",N(request.Matrices));Add("--workers",N(request.Workers));Add("--prompt",request.Prompt);
+        Add("--coverage",request.Coverage);Add("--rax",request.BenchmarkQ6Rax?"q6":"off");
+        if (request.Engine is not null) Add("--engine",Path.GetFullPath(request.Engine));
+        if (request.Probe is not null) Add("--probe",Path.GetFullPath(request.Probe));
+        if (request.Map is not null) Add("--map",Path.GetFullPath(request.Map));
+        if (request.DeviceUuid is not null) Add("--device",request.DeviceUuid);
+        if (request.GpuLayers.HasValue) Add("--layers",N(request.GpuLayers.Value));
+        var endpoints=request.Endpoints ?? [];
+        if(endpoints.Length>16)throw new ArgumentException("Too many storage endpoints.",nameof(request));
+        foreach(var endpoint in endpoints) {
+            if(endpoint.Weight is < 1 or > 1000000)throw new ArgumentException("Invalid storage endpoint weight.",nameof(request));
+            Add("--cache-channel",Path.GetFullPath(endpoint.Directory));start.ArgumentList.Add(N(endpoint.Weight));
+        }
+        using var process = new Process { StartInfo = start };
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!process.Start()) throw new InvalidOperationException("Could not start Roots model planner.");
+        var output=process.StandardOutput.ReadToEndAsync();
+        var errors=process.StandardError.ReadToEndAsync();
+        try { await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false); }
+        catch(OperationCanceledException) {
+            try { if(!process.HasExited)process.Kill(entireProcessTree:true); } catch(InvalidOperationException) { }
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            await Task.WhenAll(output,errors).ConfigureAwait(false);
+            throw;
+        }
+        string stdout=await output.ConfigureAwait(false),stderr=await errors.ConfigureAwait(false);
+        if(process.ExitCode!=0)throw new InvalidOperationException($"Roots model planning failed ({process.ExitCode}): {stderr}");
+        const string prefix="roots_model_plan=";
+        string receipt=stdout.Split('\n').Select(s=>s.TrimEnd('\r')).Single(s=>s.StartsWith(prefix,StringComparison.Ordinal));
+        using var json=JsonDocument.Parse(receipt[prefix.Length..]);
+        var root=json.RootElement;
+        string profile=Path.GetFullPath(root.GetProperty("path").GetString() ?? throw new InvalidDataException("Missing model plan."));
+        string relative=Path.GetRelativePath(cache,profile);
+        if(Path.IsPathRooted(relative)||relative==".."||relative.StartsWith(".."+Path.DirectorySeparatorChar,StringComparison.Ordinal)||!File.Exists(profile))
+            throw new InvalidDataException("Model plan outside configured cache.");
+        string format=root.GetProperty("format").GetString() ?? "";
+        if(format!=(request.Format=="auto"?"gguf":request.Format))throw new InvalidDataException("Model format mismatch.");
+        return new PreparedModelPlan(request.Python,planner,profile,format,root.GetProperty("reused").GetBoolean());
+    }
+}

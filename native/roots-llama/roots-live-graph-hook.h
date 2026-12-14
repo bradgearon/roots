@@ -16,3 +16,13 @@ struct roots_live_graph_hook {
     bool (*after_stock)(void*,ggml_backend_t,ggml_tensor* const*,int) noexcept = nullptr;
 };
 extern "C" roots_live_graph_hook* roots_live_graph_set(roots_live_graph_hook*) noexcept;
+
+// Independent startup-only publication gate. The decoder's existing native
+// compressed dispatch remains responsible for omitted weights.
+struct roots_stream_graph_hook {
+    void* user;
+    bool (*wait_input)(void*,const ggml_tensor*) noexcept;
+    int (*limit)(void*,ggml_tensor* const*,int) noexcept;
+    bool (*completed)(void*,ggml_backend_t,ggml_tensor* const*,int) noexcept;
+};
+extern "C" roots_stream_graph_hook* roots_stream_graph_set(roots_stream_graph_hook*) noexcept;

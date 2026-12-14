@@ -145,6 +145,7 @@ def main():
     p.add_argument("--parallel-host",action="store_true",help="Overlap eligible pinned host and GPU startup")
     p.add_argument("--shared-storage",action="store_true",help="Use one adaptive staging ring for CPU and device-local Vulkan startup")
     p.add_argument("--early-async-acquire",action="store_true",help="Publish retired ranges on a dedicated acquire worker, batching GPU visibility fences")
+    p.add_argument("--require-graph-pipe",action="store_true",help="Require the shared graph publication gate diagnostic from the rebuilt engine")
     p.add_argument("--early-range-acquire",action="store_true",help="Qualify per-range GPU compute visibility during shared startup")
     p.add_argument("--early-embedding",action="store_true",help="Run a real host token embedding GGML graph during weight ingress; output is not reused for the request")
     p.add_argument("--mistral3-reserve-fast",action="store_true",help="Skip unrelated fused-op capability probes for dense Mistral3; keep Flash Attention validation")
@@ -1239,6 +1240,15 @@ def main():
             r"roots early range acquire: acquired=(\d+) pending_at_first=(\d+) first_compute_ms=([\d.]+) last_compute_ms=([\d.]+) handoff_ms=([\d.]+) early_graph=([01])",text)]
     report["range_dependencies_observed"]=bool(report["range_dependency_rows"]) and all(
         r["host_visible"]+r["gpu_retired"]==r["compute_visible"] for r in report["range_dependency_rows"])
+    report["graph_pipe_publication_rows"]=[dict(zip(("visible","gpu","host","complete"),map(int,row))) for row in
+        re.findall(r"roots graph pipe publication: visible=(\d+) gpu=(\d+) host=(\d+) complete=([01])",text)]
+    gate_rows=report["graph_pipe_publication_rows"]
+    report["graph_pipe_publication_observed"]=bool(gate_rows and len(gate_rows)==len(report["range_dependency_rows"]) and all(
+        g["complete"]==1 and g["visible"]==g["gpu"]+g["host"]==d["compute_visible"] and
+        g["gpu"]==d["gpu_retired"] and g["host"]==d["host_visible"] for g,d in zip(gate_rows,report["range_dependency_rows"])))
+    if a.require_graph_pipe and not report["graph_pipe_publication_observed"]:
+        report["fast_observed"]=False
+        report["graph_pipe_warning"]="Shared graph gate publication missing or inconsistent; inspect rebuilt engine log."
     report["early_range_acquire_observed"]=bool(report["early_range_acquire_rows"]) and report["range_dependencies_observed"] and all(
         r["acquired"]>0 for r in report["early_range_acquire_rows"])
     report["early_range_pending_observed"]=any(r["pending_at_first"]>0 for r in report["early_range_acquire_rows"])

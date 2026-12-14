@@ -95,7 +95,7 @@ struct packed_layout {
 inline packed_layout bind_packed(layout m,bytes block,std::vector<unsigned char> zeros){
     validate(m);
     if(block<1024*1024||block>m.stripe||m.stripe%block||
-       zeros.size()!=(m.size-1)/block+1||zeros.size()>16384)
+       zeros.size()!=(m.size-1)/block+1||zeros.size()>65536)
         throw std::runtime_error("packed map geometry");
     packed_layout p{std::move(m),block,std::move(zeros),{},{}};
     p.offsets.resize(p.zeros.size());p.lengths.resize(p.logical.files.size());
@@ -124,7 +124,7 @@ inline packed_layout read_packed_map(const fs::path& path){
     std::ifstream in(path,std::ios::binary);
     std::string magic,mask;size_t lanes=0,count=0,blocks=0;bytes block=0;layout m;
     if(!(in>>magic>>m.size>>m.stripe>>lanes>>count>>block>>blocks)||magic!="ROOTS_PACKED_1"||
-       !lanes||lanes>16||!count||count>max_regions||!blocks||blocks>16384)throw std::runtime_error("packed map header");
+       !lanes||lanes>16||!count||count>max_regions||!blocks||blocks>65536)throw std::runtime_error("packed map header");
     for(size_t i=0;i<lanes;++i){std::string f;if(!(in>>std::quoted(f))||f.size()>32768)throw std::runtime_error("packed map path");m.files.push_back(fs::u8path(f));}
     for(size_t i=0;i<count;++i){region r{};if(!(in>>r.logical>>r.physical>>r.length>>r.lane))throw std::runtime_error("packed map extent");m.regions.push_back(r);}
     if(!(in>>mask)||mask.size()!=blocks||mask.find_first_not_of("01")!=std::string::npos)throw std::runtime_error("packed map mask");

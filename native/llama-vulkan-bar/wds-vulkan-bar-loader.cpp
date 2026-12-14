@@ -29,6 +29,7 @@
 #include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/striped-storage.h"
 #include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/ranked-range-plan.h"
 #include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/tensor-range-dependencies.h"
+#include "../ggml/src/ggml-vulkan/roots-native/memory-fabric/publication-gate.h"
 #include "wds-vulkan-gpu-abi.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -607,6 +608,8 @@ struct roots_chain_stage {
 };
 struct raw_tensor_observer {
     roots::memory::tensor_range_dependencies dependencies;
+    roots::memory::publication_gate visible;
+    size_t gpu_ranges=0;
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
     double first_ms=0,last_ms=0;
     size_t pending_at_first=0;
@@ -632,7 +635,7 @@ struct raw_tensor_observer {
     struct gpu_stage_state {
         wds_early_chain_spec spec;
         ggml_backend_dev_t device=nullptr;
-        std::vector<size_t> pending;
+        std::vector<size_t> pending,required;
         early_embedding_result result;
         bool attempted=false;
         size_t pending_at_submit=0;
@@ -640,7 +643,7 @@ struct raw_tensor_observer {
     };
     std::vector<gpu_stage_state> gpu_chain;
     wds_early_logits_result final_spec;
-    std::vector<size_t> final_pending;
+    std::vector<size_t> final_pending,final_required;
     early_embedding_result final_result;
     bool final_admitted=false,final_queued=false;
     double final_dispatch_ms=0,final_finish_ms=0;
@@ -650,13 +653,17 @@ struct raw_tensor_observer {
     size_t gpu_queued=0,gpu_finished=0;
     bool gpu_closed=false;
     std::future<void> gpu_worker;
-    explicit raw_tensor_observer(size_t n):dependencies(n){}
+    static std::vector<bool> domains(size_t gpu,size_t host){
+        std::vector<bool> v(gpu+host,true);std::fill(v.begin(),v.begin()+gpu,false);return v;
+    }
+    explicit raw_tensor_observer(size_t gpu,size_t host):dependencies(gpu+host),visible(domains(gpu,host)),gpu_ranges(gpu){}
     ~raw_tensor_observer(){finish_gpu_worker();}
     bool run_gpu_stage(size_t i,const std::shared_future<early_embedding_result>& previous){
         auto& stage=gpu_chain[i];
         const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();};
         stage.dispatch_ms=now();
         try{
+            if(!visible.ready(stage.required))throw std::runtime_error("graph pipe range not compute visible");
             const auto& x=i?gpu_chain[i-1].result.values:previous.get().values;
             const auto n=embedding_tokens.size();
             if(enabled("WDS_NVME_EARLY_GPU_FUSED")){
@@ -695,6 +702,7 @@ struct raw_tensor_observer {
     }
     void run_final_logits(){
         try{
+            if(!visible.ready(final_required))throw std::runtime_error("graph pipe final dependencies not visible");
             auto& prior=gpu_chain.back().result;
             auto* input=prior.resident_kv?prior.resident_kv->activation:nullptr;
             auto* backend=gpu_boundary.backend.get();
@@ -715,12 +723,13 @@ struct raw_tensor_observer {
         if(!previous.valid()||gpu_chain.empty()||(!chain.empty()&&!chain.back().task.valid()))return;
         std::lock_guard<std::mutex> lock(gpu_mutex);
         const auto pending=dependencies.ranges_pending();
-        while(gpu_queued<gpu_chain.size()&&gpu_chain[gpu_queued].pending.empty()&&pending){
+        while(gpu_queued<gpu_chain.size()&&gpu_chain[gpu_queued].pending.empty()&&pending&&
+              visible.ready(gpu_chain[gpu_queued].required)){
             auto& stage=gpu_chain[gpu_queued++];
             stage.attempted=true;
             stage.pending_at_submit=pending;
         }
-        if(final_admitted&&gpu_queued==gpu_chain.size()&&final_pending.empty())final_queued=true;
+        if(final_admitted&&gpu_queued==gpu_chain.size()&&final_pending.empty()&&visible.ready(final_required))final_queued=true;
         if(gpu_queued&&!gpu_worker.valid()){
             gpu_worker=std::async(std::launch::async,[this,previous]{
                 previous.wait(); // never block the storage publication callback
@@ -754,7 +763,8 @@ struct raw_tensor_observer {
             auto& self=*static_cast<raw_tensor_observer*>(opaque);
             // Reserved failure-drain notification from the backend. The
             // outer device lock must be released before this call.
-            if(id==SIZE_MAX){self.finish_gpu_worker();return true;}
+            if(id==SIZE_MAX){self.visible.fail();self.finish_gpu_worker();return true;}
+            self.visible.publish_acquired(id,id>=self.gpu_ranges);
             const auto before=self.dependencies.ready();
             self.dependencies.publish(id);
             if(self.dependencies.ready()!=before){
@@ -1737,7 +1747,7 @@ struct wds_vulkan_bar_loader::impl {
                                 }
                             }
                         }
-                        raw_tensor_observer observer(merged.size()+hosts.size());
+                        raw_tensor_observer observer(merged.size(),hosts.size());
                         // Map actual tensor bytes to every intersecting range,
                         // not just the earliest rank or a shared sector owner.
                         std::unordered_map<const ggml_tensor*,std::vector<size_t>> gpu_dependencies;
@@ -1872,6 +1882,7 @@ struct wds_vulkan_bar_loader::impl {
                                 stage.pending.erase(std::unique(stage.pending.begin(),stage.pending.end()),stage.pending.end());
                                 std::fprintf(stderr,"roots early GPU layer admission: layer=%zu ranges=%zu backend=%s\n",
                                     next+1,stage.pending.size(),ggml_backend_dev_name(stage.device));
+                                stage.required=stage.pending;
                                 observer.gpu_chain.push_back(std::move(stage));
                             }
                             std::fprintf(stderr,"roots early GPU chain admitted: first=%zu layers=%zu\n",
@@ -1901,6 +1912,7 @@ struct wds_vulkan_bar_loader::impl {
                             if(eligible){
                                 std::sort(observer.final_pending.begin(),observer.final_pending.end());
                                 observer.final_pending.erase(std::unique(observer.final_pending.begin(),observer.final_pending.end()),observer.final_pending.end());
+                                observer.final_required=observer.final_pending;
                                 observer.final_spec=final;observer.final_admitted=true;
                                 std::fprintf(stderr,"roots ingress logits admitted: ranges=%zu\n",observer.final_pending.size());
                             }
@@ -2083,6 +2095,11 @@ struct wds_vulkan_bar_loader::impl {
                         }
                         if(status==1){
                             const auto& d=observer.dependencies;
+                            const auto graph_visibility=observer.visible.snapshot();
+                            if(graph_visibility.pending||graph_visibility.retired||graph_visibility.visible!=merged.size()+hosts.size())
+                                throw std::runtime_error("graph pipe visibility incomplete");
+                            std::fprintf(stderr,"roots graph pipe publication: visible=%zu gpu=%zu host=%zu complete=1\n",
+                                graph_visibility.visible,merged.size(),hosts.size());
                             if(d.ranges_pending()||d.ready()+d.tail_blocked()!=d.tensors())
                                 throw std::runtime_error("tensor range publication incomplete");
                             std::fprintf(stderr,"roots raw tensor visibility: tracked=%zu visible=%zu tail_blocked=%zu pending_at_first=%zu first_ms=%.3f last_ms=%.3f graph_ready=0\n",
