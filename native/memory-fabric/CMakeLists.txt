@@ -281,7 +281,7 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   set(tensor_profile_material "")
   foreach(source tensor-assembly.h tensor-matrix-plan.h tensor-cuda-executor.h
       tensor-cuda-graph.h tensor-subgraph.h tensor-optimized-ptx.h tensor-transformer-ptx.h
-      tensor-cuda-ptx.h tensor-tuning-profile.h tensor-aot-loader.h tensor-attention-ptx.h quantized-cuda-gemv.h
+      tensor-cuda-ptx.h tensor-projection-group.h tensor-predictor-sample-ptx.h tensor-tuning-profile.h tensor-aot-loader.h tensor-attention-ptx.h quantized-cuda-gemv.h
       gguf-ffn-check.cpp ../linux-fabric-pager/runtime-matrix-ptx.h)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
@@ -310,6 +310,10 @@ if(ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   target_link_libraries(roots-audio-stripe-ingress-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
   add_executable(roots-qwen-native-recurrent qwen-native-recurrent.cpp)
   target_link_libraries(roots-qwen-native-recurrent PRIVATE roots-memory-fabric CUDA::cuda_driver)
+  add_executable(roots-predictor-sample-check predictor-sample-check.cpp)
+  target_link_libraries(roots-predictor-sample-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
+  add_test(NAME memory-fabric-predictor-sample COMMAND roots-predictor-sample-check)
+
   add_executable(roots-qwen-native-stack-check qwen-native-stack-check.cpp)
   target_link_libraries(roots-qwen-native-stack-check PRIVATE roots-memory-fabric CUDA::cuda_driver)
   add_executable(roots-audio-range-projection-check audio-range-projection-check.cpp)

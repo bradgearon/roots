@@ -70,7 +70,7 @@ inline bool same_view(const view& a,const view& b) noexcept {
 inline bool same_shape(const view& a,const view& b) noexcept {
     return a.type==b.type&&a.rank==b.rank&&a.shape==b.shape;
 }
-enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack, matmul_f16_weight, transpose_f32, channel_store };
+enum class op { copy, fill, add, sub, mul, div, scale, exp, log, rsqrt, relu, sum, sum_parallel, matmul, silu, rmsnorm, softmax, rope, dequant_q4_k, matmul_q4_k, matmul_f32, matmul_f32_t, matmul_quantized, dequant_quantized, gelu, tanh, rope_split, sin, kv_store, attention_window, argmax_token, token_gather, window_pack, matmul_f16_weight, transpose_f32, channel_store, predictor_sample };
 struct instruction {
     op code;
     uint16_t dst=none,a=none,b=none;
@@ -115,7 +115,7 @@ inline assembly::matrix_shape matrix_geometry(const program& p,const instruction
 inline bool quantized_matmul(op o){return o==op::matmul_q4_k||o==op::matmul_quantized;}
 inline bool quantized_dequant(op o){return o==op::dequant_q4_k||o==op::dequant_quantized;}
 inline bool transformer(op o){
-    return o==op::transpose_f32||o==op::channel_store||o==op::matmul_f16_weight||o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
+    return o==op::predictor_sample||o==op::transpose_f32||o==op::channel_store||o==op::matmul_f16_weight||o==op::window_pack||o==op::token_gather||o==op::argmax_token||o==op::attention_window||o==op::kv_store||o==op::rmsnorm||o==op::softmax||o==op::rope||o==op::rope_split||quantized_dequant(o)||quantized_matmul(o)||o==op::matmul_f32||o==op::matmul_f32_t;
 }
 struct q4_geometry {uint32_t m,n,k;};
 inline q4_geometry quant_geometry(const program& p,const instruction& i){
@@ -169,6 +169,14 @@ inline uint64_t transformer_work(const program& p,const instruction& i){
            overlaps(d.address,a.address)||overlaps(d.address,id.address))
             throw std::invalid_argument("token gather geometry");
         return d.elements();
+    }
+    if(i.code==op::predictor_sample){
+        const auto& params=reg(p,i.b);
+        if(i.imm!=0||d.elements()!=1||a.type!=dtype::f32||a.rank!=2||a.shape[0]!=1||a.shape[1]!=2048||
+           params.type!=dtype::u32||params.elements()!=4||params.address.offset%8||
+           overlaps(d.address,a.address)||overlaps(d.address,params.address))
+            throw std::invalid_argument("predictor sample geometry");
+        return 2048*66;
     }
     if(i.code==op::argmax_token){
         if(i.b!=none||i.imm!=0||d.elements()!=1||a.type!=dtype::f32||a.rank!=2||
@@ -444,6 +452,18 @@ inline void transformer_reference(const program& p,const instruction& i,const st
         if(!std::isfinite(id)||id<0||id>=table.shape[0]||std::floor(id)!=id)
             throw std::invalid_argument("invalid token gather index");
         std::memcpy(d,a+uint64_t(id)*v.shape[1]*4,v.shape[1]*4);return;
+    }
+    if(i.code==op::predictor_sample){
+        double uniform,temp;const auto* params=ptr[i.b];std::memcpy(&uniform,params,8);std::memcpy(&temp,params+8,8);
+        if(!std::isfinite(uniform)||uniform<0||uniform>=1||!std::isfinite(temp)||temp<0||temp>10){write_f32(d,0,-1);return;}
+        std::array<uint32_t,2048> ids{};for(uint32_t j=0;j<2048;++j){ids[j]=j;if(!std::isfinite(read_f32(a,j))){write_f32(d,0,-1);return;}}
+        std::partial_sort(ids.begin(),ids.begin()+50,ids.end(),[&](auto x,auto y){float vx=read_f32(a,x),vy=read_f32(a,y);return vx>vy||(vx==vy&&x<y);});
+        if(temp==0){write_f32(d,0,float(ids[0]));return;}
+        double weights[50]{},sum=0;
+        for(size_t j=0;j<50;++j){weights[j]=std::exp((double(read_f32(a,ids[j]))-read_f32(a,ids[0]))/temp);sum+=weights[j];}
+        double threshold=uniform*sum;size_t j=0;
+        for(;j<49;++j){threshold-=weights[j];if(threshold<0)break;}
+        write_f32(d,0,float(ids[j]));return;
     }
     if(i.code==op::argmax_token){
         const auto count=reg(p,i.a).elements();

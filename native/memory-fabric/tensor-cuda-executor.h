@@ -4,6 +4,7 @@
 #include "tensor-transformer-ptx.h"
 #include "tensor-matrix-plan.h"
 #include "tensor-projection-group.h"
+#include "tensor-predictor-sample-ptx.h"
 #include "tensor-optimized-ptx.h"
 #include "tensor-subgraph.h"
 #include "quantized-cuda-gemv.h"
@@ -43,7 +44,7 @@ class cuda_executor {
     tensor_module_loader module_loader_;
     CUstream stream_=nullptr;CUevent start_=nullptr,stop_=nullptr;
     CUmodule interpreter_=nullptr;CUfunction pointwise_=nullptr,sum_=nullptr,tree_=nullptr;
-    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,token_gather_,window_pack_,f16_weight_,transpose_f32_,channel_store_,audio_f32_tile_;
+    kernel matrix_tensor_,matrix_scalar_,gemv_q4_,gemv_q6_,gemv_q4_warp_,gemv_q6_warp_,gemv_q6_vector_,rms_parallel_,soft_parallel_,attention_,multi_attention_,masked_attention_,norm_residual_,norm_rope_,kv_store_,window_attention_,argmax_token_,predictor_sample_,token_gather_,window_pack_,f16_weight_,transpose_f32_,channel_store_,audio_f32_tile_;
     std::map<std::tuple<dtype,projection_route,uint32_t>,kernel> projection_kernels_;
     std::map<std::tuple<dtype,uint32_t,uint32_t,uint64_t>,projection_policy> gemv_tuning_;
     std::map<std::string,CUgraphExec> graph_cache_;
@@ -64,7 +65,7 @@ class cuda_executor {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(auto& e:graph_cache_)(void)cuGraphExecDestroy(e.second);
         for(auto& e:projection_kernels_)if(e.second.module)(void)cuModuleUnload(e.second.module);
-        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&token_gather_,&window_pack_,&f16_weight_,&transpose_f32_,&channel_store_,&audio_f32_tile_})if(k->module)(void)cuModuleUnload(k->module);
+        for(auto* k:{&gemv_q4_,&gemv_q6_,&gemv_q4_warp_,&gemv_q6_warp_,&gemv_q6_vector_,&rms_parallel_,&soft_parallel_,&attention_,&multi_attention_,&masked_attention_,&norm_residual_,&norm_rope_,&kv_store_,&window_attention_,&argmax_token_,&predictor_sample_,&token_gather_,&window_pack_,&f16_weight_,&transpose_f32_,&channel_store_,&audio_f32_tile_})if(k->module)(void)cuModuleUnload(k->module);
         for(auto& e:cache_)if(e.second.module)(void)cuModuleUnload(e.second.module);
         if(matrix_tensor_.module)(void)cuModuleUnload(matrix_tensor_.module);
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
@@ -390,7 +391,7 @@ public:
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
                        cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={},CUevent timeline_origin=nullptr,prepared_graph* prepared=nullptr){
         if(options.group_contiguous_q8){
-            auto lowered=lower_contiguous_q8_groups(p);
+            auto lowered=lower_contiguous_q8_groups(p,options.fuse_projection_activation&&(!options.graph||options.fuse_graph));
             options.group_contiguous_q8=false;
             if(lowered.groups)return execute(f,lowered.graph,bindings,route,fuse,options,timeline_origin,prepared);
         }
@@ -613,6 +614,7 @@ public:
                 if(i.code==op::channel_store){kernels.push_back(load_matrix(channel_store_,cuda_detail::audio_layout_ptx,"channel_store"));continue;}
                 if(i.code==op::window_pack){kernels.push_back(load_matrix(window_pack_,cuda_detail::window_pack_ptx,"window_pack"));continue;}
                 if(i.code==op::token_gather){kernels.push_back(load_matrix(token_gather_,cuda_detail::token_gather_ptx,"token_gather"));continue;}
+                if(i.code==op::predictor_sample){if(ptr[i.b]%8)throw std::invalid_argument("unaligned predictor sampling parameters");kernels.push_back(load_matrix(predictor_sample_,cuda_detail::predictor_sample_ptx,"predictor_sample"));continue;}
                 if(i.code==op::argmax_token){auto source=cuda_detail::argmax_token_ptx();kernels.push_back(load_matrix(argmax_token_,source.c_str(),"argmax_token"));continue;}
                 if(i.code==op::attention_window){kernels.push_back(load_matrix(window_attention_,cuda_detail::window_attention_ptx,"window_attention"));continue;}
                 if(i.code==op::kv_store){kernels.push_back(load_matrix(kv_store_,cuda_detail::kv_store_ptx,"kv_store"));continue;}
@@ -805,6 +807,8 @@ public:
                         }else if(i.code==op::token_gather){
                             uint32_t rows=uint32_t(reg(p,i.a).shape[0]),width=uint32_t(v.shape[1]);
                             void* args[]={&d,&a,&b,&rows,&width};enqueue(fn,(width+255)/256,256,args);
+                        }else if(i.code==op::predictor_sample){
+                            void* args[]={&d,&a,&b};enqueue(fn,1,256,args);
                         }else if(i.code==op::argmax_token){
                             uint32_t count=uint32_t(reg(p,i.a).elements());
                             void* args[]={&d,&a,&count};enqueue(fn,1,256,args);

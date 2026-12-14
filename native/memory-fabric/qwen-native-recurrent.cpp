@@ -65,6 +65,9 @@ int main(int argc,char** argv){
         const bool group_q8=[]{
             auto v=std::getenv("ROOTS_AUDIO_GROUP_Q8");return v&&std::string(v)=="1";
         }();
+        const auto enabled=[](const char* key){auto v=std::getenv(key);return v&&std::string(v)=="1";};
+        const bool fuse_gate=enabled("ROOTS_AUDIO_FUSE_SWIGLU");
+        const bool frame_graph=enabled("ROOTS_AUDIO_FRAME_GRAPH")&&heads==15&&vocab==2048;
         struct projection_source{t::dtype type;uint64_t rows,offset,length;};
         auto read_projection=[&](uint16_t input,uint64_t n){
             auto k=t::reg(p,input).shape[1];
@@ -161,15 +164,46 @@ int main(int argc,char** argv){
         std::vector<uint16_t> logits;
         for(uint64_t i=0;i<heads;++i)logits.push_back(projection(hidden,vocab));
         require(!r.remaining,"session plan trailing bytes");
+        uint16_t frame_tables=t::none,frame_codes=t::none,frame_params=t::none;
+        if(frame_graph){
+            frame_tables=out(heads*vocab,d);frame_codes=out(1,heads+1);
+            frame_params=allocate(t::dtype::u32,heads,4);
+        }
         size_t grouped=0,removed=0;
         auto phase=[&](size_t begin,size_t end){
             t::program q;q.registers=p.registers;q.register_budget=p.register_budget;q.work_budget=p.work_budget;
             q.code.assign(p.code.begin()+begin,p.code.begin()+end);
-            if(group_q8){auto lowered=t::lower_contiguous_q8_groups(q);grouped+=lowered.groups;removed+=lowered.removed;q=std::move(lowered.graph);}
-            return t::schedule_subgraph(q);
+            if(group_q8){auto lowered=t::lower_contiguous_q8_groups(q,fuse_gate);grouped+=lowered.groups;removed+=lowered.removed;q=std::move(lowered.graph);}
+            // Preserve projection/activation adjacency for the existing fused kernel.
+            return fuse_gate?q:t::schedule_subgraph(q);
         };
         std::vector<t::program> programs;programs.push_back(phase(0,trunk_end));
         for(size_t h=0;h<heads;++h)programs.push_back(phase(trunk_end+h,trunk_end+h+1));
+        if(frame_graph){
+            t::program q=p;q.code.clear();
+            auto append_trunk=[&]{q.code.insert(q.code.end(),p.code.begin(),p.code.begin()+trunk_end);};
+            auto token=a::slice(q,frame_codes,0,1,1,1);
+            a::emit(q,t::op::fill,pos,t::none,t::none,0.f);append_trunk();
+            for(uint64_t g=0;g<heads;++g){
+                auto table=a::slice(q,frame_tables,g*vocab*d,vocab*d,vocab,d);
+                auto result=a::slice(q,frame_codes,g+1,1,1,1);
+                auto params=t::reg(q,frame_params);
+                params.address.offset+=g*16;params.address.bytes=16;params.shape={1,4,0,0};
+                require(q.registers.size()<q.register_budget,"frame parameter register budget");
+                auto param=uint16_t(q.registers.size());q.registers.push_back(params);
+                a::emit(q,t::op::token_gather,input,table,token);
+                a::emit(q,t::op::fill,pos,t::none,t::none,float(g+1));append_trunk();
+                q.code.push_back(p.code.at(trunk_end+g));
+                a::emit(q,t::op::predictor_sample,result,logits[g],param);
+                token=result;
+            }
+            // Shared scratch and KV ranges encode the cross-step dependencies.
+            // No host positions, embeddings or logits between the 16 steps.
+            if(group_q8)q=t::lower_contiguous_q8_groups(q,fuse_gate).graph;
+            (void)t::validate(q);
+            std::cerr<<"qwen_frame_graph_plan=yes instructions="<<q.code.size()<<" registers="<<q.registers.size()<<"\n";
+            programs.push_back(std::move(q));
+        }
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         uint64_t total=0;for(auto& o:objects)total+=o.bytes;
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
@@ -200,14 +234,16 @@ int main(int argc,char** argv){
             std::cout.write("RQL1",4).flush();
             char go=0;require(bool(std::cin.get(go))&&go=='G',"audio warmup gate");
         }
-        t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
+        t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;opts.fuse_graph=fuse_gate;opts.graph_cache_limit=32;
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
         uint64_t position=0,prefix=0;
         auto launch=[&](size_t i){
             t::cuda_stats stats{};
-            if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats))
+            if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats)){
                 stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
+                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
+            }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
         };
         auto step=[&](const std::vector<float>& value,uint32_t head,bool project=true){
@@ -232,7 +268,7 @@ int main(int argc,char** argv){
         // Optional native predictor controller: keep projected embedding
         // tables in this process, execute a complete acoustic frame per IPC.
         // Sampling uses a deterministic score-descending top-k ordering.
-        std::vector<float> predictor_tables;
+        std::vector<float> predictor_tables;uint64_t frame_graph_calls=0;
         auto pick=[&](double uniform,double temp){
             require(std::isfinite(uniform)&&uniform>=0&&uniform<1&&std::isfinite(temp)&&temp>=0&&temp<=10,"predictor sampling input");
             std::vector<uint32_t> ids(vocab);std::iota(ids.begin(),ids.end(),0u);
@@ -260,6 +296,7 @@ int main(int argc,char** argv){
                 predictor_tables.resize(host_size(n));
                 require(bool(std::cin.read(reinterpret_cast<char*>(predictor_tables.data()),n*4)),"truncated predictor tables");
                 for(float x:predictor_tables)require(std::isfinite(x),"nonfinite predictor table");
+                if(frame_graph)mem.upload(ptr(frame_tables),predictor_tables.data(),n*4);
                 std::cout.put('K').flush();continue;
             }
             if(command=='C'){
@@ -272,6 +309,22 @@ int main(int argc,char** argv){
                 for(float x:value)require(std::isfinite(x),"nonfinite predictor frame input");
                 require(std::isfinite(temperature)&&temperature>=0&&temperature<=10,"predictor temperature");
                 for(double u:uniforms)require(std::isfinite(u)&&u>=0&&u<1,"predictor uniform");
+                if(frame_graph){
+                    auto start=std::chrono::steady_clock::now();
+                    std::array<double,30> params{};
+                    for(size_t g=0;g<heads;++g){params[g*2]=uniforms[g];params[g*2+1]=temperature;}
+                    float first_code=float(first);
+                    mem.upload(ptr(input),value.data(),d*4);mem.upload(ptr(frame_codes),&first_code,4);
+                    mem.upload(ptr(frame_params),params.data(),sizeof(params));
+                    launch(programs.size()-1);
+                    std::array<float,16> codes{};mem.download(ptr(frame_codes),codes.data(),sizeof(codes));
+                    std::array<uint32_t,15> result{};
+                    for(size_t g=0;g<heads;++g){float v=codes[g+1];require(std::isfinite(v)&&v>=0&&v<vocab&&std::floor(v)==v,"frame graph invalid token");result[g]=uint32_t(v);}
+                    position=heads+1;prefix=0;
+                    ++frame_graph_calls;
+                    if(frame_graph_calls<=3||frame_graph_calls%64==0)std::cerr<<"qwen_frame_graph_complete=yes codes=15 graph_launches=1 call="<<frame_graph_calls<<" ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+                    std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(result.data()),sizeof(result)).flush();continue;
+                }
                 position=0;prefix=0;step(value,0,false);
                 std::array<uint32_t,15> result{};uint32_t token=first;
                 for(uint32_t g=0;g<heads;++g){

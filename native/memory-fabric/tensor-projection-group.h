@@ -7,7 +7,7 @@ namespace roots::memory::compute::tensor {
 // No copies, arithmetic conversion, pointer identities or new storage.
 // The owning loader may arrange these layouts before compilation.
 struct projection_group_result {program graph;size_t groups=0,removed=0;};
-inline projection_group_result lower_contiguous_q8_groups(const program& p){
+inline projection_group_result lower_contiguous_q8_groups(const program& p,bool preserve_gated=false){
     (void)validate(p);
     projection_group_result result{p};auto& out=result.graph;
     out.code.clear();
@@ -16,6 +16,17 @@ inline projection_group_result lower_contiguous_q8_groups(const program& p){
         if(first.code!=op::matmul_quantized||reg(p,first.b).type!=dtype::q8_0||
            reg(p,first.a).shape[0]!=1){
             out.code.push_back(first);++i;continue;
+        }
+        // Preserve the two-projection + SiLU + multiply pattern for the
+        // executor's existing fused gate kernel instead of merging it away.
+        if(preserve_gated&&i+3<p.code.size()){
+            const auto& up=p.code[i+1];const auto& silu=p.code[i+2];const auto& mul=p.code[i+3];
+            if(quantized_matmul(up.code)&&same_view(reg(p,first.a),reg(p,up.a))&&
+               same_shape(reg(p,first.dst),reg(p,up.dst))&&silu.code==op::silu&&
+               silu.dst==first.dst&&silu.a==first.dst&&mul.code==op::mul&&
+               mul.dst==first.dst&&mul.a==first.dst&&mul.b==up.dst){
+                out.code.insert(out.code.end(),p.code.begin()+i,p.code.begin()+i+4);i+=4;continue;
+            }
         }
         auto w=reg(p,first.b),d=reg(p,first.dst);size_t end=i+1;
         auto input=reg(p,first.a);
