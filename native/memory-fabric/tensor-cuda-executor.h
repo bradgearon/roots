@@ -36,6 +36,7 @@ struct cuda_stats {
     size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0,vector_gemv_launches=0,multi_row_gemv_launches=0,dynamic_attention_heads=0,dynamic_attention_groups=0;
     size_t audio_f32_tile_launches=0;
     size_t rax_projections=0,rax_preparations=0,rax_prepared_reuses=0,rax_fallbacks=0;
+    size_t rax_groups=0,rax_max_group=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
@@ -402,8 +403,9 @@ public:
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
                        cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={},CUevent timeline_origin=nullptr,prepared_graph* prepared=nullptr){
 #ifndef ROOTS_TENSOR_RAX_RUNTIME
-        if(options.rax_projection!=rax_projection_policy::off)throw std::invalid_argument("RAX runtime not linked into tensor executor");
+        if(options.rax_projection!=rax_projection_policy::off||!options.rax_shape_rules.empty())throw std::invalid_argument("RAX runtime not linked into tensor executor");
 #endif
+        if(!options.rax_group_limit||options.rax_group_limit>16)throw std::invalid_argument("RAX group limit 1..16");
         if(options.group_contiguous_q8){
             auto lowered=lower_contiguous_q8_groups(p,options.fuse_projection_activation&&(!options.graph||options.fuse_graph));
             options.group_contiguous_q8=false;
@@ -478,14 +480,16 @@ public:
             namespace rt=roots::rax2::runtime;
             std::vector<rt::Plan> rax_plans(plan.passes.size());
             std::vector<unsigned char> rax_members(plan.passes.size(),0);
+            const bool use_rax=options.rax_projection!=rax_projection_policy::off||!options.rax_shape_rules.empty();
             auto rax_plan=[&](size_t index,rt::Plan& result){
                 const auto pass=plan.passes[index];const auto& i=p.code[pass.first];
                 if(pass.count!=1||!quantized_matmul(i.code)||major<7||options.projection!=projection_policy::automatic)return false;
                 const auto shape=quant_geometry(p,i);
-                if(!rax_q8_eligible(shape,reg(p,i.b).type,options.rax_projection,options.launch_mac_budget))return false;
+                const auto policy=select_rax_projection(shape,reg(p,i.b).type,options.rax_projection,options.rax_shape_rules);
+                if(!rax_q8_eligible(shape,reg(p,i.b).type,policy,options.launch_mac_budget))return false;
                 // Enum is not a serialized ABI: map the explicit policy.
                 rt::Route r=rt::Route::fp32;
-                switch(options.rax_projection){
+                switch(policy){
                     case rax_projection_policy::fp32:break;
                     case rax_projection_policy::digit8:r=rt::Route::digit8;break;
                     case rax_projection_policy::digit8_residual:r=rt::Route::digit8_residual;break;
@@ -500,7 +504,7 @@ public:
                        ptr[i.a]%4==0&&ptr[i.dst]%4==0;
             };
             auto rax_check=[](cudaError_t status){if(status!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(status));};
-            if(options.rax_projection!=rax_projection_policy::off&&!rax_scratch_){
+            if(use_rax&&!rax_scratch_){
                 // Initialize the CUDA runtime in this retained primary
                 // context before entering stream capture.
                 rax_check(cudaFree(nullptr));
@@ -516,18 +520,31 @@ public:
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
                 if(rax_plan(index,rax_plans[index])){
                     rax_members[index]=1;
-                    // The RAX preparation can be reused only for an
-                    // immediately adjacent, commuting pair with the same
-                    // activation and policy. Other passes never reuse it.
-                    const auto r=rax_plans[index].route;
-                    if(fuse&&(r==rt::Route::q8_1_compat||r==rt::Route::q8_1_ordered)&&
-                       index+1<plan.passes.size()&&rax_plan(index+1,rax_plans[index+1])&&
-                       groupable(p,i,p.code[plan.passes[index+1].first])){
-                        rax_members[index]=2;paired[index+1]=3;
+                    // Grow a bounded contiguous group of commuting Q8
+                    // projections. The same activation representation can
+                    // serve different output widths and weights. Never
+                    // cross an intervening pass or mix numerical policies.
+                    const auto& first=rax_plans[index];
+                    if(fuse&&first.workspace_bytes){
+                        uint64_t work=uint64_t(first.rows)*first.cols;
+                        for(size_t next=index+1;next<plan.passes.size()&&next-index<options.rax_group_limit;++next){
+                            if(paired[next]||!rax_plan(next,rax_plans[next]))break;
+                            const auto& candidate=rax_plans[next];
+                            if(candidate.route!=first.route||candidate.cols!=first.cols||
+                               candidate.workspace_bytes!=first.workspace_bytes||
+                               uint64_t(candidate.rows)*candidate.cols>options.launch_mac_budget-work)break;
+                            const auto& op=p.code[plan.passes[next].first];
+                            bool safe=true;
+                            for(size_t prev=index;prev<next;++prev)
+                                if(!rax_group_compatible(p,p.code[plan.passes[prev].first],op)){safe=false;break;}
+                            if(!safe)break;
+                            ++rax_members[index];paired[next]=3;
+                            work+=uint64_t(candidate.rows)*candidate.cols;
+                        }
                     }
                     kernels.push_back(nullptr);continue;
                 }
-                if(options.rax_projection!=rax_projection_policy::off&&quantized_matmul(i.code)&&
+                if(use_rax&&quantized_matmul(i.code)&&
                    reg(p,i.b).type==dtype::q8_0)++out.rax_fallbacks;
 #endif
                 if(fuse&&(!options.graph||options.fuse_graph)&&options.projection==projection_policy::automatic&&pass.count==1&&index+1<plan.passes.size()&&plan.passes[index+1].count==1){
@@ -717,7 +734,8 @@ public:
             std::unique_ptr<cuda_graph_builder> builder;
             if(options.graph){
                 auto key=[&](const auto& value){graph_key.append(reinterpret_cast<const char*>(&value),sizeof(value));};
-                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);key(options.audio_f32_tiles);key(options.rax_projection);
+                key(fuse);key(options.projection);key(options.launch_mac_budget);key(options.parallel_rows);key(options.fuse_graph);key(options.fuse_attention);key(options.fast_gemv);key(options.vector_gemv);key(options.multi_row_gemv);key(options.fuse_epilogues);key(options.shared_readonly);key(options.multi_attention);key(options.dynamic_attention);key(options.wide_auto);key(options.fuse_projection_activation);key(options.grouped_warp_reduction);key(options.grouped_compact_decode);key(options.grouped_pair_values);key(options.audio_f32_tiles);key(options.rax_projection);key(options.rax_group_limit);key(options.rax_shape_rules.size());
+                for(auto r:options.rax_shape_rules){key(r.n);key(r.k);key(r.policy);}
                 key(p.work_budget);key(p.register_budget);key(p.code.size());key(p.registers.size());
                 for(size_t r=0;r<ptr.size();++r){
                     const auto& v=p.registers[r];key(ptr[r]);key(v.address.object);key(v.address.offset);key(v.address.bytes);
@@ -728,7 +746,7 @@ public:
                 for(auto pair:paired)key(pair);
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
                 for(auto count:rax_members)key(count);
-                if(options.rax_projection!=rax_projection_policy::off)key(rax_scratch_);
+                if(use_rax)key(rax_scratch_);
 #endif
                 for(auto count:head_counts)key(count);
                 for(auto rows:vector_rows)key(rows);
@@ -787,6 +805,8 @@ public:
                         const size_t count=rax_members[j];const bool packed=rax_plans[j].workspace_bytes!=0;
                         out.rax_projections+=count;out.rax_preparations+=packed?1:0;
                         out.rax_prepared_reuses+=count-1;out.quantized_projections+=count;
+                        if(count>1)++out.rax_groups;
+                        out.rax_max_group=std::max(out.rax_max_group,count);
                         out.launches+=count+(packed?1:0);out.transformer_passes+=count;
                         for(size_t h=0;h<count;++h){
                             const auto& op=p.code[plan.passes[j+h].first];

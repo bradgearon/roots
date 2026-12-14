@@ -249,12 +249,34 @@ int main(int argc,char** argv){
         // Keep it opt-in until the real audio cross-build oracle qualifies it.
         opts.grouped_warp_reduction=enabled("ROOTS_AUDIO_WARP_REDUCTION");
         if(const auto* value=std::getenv("ROOTS_AUDIO_RAX"))opts.rax_projection=t::parse_rax_projection(value);
+        if(const auto* rules=std::getenv("ROOTS_AUDIO_RAX_RULES"))opts.rax_shape_rules=t::parse_rax_shape_rules(rules);
+        if(const auto* limit=std::getenv("ROOTS_AUDIO_RAX_GROUP_LIMIT")){
+            const std::string value(limit);size_t used=0;auto n=std::stoul(value,&used);
+            require(used==value.size()&&n>=1&&n<=16,"RAX group limit");opts.rax_group_limit=unsigned(n);
+        }
         if(const auto* worker=std::getenv("ROOTS_AUDIO_RAX_WORKER")){
             const std::string scope(worker);
             require(scope=="all"||scope=="predictor"||scope=="talker","RAX worker scope");
-            if((scope=="predictor"&&heads!=15)||(scope=="talker"&&heads!=1))opts.rax_projection=t::rax_projection_policy::off;
+            if((scope=="predictor"&&heads!=15)||(scope=="talker"&&heads!=1)){
+                opts.rax_projection=t::rax_projection_policy::off;opts.rax_shape_rules.clear();
+            }
         }
-        std::cerr<<"qwen_rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" heads="<<heads<<"\n";
+        std::cerr<<"qwen_rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" heads="<<heads
+                 <<" shape_rules="<<opts.rax_shape_rules.size()<<" group_limit="<<opts.rax_group_limit<<"\n";
+        // List actual compiled projection geometries (including symbolic QKV
+        // groups), not model-family assumptions. Shape rules use these values.
+        for(size_t i=0;i<programs.size();++i){
+            std::map<std::pair<uint32_t,uint32_t>,size_t> shapes;
+            for(const auto& op:programs[i].code)if(t::quantized_matmul(op.code)&&t::reg(programs[i],op.b).type==t::dtype::q8_0){
+                auto s=t::quant_geometry(programs[i],op);
+                if(s.m==1)++shapes[{s.n,s.k}];
+            }
+            for(auto item:shapes){
+                auto [n,k]=item.first;
+                std::cerr<<"qwen_rax_shape=yes graph="<<i<<" n="<<n<<" k="<<k<<" count="<<item.second
+                         <<" policy="<<t::rax_projection_name(t::select_rax_projection({1,n,k},t::dtype::q8_0,opts.rax_projection,opts.rax_shape_rules))<<"\n";
+            }
+        }
         std::cerr<<"qwen_projection_warp_reduction="<<(opts.grouped_warp_reduction?"yes":"no")<<"\n";
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
@@ -264,7 +286,7 @@ int main(int argc,char** argv){
             t::cuda_stats stats{};
             if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats)){
                 stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
-                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
+                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_groups="<<stats.rax_groups<<" rax_max_group="<<stats.rax_max_group<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
             last_rax_projections=stats.rax_projections;last_rax_preparations=stats.rax_preparations;last_rax_reuses=stats.rax_prepared_reuses;
@@ -273,7 +295,7 @@ int main(int argc,char** argv){
                 if(rax_replays<=3||rax_replays%64==0)
                     std::cerr<<"qwen_rax_replay=yes index="<<i<<" policy="<<t::rax_projection_name(opts.rax_projection)
                              <<" projections="<<stats.rax_projections<<" preparations="<<stats.rax_preparations
-                             <<" reused="<<stats.rax_prepared_reuses<<" replays="<<rax_replays<<"\n";
+                             <<" reused="<<stats.rax_prepared_reuses<<" groups="<<stats.rax_groups<<" max_group="<<stats.rax_max_group<<" replays="<<rax_replays<<"\n";
             }
             return stats.kernel_ms;
         };
