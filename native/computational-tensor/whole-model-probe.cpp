@@ -108,6 +108,11 @@ static std::unique_ptr<llama_model,decltype(&llama_model_free)> open_model(const
     require(devs[0]&&ggml_backend_dev_type(devs[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     mp.devices=devs;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=256;
     if(override_layers)mp.n_gpu_layers=override_layers;
+    else if(const char* value=std::getenv("ROOTS_RCT_GPU_LAYERS")){
+        std::size_t used=0;auto layers=std::stoi(value,&used);
+        require(used==std::strlen(value)&&layers>=2&&layers<=256,"RCT reference placement");
+        mp.n_gpu_layers=layers;
+    }
     mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> m(llama_model_load_from_file(path,mp),llama_model_free);
     require(bool(m),"whole model load");return m;
