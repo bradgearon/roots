@@ -72,7 +72,7 @@ class live_paged_weights {
     bool auto_policy_=false,allow_qwen2_=false,resident_only_=false,resident_lean_=false;
     bool rct_catalog_=false; // explicit hybrid catalog; archive-backed and fixed tensors remain separately owned
     std::function<bool(ggml_backend_buffer_type_t,const ggml_tensor*)> rct_direct_;
-    uint64_t rct_mapped_alias_bytes_=0,rct_direct_gpu_nodes_=0,rct_direct_host_nodes_=0;
+    uint64_t rct_mapped_alias_bytes_=0,rct_direct_gpu_nodes_=0,rct_direct_host_nodes_=0,rct_ordered_graphs_=0;
     std::vector<std::vector<size_t>> lean_dependencies_;
     uint64_t lean_windows_=0;
     std::string architecture_,auto_strategy_;
@@ -919,6 +919,15 @@ public:
         }
         ++rct_direct_host_nodes_;return m->mapped_data;
     }
+    bool rct_can_order_graph()const noexcept{
+        // All splits have passed check() before the first window.
+        // With zero paged dependencies, no mapping can change during
+        // the graph and every published allocation remains immutable.
+        return rct_catalog_&&bool(rct_direct_)&&policy_=="next-use"&&
+            planned_nodes_>0&&max_node_charge_==0&&!dma_pending_;
+    }
+    void rct_note_ordered_graph()noexcept{++rct_ordered_graphs_;}
+    uint64_t rct_ordered_graphs()const noexcept{return rct_ordered_graphs_;}
     uint64_t rct_mapped_alias_bytes()const noexcept{return rct_mapped_alias_bytes_;}
     uint64_t rct_direct_gpu_nodes()const noexcept{return rct_direct_gpu_nodes_;}
     uint64_t rct_direct_host_nodes()const noexcept{return rct_direct_host_nodes_;}
@@ -964,7 +973,7 @@ public:
     }
     void reset_counts(){
         wait_dma();verify();windows_=restores_=evictions_=hits_=restore_bytes_=evicted_bytes_=0;
-        rct_direct_gpu_nodes_=rct_direct_host_nodes_=0;
+        rct_direct_gpu_nodes_=rct_direct_host_nodes_=rct_ordered_graphs_=0;
         dma_bytes_=dma_batches_=dma_fallback_bytes_=prefetch_bytes_=prefetch_hits_=prefetch_wasted_=0;dma_wait_ms_=0;
         pin_hits_=pin_restores_=pin_demotions_=prefetch_evictions_=0;
         dma_wire_bytes_=dma_copy_submissions_=batched_restores_=copy_submissions_saved_=fast_graphs_=fast_windows_=0;

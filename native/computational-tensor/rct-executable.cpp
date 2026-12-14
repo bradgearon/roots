@@ -2233,6 +2233,7 @@ static int serve(Generator& run,Options o){
             {"worker_mapped_alias_bytes",run.pager?run.pager->rct_mapped_alias_bytes():0},
             {"worker_direct_gpu_sources",run.pager?run.pager->rct_direct_gpu_nodes():0},
             {"worker_direct_mapped_sources",run.pager?run.pager->rct_direct_host_nodes():0},
+            {"worker_ordered_graphs",run.pager?run.pager->rct_ordered_graphs():0},
             {"worker_dma_bytes",run.pager?run.pager->rct_dma_bytes():0},
             {"worker_prefetch_bytes",run.pager?run.pager->rct_prefetch_bytes():0},
             {"worker_evictions",run.pager?run.pager->rct_evictions():0},
@@ -2384,7 +2385,8 @@ static int serve(Generator& run,Options o){
                 <<" dma_bytes="<<(run.pager?run.pager->rct_dma_bytes():0)
                 <<" direct_gpu_sources="<<(run.pager?run.pager->rct_direct_gpu_nodes():0)
                 <<" direct_mapped_sources="<<(run.pager?run.pager->rct_direct_host_nodes():0)
-                <<" evictions="<<(run.pager?run.pager->rct_evictions():0)<<std::endl;
+                <<" evictions="<<(run.pager?run.pager->rct_evictions():0)
+                <<" ordered_graphs="<<(run.pager?run.pager->rct_ordered_graphs():0)<<std::endl;
             if(o.log_content)std::cerr<<"rct_http_content="<<Json(run.last_text).dump(-1,' ',false,Json::error_handler_t::replace)<<"\n";
             if(run.last_text.empty())std::cerr<<"rct_http_empty_completion=yes eog="<<run.last_eog<<" generated="<<run.last_generated<<"\n";
             return result;
