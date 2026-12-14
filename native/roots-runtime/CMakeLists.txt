@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.16)
+project(roots_runtime LANGUAGES CXX)
+add_library(roots-runtime STATIC src/compiler.cpp)
+add_library(Roots::Runtime ALIAS roots-runtime)
+target_compile_features(roots-runtime PUBLIC cxx_std_20)
+target_include_directories(roots-runtime PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../memory-fabric
+    ${CMAKE_CURRENT_SOURCE_DIR}/../computational-tensor)
+find_package(Threads REQUIRED)
+target_link_libraries(roots-runtime PUBLIC Threads::Threads)
+if(WIN32)
+  target_compile_definitions(roots-runtime PUBLIC NOMINMAX)
+endif()
+option(ROOTS_RUNTIME_TESTS "Build portable runtime contracts" ON)
+if(ROOTS_RUNTIME_TESTS)
+  enable_testing()
+  add_executable(roots-runtime-check tests/runtime-check.cpp)
+  target_link_libraries(roots-runtime-check PRIVATE Roots::Runtime)
+  add_test(NAME roots-runtime-contract COMMAND roots-runtime-check "${CMAKE_CURRENT_BINARY_DIR}/runtime-aot-fixture")
+endif()

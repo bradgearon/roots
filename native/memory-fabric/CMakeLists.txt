@@ -389,3 +389,6 @@ if(ROOTS_RAX_REFERENCE_SOURCE AND ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   target_compile_definitions(roots-qwen-rax-projection-bench PRIVATE NOMINMAX)
   target_link_libraries(roots-qwen-rax-projection-bench PRIVATE roots-memory-fabric roots-qwen-rax-runtime CUDA::cuda_driver CUDA::cudart)
 endif()
+
+# Unified API over existing typed assembly and compression references.
+add_subdirectory(../roots-runtime ${CMAKE_CURRENT_BINARY_DIR}/roots-runtime)
