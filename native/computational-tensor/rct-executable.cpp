@@ -129,6 +129,7 @@ struct StartupOptions {
     bool parallel=true,workers=true,pipeline=true;
     int direct=-1,overlap_native=-1,overlap_slots=-1;
     bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
+    bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -149,12 +150,14 @@ struct StartupOptions {
         require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
+        require(!progressive_first_hash||(overlap_slots==4&&!progressive_first_wave),
+            "progressive first hash requires mode 4 and first-wave pin disabled");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
             std::uint64_t(upload_depth)*upload_chunk_mib<=2048,"pinned upload staging budget");
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave,"progressive first wave is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -237,7 +240,7 @@ class VerifiedAhead {
     struct Window{
         const unsigned char* data=nullptr;
         std::uint64_t n=0;
-        double io_ms=0,hash_ms=0,pin_ms=0,order_wait_ms=0;
+        double io_ms=0,hash_ms=0,pin_ms=0,order_wait_ms=0,hash_tail_ms=0;
         ggml_backend_event_t event=nullptr;
         ~Window(){if(event){ggml_backend_event_synchronize(event);ggml_backend_event_free(event);}}
     };
@@ -370,7 +373,7 @@ class VerifiedAhead {
         std::unique_ptr<Window> ready;
         std::shared_ptr<Progress> progress;
         std::size_t slot=SIZE_MAX;
-        bool ahead=false;
+        bool ahead=false,early_publish=false; // fixed on scheduler thread, never read Slot::pinned concurrently
     };
     std::vector<std::unique_ptr<Slot>> slots_;
     std::unique_ptr<HashPool> hash_pool_;
@@ -390,7 +393,9 @@ class VerifiedAhead {
     std::uint64_t next_ticket_=0,serving_ticket_=0;
     std::array<std::uint64_t,2> reader_serving_{{0,0}};
     Clock::time_point first_read_{},last_read_{};
-    std::uint64_t progressive_windows_=0,progressive_blocks_=0,early_upload_bytes_=0,early_host_bytes_=0;
+    std::uint64_t progressive_windows_=0,progressive_blocks_=0,early_upload_bytes_=0,early_host_bytes_=0,
+        progressive_hash_only_windows_=0;
+    double hash_tail_ms_=0;
     double block_wait_ms_=0;
     // Futures and events must die before the pinned storage and reader.
     std::map<std::uint64_t,Pending> pending_;
@@ -458,6 +463,7 @@ class VerifiedAhead {
         auto t=Clock::now();
         if(progress)w->hash_ms=progress->finish();
         else{check_hashes(w->data,index*window_,w->n);w->hash_ms=ms(t);}
+        w->hash_tail_ms=ms(t);
         // Disk reading of subsequent slots overlaps the previous slot's
         // authentication and registration. DMA cannot see it until ready.
         if(reader_&&options_.direct&&options_.overlap_slots)w->pin_ms+=slots_[slot]->pin();
@@ -495,13 +501,18 @@ class VerifiedAhead {
             slots_[p.slot]->used=true;
         }
         auto slot=p.slot;
-        // Default retains proven whole-window lazy pin on first use.
-        // Opt-in first-wave mode registers on the worker before issuing IO;
-        // progress publication is still completion plus block SHA-256 gated.
+        // A first-use slot can hash IO completions without being registered.
+        // Its progressive view is deliberately NOT available to consumers
+        // until the worker has joined all hashes and completed lazy pinning.
+        // Already pinned slots retain block-by-block publication; v10 may
+        // also opt into registration before any IO completion is published.
         try{
-            if(hash_pool_&&slot!=SIZE_MAX&&(slots_[slot]->pinned||options_.progressive_first_wave)){
-                auto at=index*window_,n=std::min(window_,base_.bytes-at);
-                p.progress=std::make_shared<Progress>(*hash_pool_,hashes_,at,block_,slots_[slot]->storage.data(),n);
+            if(hash_pool_&&slot!=SIZE_MAX){
+                p.early_publish=slots_[slot]->pinned||options_.progressive_first_wave;
+                if(p.early_publish||options_.progressive_first_hash){
+                    auto at=index*window_,n=std::min(window_,base_.bytes-at);
+                    p.progress=std::make_shared<Progress>(*hash_pool_,hashes_,at,block_,slots_[slot]->storage.data(),n);
+                }
             }
             const auto ticket=next_ticket_;
             auto progress=p.progress;
@@ -519,12 +530,14 @@ class VerifiedAhead {
             auto& w=*p.ready;
             if(p.progress){
                 w.event=p.progress->view.event;p.progress->view.event=nullptr;
-                ++progressive_windows_;progressive_blocks_+=p.progress->ready.size();p.progress.reset();
+                ++progressive_windows_;progressive_blocks_+=p.progress->ready.size();
+                if(!p.early_publish)++progressive_hash_only_windows_;
+                p.progress.reset();
             }
             if(!verified_[std::size_t(it->first)]){verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;}
             else repeat_bytes_+=w.n;
             if(p.ahead)read_ahead_bytes_+=w.n;
-            ++loaded_windows_;loaded_bytes_+=w.n;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
+            ++loaded_windows_;loaded_bytes_+=w.n;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;hash_tail_ms_+=w.hash_tail_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
         }
         return *p.ready;
     }
@@ -567,12 +580,13 @@ class VerifiedAhead {
             }
             submit(index,false);it=pending_.find(index);
         }else ++cache_hits_;
-        auto& w=it->second.progress&&!it->second.ready?it->second.progress->view:retire(it);
+        auto& w=it->second.progress&&it->second.early_publish&&!it->second.ready?it->second.progress->view:retire(it);
         fill();return w;
     }
     std::size_t ready_bytes(std::uint64_t index,std::uint64_t rel,std::size_t wanted,bool upload){
         auto& p=pending_.at(index);
         if(!p.progress||p.ready)return wanted;
+        require(p.early_publish,"unregistered progressive window publication");
         auto t=Clock::now();auto n=p.progress->available(rel,wanted);block_wait_ms_+=ms(t);
         if(p.job.wait_for(std::chrono::seconds(0))!=std::future_status::ready){
             if(upload)early_upload_bytes_+=n;else early_host_bytes_+=n;
@@ -748,6 +762,9 @@ public:
             <<" ordered_read_scope="<<(options_.map_readers==1?"global":"per_reader")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
             <<" read_tickets_completed="<<(options_.overlap_slots>=2?serving_ticket_:0)
             <<" progressive_first_wave="<<(options_.progressive_first_wave?"yes":"no")
+            <<" progressive_first_hash="<<(options_.progressive_first_hash?"yes":"no")
+            <<" progressive_hash_only_windows="<<progressive_hash_only_windows_
+            <<" hash_tail_ms_sum="<<hash_tail_ms_
             <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
             <<" early_upload_bytes="<<early_upload_bytes_<<" early_host_bytes="<<early_host_bytes_
             <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
@@ -923,6 +940,7 @@ static Options options(int argc,char** argv){
         else if(a=="--overlap-native")o.startup.overlap_native=int(number(val(),0,1));
         else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,4));
         else if(a=="--progressive-first-wave")o.startup.progressive_first_wave=number(val(),0,1)!=0;
+        else if(a=="--progressive-first-hash")o.startup.progressive_first_hash=number(val(),0,1)!=0;
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -966,6 +984,7 @@ static void help(){
         <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
+        <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
@@ -1208,7 +1227,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-concurrent-readers-v11\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-first-hash-v12\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
