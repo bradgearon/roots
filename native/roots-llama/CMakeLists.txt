@@ -240,7 +240,8 @@ if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CU
   add_executable(rax-ingress-check
     ../rax-reference/rax-ingress-check.cpp
     ../rax-reference/rax-runtime.cu
-    ../rax-reference/rcp1-ingress.cu)
+    ../rax-reference/rcp1-ingress.cu
+    ../rax-reference/qk-ingress.cu)
   target_compile_features(rax-ingress-check PRIVATE cxx_std_20)
   set_target_properties(rax-ingress-check PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_compile_definitions(rax-ingress-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
