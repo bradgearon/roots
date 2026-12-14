@@ -18,6 +18,7 @@
 #include <deque>
 #include <functional>
 #include "../memory-fabric/rootsmap-reader.h"
+#include "../memory-fabric/publication-gate.h"
 #include "rax-live.h"
 namespace runnable {
 static void status(NTSTATUS s){require(s>=0,"package SHA-256 failure");}
@@ -889,6 +890,8 @@ public:
     }
 };
 
+#include "rct-streaming.h"
+
 static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path,std::uint64_t metadata_bound=UINT64_MAX){
     gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
     auto file=path.string();
@@ -1364,6 +1367,7 @@ struct Options{
     unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
     bool limit_explicit=false,ctx_explicit=false;
     unsigned rax_live=0;
+    bool cuda_streaming=false;
     std::string rax_backend_filter="all";
     float temperature=0;
     bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false;
@@ -1425,6 +1429,7 @@ static Options options(int argc,char** argv){
         else if(a=="--speed-test"){o.speed=true;o.speed_test=true;}
         else if(a=="--speed-repeat")o.speed_repeat=number(val(),1,20);
         else if(a=="--rax-live")o.rax_live=number(val(),0,4);
+        else if(a=="--cuda-streaming")o.cuda_streaming=number(val(),0,1)!=0;
         else if(a=="--rax-backend-filter")o.rax_backend_filter=val();
         else if(a=="--help"||a=="-h")o.help=true;
         else throw std::invalid_argument("unknown executable option: "+a);
@@ -1455,6 +1460,8 @@ static Options options(int argc,char** argv){
         o.temperature=0;
     }
     if(o.prompt.empty()&&!o.smoke)o.interactive=true;
+    require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
+        "CUDA streaming requires a known prompt, no isolated/RAX routes or legacy loader");
     return o;
 }
 static void help(){
@@ -1463,6 +1470,7 @@ static void help(){
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX).\n"
         <<"              [--rax-backend-filter all|attn|ffn|q4|q5] (mode 4)\n"
+        <<"              [--cuda-streaming 0|1] (experimental direct authenticated RootsMap first prompt)\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
         <<"Interactive prompts are independent. --raw disables chat formatting.\n"
@@ -1501,13 +1509,17 @@ struct Generator{
     std::unique_ptr<RaxLive> rax_live;
     std::unique_ptr<llama_context,decltype(&llama_free)> resident_ctx{nullptr,llama_free};
     unsigned resident_context_size=0;
+    std::unique_ptr<StreamingIngress> streaming;
     std::vector<Token> last_tokens;
     std::string last_text;
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0;
     std::uint64_t logical_bytes=0;
-    explicit Generator(Package& pkg):p(pkg){
+    explicit Generator(Package& pkg,bool stream=false):p(pkg){
+        require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
+            "CUDA streaming requires authenticated direct RootsMap mode 4");
+        state.defer_weights=stream;
         require(_putenv_s("ROOTS_RCT_MATRIX_MODE",p.mode.c_str())==0,"package runtime selection");
         require(_putenv_s("ROOTS_RCT_BATCH_TOKENS",std::to_string(p.startup.native_batch).c_str())==0,"native batch selection");
         require(_putenv_s("ROOTS_RCT_SHARED_BATCH",std::to_string(p.startup.shared_batch).c_str())==0,"shared native workspace selection");
@@ -1541,14 +1553,16 @@ struct Generator{
         const auto base_end=Clock::now();
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
-        if(mapped)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
+        if(mapped&&!stream)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
         const auto finish_begin=Clock::now();
-        if(p.ahead)p.ahead->finish();
+        if(p.ahead&&!stream)p.ahead->finish();
         const auto finish_end=Clock::now();
-        p.ahead.reset();
+        if(!stream)p.ahead.reset();
         const auto release_end=Clock::now();
-        state.verified_read=nullptr;state.prepare_ranges=nullptr;state.verified_user=nullptr;state.upload_direct=nullptr;
-        state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
+        if(!stream){
+            state.verified_read=nullptr;state.prepare_ranges=nullptr;state.verified_user=nullptr;state.upload_direct=nullptr;
+            state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
+        }
         const auto native_join_begin=Clock::now();
         if(native_work.valid()){
             auto prepared=native_work.get();
@@ -1587,6 +1601,13 @@ struct Generator{
         auto base_bytes=llama_model_size(model.get());require(base_bytes>=p.omitted,"package logical weight accounting");
         logical_bytes=base_bytes-p.omitted+p.archive_bytes;
         const double load_ms=ms(start);
+        if(stream){
+            streaming=std::make_unique<StreamingIngress>(*p.ahead,state.deferred);
+            std::cerr<<"rct_exec_allocated=yes mode="<<p.mode<<" tensors="<<streaming->tensor_count()
+                <<" allocation_and_native_prepare_ms="<<load_ms<<" logical_weight_bytes="<<logical_bytes
+                <<" ordinary_weights_pending=yes complete_integrity=pending\n";
+            return;
+        }
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
             <<" vram_delta_scope=device_wide"
@@ -1603,6 +1624,18 @@ struct Generator{
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
         const auto request_start=context_start;
+        // Install the independent dependency gate before context creation;
+        // only the first prompt can stream. On exceptions the hook is
+        // restored before the model and its allocations are destroyed.
+        struct StreamScope {
+            roots_stream_graph_hook* previous=nullptr;bool active=false;
+            void close(){if(active){roots_stream_graph_set(previous);active=false;}}
+            ~StreamScope(){close();}
+        } stream_scope;
+        if(streaming){
+            stream_scope.previous=roots_stream_graph_set(&streaming->hook);stream_scope.active=true;
+            streaming->start();
+        }
         const bool reused=opt.speed&&resident_ctx&&resident_context_size==opt.ctx;
         std::unique_ptr<llama_context,decltype(&llama_free)> local_ctx(nullptr,llama_free);
         llama_context* ctx=nullptr;
@@ -1649,6 +1682,20 @@ struct Generator{
         for(std::size_t i=0;i<input.size();i+=128){
             auto n=std::min<std::size_t>(128,input.size()-i);
             std::vector<Token> batch(input.begin()+i,input.begin()+i+n);decode(batch);
+        }
+        if(streaming){
+            // Do not expose a token until every original and archive range
+            // has passed its native integrity contract. The real prefill
+            // graph above ran on the same context and produced the live KV.
+            stream_scope.close();
+            streaming->finish();
+            state.direct_upload_bytes=streaming->uploaded();
+            state.verified_read_bytes=streaming->uploaded()+streaming->host_bytes();
+            state.verified_read_calls=streaming->tensor_count();
+            streaming.reset();
+            p.ahead.reset();
+            state.verified_read=nullptr;state.prepare_ranges=nullptr;state.verified_user=nullptr;state.upload_direct=nullptr;
+            state.verified_base=nullptr;state.verified_bytes=0;p.verified_base.reset();
         }
         double prefill=ms(start),decode_ms=0,ttft_ms=0;
         std::uint64_t launch_end=0,token_end=0;roots_rct_batch_counters(&launch_end,&token_end);
@@ -1736,7 +1783,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-optimized-api-v26\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-cuda-stream-plan-v27\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -1797,9 +1844,9 @@ int main(int argc,char** argv)try{
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     auto startup_start=Clock::now();
-    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p);
+    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming);
     const double startup_ms=ms(startup_start);
-    std::cerr<<"rct_exec_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
+    std::cerr<<(o.cuda_streaming?"rct_exec_allocation_startup=yes startup_ms=":"rct_exec_startup=yes startup_ms=")<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
