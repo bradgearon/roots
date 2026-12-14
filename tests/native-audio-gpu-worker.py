@@ -203,13 +203,13 @@ def main():
                 restart=subprocess.run([sys.executable,str(ROOT/"tests/qwen-native-session.py"),
                     "--build",str(BUILD/"Release"),"--model",str(talker),"--codec",str(codec),
                     "--voice",str(voice_embedding),"--work",str(session),"--frames","16",
-                    "--text","Hello.","--repeat","1","--native-predictor","--stream-test","--stream-chunk-frames","4","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-cached-elusiaa.wav"))],
+                    "--text","Hello.","--repeat","1","--native-predictor","--stream-test","--stream-first-frames","2","--stream-chunk-frames","8","--stream-overlap","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-cached-elusiaa.wav"))],
                     cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
             restart_text=restart_log.read_text(encoding="utf-8",errors="replace")
             route_text=(session/"dac.log").read_text(encoding="utf-8",errors="replace")
             if restart.returncode or not all(x in restart_text for x in (
                     "qwen_tts_plan_cache_hit=codec-plan","qwen_tts_plan_cache_hit=dac-plan","qwen_metadata_cache=hit",
-                    "qwen_native_tts_session_complete=yes","qwen_stream_prefix_validated=yes","qwen_stream_request_validated=yes")) or not re.search(r"^qwen_dac_route_cache=hit selected=(tiled|baseline) parity=yes$",route_text,re.M):
+                    "qwen_native_tts_session_complete=yes","qwen_stream_prefix_validated=yes","qwen_stream_request_validated=yes","qwen_stream_schedule first_frames=2 steady_frames=8 overlap=yes")) or not re.search(r"^qwen_dac_route_cache=hit selected=(tiled|baseline) parity=yes$",route_text,re.M):
                 raise SystemExit("Native TTS cached restart failed; private local logs retained")
             for line in restart_text.splitlines():
                 if re.fullmatch(r"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms=[\d.]+",line):

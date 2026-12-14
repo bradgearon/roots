@@ -550,8 +550,9 @@ class TTS:
         pcm=self.dac.run(self.codec.run(padded))[:n*1920].copy()
         if not np.isfinite(pcm).all(): raise RuntimeError("nonfinite PCM")
         return pcm
-    def qualify_stream(self,chunk_frames=4):
-        if not 1<=chunk_frames<=self.frames: raise ValueError("stream chunk frame bounds")
+    def qualify_stream(self,chunk_frames=4,first_frames=None,overlap=False):
+        first_frames=chunk_frames if first_frames is None else first_frames
+        if not 1<=chunk_frames<=self.frames or not 1<=first_frames<=self.frames: raise ValueError("stream chunk frame bounds")
         # Qualify prefix causality of the actual resident codec/DAC route.
         # This bounded replay route is deliberately not a stateful codec.
         rng=np.random.default_rng(5080)
@@ -559,29 +560,46 @@ class TTS:
         for _ in range(2):
             codes=rng.integers(0,2048,(self.frames,16),dtype=np.int32)
             full=self.decode_prefix(codes)
-            for n in range(chunk_frames,self.frames,chunk_frames):
+            for n in range(first_frames,self.frames,chunk_frames):
                 partial=self.decode_prefix(codes[:n])
                 error=float(np.max(np.abs(partial-full[:len(partial)])))
                 max_error=max(max_error,error)
                 if not np.allclose(partial,full[:len(partial)],rtol=2e-4,atol=2e-4):
                     raise RuntimeError("codec prefix causality qualification failed")
-        self.stream_chunk=chunk_frames
+        self.stream_chunk=chunk_frames;self.stream_first=first_frames;self.stream_overlap=overlap
         print(f"qwen_stream_prefix_validated=yes chunk_frames={chunk_frames} max_abs={max_error:.8g}",flush=True)
+        print(f"qwen_stream_schedule first_frames={first_frames} steady_frames={chunk_frames} overlap={'yes' if overlap else 'no'}",flush=True)
     def synthesize_stream(self,text,sink,seed=42,language="english"):
         if not hasattr(self,"stream_chunk"): raise RuntimeError("stream route not qualified")
-        start=time.perf_counter();first_pcm=None;published=0;codec_ms=0.;parts=[]
-        def deliver(frames,final=False):
-            nonlocal published,first_pcm,codec_ms
-            if len(frames)==published or (not final and len(frames)-published<self.stream_chunk): return
-            t=time.perf_counter()
-            pcm=self.decode_prefix(frames)[published*1920:]
-            codec_ms+=(time.perf_counter()-t)*1000
-            if first_pcm is None: first_pcm=(time.perf_counter()-start)*1000
-            sink(pcm)
-            parts.append(pcm);published=len(frames)
-        codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed,on_frame=deliver,language=language)
-        if not len(codes): raise RuntimeError("no acoustic frames generated")
-        deliver(codes,final=True)
+        start=time.perf_counter();first_pcm=None;submitted=0;codec_ms=0.;parts=[]
+        pending=None
+        # Keep a single in-flight codec/DAC job. Separate native processes
+        # own their graphs; only this worker touches the codec pipes. The
+        # talker can progress while it runs, but the next chunk must retire
+        # the previous job before reusing the decoder.
+        with contextlib.ExitStack() as stack:
+            pool=stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1)) if self.stream_overlap else None
+            def decode_and_send(snapshot,previous):
+                nonlocal first_pcm,codec_ms
+                t=time.perf_counter()
+                pcm=self.decode_prefix(snapshot)[previous*1920:]
+                codec_ms+=(time.perf_counter()-t)*1000
+                if first_pcm is None: first_pcm=(time.perf_counter()-start)*1000
+                sink(pcm);parts.append(pcm)
+            def deliver(frames,final=False):
+                nonlocal submitted,pending
+                n=len(frames)
+                threshold=self.stream_first if submitted==0 else self.stream_chunk
+                if n==submitted or (not final and n-submitted<threshold): return
+                if pending is not None: pending.result();pending=None
+                snapshot=np.asarray(frames,dtype=np.int32).copy()
+                previous=submitted;submitted=n
+                if pool is None: decode_and_send(snapshot,previous)
+                else: pending=pool.submit(decode_and_send,snapshot,previous)
+            codes,stats=self.acoustic.generate(text,max_frames=self.frames,seed=seed,on_frame=deliver,language=language)
+            if not len(codes): raise RuntimeError("no acoustic frames generated")
+            deliver(codes,final=True)
+            if pending is not None: pending.result()
         pcm=np.concatenate(parts)
         self.requests+=1
         stats.update(frames=len(codes),codec_ms=codec_ms,total_ms=(time.perf_counter()-start)*1000,
@@ -687,6 +705,8 @@ def main():
     p.add_argument("--serve",action="store_true",help="persistent local HTTP and WebSocket speech server")
     p.add_argument("--port",type=int,default=8086)
     p.add_argument("--stream-chunk-frames",type=int,default=4)
+    p.add_argument("--stream-first-frames",type=int,help="independent initial PCM chunk size; defaults to steady chunk size")
+    p.add_argument("--stream-overlap",action="store_true",help="experimental bounded codec/acoustic overlap; compare latency and parity")
     p.add_argument("--stream-test",action="store_true",help="compare incrementally delivered PCM with full decode")
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
     p.add_argument("--strict-cache",action="store_true",help="rehash trusted local cache inputs on every launch")
@@ -706,7 +726,7 @@ def main():
         channel_output=sys.stdout.buffer
         sys.stdout=sys.stderr
     if not (a.serve or a.native_channel) and a.output is None: p.error("--output required outside server mode")
-    if not 1<=a.port<=65535 or ((a.serve or a.stream_test or a.native_channel) and not 1<=a.stream_chunk_frames<=a.frames): p.error("port or stream chunk bounds")
+    if not 1<=a.port<=65535 or ((a.serve or a.stream_test or a.native_channel) and (not 1<=a.stream_chunk_frames<=a.frames or (a.stream_first_frames is not None and not 1<=a.stream_first_frames<=a.frames))): p.error("port or stream chunk bounds")
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
@@ -732,7 +752,7 @@ def main():
              fingerprints=fingerprints,recalibrate_dac=a.recalibrate_dac) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         if a.serve or a.stream_test or a.native_channel:
-            engine.qualify_stream(a.stream_chunk_frames)
+            engine.qualify_stream(a.stream_chunk_frames,a.stream_first_frames,a.stream_overlap)
         if a.native_channel:
             native_channel(engine,channel_output)
             return
