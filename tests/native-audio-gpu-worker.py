@@ -174,6 +174,8 @@ def main():
             for line in tts_log.read_text(encoding="utf-8",errors="replace").splitlines():
                 if re.fullmatch(r"qwen_tts_startup_stage=(acoustic|tokenizer|conditioning_weights|codec_plans|codec_graph|dac_graph|warm_utterance)",line):
                     print(line,flush=True)
+                if re.fullmatch(r"qwen_startup_parallel=(yes|no) storage_workers_per_model=\d+",line) or re.fullmatch(r"qwen_startup_(loaded|warmed)=(talker|code_pred|codec|dac) elapsed_ms=[\d.]+",line) or re.fullmatch(r"qwen_startup_all_loaded=yes elapsed_ms=[\d.]+",line):
+                    print(line,flush=True)
                 if line=="qwen_native_predictor_validated=yes greedy_and_topk=yes":
                     print(line,flush=True)
                 if re.fullmatch(r"qwen_tts_plan_(started|ready|cache_hit)=(codec-plan|dac-plan)",line) or re.fullmatch(r"qwen_tts_plan_failed=(codec-plan|dac-plan) exit=-?\d+",line):
