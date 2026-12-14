@@ -233,6 +233,12 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens,qualificati
         ttft_ms=float(s[0]["ttft_median_ms"]),
         first_token_from_launch_ms=float(boot[0]["startup_ms"])+float(g[0]["request_ttft_ms"]))
     if stream:row["streaming"]=overlap[0]
+    if "--map" in extra and not stream:
+        pipeline=fields(result,"rct_startup_pipeline=yes")
+        require(len(pipeline)==1 and pipeline[0].get("source")=="rootsmap" and
+            pipeline[0].get("complete_integrity")=="yes" and int(pipeline[0].get("direct_upload_bytes",0))>0,
+            "RootsMap direct upload coverage missing")
+        row["ingress"]=pipeline[0]
     if "--rax-live" in extra:
         admission=fields(result,"rax_speed_admission=yes")
         require(len(admission)==1,"RAX admission timing missing; rebuild native runtime")
@@ -378,9 +384,9 @@ def select_route(rows,goal,minimum=5):
         if metric(r)<metric(best)*(1-minimum/100):best=r
     return best
 
-def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualification="full"):
+def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualification="full",storage="auto"):
     if policy=="off":return
-    baseline=select_route([x for x in rows if "--cuda-streaming" not in x["args"]],goal)
+    baseline=select_route(storage_candidates([x for x in rows if "--cuda-streaming" not in x["args"]],storage),goal)
     family="all" if policy in ("auto","all") else policy
     label="rax-"+family
     try:
@@ -463,7 +469,7 @@ def main_prepare(a):
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
         prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,qualification=a.qualification,reuse_encoded=str(a.reuse_encoded.resolve()) if a.reuse_encoded else None,quality=[a.min_agreement,a.max_kl,a.max_nll],
-        map=opt.map_identity(requested) if requested else None,
+        map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
     # JSON round trip normalizes tuples for stable comparison.
@@ -512,8 +518,14 @@ def main_prepare(a):
             # endpoints. The compact path authenticates every consumed block.
             try:
                 stage(8,"Storage array","Reuse or create RootsMap; remove archive-backed blocks and distribute packed shards")
+                if a.storage=="mapped":raise StopIteration
                 chosen=preferred_map(source,requested)
                 if chosen is None:chosen=opt.prepare_map(engine,source,trial/"original.rootsmap",channels)
+                if a.storage!="mapped":
+                    rows.append(dict(array_trial(engine,package,chosen,trial,a.prompt,a.context,bench_tokens,a.qualification,reference),tokens=a.tokens))
+                # Quick mode reuses existing shards instead of allocating another whole model.
+                if a.qualification=="quick" or a.storage=="mapped":
+                    raise StopIteration
                 compact=trial/"compact";packed=trial/"packed.rootsmap"
                 run([engine,"prepare-compact",package,compact,"1"],trial/"compact.log")
                 # Preserve an existing tuned layout unless the operator
@@ -538,10 +550,12 @@ def main_prepare(a):
                         rows.append(dict(streamed,package=str(compact),tokens=a.tokens))
                     except (ValueError,OSError,subprocess.SubprocessError) as e:
                         failures.append(str(e));progress("detail","fallback",str(e))
+            except StopIteration:
+                pass
             except (ValueError,OSError,subprocess.SubprocessError) as e:
                 failures.append(str(e));progress("detail","fallback",str(e))
-            try_rax(engine,rows,failures,trial,a.prompt,a.context,bench_tokens,a.goal,a.rax,a.qualification)
-            best=select_route(rows,a.goal)
+            try_rax(engine,rows,failures,trial,a.prompt,a.context,bench_tokens,a.goal,a.rax,a.qualification,a.storage)
+            best=select_route(storage_candidates(rows,a.storage),a.goal)
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
                 placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),arithmetic="RCT hybrid",
@@ -621,26 +635,30 @@ def requalify(a):
     original_hash=next((x["token_sha256"] for x in old["candidates"] if x["label"]==old["route"]),None)
     require(ref["token_sha256"]==original_hash,"requalified runtime token mismatch against prior qualified plan")
     rows=[dict(ref,package=str(package),tokens=tokens)]
-    if not (package/"compact.zero-blocks").exists():
+    if a.storage!="mapped" and not (package/"compact.zero-blocks").exists():
         try:
             stage(8,"Storage array","Prepare compact shards and retain original model files")
             source=Path(c["source"]["path"])
             chosen=preferred_map(source,a.map or (Path(c["map"]["path"]) if c.get("map") else None))
             require(chosen is not None,"original RootsMap unavailable")
-            # Preserve the completed archives; create new compact shards only.
+            rows.append(array_trial(engine,package,chosen,entry,prompt,context,tokens,a.qualification,ref))
+            if a.qualification=="quick":raise StopIteration
+            # Full diagnostic mode can additionally create compact shards.
             compact=entry/"compact";packed=entry/"packed.rootsmap"
             run([engine,"prepare-compact",package,compact,"1"],entry/"compact.log")
             run([engine,"prepare-packed-map",compact,chosen,packed],entry/"packed.log")
             row=rct_trial(engine,compact,packed_flags(packed),entry,"packed",prompt,context,tokens,a.qualification)
             require(row["token_sha256"]==ref["token_sha256"],"packed route token mismatch")
             rows.append(dict(row,package=str(compact),tokens=tokens))
+        except StopIteration:
+            pass
         except (ValueError,OSError,subprocess.SubprocessError) as e:
-            failures.append(str(e));print("Packed route rejected:",e,flush=True)
-    stage(9,"Route qualification","Compare measured packed and audited RAX routes")
-    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax,a.qualification)
-    best=select_route(rows,goal)
+            failures.append(str(e));print("Array/packed route rejected:",e,flush=True)
+    stage(9,"Route qualification","Compare measured array and audited RAX routes")
+    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax,a.qualification,a.storage)
+    best=select_route(storage_candidates(rows,a.storage),goal)
     c.update(engine=opt.identity(engine,True),planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
-        hardware=opt.hardware(),rct_layers=layers,layers=layers,goal=goal,rax=a.rax)
+        hardware=opt.hardware(),rct_layers=layers,layers=layers,goal=goal,rax=a.rax,storage=a.storage)
     result=dict(old,config=c,route=best["label"],package=best["package"],args=best["args"],
         package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
         placement=dict(device="CUDA0",requested_gpu_layers=layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),
@@ -661,6 +679,13 @@ def replay(a):
         cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",prompt,"--tokens",tokens]
     else:
         flags=profile_args(p)
+        if a.map:
+            require(not (Path(p["package"])/"compact.zero-blocks").exists(),"explicit ordinary map requires an uncompacted package")
+            flags=array_flags(a.map.resolve(strict=True))
+            if a.rax=="plan" and "--rax-live" in p["args"]:
+                for flag in ("--rax-live","--rax-backend-filter"):
+                    if flag in p["args"]:
+                        i=p["args"].index(flag);flags+=p["args"][i:i+2]
         if a.rax!="plan":
             for flag in ("--rax-live","--rax-backend-filter"):
                 if flag in flags:
@@ -674,6 +699,11 @@ def replay(a):
         if a.interactive:cmd+=["--interactive"]
         else:cmd+=["--prompt",prompt]
         if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
+        if "--map" in flags:
+            mp=flags[flags.index("--map")+1]
+            print("roots_execution_storage=rootsmap map="+str(mp),file=sys.stderr,flush=True)
+        else:
+            print("roots_execution_storage=mapped no_explicit_array=yes",file=sys.stderr,flush=True)
     env=dict(os.environ)
     if c["format"]=="rct":
         chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
@@ -681,11 +711,34 @@ def replay(a):
     return subprocess.run([str(v) for v in cmd],check=False,env=env).returncode
 
 
-def packed_flags(packed):
-    return ["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
-        "--startup-overlap-slots","4","--overlap-native","1","--compact-zero-blocks","1","--packed-map","1",
+def array_flags(mp):
+    # Existing authenticated RootsMap ingress, with no new model copy.
+    return ["--startup-route","rootsmap","--map",str(mp),"--startup-direct","1",
+        "--startup-overlap-slots","4","--overlap-native","1",
         "--prefix-route","2","--verify-workers","6","--audit-workers","8","--native-batch","16",
-        "--shared-batch-workspace","1","--map-io-chunk-kib","32768"]
+        "--audit-split","0","--shared-batch-workspace","1","--map-io-chunk-kib","32768",
+        "--map-read-mib","192","--lookahead-mib","768","--map-queue-depth","8"]
+
+def packed_flags(packed):
+    return array_flags(packed)+["--compact-zero-blocks","1","--packed-map","1"]
+
+def array_trial(engine,package,mp,entry,prompt,context,tokens,qualification,reference):
+    row=rct_trial(engine,package,array_flags(mp),entry,"array",prompt,context,tokens,qualification)
+    require(row["token_sha256"]==reference["token_sha256"],"array RCT route token mismatch")
+    row["storage"]=opt.map_identity(mp)
+    return dict(row,package=str(package),tokens=tokens)
+
+def storage_candidates(rows,policy):
+    array=[x for x in rows if "--map" in x["args"] and "--startup-route" in x["args"] and
+        x["args"][x["args"].index("--startup-route")+1]=="rootsmap"]
+    if policy=="array":require(array,"no qualified RootsMap route; see array.log")
+    if policy=="mapped":
+        mapped=[x for x in rows if x not in array]
+        require(mapped,"no qualified mapped route")
+        return mapped
+    if array:return array
+    print("roots_storage_fallback=yes reason=no_qualified_array_route",file=sys.stderr,flush=True)
+    return rows
 
 def qualify_stream(a):
     select_gpu(a.device)
@@ -716,6 +769,9 @@ def self_test():
     assert select_route([baseline,candidate],"startup")==candidate
     assert select_route([baseline,candidate],"decode")==baseline
     assert select_route([baseline,dict(candidate,benchmark_only=True)],"startup")==baseline
+    mapped=dict(baseline,args=[]);array=dict(candidate,args=array_flags("fixture.rootsmap"))
+    assert storage_candidates([mapped,array],"auto")==[array]
+    assert storage_candidates([mapped,array],"mapped")==[mapped]
     print("roots_model_plan_self_test=yes")
     return 0
 
@@ -737,6 +793,7 @@ def main():
     q.add_argument("--encoder",choices=("cpu","cuda"),default="cpu",help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
     q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
     q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
+    q.add_argument("--storage",choices=("auto","array","mapped"),default="auto",help="Prefer qualified existing RootsMap, require array, or use mapped storage")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--qualification",choices=("quick","full"),default="quick",help="16-token sampled validation or 96-token full diagnostic suite")
@@ -748,12 +805,14 @@ def main():
     b.add_argument("--layers",type=int);b.add_argument("--goal",choices=("startup","decode","total"))
     b.add_argument("--rax",choices=("off","auto","all","q6"),default="auto")
     b.add_argument("--qualification",choices=("quick","full"),default="quick")
+    b.add_argument("--storage",choices=("auto","array","mapped"),default="auto")
     r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
     r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded for independent prompts")
+    r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
     t.add_argument("--device");t.add_argument("--out",type=Path)
