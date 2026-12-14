@@ -17,6 +17,8 @@
 #include <chrono>
 #include <thread>
 #include <cstring>
+#include <string_view>
+#include <algorithm>
 using namespace roots::memory;
 namespace gp=roots::memory::gl_preview;
 using clock_type=std::chrono::steady_clock;
@@ -80,25 +82,29 @@ struct window {
     window(const window&)=delete;
 };
 
+enum class layout {rgba,bgra,nv12};
+static const char* format_name(layout f){return f==layout::rgba?"RGBA":f==layout::bgra?"BGRA":"NV12";}
 struct texture_channel {
     std::shared_ptr<native_cuda_context> context;
     const unsigned w,h;
-    const bool bgra;
+    const layout format;
     const unsigned palette;
-    const size_t length;
+    const size_t length,texture_bytes;
     native_cuda_buffer source;
     std::unique_ptr<native_cuda_buffer> rgba;
     GLuint texture=0;
     CUgraphicsResource resource=nullptr;
     CUdeviceptr base=0;
     bool initialized=false;
-    texture_channel(std::shared_ptr<native_cuda_context> c,unsigned width,unsigned height,bool swap,unsigned color)
-        :context(std::move(c)),w(width),h(height),bgra(swap),palette(color),length(size_t(w)*h*4),source(context,length){
+    texture_channel(std::shared_ptr<native_cuda_context> c,unsigned width,unsigned height,layout f,unsigned color)
+        :context(std::move(c)),w(width),h(height),format(f),palette(color),
+         length(f==layout::nv12?size_t(w)*h*3/2:size_t(w)*h*4),texture_bytes(size_t(w)*h*4),source(context,length){
         try{
             size_t actual=0;auto p=source.native_range(0,length);
             native_cuda_check(cuMemGetAddressRange(&base,&actual,p),"owned VA extent");
             if(base!=p||actual<length)throw std::runtime_error("owned VA mismatch");
-            if(bgra)rgba=std::make_unique<native_cuda_buffer>(context,length);
+            if(!w||!h||w>4096||h>4096||(format==layout::nv12&&(w%2||h%2)))throw std::invalid_argument("source geometry");
+            if(format!=layout::rgba)rgba=std::make_unique<native_cuda_buffer>(context,texture_bytes);
             glGenTextures(1,&texture);glBindTexture(GL_TEXTURE_2D,texture);
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP);
@@ -124,7 +130,7 @@ struct texture_channel {
 };
 
 class transfer_engine {
-    CUmodule module_=nullptr;CUfunction generate_=nullptr,swap_=nullptr;CUstream stream_=nullptr;
+    CUmodule module_=nullptr;CUfunction generate_=nullptr,swap_=nullptr,nv12_generate_=nullptr,nv12_convert_=nullptr;CUstream stream_=nullptr;
     CUevent begin_=nullptr,end_=nullptr;
 public:
     transfer_engine(){
@@ -135,6 +141,8 @@ public:
             native_cuda_check(cuModuleLoadData(&module_,gp::kernels),"load test and conversion PTX");
             native_cuda_check(cuModuleGetFunction(&generate_,module_,"test_card"),"resolve test_card");
             native_cuda_check(cuModuleGetFunction(&swap_,module_,"swap_rb"),"resolve swap_rb");
+            native_cuda_check(cuModuleGetFunction(&nv12_generate_,module_,"nv12_card"),"resolve nv12_card");
+            native_cuda_check(cuModuleGetFunction(&nv12_convert_,module_,"nv12_rgba"),"resolve nv12_rgba");
         }catch(...){cleanup();throw;}
     }
     ~transfer_engine(){cleanup();}
@@ -146,14 +154,20 @@ public:
         if(stream_)cuStreamDestroy(stream_);
     }
     float update(texture_channel& c,unsigned frame){
-        auto src=c.validated_source();unsigned w=c.w,h=c.h,palette=c.palette,bgra=c.bgra?1u:0u,n=w*h;
+        auto src=c.validated_source();unsigned w=c.w,h=c.h,palette=c.palette,bgra=c.format==layout::bgra?1u:0u,n=w*h;
         void* args[]={&src,&w,&h,&frame,&palette,&bgra};bool mapped=false;
         try{
-            native_cuda_check(cuLaunchKernel(generate_,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"generate owned frame on GPU");
+            if(c.format==layout::nv12){
+                void* gen[]={&src,&w,&h,&frame};
+                native_cuda_check(cuLaunchKernel(nv12_generate_,(n+255)/256,1,1,256,1,1,0,stream_,gen,nullptr),"generate NV12 on GPU");
+            }else native_cuda_check(cuLaunchKernel(generate_,(n+255)/256,1,1,256,1,1,0,stream_,args,nullptr),"generate owned frame on GPU");
             auto pixels=src;
-            if(c.bgra){
-                pixels=c.rgba->native_range(0,c.length);void* convert[]={&src,&pixels,&n};
+            if(c.format==layout::bgra){
+                pixels=c.rgba->native_range(0,c.texture_bytes);void* convert[]={&src,&pixels,&n};
                 native_cuda_check(cuLaunchKernel(swap_,(n+255)/256,1,1,256,1,1,0,stream_,convert,nullptr),"BGRA to RGBA on GPU");
+            }else if(c.format==layout::nv12){
+                pixels=c.rgba->native_range(0,c.texture_bytes);void* convert[]={&src,&pixels,&w,&h};
+                native_cuda_check(cuLaunchKernel(nv12_convert_,(n+255)/256,1,1,256,1,1,0,stream_,convert,nullptr),"NV12 BT.601 limited to RGBA on GPU");
             }
             // Map/unmap provide ordered ownership transitions with OpenGL.
             native_cuda_check(cuGraphicsMapResources(1,&c.resource,stream_),"map texture");mapped=true;
@@ -209,9 +223,9 @@ int main(int argc,char** argv){
         std::cout<<"GL renderer="<<reinterpret_cast<const char*>(glGetString(GL_RENDERER))<<" cuda_device="<<devices[0]<<'\n';
         auto ctx=std::make_shared<native_cuda_context>(devices[0]);native_cuda_context::scope scope(*ctx);
         std::array<std::unique_ptr<texture_channel>,3> channels;
-        channels[0]=std::make_unique<texture_channel>(ctx,512,512,false,0);
-        channels[1]=std::make_unique<texture_channel>(ctx,640,480,true,1);
-        channels[2]=std::make_unique<texture_channel>(ctx,1280,720,true,2);
+        channels[0]=std::make_unique<texture_channel>(ctx,512,512,layout::rgba,0);
+        channels[1]=std::make_unique<texture_channel>(ctx,640,480,layout::bgra,1);
+        channels[2]=std::make_unique<texture_channel>(ctx,1280,720,layout::nv12,2);
         // Engine dies before channels; CUDA and GL contexts outlive both.
         transfer_engine engine;
         uint64_t bytes=0;double copy_ms=0;unsigned frames=0;std::array<unsigned,3> presented{};
@@ -219,7 +233,7 @@ int main(int argc,char** argv){
         unsigned last=ui::count;
         std::cout<<"source=owned_gpu_test_cards host_frame_upload_bytes=0 host_frame_readback_bytes=0\n";
         for(unsigned i=0;i<channels.size();++i){const auto& c=*channels[i];
-            std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<std::dec<<" bytes="<<c.length<<" format="<<(c.bgra?"BGRA":"RGBA")<<" resolution="<<c.w<<"x"<<c.h<<'\n';}
+            std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<std::dec<<" bytes="<<c.length<<" format="<<format_name(c.format)<<" resolution="<<c.w<<"x"<<c.h<<'\n';}
         while(!u.quit){
             MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)u.quit=true;TranslateMessage(&m);DispatchMessageW(&m);}
             if(u.quit)break;
@@ -228,12 +242,12 @@ int main(int argc,char** argv){
             auto now=clock_type::now();auto& c=*channels[u.selected];bool tuned=last!=u.selected;
             if((!u.paused&&now>=next)||tuned||!c.initialized){
                 const auto ms=engine.update(c,frames);
-                bytes+=c.length;copy_ms+=ms;++frames;++presented[u.selected];
+                bytes+=c.texture_bytes;copy_ms+=ms;++frames;++presented[u.selected];
                 draw(win,c);last=u.selected;u.dirty=false;next=now+16ms;
             }else if(u.dirty){draw(win,c);u.dirty=false;}
             if(tuned||now-last_title>=250ms){
                 std::ostringstream title;title<<"Roots CUDA GL | SYNTHETIC "<<u.selected+1<<"/3 | VA 0x"<<std::hex<<c.base<<std::dec
-                    <<" | "<<c.w<<"x"<<c.h<<" "<<(c.bgra?"BGRA -> RGBA":"RGBA")<<" | copy "<<std::fixed<<std::setprecision(2)
+                    <<" | "<<c.w<<"x"<<c.h<<" "<<format_name(c.format)<<" -> RGBA"<<" | copy "<<std::fixed<<std::setprecision(2)
                     <<(copy_ms?bytes/copy_ms/1e6:0)<<" GB/s | "<<(u.paused?"Paused | ":"")<<"Left/Right";
                 SetWindowTextA(win.hwnd,title.str().c_str());last_title=now;
             }
