@@ -34,11 +34,8 @@ inline void validate_share(const shared_descriptor& d){
     if(d.memory_bytes<d.frame.allocation_bytes||d.memory_bytes>256ull*1024*1024)throw std::invalid_argument("invalid exported memory extent");
     if(!d.dedicated)throw std::invalid_argument("only dedicated external buffers supported");
 }
-inline shared_descriptor read_share(const char* path){
-    std::ifstream in(path,std::ios::binary|std::ios::ate);
-    const auto size=in.tellg();
-    if(size<=0||size>4096)throw std::runtime_error("shared frame manifest unavailable or oversized");
-    in.seekg(0);shared_descriptor d;std::string magic,fmt,extra;unsigned dedicated=0;
+inline shared_descriptor parse_share(std::istream& in){
+    shared_descriptor d;std::string magic,fmt,extra;unsigned dedicated=0;
     auto& f=d.frame;
     if(!(in>>magic>>d.name>>d.uuid>>fmt>>f.width>>f.height>>f.allocation_bytes
           >>f.first.offset>>f.first.pitch>>f.second.offset>>f.second.pitch>>d.memory_bytes>>dedicated)||magic!="RGV1"||(in>>extra)||dedicated!=1)
@@ -48,6 +45,12 @@ inline shared_descriptor read_share(const char* path){
     else if(fmt=="NV12")f.format=layout::nv12;
     else throw std::invalid_argument("unsupported shared frame format");
     validate_share(d);return d;
+}
+inline shared_descriptor read_share(const char* path){
+    std::ifstream in(path,std::ios::binary|std::ios::ate);
+    const auto size=in.tellg();
+    if(size<=0||size>4096)throw std::runtime_error("shared frame manifest unavailable or oversized");
+    in.seekg(0);return parse_share(in);
 }
 inline void write_share(std::ostream& out,const shared_descriptor& d){
     validate_share(d);const auto& f=d.frame;

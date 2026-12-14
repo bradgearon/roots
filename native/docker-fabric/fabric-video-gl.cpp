@@ -264,7 +264,7 @@ int main(int argc,char** argv){
                 const auto* value=argv[++i];size_t used=0;auto n=std::stoul(value,&used);
                 if(used!=std::strlen(value)||!n||n>10000)throw std::invalid_argument("frames 1..10000");
                 limit=static_cast<unsigned>(n);
-            }else throw std::invalid_argument("usage: fabric-video-gl [--frames N] [--single-buffer] [--tight] [--uncapped]");
+            }else throw std::invalid_argument("usage: fabric-video-gl [--shared MANIFEST ... | --frames N] [--single-buffer] [--tight] [--uncapped]");
         }
         if(!shares.empty()&&limit)throw std::invalid_argument("--frames is a synthetic benchmark; omit for shared sources");
         ui u;if(!shares.empty())u.count=static_cast<unsigned>(shares.size());window win(u);
@@ -287,7 +287,7 @@ int main(int argc,char** argv){
         std::vector<timing> stage(channels.size());double redraw_ms=0;
         auto start=clock_type::now(),next=start,last_title=start-1s;
         unsigned last=u.count;
-        std::cout<<"source="<<(shares.empty()?"owned_gpu_test_cards":"authorized_shared_gpu_frames")<<" texture_slots="<<slot_count<<" pitched="<<(pitched?"yes":"no")<<" uncapped="<<(uncapped?"yes":"no")<<" host_frame_upload_bytes=0 host_frame_readback_bytes=0\n";
+        std::cout<<"source="<<(shares.empty()?"owned_gpu_test_cards":"authorized_shared_gpu_frames")<<" texture_slots="<<slot_count<<" pitched="<<(shares.empty()?(pitched?"yes":"no"):"source_metadata")<<" uncapped="<<(uncapped?"yes":"no")<<" host_frame_upload_bytes=0 host_frame_readback_bytes=0\n";
         for(unsigned i=0;i<channels.size();++i){const auto& c=*channels[i];
             std::cout<<"channel="<<i+1<<" gpu_va=0x"<<std::hex<<c.base<<" plane0_va=0x"<<(c.base+c.descriptor.first.offset)<<std::dec<<" bytes="<<c.length<<" format="<<format_name(c.format)<<" resolution="<<c.w<<"x"<<c.h<<" plane0_offset="<<c.descriptor.first.offset<<" plane0_pitch="<<c.descriptor.first.pitch<<" plane1_offset="<<c.descriptor.second.offset<<" plane1_pitch="<<c.descriptor.second.pitch<<'\n';}
         while(!u.quit){
@@ -306,7 +306,7 @@ int main(int argc,char** argv){
                 last=u.selected;u.dirty=false;next=now+16ms;
             }else if(u.dirty||tuned){auto begin=clock_type::now();draw(win,c);redraw_ms+=since(begin);u.dirty=false;last=u.selected;}
             if(tuned||now-last_title>=250ms){
-                std::ostringstream title;title<<"Roots CUDA GL | "<<(c.shared?"SHARED ":"SYNTHETIC ")<<u.selected+1<<"/"<<u.count<<" | VA 0x"<<std::hex<<c.base<<std::dec
+                std::ostringstream title;title<<"Roots CUDA GL | "<<(c.shared?"SHARED ":"SYNTHETIC ")<<u.selected+1<<"/"<<u.count<<(c.shared?" | "+c.shared->descriptor().name:"")<<" | VA 0x"<<std::hex<<c.base<<std::dec
                     <<" | "<<c.w<<"x"<<c.h<<" "<<format_name(c.format)<<" -> RGBA"<<" | copy "<<std::fixed<<std::setprecision(2)
                     <<(copy_ms?bytes/copy_ms/1e6:0)<<" GB/s | "<<(c.shared?(c.shared->closed()?"Producer closed | ":!c.initialized?"Waiting for frame | ":""):"")<<(u.paused?"Paused | ":"")<<"Left/Right";
                 SetWindowTextA(win.hwnd,title.str().c_str());last_title=now;
