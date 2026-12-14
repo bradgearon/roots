@@ -13,6 +13,7 @@
 #include <atomic>
 #include <thread>
 #include <windows.h>
+#include <winioctl.h>
 #include <iomanip>
 #include <deque>
 #include <functional>
@@ -962,7 +963,7 @@ struct Package{
 };
 // Offline: retain GGUF geometry, replacing only entire integrity blocks
 // exclusive to archive-backed tensors. Verify original and new artifacts.
-static void prepare_compact(const fs::path& source,const fs::path& destination){
+static void prepare_compact(const fs::path& source,const fs::path& destination,unsigned block_mib=0){
     StartupOptions o;o.route="mapped";
     Package p(source,false,true,o);
     require(p.mode=="fused-direct","compact preparation requires fused-direct package");
@@ -981,10 +982,26 @@ static void prepare_compact(const fs::path& source,const fs::path& destination){
     }
     require(bool(manifest>>block>>count_blocks)&&block>=1024*1024&&block<=32ull*1024*1024&&
         (block&(block-1))==0&&count_blocks==(bytes+block-1)/block&&count_blocks<=16384,"compact block geometry");
+    const auto source_block=block,source_count=count_blocks;
+    std::vector<std::string> source_hashes(std::size_t(source_count),std::string{});
+    for(auto& h:source_hashes)require(bool(manifest>>h)&&h.size()==64,"compact source block hash");
+    if(block_mib){
+        require(block_mib==1||block_mib==2||block_mib==4||block_mib==8,"compact target block MiB must be 1, 2, 4 or 8");
+        block=std::uint64_t(block_mib)*1024*1024;
+    }
+    require(block<=source_block&&source_block%block==0,"compact target block must divide source block");
+    count_blocks=(bytes+block-1)/block;
+    require(count_blocks<=16384,"compact target block table extent");
     std::vector<std::string> hashes(std::size_t(count_blocks),std::string{});
-    for(auto& h:hashes)require(bool(manifest>>h)&&h.size()==64,"compact source block hash");
     require(!(manifest>>magic),"compact source manifest trailing data");
     VerifiedMapping original(p.base,bytes);
+    // Recheck original block table against the held mapping, regardless of
+    // new output geometry. The full original digest is checked below too.
+    for(std::uint64_t i=0;i<source_count;++i){
+        const auto at=i*source_block,n=std::min(source_block,bytes-at);
+        require(hash_span(original.data+std::size_t(at),std::size_t(n))==source_hashes[std::size_t(i)],
+            "compact source block mismatch");
+    }
     gguf_init_params params{};params.no_alloc=true;params.ctx=nullptr;
     const auto path=p.base.string();
     std::unique_ptr<gguf_context,decltype(&gguf_free)> g(gguf_init_from_file(path.c_str(),params),gguf_free);
@@ -1029,19 +1046,39 @@ static void prepare_compact(const fs::path& source,const fs::path& destination){
         std::vector<unsigned char> zero(std::size_t(block),0);
         const auto zero_hash=hash_span(zero.data(),zero.size());
         Sha256 original_full,compact_full;
-        std::ofstream model(out/"base.gguf",std::ios::binary);
-        require(bool(model),"compact base creation");
+        // Sparse holes preserve the complete virtual GGUF byte image.
+        // On filesystems without sparse support, write explicit zeros.
+        // Keep the file exclusively open through EOF and flush.
+        struct Output {
+            HANDLE h=INVALID_HANDLE_VALUE;
+            explicit Output(const fs::path& path){
+                h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+                require(h!=INVALID_HANDLE_VALUE,"compact base creation");
+            }
+            ~Output(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+            void close(){require(CloseHandle(h)!=0,"compact base close");h=INVALID_HANDLE_VALUE;}
+        } model(out/"base.gguf");
+        DWORD returned=0;
+        const bool sparse=DeviceIoControl(model.h,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr)!=0;
+        auto write_bytes=[&](const unsigned char* data,std::uint64_t n){
+            DWORD written=0;
+            require(n<=MAXDWORD&&WriteFile(model.h,data,DWORD(n),&written,nullptr)&&written==n,"compact base write");
+        };
         for(std::uint64_t i=0;i<count_blocks;++i){
             const auto at=i*block,n=std::min(block,bytes-at);
             const auto* src=original.data+std::size_t(at);
-            require(hash_span(src,std::size_t(n))==hashes[std::size_t(i)],"compact source block mismatch");
             status(BCryptHashData(original_full.hash,const_cast<PUCHAR>(src),ULONG(n),0));
-            const auto* dst=mask[std::size_t(i)]?zero.data():src;
-            if(mask[std::size_t(i)])hashes[std::size_t(i)]=zero_hash;
+            const bool omitted=mask[std::size_t(i)]!=0;
+            const auto* dst=omitted?zero.data():src;
+            hashes[std::size_t(i)]=omitted?zero_hash:hash_span(dst,std::size_t(n));
             status(BCryptHashData(compact_full.hash,const_cast<PUCHAR>(dst),ULONG(n),0));
-            model.write(reinterpret_cast<const char*>(dst),std::streamsize(n));require(bool(model),"compact base write");
+            if(sparse&&omitted){
+                LARGE_INTEGER delta{};delta.QuadPart=LONGLONG(n);
+                require(SetFilePointerEx(model.h,delta,nullptr,FILE_CURRENT)!=0,"compact sparse seek");
+            }else write_bytes(dst,n);
         }
-        model.close();require(bool(model),"compact base close");
+        require(SetEndOfFile(model.h)&&FlushFileBuffers(model.h),"compact base EOF/flush");
+        model.close();
         auto finish_hex=[](Sha256& h){
             unsigned char value[32];status(BCryptFinishHash(h.hash,value,sizeof(value),0));
             constexpr char alphabet[]="0123456789abcdef";
@@ -1060,9 +1097,11 @@ static void prepare_compact(const fs::path& source,const fs::path& destination){
         m.close();z.close();require(bool(m)&&bool(z),"compact manifest write");
         std::cout<<"rct_compact_prepared=yes source_integrity=yes source_sha256="<<original_hash
             <<" compact_sha256="<<compact_hash<<" logical_base_bytes="<<bytes
+            <<" source_block_bytes="<<source_block<<" target_block_bytes="<<block
             <<" zero_blocks="<<selected_blocks<<" synthetic_zero_bytes="<<std::uint64_t(selected_blocks)*block
             <<" expected_map_read_bytes="<<bytes-std::uint64_t(selected_blocks)*block
-            <<" original_package_unchanged=yes launcher_changed=no physical_file_compacted=no\n";
+            <<" original_package_unchanged=yes launcher_changed=no sparse_base="<<(sparse?"yes":"no")
+            <<" rootsmap_shards_compacted=no physical_allocation_measured=no\n";
     }catch(...){std::error_code ec;fs::remove_all(out,ec);throw;}
 }
 struct Options{
@@ -1161,7 +1200,7 @@ static void help(){
         <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
         <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
-        <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE\n";
+        <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
@@ -1415,11 +1454,12 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-compact-zero-v14\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-compact-granular-v15\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
-        if(argc!=4)throw std::invalid_argument("prepare-compact requires source and new package directories");
-        runnable::prepare_compact(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]));return 0;
+        if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
+        runnable::prepare_compact(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]),
+            argc==5?runnable::number(argv[4],1,8):0);return 0;
     }
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
