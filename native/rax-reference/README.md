@@ -850,3 +850,52 @@ contexts; it is not a guarantee of actual KV/allocator capacity.
 Warm preload can consume substantial pinned RAM. No CUDA, loader,
 scheduler, public ABI or RAX archive changes; rebuild the host probe
 only. No production policy or compressed/async live paging yet.
+
+
+## RAX 4.0 — mapped backing with token-boundary expert admission
+
+3.9 passed four shared-cache tensors, 128 live nodes and 8,388,608
+exact logits. Warm RAM removed all trial source reads, and 269 distinct
+experts occupied 599,943,168 bytes with zero evictions. Stock 19.5015,
+matched-window 9.37638, paged 10.7448 tokens/s. Cache churn is no longer
+the measured issue; graph windows and serialized dispatch are expensive.
+
+    rax-live-probe model.gguf 20 8 --moe-page "26-29@768+mapped"
+
+The opt-in mapped route uses the existing immutable pinned RAM backing
+and one exclusive fabric owner lease for both prompt contexts. Require
+CUDA UVA and mapped host support; query each pinned allocation's actual
+device alias using cuMemHostGetDevicePointer. Allocate a bounded
+pre-sized device pool of whole expert slots (round down the specified
+payload cap). All logical expert table entries are valid from startup,
+pointing to their original packed RAM weights. The pool is scratch
+owned by the lease, not adopted into the ordinary tiered residency
+cache. All allocation and address lifetimes end after device retirement.
+
+Use the existing exact indirect RAX primitive on the borrowed GGML
+compute stream, with persistent per-layer tables and shared ordered
+workspace. Capture IDs in a small device packet before graph allocator
+reuse; store per-slot kernel status in the same packet. No CPU ID
+read, owner queue round trip, weight promotion, table publication or
+host wait in the native graph callback. Require one ordered CUDA
+stream and no capture. Every valid ID has backing, so this is not
+speculative execution with unbacked misses. Check all status and ID
+values once at the token boundary after normal llama synchronization.
+
+After each token, promote distinct experts just selected from mapped
+RAM into unused pool slots, publishing the updated complete table
+once on the transfer stream after all copies. Append-only: no future
+trace/oracle, eviction, overwrite, or missing-region fallback. Once
+full, remaining experts continue to use mapped RAM. Same exact
+single-token prompt/continuation parity, per-layer coverage, original
+omission, stock guard and matched-window controls as 3.9. Report
+actual explicit copy bytes, populated vs allocated pool, GPU versus
+mapped-host slots, token audit and promotion timing, and per-prompt
+TPS. The mapped-host selected byte count is logical weight payload,
+not physical PCIe traffic. Direct GPU loads from system RAM can be
+much slower than bulk DMA, especially in the first prompt; promotion
+and audit still retire between tokens. The graph-window overhead
+remains. This experiment is not automatic production selection,
+unified-memory migration, disk DMA, or overlapped live paging.
+The original +warm mode is retained. No CUDA kernels, loader,
+scheduler or RAX ABI changed; rebuild only the host probe.

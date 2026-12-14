@@ -38,7 +38,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
-    bool warm_ram=false;
+    bool warm_ram=false,mapped=false;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
         const std::string_view name=ggml_get_name(w);
@@ -57,7 +57,8 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
 }
 static Catalog inspect_catalog(const char* path,std::string_view text){
     Catalog out;
-    if(text.ends_with("+warm")){out.warm_ram=true;text.remove_suffix(5);}
+    if(text.ends_with("+mapped")){out.mapped=true;out.warm_ram=true;text.remove_suffix(7);}
+    else if(text.ends_with("+warm")){out.warm_ram=true;text.remove_suffix(5);}
     const auto at=text.find('@');
     auto selector=text.substr(0,at);
     if(at!=std::string_view::npos)out.budget=std::uint64_t(decimal(text.substr(at+1),1,8192))*1024*1024;
@@ -70,7 +71,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
-        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[+warm]");
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[+warm|+mapped]");
         auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
         need(first<=last&&last-first<32,"page layer range bounds (max 32)");
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
@@ -103,7 +104,15 @@ struct Stats {
 };
 // Expert IDs are local to each tensor.
 static std::string key(const Spec& s,unsigned id){return s.name+":"+std::to_string(id);}
-class Cache{
+// The ordinary demand adapter and mapped-session adapter share the
+// exact graph validation. Token boundaries are explicit retirement points.
+struct Executor {
+    virtual ~Executor()=default;
+    virtual void begin_token(){}
+    virtual void execute(const Spec&,ggml_backend_t,ggml_tensor*,const rt::RoutedPlan&)=0;
+    virtual void finish_token(){}
+};
+class Cache final:public Executor{
     // One cache shared by all selected tensors. No native address escapes a lease.
     const Catalog& catalog_;
     std::shared_ptr<Source> source_;
@@ -144,6 +153,7 @@ public:
         }).get();
         for(const auto& spec:catalog_.specs)for(unsigned i=0;i<spec.experts;++i)
             cache_->register_region(key(spec,i),"live-gguf",spec.offset+std::uint64_t(i)*spec.expert_bytes,spec.expert_bytes).get();
+        if(catalog_.mapped)return; // mapped session owns its own packets
         mem::native_cuda_context::scope scope(*context_);
         try{
             ck(cudaMalloc(reinterpret_cast<void**>(&table_),128*sizeof(rt::ExpertRegion)));
@@ -171,7 +181,7 @@ public:
         std::cout<<"rax_moe_page_preload=yes source_bytes="<<preload_bytes_
             <<" ram_resident_bytes="<<m.ram_bytes<<" wall_ms="<<preload_ms_<<std::endl;
     }
-    void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p){
+    void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p) override{
         need(p.matrix.experts==spec.experts&&p.matrix.expert_bytes==spec.expert_bytes&&p.slots==8,
             "live cache plan geometry");
         auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
@@ -234,6 +244,42 @@ public:
         ++stats.by_tensor[spec.name];++stats.nodes;stats.slots+=p.slots;stats.unique_slots+=unique.size();
         stats.id_read_bytes+=p.id_bytes;stats.metadata_bytes+=tb;stats.status_read_bytes+=p.status_bytes;
     }
+    // One exclusive owner callback keeps every mapped source and the
+    // bounded device slot pool live through both prompt contexts.
+    // No reentrant cache/fabric access is allowed from the consumer.
+    // The pool is scratch owned by this session, not adopted entries.
+    template<class F> void with_mapped(F&& fn){
+        need(catalog_.mapped&&catalog_.warm_ram,"mapped session requires warm backing");
+        const auto before=cache_->stats().get();
+        need(before.ram_bytes==catalog_.weight_bytes&&before.source_bytes==preload_bytes_&&
+            !before.device_bytes&&!before.promotions,"mapped backing state");
+        const auto one=catalog_.specs.front().expert_bytes;
+        for(const auto& spec:catalog_.specs)need(spec.expert_bytes==one,"mapped slot geometry");
+        const auto capacity=catalog_.budget/one*one;
+        need(capacity>=8*one&&capacity<catalog_.weight_bytes,"mapped pool capacity");
+        std::vector<std::string> keys;
+        for(const auto& spec:catalog_.specs)for(unsigned id=0;id<spec.experts;++id)keys.push_back(key(spec,id));
+        cache_->use_many(keys,mem::tiered_residency::tier::ram,[&](mem::fabric& f,const std::vector<mem::tiered_residency::region_view>& regions){
+            need(regions.size()==keys.size(),"mapped RAM lease coverage");
+            auto pool=f.allocate("gpu",capacity);
+            try{
+                std::vector<mem::fabric::native_binding> bindings;bindings.reserve(regions.size()+1);
+                for(const auto& r:regions){need(r.length==one,"mapped RAM region extent");bindings.push_back({r.location,r.length,false});}
+                bindings.push_back({pool,capacity,true});
+                f.with_allocations(bindings,[&](const std::vector<mem::fabric::native_span>& spans){
+                    mem::native_cuda_context::scope scope(*context_);
+                    fn(*context_,spans,capacity);
+                });
+            }catch(...){f.release(pool);throw;}
+            f.release(pool);
+        }).get();
+        const auto after=cache_->stats().get();
+        need(after.source_bytes==before.source_bytes&&after.ram_bytes==before.ram_bytes&&
+            !after.device_bytes&&!after.promotions&&!after.ram_evictions,"mapped cache accounting");
+        std::cout<<"rax_moe_mapped_backing=yes source_bytes="<<after.source_bytes
+            <<" startup_ram_preload_bytes="<<preload_bytes_<<" trial_source_bytes=0 ram_resident_bytes="<<after.ram_bytes
+            <<" preload_ms="<<preload_ms_<<" device_pool_released=yes source_leases_retired=yes"<<std::endl;
+    }
     void report(std::uint64_t original_bytes) {
         const auto m=cache_->stats().get();
         need(original_bytes==catalog_.weight_bytes&&m.device_bytes<=catalog_.budget&&m.ram_bytes<=catalog_.weight_bytes&&
@@ -264,9 +310,10 @@ public:
             <<" pinned_metadata=yes live_router=yes serialized_leases=yes physical_traffic_measured=no"<<std::endl;
     }
 };
+#include "live-moe-mapped.h"
 class Hook{
     const Catalog& catalog_;
-    Cache* cache_;
+    Executor* cache_;
     std::exception_ptr failure_;
     std::map<std::string,unsigned> seen_,executed_;
     static Hook& self(void* u){return *static_cast<Hook*>(u);}
@@ -338,9 +385,10 @@ class Hook{
     }
     roots_live_graph_hook hook_{this,check,window,prepare,dispatch,true,nullptr};
 public:
-    Hook(const Catalog& c,Cache* cache):catalog_(c),cache_(cache){}
+    Hook(const Catalog& c,Executor* cache):catalog_(c),cache_(cache){}
     void decode(llama_context* ctx,Token token){
         seen_.clear();executed_.clear();
+        if(cache_)cache_->begin_token();
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
         auto status=llama_decode(ctx,llama_batch_get_one(&token,1));llama_synchronize(ctx);
@@ -349,6 +397,7 @@ public:
             "paged decode requires complete selected tensor coverage");
         for(const auto& spec:catalog_.specs)need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,
             "paged decode requires exactly one projection per selected tensor per token");
+        if(cache_)cache_->finish_token();
     }
 };
 // Tokenwise prompt processing on ALL controls so the same single-token
@@ -389,7 +438,8 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
     auto source=std::make_shared<Source>(path,catalog.file_bytes);
     std::cout<<"rax_moe_page_plan=yes tensors="<<catalog.specs.size()<<" original_bytes="<<catalog.weight_bytes
         <<" gpu_budget_bytes="<<catalog.budget<<" ram_budget_bytes="<<catalog.weight_bytes
-        <<" warm_ram="<<(catalog.warm_ram?"yes":"no")<<" exact_placement_required=yes"<<std::endl;
+        <<" warm_ram="<<(catalog.warm_ram?"yes":"no")<<" mapped_backing="<<(catalog.mapped?"yes":"no")
+        <<" exact_placement_required=yes"<<std::endl;
     const char* prompts[]={"Explain how a river delta forms.","Give an example of binary search."};
     using Model=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
     auto before=free_gpu();Model stock(llama_model_load_from_file(path,mp),llama_model_free);
@@ -433,21 +483,39 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
     need(catalog.budget+moe_workspace_cap+256ull*1024*1024<candidate_free,
         "GPU payload budget leaves insufficient context headroom (minimum 256 MiB reserve)");
     Cache cache(catalog,source);cache.preload();
-    for(unsigned i=0;i<2;++i){
-        Hook hook(catalog,&cache);auto t=trial(model.get(),prompts[i],steps,&teachers[i],&hook);
-        candidate.add(teachers[i],t);native_ms+=t.decode_ms;
+    std::uint64_t native_nodes=0;
+    auto run_candidate=[&](Executor& executor){
+        for(unsigned i=0;i<2;++i){
+            Hook hook(catalog,&executor);auto t=trial(model.get(),prompts[i],steps,&teachers[i],&hook);
+            candidate.add(teachers[i],t);native_ms+=t.decode_ms;
+            std::cout<<"rax_moe_page_prompt prompt="<<i<<" prefill_ms="<<t.prefill_ms
+                <<" decode_ms="<<t.decode_ms<<" timed_steps="<<t.timed_steps
+                <<" paged_tps="<<(t.decode_ms>0?1000*t.timed_steps/t.decode_ms:0)
+                <<" mapped_backing="<<(catalog.mapped?"yes":"no")<<std::endl;
+        }
+    };
+    if(catalog.mapped){
+        cache.with_mapped([&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
+            MappedExecutor executor(catalog,context,spans,capacity);
+            run_candidate(executor);executor.report();native_nodes=executor.stats.nodes;
+        });
+    }else{
+        run_candidate(cache);cache.report(state.omitted_bytes);native_nodes=cache.stats.nodes;
     }
-    source->check();cache.report(state.omitted_bytes);
+    source->check();
     const bool pass=candidate.total_logits&&candidate.exact_logits==candidate.total_logits&&
-        candidate.matches==candidate.steps&&cache.stats.nodes==std::uint64_t(candidate.steps)*catalog.specs.size();
+        candidate.matches==candidate.steps&&native_nodes==std::uint64_t(candidate.steps)*catalog.specs.size();
     need(timed&&stock_ms>0&&window_ms>0&&native_ms>0,"page timing");
     std::cout<<"rax_moe_page_result="<<(pass?"exact_candidate":"not_qualified")
         <<" exact_logits="<<candidate.exact_logits<<" total_logits="<<candidate.total_logits
-        <<" matched_stock_exact=yes native_nodes="<<cache.stats.nodes<<" selected_tensors="<<catalog.specs.size()
+        <<" matched_stock_exact=yes native_nodes="<<native_nodes<<" selected_tensors="<<catalog.specs.size()
         <<" mean_kl="<<candidate.kl/candidate.steps<<" top1_agreement="<<double(candidate.matches)/candidate.steps
         <<" stock_tps="<<1000*timed/stock_ms<<" matched_window_tps="<<1000*timed/window_ms
         <<" paged_tps="<<1000*timed/native_ms
-        <<" stock_guard=yes prompt_mode=single_token live_decoder=yes serialized_promotion=yes"
+        <<" stock_guard=yes prompt_mode=single_token live_decoder=yes"
+        <<" mapped_backing="<<(catalog.mapped?"yes":"no")
+        <<" promotion_boundary="<<(catalog.mapped?"token":"projection")
+        <<" serialized_promotion=yes"
         <<" full_expert_tensor_backed=no production_enabled=no"<<std::endl;
     return pass?0:2;
 }
