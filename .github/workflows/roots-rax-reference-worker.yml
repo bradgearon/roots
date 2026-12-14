@@ -50,7 +50,7 @@ jobs:
           if (-not $models) { throw 'No local Spark or Gemma GGUF found; synthetic suite alone is not the full qualification' }
           $python = if (Test-Path 'C:\Python312\python.exe') { 'C:\Python312\python.exe' } else { 'python' }
           foreach ($model in $models) {
-            & $python -u native/rax-reference/weight-plan.py $model --gpu-exe $gpu
+            & $python -u native/rax-reference/weight-plan.py $model --gpu-exe $gpu --runtime-only
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             & $python -u native/rax-reference/gguf-sample.py $model --exe $exe
             if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -1,0 +1,184 @@
+#include "rax-runtime.h"
+#include "rax-packed.cuh"
+#include <cmath>
+#include <limits>
+namespace roots::rax2::runtime {
+using namespace roots::rax2::packed_cuda;
+bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,std::uint32_t experts,Route route) noexcept {
+    out={};
+    unsigned block=32,stride=0,gw=32;
+    switch(type){
+        case 2:stride=18;break;case 3:stride=20;break;case 6:stride=22;break;
+        case 7:stride=24;break;case 8:stride=34;break;
+        case 12:block=256;stride=144;break;case 13:block=256;stride=176;break;
+        case 14:block=256;stride=210;gw=16;break;default:return false;
+    }
+    if(!rows||rows>65536||!cols||cols>65536||cols%block||!experts||experts>1024||
+       (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual))return false;
+    std::uint64_t one=std::uint64_t(rows)*(cols/block)*stride;
+    if(one>std::numeric_limits<std::size_t>::max()/experts)return false;
+    out.type=type;out.rows=rows;out.cols=cols;out.experts=experts;out.route=route;
+    out.group_width=gw;out.group_count=cols/gw;out.packed_words=cols/4;
+    out.expert_bytes=std::size_t(one);out.weight_bytes=out.expert_bytes*experts;
+    if(route!=Route::fp32){
+        out.low_offset=route==Route::digit8_residual?cols:0;
+        out.scale_offset=std::size_t(cols)*(route==Route::digit8_residual?2:1);
+        out.workspace_bytes=out.scale_offset+std::size_t(out.group_count)*sizeof(float);
+    }
+    return true;
+}
+namespace {
+__device__ __forceinline__ unsigned byte4(int x){return unsigned(x)&255u;}
+__device__ __forceinline__ unsigned join4(unsigned code){
+    unsigned a=__shfl_sync(0xffffffffu,code,0,4);
+    unsigned b=__shfl_sync(0xffffffffu,code,1,4);
+    unsigned c=__shfl_sync(0xffffffffu,code,2,4);
+    unsigned d=__shfl_sync(0xffffffffu,code,3,4);
+    return a|(b<<8)|(c<<16)|(d<<24);
+}
+// One lane per activation; independently quantize each weight-scale group.
+// q0 ~= x/s; q1 ~= (x-q0*s)/(s/128). The second digit is a residual,
+// not a change to the stored model weights.
+template<unsigned G,bool RES> __global__ void prepare_digits(const float* x,unsigned cols,std::uint32_t* hi,std::uint32_t* lo,float* scales){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    float v=i<cols?x[i]:0.0f;
+    unsigned bad=!isfinite(v);
+    float m=bad?0.0f:fabsf(v);
+    for(unsigned step=G/2;step;step>>=1){
+        m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,step,G));
+        bad|=__shfl_xor_sync(0xffffffffu,bad,step,G);
+    }
+    float s=m*(1.0f/127.0f);
+    // Underflow and nonfinite groups take the FP32 route inside the
+    // projection. Never convert a NaN/Inf to an integer.
+    if(bad||(m>0.0f&&(s==0.0f||(RES&&s*(1.0f/128.0f)==0.0f))))s=-1.0f;
+    int q=0,r=0;
+    if(s>0.0f){
+        q=__float2int_rn(fminf(127.0f,fmaxf(-127.0f,v/s)));
+        if constexpr(RES){
+            float residual=fmaf(-float(q),s,v);
+            r=__float2int_rn(fminf(127.0f,fmaxf(-127.0f,residual/(s*(1.0f/128.0f)))));
+        }
+    }
+    unsigned h=join4(byte4(q)),l=0;
+    if constexpr(RES)l=join4(byte4(r));
+    if(i<cols){
+        if(i%4==0){hi[i/4]=h;if constexpr(RES)lo[i/4]=l;}
+        if(i%G==0)scales[i/G]=s;
+    }
+}
+template<int T> __device__ __forceinline__ float float_group(const std::uint8_t* p,unsigned g,float dot,float sum){
+    if constexpr(T==8)return scale16(p)*dot;
+    else if constexpr(T==2||T==6)return scale16(p)*fmaf(-(T==2?8.0f:16.0f),sum,dot);
+    else if constexpr(T==3||T==7)return fmaf(scale16(p),dot,scale16(p+2)*sum);
+    else if constexpr(T==12||T==13){
+        const auto* q=p+4;unsigned d,m;
+        if(g<4){d=q[g]&63;m=q[g+4]&63;}
+        else{d=(q[g+4]&15)|((q[g-4]>>6)<<4);m=(q[g+4]>>4)|((q[g]>>6)<<4);}
+        return fmaf(scale16(p)*float(d),dot,-scale16(p+2)*float(m)*sum);
+    }else{
+        int sc=int(p[192+g]);if(sc>=128)sc-=256;
+        return scale16(p+208)*float(sc)*fmaf(-32.0f,sum,dot);
+    }
+}
+template<int T> __device__ __forceinline__ float direct_group(const std::uint8_t* p,unsigned g,const float* x){
+    using S=QSpec<T>;float dot=0,sum=0;
+    for(unsigned j=0;j<S::gw/4;++j){
+        unsigned q=codes4<T>(p,g,j);
+        #pragma unroll
+        for(unsigned k=0;k<4;++k){
+            int code=int((q>>(8*k))&255u);
+            if constexpr(T==8)if(code>=128)code-=256;
+            float a=x[4*j+k];dot=fmaf(float(code),a,dot);
+            if constexpr(S::offset)sum+=a;
+        }
+    }
+    return float_group<T>(p,g,dot,sum);
+}
+template<int T,int DIGITS> __global__ void projection(const std::uint8_t* w,const float* x,
+            const std::uint32_t* hi,const std::uint32_t* lo,const float* scales,
+            float* y,unsigned rows,unsigned blocks){
+    using S=QSpec<T>;
+    unsigned row=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
+    if(row>=rows)return;
+    float v=0;
+    for(unsigned gi=lane;gi<blocks*S::groups;gi+=32){
+        unsigned k=gi/S::groups,g=gi%S::groups;
+        const auto* p=w+(std::size_t(row)*blocks+k)*S::stride;
+        if constexpr(DIGITS==0)v+=direct_group<T>(p,g,x+std::size_t(gi)*S::gw);
+        else{
+            float s=scales[gi];
+            if(s<0.0f){v+=direct_group<T>(p,g,x+std::size_t(gi)*S::gw);continue;}
+            if(s==0.0f)continue;
+            int d0=0,d1=0,s0=0,s1=0;
+            for(unsigned j=0;j<S::gw/4;++j){
+                unsigned q=codes4<T>(p,g,j);
+                unsigned a=hi[std::size_t(gi)*(S::gw/4)+j];
+                d0=__dp4a(int(q),int(a),d0);
+                if constexpr(S::offset)s0=__dp4a(int(a),0x01010101,s0);
+                if constexpr(DIGITS==2){
+                    unsigned b=lo[std::size_t(gi)*(S::gw/4)+j];
+                    d1=__dp4a(int(q),int(b),d1);
+                    if constexpr(S::offset)s1=__dp4a(int(b),0x01010101,s1);
+                }
+            }
+            float z=finish_group<T>(p,g,d0,s0);
+            if constexpr(DIGITS==2)z=fmaf(finish_group<T>(p,g,d1,s1),1.0f/128.0f,z);
+            v=fmaf(z,s,v);
+        }
+    }
+    for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffffu,v,step);
+    if(!lane)y[row]=v;
+}
+template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream){
+    using S=QSpec<T>;unsigned blocks=p.cols/S::n;
+    const dim3 grid((p.rows+3)/4),threads(128);
+    if(p.route==Route::fp32){
+        projection<T,0><<<grid,threads,0,stream>>>(w,x,nullptr,nullptr,nullptr,y,p.rows,blocks);
+    }else{
+        auto* hi=reinterpret_cast<std::uint32_t*>(scratch+p.high_offset);
+        auto* lo=p.route==Route::digit8_residual?reinterpret_cast<std::uint32_t*>(scratch+p.low_offset):nullptr;
+        auto* scales=reinterpret_cast<float*>(scratch+p.scale_offset);
+        unsigned tiles=(p.cols+127)/128;
+        if(p.route==Route::digit8_residual)prepare_digits<S::gw,true><<<tiles,128,0,stream>>>(x,p.cols,hi,lo,scales);
+        else prepare_digits<S::gw,false><<<tiles,128,0,stream>>>(x,p.cols,hi,lo,scales);
+        auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+        if(p.route==Route::digit8_residual)projection<T,2><<<grid,threads,0,stream>>>(w,x,hi,lo,scales,y,p.rows,blocks);
+        else projection<T,1><<<grid,threads,0,stream>>>(w,x,hi,nullptr,scales,y,p.rows,blocks);
+    }
+    return cudaPeekAtLastError();
+}
+bool span_ok(const void* p,std::size_t n,std::size_t align){
+    if(!n)return true;
+    auto a=reinterpret_cast<std::uintptr_t>(p);
+    return a&&a%align==0&&n<=std::numeric_limits<std::uintptr_t>::max()-a;
+}
+bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
+    if(!n||!m)return false;
+    auto x=reinterpret_cast<std::uintptr_t>(a),y=reinterpret_cast<std::uintptr_t>(b);
+    return x<y+m&&y<x+n;
+}
+} // namespace
+cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
+                   const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
+                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
+    Plan canonical;
+    if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
+       weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)
+        return cudaErrorInvalidValue;
+    const auto xn=std::size_t(p.cols)*4,yn=std::size_t(p.rows)*4,sn=p.workspace_bytes;
+    if(!span_ok(weights,p.weight_bytes,1)||!span_ok(x,xn,4)||!span_ok(y,yn,4)||!span_ok(scratch,sn,4)||
+       overlaps(y,yn,weights,p.weight_bytes)||overlaps(y,yn,x,xn)||
+       overlaps(scratch,sn,weights,p.weight_bytes)||overlaps(scratch,sn,x,xn)||overlaps(scratch,sn,y,yn))
+        return cudaErrorInvalidValue;
+    const auto* w=static_cast<const std::uint8_t*>(weights)+std::size_t(expert)*p.expert_bytes;
+    auto* s=static_cast<std::uint8_t*>(scratch);
+    switch(p.type){
+        case 2:return launch<2>(p,w,x,y,s,stream);case 3:return launch<3>(p,w,x,y,s,stream);
+        case 6:return launch<6>(p,w,x,y,s,stream);case 7:return launch<7>(p,w,x,y,s,stream);
+        case 8:return launch<8>(p,w,x,y,s,stream);case 12:return launch<12>(p,w,x,y,s,stream);
+        case 13:return launch<13>(p,w,x,y,s,stream);case 14:return launch<14>(p,w,x,y,s,stream);
+        default:return cudaErrorInvalidValue;
+    }
+}
+} // namespace roots::rax2::runtime

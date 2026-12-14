@@ -1,4 +1,6 @@
 #include "rax-reference.hpp"
+#include "rax-packed.cuh"
+#include "rax-runtime.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <fstream>
@@ -124,66 +126,10 @@ template<class W> void reference_bench(unsigned rows,unsigned cols,unsigned dict
 }
 // Existing GGUF formats. Read the quantized source directly; no expanded
 // weights and no requantization. Activations in this qualification are int8.
-__device__ __forceinline__ unsigned load4(const std::uint8_t* p){
-    return unsigned(p[0])|(unsigned(p[1])<<8)|(unsigned(p[2])<<16)|(unsigned(p[3])<<24);
-}
-__device__ __forceinline__ float scale16(const std::uint8_t* p){
-    return __half2float(__ushort_as_half(static_cast<unsigned short>(unsigned(p[0])|(unsigned(p[1])<<8))));
-}
+using namespace roots::rax2::packed_cuda;
 template<unsigned G> __global__ void activation_sum(const std::uint32_t* x,int* sum,unsigned groups){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=groups)return;
     int s=0;for(unsigned j=0;j<G/4;++j)s=__dp4a(int(x[i*(G/4)+j]),0x01010101,s);sum[i]=s;
-}
-// One descriptor for each supported exact GGML block layout.
-template<int T> struct QSpec{
-    static_assert(T==2||T==3||T==6||T==7||T==8||T==12||T==13||T==14);
-    static constexpr unsigned stride=T==2?18:T==3?20:T==6?22:T==7?24:T==8?34:T==12?144:T==13?176:210;
-    static constexpr unsigned groups=T==12||T==13?8:T==14?16:1;
-    static constexpr unsigned gw=T==14?16:32;
-    static constexpr unsigned n=groups*gw;
-    static constexpr bool offset=T!=8;
-};
-__device__ __forceinline__ unsigned spread4(unsigned h){
-    // Four adjacent bits -> bit 4 of each signed-byte DP4A lane.
-    return ((h&1u)<<4)|((h&2u)<<11)|((h&4u)<<18)|((h&8u)<<25);
-}
-template<int T> __device__ __forceinline__ unsigned codes4(const std::uint8_t* p,unsigned g,unsigned j){
-    if constexpr(T==8)return load4(p+2+4*j);
-    else if constexpr(T==2||T==3||T==6||T==7){
-        constexpr unsigned off=T==2?2:T==3?4:T==6?6:8;
-        unsigned q=(load4(p+off+4*(j%4))>>(4*(j/4)))&0x0f0f0f0fu;
-        if constexpr(T==6||T==7){
-            constexpr unsigned hi=T==6?2:4;
-            q|=spread4((load4(p+hi)>>(4*j))&15u);
-        }
-        return q;
-    }else if constexpr(T==12||T==13){
-        constexpr unsigned off=T==12?16:48;
-        unsigned q=(load4(p+off+(g/2)*32+4*j)>>((g%2)*4))&0x0f0f0f0fu;
-        if constexpr(T==13)q|=((load4(p+16+4*j)>>g)&0x01010101u)<<4;
-        return q;
-    }else{
-        unsigned h=g/8,k=(g%8)/2,side=g%2;
-        const auto* ql=p+h*64+(k%2)*32+side*16;
-        const auto* qh=p+128+h*32+side*16;
-        unsigned lo=(load4(ql+4*j)>>(k>=2?4:0))&0x0f0f0f0fu;
-        unsigned hi=((load4(qh+4*j)>>(2*k))&0x03030303u)<<4;
-        return lo|hi;
-    }
-}
-template<int T> __device__ __forceinline__ float finish_group(const std::uint8_t* p,unsigned g,int dot,int sum){
-    if constexpr(T==8)return scale16(p)*float(dot);
-    else if constexpr(T==2||T==6)return scale16(p)*float(dot-(T==2?8:16)*sum);
-    else if constexpr(T==3||T==7)return scale16(p)*float(dot)+scale16(p+2)*float(sum);
-    else if constexpr(T==12||T==13){
-        const auto* s=p+4;unsigned d,m;
-        if(g<4){d=s[g]&63;m=s[g+4]&63;}
-        else{d=(s[g+4]&15)|((s[g-4]>>6)<<4);m=(s[g+4]>>4)|((s[g]>>6)<<4);}
-        return scale16(p)*float(int(d)*dot)-scale16(p+2)*float(int(m)*sum);
-    }else{
-        int sc=int(p[192+g]);if(sc>=128)sc-=256;
-        return scale16(p+208)*float(sc*(dot-32*sum));
-    }
 }
 // Control: one thread per quant group, using the existing external sum
 // preparation. FUSED computes the same sum in registers, no extra launch.
@@ -243,7 +189,7 @@ unsigned quant_stride(unsigned t){
     case 8:return 34;case 12:return 144;case 13:return 176;case 14:return 210;
     default:throw std::runtime_error("unsupported quant type");}
 }
-QuantAudit scalar_quant(std::span<const std::uint8_t> raw,unsigned typ,unsigned rows,unsigned blocks,const std::vector<std::int8_t>& x){
+template<class X> QuantAudit scalar_quant(std::span<const std::uint8_t> raw,unsigned typ,unsigned rows,unsigned blocks,const std::vector<X>& x){
     unsigned n=quant_n(typ),stride=quant_stride(typ);
     need(x.size()==std::size_t(blocks)*n&&raw.size()==std::size_t(rows)*blocks*stride,"quant geometry");
     QuantAudit result{std::vector<double>(rows),std::vector<double>(rows)};
@@ -376,24 +322,179 @@ template<int T> void fixture(){
     }
     run_quant<T>(raw,131,7,false);
 }
-void sample(const char* path){
+// Borrowed-stream, FP32 model boundary qualification.
+namespace rt=roots::rax2::runtime;
+struct Stream{
+    cudaStream_t s{};
+    Stream(){ck(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));}
+    ~Stream(){cudaStreamDestroy(s);}
+};
+struct Graph{
+    cudaGraph_t g{};cudaGraphExec_t exec{};
+    ~Graph(){if(exec)cudaGraphExecDestroy(exec);if(g)cudaGraphDestroy(g);}
+};
+template<class F> double stream_us(F fn,cudaStream_t s){
+    for(int i=0;i<4;++i)fn();
+    ck(cudaStreamSynchronize(s));Event a,b;
+    ck(cudaEventRecord(a.e,s));
+    for(int i=0;i<40;++i)fn();
+    ck(cudaEventRecord(b.e,s));ck(cudaEventSynchronize(b.e));float ms=0;
+    ck(cudaEventElapsedTime(&ms,a.e,b.e));return ms*1000.0/40;
+}
+std::vector<double> reconstructed(const rt::Plan& p,const std::vector<float>& x,
+                                  const std::vector<std::uint8_t>& bytes,double& max_abs){
+    std::vector<double> a(x.begin(),x.end());max_abs=0;
+    if(p.route==rt::Route::fp32)return a;
+    need(bytes.size()>=p.workspace_bytes,"digit workspace audit");
+    for(unsigned i=0;i<p.cols;++i){
+        float sf=std::bit_cast<float>(std::uint32_t(get_le(bytes,p.scale_offset+4*(i/p.group_width),4)));
+        double s=sf;
+        need(std::isfinite(s),"invalid activation scale");
+        if(s<0)continue;
+        int h=sbyte(bytes[p.high_offset+i]),l=0;
+        if(p.route==rt::Route::digit8_residual)l=sbyte(bytes[p.low_offset+i]);
+        need(h>=-127&&h<=127&&l>=-127&&l<=127,"activation digit range");
+        a[i]=s*(h+double(l)/128);
+        double err=std::abs(a[i]-x[i]);
+        double step=p.route==rt::Route::digit8_residual?s/128:s;
+        double round_slack=8*std::numeric_limits<float>::epsilon()*(std::abs(double(x[i]))+s);
+        need(err<=0.501*step+round_slack,"activation digit bound");
+        max_abs=std::max(max_abs,err);
+    }
+    return a;
+}
+template<int T> void runtime_test(const std::vector<std::uint8_t>& raw,unsigned rows,unsigned blocks,bool real){
+    using S=QSpec<T>;
+    unsigned cols=blocks*S::n,experts=real?1u:2u;
+    need(rows&&rows<=4096&&blocks&&blocks<=128&&std::size_t(rows)*blocks*S::stride==raw.size(),"runtime sample extent");
+    std::vector<std::uint8_t> resident=raw;
+    if(experts==2){
+        const auto row_bytes=std::size_t(blocks)*S::stride;
+        for(unsigned r=0;r<rows;++r){
+            auto p=raw.begin()+std::size_t(rows-1-r)*row_bytes;
+            resident.insert(resident.end(),p,p+row_bytes);
+        }
+    }
+    Dev<std::uint8_t> weights(resident.size());weights.upload(resident);
+    Dev<float> input(cols),out(rows);
+    rt::Plan plans[3];
+    const rt::Route routes[]={rt::Route::fp32,rt::Route::digit8,rt::Route::digit8_residual};
+    const char* names[]={"fp32","digit8","digit8_residual"};
+    for(unsigned k=0;k<3;++k){
+        need(rt::prepare(plans[k],T,rows,cols,experts,routes[k]),"runtime prepare");
+        need(plans[k].weight_bytes==resident.size(),"runtime weight size");
+    }
+    Dev<std::uint8_t> scratch(plans[2].workspace_bytes);Stream stream;
+    auto call=[&](const rt::Plan& plan,unsigned expert){
+        return rt::submit(plan,expert,weights.p,weights.n,input.p,input.n*sizeof(float),
+                          out.p,out.n*sizeof(float),scratch.p,scratch.n,stream.s);
+    };
+    rt::Plan invalid;
+    need(!rt::prepare(invalid,T,rows,cols-1,experts,rt::Route::fp32),"misaligned runtime shape accepted");
+    need(!rt::prepare(invalid,999,rows,cols,experts,rt::Route::fp32),"unsupported runtime type accepted");
+    auto malformed=plans[2];++malformed.scale_offset;
+    need(call(malformed,0)==cudaErrorInvalidValue,"malformed runtime plan accepted");
+    need(call(plans[0],experts)==cudaErrorInvalidValue,"expert range accepted");
+    need(rt::submit(plans[2],0,weights.p,weights.n-1,input.p,input.n*4,out.p,out.n*4,
+                    scratch.p,scratch.n,stream.s)==cudaErrorInvalidValue,"short weight span accepted");
+    need(rt::submit(plans[2],0,weights.p,weights.n,input.p,input.n*4,out.p,out.n*4,
+                    scratch.p,scratch.n-1,stream.s)==cudaErrorInvalidValue,"short workspace accepted");
+    need(rt::submit(plans[0],0,weights.p,weights.n,input.p,input.n*4,input.p,input.n*4,
+                    nullptr,0,stream.s)==cudaErrorInvalidValue,"overlapping output accepted");
+    std::mt19937 rng(791+T);std::vector<float>x(cols);
+    double arith[3]{},original_rel[3]{},original_norm[3]{},activation[3]{};
+    for(unsigned trial=0;trial<(real?1u:2u);++trial){
+        unsigned expert=trial%experts;
+        for(auto& v:x)v=float(int(rng()%20001)-10000)/7191.0f;
+        std::fill(x.begin(),x.begin()+S::gw,0.0f);
+        if(trial&&cols>S::gw)x[S::gw]=17.25f;
+        ck(cudaMemcpyAsync(input.p,x.data(),input.n*sizeof(float),cudaMemcpyHostToDevice,stream.s));
+        auto w=std::span<const std::uint8_t>(resident).subspan(expert*raw.size(),raw.size());
+        auto original=scalar_quant(w,T,rows,blocks,x);
+        for(unsigned k=0;k<3;++k){
+            ck(call(plans[k],expert));ck(cudaStreamSynchronize(stream.s));auto got=out.read();
+            double max_abs=0;
+            auto a=reconstructed(plans[k],x,k?scratch.read():std::vector<std::uint8_t>{},max_abs);
+            activation[k]=std::max(activation[k],max_abs);
+            auto expected=k?scalar_quant(w,T,rows,blocks,a):original;
+            double se=0,ss=0;
+            for(unsigned r=0;r<rows;++r){
+                double error=std::abs(double(got[r])-expected.y[r]);
+                double den=std::max(1.0,expected.abs_sum[r]);
+                need(std::isfinite(got[r])&&error<=2e-5*den,"runtime arithmetic parity");
+                arith[k]=std::max(arith[k],error/den);
+                double original_error=double(got[r])-original.y[r];
+                original_norm[k]=std::max(original_norm[k],std::abs(original_error)/std::max(1.0,original.abs_sum[r]));
+                se+=original_error*original_error;ss+=original.y[r]*original.y[r];
+            }
+            original_rel[k]=std::max(original_rel[k],std::sqrt(se/std::max(1e-30,ss)));
+        }
+    }
+    for(unsigned k=0;k<3;++k){
+        double us=stream_us([&]{ck(call(plans[k],0));},stream.s);
+        std::cout<<"fp32_runtime type="<<T<<" actual_model="<<(real?"yes":"no")
+            <<" rows="<<rows<<" cols="<<cols<<" route="<<names[k]<<" execution_us="<<us
+            <<" weight_bytes="<<plans[k].expert_bytes<<" workspace_bytes="<<plans[k].workspace_bytes
+            <<" arithmetic_normalized_error="<<arith[k]<<" original_relative_l2="<<original_rel[k]
+            <<" original_normalized_error="<<original_norm[k]<<" activation_max_abs_error="<<activation[k]
+            <<" parity=yes\n";
+    }
+    if constexpr(T==12){
+        if(!real){
+            Graph graph;ck(cudaStreamBeginCapture(stream.s,cudaStreamCaptureModeThreadLocal));
+            ck(call(plans[2],1));ck(cudaStreamEndCapture(stream.s,&graph.g));
+            ck(cudaGraphInstantiate(&graph.exec,graph.g,0));
+            for(unsigned t=0;t<2;++t){
+                for(auto& v:x)v=float(int(rng()%2049)-1024)/511.0f;
+                ck(cudaMemcpyAsync(input.p,x.data(),input.n*4,cudaMemcpyHostToDevice,stream.s));
+                ck(cudaGraphLaunch(graph.exec,stream.s));ck(cudaStreamSynchronize(stream.s));
+                auto captured=out.read();ck(call(plans[2],1));ck(cudaStreamSynchronize(stream.s));
+                need(captured==out.read(),"graph replay reference parity");
+            }
+            std::cout<<"rax_runtime_graph_replay=yes expert_offset=yes changed_input=yes\n";
+        }
+    }
+}
+template<int T> void runtime_fixture(){
+    using S=QSpec<T>;
+    std::mt19937 rng(T+111);std::vector<std::uint8_t> raw(129*3*S::stride);
+    for(auto& v:raw)v=std::uint8_t(rng());
+    for(std::size_t i=0;i<raw.size();i+=S::stride){
+        if constexpr(T==14){raw[i+208]=0;raw[i+209]=0x34;}
+        else{raw[i]=0;raw[i+1]=0x34;if constexpr(T==3||T==7||T==12||T==13){raw[i+2]=0;raw[i+3]=0x30;}}
+    }
+    runtime_test<T>(raw,129,3,false);
+}
+
+void sample(const char* path,bool runtime_only){
     std::ifstream f(path,std::ios::binary|std::ios::ate);need(bool(f),"sample open");
     auto n=f.tellg();need(n>=16&&n<=64*1024*1024,"sample size");f.seekg(0);
     std::vector<std::uint8_t>b(static_cast<std::size_t>(n));f.read(reinterpret_cast<char*>(b.data()),std::streamsize(n));need(bool(f),"sample read");
     need(get_le(b,0,4)==0x31535152,"sample magic");
     unsigned typ=unsigned(get_le(b,4,4)),r=unsigned(get_le(b,8,4)),k=unsigned(get_le(b,12,4));
     std::vector<std::uint8_t> raw(b.begin()+16,b.end());
-    switch(typ){case 2:run_quant<2>(raw,r,k,true);break;case 3:run_quant<3>(raw,r,k,true);break;
-        case 6:run_quant<6>(raw,r,k,true);break;case 7:run_quant<7>(raw,r,k,true);break;
-        case 8:run_quant<8>(raw,r,k,true);break;case 12:run_quant<12>(raw,r,k,true);break;
-        case 13:run_quant<13>(raw,r,k,true);break;case 14:run_quant<14>(raw,r,k,true);break;
+    switch(typ){
+        case 2:if(runtime_only)runtime_test<2>(raw,r,k,true);else run_quant<2>(raw,r,k,true);break;
+        case 3:if(runtime_only)runtime_test<3>(raw,r,k,true);else run_quant<3>(raw,r,k,true);break;
+        case 6:if(runtime_only)runtime_test<6>(raw,r,k,true);else run_quant<6>(raw,r,k,true);break;
+        case 7:if(runtime_only)runtime_test<7>(raw,r,k,true);else run_quant<7>(raw,r,k,true);break;
+        case 8:if(runtime_only)runtime_test<8>(raw,r,k,true);else run_quant<8>(raw,r,k,true);break;
+        case 12:if(runtime_only)runtime_test<12>(raw,r,k,true);else run_quant<12>(raw,r,k,true);break;
+        case 13:if(runtime_only)runtime_test<13>(raw,r,k,true);else run_quant<13>(raw,r,k,true);break;
+        case 14:if(runtime_only)runtime_test<14>(raw,r,k,true);else run_quant<14>(raw,r,k,true);break;
         default:throw std::runtime_error("unsupported GPU format");}
 }
 int main(int argc,char**argv){
     try{
         int count=0;ck(cudaGetDeviceCount(&count));need(count>0,"CUDA device required");
-        if(argc==3&&std::string(argv[1])=="--quant-sample"){sample(argv[2]);return 0;}
-        need(argc==1,"usage: rax-optimized-gpu [--quant-sample path]");
+        if(argc==3&&std::string(argv[1])=="--quant-sample"){sample(argv[2],false);return 0;}
+        if(argc==3&&std::string(argv[1])=="--runtime-sample"){sample(argv[2],true);return 0;}
+        if(argc==2&&std::string(argv[1])=="--runtime-self-test"){
+            runtime_fixture<2>();runtime_fixture<3>();runtime_fixture<6>();runtime_fixture<7>();
+            runtime_fixture<8>();runtime_fixture<12>();runtime_fixture<13>();runtime_fixture<14>();
+            std::cout<<"rax_runtime_validated=yes\n";return 0;
+        }
+        need(argc==1,"usage: rax-optimized-gpu [--quant-sample path | --runtime-sample path | --runtime-self-test]");
         reference_bench<std::uint32_t>(257,509,17,false);
         reference_bench<std::uint64_t>(257,509,17,false);
         reference_bench<std::uint32_t>(128,512,1,false);

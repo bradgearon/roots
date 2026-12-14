@@ -245,7 +245,7 @@ def check():
             else:raise ValueError("corruption accepted")
     print(f"rsp1_exact_roundtrip=yes supported_formats={len(FORMATS)}",flush=True)
 
-def survey(path,sample_kib,samples,gpu_exe=None,gpu_rows=1024):
+def survey(path,sample_kib,samples,gpu_exe=None,gpu_rows=1024,runtime_only=False):
     catalog=runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]/"computational-tensor"/"spark-fixture.py"))["catalog"]
     size,base,entries,_=catalog(path);seen=collections.Counter();unknown=collections.Counter()
     total=collections.defaultdict(lambda:[0,0,0,0]);gpu_samples={}
@@ -293,7 +293,7 @@ def survey(path,sample_kib,samples,gpu_exe=None,gpu_rows=1024):
                             if len(raw)!=blocks*stride:raise ValueError("short quant sample")
                             q.write(raw)
                     print(f"gpu_sample={name} type={label} rank={len(dims)} rows={rows} cols={blocks*block}",flush=True)
-                    subprocess.run([str(gpu_exe.resolve()),"--quant-sample",str(out)],check=True)
+                    subprocess.run([str(gpu_exe.resolve()),"--runtime-sample" if runtime_only else "--quant-sample",str(out)],check=True)
                 for typ in gpu_types:
                     if typ in seen and not any(k[0]==typ for k in gpu_samples):print(f"gpu_sample={FORMATS[typ][0]} skipped=no_eligible_matrix",flush=True)
     if not total:raise ValueError("no eligible samples")
@@ -313,8 +313,10 @@ if __name__=="__main__":
     p.add_argument("--samples-per-type",type=int,default=2)
     p.add_argument("--gpu-exe",type=pathlib.Path)
     p.add_argument("--gpu-rows",type=int,default=1024,help="bounded rows per dense/expert matrix, 16..4096")
+    p.add_argument("--runtime-only",action="store_true",help="test FP32 runtime routes instead of repeating int8 route tuning")
     a=p.parse_args()
     if not 1<=a.sample_kib<=1024 or not 1<=a.samples_per_type<=8 or not 16<=a.gpu_rows<=4096:raise SystemExit("sample bounds")
     check()
-    if a.model:survey(a.model,a.sample_kib,a.samples_per_type,a.gpu_exe,a.gpu_rows)
+    if a.runtime_only and not a.gpu_exe:raise SystemExit("--runtime-only requires --gpu-exe")
+    if a.model:survey(a.model,a.sample_kib,a.samples_per_type,a.gpu_exe,a.gpu_rows,a.runtime_only)
     elif a.gpu_exe:raise SystemExit('--gpu-exe requires model')
