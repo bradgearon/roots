@@ -1623,3 +1623,18 @@ GGUF byte length. The identity must match even if the archive was
 renamed or copied into another directory. The identity is still
 computed against an externally supplied GGUF and host executable;
 this does not make the cache executable without those dependencies.
+
+### Stable numerical compatibility identity
+
+For Windows builds using the separately built static RAX runtime, the host
+now hashes the actual linked llama, GGML CPU/CUDA and RAX libraries, selected
+host arithmetic/state contracts, compiler settings and routed dispatch body.
+The model key also retains full model contents, hardware/driver, context,
+selection and memo geometry checks. Host-only archive or API changes need
+not invalidate the cache. Bump the resident-sequence ABI on semantic changes
+to sequence state/reset/capture/restore/decode; bump the routed ABI for
+changes to the exact operation binding contract not covered by the digest.
+Library rebuilds may still conservatively change identity, even if outputs
+are identical. Builds without the verified static library inventory keep
+the full executable identity fallback. This one-time identity policy change
+starts a new cache; do not import older archives without exact compatibility.

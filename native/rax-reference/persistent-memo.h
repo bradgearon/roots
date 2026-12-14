@@ -75,8 +75,13 @@ public:
         return s.str();
     }
 };
-inline std::string identity(const fixture::Source& source,std::uint64_t size,const std::string& config){
+inline std::string identity(const fixture::Source& source,std::uint64_t size,const std::string& config,
+                            std::string_view numerical_build={}){
     Sha h;h.add(config.data(),config.size());h.source(source,size);
+    if(!numerical_build.empty()){
+        h.add(numerical_build.data(),numerical_build.size());return h.finish();
+    }
+    // Conservative fallback for builds without a verified library inventory.
     std::wstring exe(32768,L'\0');
     const auto n=GetModuleFileNameW(nullptr,exe.data(),DWORD(exe.size()));
     if(!n||n>=exe.size())throw std::runtime_error("persistent executable identity");

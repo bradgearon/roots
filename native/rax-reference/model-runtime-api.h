@@ -6,6 +6,9 @@
 #include <sstream>
 #include <iomanip>
 #include <functional>
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+#include "rax-persistent-build-id.h"
+#endif
 
 namespace rax_page {
 namespace policy=roots::rax2::policy;
@@ -294,13 +297,20 @@ public:
                     const auto* value=std::getenv(env);key<<'|'<<env<<'='<<(value?value:"default");
                 }
                 for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
-                const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str());
+                // This version covers the host-side sequence state and
+                // exact tensor invocation ABI, not persistence or scheduling.
+                key<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
+                std::string_view numerical_build;
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+                numerical_build=roots::rax2::persist::numerical_build_id;
+#endif
+                const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),numerical_build);
                 const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
                 persistent_=std::make_unique<roots::rax2::persist::Store>(std::filesystem::path(dir)/id,records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes);
                 if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
-                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes"<<std::endl;
+                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
             }catch(const std::exception&){persistent_.reset();std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";}
         }
 #endif

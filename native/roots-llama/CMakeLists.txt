@@ -467,5 +467,23 @@ if(ROOTS_LLAMA_RAX_PROBE)
   target_compile_features(roots-rax-host PRIVATE cxx_std_20)
   target_compile_definitions(roots-rax-host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(roots-rax-host PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  # Only the separately built arithmetic library route admits stable
+  # cache identity. Hash the actual linked numerical archives at build
+  # time, so a stale external CUDA library cannot inherit a new source ID.
+  if(ROOTS_LLAMA_RAX_RUNTIME_LIB AND WIN32 AND TARGET ggml-base AND TARGET ggml-cpu AND TARGET ggml-cuda)
+    set(rax_identity_dir "${CMAKE_CURRENT_BINARY_DIR}/rax-identity/$<CONFIG>")
+    add_custom_target(rax-persistent-build-identity
+      COMMAND "${CMAKE_COMMAND}"
+        "-DOUTPUT=${rax_identity_dir}/rax-persistent-build-id.h"
+        "-DCORE=${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference"
+        "-DLIBRARIES=$<TARGET_FILE:llama>|$<TARGET_FILE:ggml>|$<TARGET_FILE:ggml-base>|$<TARGET_FILE:ggml-cpu>|$<TARGET_FILE:ggml-cuda>|${ROOTS_LLAMA_RAX_RUNTIME_LIB}"
+        "-DBUILD_SETTINGS=${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}|$<CONFIG>|${CMAKE_CUDA_ARCHITECTURES}|${CUDAToolkit_VERSION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference/persistent-build-id.cmake"
+      VERBATIM)
+    add_dependencies(rax-persistent-build-identity llama ggml ggml-base ggml-cpu ggml-cuda)
+    add_dependencies(roots-rax-host rax-persistent-build-identity)
+    target_include_directories(roots-rax-host PRIVATE "${rax_identity_dir}")
+    target_compile_definitions(roots-rax-host PRIVATE ROOTS_RAX_STABLE_MEMO_ID=1)
+  endif()
   install(TARGETS roots-rax-host RUNTIME DESTINATION bin)
 endif()
