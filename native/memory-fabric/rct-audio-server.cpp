@@ -108,7 +108,10 @@ public:
     }
     bool healthy()const{return healthy_.load();}
     int synthesize(const tts_request& req,const tts_sink& sink,std::string& err){
+        const auto arrived=std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mutex_);
+        const auto started=std::chrono::steady_clock::now();
+        auto elapsed=[](auto begin){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();};
         if(!healthy_){err="resident audio engine unavailable";return -3;}
         // Unsupported sampling/voice controls are rejected, not ignored.
         if(req.input.empty()||req.input.size()>4096||req.input.find('\0')!=std::string::npos||
@@ -124,10 +127,15 @@ public:
             write("S",1);uint32_t fields[]={uint32_t(req.input.size()),uint32_t(req.lang.size()),req.seed<0?42u:uint32_t(req.seed)};
             write(fields,sizeof(fields));unsigned char streaming=req.format=="pcm";write(&streaming,1);
             write(req.input.data(),req.input.size());if(!req.lang.empty())write(req.lang.data(),req.lang.size());
-            bool cancelled=false;size_t total=0;
+            bool cancelled=false;size_t total=0,chunks=0;double first_pcm=0.;
             for(;;){
                 char kind=0;read(&kind,1);
-                if(kind=='D'){if(!total)throw std::runtime_error("empty audio reply");return cancelled?-3:0;}
+                if(kind=='D'){
+                    if(!total)throw std::runtime_error("empty audio reply");
+                    std::fprintf(stderr,"roots_audio_host_request=yes format=%s samples=%zu chunks=%zu queue_ms=%.3f first_pcm_ms=%.3f elapsed_ms=%.3f cancelled=%s\n",
+                        req.format.c_str(),total,chunks,std::chrono::duration<double,std::milli>(started-arrived).count(),first_pcm,elapsed(started),cancelled?"yes":"no");
+                    return cancelled?-3:0;
+                }
                 if(kind=='I'&&!total){err="invalid input, language, or context length";return -1;}
                 if(kind=='E')throw std::runtime_error("resident inference failed");
                 if(kind!='P')throw std::runtime_error("invalid audio reply");
@@ -137,6 +145,8 @@ public:
                 for(float x:pcm)if(!std::isfinite(x))throw std::runtime_error("nonfinite PCM");
                 // If the client disconnects, drain the bounded current
                 // utterance before accepting another; never desynchronize.
+                if(!chunks)first_pcm=elapsed(started);
+                ++chunks;
                 if(!cancelled&&!sink(pcm.data(),int(n)))cancelled=true;
             }
         }catch(const std::exception&){healthy_=false;err="resident Roots audio channel failed; restart required";return -3;}
@@ -145,6 +155,7 @@ public:
 }
 int wmain(int argc,wchar_t** argv){
     try{
+        const auto boot=std::chrono::steady_clock::now();
         std::wstring python=L"python",script=L"tests/qwen-native-session.py";
         std::string alias="roots-qwen";int port=8086;
         std::vector<std::wstring> backend;
@@ -205,8 +216,10 @@ int wmain(int argc,wchar_t** argv){
             tts_handle_speech(be,req,res);
         });
         signal(SIGINT,tts_on_signal);signal(SIGTERM,tts_on_signal);
-        std::fprintf(stderr,"roots_rct_audio_server_ready=yes host=127.0.0.1 port=%d http_core=qwentts.cpp backend=resident_roots_channel\n",port);
-        bool ok=svr.listen("127.0.0.1",port);g_svr=nullptr;
+        if(!svr.bind_to_port("127.0.0.1",port)){g_svr=nullptr;throw std::runtime_error("native audio HTTP bind failed");}
+        std::fprintf(stderr,"roots_rct_audio_server_ready=yes host=127.0.0.1 port=%d http_core=qwentts.cpp backend=resident_roots_channel startup_ms=%.3f\n",port,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-boot).count());
+        bool ok=svr.listen_after_bind();g_svr=nullptr;
         return ok?0:1;
     }catch(const std::exception& e){std::fprintf(stderr,"roots-rct-audio-server: %s\n",e.what());return 1;}
 }
