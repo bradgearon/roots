@@ -14,7 +14,14 @@ struct Plan {
     std::uint32_t group_width{}, group_count{}, packed_words{};
     std::size_t expert_bytes{}, weight_bytes{}, workspace_bytes{};
     std::size_t high_offset{}, low_offset{}, scale_offset{};
-    bool operator==(const Plan&) const = default;
+    bool operator==(const Plan& p) const noexcept {
+        return type==p.type&&rows==p.rows&&cols==p.cols&&experts==p.experts&&
+            route==p.route&&group_width==p.group_width&&group_count==p.group_count&&
+            packed_words==p.packed_words&&expert_bytes==p.expert_bytes&&
+            weight_bytes==p.weight_bytes&&workspace_bytes==p.workspace_bytes&&
+            high_offset==p.high_offset&&low_offset==p.low_offset&&scale_offset==p.scale_offset;
+    }
+    bool operator!=(const Plan& p) const noexcept {return !(*this==p);}
 };
 // Supported GGML types: 2,3,6,7,8,12,13,14. Contiguous rows and experts.
 // q8_1_compat is a separately qualified numerical policy for types
@@ -66,7 +73,12 @@ struct RoutedPlan {
     Plan matrix{};
     std::uint32_t slots{},input_vectors{};
     std::size_t input_bytes{},output_bytes{},id_bytes{},status_bytes{},workspace_bytes{};
-    bool operator==(const RoutedPlan&) const = default;
+    bool operator==(const RoutedPlan& p) const noexcept {
+        return matrix==p.matrix&&slots==p.slots&&input_vectors==p.input_vectors&&
+            input_bytes==p.input_bytes&&output_bytes==p.output_bytes&&id_bytes==p.id_bytes&&
+            status_bytes==p.status_bytes&&workspace_bytes==p.workspace_bytes;
+    }
+    bool operator!=(const RoutedPlan& p) const noexcept {return !(*this==p);}
 };
 bool prepare_routed(RoutedPlan& out,std::uint32_t type,std::uint32_t rows,
     std::uint32_t cols,std::uint32_t experts,std::uint32_t slots,

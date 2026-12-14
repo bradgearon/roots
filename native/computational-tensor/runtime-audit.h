@@ -3,6 +3,7 @@
 // Whole adapter, not the hash-bound encoder. Every reference calculation
 // uses the original canonical CPU matrix_project/matrix_row implementation.
 #include "whole-matrix.h"
+#include "compile-audit.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <chrono>
@@ -61,7 +62,7 @@ class Batch {
     std::condition_variable cv_;
     std::deque<std::packaged_task<Result()>> jobs_;
     std::vector<std::thread> workers_;
-    bool stopping_=false,split_=false;
+    bool stopping_=false,split_=false,sampled_=false;
     std::size_t queue_limit_=0,band_jobs_=0;
     std::size_t captured_=0,retired_=0;
     std::uint64_t bytes_=0;
@@ -77,6 +78,10 @@ class Batch {
         auto start=Clock::now();
         auto* input=slab_->data+s.input_offset;
         auto* output=reinterpret_cast<const float*>(slab_->data+s.output_offset);
+        if(sampled_&&s.op==1){
+            const auto relative=roots::rct::compile_audit::sampled_matvec(*s.program,reinterpret_cast<const float*>(input),output);
+            return {relative,elapsed(start),s.input_bytes+s.output_bytes};
+        }
         std::vector<double> ref;
         if(s.op==1){
             auto* x=reinterpret_cast<const float*>(input);
@@ -142,7 +147,7 @@ class Batch {
     }
 
 public:
-    explicit Batch(const std::vector<const ra::MatrixProgram*>& programs,unsigned workers,bool split=false):split_(split){
+    explicit Batch(const std::vector<const ra::MatrixProgram*>& programs,unsigned workers,bool split=false):split_(split&&!roots::rct::compile_audit::quick()),sampled_(roots::rct::compile_audit::quick()){
         check(!programs.empty()&&workers>=1&&workers<=8,"async audit worker extent");
         std::size_t bytes=0;
         for(auto* p:programs){

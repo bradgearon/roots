@@ -1,5 +1,9 @@
 @echo off
 setlocal
+if exist "%~dp0build\rct\Release\roots.exe" (
+    "%~dp0build\rct\Release\roots.exe" %*
+    exit /b
+)
 if /i "%~1"=="runtime" goto runtime
 set "ROOTS_PROGRESS_EXE=%~dp0build\rct\Release\roots-progress.exe"
 if exist "%ROOTS_PROGRESS_EXE%" (

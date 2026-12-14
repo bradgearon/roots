@@ -1089,6 +1089,9 @@ static void prepare_compact(const fs::path& source,const fs::path& destination,u
     require(selected_blocks>0,"no whole omitted blocks can be compacted");
     const auto out=fs::absolute(destination);
     require(fs::is_directory(out.parent_path())&&!fs::exists(out),"compact destination must be a new directory");
+    const auto live_bytes=bytes-std::uint64_t(selected_blocks)*block;
+    const auto free_bytes=fs::space(out.parent_path()).available;
+    require(free_bytes>=live_bytes+256ull*1024*1024,"compact output volume lacks live-byte capacity; free space or choose a different cache volume");
     require(fs::create_directory(out),"compact destination creation");
     try{
         fs::create_directory(out/"weights");
@@ -1118,7 +1121,11 @@ static void prepare_compact(const fs::path& source,const fs::path& destination,u
         const bool sparse=DeviceIoControl(model.h,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr)!=0;
         auto write_bytes=[&](const unsigned char* data,std::uint64_t n){
             DWORD written=0;
-            require(n<=MAXDWORD&&WriteFile(model.h,data,DWORD(n),&written,nullptr)&&written==n,"compact base write");
+            require(n<=MAXDWORD,"compact write extent");
+            if(!WriteFile(model.h,data,DWORD(n),&written,nullptr)||written!=n){
+                const auto error=GetLastError();
+                throw std::runtime_error("compact base write: Win32 error="+std::to_string(error)+" bytes_written="+std::to_string(written)+" requested="+std::to_string(n));
+            }
         };
         for(std::uint64_t i=0;i<count_blocks;++i){
             const auto at=i*block,n=std::min(block,bytes-at);
@@ -1449,7 +1456,8 @@ static Options options(int argc,char** argv){
     require(!(o.smoke&&(!o.prompt.empty()||o.interactive||!o.chat))&&!(o.interactive&&!o.prompt.empty()),"conflicting prompt options");
     require(!(o.speed_test&&(o.smoke||o.interactive||o.load_test)),"conflicting speed test options");
     require(o.speed_repeat==1||o.speed_test,"speed repeat requires --speed-test");
-    require(!o.rax_live||o.speed_test,"RAX live requires --speed-test for stock parity");
+    require(!o.rax_live||o.speed_test||(o.rax_live==4&&!o.smoke&&!o.load_test),
+        "RAX isolated modes require --speed-test; backend mode 4 supports qualified generation");
     require(o.rax_backend_filter=="all"||o.rax_backend_filter=="attn"||o.rax_backend_filter=="ffn"||o.rax_backend_filter=="q4"||o.rax_backend_filter=="q5"||o.rax_backend_filter=="q6","RAX backend filter");
     require(o.rax_live==4||o.rax_backend_filter=="all","RAX backend filter requires mode 4");
     if(o.smoke){o.limit=64;o.temperature=0;o.ctx=512;o.speed=true;}
@@ -1468,7 +1476,7 @@ static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--load-test] [--legacy-load] [--self-test] [--help]\n"
-        <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX).\n"
+        <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
         <<"              [--rax-backend-filter all|attn|ffn|q4|q5|q6] (mode 4)\n"
         <<"              [--cuda-streaming 0|1] (experimental direct authenticated RootsMap first prompt)\n"
         <<"              [--version] [--progressive-check]\n"
@@ -1617,7 +1625,7 @@ struct Generator{
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
             <<" physical_io_measured=no original_q8_required=no\n";
     }
-    unsigned generate(const Options& opt,const std::string& prompt){
+    unsigned generate(const Options& opt,const std::string& prompt,bool emit=true){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
         auto input=prompt_tokens(model.get(),prompt,opt.chat);
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
@@ -1715,11 +1723,11 @@ struct Generator{
             std::vector<char> b(256);int n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);
             if(n<0){require(n>=-65536,"token piece extent");b.resize(-n);n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);}
             require(n>=0&&std::size_t(n)<=b.size(),"token piece conversion");
-            if(n){if(!text_bytes)ttft_ms=ms(request_start);std::cout.write(b.data(),n);std::cout.flush();text_bytes+=n;last_text.append(b.data(),n);}
+            if(n){if(!text_bytes)ttft_ms=ms(request_start);if(emit){std::cout.write(b.data(),n);std::cout.flush();}text_bytes+=n;last_text.append(b.data(),n);}
             ++generated;
             if(j+1<opt.limit){std::vector<Token> one{id};start=Clock::now();decode(one);decode_ms+=ms(start);++decoded;}
         }
-        std::cout<<'\n';std::cout.flush();
+        if(emit){std::cout<<'\n';std::cout.flush();}
         require(native->requests-begin_requests==std::uint64_t(batches)*p.list.size(),"generation final coverage");
         const double wall=ms(generation_start);
         last_tps=decode_ms>0?decoded*1000/decode_ms:0;
@@ -1734,6 +1742,31 @@ struct Generator{
         return generated;
     }
 };
+
+// Admission is per loaded model/context, not a stale pointer-based cache.
+// A short independent greedy reference, shadow audit, and fresh CUDA
+// backend context precede any user-visible tokens. Retain admitted kernels
+// for subsequent requests; unsupported tensors remain stock.
+static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
+    if(opt.rax_live!=4||run.rax_live)return;
+    auto start=Clock::now();
+    auto check=opt;check.speed=true;check.temperature=0;check.limit=8;
+    std::cerr<<"rax_request_admission=yes phase=stock_reference tokens="<<check.limit<<"\n";
+    run.generate(check,prompt,false);auto reference=run.last_tokens;
+    run.rax_live=std::make_unique<RaxLive>(*run.native,4,opt.rax_backend_filter);
+    run.generate(check,prompt,false);
+    require(reference==run.last_tokens,"RAX stock shadow request token parity");
+    run.rax_live->finish_audit();
+    llama_synchronize(run.resident_ctx.get());
+    run.resident_ctx.reset();run.resident_context_size=0;
+    run.rax_live->activate_backend();
+    run.generate(check,prompt,false);
+    require(reference==run.last_tokens,"RAX backend admission token parity");
+    require(run.rax_live->launches()>0,"RAX backend admission has no native submissions; use stock route");
+    opt.speed=true;
+    std::cerr<<"rax_request_admitted=yes token_parity=yes host_submissions="<<run.rax_live->launches()
+        <<" admission_ms="<<ms(start)<<" scope=per_loaded_model prefill_stock=yes rct_archives_native=yes\n";
+}
 
 static std::string normalized_answer(std::string s){
     for(char& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));
@@ -1857,6 +1890,7 @@ int main(int argc,char** argv)try{
     else if(o.speed_test){
         // Warmup retains the native audit. Every timed request clears its KV
         // state and checks the entire token sequence against the warmup.
+        auto admission_start=Clock::now();
         run.generate(o,o.prompt);auto reference=run.last_tokens;
         if(o.rax_live){
             run.rax_live=std::make_unique<runnable::RaxLive>(*run.native,o.rax_live,o.rax_backend_filter);
@@ -1879,6 +1913,7 @@ int main(int argc,char** argv)try{
                     <<" fresh_context=yes stock_fusion_preserved=yes token_parity=yes\n";
             }
         }
+        if(o.rax_live)std::cerr<<"rax_speed_admission=yes elapsed_ms="<<ms(admission_start)<<" tokens="<<o.limit<<"\n";
         std::vector<double> decode,wall,prefill,ttft;
         unsigned passed=0;
         for(unsigned i=0;i<o.speed_repeat;++i){
@@ -1919,9 +1954,10 @@ int main(int argc,char** argv)try{
         std::string prompt;
         while(std::cerr<<"> "&&std::getline(std::cin,prompt)){
             if(prompt=="/quit")break;
-            if(!prompt.empty())run.generate(o,prompt);
+            if(!prompt.empty()){runnable::admit_rax(run,o,prompt);run.generate(o,prompt);}
         }
-    }else run.generate(o,o.prompt);
+    }else{runnable::admit_rax(run,o,o.prompt);run.generate(o,o.prompt);}
+    if(!o.speed_test&&run.rax_live)run.rax_live->report_backend();
     if(o.smoke)std::cerr<<"rct_exec_self_test=yes original_q8_required=no reencoding=no\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<"roots-rct: "<<e.what()<<'\n';return 1;}

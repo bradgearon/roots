@@ -108,6 +108,13 @@ def run(args,log,timeout=1800,env=None):
                         if line.startswith("rct_tile_progress="):
                             kv=dict(part.split("=",1) for part in line.split() if "=" in part)
                             progress("tile",kv.get("id","?"),kv.get("done","0"),kv.get("total","0"),kv.get("phase","encoding"))
+                        elif line.startswith("rct_quality_progress=yes"):
+                            kv=opt.fields(line)
+                            phase=kv.get("phase","quality")
+                            if phase in ("stock","compressed") and "done" in kv and "total" in kv:
+                                n=int(kv["total"]);done=int(kv["done"])+(n if phase=="compressed" else 0)
+                                progress("units",done,2*n,("Original model" if phase=="stock" else "Compressed model")+" prompt checks","prompts")
+                            progress("detail",log.name,line[:500])
                         elif line.startswith(("rct_","roots_","single_map_")) or "failed" in line.lower() or "error" in line.lower():
                             progress("detail",log.name,line[:500])
                     # Limit pathological native lines; full original log retained.
@@ -204,10 +211,11 @@ def layers_for(directory,size,free):
 def profile_args(route):
     return list(route["args"])
 
-def rct_trial(engine,package,extra,entry,label,prompt,context,tokens):
-    args=[str(engine),"--package",str(package),"--speed-test","--speed-repeat","3",
+def rct_trial(engine,package,extra,entry,label,prompt,context,tokens,qualification="full"):
+    repeats=1 if qualification=="quick" else 3
+    args=[str(engine),"--package",str(package),"--speed-test","--speed-repeat",str(repeats),
           "--prompt",prompt,"--ctx",str(context),"--tokens",str(tokens),*extra]
-    result=run(args,entry/(label+".log"))
+    result=run(args,entry/(label+".log"),env=dict(os.environ,ROOTS_RCT_QUALIFICATION=qualification))
     s=fields(result,"rct_exec_speed_test=yes");g=fields(result,"rct_exec_generation=yes");boot=fields(result,"rct_exec_startup=yes")
     stream="--cuda-streaming" in extra
     if stream:
@@ -216,15 +224,22 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens):
         require(len(overlap)==1 and overlap[0].get("actual_llama_graph")=="yes" and
             overlap[0].get("complete_integrity")=="yes" and overlap[0].get("compute_before_later_weights")=="yes" and
             int(overlap[0]["early_compute_nodes"])>0,"CUDA streaming overlap not qualified")
-    expected_runs=6 if "--rax-live" in extra and extra[extra.index("--rax-live")+1]=="4" else 4
+    expected_runs=1+repeats+(2 if "--rax-live" in extra and extra[extra.index("--rax-live")+1]=="4" else 0)
     require(len(s)==1 and len(g)==expected_runs and len(boot)==1 and s[0].get("token_parity")=="yes","incomplete RCT qualification")
     hashes={x["token_sha256"] for x in g}
     require(len(hashes)==1,"RCT repeated token mismatch")
-    row=dict(label=label,args=extra,token_sha256=hashes.pop(),startup_ms=float(boot[0]["startup_ms"]),
+    row=dict(label=label,args=extra,qualification=qualification,benchmark_tokens=tokens,benchmark_repeats=repeats,token_sha256=hashes.pop(),startup_ms=float(boot[0]["startup_ms"]),
         decode_tps=float(s[0]["decode_tps"]),prefill_ms=float(s[0]["prefill_median_ms"]),
         ttft_ms=float(s[0]["ttft_median_ms"]),
         first_token_from_launch_ms=float(boot[0]["startup_ms"])+float(g[0]["request_ttft_ms"]))
     if stream:row["streaming"]=overlap[0]
+    if "--rax-live" in extra:
+        admission=fields(result,"rax_speed_admission=yes")
+        require(len(admission)==1,"RAX admission timing missing; rebuild native runtime")
+        cost=float(admission[0]["elapsed_ms"])
+        require(math.isfinite(cost) and cost>=0,"invalid RAX admission time")
+        row["rax_admission_ms"]=cost
+        row["first_token_from_launch_ms"]=row["startup_ms"]+cost+row["ttft_ms"]
     require(all(math.isfinite(v) and v>0 for k,v in row.items() if k in ("startup_ms","decode_tps","prefill_ms","ttft_ms")),"bad RCT timings")
     return row
 
@@ -246,46 +261,78 @@ def encode_rct(a,entry,source,info,engine,probe):
     stage(2,"Snapshot","Create an independent immutable copy of the original weights")
     snapshot_copy(source,package/"base.gguf",size)
     require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
-    stage(3,"Calibration","Run the original model and record real FFN activations")
-    run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log")
-    selected=read_selected(work/"selected.txt",rows)
-    selection=package/"selection.txt";write_selection(selection,selected)
-    stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
-    encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct")
-    for row in selected:
-        progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
-    def encode(row):
-        i=row[0];image=weights/f"{i}.rwm"
-        progress("matrix_state",i,"encoding")
-        report=run([probe,"encode",package/"base.gguf",selection,i,work,image],entry/f"encode-{i}.log",timeout=7200,env=encoder_env)
-        if a.encoder=="cuda":
-            assignments=fields(report,"rct_gpu_assign=yes")
-            fallbacks=fields(report,"rct_gpu_assign_fallback=yes")
-            progress("detail",f"matrix-{i}",f"CUDA assignment tiles={len(assignments)} CPU fallback tiles={len(fallbacks)}")
-        if a.tile_verify=="gpu":
-            audits=fields(report,"rct_gpu_tile_audit=yes")
+    if a.reuse_encoded:
+        # Explicit local recovery, not automatic trust of an incomplete attempt.
+        prior=a.reuse_encoded.resolve(strict=True)
+        old=prior/"package"
+        require(not (old/"compact.zero-blocks").exists(),"reuse requires original unmodified snapshot")
+        require(sha(old/"base.gguf")==a.source_sha,"reuse source snapshot digest mismatch")
+        stage(3,"Reuse encoded archives","Check source identity, exact tensor geometry and completed encoder records")
+        selected=read_selected(old/"selection.txt",rows)
+        selection=package/"selection.txt";write_selection(selection,selected)
+        records=[]
+        for j,row in enumerate(selected):
+            i=row[0];src=old/"weights"/f"{i}.rwm";dst=weights/f"{i}.rwm"
+            report=(prior/f"encode-{i}.log").read_text(encoding="utf-8",errors="replace")
             encoded=fields(report,"rct_whole_matrix_encoded=yes")
-            require(len(encoded)==1 and len(audits)==int(encoded[0]["tiles"]),"GPU tile audit coverage incomplete")
-        n=image.stat().st_size
-        require(0<n<=256*MIB,"RCT archive exceeds runtime bound")
-        result=(i,n,sha(image))
-        progress("matrix_state",i,"complete")
-        return result
-    with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
-        records=list(pool.map(encode,selected))
+            require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and
+                int(encoded[0]["weights"])==row[1]*row[2] and int(encoded[0]["stored_bytes"])==src.stat().st_size,
+                "reuse requires a completed matching encode report")
+            n=src.stat().st_size
+            require(0<n<=256*MIB,"reuse archive extent")
+            if a.tile_verify=="gpu":
+                require(len(fields(report,"rct_gpu_tile_audit=yes"))==int(encoded[0]["tiles"]),"reuse GPU tile audit coverage incomplete")
+            shutil.copyfile(src,dst)
+            digest=sha(dst);require(digest==sha(src),"reuse archive changed during copy")
+            records.append((i,n,digest))
+            shutil.copyfile(prior/f"encode-{i}.log",entry/f"encode-{i}.log")
+            progress("units",j+1,len(selected),"Copying completed archives","matrices")
+        stage(4,"Tensor encoding","Skipped: completed local archives reused; native quality and integrity checks still required")
+        progress("detail","reuse",f"Reused {len(records)} matrices without reencoding")
+    else:
+        stage(3,"Calibration","Run the original model and record real FFN activations")
+        run([probe,"capture",package/"base.gguf",cand,work],entry/"capture.log")
+        selected=read_selected(work/"selected.txt",rows)
+        selection=package/"selection.txt";write_selection(selection,selected)
+        stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
+        encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct")
+        for row in selected:
+            progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
+        def encode(row):
+            i=row[0];image=weights/f"{i}.rwm"
+            progress("matrix_state",i,"encoding")
+            report=run([probe,"encode",package/"base.gguf",selection,i,work,image],entry/f"encode-{i}.log",timeout=7200,env=encoder_env)
+            if a.encoder=="cuda":
+                assignments=fields(report,"rct_gpu_assign=yes")
+                fallbacks=fields(report,"rct_gpu_assign_fallback=yes")
+                progress("detail",f"matrix-{i}",f"CUDA assignment tiles={len(assignments)} CPU fallback tiles={len(fallbacks)}")
+            if a.tile_verify=="gpu":
+                audits=fields(report,"rct_gpu_tile_audit=yes")
+                encoded=fields(report,"rct_whole_matrix_encoded=yes")
+                require(len(encoded)==1 and len(audits)==int(encoded[0]["tiles"]),"GPU tile audit coverage incomplete")
+            n=image.stat().st_size
+            require(0<n<=256*MIB,"RCT archive exceeds runtime bound")
+            result=(i,n,sha(image))
+            progress("matrix_state",i,"complete")
+            return result
+        with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
+            records=list(pool.map(encode,selected))
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
     # Held-out teacher forcing checks the actual native decoder, not just
     # a matrix reconstruction score. This is approximate, not token parity
     # against the original model. Native package runs are checked separately.
-    stage(5,"Quality validation","Compare original and compressed decoder logits, KL, NLL and free-running generation")
-    env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct")
+    stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
+    env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
     def qualify(label):
+        progress("units",0,4 if a.qualification=="quick" else 16,"Loading original model","prompts")
         report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
         q=fields(report,"rct_whole_validated=yes")
-        require(len(q)==1,"missing RCT teacher-forced quality report")
+        expected=16 if a.qualification=="quick" else 96
+        require(len(q)==1 and int(q[0].get("teacher_tokens",0))==expected and q[0].get("quality_policy")==a.qualification,"missing or wrong RCT teacher-forced quality report; rebuild rct-whole-probe")
         values={k:float(q[0][k]) for k in ("top1_agreement","mean_kl","teacher_nll_delta")}
         ok=q[0].get("quality_qualified")=="yes" and all(math.isfinite(v) for v in values.values()) and \
             values["top1_agreement"]>=a.min_agreement and values["mean_kl"]<=a.max_kl and values["teacher_nll_delta"]<=a.max_nll
+        values.update(teacher_tokens=expected,qualification=a.qualification,projection_audit=q[0]["projection_audit"])
         return ok,values
     ok,quality=qualify("quality")
     if not ok and len(selected)>1:
@@ -302,7 +349,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["encoder"]=a.encoder
     quality["cpu_share"]=a.cpu_share
     quality["tile_verify"]=a.tile_verify
-    quality["teacher_tokens"]=96
+    quality["teacher_tokens"]=16 if a.qualification=="quick" else 96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
     block=MIB;hashes=[];whole=hashlib.sha256();done=0;last=0
     with (package/"base.gguf").open("rb") as f:
@@ -331,22 +378,27 @@ def select_route(rows,goal,minimum=5):
         if metric(r)<metric(best)*(1-minimum/100):best=r
     return best
 
-def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy):
+def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualification="full"):
     if policy=="off":return
     baseline=select_route([x for x in rows if "--cuda-streaming" not in x["args"]],goal)
+    family="all" if policy in ("auto","all") else policy
+    label="rax-"+family
     try:
-        candidate=rct_trial(engine,Path(baseline["package"]),[*baseline["args"],"--rax-live","4","--rax-backend-filter","q6"],
-            entry,"rax-q6",prompt,context,tokens)
-        log=(entry/"rax-q6.log").read_text(encoding="utf-8",errors="replace")
+        candidate=rct_trial(engine,Path(baseline["package"]),[*baseline["args"],"--rax-live","4","--rax-backend-filter",family],
+            entry,label,prompt,context,tokens,qualification)
+        log=(entry/(label+".log")).read_text(encoding="utf-8",errors="replace")
         coverage=fields(log,"rax_backend_coverage=yes")
-        require(coverage and int(coverage[-1].get("q6_matrices",0))>0,"Q6 RAX has no live backend submissions")
-        require(candidate["token_sha256"]==baseline["token_sha256"],"Q6 RAX token parity rejected")
-        # The native RAX audit currently requires independent warmup and
-        # speed-test mode. Do not silently select it as a one-shot route.
-        rows.append(dict(candidate,package=baseline["package"],tokens=tokens,benchmark_only=True,
-            admission="qualified benchmark; single-request RAX runtime pending"))
+        require(len(coverage)==1 and int(coverage[0].get("submitted_matrices",0))>0 and
+            int(coverage[0].get("host_submissions",0))>0,"RAX has no live backend submissions")
+        require(candidate["token_sha256"]==baseline["token_sha256"],"RAX token parity rejected")
+        # Benchmark and ordinary requests use the same per-loaded-model
+        # audited backend. Retain a stock candidate and charge admission.
+        candidate["rax_coverage"]=coverage[0]
+        rows.append(dict(candidate,package=baseline["package"],tokens=baseline["tokens"],
+            admission="per-loaded-model shadow audit and fresh backend context"))
     except (ValueError,OSError,subprocess.SubprocessError) as e:
         failures.append(str(e));progress("detail","RAX fallback",str(e))
+
 
 def preferred_map(model, explicit=None):
     if explicit:
@@ -410,7 +462,7 @@ def main_prepare(a):
         engine=opt.identity(engine,True),probe=opt.identity(probe,True) if probe else None,
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
-        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,quality=[a.min_agreement,a.max_kl,a.max_nll],
+        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,qualification=a.qualification,reuse_encoded=str(a.reuse_encoded.resolve()) if a.reuse_encoded else None,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
@@ -452,7 +504,8 @@ def main_prepare(a):
         else:
             package,quality=encode_rct(a,trial,source,info,engine,probe)
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
-            reference=rct_trial(engine,package,[],trial,"mapped",a.prompt,a.context,a.tokens)
+            bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
+            reference=rct_trial(engine,package,[],trial,"mapped",a.prompt,a.context,bench_tokens,a.qualification)
             rows=[dict(reference,package=str(package),tokens=a.tokens)]
             failures=[]
             # Reuse the ordinary map, or create one with configured array
@@ -475,18 +528,19 @@ def main_prepare(a):
                 run([engine,"prepare-packed-map",compact,chosen,packed,*weights],trial/"packed.log")
                 stage(9,"Route qualification","Compare packed and streamed execution with the baseline token hash")
                 flags=packed_flags(packed)
-                row=rct_trial(engine,compact,flags,trial,"packed",a.prompt,a.context,a.tokens)
+                row=rct_trial(engine,compact,flags,trial,"packed",a.prompt,a.context,bench_tokens,a.qualification)
                 require(row["token_sha256"]==reference["token_sha256"],"packed RCT route token mismatch")
                 rows.append(dict(row,package=str(compact),tokens=a.tokens))
-                try:
-                    streamed=rct_trial(engine,compact,[*flags,"--cuda-streaming","1"],trial,"streaming",a.prompt,a.context,a.tokens)
-                    require(streamed["token_sha256"]==reference["token_sha256"],"streaming RCT route token mismatch")
-                    rows.append(dict(streamed,package=str(compact),tokens=a.tokens))
-                except (ValueError,OSError,subprocess.SubprocessError) as e:
-                    failures.append(str(e));progress("detail","fallback",str(e))
+                if a.qualification=="full":
+                    try:
+                        streamed=rct_trial(engine,compact,[*flags,"--cuda-streaming","1"],trial,"streaming",a.prompt,a.context,bench_tokens,a.qualification)
+                        require(streamed["token_sha256"]==reference["token_sha256"],"streaming RCT route token mismatch")
+                        rows.append(dict(streamed,package=str(compact),tokens=a.tokens))
+                    except (ValueError,OSError,subprocess.SubprocessError) as e:
+                        failures.append(str(e));progress("detail","fallback",str(e))
             except (ValueError,OSError,subprocess.SubprocessError) as e:
                 failures.append(str(e));progress("detail","fallback",str(e))
-            try_rax(engine,rows,failures,trial,a.prompt,a.context,a.tokens,a.goal,a.rax)
+            try_rax(engine,rows,failures,trial,a.prompt,a.context,bench_tokens,a.goal,a.rax,a.qualification)
             best=select_route(rows,a.goal)
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
@@ -505,14 +559,28 @@ def main_prepare(a):
 def validate(p,verify_source=False):
     c=p["config"]
     select_gpu(c["device_uuid"])
-    require(c["schema"]==1 and c["planner"]==sha(Path(__file__)) and c["optimizer"]==sha(ROOT/"scripts/roots-optimize.py"),"model plan schema or planner changed; replan")
+    require(c["schema"]==1 and c["format"] in ("gguf","rct"),"unsupported model plan schema or format")
+    # Planner source hashes are cache/provenance identities, not a native
+    # RCT execution ABI. A compatible saved plan is self-contained.
+    planner_changed=c["planner"]!=sha(Path(__file__)) or c["optimizer"]!=sha(ROOT/"scripts/roots-optimize.py")
+    if c["format"]=="gguf":
+        require(not planner_changed,"GGUF planner or optimizer changed; replan")
+    else:
+        chosen=[x for x in p["candidates"] if x["label"]==p["route"]]
+        require(len(chosen)==1 and not chosen[0].get("benchmark_only") and
+            chosen[0]["args"]==p["args"] and chosen[0]["package"]==p["package"] and
+            chosen[0].get("qualification","full") in ("quick","full"),
+            "RCT plan route contract changed; use roots requalify --plan PLAN")
+        if planner_changed:
+            print("roots_plan_compatibility=yes schema=1 planner_changed=yes native_integrity_required=yes",file=sys.stderr,flush=True)
     if c["format"]=="gguf" or verify_source:
         current=opt.identity(c["source"]["path"],verify_source)
         expected=c["source"] if verify_source else {k:v for k,v in c["source"].items() if k!="sha256"}
         require(current==expected,"source model identity changed")
     # The native RCT package is self-contained; the original GGUF is not
     # a runtime dependency. Its digest remains in the preparation provenance.
-    require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],"runtime or hardware changed; replan")
+    require(opt.identity(c["engine"]["path"],True)==c["engine"] and opt.hardware()==c["hardware"],
+        "runtime or hardware changed; "+("use roots requalify --plan PLAN (no reencoding)" if c["format"]=="rct" else "replan"))
     if c["format"]=="gguf":
         require(sha(Path(p["profile"]))==p["profile_sha256"],"stock profile changed")
         opt.check_single_profile(json.loads(Path(p["profile"]).read_text(encoding="utf-8")))
@@ -539,6 +607,9 @@ def requalify(a):
     engine=(a.engine or ROOT/"build/rct/Release/roots-rct.exe").resolve(strict=True)
     entry=Path(tempfile.mkdtemp(prefix="requalify-",dir=a.plan.resolve().parent))
     prompt,context,tokens=c["prompt"],c["context"],c["tokens"]
+    prior=next((x for x in old["candidates"] if x["label"]==old["route"]),None)
+    require(prior is not None,"prior route receipt unavailable")
+    tokens=prior.get("benchmark_tokens",tokens)  # Compare the same token horizon.
     goal=a.goal or c["goal"];failures=[]
     flags=list(old["args"])
     # Remove graph-specific and RAX flags from the reference.
@@ -546,7 +617,7 @@ def requalify(a):
         if flag in flags:
             i=flags.index(flag);del flags[i:i+2]
     stage(7,"Baseline execution","Retest the existing archives without reencoding")
-    ref=rct_trial(engine,package,flags,entry,"reference",prompt,context,tokens)
+    ref=rct_trial(engine,package,flags,entry,"reference",prompt,context,tokens,a.qualification)
     original_hash=next((x["token_sha256"] for x in old["candidates"] if x["label"]==old["route"]),None)
     require(ref["token_sha256"]==original_hash,"requalified runtime token mismatch against prior qualified plan")
     rows=[dict(ref,package=str(package),tokens=tokens)]
@@ -560,13 +631,13 @@ def requalify(a):
             compact=entry/"compact";packed=entry/"packed.rootsmap"
             run([engine,"prepare-compact",package,compact,"1"],entry/"compact.log")
             run([engine,"prepare-packed-map",compact,chosen,packed],entry/"packed.log")
-            row=rct_trial(engine,compact,packed_flags(packed),entry,"packed",prompt,context,tokens)
+            row=rct_trial(engine,compact,packed_flags(packed),entry,"packed",prompt,context,tokens,a.qualification)
             require(row["token_sha256"]==ref["token_sha256"],"packed route token mismatch")
             rows.append(dict(row,package=str(compact),tokens=tokens))
         except (ValueError,OSError,subprocess.SubprocessError) as e:
             failures.append(str(e));print("Packed route rejected:",e,flush=True)
     stage(9,"Route qualification","Compare measured packed and audited RAX routes")
-    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax)
+    try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax,a.qualification)
     best=select_route(rows,goal)
     c.update(engine=opt.identity(engine,True),planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),rct_layers=layers,layers=layers,goal=goal,rax=a.rax)
@@ -584,11 +655,31 @@ def replay(a):
     p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
     prompt=a.prompt or c["prompt"];tokens=a.tokens or c["tokens"]
     require(1<=tokens<=1024,"token limit")
+    require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
     if c["format"]=="gguf":
+        require(a.rax in ("plan","off") and not a.benchmark and not a.interactive,"these options require an RCT plan")
         cmd=[sys.executable,ROOT/"scripts/roots-optimize.py","run-profile","--profile",p["profile"],"--prompt",prompt,"--tokens",tokens]
     else:
-        cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--prompt",prompt,"--tokens",tokens,*profile_args(p)]
-    return subprocess.run([str(v) for v in cmd],check=False).returncode
+        flags=profile_args(p)
+        if a.rax!="plan":
+            for flag in ("--rax-live","--rax-backend-filter"):
+                if flag in flags:
+                    i=flags.index(flag);del flags[i:i+2]
+            if a.rax!="off":
+                require("--cuda-streaming" not in flags,"RAX requires non-streaming route; requalify with quick mode")
+                flags+=["--rax-live","4","--rax-backend-filter",a.rax]
+        if a.interactive:
+            require("--cuda-streaming" not in flags,"interactive requires non-streaming route")
+        cmd=[c["engine"]["path"],"--package",p["package"],"--speed","--ctx",c["context"],"--tokens",tokens,*flags]
+        if a.interactive:cmd+=["--interactive"]
+        else:cmd+=["--prompt",prompt]
+        if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
+    env=dict(os.environ)
+    if c["format"]=="rct":
+        chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
+        env["ROOTS_RCT_QUALIFICATION"]="full" if a.full_audit else chosen.get("qualification","full")
+    return subprocess.run([str(v) for v in cmd],check=False,env=env).returncode
+
 
 def packed_flags(packed):
     return ["--startup-route","rootsmap","--map",str(packed),"--startup-direct","1",
@@ -645,17 +736,24 @@ def main():
     q.add_argument("--coverage",choices=("ffn","projections"),default="ffn")
     q.add_argument("--encoder",choices=("cpu","cuda"),default="cpu",help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
     q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
-    q.add_argument("--rax",choices=("off","q6"),default="off")
+    q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
+    q.add_argument("--qualification",choices=("quick","full"),default="quick",help="16-token sampled validation or 96-token full diagnostic suite")
+    q.add_argument("--reuse-encoded",type=Path,help="Reuse completed archives from an explicitly chosen local attempt; revalidate quality")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
     b=sub.add_parser("requalify",help="Benchmark an existing RCT package without reencoding")
     b.add_argument("--plan",type=Path,required=True);b.add_argument("--engine",type=Path);b.add_argument("--map",type=Path)
     b.add_argument("--layers",type=int);b.add_argument("--goal",choices=("startup","decode","total"))
-    b.add_argument("--rax",choices=("off","q6"),default="q6")
+    b.add_argument("--rax",choices=("off","auto","all","q6"),default="auto")
+    b.add_argument("--qualification",choices=("quick","full"),default="quick")
     r=sub.add_parser("run");r.add_argument("--plan",type=Path,required=True);r.add_argument("--prompt");r.add_argument("--tokens",type=int)
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
+    r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
+    r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
+    r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
+    r.add_argument("--interactive",action="store_true",help="Keep the native model loaded for independent prompts")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
     t.add_argument("--device");t.add_argument("--out",type=Path)
@@ -682,6 +780,7 @@ def main():
         and (a.layers is None or 1<=a.layers<=256) and .72<=a.min_agreement<=1 and 0<=a.max_kl<=.40
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
+    require(not a.reuse_encoded or a.format=="rct","archive reuse requires RCT conversion")
     return main_prepare(a)
 
 if __name__=="__main__":
