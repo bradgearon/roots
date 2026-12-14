@@ -60,8 +60,19 @@ def main():
     baseline=package_root/match.group(1)
     base_manifest=(baseline/"package.rct").read_text().splitlines()
     h=base_manifest[0].split()
-    if len(h)!=7 or h[0:2]!=["RPK1","fused-direct"] or h[6]!="12" or len(base_manifest)!=13:
+    if len(h)!=7 or h[0] not in ("RPK1","RPK2") or h[1]!="fused-direct" or h[6]!="12" or len(base_manifest)<13:
         raise RuntimeError("expected previously qualified 12-matrix fused-direct package")
+    # The loading worker has already published RPK2. Retain its exact
+    # base-block integrity table when replacing only the selected matrices.
+    archive_rows=base_manifest[1:13];block_rows=base_manifest[13:]
+    if h[0]=="RPK2":
+        if not block_rows:raise RuntimeError("missing RPK2 block table")
+        block,blocks=map(int,block_rows[0].split())
+        if not 1024**2<=block<=32*1024**2 or block&(block-1) or blocks!=(int(h[2])+block-1)//block or blocks>16384 or len(block_rows)!=blocks+1:
+            raise RuntimeError("RPK2 block table geometry")
+        if any(not re.fullmatch(r"[0-9a-f]{64}",value) for value in block_rows[1:]):
+            raise RuntimeError("RPK2 block digest")
+    elif block_rows:raise RuntimeError("unexpected RPK1 trailing data")
     if h[3]!=q4_meta["q4_sha256"] or sha(baseline/"base.gguf")!=h[3]:raise RuntimeError("base model binding")
     sel=baseline/"selection.txt"
     if sha(sel)!=h[5] or sel.stat().st_size!=int(h[4]):raise RuntimeError("baseline selection binding")
@@ -76,7 +87,7 @@ def main():
         raise RuntimeError("unexpected baseline ranking")
     upgrades=ordered[12:20]
     if len(upgrades)!=8 or len(set(fixed_names+upgrades))!=20:raise RuntimeError("candidate extent")
-    for line,record in zip(fixed,base_manifest[1:]):
+    for line,record in zip(fixed,archive_rows):
         i,nbytes,digest=record.split();p=baseline/"weights"/f"{i}.rwm"
         if i!=line.split()[0] or p.stat().st_size!=int(nbytes) or sha(p)!=digest:raise RuntimeError("baseline archive binding")
     for name in upgrades:
@@ -153,11 +164,12 @@ def main():
                     shutil.copyfile(baseline/"run.cmd",stage/"run.cmd")
                     for i,p,_,_ in images:link_or_copy(p,stage/"weights"/f"{i}.rwm")
                     selection=stage/"selection.txt";manifest(selection,fixed+added)
-                    rows=[f"RPK1 fused-direct {h[2]} {h[3]} {selection.stat().st_size} {sha(selection)} {12+count}"]
+                    rows=[f"{h[0]} fused-direct {h[2]} {h[3]} {selection.stat().st_size} {sha(selection)} {12+count}"]
                     rows += [f"{i} {nbytes} {digest}" for i,_,nbytes,digest in images]
+                    rows += block_rows
                     (stage/"package.rct").write_text("\n".join(rows)+"\n",encoding="ascii")
                     (stage/"binding.json").write_text(json.dumps(pkg_binding,sort_keys=True),encoding="utf-8")
-                    (stage/"README.txt").write_text("Chat-qualified Spark hybrid expansion. Run run.cmd --speed for interactive prompts. Original Q8 not required. Q4 base payloads remain on disk.\n",encoding="utf-8")
+                    (stage/"README.txt").write_text("Chat-qualified Spark hybrid expansion. Run run.cmd --speed for interactive prompts. Original Q8 not required. Q4 base payloads remain on disk. Preserves the baseline package loading format.\n",encoding="utf-8")
                     trial=stage
                 score=suite(trial)
                 if int(score["matrices"])!=12+count:raise RuntimeError("candidate suite binding")

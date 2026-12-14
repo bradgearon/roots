@@ -124,8 +124,11 @@ static void capture_chat(const char* model,const fs::path& catalog,const fs::pat
         "Write a short C++ example that initializes a vector of integers.",
         "Explain the difference between evaporation and condensation."
     };
+    unsigned prompt_index=0;
     for(auto prompt:prompts){
         Capture p(list);
+        // Observe actual coverage; the input manifest's ops are expectations.
+        for(auto& spec:p.all)spec.ops=0;
         auto cp=llama_context_default_params();cp.n_ctx=512;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=20;cp.n_threads_batch=24;
         cp.cb_eval=Capture::cb;cp.cb_eval_user_data=&p;
         std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(m.get(),cp),llama_free);
@@ -133,7 +136,13 @@ static void capture_chat(const char* model,const fs::path& catalog,const fs::pat
         auto x=runnable::prompt_tokens(m.get(),prompt,true);
         require(x.size()<=128,"chat calibration prompt extent");
         for(unsigned j=0;j<32;++j){
-            auto st=llama_decode(ctx.get(),llama_batch_get_one(x.data(),int(x.size())));
+            // Spark drops non-output rows before the final FFN. In calibration
+            // only, request every prompt position so even short assistant
+            // answers supply real, distinct input rows at the last layer.
+            auto batch=llama_batch_get_one(x.data(),int(x.size()));
+            std::vector<int8_t> outputs(x.size(),1);
+            batch.logits=outputs.data();
+            auto st=llama_decode(ctx.get(),batch);
             llama_synchronize(ctx.get());if(p.failure)std::rethrow_exception(p.failure);
             require(st==0,"chat calibration decode");
             auto* logits=llama_get_logits_ith(ctx.get(),-1);require(logits,"chat calibration logits");
@@ -143,11 +152,15 @@ static void capture_chat(const char* model,const fs::path& catalog,const fs::pat
             x={id};
         }
         for(std::size_t i=0;i<list.size();++i){
-            require(!p.bad[i]&&p.all[i].ops==1&&p.samples[i].size()>=16,"chat calibration observed matrix coverage");
             auto& rows=p.samples[i];
+            std::cout<<"rct_chat_capture_matrix=yes prompt="<<prompt_index<<" tensor="<<list[i].name
+                <<" observed_ops="<<p.all[i].ops<<" unsupported_consumer="<<(p.bad[i]?"yes":"no")
+                <<" rows="<<rows.size()<<std::endl;
+            require(!p.bad[i]&&p.all[i].ops==1&&rows.size()>=16,"chat calibration observed matrix coverage");
             // Spread the samples over both prefill and generated positions.
             for(unsigned j=0;j<16;++j)balanced[i].push_back(std::move(rows[j*(rows.size()-1)/15]));
         }
+        ++prompt_index;
     }
     for(std::size_t i=0;i<list.size();++i){
         auto& s=list[i];require(balanced[i].size()==64,"chat calibration balanced rows");
@@ -159,7 +172,7 @@ static void capture_chat(const char* model,const fs::path& catalog,const fs::pat
     }
     save_specs(list,dir/"selected.txt");
     std::cout<<"rct_chat_capture=yes matrices="<<list.size()<<" samples_per_matrix=64 calibration_prompts=4"
-        <<" reserved_last_prompt_rows=16 actual_chat_generation=yes\n";
+        <<" reserved_last_prompt_rows=16 actual_chat_generation=yes all_prefill_outputs=yes\n";
 }
 static void suite(const fs::path& dir){
     runnable::Package p(dir,true);runnable::Generator gen(p);

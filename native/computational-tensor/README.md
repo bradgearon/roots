@@ -741,3 +741,27 @@ actually consumed, and all three answers pass. Preserve the existing
 launcher on rejection. The manual expand suite retains the previous
 compression experiment; its v1 package selection is intended for
 RPK1 baselines. No automatic retries or calibration runs here.
+
+## Corrective chat expansion with RPK2 retained
+
+Run 49154653297 passed: warm startup 3088.47 -> 1068.65 ms,
+block SHA-256 verification 10.948 GB/s, active-weight end-to-end
+2.310 GB/s; all three answer gates passed and RPK2 was published.
+Run 49154207165 passed the five baseline chat checks at 186.199 TPS,
+then stopped in the second calibration prompt before any encoding.
+The pinned Spark graph gathers requested output rows before its
+final FFN, so requesting only the last prompt output can leave
+fewer than sixteen distinct calibration rows after short answers.
+The corrective capture explicitly requests all prompt logits and
+logs the actual operation mask and row count for every candidate
+on every prompt. It does not duplicate rows or weaken validation.
+This is a source-supported explanation for the failure, to be
+confirmed by the new capture logs.
+
+The expansion worker now accepts the already-published RPK2 base
+and preserves its unchanged block hash table. It copies the qualified
+fast executable, retains the baseline archives, and publishes a
+candidate only after the existing five-answer, speed, size and
+three-answer executable gates pass. No loader requalification or
+full-model recompression. This is the one corrective rerun of the
+failed expansion; manual suite=load still supports loading experiments.
