@@ -133,6 +133,7 @@ struct StartupOptions {
     bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
     bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
     bool compact_zero_blocks=false,packed_map=false;
+    unsigned prefix_route=0; // 0=overlapped duplicate read, 1=prefix first, 2=prefix first and reuse
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -155,6 +156,8 @@ struct StartupOptions {
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
         require(!compact_zero_blocks||(route=="rootsmap"&&overlap_slots==4),"compact zero blocks require direct RootsMap mode 4");
         require(!packed_map||compact_zero_blocks,"packed map requires compact zero blocks");
+        require(prefix_route<=2&&(!prefix_route||(route=="rootsmap"&&overlap_slots==4&&window_mib>=64)),
+            "prefix route requires direct RootsMap mode 4 and window >=64 MiB");
         require(!progressive_first_hash||(overlap_slots==4&&!progressive_first_wave),
             "progressive first hash requires mode 4 and first-wave pin disabled");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
@@ -162,7 +165,7 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(!o.packed_map,"packed map incompatible with legacy load");require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(!o.prefix_route,"prefix route incompatible with legacy load");require(!o.packed_map,"packed map incompatible with legacy load");require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -227,7 +230,9 @@ class VerifiedAhead {
     std::uint64_t block_,window_,windows_;
     std::vector<std::string> hashes_;
     std::vector<unsigned char> zero_blocks_;
-    std::uint64_t synthetic_bytes_=0;
+    std::uint64_t synthetic_bytes_=0,prefix_bytes_=0,local_prefix_reused_=0;
+    bool prefix_verified_=false;
+    double prefix_copy_ms_=0;
     std::unique_ptr<Reader> reader_,second_reader_;
     struct Slot{
         Scratch storage;bool pinned=false,used=false;
@@ -248,7 +253,8 @@ class VerifiedAhead {
         const unsigned char* data=nullptr;
         std::uint64_t n=0;
         double io_ms=0,hash_ms=0,pin_ms=0,order_wait_ms=0,hash_tail_ms=0;
-        std::uint64_t synthetic_bytes=0;
+        std::uint64_t synthetic_bytes=0,local_prefix_bytes=0;
+        double prefix_copy_ms=0;
         ggml_backend_event_t event=nullptr;
         ~Window(){if(event){ggml_backend_event_synchronize(event);ggml_backend_event_free(event);}}
     };
@@ -452,11 +458,25 @@ class VerifiedAhead {
                 require(slot<slots_.size(),"startup slot binding");
                 auto* p=slots_[slot]->storage.data();
                 auto& reader=(ticket%options_.map_readers==0)?*reader_:*second_reader_;
-                if(zero_blocks_.empty())reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get());
+                // Reuse the immutable, authenticated local metadata prefix instead
+                // of fetching the same logical bytes from striped storage. The
+                // copied staging bytes still pass the normal window hash gate.
+                if(options_.prefix_route==2&&at<prefix_bytes_){
+                    require(prefix_verified_,"local prefix not authenticated");
+                    const auto n=std::min(w->n,prefix_bytes_-at);
+                    require_live_range(at,n);
+                    auto copy=Clock::now();std::memcpy(p,base_.data+std::size_t(at),std::size_t(n));
+                    w->prefix_copy_ms=ms(copy);w->local_prefix_bytes=n;
+                    if(progress)require(progress->complete(p,std::size_t(n)),"local prefix completion rejected");
+                }
+                const auto skip=w->local_prefix_bytes;
+                if(zero_blocks_.empty()){
+                    if(skip<w->n)reader.read_at(at+skip,p+std::size_t(skip),std::size_t(w->n-skip),progress?Progress::callback:nullptr,progress.get());
+                }
                 else{
                     // Preserve the virtual GGUF geometry; synthesize only
                     // manifest-bound zero blocks. All blocks still hash.
-                    for(std::uint64_t rel=0;rel<w->n;){
+                    for(std::uint64_t rel=skip;rel<w->n;){
                         const bool zero=zero_blocks_.at(std::size_t((at+rel)/block_))!=0;
                         auto end=std::min(w->n,rel+block_);
                         while(end<w->n&&(zero_blocks_.at(std::size_t((at+end)/block_))!=0)==zero)end=std::min(w->n,end+block_);
@@ -467,7 +487,7 @@ class VerifiedAhead {
                     }
                     // Submit the live runs together rather than serializing
                     // each gap and losing the three-disk window geometry.
-                    reader.read_at(at,p,std::size_t(w->n),progress?Progress::callback:nullptr,progress.get(),
+                    if(skip<w->n)reader.read_at(at+skip,p+std::size_t(skip),std::size_t(w->n-skip),progress?Progress::callback:nullptr,progress.get(),
                         zero_blocks_.data(),block_,zero_blocks_.size());
                 }
                 w->data=p;
@@ -570,7 +590,7 @@ class VerifiedAhead {
             if(!verified_[std::size_t(it->first)]){verified_[std::size_t(it->first)]=1;verified_bytes_+=w.n;}
             else repeat_bytes_+=w.n;
             if(p.ahead)read_ahead_bytes_+=w.n;
-            ++loaded_windows_;loaded_bytes_+=w.n;synthetic_bytes_+=w.synthetic_bytes;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;hash_tail_ms_+=w.hash_tail_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
+            ++loaded_windows_;loaded_bytes_+=w.n;synthetic_bytes_+=w.synthetic_bytes;local_prefix_reused_+=w.local_prefix_bytes;prefix_copy_ms_+=w.prefix_copy_ms;read_ms_+=w.io_ms;hash_ms_+=w.hash_ms;hash_tail_ms_+=w.hash_tail_ms;lazy_pin_ms_+=w.pin_ms;order_wait_ms_+=w.order_wait_ms;
         }
         return *p.ready;
     }
@@ -710,16 +730,21 @@ public:
             if(options_.overlap_slots==4)hash_pool_=std::make_unique<HashPool>(options_.verify_workers,capacity_*std::size_t(window_/block_));
             slot_setup_ms_=ms(t);
         }
-        // Start the first read-ahead wave before parsing metadata. The
-        // immutable local prefix must still pass before any GGUF parsing.
-        // The global schedule subsequently discards only unused windows.
-        if(options_.overlap_slots){
+        // The same 64 MiB local metadata integrity gate is mandatory in
+        // every mode. Compare ordering alone with reuse of its payload.
+        prefix_bytes_=std::min<std::uint64_t>(base.bytes,((64ull*1024*1024+block_-1)/block_)*block_);
+        auto verify_prefix=[&]{
+            auto t=Clock::now();check_hashes(base_.data,0,prefix_bytes_);prefix_ms_=ms(t);
+            prefix_verified_=true;
+        };
+        auto early_wave=[&]{
             const auto early=options_.overlap_slots==2?1:capacity_;
             for(std::uint64_t k=0;k<std::min<std::uint64_t>(windows_,early);++k)plan_.push_back(k);
             fill();early_windows_=pending_.size();
-        }
-        const auto prefix=std::min<std::uint64_t>(base.bytes,((64ull*1024*1024+block_-1)/block_)*block_);
-        auto t=Clock::now();check_hashes(base_.data,0,prefix);prefix_ms_=ms(t);
+        };
+        if(options_.prefix_route)verify_prefix();
+        if(options_.overlap_slots)early_wave();
+        if(!options_.prefix_route)verify_prefix();
         if(!options_.overlap_slots){plan_.push_back(0);fill();early_windows_=pending_.size();}
     }
     VerifiedAhead(const VerifiedAhead&)=delete;VerifiedAhead& operator=(const VerifiedAhead&)=delete;
@@ -790,8 +815,8 @@ public:
             while(reap(true)){}
         }
         require(verified_bytes_==base_.bytes&&loaded_bytes_==verified_bytes_+repeat_bytes_,"startup whole-base verification coverage");
-        if(reader_)require(reader_->read_bytes()+(second_reader_?second_reader_->read_bytes():0)+synthetic_bytes_==loaded_bytes_,
-            "startup read plus synthetic coverage");
+        if(reader_)require(reader_->read_bytes()+(second_reader_?second_reader_->read_bytes():0)+synthetic_bytes_+local_prefix_reused_==loaded_bytes_,
+            "startup read plus synthetic plus local prefix coverage");
         std::cerr<<"rct_startup_pipeline=yes source="<<(reader_?"rootsmap":"mapped")
             <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<verified_bytes_
             <<" loaded_windows="<<loaded_windows_<<" read_ahead_bytes="<<read_ahead_bytes_
@@ -806,7 +831,9 @@ public:
             <<" wait_ms="<<wait_ms_<<" event_wait_ms="<<event_wait_ms_
             <<" overlap_slots="<<options_.overlap_slots<<" slot_setup_ms="<<slot_setup_ms_
             <<" initial_pin_ms="<<initial_pin_ms_<<" lazy_pin_ms_sum="<<lazy_pin_ms_
-            <<" metadata_verify_ms="<<prefix_ms_<<" early_windows="<<early_windows_
+            <<" metadata_verify_ms="<<prefix_ms_<<" prefix_route="<<options_.prefix_route
+            <<" local_prefix_reused_bytes="<<local_prefix_reused_<<" prefix_copy_ms="<<prefix_copy_ms_
+            <<" staging_prefix_rehashed=yes early_windows="<<early_windows_
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
             <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" map_readers="<<options_.map_readers
             <<" ordered_read_scope="<<(options_.map_readers==1?"global":"per_reader")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
@@ -1207,6 +1234,7 @@ static Options options(int argc,char** argv){
         else if(a=="--progressive-first-hash")o.startup.progressive_first_hash=number(val(),0,1)!=0;
         else if(a=="--compact-zero-blocks")o.startup.compact_zero_blocks=number(val(),0,1)!=0;
         else if(a=="--packed-map")o.startup.packed_map=number(val(),0,1)!=0;
+        else if(a=="--prefix-route")o.startup.prefix_route=number(val(),0,2);
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -1266,6 +1294,7 @@ static void help(){
         <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
         <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
         <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only) --packed-map 0|1\n"
+        <<"         --prefix-route 0|1|2 (overlap|prefix-first|prefix-first with local payload reuse; mode 4, window >=64 MiB)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
         <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n"
         <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP\n";
@@ -1523,7 +1552,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-rax-selective-v20\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-prefix-reuse-v22\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
