@@ -133,7 +133,7 @@ class RaxDecoder:
                       "ram_ready_bytes", "ready_group_entries", "ready_group_lookups",
                       "ready_group_hits", "ready_retired_experts", "ready_prefetch_bytes",
                       "prepared_projection_plans", "prompt_memo_bytes", "prompt_memo_cap_bytes",
-                      "prompt_memo_hits", "prompt_memo_reused_tokens", "ram_logical_bytes",
+                      "prompt_memo_hits", "prompt_memo_reused_tokens", "prompt_memo_entries", "prompt_memo_evictions", "ram_logical_bytes",
                       "rcp_compressed_experts", "pool_segments", "pool_resizes", "pool_retired_slots", "pool_preserved_slots",
                       "operation_memo_bytes", "operation_memo_slots_per_tensor", "operation_memo_lookups", "operation_memo_hits", "memo_slots"):
                 if k in record:
@@ -250,7 +250,8 @@ class RaxDecoder:
                 if (any(v < 0 for v in memo.values()) or
                     memo["prefill_tokens_reused"] + memo["prefill_tokens_executed"] != evaluated or
                     memo["prefill_tokens_executed"] < 1 or
-                    memo["prompt_memo_bytes"] > 256 * 1024 * 1024 or
+                    ("prompt_memo_cap_bytes" in self.status_data and
+                     memo["prompt_memo_bytes"] > self.status_data["prompt_memo_cap_bytes"]) or
                     data.get("prompt_memo_enabled") not in ("yes", "no")):
                     raise ValueError("invalid prompt memo accounting")
                 cache.update(memo)

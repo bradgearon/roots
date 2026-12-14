@@ -8,8 +8,9 @@ namespace roots::rax2::operation_memo {
 #define ROOTS_MEMO_HD
 #endif
 inline constexpr std::uint32_t valid_word=0x4d454d31u;
-inline constexpr unsigned max_records=512;
-// A record is [valid word][exact input bits][ordered IDs][output bits].
+inline constexpr unsigned max_records=UINT32_MAX; // representable device index, not a cache policy
+inline constexpr unsigned max_ways=4;
+// A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
 ROOTS_MEMO_HD inline std::uint32_t mix(std::uint32_t value,unsigned index){
     value^=(index+1u)*0x9e3779b9u;
@@ -20,6 +21,29 @@ ROOTS_MEMO_HD inline std::uint32_t key_word(const std::uint32_t* x,unsigned nx,
         const std::uint32_t* ids,unsigned i){return i<nx?x[i]:ids[i-nx];}
 ROOTS_MEMO_HD inline bool equal_word(const std::uint32_t* record,const std::uint32_t* x,
         unsigned nx,const std::uint32_t* ids,unsigned i){return record[1+i]==key_word(x,nx,ids,i);}
+// Four-way buckets, including a partial final bucket for arbitrary budgets.
+struct Bucket{unsigned first,width;};
+ROOTS_MEMO_HD inline Bucket bucket(std::uint32_t hash,unsigned count){
+    if(!count)return {0,0};
+    const unsigned sets=1+(count-1)/max_ways;
+    const unsigned first=(hash%sets)*max_ways;
+    return {first,count-first<max_ways?count-first:max_ways};
+}
+// A small independent fingerprint avoids full mapped-RAM comparisons
+// on ordinary misses. It is NOT sufficient for a hit.
+ROOTS_MEMO_HD inline std::uint32_t fingerprint(const std::uint32_t* x,unsigned nx,
+        const std::uint32_t* ids,unsigned ni){
+    std::uint32_t h=0;
+    for(unsigned i=0;i<8&&i<nx;++i){
+        const unsigned j=nx<8?i:i*(nx/8);
+        h^=mix(x[j],j);
+    }
+    for(unsigned i=0;i<8&&i<ni;++i)h^=mix(ids[i],nx+i);
+    return h?h:valid_word;
+}
+ROOTS_MEMO_HD inline unsigned victim(std::uint32_t hash,Bucket b){
+    return b.first+mix(hash,0x85ebca6bu)%b.width;
+}
 inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std::size_t output_words){
     // Canonical plans are much smaller. Bound the calculation even
     // for an untrusted standalone caller; zero means invalid.

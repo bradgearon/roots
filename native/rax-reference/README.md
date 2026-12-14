@@ -1297,7 +1297,7 @@ zero-VRAM epoch and restored a 1,025-slot pool. Repeated generation
 was coherent with 99.01% GPU slot hits and zero submitted weight
 copies during the request; this excludes earlier idle refill copies.
 
-Set ROOTS_RAX_PROMPT_MEMO_MIB=64 (0 or unset disables, maximum 256)
+Set ROOTS_RAX_PROMPT_MEMO_MIB=64 (0 or unset disables)
 before starting the retained model API. The optional process-local
 single checkpoint stores exact prompt-prefix token IDs and the full
 native sequence state in RAM, including both base and sliding-window
@@ -1388,7 +1388,7 @@ new CUDA materialization functions.
 
 ### RAX 4.9 — exact activation-result memo
 
-Set ROOTS_RAX_OPERATION_MEMO_MIB=256 (unset/0 disables, max 512).
+Set ROOTS_RAX_OPERATION_MEMO_MIB=256 (unset/0 disables).
 Requires +ready, +elastic or +compact. Allocate one bounded mapped
 pinned-RAM record area under the same retained Fabric owner, split
 by immutable model tensor. Each record contains exact FP32 activation
@@ -1469,10 +1469,9 @@ guarantee or an additional host-thread pool. The existing fixed
 
 ### RAX multi-prompt checkpoint memo
 
-The retained API now uses a byte-bounded LRU of up to 64 exact prefix
+The retained API now uses a byte-bounded LRU of exact prefix
 snapshots instead of replacing the only previous checkpoint. Set
-ROOTS_RAX_PROMPT_MEMO_MIB=256 for a multi-question experiment (the
-existing maximum). Actual state sizes determine how many entries fit.
+ROOTS_RAX_PROMPT_MEMO_MIB=256 for a multi-question experiment. Actual state sizes determine how many entries fit.
 Longest exact token prefix wins, always leaving a live token to
 regenerate logits. No cached answers, approximate matches, disk
 persistence or generated continuation states. Capture/restore uses the
@@ -1515,3 +1514,26 @@ async_demotion_batches and compute_demotion_event_waits, which count
 event dependencies, not measured hardware overlap. Plain workers
 and elastic paths remain matched controls. No change to owner VRAM
 floor or pool admission rules.
+
+
+### Memo capacity and associative reuse
+
+The 512-record ceiling and fixed 512/256 MiB operation/prompt limits
+are removed, including the HTTP completion validation ceiling and
+64-entry checkpoint cap. Owners specify actual RAM budgets in MiB
+using ROOTS_RAX_OPERATION_MEMO_MIB and ROOTS_RAX_PROMPT_MEMO_MIB.
+Zero/unset disables. Numeric overflow, addressable extent and allocator
+limits still apply. Do not allocate more pinned RAM than the machine
+can spare: expert backing alone consumes roughly 8 GiB for the 30
+selected Gemma gate/up tensors. No automatic unbounded allocation.
+
+Operation records now use four-way buckets, with empty ways preferred
+and a deterministic victim on overflow, plus a nonzero sampled
+fingerprint to avoid most full mapped-RAM key comparisons on a miss.
+Every hit still compares the complete exact activation and ordered
+expert IDs. Model-local weights are immutable, no approximate output
+reuse or disk persistence. Check the per-request hit rate and
+end-to-end performance; genuinely novel activations will miss.
+Example: 4096 MiB operation and 1024 MiB prompt budgets if sufficient
+physical RAM is available. Existing 256 MiB configuration remains
+valid but will not retain a full 15-question decode cycle.

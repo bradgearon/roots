@@ -89,6 +89,14 @@ int main()try{
     std::swap(route[0],route[1]);run(false);run(true); // same set, ordered IDs changed
     x[0]+=0.125f;run(false);run(true); // different activation, same one-slot hash
     route={1,1};run(false);run(true); // duplicate IDs materialize once
+    // All four keys map to a single four-way bucket; they must survive
+    // an interleaved sequence rather than overwrite each other.
+    Pinned associative(4*record_bytes);
+    view={associative.alias,4*record_bytes,4};
+    route={0,3};
+    for(unsigned i=0;i<4;++i){x[0]=float(i+1)*0.125f;run(false);}
+    for(unsigned i=0;i<4;++i){x[0]=float(i+1)*0.125f;run(true);}
+    view={records.alias,record_bytes,1};
     // A valid hit cannot be stored for corrupt compact bytes.
     ck(cudaDeviceSynchronize());records.host[0]=0;
     packed.host[0]=2;route={0,3};ids.set(route.data());input.set(x.data());
@@ -97,6 +105,6 @@ int main()try{
         materialized.p,materialized.bytes(),staging.p,staging.bytes(),error.p,nullptr));
     ck(cudaDeviceSynchronize());need(error.get()[0]!=0&&records.host[0]==0,"GPU malformed source not memoized");
     std::cout<<"rax_ready_extensions_gpu=exact compact_expansion=yes ordered_id_collision_rejected=yes"
-        <<" activation_collision_rejected=yes duplicate_ids=yes memo_hits=4 invalid_source_rejected=yes\n";
+        <<" activation_collision_rejected=yes duplicate_ids=yes memo_hits=8 four_way_interleave=yes invalid_source_rejected=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
