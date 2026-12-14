@@ -126,15 +126,21 @@ int main(int argc,char** argv){
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         uint64_t total=0;for(auto& o:objects)total+=o.bytes;
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
-        striped::file file(model,false);gguf_cuda_range_loader loader(ctx);std::vector<t::cuda_binding> bindings;
+        std::vector<gguf_cuda_range_loader::range_request> weights;
+        std::vector<t::cuda_binding> bindings;
         for(size_t i=0;i<objects.size();++i){
             auto& o=objects[i];o.allocation=mem.allocate("gpu",o.bytes);
-            if(o.source)loader.load(mem,o.allocation,o.bytes,file,o.offset,size);
+            if(o.source)weights.push_back({o.allocation,o.offset,o.bytes});
             else if(!o.writable)mem.upload(o.allocation,o.initial.data(),o.bytes);
             // Initializing mutable buffers also avoids speculative loads of uninitialized KV.
             else {std::vector<unsigned char> zero(host_size(o.bytes));mem.upload(o.allocation,zero.data(),o.bytes);}
             bindings.push_back({i+1,o.allocation,o.bytes,o.writable});
         }
+        const auto loader=gguf_cuda_range_loader::load_batch(ctx,mem,model,weights,
+            gguf_cuda_range_loader::configured_workers(),gguf_cuda_range_loader::configured_map(model));
+        std::cerr<<"qwen_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes
+            <<" bytes="<<loader.uploaded<<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
+            <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
