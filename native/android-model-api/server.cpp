@@ -1,8 +1,8 @@
 // Standalone native authenticated loopback service, not an Android daemon.
-#include "packed-model.h"
+#include "packed-executor.h"
 #include "gguf-session.h"
 #ifdef ROOTS_MOBILE_ONNX
-#include "onnx-session.h"
+#include "onnx-json.h"
 #endif
 #include "httplib.h"
 #include <nlohmann/json.hpp>
@@ -19,7 +19,7 @@ static unsigned number(const char* s,unsigned low,unsigned high){
     require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
 }
 int main(int argc,char** argv)try{
-    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rct|rwm|rct-project|rax-q4k PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider cpu|xnnpack] [--ctx N] [--threads N] [--port N] [--packed-budget-mib N] [--verify-base 0|1]");
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rct|rwm|rct-project|rax-q4k PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider auto|cpu|xnnpack] [--ctx N] [--threads N] [--port N] [--packed-budget-mib N] [--verify-base 0|1]");
     const std::string format=argv[1],path=argv[2];
     unsigned port=18083,threads=4,ctx=512,id=2048;bool gpu=false;std::string provider="cpu";
     unsigned rows=0,cols=0;uint64_t offset=0,budget=512ull*1024*1024;bool verify_base=false;
@@ -43,13 +43,14 @@ int main(int argc,char** argv)try{
     const std::string key=secret;
     struct BackendGuard {bool active=false;~BackendGuard(){if(active)llama_backend_free();}} guard;
     std::unique_ptr<GgufSession> gguf;std::unique_ptr<PackedMatrix> rct;std::unique_ptr<Q4K> rax;
+    std::unique_ptr<RowWorkers> packed_workers;PackedWorkspace packed_scratch;
 #ifdef ROOTS_MOBILE_ONNX
     std::unique_ptr<OnnxSession> onnx;
 #endif
     std::string route;
     if(format=="gguf"){llama_backend_init();guard.active=true;gguf=std::make_unique<GgufSession>(path,gpu,ctx,threads,threads);route=gguf->device();}
-    else if(format=="rwm"){require(!gpu,"RCT GPU route unavailable");rct=std::make_unique<PackedMatrix>(path);route="rct-packed-cpu-reference";}
-    else if(format=="rct-project"){require(!gpu&&id<2048,"RCT package projection requires --id and CPU");rct=std::make_unique<PackedMatrix>(path,id);route="rct-packed-cpu-reference";}
+    else if(format=="rwm"){require(!gpu,"RCT GPU route unavailable");rct=std::make_unique<PackedMatrix>(path);route="rct-packed-cpu-parallel";packed_workers=std::make_unique<RowWorkers>(std::min(threads,16u));}
+    else if(format=="rct-project"){require(!gpu&&id<2048,"RCT package projection requires --id and CPU");rct=std::make_unique<PackedMatrix>(path,id);route="rct-packed-cpu-parallel";packed_workers=std::make_unique<RowWorkers>(std::min(threads,16u));}
     else if(format=="rax-q4k"){require(!gpu&&rows&&cols,"RAX Q4_K reference requires explicit geometry");rax=std::make_unique<Q4K>(path,offset,rows,cols);route="rax-q4k-packed-cpu-reference";}
     else if(format=="rct"){
         require(!gpu,"RCT Vulkan route unavailable; choose the packed CPU reference");
@@ -59,7 +60,7 @@ int main(int argc,char** argv)try{
     else if(format=="onnx"){
 #ifdef ROOTS_MOBILE_ONNX
         require(!gpu,"choose an explicit ONNX provider, not --gpu");
-        onnx=std::make_unique<OnnxSession>(path,threads,provider);route="ort-requested-"+provider;
+        onnx=std::make_unique<OnnxSession>(path,threads,provider);route="ort-"+onnx->selected_provider();
 #else
         throw std::runtime_error("ONNX Runtime not linked; supply ROOTS_MOBILE_ORT_ROOT");
 #endif
@@ -87,7 +88,7 @@ int main(int argc,char** argv)try{
             send(res,{{"content",r.content},{"tokens_predicted",r.generated},{"tokens_evaluated",r.prompt_tokens},{"stop",r.stopped},{"packed_dispatches",r.packed_dispatches},{"packed_calls",r.packed_calls},
                 {"timings",{{"prompt_n",r.prompt_tokens},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},{"predicted_ms",r.decode_ms},
                 {"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
-        }catch(const std::exception&){send(res,{{"error","completion rejected or native inference failed"}},400);}
+        }catch(const std::exception& e){std::cerr<<"roots_mobile_completion_failed="<<std::string(e.what()).substr(0,300)<<"\n";send(res,{{"error","completion rejected or native inference failed"}},400);}
     });
     server.Post("/tensor",[&](const auto& req,auto& res){
         if(!authorized(req,res))return;
@@ -97,8 +98,10 @@ int main(int argc,char** argv)try{
             auto start=std::chrono::steady_clock::now();
             json outputs=json::array();
             if(rct){
-                auto x=p.at("data").get<std::vector<float>>();auto y=rct->project(x);
-                require(y.size()<=262144,"HTTP output limit");
+                auto x=p.at("data").get<std::vector<float>>();
+                require(rct->rows()<=262144,"HTTP output limit");
+                std::vector<float> y(rct->rows());
+                packed_project(rct->program(),x,y,packed_scratch,*packed_workers);
                 outputs.push_back({{"name","output"},{"shape",{rct->rows()}},{"data",y}});
             }else if(rax){
                 const auto& data=p.at("data");require(data.is_array()&&data.size()==rax->cols(),"RAX activation extent");
@@ -108,17 +111,18 @@ int main(int argc,char** argv)try{
             }
 #ifdef ROOTS_MOBILE_ONNX
             else if(onnx){
-                std::vector<FloatTensor> inputs;
+                std::vector<Tensor> inputs;size_t count=0;
                 for(const auto& t:p.at("inputs")){
                     require(inputs.size()<32,"input count");
-                    inputs.push_back({t.at("name").get<std::string>(),t.at("shape").get<std::vector<int64_t>>(),t.at("data").get<std::vector<float>>()});
+                    auto v=read_tensor(t);auto n=elements(v.shape);
+                    require(n<=262144-count,"HTTP total input extent");count+=n;inputs.push_back(std::move(v));
                 }
-                size_t n=0;for(auto& t:onnx->run(inputs)){require(t.data.size()<=262144-n,"HTTP output limit");n+=t.data.size();outputs.push_back({{"name",t.name},{"shape",t.shape},{"data",t.data}});}
+                size_t n=0;for(auto& t:onnx->run(inputs)){auto count=elements(t.shape);require(count<=262144-n,"HTTP output limit");n+=count;outputs.push_back(write_tensor(t));}
             }
 #endif
             else{send(res,{{"error","selected backend does not expose tensor execution"}},400);return;}
             send(res,{{"outputs",outputs},{"execute_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()},{"backend",route}});
-        }catch(const std::exception&){send(res,{{"error","tensor request rejected or execution failed"}},400);}
+        }catch(const std::exception& e){std::cerr<<"roots_mobile_tensor_failed="<<std::string(e.what()).substr(0,300)<<"\n";send(res,{{"error","tensor request rejected or execution failed"}},400);}
     });
     if(!server.bind_to_port("127.0.0.1",int(port)))throw std::runtime_error("loopback port bind failed");
     std::cout<<"roots_mobile_api_ready=yes port="<<port<<" format="<<format<<" backend="<<route<<" rct_full_generation="<<(format=="rct"?"yes":"no")<<" packed_resident_bytes="<<(gguf?gguf->resident_packed_bytes():0)
