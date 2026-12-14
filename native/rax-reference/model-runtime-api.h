@@ -284,7 +284,10 @@ public:
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive);
 #ifdef _WIN32
-        if(const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");dir&&*dir){
+        const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+        const char* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const bool explicit_owner=explicit_archive&&*explicit_archive;
+        if((dir&&*dir)||explicit_owner){
             try{
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
                 ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
@@ -306,11 +309,18 @@ public:
 #endif
                 const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),numerical_build);
                 const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
-                persistent_=std::make_unique<roots::rax2::persist::Store>(std::filesystem::path(dir)/id,records,
-                    records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0);
+                persistent_=std::make_unique<roots::rax2::persist::Store>(
+                    dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{},records,
+                    records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
+                    ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
+                    explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
                 if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
-            }catch(const std::exception&){persistent_.reset();std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";}
+            }catch(const std::exception&){
+                persistent_.reset();
+                if(explicit_owner)throw; // never silently discard a selected package
+                std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";
+            }
         }
 #endif
         build_reference();
@@ -622,6 +632,15 @@ public:
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
             <<" persistent_operation_records_saved="<<(persistent_?persistent_->op_saved():0)
+            <<" persistent_archive_bytes="<<(persistent_?persistent_->archive_bytes():0)
+            <<" persistent_archive_bound="<<(persistent_?persistent_->archive_bound():0)
+            <<" persistent_package="<<(persistent_&&persistent_->packaged()?"yes":"no")
+            <<" persistent_package_source_offset="<<(persistent_?persistent_->source_offset():0)
+            <<" persistent_archive_flushes="<<(persistent_?persistent_->flushes():0)
+            <<" persistent_operation_records_flushed="<<(persistent_?persistent_->op_flushed():0)
+            <<" persistent_kv_flushed="<<(persistent_?persistent_->kv_flushed():0)
+            <<" persistent_profile_flushed="<<(persistent_?persistent_->profile_flushed():0)
+            <<" persistent_kv_index_entries="<<(persistent_?persistent_->kv_index_entries():0)
             <<" persistent_operation_records_dirty="<<executor.dirty_records()
             <<" persistent_kv_restored="<<(persistent_?persistent_->kv_restored():0)
             <<" persistent_kv_saved="<<(persistent_?persistent_->kv_saved():0)
