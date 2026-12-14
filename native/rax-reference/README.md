@@ -1,0 +1,103 @@
+# RAX 2 — reference-native execution prototype
+
+Isolated extension of the compressed tensor branch. Existing RCT/RAX/RCP,
+the qualified Spark package, loader, GGUF and worker are unchanged. This
+prototype is not a drop-in replacement for llama.cpp or a full decoder.
+
+## Build and run
+
+Windows (Visual Studio 2022, CUDA installed for the optional GPU test):
+
+    cmake -S native/rax-reference -B build/rax-reference -G "Visual Studio 17 2022" -A x64 -DROOTS_RAX_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+    cmake --build build/rax-reference --config Release --parallel 4
+    ctest --test-dir build/rax-reference -C Release -V
+    python native/rax-reference/gguf-sample.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --exe build/rax-reference/Release/rax-reference-check.exe
+
+CPU only: omit the CUDA flags (or explicitly set ROOTS_RAX_CUDA=OFF).
+Linux: omit the Visual Studio generator and -A x64; set CMAKE_BUILD_TYPE=Release.
+
+## What is implemented
+
+* RNR2 exact fixed-width local dictionaries for 8/16/32/64-bit words:
+  only observed values, canonical IDs, arbitrary bit widths, constant
+  zero-bit stream, raw fallback after accounting for dictionary bytes.
+  Preserves float payloads, including NaNs and signed zero. Explicit
+  finite FP32 mantissa/exponent extraction. No decimal conversion.
+* Sparse method bank: intern exact signed 64-bit constants, compile checked
+  add/sub/mul/shift once, execute cached method to return another ID
+  without numerical arithmetic. Commutative keys are canonical. Compiled
+  instructions can use a dense method handle for a single result-table read.
+  Unprepared methods and overflow fail; no unbounded automatic cache growth.
+* Exact vectors: four or eight signed int8 values per reference; choose
+  packed versus literal representation. Reuse dot products across output
+  rows for the same activation group. CPU chooses LUT where small and
+  amortizable; CUDA LUT generation uses DP4A with parallel row reduction.
+  New input = new LUT. No dense weight array needed by reference path.
+* RNR2 checked little-endian word-bank archive: bounds, widths, valid IDs,
+  distinct dictionary values, tail padding and FNV checksum. Header plus
+  checksum adds 36 bytes. FNV is not cryptographic authentication.
+  Matrix geometry is held by the caller, not in this word-bank archive.
+* Real GGUF Q4_K execution: keep nibble IDs and packed scales/minima;
+  build shared activation*ID results, reduce each 32-weight group, apply
+  exact half-scale and affine correction. Compare to scalar evaluation
+  on the same raw bytes with signed int8 activations. Preserves existing
+  quantized representation, not original unquantized weights.
+  Q4_K kernel here is CPU only, not a GGML backend. Actual scale/minimum
+  fields and packed patterns also pass exact RNR2 archive round-trip tests.
+* Local survey: at most two 256 KiB samples per supported GGUF type; counts
+  and entropy for actual numbers, exponents, mantissas, scale fields and
+  packed patterns. RNR2 estimates are field-local; exponent/mantissa
+  figures are not combined model compression claims. Q4_K fixture
+  limited to 256 rows x 4096 columns. No weight/activation payload uploaded.
+
+## Qualification
+
+One CTest suite builds and runs both CPU and GPU checks. Includes all
+16-bit patterns, exact 32-bit special values, 64-bit extremes, constant
+dictionaries, non-power-of-two widths, raw fallback, archive corruption
+and invalid IDs, method cache hits/misses, checked arithmetic boundaries,
+odd vector tails, negative inputs, different input versions, and CPU/GPU
+integer parity. The GPU timed comparison uses the same packed original
+int8 values and a native DP4A dense kernel (not an optimized vendor GEMM).
+Includes LUT construction and row reduction; excludes compilation,
+allocations and transfers. CPU baseline is scalar integer dot.
+Both report results, not a forced speed win.
+
+Q4_K includes a known scale/minimum layout fixture and scalar comparison.
+Survey real models locally after CTest. No decoder logits, token rate,
+full-model compression or quality claim is made. A lookup table is not
+a substitute for arbitrary LLM behavior: novel activation values still
+need arithmetic and reference patterns must encode the original model
+(or pass a quality gate for lossy changes).
+
+## Next integration boundary
+
+Lower reference descriptors into existing RCT/RAC1 matrix plans only after
+a measured win. Preserve the qualified hybrid and original GGUF.
+Add shape-bound archive descriptors, versioned activation/cache identities,
+GPU Q4_K backend and comparison with stock CUDA kernels. Then test actual
+Spark/Gemma model coverage, logits and answers, and use existing RootsMap/
+RCP1 transport for authenticated reference pages. Variable-length entropy
+coding, learned predictors, tensor cores, cross-matrix reuse, KV compression,
+remote execution and model-level scheduling are not implemented by this
+standalone milestone.
+
+## RAX 2.1 — format-specific planning and warp execution
+
+The first qualification measured 5.27x scalar CPU speedup for eight-value references, but the original CUDA LUT route was slower than dense DP4A. Real Gemma Q4_K patterns were nearly all unique. Therefore storage and execution are separate choices. `weight-plan.py` tests exact whole-value dictionaries, base/delta, split sign/exponent/mantissa fields, and quant-block field layouts for 18 GGML types. RSP1 serializes the smallest candidate, includes field metadata and SHA-256 checksum, and verifies complete sampled byte equality. Literal fallback is always available; the SHA-256 checksum is not authentication. zlib is reported as an archive-only comparison, never selected as an executable layout. Samples are bounded, not whole-model estimates. RSP1 is a Python reference format; the CUDA kernels do not yet read RSP1 fields directly.
+
+CUDA tests compare warp-per-row native DP4A to transposed lookup tables and fused shared-bank DP4A, with packed or byte-addressable IDs, for 4/8-value vectors. Timing includes per-activation LUT creation, excludes load/compilation, and accounts for resident weight bytes and scratch separately. Byte IDs are an intentional speed/space trade-off. Exact integer parity is required for every route, including odd tails and changing activations. No benchmark forces a speed win.
+
+New Q8_0, Q4_K and Q6_K kernels consume the original GGUF packed bytes with signed int8 inputs, without dense weight expansion. Q4_K/Q6_K factor input sums into a shared preparation kernel. Synthetic and actual-model samples compare FP32 GPU outputs against independent scalar double accumulation with a cancellation-aware tolerance. The new kernels are not yet GGML backend replacements or measured token throughput. Q2_K/Q3_K/Q5_K and other listed types have tested byte-preserving storage planning and proposed native routes, not new GPU kernels. Unknown types are reported, not guessed.
+
+    python native/rax-reference/weight-plan.py "R:\models\llm\google_gemma-4-26B-A4B-it-Q4_K_M.gguf" --gpu-exe build/rax-reference/Release/rax-optimized-gpu.exe
+
+Run this once after the same configure/build/CTest commands above. The worker runs it on each available local model without modifying or uploading weights.
+
+## RAX 2.2 — per-format packed execution tuning
+
+The RTX 5080 qualification measured 8.139 us for fused eight-value packed references versus 9.173 us for native DP4A on a synthetic dictionary-compatible matrix. Actual Gemma 4 sampled Q4_K codes were almost all unique; exact storage savings were small. Prioritize its dominant actual formats instead of forcing vector dictionaries. RAX now implements the eight packed CUDA families Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K. The five quantized formats found in the recorded Gemma inventory are all covered (99.7294% of known tensor bytes); FP32 is left to native floating point.
+
+Each format is tested in three routes: group-serial with shared input sums (control), fused group execution with sums in registers, and a cooperative warp using four or eight lanes per integer dot group. All consume the same original packed bytes; no dense reconstruction, lossy conversion, or additional resident weight storage. Compare against double scalar audits for three changing signed int8 activations; known code layout fixtures also check legacy and K formats. Each route reports the median/min/max of three 40-iteration GPU-event timing windows, complete per-activation prep cost, scratch bytes and parity. Report a faster candidate only if the median is at least 3% below control. Selection is diagnostic, not a saved runtime profile; baseline is our packed route, not llama.cpp. It does not measure model logits, real activation quantization error, tokens/sec or cold loading.
+
+The survey now samples up to 1024 rows x 4096 columns per type and rank category, including the first expert of rank-three/four tensors, in addition to bounded storage samples. Override with --gpu-rows 256 for comparison with the earlier microbench, or --gpu-rows 4096 for larger working sets. Every sample is temporary and local. Q2_K and Q3_K retain tested lossless storage planning but have no new CUDA kernels yet. No change to the working model runtime or installed package.

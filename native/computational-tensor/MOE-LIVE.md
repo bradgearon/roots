@@ -186,3 +186,42 @@ all controls. If a control diverges, fail with its name instead of
 continuing to misattribute the issue. The separate RIX1 diagnostic
 still uses original FP32 activation. No relaxed held-out quality
 gate, compressed-output publication, or speed claim before passing.
+
+## RAX 2.2 bridge into exact CPU-order Q8
+
+The preceding native exact-order run passed 176/176 calibration slots,
+all four decoder controls, and 44 held-out decode tokens at 100% top1
+and zero NLL delta. It was performance-neutral (15.85 stock versus
+15.77 selective tokens/s). Preserve that baseline and quality gate.
+
+Import the isolated native/rax-reference directory from RAX branch
+commit 8a1ad9c2c2e1e81c723432c04e02d32bcb0a8910 (RAX 2.2). This is
+a scoped source snapshot, not a merge of the diverged model loaders or
+other workflows. The standalone branch's latest CI stopped on the
+runner's PowerShell execution policy before testing; do not infer a
+hardware pass from that job. This branch uses its existing CMD worker.
+
+Use RAX2 Words/RNR2 for exact half-scale and four-signed-code fields
+of a native Q8_0 expert. Validate archive round-trip and every source
+word. GPU consumes dictionary IDs directly, including zero-bit
+constant dictionaries, with the already-qualified CPU-order
+arithmetic. Raw fallback avoids expansion if dictionary overhead is
+larger. Synthetic odd-row fixtures test constant and non-power-of-two
+banks against the pinned CPU dot and literal GPU kernels. The actual
+first selected down expert gets a separate bounded 8 MiB reference
+candidate, in addition to the native cache and RIX1 diagnostic budget.
+Sample changing live activations and require bit-identical stock
+output. Time alternating literal/reference projections including
+CPU activation quantization, transfer and retirement, excluding
+preparation. Publish the candidate into the frozen native cache only
+if it saves or preserves resident allocation, uses a dictionary and
+its median improves by at least 3%. Otherwise keep the qualified
+native route. Report archive and resident bytes separately, setup
+traffic, and any reference calls during the no-audit held-out run.
+
+This bridge uses the real RAX2 bank compiler and exact read format,
+not the entire RAX 2.2 quantized microbenchmark kernel library.
+Other Q4/K/IQ families still use their qualified native routes:
+their stock activation formats and accumulation order need individual
+decoder qualification. RIX1 approximate output remains diagnostic.
+No model files altered, mesh transport or full-model speed claim.

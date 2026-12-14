@@ -11,12 +11,15 @@ class session {
     std::unique_ptr<impl> p_;
 public:
     static std::uint64_t required(unsigned rows,unsigned cols);
-    session(unsigned rows,unsigned cols,const unsigned char* source,std::size_t bytes,std::uint64_t budget);
+    session(unsigned rows,unsigned cols,const unsigned char* source,std::size_t bytes,std::uint64_t budget,bool reference_fields=false);
     ~session();
     session(const session&)=delete;session& operator=(const session&)=delete;
     void compute(const unsigned char* activation,std::size_t bytes,float* output);
     std::uint64_t reserved_bytes()const;
     std::uint64_t weight_upload_bytes()const;
     std::uint64_t activation_bytes()const;
+    bool reference_fields()const;
+    unsigned packed_field_count()const;
+    std::uint64_t reference_archive_bytes()const;
 };
 }

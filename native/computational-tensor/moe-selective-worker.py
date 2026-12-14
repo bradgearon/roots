@@ -42,6 +42,8 @@ def main():
     result.check_returncode()
     for marker in ("moe_selective_entrypoint=yes","selective_mask_audit=yes",
                    "selective_rix_gpu_real_activation=yes","selective_q8_order_calibration=yes",
+                   "rax_q8_field_check=yes kind=constant","rax_q8_field_check=yes kind=five_values",
+                   "rax_q8_real_activation=yes","rax_q8_route_decision=yes",
                    "mode=stock_repeat","mode=segmented_passthrough","mode=original_republish",
                    "selective_worker_control=yes","moe_selective_observed=yes","moe_selective_validated=yes"):
         if marker not in result.stdout:

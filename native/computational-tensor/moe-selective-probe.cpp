@@ -34,6 +34,43 @@ static void float_self_test(){
     }
     std::cout<<"rac_float_activation_check=yes all_widths=yes tails=yes affine_transform=yes activation_quantization=no validated=yes\n";
 }
+// Exercise RAX2 direct field reads even if real GGUF codes are too
+// diverse to compress. Odd row count exercises partial CUDA CTA tails.
+static void rax_q8_self_test(){
+    using ordered=roots::q8_cpu_order::session;
+    constexpr unsigned rows=37,k=736,nb=k/32;
+    const auto* traits=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    require(traits&&traits->from_float&&traits->vec_dot&&traits->vec_dot_type==GGML_TYPE_Q8_0,"RAX Q8 CPU traits");
+    for(unsigned kind=0;kind<2;++kind){
+        std::vector<unsigned char> w(size_t(rows)*nb*34);
+        for(unsigned r=0;r<rows;++r)for(unsigned b=0;b<nb;++b){
+            auto* dst=w.data()+(size_t(r)*nb+b)*34;
+            const unsigned v=kind?(r+b)%5:0;
+            const std::uint16_t scale=std::uint16_t(0x3800+v*32);
+            std::memcpy(dst,&scale,2);
+            for(unsigned j=0;j<32;++j)
+                dst[2+j]=static_cast<unsigned char>(int((v*7+j%4*3)%31)-15);
+        }
+        ordered raw(rows,k,w.data(),w.size(),8u*1024u*1024u);
+        ordered ref(rows,k,w.data(),w.size(),8u*1024u*1024u,true);
+        require(ref.packed_field_count()==2&&ref.weight_upload_bytes()<raw.weight_upload_bytes(),"RAX synthetic two packed fields");
+        std::vector<float> x(k),a(rows),b(rows),cpu(rows);
+        std::vector<u64> q((nb*34+7)/8);
+        for(unsigned trial=0;trial<3;++trial){
+            for(unsigned j=0;j<k;++j)x[j]=trial?std::sin(float(j+trial*17)*.121f)*.7f:0.0f;
+            traits->from_float(x.data(),q.data(),k);
+            raw.compute(reinterpret_cast<const unsigned char*>(q.data()),nb*34,a.data());
+            ref.compute(reinterpret_cast<const unsigned char*>(q.data()),nb*34,b.data());
+            for(unsigned r=0;r<rows;++r)traits->vec_dot(k,&cpu[r],0,w.data()+size_t(r)*nb*34,0,q.data(),0,1);
+            require(std::memcmp(a.data(),b.data(),rows*4)==0&&std::memcmp(a.data(),cpu.data(),rows*4)==0,
+                "RAX exact Q8 synthetic parity");
+        }
+        std::cout<<"rax_q8_field_check=yes kind="<<(kind?"five_values":"constant")
+            <<" rows="<<rows<<" cols="<<k<<" packed_fields="<<ref.packed_field_count()
+            <<" native_bytes="<<raw.weight_upload_bytes()<<" reference_bytes="<<ref.weight_upload_bytes()
+            <<" archive_bytes="<<ref.reference_archive_bytes()<<" exact_cpu_gpu=yes validated=yes\n";
+    }
+}
 class dispatch {
     backend_owner gpu_{gpu5080()};
     backend_owner cpu_{ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)};
@@ -61,6 +98,12 @@ class dispatch {
     std::set<int> banned_;
     std::unique_ptr<roots::live_rix::expert> rix_;
     std::unique_ptr<roots::packed_float_gpu::session> rix_gpu_;
+    std::unique_ptr<ordered> rax_q8_;
+    int rax_id_=-1;
+    u64 rax_audits_=0,rax_preparation_bytes_=0,rax_selected_=0,rax_live_calls_=0;
+    double rax_build_ms_=0;
+    std::vector<double> rax_native_ms_,rax_reference_ms_;
+    static constexpr u64 rax_limit=8u*1024u*1024u;
     bool mask_audited_=false;
     u64 rix_gpu_calls_=0;
     static constexpr u64 rix_gpu_limit=8u*1024u*1024u;
@@ -226,7 +269,21 @@ class dispatch {
                 }
             }
             if(!prepared_){
-                prepared_=true;const auto start=clock_type::now();
+                prepared_=true;
+                // The real expert is selected by the model, not by a
+                // synthetic dictionary-friendly fixture. Prepare one
+                // additional exact RAX candidate within its own budget.
+                rax_id_=selected.front();
+                const auto rax_start=clock_type::now();
+                rax_q8_=std::make_unique<ordered>(unsigned(rows),unsigned(k),
+                    static_cast<const unsigned char*>(w->data)+size_t(rax_id_)*w->nb[2],w->nb[2],rax_limit,true);
+                rax_build_ms_=elapsed(rax_start);rax_preparation_bytes_=rax_q8_->weight_upload_bytes();
+                std::cout<<"rax_q8_real_prepared=yes expert="<<rax_id_<<" native_bytes="<<w->nb[2]
+                    <<" resident_weight_bytes="<<rax_q8_->weight_upload_bytes()
+                    <<" archive_bytes="<<rax_q8_->reference_archive_bytes()
+                    <<" packed_fields="<<rax_q8_->packed_field_count()
+                    <<" reserved_bytes="<<rax_q8_->reserved_bytes()<<" build_ms="<<rax_build_ms_<<"\n"<<std::flush;
+                const auto start=clock_type::now();
                 try{
                     rix_=std::make_unique<roots::live_rix::expert>(w,selected.front(),
                         static_cast<const unsigned char*>(w->data)+size_t(selected.front())*w->nb[2]);
@@ -288,6 +345,30 @@ class dispatch {
                 }
                 max_calibration_error=std::max(max_calibration_error,err);
                 const bool exact=std::memcmp(out.data()+j*rows,reference.data()+j*rows,rows*4)==0;
+                if(rax_q8_&&id==rax_id_){
+                    std::vector<float> reference_bank(rows),native_order(rows);
+                    // Alternate submission order; compare end-to-end
+                    // per-expert latency including the CPU quantizer,
+                    // H2D/D2H and synchronous retirement. Warmup is
+                    // excluded from the medians, as are preparation
+                    // and model inference.
+                    auto run_native=[&]{const auto begin=clock_type::now();
+                        ordered_compute(*g,w,inputs.data()+j*k,native_order.data());return elapsed(begin);};
+                    auto run_reference=[&]{const auto begin=clock_type::now();
+                        ordered_compute(*rax_q8_,w,inputs.data()+j*k,reference_bank.data());return elapsed(begin);};
+                    for(unsigned trial=0;trial<7;++trial){
+                        double a=0,b=0;
+                        if(trial%2){b=run_reference();a=run_native();}
+                        else{a=run_native();b=run_reference();}
+                        require(std::memcmp(reference_bank.data(),native_order.data(),rows*4)==0&&
+                                std::memcmp(native_order.data(),reference.data()+j*rows,rows*4)==0,
+                                "RAX2 live Q8 exact stock parity");
+                        if(trial){rax_native_ms_.push_back(a);rax_reference_ms_.push_back(b);}
+                    }
+                    ++rax_audits_;
+                    std::cout<<"rax_q8_real_activation=yes expert="<<id<<" exact_stock=yes audited="<<rax_audits_
+                        <<" packed_fields="<<rax_q8_->packed_field_count()<<" repeat_weight_upload_bytes=0\n"<<std::flush;
+                }
                 if(exact){++audited_[id];++exact_calibrations_;}
                 else{
                     ++rejected_calibrations_;banned_.insert(id);
@@ -350,6 +431,7 @@ class dispatch {
             return true;
         }
         ++substituted_nodes;gpu_calls+=hot.size();cpu_calls+=n-hot.size();
+        if(rax_selected_)for(size_t j:hot)if(selected[j]==rax_id_)++rax_live_calls_;
         activation_bytes+=hot.size()*ggml_row_size(GGML_TYPE_Q8_0,w->ne[0]);output_bytes+=hot.size()*rows*4;
         if(hot.size()!=n)++mixed_nodes;
         dispatch_ms+=elapsed(start);
@@ -363,7 +445,7 @@ public:
     double fill_ms=0,dispatch_ms=0,max_calibration_error=0;
     explicit dispatch():hook{this,check,window,prepare,run,false}{
         size_t free=0,total=0;ggml_backend_dev_memory(ggml_backend_get_device(gpu_.value),&free,&total);
-        require(free>budget_+rix_gpu_limit+512u*1024u*1024u,"selective GPU headroom");
+        require(free>budget_+rix_gpu_limit+rax_limit+512u*1024u*1024u,"selective GPU headroom");
         ggml_backend_cpu_set_n_threads(cpu_.value,8);
         require(ggml_cpu_has_avx2()&&ggml_cpu_has_fma(),"ordered Q8 route requires qualified AVX2/FMA CPU kernel");
     }
@@ -384,6 +466,34 @@ public:
             <<" rejected_slots="<<rejected_calibrations_<<" allowed_resident="<<allowed
             <<" engine_quantizer=yes avx2_order=yes\n"<<std::flush;
         require(allowed>0&&exact_calibrations_>0,"no exactly calibrated resident Q8 expert");
+        require(rax_q8_&&rax_audits_>=2&&rax_native_ms_.size()==rax_reference_ms_.size()&&!rax_native_ms_.empty(),
+            "RAX2 real activation qualification missing");
+        std::sort(rax_native_ms_.begin(),rax_native_ms_.end());
+        std::sort(rax_reference_ms_.begin(),rax_reference_ms_.end());
+        const auto native_ms=rax_native_ms_[rax_native_ms_.size()/2],ref_ms=rax_reference_ms_[rax_reference_ms_.size()/2];
+        const auto found=cache_.find(rax_id_);
+        // Speed mode: require a measured >=3% win and no memory
+        // regression. If the original raw representation wins,
+        // retain it. A distinct capacity policy may later trade speed
+        // for storage; this test does not do that silently.
+        const bool admit=rax_q8_->reference_fields()&&ref_ms<=native_ms*.97&&
+            found!=cache_.end()&&!banned_.count(rax_id_)&&audited_[rax_id_]>=2&&
+            rax_q8_->reserved_bytes()<=found->second.bytes;
+        std::cout<<std::setprecision(9)<<"rax_q8_route_decision=yes expert="<<rax_id_
+            <<" real_audits="<<rax_audits_<<" timing_samples="<<rax_native_ms_.size()
+            <<" native_median_ms="<<native_ms<<" reference_median_ms="<<ref_ms
+            <<" speed_ratio="<<native_ms/ref_ms<<" reference_weight_bytes="<<rax_q8_->weight_upload_bytes()
+            <<" archive_bytes="<<rax_q8_->reference_archive_bytes()
+            <<" reference_preparation_h2d_bytes="<<rax_preparation_bytes_
+            <<" packed_fields="<<rax_q8_->packed_field_count()
+            <<" decision="<<(admit?"rax_reference":"retain_native")
+            <<" mode=speed exact_stock=yes validated=yes\n"<<std::flush;
+        if(admit){
+            used_-=found->second.bytes;
+            found->second.bytes=size_t(rax_q8_->reserved_bytes());
+            used_+=found->second.bytes;found->second.p=std::move(rax_q8_);
+            ++rax_selected_;
+        }else rax_q8_.reset();
         require(mask_audited_||private_audited,"no exact CPU cold route qualified");
     }
     void control(int mode){require(mode>=0&&mode<=3&&!calibrate_,"selective control state");control_=mode;}
@@ -395,6 +505,8 @@ public:
     }
     const char* cold_route()const{return mask_ok_&&mask_checks_?"original_mask":private_ok_&&private_cpu_?"private_native":"stock";}
     u64 private_copy_bytes()const{return private_copy_bytes_;}
+    u64 rax_selected()const{return rax_selected_;}
+    u64 rax_live_calls()const{return rax_live_calls_;}
     static bool check(void* u,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int)noexcept{return !static_cast<dispatch*>(u)->failure;}
     static int window(void*,ggml_backend_t,ggml_tensor* const* n,int count)noexcept{
         if(count<=0)return 0;
@@ -466,6 +578,7 @@ int main(int argc,char** argv)try{
     selective::float_self_test();roots::expert_wire::self_test();
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct guard{~guard(){llama_backend_free();}} lifetime;
+    selective::rax_q8_self_test();
     auto mp=llama_model_default_params();ggml_backend_dev_t devices[1]={nullptr};
     mp.devices=devices;mp.n_gpu_layers=0;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;
     mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
@@ -520,6 +633,7 @@ int main(int argc,char** argv)try{
         <<" gpu_activation_bytes="<<live.activation_bytes<<" gpu_output_bytes="<<live.output_bytes
         <<" repeat_weight_upload_bytes="<<live.weight_bytes-bytes<<" dispatch_ms="<<live.dispatch_ms
         <<" cold_route="<<live.cold_route()<<" cold_private_packed_copy_bytes="<<live.private_copy_bytes()
+        <<" rax_reference_selected="<<live.rax_selected()<<" rax_reference_live_calls="<<live.rax_live_calls()
         <<" native_gpu_cpu_order=yes rix_published=no gate_up_stock=yes full_stock_audit_measured=no original_weights_retained=yes\n"<<std::flush;
     require(count==44&&live.nodes==count&&live.cpu_calls+live.gpu_calls==8*count&&live.gpu_calls&&
         live.substituted_nodes&&live.fallback==0&&live.fills==fills&&live.weight_bytes==bytes,"selective route coverage");
