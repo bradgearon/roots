@@ -134,6 +134,7 @@ struct StartupOptions {
     bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
     bool compact_zero_blocks=false,packed_map=false;
     unsigned prefix_route=0; // 0=overlapped duplicate read, 1=prefix first, 2=prefix first and reuse
+    unsigned deferred_retire=0; // 0=existing, 1=deferred, 2=deferred with one spare slot
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -156,6 +157,10 @@ struct StartupOptions {
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
         require(!compact_zero_blocks||(route=="rootsmap"&&overlap_slots==4),"compact zero blocks require direct RootsMap mode 4");
         require(!packed_map||compact_zero_blocks,"packed map requires compact zero blocks");
+        require(deferred_retire<=2&&(!deferred_retire||(route=="rootsmap"&&overlap_slots==4)),
+            "deferred retirement requires direct RootsMap mode 4");
+        require(deferred_retire!=2||(std::min(8u,lookahead_mib/window_mib)+1)*window_mib<=2048,
+            "deferred spare slot exceeds 2 GiB staging bound");
         require(prefix_route<=2&&(!prefix_route||(route=="rootsmap"&&overlap_slots==4&&window_mib>=64)),
             "prefix route requires direct RootsMap mode 4 and window >=64 MiB");
         require(!progressive_first_hash||(overlap_slots==4&&!progressive_first_wave),
@@ -165,7 +170,7 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){require(!o.prefix_route,"prefix route incompatible with legacy load");require(!o.packed_map,"packed map incompatible with legacy load");require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(!o.deferred_retire,"deferred retirement incompatible with legacy load");require(!o.prefix_route,"prefix route incompatible with legacy load");require(!o.packed_map,"packed map incompatible with legacy load");require(!o.compact_zero_blocks,"compact zero blocks are incompatible with legacy load");require(o.map_readers==1,"concurrent RootsMap readers are incompatible with legacy load");require(!o.progressive_first_wave&&!o.progressive_first_hash,"progressive first wave/hash is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -394,7 +399,9 @@ class VerifiedAhead {
     std::vector<unsigned char> verified_;
     std::vector<std::uint64_t> remaining_,plan_;
     bool planned_=false;
-    std::size_t cursor_=0,capacity_=1,peak_slots_=0;
+    std::size_t cursor_=0,capacity_=1,peak_slots_=0,peak_leased_slots_=0,peak_retiring_slots_=0;
+    std::uint64_t retirement_blocking_joins_=0,retirement_ready_joins_=0;
+    double retirement_blocking_ms_=0;
     std::uint64_t verified_bytes_=0,read_ahead_bytes_=0,loaded_windows_=0,loaded_bytes_=0,
         cache_hits_=0,demand_windows_=0,planned_ranges_=0,forced_evictions_=0,
         direct_bytes_=0,direct_calls_=0,host_copy_bytes_=0,repeat_bytes_=0,deferred_retires_=0,early_windows_=0;
@@ -533,15 +540,16 @@ class VerifiedAhead {
     // query or assumption about the CUDA backend's private stream.
     bool reap(bool wait){
         bool progress=false;
-        auto collect=[&](std::size_t slot){
-            auto t=Clock::now();event_worker_ms_+=retiring_[slot].get();event_wait_ms_+=ms(t);
+        auto collect=[&](std::size_t slot,bool blocking){
+            auto t=Clock::now();event_worker_ms_+=retiring_[slot].get();const auto elapsed=ms(t);event_wait_ms_+=elapsed;
+            if(blocking){++retirement_blocking_joins_;retirement_blocking_ms_+=elapsed;}else ++retirement_ready_joins_;
             require(slots_[slot]->used,"retired slot lease");
             slots_[slot]->used=false;progress=true;
         };
         for(std::size_t slot=0;slot<retiring_.size();++slot)
-            if(retiring_[slot].valid()&&retiring_[slot].wait_for(std::chrono::seconds(0))==std::future_status::ready)collect(slot);
+            if(retiring_[slot].valid()&&retiring_[slot].wait_for(std::chrono::seconds(0))==std::future_status::ready)collect(slot,false);
         if(wait&&!progress){
-            for(std::size_t slot=0;slot<retiring_.size();++slot)if(retiring_[slot].valid()){collect(slot);break;}
+            for(std::size_t slot=0;slot<retiring_.size();++slot)if(retiring_[slot].valid()){collect(slot,true);break;}
         }
         return progress;
     }
@@ -552,6 +560,7 @@ class VerifiedAhead {
             for(std::size_t i=0;i<slots_.size();++i)if(!slots_[i]->used){p.slot=i;break;}
             require(p.slot!=SIZE_MAX,"startup slot exhausted");
             slots_[p.slot]->used=true;
+            peak_leased_slots_=std::max(peak_leased_slots_,std::size_t(std::count_if(slots_.begin(),slots_.end(),[](const auto& s){return s->used;})));
         }
         auto slot=p.slot;
         // A first-use slot can hash IO completions without being registered.
@@ -596,14 +605,16 @@ class VerifiedAhead {
     }
     void remove(std::map<std::uint64_t,Pending>::iterator it){
         (void)retire(it);auto slot=it->second.slot;
-        if(options_.overlap_slots==1&&slot!=SIZE_MAX&&it->second.ready->event){
+        if((options_.overlap_slots==1||options_.deferred_retire)&&slot!=SIZE_MAX&&it->second.ready->event){
             require(!retiring_[slot].valid(),"duplicate deferred retirement");
             auto window=std::move(it->second.ready);
             retiring_[slot]=std::async(std::launch::async,[w=std::move(window)]()mutable{
                 require(cudaSetDevice(0)==cudaSuccess,"RCT retire CUDA device");
                 auto t=Clock::now();w.reset();return ms(t);
             });
-            ++deferred_retires_;pending_.erase(it);
+            ++deferred_retires_;
+            peak_retiring_slots_=std::max(peak_retiring_slots_,std::size_t(std::count_if(retiring_.begin(),retiring_.end(),[](const auto& j){return j.valid();})));
+            pending_.erase(it);
         }else{
             auto t=Clock::now();it->second.ready.reset();event_wait_ms_+=ms(t);
             pending_.erase(it);
@@ -721,12 +732,13 @@ public:
             }
             if(options_.direct)require(cudaSetDevice(0)==cudaSuccess,"RCT pinned window CUDA device");
             auto t=Clock::now();
-            for(std::size_t i=0;i<capacity_;++i){
+            const auto physical_slots=capacity_+(options_.deferred_retire==2?1:0);
+            for(std::size_t i=0;i<physical_slots;++i){
                 auto slot=std::make_unique<Slot>(window_);
                 if(options_.direct&&!options_.overlap_slots)initial_pin_ms_+=slot->pin();
                 slots_.push_back(std::move(slot));
             }
-            retiring_.resize(capacity_);
+            retiring_.resize(slots_.size());
             if(options_.overlap_slots==4)hash_pool_=std::make_unique<HashPool>(options_.verify_workers,capacity_*std::size_t(window_/block_));
             slot_setup_ms_=ms(t);
         }
@@ -835,6 +847,10 @@ public:
             <<" local_prefix_reused_bytes="<<local_prefix_reused_<<" prefix_copy_ms="<<prefix_copy_ms_
             <<" staging_prefix_rehashed=yes early_windows="<<early_windows_
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
+            <<" deferred_window_retire="<<options_.deferred_retire<<" physical_slots="<<slots_.size()
+            <<" peak_leased_slots="<<peak_leased_slots_<<" peak_retiring_slots="<<peak_retiring_slots_
+            <<" retirement_blocking_joins="<<retirement_blocking_joins_<<" retirement_ready_joins="<<retirement_ready_joins_
+            <<" retirement_blocking_ms="<<retirement_blocking_ms_
             <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" map_readers="<<options_.map_readers
             <<" ordered_read_scope="<<(options_.map_readers==1?"global":"per_reader")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
             <<" read_tickets_completed="<<(options_.overlap_slots>=2?serving_ticket_:0)
@@ -1235,6 +1251,7 @@ static Options options(int argc,char** argv){
         else if(a=="--compact-zero-blocks")o.startup.compact_zero_blocks=number(val(),0,1)!=0;
         else if(a=="--packed-map")o.startup.packed_map=number(val(),0,1)!=0;
         else if(a=="--prefix-route")o.startup.prefix_route=number(val(),0,2);
+        else if(a=="--deferred-window-retire")o.startup.deferred_retire=number(val(),0,2);
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -1295,6 +1312,7 @@ static void help(){
         <<"         --progressive-first-hash 0|1 (mode 4 only; hash first-use IO, lazy pin, no early publication)\n"
         <<"         --compact-zero-blocks 0|1 (prepared RCZ1 package, mode 4 only) --packed-map 0|1\n"
         <<"         --prefix-route 0|1|2 (overlap|prefix-first|prefix-first with local payload reuse; mode 4, window >=64 MiB)\n"
+        <<"         --deferred-window-retire 0|1|2 (existing|deferred|deferred + spare, mode 4)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n"
         <<"         roots-rct.exe prepare-compact SOURCE_PACKAGE NEW_PACKAGE [BLOCK_MIB=source; 1|2|4|8]\n"
         <<"         roots-rct.exe prepare-packed-map COMPACT_PACKAGE ORIGINAL_MAP OUTPUT_MAP\n";
@@ -1552,7 +1570,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-prefix-reuse-v22\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-deferred-retire-v23\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
