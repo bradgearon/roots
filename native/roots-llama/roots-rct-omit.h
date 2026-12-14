@@ -6,7 +6,9 @@
 #include <map>
 #include <string>
 inline constexpr int32_t ROOTS_RCT_OMITTED=1<<28;
-struct roots_rct_weight_spec {uint64_t rows,cols,bytes;int type;unsigned ops;};
+// ops 1/2 are the existing dense matmul/lookup mask; ops 4 is
+// reserved for explicitly declared rank-three routed packed weights.
+struct roots_rct_weight_spec {uint64_t rows,cols,bytes;int type;unsigned ops;uint64_t experts=1;};
 struct roots_rct_load_range {uint64_t offset,bytes;};
 struct roots_rct_omit_state {
     std::map<std::string,roots_rct_weight_spec> weights;

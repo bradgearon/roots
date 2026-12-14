@@ -24,7 +24,10 @@ set(new [=[    bool roots_omit = false;
         if (it != state->weights.end()) {
             const auto & spec = it->second;
             if (no_alloc || use_mmap || is_lazy || t_meta.ne[0] != int64_t(spec.cols) ||
-                t_meta.ne[1] != int64_t(spec.rows) || t_meta.ne[2] != 1 || t_meta.ne[3] != 1 ||
+                t_meta.ne[1] != int64_t(spec.rows) || t_meta.ne[2] != int64_t(spec.experts) || t_meta.ne[3] != 1 ||
+                !spec.experts || spec.experts > 1024 ||
+                (spec.experts != 1 && (spec.ops != 4 || spec.type != GGML_TYPE_Q4_K)) ||
+                (spec.experts == 1 && (spec.ops & 4)) ||
                 int(t_meta.type) != spec.type || ggml_nbytes(&t_meta) != spec.bytes) {
                 throw std::runtime_error("RCT omitted tensor metadata mismatch");
             }

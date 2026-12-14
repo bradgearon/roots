@@ -756,3 +756,54 @@ sequence, with synthetic activations. No live future routing
 prediction, asynchronous cache adoption, NVMe DMA, decoder paging
 or compressed-source integration. No upstream CUDA, RAX CUDA,
 headers or ABI changes: build only rax-fabric-check.
+
+
+## RAX 3.8 — first live omitted-weight MoE paging experiment
+
+3.7 passed 540,672 exact output values. The matched replay moved
+80,289,792 bytes in each phase, with 5.5064 vs 2.7024 ms wall time
+and 3.92106 vs 2.65747 ms event timeline. 0.374976 ms of timeline
+overlap was observed. This is not a prediction of live autoregressive
+overlap: future router IDs are not yet known during actual decoding.
+
+    rax-live-probe model.gguf 20 8 --moe-page blk.29.ffn_gate_up_exps.weight
+
+Explicitly select ONE exact Q4_K [2816,1408,128] gate/up tensor
+whose original graph consumer is on CUDA0. Metadata is read from
+the actual single GGUF, not the previous trace. Preserve the original
+dense RCT omission spec (experts defaults to 1); allow the declared
+rank-three Q4_K ops=4 case to reserve an unbacked virtual buffer
+and skip original loader reads. The scheduler permits only
+MUL_MAT_ID src0 for that rank-three omitted source, still rejects
+cross-backend copies, views, unexpected consumers and all stock
+execution of omitted weights. The hook validates exact geometry,
+zero original physical backing and original device ID/input/output
+extents. A stock decode without hook must fail closed.
+
+Run ordinary stock and matched single-node-window stock first,
+using tokenwise prompt prefill and two prompts, then release the
+original model before loading the omitted candidate. All controls
+use the same tokenwise prefill, so every projection is single-token.
+Compare every prompt and teacher-forced continuation logit, not
+only the final generated token. Fail on any non-exact stock control
+or decoder output, or missing selected-node coverage.
+
+Read the actual current eight IDs after retiring prior GPU work.
+Deduplicate residency requests, preserve original execution slots,
+admit the complete selected set through the existing immutable
+tiered fabric (64 MiB device payload; one tensor's packed bytes
+RAM budget). Promote only missing experts, publish temporary table
+under lease, use original device activation and IDs to write the
+GGML output through submit_routed_indirect. Clear table and check
+status before retirement/lease release. Cache persists across both
+prompts. Stock has no original omitted tensor allocation in this
+candidate; cache uses separate bounded payload. Report loader
+omitted/skip bytes, measured free-memory deltas, actual source
+reads/promotions/hits/evictions, and exact logits. No fallback to
+unbacked stock. Timing includes serial routing/leases/status reads.
+
+This deliberately narrow integration uses real live router decisions,
+not replay or oracle future IDs. No batched prefill, asynchronous
+adoption, compressed source, or production route. The existing C++
+loader/scheduler generated files must recompile, but RAX and upstream
+CUDA source files are unchanged. Use the existing RAX runtime library.

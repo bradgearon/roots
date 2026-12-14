@@ -20,8 +20,16 @@ set(pre_new [=[    int prev_backend_id = -1;
             if (roots_rct_omitted(t)) return GGML_STATUS_FAILED;
             for (int k = 0; k < GGML_MAX_SRC; ++k) {
                 if (!roots_rct_omitted(t->src[k])) continue;
-                if (!roots_hook || k != 0 || t->src[k]->view_src ||
-                    (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_GET_ROWS))
+                // Rank-three omitted sources are only legal for the
+                // explicit routed adapter. Dense omissions retain the
+                // original consumer restrictions. The hook must still
+                // preflight the exact source; stock never runs it.
+                const auto * w = t->src[k];
+                const bool routed = w->ne[2] > 1 && w->ne[3] == 1 && w->type == GGML_TYPE_Q4_K;
+                if (!roots_hook || k != 0 || w->view_src ||
+                    (routed ? t->op != GGML_OP_MUL_MAT_ID :
+                        (w->ne[2] != 1 || w->ne[3] != 1 ||
+                         (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_GET_ROWS))))
                     return GGML_STATUS_FAILED;
             }
         }
