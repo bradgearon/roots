@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <exception>
 #include <iostream>
+#include <fstream>
+#include <filesystem>
 #include <limits>
 #include <array>
 #include <bit>
@@ -40,14 +42,14 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired,moe_windowed,moe_shadow,moe_native};
+enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired,moe_windowed,moe_shadow,moe_native,moe_access};
 static bool moe_mode(Mode m){return m==Mode::moe_windowed||m==Mode::moe_shadow||m==Mode::moe_native;}
 static bool shared_mode(Mode m){return m==Mode::shared||m==Mode::paired;}
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
     case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
     case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";case Mode::paired:return "rax_q8_1_paired";
-    case Mode::moe_windowed:return "moe_windowed_stock";case Mode::moe_shadow:return "moe_shadow_stock";case Mode::moe_native:return "moe_native_shared";}
+    case Mode::moe_windowed:return "moe_windowed_stock";case Mode::moe_shadow:return "moe_shadow_stock";case Mode::moe_native:return "moe_native_shared";case Mode::moe_access:return "moe_access_stock";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -200,6 +202,19 @@ struct ShadowStat{
 };
 using ShadowStats=std::map<unsigned,ShadowStat>;
 using ShapeStats=std::map<Shape,ShadowError>;
+// Ordered router observations for offline residency planning. No GPU
+// addresses or executable state are persisted. Gate/up AND down nodes
+// are recorded, including formats not admitted to native RAX.
+struct ExpertAccess {
+    unsigned step{},type{},cols{},rows{},experts{},vectors{};
+    std::size_t expert_bytes{};
+    std::string name;
+    std::vector<std::int32_t> ids;
+};
+static bool access_node(ggml_backend_t b,const ggml_tensor* t){
+    return cuda0(b)&&t&&t->op==GGML_OP_MUL_MAT_ID;
+}
+static constexpr std::size_t access_cap=65536;
 using MoeShape=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
 using MoePolicy=std::set<MoeShape>;
 static MoeShape moe_shape(const rt::RoutedPlan& p){
@@ -272,6 +287,8 @@ struct Live {
     MoeTrace moe;
     MoeBuffers moe_buffers;
     MoeExecution moe_execution;
+    std::vector<ExpertAccess> accesses;
+    unsigned access_step=0,access_skipped=0,access_other_device=0;
     unsigned moe_status_used=0;
     unsigned shadow_seen=0,shadow_skipped=0;
     cudaStream_t previous_stream=nullptr;
@@ -286,7 +303,7 @@ struct Live {
     std::set<unsigned> audited;
     Counters count;
     explicit Live(Mode m,unsigned type=0,const ShapePolicy* shapes=nullptr,const MoePolicy* routed=nullptr):mode(m),only_type(type),policy(shapes),moe_policy(routed),
-        hook{this,check,window,prepare,dispatch,true,(m==Mode::shadow||m==Mode::moe_shadow)?after_stock:nullptr}{
+        hook{this,check,window,prepare,dispatch,true,(m==Mode::shadow||m==Mode::moe_shadow||m==Mode::moe_access)?after_stock:nullptr}{
         if(m==Mode::moe_shadow||m==Mode::moe_native)moe_buffers.allocate(m==Mode::moe_native);
         need(m!=Mode::moe_native||(moe_policy&&!moe_policy->empty()),"native MoE requires a nonempty calibrated policy");
         if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered||shared_mode(m)){
@@ -309,12 +326,18 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         if(s.failure)return false;
         if(cuda0(b))for(int i=0;i<n;++i)if(nodes[i]&&nodes[i]->op==GGML_OP_MUL_MAT_ID)++s.count.expert_stock;
+        if(s.mode==Mode::moe_access&&!cuda0(b))for(int i=0;i<n;++i)
+            if(nodes[i]&&nodes[i]->op==GGML_OP_MUL_MAT_ID)++s.access_other_device;
         return true;
     }
     static int window(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
         auto& s=*static_cast<Live*>(u);
         s.next_slot=nullptr;
         if(n<=0)return 0;
+        if(s.mode==Mode::moe_access){
+            for(int i=0;i<n;++i)if(access_node(b,nodes[i]))return i?i:1;
+            return n;
+        }
         if(moe_mode(s.mode)){
             // Isolate only eligible routed nodes, so the observer can
             // compare live output before allocator reuse. The matched
@@ -445,6 +468,47 @@ struct Live {
             ++moe.compared;
         }
     }
+    void observe_access(ggml_backend_t b,ggml_tensor* const* nodes,int n){
+        // The split is isolated at each CUDA expert projection. Read
+        // IDs while the stock node's input buffers are still live.
+        for(int i=0;i<n;++i){
+            auto* t=nodes[i];
+            if(!access_node(b,t))continue;
+            auto* w=t->src[0];auto* x=t->src[1];auto* ids=t->src[2];
+            auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
+            if(n!=1||accesses.size()>=access_cap||!w||!x||!ids||
+               w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
+               w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
+               ids->type!=GGML_TYPE_I32||ids->ne[0]<=0||ids->ne[0]>w->ne[2]||
+               ids->ne[1]!=1||ids->ne[2]!=1||ids->ne[3]!=1||ids->nb[0]!=4||
+               x->ne[0]!=w->ne[0]||x->ne[1]<=0||ids->ne[0]%x->ne[1]!=0||
+               x->ne[2]!=1||x->ne[3]!=1||
+               t->ne[0]!=w->ne[1]||t->ne[1]!=ids->ne[0]||t->ne[2]!=1||t->ne[3]!=1||
+               !ggml_is_contiguous(w)||!ggml_is_contiguous(ids)||
+               !owned(w,bt)||!owned(ids,bt)||!owned(t,bt)||tensor_overlap(ids,t)||
+               w->ne[0]%ggml_blck_size(w->type)!=0){
+                ++access_skipped;continue;
+            }
+            const auto one=ggml_row_size(w->type,w->ne[0])*std::size_t(w->ne[1]);
+            if(w->nb[2]!=one||ggml_nbytes(w)!=one*std::size_t(w->ne[2])||
+               ggml_nbytes(ids)!=std::size_t(ids->ne[0])*4){
+                ++access_skipped;continue;
+            }
+            ExpertAccess a;
+            a.step=access_step;a.type=unsigned(w->type);a.cols=unsigned(w->ne[0]);
+            a.rows=unsigned(w->ne[1]);a.experts=unsigned(w->ne[2]);a.vectors=unsigned(x->ne[1]);
+            a.expert_bytes=one;a.name=ggml_get_name(w);
+            if(a.name.empty()||a.name.find_first_of("\t\r\n")!=std::string::npos){
+                ++access_skipped;continue;
+            }
+            // Diagnostic only; no timing claim. No data written to graph.
+            ggml_backend_synchronize(b);
+            a.ids.resize(std::size_t(ids->ne[0]));
+            ggml_backend_tensor_get(ids,a.ids.data(),0,a.ids.size()*4);
+            for(auto id:a.ids)need(id>=0&&unsigned(id)<a.experts,"trace invalid expert ID");
+            accesses.push_back(std::move(a));
+        }
+    }
     // Read the stock result before any next node can reuse it. Candidate
     // results are written only to our independent scratch output buffer.
     // Never substitute a candidate while gathering these comparisons.
@@ -452,6 +516,7 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return false;
+            if(s.mode==Mode::moe_access){s.observe_access(b,nodes,n);return true;}
             if(s.mode==Mode::moe_shadow){s.observe_moe(b,nodes,n);return true;}
             rt::Plan p;
             if(s.mode!=Mode::shadow||!s.audit||n!=1||!s.match(b,nodes[0],p))return true;
@@ -517,6 +582,7 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return -1;
+            if(s.mode==Mode::moe_access)return 0;
             if(moe_mode(s.mode)){
                 if(!s.moe_policy)return 0; // existing warmup-only shadow/control
                 rt::RoutedPlan p;
@@ -609,6 +675,7 @@ struct Live {
             moe_execution.checked_slots+=flags.size();
         }
         audit=false;
+        if(mode==Mode::moe_access)++access_step;
     }
 };
 static std::vector<Token> tokenize(const llama_vocab* v,const char* prompt){
@@ -625,7 +692,7 @@ static double lse(const std::vector<float>& x){
     return m+std::log(sum);
 }
 struct Step {Token fed;std::vector<float> logits;};
-struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;MoeExecution moe_execution;double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
+struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;MoeExecution moe_execution;std::vector<ExpertAccess> accesses;unsigned access_skipped{},access_other_device{};double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
 static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher,unsigned only_type=0,const ShapePolicy* policy=nullptr,const MoePolicy* routed=nullptr){
     // Live outlives the context, and the context is destroyed before
     // freeing scratch. Warmup uses real decode activations but is not timed.
@@ -656,6 +723,7 @@ static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,
     out.count=std::move(native.count);
     out.shadow=std::move(native.shadow_stats);out.ordered_shapes=std::move(native.ordered_shapes);out.shadow_skipped=native.shadow_skipped;
     out.moe=std::move(native.moe);out.moe_execution=std::move(native.moe_execution);
+    out.accesses=std::move(native.accesses);out.access_skipped=native.access_skipped;out.access_other_device=native.access_other_device;
     return out;
 }
 struct Compare{
@@ -894,16 +962,63 @@ static int qualify_moe_shadow(llama_model* model,unsigned steps,const char* cons
     // A diagnostic mismatch is a result rather than a process error.
     return 0;
 }
+static int capture_moe_access(llama_model* model,unsigned steps,const char* const* prompts,
+        const std::filesystem::path& model_path,const std::filesystem::path& destination){
+    need(!std::filesystem::exists(destination),"trace output exists; choose a new filename");
+    auto file_bytes=std::filesystem::file_size(model_path);
+    Compare parity;std::array<std::vector<ExpertAccess>,2> records;
+    unsigned skipped=0,other=0;
+    std::uint64_t observed=0,count=0;
+    for(unsigned j=0;j<2;++j){
+        auto stock=run(model,prompts[j],steps,Mode::stock,nullptr);
+        auto trace=run(model,prompts[j],steps,Mode::moe_access,&stock);
+        parity.add(stock,trace);
+        skipped+=trace.access_skipped;other+=trace.access_other_device;
+        observed+=trace.count.expert_stock;count+=trace.accesses.size();
+        records[j]=std::move(trace.accesses);
+    }
+    bool exact=parity.total_logits&&parity.total_logits==parity.exact_logits&&parity.matches==parity.steps;
+    bool coverage=count&&count==observed&&!skipped&&!other;
+    for(const auto& seq:records){
+        std::set<unsigned> tokens;for(const auto& a:seq)tokens.insert(a.step);
+        coverage&=tokens.size()==steps;
+    }
+    std::cout<<"rax_moe_access_result="<<(exact&&coverage?"validated":"not_qualified")
+        <<" records="<<count<<" observed_cuda_nodes="<<observed<<" skipped="<<skipped
+        <<" other_device_nodes="<<other<<" exact_logits="<<parity.exact_logits
+        <<" total_logits="<<parity.total_logits<<" prompts=2 steps="<<steps
+        <<" physical_traffic_measured=no downstream_stock=yes"<<std::endl;
+    if(!exact||!coverage)return 2;
+    need(std::filesystem::file_size(model_path)==file_bytes,"model extent changed");
+    // The final marker is required by the replay parser. A failed or
+    // truncated write cannot be interpreted as a complete trace.
+    need(!std::filesystem::exists(destination),"trace output already exists");
+    std::ofstream out(destination,std::ios::binary);
+    need(bool(out),"open trace output");
+    out<<"RMT1\t"<<file_bytes<<'\t'<<steps<<"\t2\n";
+    for(unsigned j=0;j<2;++j)for(const auto& a:records[j]){
+        out<<"A\t"<<j<<'\t'<<a.step<<'\t'<<a.name<<'\t'<<a.type<<'\t'<<a.cols<<'\t'<<a.rows
+            <<'\t'<<a.experts<<'\t'<<a.vectors<<'\t'<<a.expert_bytes;
+        for(auto id:a.ids)out<<'\t'<<id;
+        out<<'\n';
+    }
+    out<<"END\t"<<count<<"\tstock_exact\n";
+    out.close();need(bool(out),"write trace");
+    std::cout<<"rax_moe_access_written=yes records="<<count<<" source_identity=extent_and_geometry_only production_enabled=no"<<std::endl;
+    return 0;
+}
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native]");
+    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
-    std::string_view option=argc==5?argv[4]:"";
+    std::string_view option=argc>=5?argv[4]:"";
     bool strict=option=="--require-quality",paired_policy=option=="--paired",shared_policy=option=="--shared"||paired_policy,qualified_policy=option=="--qualified"||shared_policy,ordered=option=="--ordered",compat=option=="--compat"||ordered,
         diagnose=option=="--diagnose"||compat,shadow=option=="--shadow"||qualified_policy;
     Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
     bool moe_native=option=="--moe-native",moe_shadow=option=="--moe-shadow"||moe_native;
-    need(argc<5||strict||diagnose||shadow||moe_shadow,"unknown option");
+    bool moe_trace=option=="--moe-trace";
+    need(moe_trace?argc==6:argc<=5,"trace mode requires an output filename; other modes take no extra argument");
+    need(argc<5||strict||diagnose||shadow||moe_shadow||moe_trace,"unknown option");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     ck(cudaSetDevice(0));
@@ -919,6 +1034,7 @@ int main(int argc,char** argv)try{
     std::cout<<"rax_live_model=yes requested_gpu_layers="<<layers<<" model_bytes="<<llama_model_size(model.get())
         <<" load_ms="<<elapsed(start)<<" gpu_free_bytes="<<free<<" gpu_total_bytes="<<total<<std::endl;
     const char* prompts[]={"Explain why metal expands when heated.","Give a short example of how a hash table handles collisions."};
+    if(moe_trace)return capture_moe_access(model.get(),steps,prompts,argv[1],argv[5]);
     if(moe_shadow)return qualify_moe_shadow(model.get(),steps,prompts,moe_native);
     std::vector<Trial> teacher;
     double stock_ms=0;unsigned stock_timed=0;

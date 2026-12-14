@@ -482,3 +482,72 @@ so it is not a sustained production speed claim. No CUDA code, public
 headers, scheduler or CMake changed; build the C++ probe against the
 existing RAX archive. This is an opt-in resident integration, not a
 paging or compressed-storage implementation.
+
+
+## RAX 3.4 — measured router trace and analytical residency plan
+
+RAX 3.3 passed 480 live native gate/up nodes (3840 selected slots),
+4,194,304 bit-identical decoder logits, zero KL and zero fallback.
+One paired round measured 19.7741 stock / 20.0246 matched-window /
+20.4533 native tokens/s, a 3.435% difference vs stock. Keep the exact
+route; do not infer a sustained speedup or the performance of paging.
+
+Capture the actual ordered single-token expert IDs, including both
+gate/up and down projections, across two stock prompt continuations:
+
+    rax-live-probe model.gguf 20 32 --moe-trace gemma.rmt
+
+This is a read-only stock diagnostic. It isolates each CUDA0
+MUL_MAT_ID, synchronizes and reads IDs before the next node can reuse
+the buffers. No RAX or paging output is installed. Complete stock
+decoder bit parity, all observed CUDA nodes captured, no other-device
+MoE nodes, and at least one observation per token are required before
+writing an RMT1 trace. The footer is mandatory. No CUDA change.
+The trace contains tensor geometry, original graph tensor names,
+ordered token groups and IDs, not device pointers. It identifies the
+model by file extent and geometry only, NOT a content digest.
+It is not a production identity or authenticated source manifest.
+
+    python expert-cache-plan.py --self-test
+    python expert-cache-plan.py model.gguf gemma.rmt --gpu-gib 10 --ram-gib 16 --link-gb-s 32 --storage-gb-s 12 --target-tps 160 --json gemma.rmp1.json
+
+Use the same immutable model file. The CPU replay verifies every
+record against the exact cataloged expert tensor shapes, byte extents,
+and top-k metadata, rejects split GGUF and incomplete/duplicate
+projections, and normalizes the known CUDA0 temporary-name decoration.
+Each expert region starts at tensor file_offset + expert_id *
+expert_bytes. Model data is not read. RMP1 contains source range
+geometry and modeled counters, not live allocation handles or an
+executable cache.
+
+Independent RAM/device copies, whole-group admission, clean discard
+without readback, and no eviction of active group members match the
+existing tiered-residency contract. Variable-size regions are accounted
+in bytes. Compare demand LRU to lazy pins chosen by frequency on the
+first prompt, with both policies starting cold on the second prompt.
+Pinned storage reserves a full maximum group of additional capacity.
+A frequency-density greedy plan is not an integral knapsack optimum;
+the selected held-out scenario is descriptive, not independent
+generalization evidence or a deployment recommendation. No future
+routing IDs influence the LRU replay or training pins. Full-trace LRU
+carries the caches between prompts. Duplicated IDs share immutable
+resident bytes but remain separate execution slots.
+
+The GPU and RAM budgets are EXCLUSIVELY expert-cache payload, with
+dense weights, KV, transient staging, scratch, alignment, provider
+allocation overhead and leases excluded. These must be reserved
+separately before a real allocation. Source read and GPU upload
+counts are logical payloads, not physical bandwidth or disk reads.
+The transfer-only ceiling assumes perfect overlap of the two links
+and ignores all compute, graph and latency costs. Mean target-budget
+pass is necessary but not sufficient for that TPS; per-token peak
+budget checks are included. A short trace cannot establish future
+locality, and changing prompts can change its results.
+
+The Python synthetic test exercises cold misses, RAM repromotion,
+clean discard, atomic budget rejection, byte conservation, normalized
+trace names, duplicate IDs and truncated trace rejection. The next
+step is attaching these ranges to real RootsMap/fabric leases and a
+routed slot-address table. This commit implements neither DMA paging
+nor compressed tensor admission. Existing --moe-native is unchanged;
+reuse the already compiled RAX archive and build the C++ probe only.
