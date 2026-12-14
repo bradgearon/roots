@@ -11,6 +11,16 @@ class Runtime {
     Compression compression_;
     Planner planner_;
 public:
+    mixed::Plan compile_mixed(const mixed::Program& program) const {return mixed::compile(program);}
+    mixed::Stats execute_mixed(roots::memory::fabric& owner,const mixed::Program& program,
+            const std::vector<mixed::Binding>& bindings,
+            const std::vector<std::shared_ptr<roots::memory::rootsmap_reader>>& readers={},
+            mixed::TensorProvider* provider=nullptr) const {
+        return mixed::execute(owner,program,bindings,readers,provider);
+    }
+    // Emits existing trusted PTX inventory for all tensor nodes, not native
+    // compressed kernels or storage instructions.
+    void emit_mixed_aot(const mixed::Program& program,const std::filesystem::path& directory) const;
     const Planner& planner() const noexcept {return planner_;}
     const Compiler& compiler() const noexcept {return compiler_;}
     const Compression& compression() const noexcept {return compression_;}

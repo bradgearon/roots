@@ -88,13 +88,18 @@ inline std::vector<operand> accesses(const Operation& operation){
 inline Plan compile(const Program& program){
     if(program.empty()||program.size()>1024)throw std::length_error("mixed program node limit");
     Plan p;std::map<uint64_t,std::vector<size_t>> history;
-    size_t total_ranges=0;
+    size_t total_ranges=0;uint64_t work=0;
     for(size_t i=0;i<program.size();++i){
         isa::graph_node node;node.instructions={i,1};node.ranges=accesses(program[i]);
+        if(auto t=std::get_if<Tensor>(&program[i])){
+            auto amount=isa::validate(t->program);
+            if(amount>UINT64_MAX-work)throw std::overflow_error("mixed work overflow");
+            work+=amount;
+        }
         total_ranges+=node.ranges.size();if(total_ranges>16384)throw std::length_error("mixed range limit");
         isa::append_dependency_node(p.dependencies,history,std::move(node));
     }
-    return p;
+    p.dependencies.work=work;return p;
 }
 // Trusted, owner-bound device adapter (e.g. existing CUDA/RAX executor).
 // Supports must be side-effect free; execute must retire even on failure.
@@ -102,6 +107,31 @@ struct TensorProvider {
     virtual ~TensorProvider()=default;
     virtual bool supports(const Tensor&,const std::vector<Binding>&) const=0;
     virtual void execute(mem::fabric&,const Tensor&,const std::vector<Binding>&)=0;
+};
+// Explicit mapped RAM reference route, no automatic device readback.
+class MappedRamProvider final:public TensorProvider {
+public:
+    bool supports(const Tensor&,const std::vector<Binding>& b)const override{
+        return std::all_of(b.begin(),b.end(),[](auto& x){return x.base.space==mem::address_space::system_memory;});
+    }
+    void execute(mem::fabric& f,const Tensor& t,const std::vector<Binding>& b)override{
+        std::vector<mem::fabric::native_binding> req;
+        for(auto x:b)req.push_back({x.base,x.extent,x.writable});
+        f.with_allocations(req,[&](auto& spans){
+            std::vector<isa::host_binding> host;
+            for(size_t i=0;i<b.size();++i){
+                auto* ptr=spans[i].data->direct_host_destination(spans[i].offset,spans[i].length);
+                if(!ptr)throw std::runtime_error("missing mapped RAM");
+                host.push_back({b[i].object,static_cast<unsigned char*>(ptr),b[i].extent,b[i].writable});
+            }
+            struct Finish {
+                const std::vector<Binding>& b;
+                const std::vector<mem::fabric::native_span>& spans;
+                ~Finish(){for(size_t i=0;i<b.size();++i)if(b[i].writable)spans[i].data->finish_mapped_write();}
+            } finish{b,spans};
+            isa::execute_reference(t.program,host,t.fuse);
+        });
+    }
 };
 inline const Binding& binding(const std::vector<Binding>& b,uint64_t id){
     auto i=std::find_if(b.begin(),b.end(),[&](auto& x){return x.object==id;});
@@ -160,14 +190,17 @@ inline Stats execute(mem::fabric& f,const Program& program,const std::vector<Bin
         }
     }
     f.with_allocations(preflight,[](const auto&){});
+    // Reuse one bounded staging pipeline across all reads in this submission.
+    // The reader and its persistent shard workers remain owned by the caller.
+    std::unique_ptr<mem::rootsmap_pipeline> pipeline;
     Stats stats;
     for(auto& wave:plan.dependencies.waves)for(auto index:wave){
         std::visit([&](const auto& op){
             using O=std::decay_t<decltype(op)>;
             if constexpr(std::is_same_v<O,Read>){
                 auto dst=locate(bindings,op.destination);
-                mem::rootsmap_pipeline pipeline(8*mem::striped::mib,true);
-                pipeline.read(*readers[op.reader],op.offset,op.destination.bytes,[&](mem::bytes offset,const void* data,size_t n){
+                if(!pipeline)pipeline=std::make_unique<mem::rootsmap_pipeline>(8*mem::striped::mib,true);
+                pipeline->read(*readers[op.reader],op.offset,op.destination.bytes,[&](mem::bytes offset,const void* data,size_t n){
                     f.upload(mem::fabric::offset(dst,offset),data,n);
                 });stats.read_bytes+=op.destination.bytes;
             }else if constexpr(std::is_same_v<O,Move>){

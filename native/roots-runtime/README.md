@@ -101,3 +101,10 @@ synchronous inside the owner's exclusive job, serial by ready wave; failure
 aborts without retry and the caller must not publish partial results.
 No full-model integration, remote ISA, implicit decompression, or async
 overlap claims. The mixed contract test uses real RootsMap and RAM providers.
+
+Runtime::compile_mixed / execute_mixed / emit_mixed_aot expose the mixed
+program through the facade. MappedRamProvider is an explicit mapped CPU
+reference adapter; the caller must supply real RAM allocations that support
+direct_host_destination. AOT collects existing tensor PTX modules, not
+storage or RCT/RCP binaries. One bounded RootsMap pipeline is reused per
+submission; no new persistent storage owner is constructed.
