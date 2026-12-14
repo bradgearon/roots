@@ -1,4 +1,5 @@
 #include "windows-memory-telemetry.h"
+#include "../docker-fabric/windows-video-scan.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -13,6 +14,8 @@ void usage(){
     std::wcout<<L"hardware memory [--device gpuN|LUID] [--segments|--allocations|--process PID|--processes|--residency|--watch|--activity|--pressure|--physical|--topology]\n"
       L"                [--interval-ms N] [--count N] [--delta] [--json|--bytes]\n"
       L"hardware memory --list [--json]\n"
+      L"hardware memory --scan-video [--pipe NAME] [--start-chunk N] [--probe-count N] [--hot]\n"
+      L"  Video scan: existing opt-in Fabric publications only; offsets are publication-relative.\n"
       L"gpuN = DXGI high-performance order. JSON watch is one object per line; all JSON sizes are bytes.\n";
 }
 unsigned number(const std::wstring& t,unsigned min,unsigned max){
@@ -178,7 +181,74 @@ void begin(const adapter& a,unsigned i,const std::wstring& mode){
     else adapter_out(a,i);
 }
 void finish(){if(json)std::wcout<<L"}\n";std::wcout.flush();}
+int scan_video(int argc,wchar_t** argv){
+    namespace video=roots::memory::video_scan;
+    video::scan_options options;options.sequential=true;
+    std::vector<std::string> pipes;bool hot=false,start=false;
+    for(int i=3;i<argc;++i){
+        std::wstring arg=argv[i];
+        auto next=[&](){if(++i>=argc)throw std::invalid_argument("missing video option");return std::wstring(argv[i]);};
+        if(arg==L"--pipe"){
+            if(!pipes.empty())throw std::invalid_argument("duplicate pipe");
+            auto name=next();
+            if(name.empty()||name.size()>64||name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::wstring::npos)
+                throw std::invalid_argument("invalid Fabric pipe name");
+            pipes.emplace_back(name.begin(),name.end());
+        }else if(arg==L"--probe-count")options.max_probes=number(next(),1,256);
+        else if(arg==L"--start-chunk"){options.start_chunk=number(next(),0,1000000000);start=true;}
+        else if(arg==L"--hot"){options.sequential=false;hot=true;}
+        else throw std::invalid_argument("unknown video scan option");
+    }
+    if(hot&&start)throw std::invalid_argument("--hot and --start-chunk are mutually exclusive");
+    if(pipes.empty())pipes=video::existing_endpoints();
+    std::cout<<"video_scan source=existing_fabric_publications raw_gpu_address_access=no chunk_bytes="<<video::probe
+             <<" endpoints="<<pipes.size()<<" mode="<<(hot?"hot":"sequential")<<"\n";
+    if(pipes.empty()){
+        std::cout<<"No existing RootsFabric endpoints found. GPU telemetry does not expose readable native addresses.\n";
+        return 1;
+    }
+    if(!SetConsoleCtrlHandler(stop,TRUE))throw std::runtime_error("console handler failed");
+    struct handler_guard{~handler_guard(){SetConsoleCtrlHandler(stop,FALSE);}} guard;
+    std::atomic<bool> cancelled{false};
+    // Scanner accepts stop=true, while the existing Ctrl-C handler records
+    // running=false. Mirror that flag on a small bounded polling thread.
+    std::atomic<bool> finished{false};
+    std::thread watcher([&]{while(!finished){if(!running){cancelled=true;break;}std::this_thread::sleep_for(std::chrono::milliseconds(20));}});
+    struct join_guard{std::atomic<bool>& done;std::thread& t;~join_guard(){done=true;t.join();}} join{finished,watcher};
+    unsigned readable=0,total=0;
+    for(const auto& pipe:pipes){
+        if(cancelled)break;
+        try{
+            video::scan_stats stats;
+            auto found=video::scan(pipe,cancelled,options,&stats);
+            ++readable;total+=static_cast<unsigned>(found.size());
+            std::cout<<"pipe="<<pipe<<" regions="<<stats.regions<<" logical_bytes="<<stats.logical_bytes
+                     <<" probes_attempted="<<stats.probes_attempted<<" probes_read="<<stats.probes_read
+                     <<" bytes_read="<<stats.bytes_read<<" read_failures="<<stats.read_failures
+                     <<" changed_probes="<<stats.changed_probes<<" candidates="<<found.size()
+                     <<" next_chunk="<<stats.next_chunk<<" more="<<(stats.more?"yes":"no")<<"\n";
+            for(const auto& c:found){
+                std::cout<<"  region="<<c.r.name<<" instance="<<c.r.instance<<" generation="<<c.r.gen
+                         <<" offset="<<c.offset<<" offset_hex=0x"<<std::hex<<c.offset<<std::dec
+                         <<" bytes="<<c.size<<" format="<<video::label(c.f)<<" width="<<c.w<<" height="<<c.h
+                         <<" evidence="<<(c.w?"raw_layout_guess":"encoded_signature")
+                         <<" score="<<std::fixed<<std::setprecision(1)<<c.score<<" confirmed_video=no\n";
+            }
+        }catch(const std::exception& e){std::cout<<"pipe="<<pipe<<" readable=no reason="<<e.what()<<'\n';}
+        std::cout.flush();
+    }
+    std::cout<<"scan_complete="<<(cancelled?"no":"yes")<<" readable_endpoints="<<readable<<" candidates="<<total<<"\n";
+    return readable?0:1;
+}
 bool self_test(){
+    namespace video=roots::memory::video_scan;
+    if(video::frame_size(video::format::bgra,1920,1080)!=8294400||
+       video::frame_size(video::format::nv12,1280,720)!=1382400||
+       video::frame_size(video::format::nv12,3,3)!=0)return false;
+    std::vector<unsigned char> avc={0,0,1,0x67,1,0,0,1,0x68,1,0,0,1,0x65,1};
+    auto signatures=video::encoded_signatures(avc);
+    if(signatures.empty()||signatures.front().f!=video::format::h264||signatures.front().offset!=0||
+       !video::encoded_signatures(std::vector<unsigned char>(4096)).empty())return false;
     const std::wstring luid=L"0x00000000_0x00019c2a";
     auto id=match_process_instance(L"pid_2864_luid_"+luid+L"_phys_0",luid);
     if(!id||*id!=2864||match_process_instance(L"pid_2864_luid_"+luid+L"_phys_1",luid)
@@ -194,6 +264,7 @@ int wmain(int argc,wchar_t** argv){
         if(argc==2&&std::wstring(argv[1])==L"--self-test")return self_test()?0:1;
         if(argc==2&&(std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h")){usage();return 0;}
         if(argc<2||std::wstring(argv[1])!=L"memory"){usage();return 2;}
+        if(argc>=3&&std::wstring(argv[2])==L"--scan-video")return scan_video(argc,argv);
         std::wstring mode,device=L"gpu0";unsigned pid=0,interval=1000,count=0;
         bool list=false,interval_set=false,count_set=false,device_set=false,delta=false;
         for(int i=2;i<argc;++i){

@@ -16,8 +16,8 @@ namespace job=local_job;
 using namespace std::chrono_literals;
 constexpr size_t cap=8*1024*1024,probe=64*1024;
 struct region{std::string name,gen,instance;uint64_t length=0,segment=0,hot=0,hot_length=0,commits=0;};
-enum class format{bgra,rgba,bgr,rgb,nv12,i420,gray,jpeg,png};
-inline const char* label(format f){switch(f){case format::bgra:return "BGRA";case format::rgba:return "RGBA";case format::bgr:return "BGR24";case format::rgb:return "RGB24";case format::nv12:return "NV12";case format::i420:return "I420";case format::gray:return "GRAY";case format::jpeg:return "JPEG";case format::png:return "PNG";}return "?";}
+enum class format{bgra,rgba,bgr,rgb,nv12,i420,gray,jpeg,png,h264,hevc,mpegts,mp4};
+inline const char* label(format f){switch(f){case format::bgra:return "BGRA";case format::rgba:return "RGBA";case format::bgr:return "BGR24";case format::rgb:return "RGB24";case format::nv12:return "NV12";case format::i420:return "I420";case format::gray:return "GRAY";case format::jpeg:return "JPEG";case format::png:return "PNG";case format::h264:return "H264";case format::hevc:return "HEVC";case format::mpegts:return "MPEG-TS";case format::mp4:return "MP4";}return "?";}
 struct candidate{region r;uint64_t offset=0;size_t size=0;unsigned w=0,h=0;format f=format::bgra;double score=0;};
 struct image{unsigned w=0,h=0;std::vector<uint32_t> pixels;};
 struct sample{std::vector<unsigned char> data;std::string gen;};
@@ -78,6 +78,39 @@ inline double raw_score(const std::vector<unsigned char>& data,format f,unsigned
     if(sd<3||std::max(hd,vd)>std::max(12.,sd*.75)||std::max(hd,vd)<.1)return 0;
     if(na&&alpha/na<.85)return 0;
     return 35+25*(1-std::min(1.,(hd+vd)/(2*sd)))+(na?10*alpha/na:0);
+}
+struct signature_hit {size_t offset;format f;};
+inline std::vector<signature_hit> encoded_signatures(const std::vector<unsigned char>& data){
+    std::vector<signature_hit> hits;
+    std::array<size_t,32> avc;avc.fill(SIZE_MAX);
+    std::array<size_t,64> hevc;hevc.fill(SIZE_MAX);
+    for(size_t i=0;i+5<=data.size();++i){
+        if(data[i]!=0||data[i+1]!=0)continue;
+        size_t start=0;
+        if(data[i+2]==1)start=i+3;
+        else if(data[i+2]==0&&data[i+3]==1)start=i+4;
+        if(!start||start+1>=data.size()||(data[start]&128))continue;
+        auto a=data[start]&31,b=(data[start]>>1)&63;
+        if(avc[a]==SIZE_MAX)avc[a]=i;
+        if((data[start+1]&7)&&hevc[b]==SIZE_MAX)hevc[b]=i;
+        i=start-1;
+    }
+    if(avc[7]!=SIZE_MAX&&avc[8]!=SIZE_MAX&&avc[5]!=SIZE_MAX)
+        hits.push_back({std::min({avc[7],avc[8],avc[5]}),format::h264});
+    if(hevc[32]!=SIZE_MAX&&hevc[33]!=SIZE_MAX&&hevc[34]!=SIZE_MAX&&
+       (hevc[19]!=SIZE_MAX||hevc[20]!=SIZE_MAX||hevc[21]!=SIZE_MAX))
+        hits.push_back({std::min({hevc[32],hevc[33],hevc[34]}),format::hevc});
+    for(size_t i=0;i<188&&i+4*188<data.size();++i){
+        bool valid=true;
+        for(size_t j=0;j<5;++j)valid=valid&&data[i+j*188]==0x47;
+        if(valid){hits.push_back({i,format::mpegts});break;}
+    }
+    for(size_t i=0;i+12<=data.size();++i){
+        if(data[i+4]!='f'||data[i+5]!='t'||data[i+6]!='y'||data[i+7]!='p')continue;
+        auto n=(uint32_t(data[i])<<24)|(uint32_t(data[i+1])<<16)|(uint32_t(data[i+2])<<8)|data[i+3];
+        if(n>=16&&n<=4096&&n<=data.size()-i){hits.push_back({i,format::mp4});break;}
+    }
+    return hits;
 }
 struct scan_stats {uint64_t regions=0,logical_bytes=0,probes_attempted=0,probes_read=0,bytes_read=0,read_failures=0,changed_probes=0,next_chunk=0;bool more=false;};
 struct scan_options {unsigned max_probes=64;uint64_t start_chunk=0;bool sequential=false;};
@@ -142,6 +175,10 @@ inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>
                     }
                 };
                 signature(jpg,format::jpeg);signature(png,format::png);
+                for(const auto& hit:encoded_signatures(s.data)){
+                    auto off=at+hit.offset;
+                    found.push_back({r,off,static_cast<size_t>(std::min<uint64_t>(cap,r.length-off)),0,0,hit.f,90+bonus});
+                }
                 for(auto [w,h]:dims)for(auto f:{format::bgra,format::rgba,format::bgr,format::rgb,format::nv12,format::i420,format::gray}){
                     auto n=frame_size(f,w,h);
                     if(!n||n>cap||n>r.length-at)continue;

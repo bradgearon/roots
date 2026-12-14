@@ -114,7 +114,7 @@ struct app{
                         auto s=read(pipe,*i,c.offset,c.size);auto im=decode(s.data,c,factory.Get());last_gen=s.gen;
                         std::ostringstream text;text<<index+1<<"/"<<channels.size()<<"  "<<c.r.name<<" +0x"<<std::hex<<c.offset<<std::dec<<"  "<<label(c.f)<<" "<<im.w<<"x"<<im.h;
                         if(c.w)text<<" (inferred layout)";
-                        if(im.pixels.empty())text<<" - no decoded frame";
+                        if(im.pixels.empty())text<<(c.f==format::h264||c.f==format::hevc||c.f==format::mpegts||c.f==format::mp4?" - encoded candidate; decoder not implemented":" - no decoded frame");
                         show(std::move(im),text.str());
                     }
                 }
