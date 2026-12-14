@@ -2,6 +2,7 @@
 #include "windows-video-scan.h"
 #include "video-navigation.h"
 #include "desktop-preview.h"
+#include "vlc-preview.h"
 #ifdef ROOTS_VIDEO_CUDA_PREVIEW
 #include "cuda-preview-demo.h"
 #endif
@@ -69,7 +70,9 @@ static image decode(const std::vector<unsigned char>& data,const candidate& c,IW
 struct app{
     std::string pipe;
     std::atomic<bool> stop{false};
-    bool cuda_test=false,desktop=false;int cuda_device=0;unsigned output=0;
+    bool cuda_test=false,desktop=false,stream=false;int cuda_device=0;unsigned output=0;
+    std::vector<std::string> inputs;std::filesystem::path vlc_dir;
+    HWND stream_host=nullptr,previous_button=nullptr,next_button=nullptr;
     std::mutex action_lock;std::deque<int> actions;
     void enqueue(int code){std::lock_guard guard(action_lock);if(actions.size()<128)actions.push_back(code);}
     std::deque<int> take_actions(){std::lock_guard guard(action_lock);std::deque<int> out;out.swap(actions);return out;}
@@ -130,7 +133,46 @@ struct app{
             std::this_thread::sleep_for(30ms);
         }
     }
+    void run_stream(){
+        namespace vlc=roots::memory::vlc_preview;
+        try{
+            vlc::source player(vlc_dir.empty()?vlc::default_directory():vlc_dir,stream_host);
+            size_t index=0;bool reconnect=true,was_paused=false;
+            std::string last;
+            while(!stop){
+                auto pending=take_actions();
+                for(int a:pending){
+                    if(a==1||a==2){index=(index+(a==1?inputs.size()-1:1))%inputs.size();reconnect=true;paused=false;}
+                    else if(a==5){reconnect=true;paused=false;}
+                }
+                try{
+                    if(reconnect&&!stop){
+                        show({},"VLC | Opening source "+std::to_string(index+1)+"/"+std::to_string(inputs.size()));
+                        reconnect=false;player.tune(inputs[index]);was_paused=false;last.clear();
+                    }
+                    if(paused!=was_paused){was_paused=paused;player.pause(was_paused);}
+                    auto status="VLC | Channel "+std::to_string(index+1)+"/"+std::to_string(inputs.size())+
+                        (vlc::stream_location(inputs[index])?" | network stream | ":" | local media | ")+player.state();
+                    if(status!=last){show({},status);last=status;}
+                }catch(const std::exception& e){
+                    show({},std::string("VLC | ")+e.what()+" | R to retry");
+                    // Wait for a deliberate retry or channel change rather than spin.
+                    while(!stop){
+                        auto commands=take_actions();bool retry=false;
+                        for(int a:commands){if(a==1||a==2){index=(index+(a==1?inputs.size()-1:1))%inputs.size();retry=true;}else if(a==5)retry=true;}
+                        if(retry){reconnect=true;paused=false;break;}
+                        std::this_thread::sleep_for(50ms);
+                    }
+                }
+                std::this_thread::sleep_for(50ms);
+            }
+        }catch(const std::exception& e){
+            show({},std::string("VLC | ")+e.what());
+            while(!stop)std::this_thread::sleep_for(50ms);
+        }
+    }
     void run(){
+        if(stream){run_stream();return;}
         if(desktop){run_desktop();return;}
         auto hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         ComPtr<IWICImagingFactory> factory;
@@ -202,9 +244,30 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
     case WM_KEYDOWN:
         if(w==VK_LEFT)a->enqueue(1);else if(w==VK_RIGHT)a->enqueue(2);else if(w==VK_UP)a->enqueue(3);else if(w==VK_DOWN)a->enqueue(4);
         else if(w=='R')a->enqueue(5);else if(w==VK_SPACE)a->paused=!a->paused;
-        else if(w==VK_ESCAPE||w=='Q')DestroyWindow(hwnd);
+        else if(w==VK_ESCAPE||w=='Q')SendMessageW(hwnd,WM_CLOSE,0,0);
         InvalidateRect(hwnd,nullptr,FALSE);return 0;
-    case WM_APP+1:case WM_SIZE:InvalidateRect(hwnd,nullptr,FALSE);return 0;
+    case WM_COMMAND:
+        if(a->stream&&(LOWORD(w)==101||LOWORD(w)==102)){
+            a->enqueue(LOWORD(w)==101?1:2);SetFocus(hwnd);return 0;
+        }break;
+    case WM_CLOSE:
+        if(a->stream){
+            a->stop=true;
+            // The decoder must stop before its HWND is destroyed.
+            SetWindowTextW(hwnd,L"Roots Video Tuner - closing stream");
+            return 0;
+        }
+        DestroyWindow(hwnd);return 0;
+    case WM_APP+2:DestroyWindow(hwnd);return 0;
+    case WM_SIZE:
+        if(a->stream_host){
+            RECT rc{};GetClientRect(hwnd,&rc);
+            MoveWindow(a->stream_host,0,28,std::max<LONG>(1,rc.right),std::max<LONG>(1,rc.bottom-70),TRUE);
+            MoveWindow(a->previous_button,8,std::max<LONG>(28,rc.bottom-36),85,28,TRUE);
+            MoveWindow(a->next_button,100,std::max<LONG>(28,rc.bottom-36),85,28,TRUE);
+        }
+        InvalidateRect(hwnd,nullptr,FALSE);return 0;
+    case WM_APP+1:InvalidateRect(hwnd,nullptr,FALSE);return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{
         PAINTSTRUCT ps{};auto dc=BeginPaint(hwnd,&ps);RECT rc{};GetClientRect(hwnd,&rc);
@@ -222,7 +285,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
         SetTextColor(dc,RGB(230,230,230));SetBkMode(dc,TRANSPARENT);
         auto line=(a->paused?"PAUSED | ":"")+a->status;
         TextOutA(dc,8,6,line.c_str(),static_cast<int>(line.size()));
-        const char* help=a->desktop?"Left/Right: motion region   R: rescan   Space: pause   Q: quit":"Left/Right: tune   Up/Down: format   R: rescan   Space: pause   Q: quit";
+        const char* help=a->stream?"                            Left/Right: tune   R: reconnect   Space: pause   Q: quit":a->desktop?"Left/Right: motion region   R: rescan   Space: pause   Q: quit":"Left/Right: tune   Up/Down: format   R: rescan   Space: pause   Q: quit";
         TextOutA(dc,8,std::max<LONG>(24,rc.bottom-20),help,static_cast<int>(std::strlen(help)));
         EndPaint(hwnd,&ps);return 0;
     }
@@ -233,7 +296,20 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
 int main(int argc,char** argv){
     try{
         app a;
-        if(argc>=2&&std::string_view(argv[1])=="--desktop"){
+        if(argc>=2&&std::string_view(argv[1])=="--stream"){
+            a.stream=true;
+            for(int i=1;i<argc;++i){
+                const std::string_view arg=argv[i];
+                if(arg=="--stream"){
+                    if(++i>=argc||a.inputs.size()>=32||!argv[i][0])throw std::invalid_argument("supply 1..32 explicit --stream sources");
+                    a.inputs.emplace_back(argv[i]);
+                }else if(arg=="--vlc-dir"){
+                    if(++i>=argc||!a.vlc_dir.empty())throw std::invalid_argument("--vlc-dir requires one directory");
+                    a.vlc_dir=argv[i];
+                }else throw std::invalid_argument("usage: fabric-video --stream FILE_OR_URL [--stream FILE_OR_URL] [--vlc-dir DIR]");
+            }
+            if(a.inputs.empty())throw std::invalid_argument("no stream source");
+        }else if(argc>=2&&std::string_view(argv[1])=="--desktop"){
             if(argc!=2&&argc!=4)throw std::invalid_argument("usage: fabric-video --desktop [--output N]");
             a.desktop=true;
             if(argc==4){
@@ -258,14 +334,22 @@ int main(int argc,char** argv){
             if(argc>3||(argc==3&&std::string_view(argv[2])!="--scan-only"))throw std::invalid_argument("usage: fabric-video [PIPE_NAME] [--scan-only]");
             a.pipe=argc>=2?argv[1]:"video";(void)job::pipe_name(a.pipe);
         }
-        if(!a.cuda_test&&!a.desktop&&argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
+        if(!a.cuda_test&&!a.desktop&&!a.stream&&argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
         if(a.desktop)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RootsFabricVideo";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
         job::check(RegisterClassW(&wc)!=0,"register window");
-        a.hwnd=CreateWindowExW(0,wc.lpszClassName,L"Roots Video Tuner",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,1000,650,nullptr,nullptr,wc.hInstance,&a);
+        a.hwnd=CreateWindowExW(0,wc.lpszClassName,L"Roots Video Tuner",WS_OVERLAPPEDWINDOW|WS_VISIBLE|(a.stream?WS_CLIPCHILDREN:0),CW_USEDEFAULT,CW_USEDEFAULT,1000,650,nullptr,nullptr,wc.hInstance,&a);
         job::check(a.hwnd!=nullptr,"create window");
         if(a.desktop)(void)SetWindowDisplayAffinity(a.hwnd,0x11); // WDA_EXCLUDEFROMCAPTURE on supported Windows
-        a.worker=std::thread([&]{a.run();});
+        if(a.stream){
+            a.stream_host=CreateWindowExW(0,L"STATIC",nullptr,WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN|SS_BLACKRECT,0,28,1,1,a.hwnd,nullptr,wc.hInstance,nullptr);
+            a.previous_button=CreateWindowExW(0,L"BUTTON",L"Previous",WS_CHILD|WS_VISIBLE,0,0,85,28,a.hwnd,reinterpret_cast<HMENU>(101),wc.hInstance,nullptr);
+            a.next_button=CreateWindowExW(0,L"BUTTON",L"Next",WS_CHILD|WS_VISIBLE,0,0,85,28,a.hwnd,reinterpret_cast<HMENU>(102),wc.hInstance,nullptr);
+            job::check(a.stream_host&&a.previous_button&&a.next_button,"create VLC video host");
+            SendMessageW(a.hwnd,WM_SIZE,0,0);
+            SetFocus(a.hwnd);
+        }
+        a.worker=std::thread([&]{a.run();if(a.stream)PostMessageW(a.hwnd,WM_APP+2,0,0);});
         MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
         a.stop=true;a.worker.join();return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
