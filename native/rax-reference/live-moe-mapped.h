@@ -20,6 +20,12 @@ class MappedExecutor final:public Executor {
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false;
+    // Online workers learn only from retired, actually executed routes.
+    // Bound swaps per request and never wait for a pending weight copy.
+    std::vector<std::uint64_t> recent_;
+    unsigned worker_tokens_=0,worker_swaps_=0;
+    std::uint64_t worker_batches_=0,worker_replacements_=0;
+    static constexpr unsigned worker_interval_=16,worker_batch_=8,worker_request_cap_=64;
     std::uint64_t evictions_=0,rebalance_batches_=0;
     double rebalance_ms_=0;
     std::vector<std::size_t> queued_,pending_;
@@ -210,7 +216,7 @@ public:
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
-        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_){
+        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
         need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
@@ -364,6 +370,7 @@ public:
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
                 const auto index=i*experts+packet[slots+j];
                 ++demand_[index];
+                if(catalog_.elastic_workers&&request_active_&&!memo_hit&&recent_[index]!=UINT64_MAX)++recent_[index];
                 if(request_active_&&catalog_.adaptive_backfill&&!ready_)++request_demand_[index];
                 if(memo_hit)++memo_slots_;
                 else if(resident_[index])++gpu_slots_;
@@ -383,6 +390,16 @@ public:
         for(auto index:missing)enqueue(index);
         ++token_count_;active_=false;compute_=nullptr;
         service_promotions(false);
+        if(catalog_.elastic_workers&&request_active_){
+            if(worker_tokens_<worker_interval_)++worker_tokens_;
+            if(worker_tokens_>=worker_interval_&&pending_.empty()&&queued_.empty()){
+                // The token and prior copy lanes have retired. Publish
+                // RAM aliases before reusing any victim slot.
+                rebalance(true);
+                for(auto& n:recent_)n/=2;
+                worker_tokens_=0;
+            }
+        }
     }
     void ready_refill(){
         if(!ready_||active_||request_active_||!pending_.empty()||!queued_.empty())return;
@@ -398,18 +415,25 @@ public:
         need(!active_&&!request_active_,"mapped request boundary");
         if(ready_){service_promotions(false);ready_refill();ready_->begin();}
         request_active_=true;
+        if(catalog_.elastic_workers){worker_tokens_=worker_swaps_=0;std::fill(recent_.begin(),recent_.end(),0);}
         if(catalog_.adaptive_backfill&&!ready_)std::fill(request_demand_.begin(),request_demand_.end(),0);
     }
-    void rebalance(){
-        if(!catalog_.adaptive_backfill||!rebalance_due_||request_active_)return;
+    void rebalance(bool online=false){
+        if(!catalog_.adaptive_backfill)return;
+        if(online){
+            if(!catalog_.elastic_workers||!request_active_||worker_swaps_>=worker_request_cap_)return;
+        }else if(!rebalance_due_||request_active_)return;
         need(!active_,"mapped rebalance during token");
         // Do not wait on an outstanding bulk transfer or touch its
         // pinned address-table staging while the event is pending.
         if(!pending_.empty()||!queued_.empty())return;
-        rebalance_due_=false;
+        if(!online)rebalance_due_=false;
         if(!capacity_||capacity_==entries_||used_!=capacity_)return;
         const auto start=Clock::now();
-        const auto changes=roots::rax2::backfill::choose(heat_,resident_);
+        const auto changes=online?
+            roots::rax2::backfill::choose_workers(heat_,recent_,resident_,
+                std::min(worker_batch_,worker_request_cap_-worker_swaps_)):
+            roots::rax2::backfill::choose(heat_,resident_);
         if(changes.empty())return;
         slots_ledger_.check(resident_);
         for(const auto& change:changes){
@@ -437,6 +461,9 @@ public:
         for(const auto& change:changes)enqueue(change.incoming);
         need(queued_.size()==changes.size(),"mapped replacement reservation");
         submit_queued();++rebalance_batches_;rebalance_ms_+=elapsed(start);
+        if(online){
+            worker_swaps_+=unsigned(changes.size());++worker_batches_;worker_replacements_+=changes.size();
+        }
     }
     void finish_request(){
         need(request_active_&&!active_,"mapped request retirement");
@@ -467,6 +494,9 @@ public:
         submit_queued();
     }
     bool elastic_pool()const noexcept{return catalog_.elastic;}
+    bool elastic_workers()const noexcept{return catalog_.elastic_workers;}
+    std::uint64_t worker_batches()const noexcept{return worker_batches_;}
+    std::uint64_t worker_replacements()const noexcept{return worker_replacements_;}
     std::uint64_t pool_segments()const noexcept{return segments_.size();}
     std::uint64_t pool_resizes()const noexcept{return resize_count_;}
     std::uint64_t pool_retired_slots()const noexcept{return resize_retired_;}
@@ -570,6 +600,8 @@ public:
             <<" promoted_experts="<<used_<<" gpu_evictions="<<evictions_<<" gpu_pool_bytes="<<capacity_*one_
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
             <<" rebalance_batches="<<rebalance_batches_<<" rebalance_ms="<<rebalance_ms_
+            <<" elastic_workers="<<(catalog_.elastic_workers?"yes":"no")
+            <<" online_worker_batches="<<worker_batches_<<" online_worker_replacements="<<worker_replacements_
             <<" gpu_populated_bytes="<<used_*one_<<" gpu_budget_bytes="<<capacity_*one_
             <<" original_omitted_bytes="<<catalog_.weight_bytes
             <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-capacity_*one_

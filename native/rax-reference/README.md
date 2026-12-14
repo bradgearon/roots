@@ -1440,3 +1440,28 @@ compact input. It does not need a model file.
 Then relink roots-rax-host, first try gpu@auto+elastic at 30 GPU
 layers with operation memo unset, then enable the memo, then
 +compact. This isolates placement, resizing, memo and representation.
+
+
+### RAX hybrid elastic workers
+
+Use `gpu@auto+elastic+workers` (or `gpu@auto+workers+elastic`).
+Plain +workers and +elastic remain controls. The hybrid retains the
+four read workers, two asynchronous transfer lanes, retained RAM and
+elastic GPU segments, and request-level ready group profile. In addition,
+every 16 retired tokens it can replace up to eight cold GPU experts
+with repeatedly observed current-request experts, using decayed recent
+executed demand plus historical heat. At most 64 online replacements
+per request, in addition to the original request-boundary policy.
+No speculative IDs, no activation values or output persistence.
+No replacement while compute or a previous promotion is in flight.
+Demotion publishes mapped RAM aliases before slot reuse; both DMA lanes
+retire before new GPU addresses become visible. Existing resource limits
+and resize admission remain authoritative. Operation memo hits do not
+train the online executed-demand score.
+
+Status/report: elastic_workers=yes, online_worker_batches,
+online_worker_replacements. Compare against +workers and +elastic
+on the same diverse prompts, same VRAM budget and memo settings.
+This is a bounded experimental scheduling policy, not a performance
+guarantee or an additional host-thread pool. The existing fixed
+32-expert request-boundary policy remains for historical adaptation.

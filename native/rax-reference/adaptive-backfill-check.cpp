@@ -12,6 +12,13 @@ int main()try{
     need(choose({0,9,9},{1,0,0},1)[0].incoming==1);
     need(choose({1,2},{1,1}).empty());
     need(choose({1,2},{0,0}).empty());
+    need(worker_score(UINT64_MAX,UINT64_MAX)==UINT64_MAX);
+    need(choose_workers({0,0},{0,1},{1,0}).empty());
+    need(choose_workers({800,0},{0,2},{1,0}).empty());
+    auto worker=choose_workers({80,0,0,0},{0,4,3,1},{1,0,0,0},1);
+    need(worker.size()==1&&worker[0].incoming==1&&worker[0].outgoing==0);
+    need(choose_workers({0,0},{4,4},{1,0}).empty());
+    need(choose_workers({0,0},{0,8},{1,0},0).empty());
     std::uint64_t cases=0,moves=0;
     // Enumerate every four-expert heat vector (0..4), every residency
     // mask, and several limits. Validate order, gain, uniqueness and
