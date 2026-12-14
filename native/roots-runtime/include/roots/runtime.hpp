@@ -3,6 +3,7 @@
 #include "roots/planner.hpp"
 #include "roots/mixed.hpp"
 #include "roots/language.hpp"
+#include "roots/tiering.hpp"
 #include "roots/compression.hpp"
 namespace roots::runtime {
 // Stateless facade. Existing owners retain memory/device lifetimes.

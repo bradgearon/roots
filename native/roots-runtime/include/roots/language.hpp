@@ -13,7 +13,7 @@ struct Port {Role role;std::string contract;uint64_t bytes;};
 inline bool compatible(const Port& a,const Port& b){
     return a.role==b.role&&a.contract==b.contract&&a.bytes==b.bytes;
 }
-struct Buffer {std::string name;uint64_t object;Port port;std::string endpoint;bool initialized,writable;};
+struct Buffer {std::string name;uint64_t object;Port port;std::string endpoint;bool initialized,writable;bool peer_ingress=false;};
 struct Remote {std::string name;size_t peer;Port port;std::string endpoint;};
 struct Link {std::string from,to;double bytes_per_us,setup_us;bool qualified;};
 // Stage identity must include model/weight generation; activation contract
@@ -98,7 +98,7 @@ inline Result compile(std::string_view text,const Catalog& catalog){
     };
     auto fetch=[&](size_t s,size_t d){
         auto& a=catalog.remotes[s];auto& b=catalog.buffers[d];
-        if(!b.writable||!compatible(a.port,b.port)||consumed.contains(s)||
+        if(!b.writable||!b.peer_ingress||!compatible(a.port,b.port)||consumed.contains(s)||
            !std::isfinite(cost(a.endpoint,b.endpoint,a.port.bytes)))throw std::invalid_argument("ineligible remote movement");
         consumed.insert(s);result.program.push_back(mixed::PeerRead{a.peer,range(d)});ready[d]=true;
         result.decisions.push_back("fetch "+a.name+" -> "+b.name);
@@ -118,14 +118,25 @@ inline Result compile(std::string_view text,const Catalog& catalog){
             if(dest.port.role!=Role::weight)throw std::invalid_argument("ensure only admits immutable weight groups");
             if(ready[d]){result.decisions.push_back("reuse "+dest.name);continue;}
             double best=std::numeric_limits<double>::infinity();size_t selected=0;bool peer=false;
+            std::optional<size_t> staging;
             for(size_t i=0;i<catalog.buffers.size();++i)if(i!=d&&ready[i]&&compatible(catalog.buffers[i].port,dest.port)){
-                auto c=cost(catalog.buffers[i].endpoint,dest.endpoint,dest.port.bytes);if(c<best){best=c;selected=i;peer=false;}
+                auto c=cost(catalog.buffers[i].endpoint,dest.endpoint,dest.port.bytes);if(c<best){best=c;selected=i;peer=false;staging.reset();}
             }
             for(size_t i=0;i<catalog.remotes.size();++i)if(!consumed.contains(i)&&compatible(catalog.remotes[i].port,dest.port)){
-                auto c=cost(catalog.remotes[i].endpoint,dest.endpoint,dest.port.bytes);if(c<best){best=c;selected=i;peer=true;}
+                auto c=cost(catalog.remotes[i].endpoint,dest.endpoint,dest.port.bytes);
+                if(dest.peer_ingress&&c<best){best=c;selected=i;peer=true;staging.reset();}
+                // A GPU endpoint may require a registered RAM staging slot.
+                // Only consider already reserved writable, compatible slots.
+                for(size_t k=0;k<catalog.buffers.size();++k){
+                    auto& slot=catalog.buffers[k];
+                    if(k==d||ready[k]||!slot.writable||!slot.peer_ingress||!compatible(slot.port,dest.port))continue;
+                    auto total=cost(catalog.remotes[i].endpoint,slot.endpoint,dest.port.bytes)+cost(slot.endpoint,dest.endpoint,dest.port.bytes);
+                    if(total<best){best=total;selected=i;peer=true;staging=k;}
+                }
             }
             if(!std::isfinite(best))throw std::invalid_argument("no qualified weight movement route");
-            if(peer)fetch(selected,d);else move(selected,d);
+            if(peer&&staging){fetch(selected,*staging);move(*staging,d);}
+            else if(peer)fetch(selected,d);else move(selected,d);
         }else if(w[0]=="run"&&w.size()==5){
             auto s=stages.find(w[1]);if(s==stages.end())throw std::invalid_argument("unknown stage");
             auto& stage=catalog.stages[s->second];

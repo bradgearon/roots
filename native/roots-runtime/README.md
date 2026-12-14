@@ -145,3 +145,23 @@ No network exposure, arbitrary remote execution, live Axon transport
 binding, implicit GPU promotion, or whole-model orchestration is enabled.
 The contract test uses an in-process authenticated RM service and two
 registered toy stages, not real models or a physical network.
+
+## Tiered methods (ReadyToRun / JIT design)
+
+TieredMethod and TieredProvider select among trusted implementations of the
+same exact tensor program, generation, endpoint signature and numerical
+interface. Reference/prepared/AOT can start cold; hot JIT becomes eligible
+after successful calls and only wins if measured steady costs plus setup
+amortize over the expected reuse horizon. AOT mode admits only already ready
+native-AOT providers; those providers must enforce no-JIT themselves.
+Existing CUDA automatic mode is not strict AOT. A failed dispatch is never
+retried; only successful completion updates counters and readiness.
+This is a policy/controller over existing backends, not a new code emitter,
+.NET CLR dependency, persistent PGO store or actual hardware qualification.
+The tests exercise real RAM operations with simulated native tier labels.
+
+Peer weight placement may use an explicit preallocated RAM ingress buffer
+and then Fabric Move to a GPU endpoint. Only catalog-declared peer_ingress
+buffers are considered for RM pulls; the executor verifies actual RAM.
+This is bounded two-hop placement using supplied costs, not a global
+network discovery or reservation algorithm.

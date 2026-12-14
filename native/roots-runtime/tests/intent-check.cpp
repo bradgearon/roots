@@ -7,7 +7,7 @@ int main()try{
     rt::Runtime runtime;
     const l::Port a{l::Role::activation,"shared.embedding.v1",16},w1{l::Role::weight,"modelA.group1.v1",16},w2{l::Role::weight,"modelB.group2.v1",16};
     t::program stage{{{{1,0,16},t::dtype::f32,1,{4,0,0,0}},{{2,0,16},t::dtype::f32,1,{4,0,0,0}},{{3,0,16},t::dtype::f32,1,{4,0,0,0}}},{{t::op::mul,2,0,1}}};
-    l::Catalog catalog{{{"input",1,a,"ram",true,false},{"remote_weight",2,w1,"ram",false,true},
+    l::Catalog catalog{{{"input",1,a,"ram",true,false},{"remote_weight",2,w1,"ram",false,true,true},
         {"hidden",3,a,"ram",false,true},{"local_weight",4,w2,"cold",true,false},
         {"second_weight",5,w2,"ram",false,true},{"output",6,a,"ram",false,true}},
         {{"peer_A",0,w1,"peerA"}},{{"modelA.group1",a,w1,a,stage},{"modelB.group2",a,w2,a,stage}},
@@ -24,6 +24,13 @@ int main()try{
     rejects([&]{runtime.compile_intent(text,bad);});
     auto no_route=catalog;no_route.links[0].qualified=false;
     rejects([&]{runtime.compile_intent(text,no_route);});
+    auto staged=catalog;
+    staged.buffers[1].endpoint="gpu";staged.buffers[1].peer_ingress=false;
+    staged.buffers.push_back({"stage_ram",7,w1,"ram",false,true,true});
+    staged.links.push_back({"ram","gpu",12000,2,true});
+    auto two_hop=runtime.compile_intent("ensure remote_weight",staged);
+    check(two_hop.program.size()==2&&std::get<m::PeerRead>(two_hop.program[0]).destination.object==7&&
+        std::get<m::Move>(two_hop.program[1]).destination.object==2);
     mem::fabric peer,local;
     peer.add_device("peer",std::make_shared<mem::ram_provider>(),1024);
     local.add_device("ram",std::make_shared<mem::ram_provider>(),1024);
