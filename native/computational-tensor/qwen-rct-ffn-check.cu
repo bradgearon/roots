@@ -61,7 +61,9 @@ static double nrmse(const std::vector<float>& a,const std::vector<float>& b){
     require(ref>0,"Qwen degenerate output");return std::sqrt(err/ref);
 }
 int main(int argc,char** argv)try{
-    require(argc==3,"usage: roots-qwen-rct-ffn-check fixture-directory output.rff1");
+    require(argc==3||argc==4,"usage: roots-qwen-rct-ffn-check fixture-directory output.rff1 [correction-quota]");
+    const unsigned quota=argc==4?unsigned(std::stoul(argv[3])):8;
+    require(quota<=64,"RCT correction quota");
     fs::path root=argv[1],archive=argv[2];std::ifstream meta(root/"geometry.txt");
     std::string magic;unsigned hidden=0,inner=0;
     require(bool(meta>>magic>>hidden>>inner)&&magic=="QWFFN1"&&hidden>=256&&inner>=256&&hidden%256==0&&inner%256==0&&hidden<=16384&&inner<=16384&&uint64_t(hidden)*inner*3<=64000000,"Qwen FFN shape");
@@ -77,7 +79,7 @@ int main(int argc,char** argv)try{
         for(unsigned r=0;r<nr;r+=2048)for(unsigned c=0;c<nc;c+=4096){
             const unsigned rows=std::min(2048u,nr-r),cols=std::min(4096u,nc-c);
             auto w=read_tile(root/("w-"+std::to_string(role)+"-"+std::to_string(r)+"-"+std::to_string(c)+".bin"),rows,cols);
-            auto variants=compress(w,{rows,cols,5,0},8);require(variants.size()==1,"preferred RCT profile");
+            auto variants=compress(w,{rows,cols,5,0},int(quota));require(variants.size()==1,"preferred RCT profile");
             const auto& v=variants[0];
             p.tiles.push_back({ra::Projection(role),r,c,ra::bind(v.s,v.dict,v.residual,v.scales,v.codes,v.extra)});
         }
@@ -108,14 +110,16 @@ int main(int argc,char** argv)try{
     check_cuda(cudaStreamBeginCapture(stream.p,cudaStreamCaptureModeThreadLocal));launch();
     check_cuda(cudaStreamEndCapture(stream.p,&graph.graph));check_cuda(cudaGraphInstantiate(&graph.exec,graph.graph,0));
     double max_error=0,q8_ms=0,rct_ms=0;
+    struct events{cudaEvent_t begin{},end{};events(){check_cuda(cudaEventCreate(&begin));check_cuda(cudaEventCreate(&end));}~events(){cudaEventDestroy(begin);cudaEventDestroy(end);}} timing;
     constexpr unsigned samples=3,repeats=40;
     for(unsigned sample=0;sample<samples;++sample){
         for(auto& v:input)v=float(int(rng()%257)-128)/128.f;
         check_cuda(cudaMemcpy(x.p,input.data(),hidden*4,cudaMemcpyHostToDevice));
         check_cuda(cudaGraphLaunch(graph.exec,stream.p));check_cuda(cudaStreamSynchronize(stream.p));
-        const auto start=Clock::now();
+        check_cuda(cudaEventRecord(timing.begin,stream.p));
         for(unsigned i=0;i<repeats;++i)check_cuda(cudaGraphLaunch(graph.exec,stream.p));
-        check_cuda(cudaStreamSynchronize(stream.p));q8_ms+=ms(start)/repeats;
+        check_cuda(cudaEventRecord(timing.end,stream.p));check_cuda(cudaEventSynchronize(timing.end));
+        float elapsed=0;check_cuda(cudaEventElapsedTime(&elapsed,timing.begin,timing.end));q8_ms+=elapsed/repeats;
         check_cuda(cudaMemcpy(baseline.data(),y.p,hidden*4,cudaMemcpyDeviceToHost));
         const auto trial=rct.run(input,repeats,true);rct_ms+=trial.mean_device_ms;
         const auto independent=ra::execute_ffn(restored,input);
@@ -128,7 +132,7 @@ int main(int argc,char** argv)try{
     // whether this candidate merits real-token / waveform qualification.
     const bool candidate=max_error<=.015&&rct_ms<q8_ms*.98;
     std::cout<<std::setprecision(9)<<"qwen_rct_ffn_qualified=yes hidden="<<hidden<<" inner="<<inner
-        <<" tiles="<<restored.tiles.size()<<" q8_bytes="<<raw_bytes*3<<" rct_bytes="<<bytes
+        <<" correction_quota="<<quota<<" tiles="<<restored.tiles.size()<<" q8_bytes="<<raw_bytes*3<<" rct_bytes="<<bytes
         <<" q8_ms="<<q8_ms<<" rct_ms="<<rct_ms<<" max_output_nrmse="<<max_error
         <<" encode_ms="<<encode_ms<<" synthetic_activations=yes candidate="<<(candidate?"yes":"no")
         <<" live_route=not_enabled\n";
