@@ -6,6 +6,7 @@
 #include "fixture-source.h"
 #include "residency-policy.h"
 #include "adaptive-backfill.h"
+#include "ready-groups.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include <thread>
@@ -19,6 +20,7 @@ struct Spec{
     std::string name;
     std::uint64_t offset{},file_bytes{},expert_bytes{},weight_bytes{};
     unsigned type{},rows{},cols{},experts{};
+    rt::RoutedPlan ready_plan{};
 };
 static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char* tensor){
     Spec s;s.name=tensor;s.file_bytes=file_bytes;
@@ -33,7 +35,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
     s.cols=unsigned(ne[0]);s.rows=unsigned(ne[1]);s.experts=unsigned(ne[2]);
     rt::RoutedPlan p;
     need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,8,1,rt::Route::q8_1_shared),"catalog plan");
-    s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;
+    s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;s.ready_plan=p;
     auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
     need(base<=s.file_bytes&&off<=s.file_bytes-base,"GGUF offset");
     s.offset=base+off;
@@ -44,7 +46,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
-    bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false;
+    bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false;
     unsigned reference_layers=0;
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
@@ -64,7 +66,8 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
 }
 static Catalog inspect_catalog(const char* path,std::string_view text){
     Catalog out;
-    if(text.ends_with("+adaptive")){out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(9);}
+    if(text.ends_with("+ready")){out.ready_memo=true;out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
+    else if(text.ends_with("+adaptive")){out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(9);}
     else if(text.ends_with("+workers")){out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(8);}
     else if(text.ends_with("+async")){out.mapped=true;out.warm_ram=true;out.async_promotions=true;text.remove_suffix(6);}
     else if(text.ends_with("+mapped")){out.mapped=true;out.warm_ram=true;text.remove_suffix(7);}
@@ -91,7 +94,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text){
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
-        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive]");
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive|+ready]");
         auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
         need(first<=last&&last-first<32,"page layer range bounds (max 32)");
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
@@ -366,8 +369,13 @@ class Hook{
         for(unsigned i=3;i<GGML_MAX_SRC;++i)need(!t->src[i],"extra paged projection source");
         need(ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
             owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
-        rt::RoutedPlan p;need(rt::prepare_routed(p,spec.type,spec.rows,spec.cols,spec.experts,8,1,rt::Route::q8_1_shared),
-            "paged plan");
+        // Model-scoped immutable operation plan, prepared once when the
+        // GGUF geometry was inspected. Still check all live bindings
+        // and extents. The runtime itself validates canonical geometry.
+        const auto& p=spec.ready_plan;
+        need(p.matrix.type==spec.type&&p.matrix.rows==spec.rows&&p.matrix.cols==spec.cols&&
+            p.matrix.experts==spec.experts&&p.slots==8&&p.input_vectors==1&&
+            p.matrix.route==rt::Route::q8_1_shared,"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
             ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&
             ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=moe_workspace_cap,"paged exact extents");

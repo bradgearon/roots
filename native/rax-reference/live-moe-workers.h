@@ -9,6 +9,7 @@ class WorkerBacking {
     std::shared_ptr<mem::native_cuda_context> context_;
     mem::fabric fabric_;
     std::vector<mem::address> slabs_;
+    std::vector<mem::fabric::native_binding> ready_bindings_;
     std::uint64_t read_bytes_=0;
     double preload_ms_=0;
 public:
@@ -80,6 +81,14 @@ public:
         <<" source_bytes="<<read_bytes<<" ram_resident_bytes="<<catalog_.weight_bytes
         <<" wall_ms="<<preload_ms<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
         read_bytes_=read_bytes;preload_ms_=preload_ms;
+        ready_bindings_.reserve(catalog_.specs.size()*128);
+        for(std::size_t i=0;i<slabs_.size();++i)
+            for(unsigned e=0;e<catalog_.specs[i].experts;++e)
+                ready_bindings_.push_back({mem::fabric::offset(slabs_[i],e*one),one,false});
+        std::cout<<"rax_moe_ram_ready=yes packed_format=Q4_K ready_bytes="<<read_bytes_
+            <<" logical_expert_bindings="<<ready_bindings_.size()
+            <<" prepared_projection_plans="<<catalog_.specs.size()
+            <<" rct_reencoded=no"<<std::endl;
     }
     WorkerBacking(const WorkerBacking&)=delete;WorkerBacking& operator=(const WorkerBacking&)=delete;
     std::uint64_t source_bytes()const noexcept{return read_bytes_;}
@@ -89,10 +98,7 @@ public:
         mem::native_cuda_context::scope scope(*context_);
         const auto one=catalog_.specs.front().expert_bytes;
         need(capacity<=catalog_.weight_bytes&&capacity%one==0,"worker device pool capacity");
-        std::vector<mem::fabric::native_binding> bindings;
-        for(std::size_t i=0;i<slabs_.size();++i)
-            for(unsigned e=0;e<catalog_.specs[i].experts;++e)
-                bindings.push_back({mem::fabric::offset(slabs_[i],e*one),one,false});
+        auto bindings=ready_bindings_;
         if(capacity){
             auto pool=fabric_.allocate("gpu",capacity);
             try{

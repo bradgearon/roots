@@ -18,6 +18,8 @@ struct Completion {
     bool stopped=false,cache_telemetry=false;
     std::uint64_t expert_slots=0,expert_gpu_slots=0,expert_upload_bytes=0,expert_evictions=0,expert_pool_bytes=0,expert_populated_bytes=0;
     double backfill_ms=0;
+    bool ready_telemetry=false;
+    std::uint64_t ready_group_lookups=0,ready_group_hits=0,ready_prefetch_bytes=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -43,6 +45,7 @@ class ResidentModel {
     LoadedModel loaded_;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
+    std::unique_ptr<roots::rax2::ready::Groups> ready_;
     const llama_vocab* vocab_=nullptr;
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
@@ -160,6 +163,7 @@ public:
             <<" packed_format=Q4_K"<<std::endl;
         probe_chat_template();
         backing_=std::make_unique<WorkerBacking>(catalog_,source_,path);
+        if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size());
         build_reference();
     }
     ResidentModel(const ResidentModel&)=delete;ResidentModel& operator=(const ResidentModel&)=delete;
@@ -256,6 +260,8 @@ private:
         validate(input,n);
         const auto slots=executor.selected_slots(),hits=executor.gpu_slots();
         const auto uploads=executor.upload_bytes(),evictions=executor.evictions();
+        const auto group_lookups=ready_?ready_->lookups():0,group_hits=ready_?ready_->hits():0;
+        const auto prefetched=executor.ready_prefetch_bytes();
         executor.begin_request();
         auto out=generate(epoch,executor,input,n,observe);
         const auto boundary=Clock::now();
@@ -268,6 +274,14 @@ private:
         out.expert_evictions=executor.evictions()-evictions;
         out.expert_pool_bytes=executor.pool_bytes();
         out.expert_populated_bytes=executor.populated_bytes();
+        if(ready_){
+            out.ready_telemetry=true;
+            out.ready_group_lookups=ready_->lookups()-group_lookups;
+            out.ready_group_hits=ready_->hits()-group_hits;
+            out.ready_prefetch_bytes=executor.ready_prefetch_bytes()-prefetched;
+            need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*8==out.expert_slots,
+                "request ready group accounting");
+        }
         need(out.expert_slots==std::uint64_t(out.prompt_tokens+out.decoded_tokens)*epoch.specs.size()*8&&
             out.expert_gpu_slots<=out.expert_slots,"request expert accounting");
         return out;
@@ -340,11 +354,12 @@ public:
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
         backing_->with_pool(pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
-            MappedExecutor executor(epoch,context,spans,capacity);
+            MappedExecutor executor(epoch,context,spans,capacity,ready_.get());
             ++epochs_;
             if(!qualified_)qualify(epoch,executor);
             fn(epoch,executor);
             if(executor.stats.nodes)executor.report();
+            executor.retire_ready();
             std::cout<<"rax_api_pool_retiring=yes epoch="<<epochs_
                 <<" pool_bytes="<<pool<<std::endl;
         });
@@ -365,6 +380,14 @@ public:
             <<" gpu_evictions="<<executor.evictions()<<" uploaded_weight_bytes="<<executor.upload_bytes()
             <<" adaptive_backfill="<<(executor.adaptive_backfill()?"yes":"no")
             <<" rebalance_batches="<<executor.rebalance_batches()
+            <<" ready_group_memo="<<(ready_?"yes":"no")
+            <<" ram_ready_bytes="<<catalog_.weight_bytes
+            <<" ready_group_entries="<<(ready_?ready_->group_count():0)
+            <<" ready_group_lookups="<<(ready_?ready_->lookups():0)
+            <<" ready_group_hits="<<(ready_?ready_->hits():0)
+            <<" ready_retired_experts="<<(ready_?ready_->retired():0)
+            <<" ready_prefetch_bytes="<<executor.ready_prefetch_bytes()
+            <<" prepared_projection_plans="<<catalog_.specs.size()
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")

@@ -129,7 +129,10 @@ class RaxDecoder:
         )
         try:
             values = {k: int(record[k]) for k in numeric}
-            for k in ("gpu_evictions", "uploaded_weight_bytes", "rebalance_batches"):
+            for k in ("gpu_evictions", "uploaded_weight_bytes", "rebalance_batches",
+                      "ram_ready_bytes", "ready_group_entries", "ready_group_lookups",
+                      "ready_group_hits", "ready_retired_experts", "ready_prefetch_bytes",
+                      "prepared_projection_plans"):
                 if k in record:
                     values[k] = int(record[k])
             if (record.get("version") != "1" or
@@ -213,6 +216,17 @@ class RaxDecoder:
                 cache["expert_gpu_hit_rate"] = (cache["expert_gpu_slots"] / cache["expert_slots"]
                                                 if cache["expert_slots"] else 0.0)
                 metrics["backfill_ms"] = float(data["backfill_ms"])
+            ready_fields = ("ready_group_lookups", "ready_group_hits", "ready_prefetch_bytes")
+            if any(k in data for k in ready_fields):
+                ready = {k: int(data[k]) for k in ready_fields}
+                if (not cache or any(v < 0 for v in ready.values()) or
+                    ready["ready_group_hits"] > ready["ready_group_lookups"] or
+                    ready["ready_group_lookups"] * 8 != cache["expert_slots"] or
+                    ready["ready_prefetch_bytes"] > cache["expert_upload_bytes"]):
+                    raise ValueError("invalid ready group accounting")
+                ready["ready_group_hit_rate"] = (ready["ready_group_hits"] / ready["ready_group_lookups"]
+                                                if ready["ready_group_lookups"] else 0.0)
+                cache.update(ready)
             if (generated != len(tokens) or generated > count or not 0 <= decoded <= generated or
                 not 0 < evaluated <= self.capacity-count or
                 any(t < 0 or t >= self.vocab for t in tokens) or
