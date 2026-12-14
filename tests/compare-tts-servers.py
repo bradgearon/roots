@@ -101,7 +101,8 @@ def compare_one(a,kind,exe,work):
              ROOTS_AUDIO_PROFILE_FRAMES="1" if a.profile_predictor else "0",
              ROOTS_AUDIO_RAX=kind.removeprefix("roots-shared-rax-") if kind.startswith("roots-shared-rax-") and not kind.endswith("-mixed") else "off",
              ROOTS_AUDIO_RAX_RULES=a.rax_rules if kind=="roots-shared-rax-mixed" else "",
-             ROOTS_AUDIO_RAX_GROUP_LIMIT=str(a.rax_group_limit),ROOTS_AUDIO_RAX_WORKER=a.rax_worker)
+             ROOTS_AUDIO_RAX_GROUP_LIMIT=str(a.rax_group_limit),ROOTS_AUDIO_RAX_WORKER=a.rax_worker,
+             ROOTS_AUDIO_RAX_COALESCE="1" if a.rax_coalesce and kind.startswith("roots-shared-rax-") else "0")
     talker=a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf"
     codec=a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf"
     if native:
@@ -217,6 +218,7 @@ def compare_one(a,kind,exe,work):
                 "max_group":max((fields(line).get("max_group",0) for line in replay),default=0),
                 "max_groups":max((fields(line).get("groups",0) for line in replay),default=0),
                 "shapes":[line for line in source.splitlines() if line.startswith("qwen_rax_shape=yes")],
+                "coalesced":[line for line in source.splitlines() if line.startswith("qwen_rax_coalesced=yes")],
                 "frame_projections":max((fields(line).get("rax_projections",0) for line in frames),default=0),
                 "frame_prepared_reuses":max((fields(line).get("rax_prepared_reuses",0) for line in frames),default=0)}
     if kind.startswith("roots-shared-rax-"):
@@ -292,6 +294,7 @@ def main():
     p.add_argument("--compare-rax",nargs="+",choices=("fp32","digit8","digit8_residual","q8_1_compat","q8_1_ordered","mixed"),help="with --only-shared, compare actual RAX projection routes")
     p.add_argument("--rax-rules",default="",help="mixed route only: comma-separated NxK=route overrides; other shapes stay native")
     p.add_argument("--rax-group-limit",type=int,default=8,help="maximum compatible projections sharing one activation preparation (1..16)")
+    p.add_argument("--rax-coalesce",action="store_true",help="merge contiguous packed RAX projections into one projection when numerical policies agree")
     p.add_argument("--rax-worker",choices=("all","predictor","talker"),default="all",help="isolate RAX to the named recurrent worker")
     p.add_argument("--require-idle-gpu",action="store_true",help=argparse.SUPPRESS) # legacy flag, intentionally ignored
     p.add_argument("--profile-predictor",action="store_true",help="measure native frame upload, graph, GPU and readback timing")
@@ -306,6 +309,7 @@ def main():
     if a.compare_rax and a.compare_combined: p.error("isolate RAX from the combined talker experiment")
     if a.compare_rax: a.compare_rax=list(dict.fromkeys(a.compare_rax))
     if not 1<=a.rax_group_limit<=16: p.error("RAX group limit 1..16")
+    if a.rax_coalesce and not a.compare_rax: p.error("--rax-coalesce requires --compare-rax")
     if bool(a.rax_rules)!=bool(a.compare_rax and "mixed" in a.compare_rax): p.error("--rax-rules and mixed comparison must be used together")
     if a.only_shared and (a.compare_shared or a.compare_warp or a.compare_overlap): p.error("--only-shared is exclusive with comparison flags")
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
