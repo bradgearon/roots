@@ -13,7 +13,7 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     string? DeviceUuid = null, StorageArrayEndpoint[]? Endpoints = null,
     int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
     string? Planner = null, string Python = "python",
-    string Prompt = "Write a short C++ hello world.", int? GpuLayers = null);
+    string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false);
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)
@@ -74,6 +74,7 @@ public static partial class ModelOptimizationApi
             request.Context is < 512 or > 8192 || request.Tokens is < 16 or > 1024 ||
             request.Matrices is < 1 or > 217 || request.Workers is < 1 or > 6 ||
             request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
+            request.Coverage is not ("ffn" or "projections") ||
             string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("Invalid model plan policy.", nameof(request));
         var start = new ProcessStartInfo(request.Python) {
@@ -89,6 +90,7 @@ public static partial class ModelOptimizationApi
         Add("--model",source);Add("--cache",cache);Add("--format",request.Format);Add("--goal",request.Goal);
         Add("--context",N(request.Context));Add("--tokens",N(request.Tokens));
         Add("--matrices",N(request.Matrices));Add("--workers",N(request.Workers));Add("--prompt",request.Prompt);
+        Add("--coverage",request.Coverage);Add("--rax",request.BenchmarkQ6Rax?"q6":"off");
         if (request.Engine is not null) Add("--engine",Path.GetFullPath(request.Engine));
         if (request.Probe is not null) Add("--probe",Path.GetFullPath(request.Probe));
         if (request.Map is not null) Add("--map",Path.GetFullPath(request.Map));
