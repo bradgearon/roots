@@ -14,14 +14,17 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
     string? Planner = null, string Python = "python",
     string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false,
-    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto");
+    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto", string StoragePolicy = "auto");
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)
 {
-    public ProcessStartInfo CreateStartInfo(string? prompt = null, int? tokens = null)
+    public ProcessStartInfo CreateStartInfo(string? prompt = null, int? tokens = null,
+        string? map = null, string rax = "plan")
     {
         if (tokens is < 1 or > 1024) throw new ArgumentOutOfRangeException(nameof(tokens));
+        if (rax is not ("plan" or "off" or "all" or "q6")) throw new ArgumentException("Invalid RAX route.", nameof(rax));
+        if (Format!="rct" && (map is not null || rax is not ("plan" or "off"))) throw new ArgumentException("Explicit ingress or RAX route requires RCT.");
         var start = new ProcessStartInfo(Python) {
             UseShellExecute = false,
             WorkingDirectory = Path.GetDirectoryName(Planner)!
@@ -36,6 +39,8 @@ public sealed record PreparedModelPlan(string Python, string Planner, string Pro
             start.ArgumentList.Add("--tokens");
             start.ArgumentList.Add(tokens.Value.ToString(CultureInfo.InvariantCulture));
         }
+        if (map is not null) { start.ArgumentList.Add("--map");start.ArgumentList.Add(Path.GetFullPath(map)); }
+        if (rax!="plan") { start.ArgumentList.Add("--rax");start.ArgumentList.Add(rax); }
         return start;
     }
 }
@@ -80,6 +85,7 @@ public static partial class ModelOptimizationApi
             (request.TileVerify is not null && request.TileVerify is not ("full" or "gpu")) ||
             request.CpuShare is < 0 or > 50 || request.Qualification is not ("quick" or "full") ||
             request.RaxPolicy is not ("auto" or "off" or "all" or "q6") ||
+            request.StoragePolicy is not ("auto" or "array" or "mapped") ||
             string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("Invalid model plan policy.", nameof(request));
         var start = new ProcessStartInfo(request.Python) {
@@ -96,6 +102,7 @@ public static partial class ModelOptimizationApi
         Add("--context",N(request.Context));Add("--tokens",N(request.Tokens));
         Add("--matrices",N(request.Matrices));Add("--workers",N(request.Workers));Add("--prompt",request.Prompt);
         Add("--coverage",request.Coverage);Add("--rax",request.BenchmarkQ6Rax?"q6":request.RaxPolicy);
+        Add("--storage",request.StoragePolicy);
         Add("--encoder",request.Encoder);Add("--cpu-share",N(request.CpuShare));Add("--qualification",request.Qualification);
         if(request.TileVerify is not null) Add("--tile-verify",request.TileVerify);
         if (request.Engine is not null) Add("--engine",Path.GetFullPath(request.Engine));
