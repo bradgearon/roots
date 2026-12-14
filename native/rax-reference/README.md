@@ -279,3 +279,18 @@ the ratio if compute cost dominates. The integer proofs do not
 establish floating-point reduction equivalence or decoder quality.
 The method list describes intended lowering, not newly installed
 GPU kernels. This change adds no CUDA sources or headers.
+
+
+RAP1 also enumerates packed vs exact expanded INT8 code storage and,
+where applicable, row-local vs shared integer partial sums. Reports the
+nondominated alternatives in compulsory global bytes, integer dot4
+count, logical extraction words, extra local sum traffic and workspace.
+It will not select a fastest method solely from memory bandwidth.
+Optional --dot4-gops, --extract-gwords, --local-gbps and --launch-us
+supply a hypothetical resource profile; the minimum modeled cost
+among enumerated alternatives is reported, not measured or guaranteed
+runtime. A dot4 instruction denotes four integer multiply-accumulates,
+not one scalar FLOP. Cost omits many secondary effects. Actual
+execution requires lowering and qualification. A format candidate
+does not apply to every shape: the tensor policy keeps non-observed
+geometries and MoE on stock. This is not a cached production allowlist.

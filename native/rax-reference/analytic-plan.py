@@ -32,6 +32,7 @@ BITS = {2:4,3:4,6:5,7:5,8:8,10:2,11:3,12:4,13:5,14:6}
 # These two types have observed exact joint decoder logits on the
 # pinned backend. This is evidence, not a universal equivalence proof.
 LIVE_EXACT = {12, 13}
+LIVE_EXACT_SHAPES = {(12,2112,2816),(12,4096,2816),(13,2816,4096),(13,2816,8192)}
 SCALAR_BITS = {0:32,1:16,24:8,25:16,26:32,27:64,28:64,30:16}
 # Work in logical scalar indices. Partial order is defined independently
 # of the physical nibble and high-bit extraction implementation.
@@ -177,7 +178,68 @@ def prove():
     return {"validated":True,"formats":len(FORMATS),"quantized_formats":len(Q),
             "proof_scope":"layout partition, integer bounds and algebra only; not floating backend parity"}
 
-def plan_tensor(t,dims,bandwidth,activation_reuse=1):
+def alternatives(t, rows, cols, bandwidth, share, rates):
+    """Symbolic Pareto search over exact representation transforms.
+
+    All rates are explicit scenario inputs, not device calibration.
+    Use separate resources for dot4, logical word extraction and local
+    partial-sum traffic. The max is an ideal overlapping resource bound.
+    It excludes other instructions, cache misses and graph fragmentation.
+    """
+    f=describe(t)
+    n,b=f["block_weights"],f["block_bytes"]
+    blocks=rows*cols//n
+    packed=blocks*b
+    expanded=rows*cols+blocks*f["metadata_bytes_per_block"]
+    dots=rows*cols//4
+    affine=f["activation_partial_sum_reusable"]
+    # One precomputation per projection group. Q2_K's proposed order and
+    # Q4_K/Q5_K each have four disjoint 8-value partials per 32 codes.
+    # int16 covers [-1016,1016]. This is a planned compact layout.
+    prep=cols//32*36
+    sum_bytes=cols//32*8 if affine else 0
+    options=[]
+    for layout in ("packed","expanded_int8"):
+        # Q8_0 already has one signed byte per weight; no redundant route.
+        if layout=="expanded_int8" and BITS[t]==8:continue
+        for mode in (("row_sum","shared_sum") if affine else ("none",)):
+            shared=mode=="shared_sum"
+            wbytes=packed if layout=="packed" else expanded
+            weight_extracts=dots if layout=="packed" and BITS[t]<8 else 0
+            dot_ops=dots
+            if mode=="row_sum":dot_ops+=dots
+            if shared:dot_ops+=cols//4
+            # Preparation shared across compatible projections; compulsory
+            # weight/output bytes are never divided by share.
+            io=wbytes+4*rows+4*cols/share
+            local=rows*cols//8*2 if shared else 0
+            x={"method":layout+"_"+mode,"weight_bytes":wbytes,
+               "compulsory_global_bytes_per_projection":io,
+               "dot4_operations":dot_ops,"logical_weight_words_to_extract":weight_extracts,
+               "additional_local_sum_load_bytes":local,
+               "prepared_workspace_bytes":prep+(sum_bytes if shared else 0),
+               "activation_preparation_share_assumed":share,
+               "ideal_weight_and_io_us":io/(bandwidth*1000),
+               "implemented":False}
+            if rates:
+                terms={"memory":io/(bandwidth*1000),
+                       "dot4":dot_ops/(rates["dot4"]*1000),
+                       "extract":weight_extracts/(rates["extract"]*1000),
+                       "local_sum":local/(rates["local"]*1000)}
+                x["resource_lower_bound_us"]=max(terms.values())
+                x["scenario_bottleneck"]=max(terms,key=terms.get)
+                x["scenario_cost_us"]=max(terms.values())+rates["launch"]*(1+1/share)
+            options.append(x)
+    keys=("compulsory_global_bytes_per_projection","dot4_operations",
+          "logical_weight_words_to_extract","additional_local_sum_load_bytes",
+          "prepared_workspace_bytes")
+    def dominates(a,b):
+        return all(a[k]<=b[k] for k in keys) and any(a[k]<b[k] for k in keys)
+    for a in options:a["pareto_candidate"]=not any(dominates(b,a) for b in options)
+    best=min(options,key=lambda a:a["scenario_cost_us"])["method"] if rates else None
+    return options,best
+
+def plan_tensor(t,dims,bandwidth,activation_reuse=1,rates=None):
     if t not in FORMATS or not dims or len(dims)>4 or any(v<=0 for v in dims):
         raise ValueError("unsupported geometry")
     f=describe(t);n=f["block_weights"];b=f["block_bytes"]
@@ -195,6 +257,8 @@ def plan_tensor(t,dims,bandwidth,activation_reuse=1):
     if len(dims)<2:
         d["operation"]="scalar_or_vector_not_assumed_matvec"
         return d
+    if (t,rows,cols) not in LIVE_EXACT_SHAPES:
+        d["live_policy"]="stock"
     if experts>1:
         d["live_policy"]="stock_moe_or_stacked"
         d["expert_traffic"]="multiply one_matrix_bytes by actual active experts; do not assume all"
@@ -234,6 +298,9 @@ def plan_tensor(t,dims,bandwidth,activation_reuse=1):
                  "SUM.ORIGINAL_HALF" if f["offset"].startswith("original_sum") else
                  "CENTER.SIGNED" if f["offset"]=="centered" else "DOT.SIGNED",
                  "SCALE.GROUP","REDUCE.ORDERED"]})
+    options,best=alternatives(t,rows,cols,bandwidth,activation_reuse,rates)
+    d["candidate_transforms"]=options
+    d["scenario_preferred_transform"]=best
     return d
 
 def main():
@@ -243,27 +310,47 @@ def main():
                    help="assumed decimal GB/s (default example 960, not detected)")
     p.add_argument("--share",type=int,default=1,
                    help="assumed projections sharing one activation; not detected")
+    p.add_argument("--dot4-gops",type=float,help="assumed billions of four-lane integer dot instructions/s")
+    p.add_argument("--extract-gwords",type=float,help="assumed billions of packed logical words extracted/s")
+    p.add_argument("--local-gbps",type=float,help="assumed local memory bandwidth in decimal GB/s")
+    p.add_argument("--launch-us",type=float,default=0,help="assumed per-kernel submission cost")
     p.add_argument("--shape",nargs=3,type=int,metavar=("GGML_TYPE","ROWS","COLS"))
     p.add_argument("--json",type=pathlib.Path,help="optional RAP1 report output")
     a=p.parse_args()
     if not math.isfinite(a.bandwidth_gbps) or not 0<a.bandwidth_gbps<=1e6 or not 1<=a.share<=1024:
         p.error("invalid cost assumptions")
     if a.model and a.shape:p.error("choose model or shape")
+    inputs=(a.dot4_gops,a.extract_gwords,a.local_gbps)
+    rates=None
+    if not math.isfinite(a.launch_us) or a.launch_us<0:p.error("invalid launch cost")
+    if any(v is not None for v in inputs):
+        if not all(v is not None and math.isfinite(v) and v>0 for v in inputs):
+            p.error("supply all three positive finite scenario resource rates")
+        rates=dict(dot4=inputs[0],extract=inputs[1],local=inputs[2],launch=a.launch_us)
     verified=prove()
+    # Pure arithmetic regression on a representative real matrix.
+    candidates,_=alternatives(12,2112,2816,960,2,None)
+    packed_row=next(x for x in candidates if x["method"]=="packed_row_sum")
+    packed_shared=next(x for x in candidates if x["method"]=="packed_shared_sum")
+    assert packed_row["weight_bytes"]==3345408
+    assert packed_shared["weight_bytes"]==packed_row["weight_bytes"]
+    assert packed_row["dot4_operations"]-packed_shared["dot4_operations"]==2111*704
+    assert packed_shared["prepared_workspace_bytes"]==88*44
+    assert all(x["implemented"] is False for x in candidates)
     out={"format":"RAP1","proof":verified,"assumed_bandwidth_GBps":a.bandwidth_gbps,
-         "assumed_activation_share":a.share,"measured_performance":False,
+         "assumed_activation_share":a.share,"scenario_rates":rates,"measured_performance":False,
          "production_enabled":False,"formats":[describe(t) for t in FORMATS],
          "tensors":[],"unknown_types":{}}
     if a.shape:
         t,r,c=a.shape
-        out["tensors"].append(plan_tensor(t,[c,r],a.bandwidth_gbps,a.share))
+        out["tensors"].append(plan_tensor(t,[c,r],a.bandwidth_gbps,a.share,rates))
     if a.model:
         catalog=runpy.run_path(str(HERE.parent/"computational-tensor"/"spark-fixture.py"))["catalog"]
         size,base,entries,_=catalog(a.model)
         unknown=collections.Counter()
         for name,(dims,t,offset) in entries.items():
             if t not in FORMATS:unknown[t]+=1;continue
-            d=plan_tensor(t,dims,a.bandwidth_gbps,a.share)
+            d=plan_tensor(t,dims,a.bandwidth_gbps,a.share,rates)
             if offset<0 or base+offset+d["tensor_bytes"]>size:
                 raise ValueError("tensor extent "+name)
             d["name"]=name;out["tensors"].append(d)
