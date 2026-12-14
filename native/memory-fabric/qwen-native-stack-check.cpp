@@ -194,15 +194,20 @@ int main(int argc,char** argv){
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         uint64_t total=0;for(const auto& o:objects)total+=o.bytes;
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
-        striped::file file(model,false);gguf_cuda_range_loader loader(ctx);
+        std::vector<gguf_cuda_range_loader::range_request> weights;
         std::vector<t::cuda_binding> bindings;
         const auto start=std::chrono::steady_clock::now();
         for(size_t i=0;i<objects.size();++i){
             auto& o=objects[i];o.allocation=mem.allocate("gpu",o.bytes);
-            if(o.source)loader.load(mem,o.allocation,o.bytes,file,o.offset,size);
+            if(o.source)weights.push_back({o.allocation,o.offset,o.bytes});
             else if(!o.writable)mem.upload(o.allocation,o.initial.data(),o.bytes);
             bindings.push_back({i+1,o.allocation,o.bytes,o.writable});
         }
+        const auto loader=gguf_cuda_range_loader::load_batch(ctx,mem,model,weights,
+            gguf_cuda_range_loader::configured_workers(),gguf_cuda_range_loader::configured_map(model));
+        diag<<"qwen_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes
+            <<" bytes="<<loader.uploaded<<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
+            <<" requests="<<loader.requests<<" ms="<<loader.ms<<" GBps="<<(loader.ms?loader.uploaded/loader.ms/1e6:0)<<"\n";
         diag<<"qwen_stack_setup bytes="<<total<<" checkpoint_dma_bytes="<<loader.uploaded<<" work="<<work<<" instructions="<<p.code.size()
             <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
         t::cuda_executor exec(ctx);t::execution_options opts;opts.graph=true;
