@@ -886,7 +886,15 @@ public:
                 <<" queue_fallback_bytes="<<reader_->queue_fallback_bytes()+(b?b->queue_fallback_bytes():0)
                 <<" disk_read_ms="<<reader_->read_ms()+(b?b->read_ms():0)
                 <<" disk_read_ms_scope=reader_sum";
-            if(first_read_!=Clock::time_point{})std::cerr<<" disk_read_span_ms="<<std::chrono::duration<double,std::milli>(last_read_-first_read_).count();
+            if(first_read_!=Clock::time_point{}){
+                const auto elapsed=std::chrono::duration<double,std::milli>(last_read_-first_read_).count();
+                const auto bytes=reader_->read_bytes()+(b?b->read_bytes():0);
+                const auto raw=reader_->raw_bytes()+(b?b->raw_bytes():0);
+                std::cerr<<" disk_read_span_ms="<<elapsed
+                    <<" rootsmap_read_GBps="<<(elapsed>0?bytes/elapsed/1e6:0)
+                    <<" rootsmap_raw_read_GBps="<<(elapsed>0?raw/elapsed/1e6:0)
+                    <<" physical_device_counters=no";
+            }
         }
         std::cerr<<" complete_integrity="<<(options_.verify_base?"yes":"not_checked")<<std::endl;
     }
@@ -1842,7 +1850,8 @@ struct Generator{
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
             <<" vram_delta_scope=device_wide"
-            <<" verified_reused_bytes="<<state.verified_read_bytes<<" verified_read_calls="<<state.verified_read_calls
+            <<" verified_reused_bytes="<<(p.startup.verify_base?state.verified_read_bytes:0)<<" verified_read_calls="<<(p.startup.verify_base?state.verified_read_calls:0)
+            <<" loaded_reused_bytes="<<state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")
             <<" direct_window_upload_bytes="<<state.direct_upload_bytes
             <<" gpu_pinned_upload_mib="<<(state.direct_upload_bytes?0:mapped?state.upload_bytes/(1024*1024):1)<<" upload_depth="<<(mapped?state.upload_depth:4)<<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
@@ -2575,7 +2584,8 @@ int main(int argc,char** argv)try{
             <<" model_ready=no complete_integrity=pending physical_io_measured=no\n";
     }else std::cerr<<"rct_exec_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
-        <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
+        <<" verified_reused_bytes="<<(p.startup.verify_base?run.state.verified_read_bytes:0)
+        <<" loaded_reused_bytes="<<run.state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
     if(o.serve)return runnable::serve(run,o);
     if(o.native_wire){runnable::serve_native(run,o);return 0;}
