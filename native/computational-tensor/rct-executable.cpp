@@ -1730,10 +1730,50 @@ struct Generator{
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
     std::uint64_t logical_bytes=0;
+    // The llama loader normally visits one allocation context at a time.
+    // For elastic RCT, CPU backing and GPU destinations interleave in the
+    // GGUF, so that traversal rereads/evicts the same RootsMap windows.
+    // Reuse the existing deferred destination contract, but complete all
+    // payloads synchronously in global physical file order before decoding.
+    void load_sorted_destinations(){
+        auto& tensors=state.deferred;
+        require(p.ahead&&!tensors.empty(),"sorted RootsMap destinations");
+        std::stable_sort(tensors.begin(),tensors.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+        std::vector<roots_rct_load_range> ranges;ranges.reserve(tensors.size());
+        for(const auto& t:tensors){
+            require(t.tensor&&t.tensor->buffer&&t.tensor->data&&t.bytes==ggml_nbytes(t.tensor),"sorted destination extent");
+            ranges.push_back({t.offset,t.bytes});
+        }
+        auto dev=ggml_backend_dev_by_name("CUDA0");require(dev,"sorted ingress CUDA0");
+        auto deleter=[](ggml_backend_t b){if(b){ggml_backend_synchronize(b);ggml_backend_free(b);}};
+        std::unique_ptr<ggml_backend,decltype(deleter)> backend(ggml_backend_dev_init(dev,nullptr),deleter);
+        require(bool(backend),"sorted ingress transfer backend");
+        const auto begin=Clock::now();
+        p.ahead->prepare(ranges.data(),ranges.size());
+        std::uint64_t host_bytes=0,gpu_bytes=0;
+        for(const auto& t:tensors){
+            if(ggml_backend_buffer_is_host(t.tensor->buffer)){
+                p.ahead->read(t.tensor->data,t.offset,std::size_t(t.bytes));host_bytes+=t.bytes;
+            }else{
+                require(ggml_backend_buffer_get_type(t.tensor->buffer)==ggml_backend_dev_buffer_type(dev),
+                    "sorted ingress unsupported GPU destination");
+                p.ahead->upload(backend.get(),t.tensor,t.offset,std::size_t(t.bytes));gpu_bytes+=t.bytes;
+            }
+            state.verified_read_bytes+=t.bytes;++state.verified_read_calls;
+        }
+        ggml_backend_synchronize(backend.get());
+        p.ahead->finish();
+        state.direct_upload_bytes+=gpu_bytes;
+        std::cerr<<"rct_sorted_ingress=yes order=global_file_offset tensors="<<tensors.size()
+            <<" host_bytes="<<host_bytes<<" gpu_bytes="<<gpu_bytes<<" elapsed_ms="<<ms(begin)
+            <<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<"\n";
+        tensors.clear();state.defer_weights=false;
+    }
     explicit Generator(Package& pkg,bool stream=false,bool workers=false):p(pkg){
         require(!stream||(p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&p.startup.overlap_slots==4),
             "CUDA streaming requires authenticated direct RootsMap mode 4");
-        state.defer_weights=stream;
+        const bool sorted_ingress=!stream&&p.ahead&&p.startup.route=="rootsmap"&&p.startup.direct==1&&!p.startup.verify_base;
+        state.defer_weights=stream||sorted_ingress;
         require(_putenv_s("ROOTS_RCT_MATRIX_MODE",p.mode.c_str())==0,"package runtime selection");
         require(_putenv_s("ROOTS_RCT_BATCH_TOKENS",std::to_string(p.startup.native_batch).c_str())==0,"native batch selection");
         require(_putenv_s("ROOTS_RCT_SHARED_BATCH",std::to_string(p.startup.shared_batch).c_str())==0,"shared native workspace selection");
@@ -1783,12 +1823,13 @@ struct Generator{
                 auto path=p.base.string();model=open_model(path.c_str());
             }
         }
+        if(sorted_ingress)load_sorted_destinations();
         const auto base_end=Clock::now();
         require(state.allocations==p.list.size()&&state.skipped==p.list.size()&&state.omitted_bytes==p.omitted&&state.skipped_bytes==p.omitted,
             "package original allocation omission");
         if(mapped&&!stream)require(state.verified_read_bytes>0&&state.verified_read_calls>0,"verified mapping not consumed");
         const auto finish_begin=Clock::now();
-        if(p.ahead&&!stream)p.ahead->finish();
+        if(p.ahead&&!stream&&!sorted_ingress)p.ahead->finish();
         const auto finish_end=Clock::now();
         if(!stream)p.ahead.reset();
         const auto release_end=Clock::now();
