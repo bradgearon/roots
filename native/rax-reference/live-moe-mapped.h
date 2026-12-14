@@ -7,8 +7,15 @@ class MappedExecutor final:public Executor {
     const Catalog& catalog_;
     const std::size_t entries_,one_,capacity_,table_bytes_,audit_bytes_;
     std::vector<const void*> hosts_;
-    std::vector<unsigned char> resident_,seen_;
-    rt::ExpertRegion* host_table_=nullptr,*table_=nullptr;
+    // resident_ describes the ACTIVE published table only. requested_
+    // also includes pending DMA and queued admissions. Never change
+    // resident_ or active_table_ while a decoder token is executing.
+    std::vector<unsigned char> resident_,seen_,requested_;
+    std::vector<std::size_t> queued_,pending_;
+    rt::ExpertRegion* host_table_=nullptr;
+    rt::ExpertRegion* tables_[2]{};
+    unsigned active_table_=0,pending_table_=1;
+    cudaEvent_t copy_begin_=nullptr,copy_ready_=nullptr;
     std::uint32_t* host_audit_=nullptr,*audit_=nullptr;
     void* scratch_=nullptr;
     std::uint8_t* pool_=nullptr;
@@ -17,7 +24,8 @@ class MappedExecutor final:public Executor {
     bool active_=false;
     std::uint64_t token_count_=0,host_slots_=0,gpu_slots_=0,table_upload_bytes_=0;
     std::uint64_t promotion_batches_=0,promotion_bytes_=0,distinct_host_uses_=0;
-    double audit_ms_=0,promotion_ms_=0,submit_ms_=0;
+    std::uint64_t published_batches_=0,tokens_pending_at_entry_=0,pending_at_finish_=0;
+    double audit_ms_=0,promotion_ms_=0,submit_ms_=0,promotion_event_ms_=0,final_drain_ms_=0;
     static constexpr std::size_t experts=128,slots=8,packet_words=2*slots;
     void retire()noexcept{
         // The borrowed compute stream is owned by the llama context
@@ -27,10 +35,12 @@ class MappedExecutor final:public Executor {
     }
     void cleanup()noexcept{
         retire();
+        if(copy_begin_)(void)cudaEventDestroy(copy_begin_);
+        if(copy_ready_)(void)cudaEventDestroy(copy_ready_);
         if(transfer_)(void)cudaStreamDestroy(transfer_);
         if(scratch_)(void)cudaFree(scratch_);
         if(audit_)(void)cudaFree(audit_);
-        if(table_)(void)cudaFree(table_);
+        for(auto* table:tables_)if(table)(void)cudaFree(table);
         if(host_audit_)(void)cudaFreeHost(host_audit_);
         if(host_table_)(void)cudaFreeHost(host_table_);
     }
@@ -38,11 +48,72 @@ class MappedExecutor final:public Executor {
         for(std::size_t i=0;i<catalog_.specs.size();++i)if(&catalog_.specs[i]==&s)return i;
         throw std::runtime_error("mapped layer identity");
     }
-    void publish(){
-        ck(cudaMemcpyAsync(table_,host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
+    void publish_initial(){
+        ck(cudaMemcpyAsync(tables_[active_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
         table_upload_bytes_+=table_bytes_;
-        // No device table mutation while any token executes.
         ck(cudaStreamSynchronize(transfer_));
+    }
+    // The event is recorded AFTER all weight copies and the inactive
+    // table upload, on the same stream. Query success is the only
+    // nonblocking publication condition. It also retires host_table_
+    // staging. Both device tables and all mapped RAM outlive the lease.
+    bool publish_pending(bool wait){
+        need(!active_,"mapped table publication during token");
+        if(pending_.empty())return true;
+        if(wait)ck(cudaEventSynchronize(copy_ready_));
+        else{
+            auto status=cudaEventQuery(copy_ready_);
+            if(status==cudaErrorNotReady)return false;
+            ck(status);
+        }
+        float duration=0;ck(cudaEventElapsedTime(&duration,copy_begin_,copy_ready_));
+        promotion_event_ms_+=duration;
+        need(active_table_!=pending_table_,"mapped inactive table identity");
+        for(auto index:pending_){
+            need(!resident_[index]&&requested_[index],"mapped publication identity");
+            resident_[index]=1;
+        }
+        active_table_=pending_table_;pending_.clear();++published_batches_;
+        return true;
+    }
+    void enqueue(std::size_t index){
+        if(requested_[index]||used_+queued_.size()==capacity_)return;
+        need(used_+queued_.size()<capacity_&&!resident_[index]&&hosts_[index],"mapped queued admission");
+        requested_[index]=1;queued_.push_back(index);
+    }
+    void submit_queued(){
+        need(!active_,"mapped promotion submission during token");
+        if(!pending_.empty()||queued_.empty())return;
+        // Both previous compute and previous DMA have retired for the
+        // inactive table. Never overwrite an occupied expert slot.
+        pending_.swap(queued_);
+        pending_table_=1-active_table_;
+        ck(cudaEventRecord(copy_begin_,transfer_));
+        for(auto index:pending_){
+            need(used_<capacity_&&!resident_[index]&&requested_[index]&&hosts_[index],"mapped promotion identity");
+            auto* dst=pool_+used_*one_;
+            ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,transfer_));
+            host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
+            ++used_;promotion_bytes_+=one_;
+        }
+        ck(cudaMemcpyAsync(tables_[pending_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
+        table_upload_bytes_+=table_bytes_;
+        ck(cudaEventRecord(copy_ready_,transfer_));++promotion_batches_;
+        // The legacy mapped route is the matched synchronous control.
+        if(!catalog_.async_promotions)(void)publish_pending(true);
+    }
+    void service_promotions(bool entry){
+        const auto start=Clock::now();
+        (void)publish_pending(false);
+        submit_queued();
+        // At entry the following token can run using the old immutable
+        // table while this transfer remains unretired. This is a
+        // pending-batch observation, not a hardware overlap counter.
+        if(!pending_.empty()){
+            if(entry)++tokens_pending_at_entry_;
+            else ++pending_at_finish_;
+        }
+        promotion_ms_+=elapsed(start);
     }
 public:
     Stats stats;
@@ -52,7 +123,8 @@ public:
         one_(mem::host_size(catalog.specs.front().expert_bytes)),capacity_(mem::host_size(pool_bytes)/one_),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
-        hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0){
+        hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0){
+        queued_.reserve(entries_);pending_.reserve(entries_);
         need(entries_&&capacity_>=slots&&capacity_<entries_&&pool_bytes==capacity_*one_&&
             spans.size()==entries_+1,"mapped session geometry");
         CUdevice device=0;int uva=0,can_map=0;
@@ -66,7 +138,8 @@ public:
         need(reinterpret_cast<std::uintptr_t>(pool_)%4==0&&one_%4==0,"mapped slot alignment");
         try{
             ck(cudaStreamCreateWithFlags(&transfer_,cudaStreamNonBlocking));
-            ck(cudaMalloc(reinterpret_cast<void**>(&table_),table_bytes_));
+            ck(cudaEventCreate(&copy_begin_));ck(cudaEventCreate(&copy_ready_));
+            for(auto& table:tables_)ck(cudaMalloc(reinterpret_cast<void**>(&table),table_bytes_));
             ck(cudaMalloc(reinterpret_cast<void**>(&audit_),audit_bytes_));
             ck(cudaMalloc(&scratch_,moe_workspace_cap));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),table_bytes_));
@@ -82,16 +155,18 @@ public:
                 need(alias&&alias%4==0&&one_<=UINT64_MAX-alias,"mapped host address extent");
                 hosts_[i]=host;host_table_[i]={std::uint64_t(alias),one_};
             }
-            publish(); // every entry has a valid immutable RAM fallback
+            publish_initial(); // every entry has a valid immutable RAM fallback
         }catch(...){cleanup();throw;}
         std::cout<<"rax_moe_mapped_session=yes entries="<<entries_<<" gpu_slot_capacity="<<capacity_
             <<" gpu_pool_bytes="<<pool_bytes<<" table_bytes="<<table_bytes_<<" token_audit_bytes="<<audit_bytes_
-            <<" all_entries_bound=yes uva=yes can_map_host=yes immutable_backing=yes"<<std::endl;
+            <<" all_entries_bound=yes uva=yes can_map_host=yes immutable_backing=yes"
+            <<" table_buffers=2 async_promotions="<<(catalog_.async_promotions?"yes":"no")<<std::endl;
     }
     ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
     void begin_token()override{
         need(!active_,"previous mapped token not retired");
+        service_promotions(true);
         active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
@@ -115,7 +190,7 @@ public:
         // ordered stream. They never travel through the CPU here.
         auto* packet=audit_+i*packet_words;
         ck(cudaMemcpyAsync(packet+slots,t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
-        ck(rt::submit_routed_indirect(p,table_+i*experts,experts*sizeof(rt::ExpertRegion),
+        ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
             static_cast<const float*>(t->src[1]->data),p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
             packet,p.status_bytes,scratch_,moe_workspace_cap,stream));
@@ -149,23 +224,20 @@ public:
         stats.id_read_bytes+=catalog_.specs.size()*slots*sizeof(std::int32_t);
         stats.status_read_bytes+=catalog_.specs.size()*slots*sizeof(std::uint32_t);
         distinct_host_uses_+=missing.size();audit_ms_+=elapsed(begin);
-        // Append-only admission, based on actual past selections.
-        // A full pool is not a failure: remaining experts retain their
-        // immutable mapped RAM entries. Never overwrite a used slot.
-        const auto pbegin=Clock::now();std::size_t admitted=0;
-        for(auto index:missing){
-            if(used_==capacity_)break;
-            need(!resident_[index]&&hosts_[index],"mapped promotion identity");
-            auto* dst=pool_+used_*one_;
-            ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,transfer_));
-            host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
-            resident_[index]=1;++used_;++admitted;
-            promotion_bytes_+=one_;
-        }
-        if(admitted){publish();++promotion_batches_;promotion_ms_+=elapsed(pbegin);}
+        // The just-retired token used exactly the old published table.
+        // Queue observed misses before attempting any new publication.
+        for(auto index:missing)enqueue(index);
         ++token_count_;active_=false;compute_=nullptr;
+        service_promotions(false);
     }
     void report(){
+        need(!active_,"mapped report during token");
+        // No extra uploads merely to improve the final counters. Drain
+        // submitted work, but report any queued/unsubmitted demand.
+        const auto drain=Clock::now();(void)publish_pending(true);final_drain_ms_=elapsed(drain);
+        need(promotion_batches_==published_batches_&&
+             std::size_t(std::count(requested_.begin(),requested_.end(),static_cast<unsigned char>(1)))==used_+queued_.size()&&
+             used_+queued_.size()<=capacity_,"mapped publication accounting");
         need(!active_&&token_count_&&stats.nodes==token_count_*catalog_.specs.size()&&
              stats.slots==stats.nodes*slots&&stats.slots==host_slots_+gpu_slots_&&
              promotion_bytes_==used_*one_&&used_<=capacity_&&
@@ -185,6 +257,11 @@ public:
             <<" status_read_bytes="<<stats.status_read_bytes<<" audit_reads="<<token_count_
             <<" adapter_projection_host_waits=0 token_boundary_audit_ms="<<audit_ms_
             <<" token_boundary_promotion_ms="<<promotion_ms_<<" dispatch_submit_ms="<<submit_ms_
+            <<" async_promotions="<<(catalog_.async_promotions?"yes":"no")
+            <<" published_batches="<<published_batches_<<" tokens_pending_at_entry="<<tokens_pending_at_entry_
+            <<" tokens_pending_at_finish="<<pending_at_finish_
+            <<" queued_unsubmitted_experts="<<queued_.size()
+            <<" promotion_event_ms="<<promotion_event_ms_<<" final_drain_ms="<<final_drain_ms_
             <<" device_id_capture=yes no_future_ids=yes physical_traffic_measured=no"<<std::endl;
     }
 };
