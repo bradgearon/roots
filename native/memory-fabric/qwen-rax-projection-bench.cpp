@@ -131,6 +131,45 @@ int main(int argc,char** argv)try{
             graph_resources g;
             auto submit=[&]{ck(rt::submit(plan,0,reinterpret_cast<void*>(wp),wb,reinterpret_cast<const float*>(xp),ab,
                 reinterpret_cast<float*>(yp),db,reinterpret_cast<void*>(sp),plan.workspace_bytes,reinterpret_cast<cudaStream_t>(g.stream)));};
+            // Shared-activation Q8 route: same matrix bytes, separate
+            // projection slices, exactly one activation preparation.
+            if(!segments.empty()&&(route==rt::Route::q8_1_compat||route==rt::Route::q8_1_ordered)){
+                std::vector<rt::Plan> plans;for(auto count:segments){
+                    rt::Plan part;need(rt::prepare(part,8,uint32_t(count),uint32_t(cols),1,route),"RAX shared plan");
+                    need(part.workspace_bytes==plan.workspace_bytes,"RAX shared scratch ABI");plans.push_back(part);
+                }
+                auto shared=[&]{
+                    size_t woff=0,yoff=0;
+                    for(size_t j=0;j<plans.size();++j){
+                        auto& part=plans[j];auto fn=j?rt::submit_prepared:rt::submit;
+                        ck(fn(part,0,reinterpret_cast<void*>(wp+woff),part.weight_bytes,
+                            reinterpret_cast<const float*>(xp),ab,reinterpret_cast<float*>(yp+yoff),part.rows*4,
+                            reinterpret_cast<void*>(sp),part.workspace_bytes,reinterpret_cast<cudaStream_t>(g.stream)));
+                        woff+=part.weight_bytes;yoff+=part.rows*4;
+                    }
+                };
+                std::vector<float> expected(rows),actual(rows);
+                submit();native_cuda_check(cuStreamSynchronize(g.stream),"RAX grouped reference");
+                native_cuda_check(cuMemcpyDtoH(expected.data(),yp,db),"RAX grouped result");
+                shared();native_cuda_check(cuStreamSynchronize(g.stream),"RAX shared retire");
+                native_cuda_check(cuMemcpyDtoH(actual.data(),yp,db),"RAX shared result");
+                need(std::memcmp(expected.data(),actual.data(),db)==0,"RAX shared preparation parity");
+                CUgraph shared_graph{};CUgraphExec shared_exec{};
+                native_cuda_check(cuStreamBeginCapture(g.stream,CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),"RAX shared capture");
+                shared();native_cuda_check(cuStreamEndCapture(g.stream,&shared_graph),"RAX shared capture end");
+                native_cuda_check(cuGraphInstantiate(&shared_exec,shared_graph,0),"RAX shared instantiate");
+                double total=0;
+                for(unsigned i=0;i<reps;++i){
+                    native_cuda_check(cuEventRecord(g.begin,g.stream),"RAX shared start");
+                    native_cuda_check(cuGraphLaunch(shared_exec,g.stream),"RAX shared launch");
+                    native_cuda_check(cuEventRecord(g.end,g.stream),"RAX shared stop");
+                    native_cuda_check(cuEventSynchronize(g.end),"RAX shared completion");
+                    float ms=0;native_cuda_check(cuEventElapsedTime(&ms,g.begin,g.end),"RAX shared timing");total+=ms;
+                }
+                cuGraphExecDestroy(shared_exec);cuGraphDestroy(shared_graph);
+                std::cout<<"qwen_rax_shared_preparation=yes route="<<(route==rt::Route::q8_1_compat?"q8_1_compat":"q8_1_ordered")
+                    <<" projections="<<segments.size()<<" preparation_launches=1 shared_ms="<<total/reps<<" bitwise_grouped=yes\n";
+            }
             submit();native_cuda_check(cuStreamSynchronize(g.stream),"RAX warm");
             native_cuda_check(cuStreamBeginCapture(g.stream,CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),"RAX capture");
             submit();native_cuda_check(cuStreamEndCapture(g.stream,&g.graph),"RAX capture end");
