@@ -444,3 +444,41 @@ decoder validation; the graph itself never receives a RAX output.
 The small routing trace is not a stable expert popularity profile.
 No CUDA source, CUDA headers, CMake or scheduler edits in this commit:
 link the already compiled runtime archive, build only the host probe.
+
+
+## RAX 3.3 — native routed MoE decoder qualification (host only)
+
+The 3.2 Gemma shadow matched all 60 Q4_K routed gate/up projections
+(675,840 output values), with eight distinct selected experts of 128,
+and 1,048,576 identical decoder logits. Q5_0 and Q8_0 down projections
+were deliberately rejected. The 60 observations were two first-token
+projections per each of the 30 layers; the small trace does not
+establish a long-term cache hit rate.
+
+Use rax-live-probe <model> <layers> 8 --moe-native. Calibrate on the
+existing two prompts, two tokens each; admit only fully bit-identical
+routed shapes observed at least twice, and only if both stock controls
+and all eligible observations match. The second stage uses two
+different prompts, ordinary stock, stock with the exact same selected
+windows for every decode token, and native routed substitution. Prefill,
+routing, all unsupported types, and nonselected nodes remain stock.
+
+The existing q8_1_shared resident routed primitive consumes original
+device IDs and writes the graph output directly. Scratch is reused in
+order on one borrowed backend stream. A separate bounded status arena
+(32,768 uint32 slots) keeps every submitted slot's status until the
+normal token synchronization. The diagnostic checks statuses with one
+host read per token, not a host ID read or per-layer synchronization.
+Stream changes, capture or capacity exhaustion fall back to stock and
+invalidate qualification. Canonical spans and shape/ownership checks
+are identical to shadow. No shape policy is saved or enabled globally.
+
+The native gate requires full decoder logit bit equality, exact
+matched-window stock control, complete matching shape coverage, every
+submitted slot checked and zero fallback. Any native gate failure
+returns exit 2. The original --moe-shadow behavior is unchanged.
+Timing is one paired round and includes diagnostic status retirement,
+so it is not a sustained production speed claim. No CUDA code, public
+headers, scheduler or CMake changed; build the C++ probe against the
+existing RAX archive. This is an opt-in resident integration, not a
+paging or compressed-storage implementation.

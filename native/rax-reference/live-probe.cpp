@@ -1,6 +1,7 @@
 // Opt-in live decoder qualification against pinned Roots GGML scheduler.
-// Never replaces prefill, unsupported tensor layouts, or MUL_MAT_ID.
-// The opt-in MoE shadow compares routed outputs without replacing them.
+// Never replaces prefill or unsupported tensor layouts. MoE shadow is
+// read-only; the explicit MoE-native experiment substitutes only exact
+// shadow-qualified resident shapes and validates held-out decoder logits.
 // All model weights remain backed by their original GGUF storage.
 #include "rax-runtime.h"
 #include "../roots-llama/roots-live-graph-hook.h"
@@ -39,14 +40,14 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired,moe_windowed,moe_shadow};
-static bool moe_mode(Mode m){return m==Mode::moe_windowed||m==Mode::moe_shadow;}
+enum class Mode {stock,windowed,fp32,residual,shadow,compat,ordered,shared,paired,moe_windowed,moe_shadow,moe_native};
+static bool moe_mode(Mode m){return m==Mode::moe_windowed||m==Mode::moe_shadow||m==Mode::moe_native;}
 static bool shared_mode(Mode m){return m==Mode::shared||m==Mode::paired;}
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
     case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
     case Mode::shadow:return "shadow_stock";case Mode::compat:return "rax_q8_1_compat";case Mode::ordered:return "rax_q8_1_ordered";case Mode::shared:return "rax_q8_1_shared";case Mode::paired:return "rax_q8_1_paired";
-    case Mode::moe_windowed:return "moe_windowed_stock";case Mode::moe_shadow:return "moe_shadow_stock";}
+    case Mode::moe_windowed:return "moe_windowed_stock";case Mode::moe_shadow:return "moe_shadow_stock";case Mode::moe_native:return "moe_native_shared";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -200,6 +201,22 @@ struct ShadowStat{
 using ShadowStats=std::map<unsigned,ShadowStat>;
 using ShapeStats=std::map<Shape,ShadowError>;
 using MoeShape=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
+using MoePolicy=std::set<MoeShape>;
+static MoeShape moe_shape(const rt::RoutedPlan& p){
+    return {p.matrix.type,p.matrix.rows,p.matrix.cols,p.matrix.experts,p.slots,p.input_vectors};
+}
+// Status is never reused inside a decode: every routed slot receives a
+// separate location. Retire once at the token boundary, not per layer.
+static constexpr unsigned moe_native_status_cap=32768;
+struct MoeExecution{
+    std::uint64_t windows{},native_nodes{},fallbacks{},slots{},checked_slots{},selected_bytes{};
+    std::map<MoeShape,std::uint64_t> coverage;
+    void merge(const MoeExecution& b){
+        windows+=b.windows;native_nodes+=b.native_nodes;fallbacks+=b.fallbacks;
+        slots+=b.slots;checked_slots+=b.checked_slots;selected_bytes+=b.selected_bytes;
+        for(const auto& [k,v]:b.coverage)coverage[k]+=v;
+    }
+};
 struct MoeShapeStat{
     ShadowError error;
     std::uint64_t selected_slots{},distinct_experts{},selected_bytes{},unique_selected_bytes{},resident_bytes{};
@@ -226,11 +243,11 @@ struct MoeBuffers{
     void* scratch=nullptr;
     float* output=nullptr;
     std::uint32_t* status=nullptr;
-    void allocate(){
+    void allocate(bool native=false){
         ck(cudaSetDevice(0));
         ck(cudaMalloc(&scratch,moe_workspace_cap));
-        ck(cudaMalloc(reinterpret_cast<void**>(&output),moe_output_cap));
-        ck(cudaMalloc(reinterpret_cast<void**>(&status),moe_status_cap*sizeof(std::uint32_t)));
+        if(!native)ck(cudaMalloc(reinterpret_cast<void**>(&output),moe_output_cap));
+        ck(cudaMalloc(reinterpret_cast<void**>(&status),(native?moe_native_status_cap:moe_status_cap)*sizeof(std::uint32_t)));
     }
     ~MoeBuffers(){if(status)(void)cudaFree(status);if(output)(void)cudaFree(output);if(scratch)(void)cudaFree(scratch);}
     MoeBuffers()=default;
@@ -243,6 +260,7 @@ struct Live {
     Mode mode;
     unsigned only_type; // zero means all; valid quantized types are nonzero
     const ShapePolicy* policy; // borrowed for this trial only
+    const MoePolicy* moe_policy; // calibrated in this model session only
     roots_live_graph_hook hook;
     std::exception_ptr failure;
     void* scratch=nullptr;
@@ -253,6 +271,8 @@ struct Live {
     ShapeStats ordered_shapes;
     MoeTrace moe;
     MoeBuffers moe_buffers;
+    MoeExecution moe_execution;
+    unsigned moe_status_used=0;
     unsigned shadow_seen=0,shadow_skipped=0;
     cudaStream_t previous_stream=nullptr;
     ggml_tensor* const* next_slot=nullptr;
@@ -265,9 +285,10 @@ struct Live {
     bool audit=false;
     std::set<unsigned> audited;
     Counters count;
-    explicit Live(Mode m,unsigned type=0,const ShapePolicy* shapes=nullptr):mode(m),only_type(type),policy(shapes),
+    explicit Live(Mode m,unsigned type=0,const ShapePolicy* shapes=nullptr,const MoePolicy* routed=nullptr):mode(m),only_type(type),policy(shapes),moe_policy(routed),
         hook{this,check,window,prepare,dispatch,true,(m==Mode::shadow||m==Mode::moe_shadow)?after_stock:nullptr}{
-        if(m==Mode::moe_shadow)moe_buffers.allocate();
+        if(m==Mode::moe_shadow||m==Mode::moe_native)moe_buffers.allocate(m==Mode::moe_native);
+        need(m!=Mode::moe_native||(moe_policy&&!moe_policy->empty()),"native MoE requires a nonempty calibrated policy");
         if(m==Mode::residual||m==Mode::shadow||m==Mode::compat||m==Mode::ordered||shared_mode(m)){
             ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));
         }
@@ -279,6 +300,9 @@ struct Live {
     ~Live(){if(shadow_out)(void)cudaFree(shadow_out);if(scratch)(void)cudaFree(scratch);}
     bool match(ggml_backend_t b,const ggml_tensor* t,rt::Plan& p)const{
         return eligible(b,t,mode,p)&&(!only_type||p.type==only_type)&&(!policy||policy->contains(shape(p)));
+    }
+    bool match_moe(ggml_backend_t b,const ggml_tensor* t,rt::RoutedPlan& p)const{
+        return !moe_eligibility(b,t,p)&&(!moe_policy||moe_policy->contains(moe_shape(p)));
     }
     Live(const Live&)=delete;Live& operator=(const Live&)=delete;
     static bool check(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n,ggml_tensor* const*,int)noexcept{
@@ -295,9 +319,9 @@ struct Live {
             // Isolate only eligible routed nodes, so the observer can
             // compare live output before allocator reuse. The matched
             // control has exactly the same window policy.
-            if(!s.audit)return n;
+            if(!s.audit&&!s.moe_policy)return n;
             rt::RoutedPlan p;
-            for(int i=0;i<n;++i)if(!moe_eligibility(b,nodes[i],p))return i?i:1;
+            for(int i=0;i<n;++i)if(s.match_moe(b,nodes[i],p))return i?i:1;
             return n;
         }
         rt::Plan p;
@@ -493,7 +517,39 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return -1;
-            if(moe_mode(s.mode))return 0; // every graph output remains stock
+            if(moe_mode(s.mode)){
+                if(!s.moe_policy)return 0; // existing warmup-only shadow/control
+                rt::RoutedPlan p;
+                if(n!=1||!s.match_moe(b,nodes[0],p))return 0;
+                auto& count=s.moe_execution;
+                ++count.windows;
+                ++count.coverage[moe_shape(p)];
+                if(s.mode!=Mode::moe_native)return 0; // identical window control
+                auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
+                if(!stream||(s.previous_stream&&s.previous_stream!=stream)||
+                   p.slots>moe_native_status_cap-s.moe_status_used){
+                    ++count.fallbacks;return 0;
+                }
+                cudaStreamCaptureStatus capture{};
+                ck(cudaStreamIsCapturing(stream,&capture));
+                if(capture!=cudaStreamCaptureStatusNone){++count.fallbacks;return 0;}
+                s.previous_stream=stream;
+                auto* t=nodes[0];auto* w=t->src[0];auto* x=t->src[1];auto* ids=t->src[2];
+                // Same qualified packed route as shadow. IDs stay on
+                // device. Each output is written in its original slot.
+                // Scratch is reused in order on the one borrowed stream;
+                // distinct status slices survive until decode retirement.
+                ck(rt::submit_routed(p,w->data,ggml_nbytes(w),
+                    static_cast<const float*>(x->data),ggml_nbytes(x),
+                    static_cast<const std::int32_t*>(ids->data),ggml_nbytes(ids),
+                    static_cast<float*>(t->data),ggml_nbytes(t),
+                    s.moe_buffers.status+s.moe_status_used,p.status_bytes,
+                    s.moe_buffers.scratch,moe_workspace_cap,stream));
+                s.moe_status_used+=p.slots;
+                ++count.native_nodes;count.slots+=p.slots;
+                count.selected_bytes+=std::uint64_t(p.slots)*p.matrix.expert_bytes;
+                return 1;
+            }
             auto expected_slot=std::exchange(s.reusable_slot,nullptr);
             rt::Plan p;
             if(n!=1||!s.match(b,nodes[0],p))return 0;
@@ -532,14 +588,26 @@ struct Live {
     void decode(llama_context* c,std::vector<Token>& tokens,bool warm){
         audit=warm;
         previous_stream=nullptr; // prior call retired at llama_synchronize
+        moe_status_used=0;
         next_slot=nullptr;reusable_slot=nullptr;reusable_backend=nullptr;
         reusable_input=nullptr;reusable_data=nullptr;reusable_stream=nullptr;reusable_cols=0;
-        auto* prev=roots_live_graph_set(mode==Mode::stock||(moe_mode(mode)&&!warm)?nullptr:&hook);
+        auto* prev=roots_live_graph_set(mode==Mode::stock||(moe_mode(mode)&&!moe_policy&&!warm)?nullptr:&hook);
         struct Scope{roots_live_graph_hook* p;~Scope(){roots_live_graph_set(p);}}scope{prev};
         auto status=llama_decode(c,llama_batch_get_one(tokens.data(),int(tokens.size())));
         llama_synchronize(c);
         if(failure)std::rethrow_exception(failure);
         need(status==0,"live decode");
+        if(moe_status_used){
+            need(mode==Mode::moe_native&&previous_stream,"routed retirement");
+            // Qualification only: one bounded status read per token
+            // after the context's normal synchronization. No ID or
+            // activation copy, no per-projection host wait.
+            ck(cudaStreamSynchronize(previous_stream));
+            std::vector<std::uint32_t> flags(moe_status_used);
+            ck(cudaMemcpy(flags.data(),moe_buffers.status,flags.size()*sizeof(std::uint32_t),cudaMemcpyDeviceToHost));
+            for(auto v:flags)need(v==0,"native routed ID status");
+            moe_execution.checked_slots+=flags.size();
+        }
         audit=false;
     }
 };
@@ -557,11 +625,11 @@ static double lse(const std::vector<float>& x){
     return m+std::log(sum);
 }
 struct Step {Token fed;std::vector<float> logits;};
-struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
-static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher,unsigned only_type=0,const ShapePolicy* policy=nullptr){
+struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;ShapeStats ordered_shapes;MoeTrace moe;MoeExecution moe_execution;double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
+static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher,unsigned only_type=0,const ShapePolicy* policy=nullptr,const MoePolicy* routed=nullptr){
     // Live outlives the context, and the context is destroyed before
     // freeing scratch. Warmup uses real decode activations but is not timed.
-    Live native(mode,only_type,policy);
+    Live native(mode,only_type,policy,routed);
     auto cp=llama_context_default_params();cp.n_ctx=512;cp.n_batch=128;cp.n_ubatch=128;
     cp.n_threads=20;cp.n_threads_batch=24;
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model,cp),llama_free);
@@ -587,7 +655,7 @@ static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,
     }
     out.count=std::move(native.count);
     out.shadow=std::move(native.shadow_stats);out.ordered_shapes=std::move(native.ordered_shapes);out.shadow_skipped=native.shadow_skipped;
-    out.moe=std::move(native.moe);
+    out.moe=std::move(native.moe);out.moe_execution=std::move(native.moe_execution);
     return out;
 }
 struct Compare{
@@ -711,13 +779,62 @@ static int qualify_policy(llama_model* model,unsigned steps,const ShadowStats& s
         <<" timing_rounds="<<(shared?1:3)<<" production_enabled=no"<<std::endl;
     return 0;
 }
-static int qualify_moe_shadow(llama_model* model,unsigned steps,const char* const* prompts){
+static int qualify_moe_native(llama_model* model,unsigned steps,const MoePolicy& policy){
+    const char* prompts[]={
+        "Explain how a river delta forms, in three concise sentences.",
+        "Write a small example of binary search and explain its loop invariant."
+    };
+    Compare control,result;
+    MoeExecution windows,native;
+    double stock_ms=0,window_ms=0,native_ms=0;unsigned timed=0;
+    for(const char* prompt:prompts){
+        auto stock=run(model,prompt,steps,Mode::stock,nullptr);
+        auto window=run(model,prompt,steps,Mode::moe_windowed,&stock,0,nullptr,&policy);
+        auto routed=run(model,prompt,steps,Mode::moe_native,&stock,0,nullptr,&policy);
+        control.add(stock,window);result.add(stock,routed);
+        windows.merge(window.moe_execution);native.merge(routed.moe_execution);
+        need(stock.timed_steps==window.timed_steps&&stock.timed_steps==routed.timed_steps,"MoE timing counts");
+        stock_ms+=stock.decode_ms;window_ms+=window.decode_ms;native_ms+=routed.decode_ms;timed+=stock.timed_steps;
+    }
+    auto exact_logits=[](const Compare& c){
+        return c.steps&&c.total_logits&&c.exact_logits==c.total_logits&&c.matches==c.steps;
+    };
+    bool matched=exact_logits(control),quality=exact_logits(result);
+    bool coverage=native.native_nodes&&native.windows==native.native_nodes&&native.fallbacks==0&&
+        native.slots==native.checked_slots&&native.coverage==windows.coverage&&
+        native.windows==windows.windows&&windows.native_nodes==0;
+    for(const auto& key:policy)if(!native.coverage.contains(key))coverage=false;
+    need(timed&&stock_ms>0&&window_ms>0&&native_ms>0,"MoE timing");
+    for(const auto& [key,n]:native.coverage){
+        auto [type,rows,cols,experts,slots,vectors]=key;
+        std::cout<<"rax_moe_native_coverage type="<<type<<" rows="<<rows<<" cols="<<cols
+            <<" resident_experts="<<experts<<" selected_slots="<<slots<<" input_vectors="<<vectors
+            <<" candidate_windows="<<n<<'\n';
+    }
+    bool pass=matched&&quality&&coverage;
+    std::cout<<"rax_moe_native_result="<<(pass?"exact_decoder_candidate":"not_qualified")
+        <<" teacher_tokens="<<result.steps<<" top1_agreement="<<double(result.matches)/result.steps
+        <<" mean_kl="<<result.kl/result.steps<<" max_abs_logit_diff="<<result.max_diff
+        <<" exact_logits="<<result.exact_logits<<" total_logits="<<result.total_logits
+        <<" matched_window_exact="<<(matched?"yes":"no")<<" coverage_exact="<<(coverage?"yes":"no")
+        <<" native_nodes="<<native.native_nodes<<" matched_stock_windows="<<windows.windows
+        <<" fallbacks="<<native.fallbacks<<" selected_slots="<<native.slots<<" checked_slots="<<native.checked_slots
+        <<" preparation_launches="<<native.native_nodes<<" projection_launches="<<native.native_nodes
+        <<" selected_matrix_bytes="<<native.selected_bytes
+        <<" stock_tps="<<1000*timed/stock_ms<<" matched_window_tps="<<1000*timed/window_ms
+        <<" native_tps="<<1000*timed/native_ms<<" speedup_vs_stock="<<stock_ms/native_ms
+        <<" speedup_vs_matched_window="<<window_ms/native_ms
+        <<" timing_rounds=1 status_read_per_token=yes production_enabled=no"<<std::endl;
+    return pass?0:2;
+}
+static int qualify_moe_shadow(llama_model* model,unsigned steps,const char* const* prompts,bool execute=false){
     Compare window_control,shadow_control,ordinary_control;
     MoeTrace trace;
+    unsigned calibration_steps=execute?2:steps;
     for(unsigned j=0;j<2;++j){
-        auto stock=run(model,prompts[j],steps,Mode::stock,nullptr);
-        auto window=run(model,prompts[j],steps,Mode::moe_windowed,&stock);
-        auto shadow=run(model,prompts[j],steps,Mode::moe_shadow,&stock);
+        auto stock=run(model,prompts[j],calibration_steps,Mode::stock,nullptr);
+        auto window=run(model,prompts[j],calibration_steps,Mode::moe_windowed,&stock);
+        auto shadow=run(model,prompts[j],calibration_steps,Mode::moe_shadow,&stock);
         window_control.add(stock,window);
         ordinary_control.add(stock,shadow);
         shadow_control.add(window,shadow);
@@ -762,18 +879,30 @@ static int qualify_moe_shadow(llama_model* model,unsigned steps,const char* cons
         <<" selected_matrix_bytes="<<selected_bytes<<" unique_selected_matrix_bytes="<<unique_bytes
         <<" all_resident_matrix_bytes="<<resident_bytes<<" physical_traffic_measured=no"
         <<" downstream_stock=yes native_graph_outputs=0 production_enabled=no"<<std::endl;
+    if(execute){
+        // Conservative admission: all observed eligible nodes and both
+        // controls must match, with at least two observations per shape.
+        MoePolicy policy;
+        if(pass)for(const auto& [key,st]:trace.shapes)
+            if(exact(st.error)&&st.error.total_nodes>=2)policy.insert(key);
+        if(policy.empty()){
+            std::cout<<"rax_moe_native_result=not_qualified reason=no_exact_calibration_policy production_enabled=no"<<std::endl;
+            return 2;
+        }
+        return qualify_moe_native(model,steps,policy);
+    }
     // A diagnostic mismatch is a result rather than a process error.
     return 0;
 }
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow]");
+    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc==5?argv[4]:"";
     bool strict=option=="--require-quality",paired_policy=option=="--paired",shared_policy=option=="--shared"||paired_policy,qualified_policy=option=="--qualified"||shared_policy,ordered=option=="--ordered",compat=option=="--compat"||ordered,
         diagnose=option=="--diagnose"||compat,shadow=option=="--shadow"||qualified_policy;
     Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
-    bool moe_shadow=option=="--moe-shadow";
+    bool moe_native=option=="--moe-native",moe_shadow=option=="--moe-shadow"||moe_native;
     need(argc<5||strict||diagnose||shadow||moe_shadow,"unknown option");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
@@ -790,7 +919,7 @@ int main(int argc,char** argv)try{
     std::cout<<"rax_live_model=yes requested_gpu_layers="<<layers<<" model_bytes="<<llama_model_size(model.get())
         <<" load_ms="<<elapsed(start)<<" gpu_free_bytes="<<free<<" gpu_total_bytes="<<total<<std::endl;
     const char* prompts[]={"Explain why metal expands when heated.","Give a short example of how a hash table handles collisions."};
-    if(moe_shadow)return qualify_moe_shadow(model.get(),steps,prompts);
+    if(moe_shadow)return qualify_moe_shadow(model.get(),steps,prompts,moe_native);
     std::vector<Trial> teacher;
     double stock_ms=0;unsigned stock_timed=0;
     // One untimed ordinary decode before baseline to warm backend kernels.
