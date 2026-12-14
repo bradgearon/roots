@@ -14,7 +14,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <memory>
-#include <bit>
 #include <chrono>
 #include <algorithm>
 #include <string_view>
@@ -482,7 +481,9 @@ public:
           std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
           const fs::path& explicit_archive={}):
         records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap){
-        static_assert(std::endian::native==std::endian::little,"RAX archive v1 is little endian");
+        const std::uint16_t endian_probe=1;
+        if(*reinterpret_cast<const std::uint8_t*>(&endian_probe)!=1)
+            throw std::runtime_error("RAX archive v1 requires little endian");
         if(explicit_archive.empty()){
             fs::create_directories(dir);path_=dir/"model.rax";
         }else{

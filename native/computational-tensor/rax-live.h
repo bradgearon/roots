@@ -16,7 +16,7 @@ class RaxLive {
     struct Record {
         Plan plan{};
         std::string name;
-        unsigned audited=0,exact=0;
+        unsigned audited=0,exact=0,memo_id=0;
         double max_rel=0;
         std::uint64_t backend_seen=0,backend_submitted=0;
     };
@@ -34,6 +34,8 @@ class RaxLive {
     roots_rax_backend_hook* previous_backend_=nullptr;
     cudaStream_t backend_stream_=nullptr;
     bool backend_active_=false;
+    roots::rax2::generic_memo::View memo_{};
+    cudaStream_t* memo_stream_=nullptr;
     std::string backend_filter_="all";
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
@@ -100,7 +102,13 @@ class RaxLive {
             if(s.owner_.match(t)!=SIZE_MAX){++s.backend_unqualified_;return 0;}
             // No allocation, sync, host copies or activation caching inside capture.
             s.backend_stream_=stream;
-            cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
+            if(record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
+               (!*s.memo_stream_||*s.memo_stream_==stream)){
+                *s.memo_stream_=stream;
+                cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
+                    static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
+                    static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream,s.memo_,record.memo_id));
+            }else cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
                 static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
                 static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
             ++s.launched_;++record.backend_submitted;return 1;
@@ -256,6 +264,26 @@ public:
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
     }
+    std::size_t memo_stride()const{
+        std::size_t stride=0;
+        if(mode_==4&&!auditing_)for(const auto& kv:records_){
+            const auto& r=kv.second;
+            if(r.audited==3&&r.exact==3&&filter_accepts(backend_filter_,r))
+                stride=std::max(stride,roots::rax2::generic_memo::extent(r.plan.cols,r.plan.rows));
+        }
+        return stride;
+    }
+    void attach_memo(roots::rax2::generic_memo::View view,cudaStream_t* stream,
+        const std::map<std::string,unsigned>& identities){
+        memo_=view;memo_stream_=stream;
+        for(auto& kv:records_){
+            auto& r=kv.second;auto i=identities.find(r.name);
+            r.memo_id=i==identities.end()?0:i->second;
+        }
+    }
+    void detach_memo(){memo_={};memo_stream_=nullptr;}
+    // Caller has retired and destroyed the previous context/graphs.
+    void reset_backend_stream(){backend_stream_=nullptr;}
     void report_backend()const{
         require(mode_==4&&backend_active_,"RAX coverage report state");
         std::uint64_t qualified_count=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,q8=0,q5_0=0,submissions=0;

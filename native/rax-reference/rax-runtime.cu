@@ -1,6 +1,7 @@
 #include "rax-runtime.h"
 #include "ready-rcp-reader.h"
 #include "operation-memo-layout.h"
+#include "generic-operation-memo.cuh"
 #include "rax-packed.cuh"
 #if defined(ROOTS_RAX_NATIVE_CACHE)
 #include "native-executable-cache.cuh"
@@ -170,8 +171,8 @@ template<int T,int DIGITS> __global__ void projection(const std::uint8_t* w,cons
 // Formula follows pinned b11960 CUDA MMVQ quantize_q8_1 / vecdotq.
 // No promise of identical floating reduction order.
 template<bool ORDERED,bool SHARED=false,bool ROUTED=false> __global__ void prepare_q8_1(const float* x,unsigned cols,std::uint32_t* q,float2* ds,std::int16_t* sums,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
     if constexpr(ROUTED){
-        if(memo_hit&&*memo_hit)return;
         static_assert(SHARED);
         // Per-vector slices: cols code bytes, cols/32 float2 metadata,
         // cols/32 * 4 int16 sums. K block geometry aligns each slice.
@@ -361,7 +362,8 @@ template<int T,bool SHARED=false,bool PAIRED=false> __device__ __forceinline__ f
     }else return 0.0f;
 }
 template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_ordered(const std::uint8_t* w,const float* x,
-        const std::uint32_t* q,const float2* ds,float* y,unsigned rows,unsigned blocks,const std::int16_t* sums){
+        const std::uint32_t* q,const float2* ds,float* y,unsigned rows,unsigned blocks,const std::int16_t* sums,const std::uint32_t* memo_hit=nullptr){
+    if(memo_hit&&*memo_hit)return;
     using S=QSpec<T>;
     constexpr unsigned PARTS=T==6?2:T==8?4:16;
     constexpr unsigned STEP=128/PARTS;
@@ -480,7 +482,7 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
 #endif
     return result;
 }
-template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream,bool reuse){
+template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream,bool reuse,const std::uint32_t* memo_hit=nullptr){
     using S=QSpec<T>;unsigned blocks=p.cols/S::n;
     const dim3 grid((p.rows+3)/4),threads(128);
     if(p.route==Route::fp32){
@@ -492,18 +494,18 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
             if constexpr(T==12||T==13){
                 auto* sums=reinterpret_cast<std::int16_t*>(ds+p.cols/32);
                 if(!reuse){
-                    prepare_q8_1<true,true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,sums,nullptr);
+                    prepare_q8_1<true,true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,sums,memo_hit);
                     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
                 }
-                if(p.route==Route::q8_1_paired)projection_ordered<T,true,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums);
-                else projection_ordered<T,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums);
+                if(p.route==Route::q8_1_paired)projection_ordered<T,true,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums,memo_hit);
+                else projection_ordered<T,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums,memo_hit);
             }else return cudaErrorInvalidValue;
         }else if(p.route==Route::q8_1_ordered){
             if(!reuse){
-    prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,nullptr);
+    prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,memo_hit);
                 auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
             }
-            projection_ordered<T><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,nullptr);
+            projection_ordered<T><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,nullptr,memo_hit);
         }else{
             if(!reuse){
     prepare_q8_1<false><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,nullptr);
@@ -539,7 +541,7 @@ bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
 } // namespace
 static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
-                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse) noexcept {
+                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse,const generic_memo::View* memo=nullptr,unsigned tensor=0) noexcept {
     if(reuse&&!shared_policy(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::q8_1_ordered||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
     Plan canonical;
     if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
@@ -552,18 +554,39 @@ static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights
         return cudaErrorInvalidValue;
     const auto* w=static_cast<const std::uint8_t*>(weights)+std::size_t(expert)*p.expert_bytes;
     auto* s=static_cast<std::uint8_t*>(scratch);
+    const std::uint32_t* gate=nullptr;
+    if(memo){
+        if(reuse||expert||p.experts!=1||(p.route!=Route::q8_1_ordered&&!shared_policy(p.route))||
+           !memo->eligible(p.cols,p.rows))return cudaErrorInvalidValue;
+        auto err=generic_memo::lookup(*memo,tensor,2,x,p.cols,y,p.rows,stream);
+        if(err!=cudaSuccess)return err;
+        gate=memo->state;
+    }
+    cudaError_t result=cudaErrorInvalidValue;
     switch(p.type){
-        case 2:return launch<2>(p,w,x,y,s,stream,reuse);case 3:return launch<3>(p,w,x,y,s,stream,reuse);
-        case 6:return launch<6>(p,w,x,y,s,stream,reuse);case 7:return launch<7>(p,w,x,y,s,stream,reuse);
-        case 8:return launch<8>(p,w,x,y,s,stream,reuse);case 12:return launch<12>(p,w,x,y,s,stream,reuse);
-        case 13:return launch<13>(p,w,x,y,s,stream,reuse);case 14:return launch<14>(p,w,x,y,s,stream,reuse);
+        case 2:result=launch<2>(p,w,x,y,s,stream,reuse,gate);break;
+        case 3:result=launch<3>(p,w,x,y,s,stream,reuse,gate);break;
+        case 6:result=launch<6>(p,w,x,y,s,stream,reuse,gate);break;
+        case 7:result=launch<7>(p,w,x,y,s,stream,reuse,gate);break;
+        case 8:result=launch<8>(p,w,x,y,s,stream,reuse,gate);break;
+        case 12:result=launch<12>(p,w,x,y,s,stream,reuse,gate);break;
+        case 13:result=launch<13>(p,w,x,y,s,stream,reuse,gate);break;
+        case 14:result=launch<14>(p,w,x,y,s,stream,reuse,gate);break;
         default:return cudaErrorInvalidValue;
     }
+    if(result==cudaSuccess&&memo)return generic_memo::save(*memo,tensor,2,x,p.cols,y,p.rows,stream);
+    return result;
 }
 cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     return submit_impl(p,expert,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,false);
+}
+cudaError_t submit_memo(const Plan& p,const void* weights,std::size_t weight_bytes,
+                   const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
+                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream,
+                   generic_memo::View view,unsigned tensor) noexcept {
+    return submit_impl(p,0,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,false,&view,tensor);
 }
 cudaError_t submit_prepared(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,

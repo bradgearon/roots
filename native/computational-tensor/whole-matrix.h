@@ -1,5 +1,6 @@
 #pragma once
 #include "ffn-executable.h"
+#include "../rax-reference/generic-operation-memo.h"
 namespace roots::rct::assembly {
 struct MatrixTile{unsigned row=0,col=0;Object object;};
 struct MatrixProgram{
@@ -94,6 +95,7 @@ public:
     // All submissions use the caller's GGML stream and remain ordered on it.
     // Owner must synchronize the backend before destroying this object.
     void matmul(const float* input,float* output,unsigned tokens,void* stream);
+    bool matmul_memo(const float* input,float* output,void* stream,roots::rax2::generic_memo::View view,unsigned tensor);
     void lookup(const int32_t* ids,float* output,unsigned tokens,void* stream);
     Metrics metrics()const;
 };

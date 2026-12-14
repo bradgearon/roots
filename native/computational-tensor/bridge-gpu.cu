@@ -5,6 +5,7 @@
 #include "expert-pipeline.h"
 #include "ffn-executable.h"
 #include "whole-matrix.h"
+#include "../rax-reference/generic-operation-memo.cuh"
 #include "runtime-batch-workspace.h"
 #include <mutex>
 #include "../memory-fabric/native-cuda-provider.h"
@@ -908,7 +909,8 @@ __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
     }
     if(!threadIdx.x)out[row]=total;
 }
-__global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table){
+__global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
     const auto t=plan[blockIdx.y];
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=t.groups*48)return;
@@ -919,7 +921,8 @@ __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* 
     table[t.lut_offset+i]=v;
 }
 __global__ void rwm_single_rows(const MatrixFastTile* plan,const float* table,
-                             float* out,unsigned rows,unsigned column_tiles){
+                             float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
     unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
     if(row>=rows)return;
     unsigned first=(row/2048)*column_tiles,local=row%2048;
@@ -1116,14 +1119,14 @@ struct ResidentMatrix::Impl{
             if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
         }
     }
-    void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1){
+    void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1,const std::uint32_t* memo_hit=nullptr){
         ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
         // Keep the v7 single-token CUDA code and launch geometry exact.
         // Batch only actual multi-token prefill; never change decode.
         if(tokens==1){
             dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
-            rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p);
-            rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles);
+            rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,fast_table.p,memo_hit);
+            rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,fast_table.p,y,rows,column_tiles,memo_hit);
             return;
         }
         auto submit_batch=[&](float* table){
@@ -1182,6 +1185,19 @@ void ResidentMatrix::matmul(const float* input,float* output,unsigned tokens,voi
         g.m.graph_replays+=tokens;g.m.d2d_bytes+=std::uint64_t(tokens)*(g.rows+g.cols)*sizeof(float);
     }
     ++g.m.matmul_calls;
+}
+bool ResidentMatrix::matmul_memo(const float* input,float* output,void* stream,
+    roots::rax2::generic_memo::View view,unsigned tensor){
+    auto& g=*p_;
+    if(g.mode!=MatrixMode::fused_direct||!(g.ops&1)||!stream||!view.eligible(g.cols,g.rows))return false;
+    ck(cudaSetDevice(g.device));g.ptr(input);g.ptr(output);
+    auto s=reinterpret_cast<cudaStream_t>(stream);
+    ck(roots::rax2::generic_memo::lookup(view,tensor,1,input,g.cols,output,g.rows,s));
+    g.fused(input,output,s,1,view.state);
+    ck(cudaPeekAtLastError());
+    ck(roots::rax2::generic_memo::save(view,tensor,1,input,g.cols,output,g.rows,s));
+    ++g.m.matmul_calls;++rwm_direct_batches;++rwm_direct_tokens;
+    return true;
 }
 void ResidentMatrix::lookup(const int32_t* ids,float* output,unsigned tokens,void* stream){
     auto& g=*p_;ffn_require((g.ops&2)&&tokens&&tokens<=128&&stream&&ids&&output,"RWM1 lookup request");

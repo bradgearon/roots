@@ -2,6 +2,7 @@
 #include <cuda_runtime_api.h>
 #include <cstddef>
 #include <cstdint>
+#include "generic-operation-memo.h"
 
 // Prepared, borrowed-buffer CUDA executor. No model loading, allocation,
 // synchronization, or host activation copy inside submit. This is a C++
@@ -47,6 +48,12 @@ cudaError_t submit(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
+// Exact single-vector memo for audited ordered/paired dense projections.
+// Owner must bind a stable tensor ID and retain a stream-exclusive view.
+cudaError_t submit_memo(const Plan& plan,const void* weights,std::size_t weight_bytes,
+                   const float* input,std::size_t input_bytes,float* output,std::size_t output_bytes,
+                   void* workspace,std::size_t workspace_bytes,cudaStream_t stream,
+                   generic_memo::View view,unsigned tensor) noexcept;
 // Shared routes or Q8_0 q8_1_compat/q8_1_ordered/digit8/digit8_residual:
 // reuse workspace from submit. Output rows may differ.
 // For Q8_0 the producer and consumer must use the identical route.

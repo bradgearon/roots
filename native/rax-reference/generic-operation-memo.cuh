@@ -1,0 +1,90 @@
+#pragma once
+#include "generic-operation-memo.h"
+#include "operation-memo-layout.h"
+#include <cuda_runtime.h>
+namespace roots::rax2::generic_memo {
+// All calls on a single ordered stream; no host round trip, allocation,
+// or synchronization. Fully checked exact keys, not hash-only hits.
+static __global__ void find_record(View v,unsigned tensor,unsigned op,
+    const std::uint32_t* x,unsigned nx,std::uint32_t* y,unsigned ny){
+    __shared__ unsigned hashes[256],first,width,mask,bad,selected,fp,empty;
+    const unsigned tid=threadIdx.x;
+    unsigned h=0;
+    for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
+    hashes[tid]=h;__syncthreads();
+    for(unsigned step=128;step;step>>=1){
+        if(tid<step)hashes[tid]^=hashes[tid+step];
+        __syncthreads();
+    }
+    if(!tid){
+        h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
+            operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
+        const auto b=operation_memo::bucket(h,v.slots);
+        first=b.first;width=b.width;fp=h?h:1;mask=bad=0;empty=v.slots;
+        for(unsigned w=0;w<width;++w){
+            const auto* r=v.records+std::size_t(first+w)*v.stride;
+            if(!r[0]&&empty==v.slots)empty=first+w;
+            if(r[0]==fp&&r[1]==tensor&&r[2]==op&&r[3]==nx&&r[4]==ny)mask|=1u<<w;
+        }
+        hashes[0]=h;
+    }
+    __syncthreads();
+    for(unsigned w=0;w<width;++w)if(mask&(1u<<w)){
+        const auto* r=v.records+std::size_t(first+w)*v.stride+header_words;
+        for(unsigned i=tid;i<nx;i+=256)if(r[i]!=x[i]){atomicOr(&bad,1u<<w);break;}
+    }
+    __syncthreads();
+    if(!tid){
+        const auto hits=mask&~bad;
+        selected=hits?first+unsigned(__ffs(int(hits))-1):
+            empty<v.slots?empty:operation_memo::victim(hashes[0],{first,width});
+        v.state[0]=hits!=0;v.state[1]=selected;
+        ++v.counters[0];if(hits)++v.counters[1];
+        __threadfence_system();
+    }
+    __syncthreads();
+    if(mask&~bad){
+        const auto* r=v.records+std::size_t(selected)*v.stride+header_words+nx;
+        for(unsigned i=tid;i<ny;i+=256)y[i]=r[i];
+    }
+}
+static __global__ void save_record(View v,unsigned tensor,unsigned op,
+    const std::uint32_t* x,unsigned nx,const std::uint32_t* y,unsigned ny){
+    if(v.state[0]||v.state[1]>=v.slots)return;
+    const unsigned tid=threadIdx.x,k=v.state[1];
+    __shared__ unsigned hashes[256];
+    unsigned h=0;
+    for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
+    hashes[tid]=h;__syncthreads();
+    for(unsigned step=128;step;step>>=1){
+        if(tid<step)hashes[tid]^=hashes[tid+step];
+        __syncthreads();
+    }
+    auto* r=v.records+std::size_t(k)*v.stride;
+    if(!tid){r[0]=0;r[1]=tensor;r[2]=op;r[3]=nx;r[4]=ny;}
+    __syncthreads();
+    for(unsigned i=tid;i<nx;i+=256)r[header_words+i]=x[i];
+    for(unsigned i=tid;i<ny;i+=256)r[header_words+nx+i]=y[i];
+    // Padding never retains another tensor's older result.
+    for(unsigned i=header_words+nx+ny+tid;i<v.stride;i+=256)r[i]=0;
+    __threadfence_system();__syncthreads();
+    if(!tid){
+        h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
+            operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
+        r[0]=h?h:1;__threadfence_system();v.dirty[k]=1;__threadfence_system();
+    }
+}
+inline cudaError_t lookup(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
+                          float* y,unsigned ny,cudaStream_t stream){
+    if(!v.eligible(nx,ny))return cudaErrorInvalidValue;
+    find_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
+        reinterpret_cast<std::uint32_t*>(y),ny);
+    return cudaPeekAtLastError();
+}
+inline cudaError_t save(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
+                        const float* y,unsigned ny,cudaStream_t stream){
+    save_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
+        reinterpret_cast<const std::uint32_t*>(y),ny);
+    return cudaPeekAtLastError();
+}
+} // namespace roots::rax2::generic_memo

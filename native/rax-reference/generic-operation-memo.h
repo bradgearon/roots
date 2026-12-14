@@ -1,0 +1,24 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+namespace roots::rax2::generic_memo {
+// Owner-scoped, stream-exclusive mapped host table. No pointers in
+// serialized records. Each entry contains immutable tensor ID, op,
+// exact dimensions and all activation/result bits.
+inline constexpr unsigned header_words=5,max_record_words=65536;
+inline std::size_t extent(std::size_t nx,std::size_t ny){
+    if(!nx||!ny||nx>max_record_words-header_words||ny>max_record_words-header_words-nx)return 0;
+    return header_words+nx+ny;
+}
+struct View {
+    std::uint32_t* records=nullptr;
+    std::uint32_t* dirty=nullptr;
+    std::uint64_t* counters=nullptr; // lookups,hits
+    std::uint32_t* state=nullptr; // hit,record slot
+    unsigned slots=0,stride=0; // stride in 32-bit words
+    bool eligible(std::size_t nx,std::size_t ny)const noexcept{
+        const auto n=extent(nx,ny);
+        return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;
+    }
+};
+} // namespace roots::rax2::generic_memo
