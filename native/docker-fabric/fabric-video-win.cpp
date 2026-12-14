@@ -1,5 +1,11 @@
 // Native Win32 video tuner. No Python, OpenCV or external GUI toolkit.
 #include "windows-video-scan.h"
+#include "video-navigation.h"
+#ifdef ROOTS_VIDEO_CUDA_PREVIEW
+#include "cuda-preview-demo.h"
+#endif
+#include <deque>
+#include <memory>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -36,7 +42,8 @@ static image decode(const std::vector<unsigned char>& data,const candidate& c,IW
         return out;
     }
     out.w=c.w;out.h=c.h;
-    if(data.size()!=frame_size(c.f,c.w,c.h))return {};
+    const auto expected=frame_size(c.f,c.w,c.h);
+    if(!expected||data.size()!=expected)return {};
     const size_t n=size_t(c.w)*c.h;out.pixels.resize(n);
     auto clamp=[](int v){return static_cast<uint32_t>(std::clamp(v,0,255));};
     for(size_t i=0;i<n;++i){
@@ -61,7 +68,10 @@ static image decode(const std::vector<unsigned char>& data,const candidate& c,IW
 struct app{
     std::string pipe;
     std::atomic<bool> stop{false};
-    std::atomic<int> action{0};
+    bool cuda_test=false;int cuda_device=0;
+    std::mutex action_lock;std::deque<int> actions;
+    void enqueue(int code){std::lock_guard guard(action_lock);if(actions.size()<128)actions.push_back(code);}
+    std::deque<int> take_actions(){std::lock_guard guard(action_lock);std::deque<int> out;out.swap(actions);return out;}
     std::atomic<bool> paused{false};
     std::mutex lock;
     image frame;
@@ -77,36 +87,47 @@ struct app{
         ComPtr<IWICImagingFactory> factory;
         if(SUCCEEDED(hr))CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));
         std::vector<candidate> channels;size_t index=0;std::string last_gen;
+#ifdef ROOTS_VIDEO_CUDA_PREVIEW
+        std::unique_ptr<roots::memory::video_preview::cuda_demo> demo;
+#endif
         auto next_scan=std::chrono::steady_clock::now();bool rescan=true;
         while(!stop){
             try{
-                int a=action.exchange(0);
-                if(a==5)rescan=true;
-                if(a)paused=false;
+                const auto pending=take_actions();
+                if(std::find(pending.begin(),pending.end(),5)!=pending.end())rescan=true;
+                if(!pending.empty())paused=false;
                 if(rescan||(channels.empty()&&std::chrono::steady_clock::now()>=next_scan)){
                     show({},"Scanning for video candidates...");
-                    channels=scan(pipe,stop);index=0;last_gen.clear();rescan=false;
+                    if(cuda_test){
+#ifdef ROOTS_VIDEO_CUDA_PREVIEW
+                        if(!demo)demo=std::make_unique<roots::memory::video_preview::cuda_demo>(cuda_device);
+                        channels=demo->catalog();
+#else
+                        throw std::runtime_error("CUDA preview not enabled in this build");
+#endif
+                    }else channels=scan(pipe,stop);
+                    index=0;last_gen.clear();rescan=false;
                     next_scan=std::chrono::steady_clock::now()+2s;
                     if(channels.empty())show({},"No video candidates. R to rescan; only published buffers are visible.");
                 }
-                if(!channels.empty()&&a&&a!=5){
-                    const auto key=[](const candidate& c){return std::pair(c.r.name,c.offset);};
-                    std::vector<size_t> options;
-                    if(a==1||a==2){
-                        std::set<std::pair<std::string,uint64_t>> seen;
-                        for(size_t i=0;i<channels.size();++i)if(seen.insert(key(channels[i])).second)options.push_back(i);
-                        auto it=std::find_if(options.begin(),options.end(),[&](auto i){return key(channels[i])==key(channels[index]);});
-                        auto k=static_cast<size_t>(it-options.begin());
-                        index=options[(k+options.size()+(a==1?options.size()-1:1))%options.size()];
-                    }else{
-                        for(size_t i=0;i<channels.size();++i)if(key(channels[i])==key(channels[index]))options.push_back(i);
-                        auto k=static_cast<size_t>(std::find(options.begin(),options.end(),index)-options.begin());
-                        index=options[(k+(a==3?options.size()-1:1))%options.size()];
-                    }
+                for(int action:pending)if(!channels.empty()&&action>=1&&action<=4){
+                    index=roots::memory::video_navigation::tune(channels,index,action,
+                        [](const candidate& c){return std::make_pair(c.r.name,c.offset);});
                     last_gen.clear();
                 }
                 if(!channels.empty()&&!paused&&!stop){
                     auto& c=channels[index];
+#ifdef ROOTS_VIDEO_CUDA_PREVIEW
+                    if(demo){
+                        auto data=demo->next(c);auto im=decode(data.data,c,factory.Get());
+                        std::ostringstream text;
+                        text<<"SYNTHETIC CUDA | "<<c.r.name<<" | VA 0x"<<std::hex<<demo->address(c)<<std::dec
+                            <<" | "<<label(c.f)<<" "<<im.w<<"x"<<im.h<<" | frame "<<data.gen;
+                        show(std::move(im),text.str());
+                        std::this_thread::sleep_for(50ms);
+                        continue;
+                    }
+#endif
                     auto current=list(pipe);
                     auto i=std::find_if(current.begin(),current.end(),[&](const auto& r){return r.name==c.r.name&&r.instance==c.r.instance;});
                     if(i==current.end())throw std::runtime_error("publication replaced; R to rescan");
@@ -130,8 +151,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
     if(!a)return DefWindowProcW(hwnd,msg,w,l);
     switch(msg){
     case WM_KEYDOWN:
-        if(w==VK_LEFT)a->action=1;else if(w==VK_RIGHT)a->action=2;else if(w==VK_UP)a->action=3;else if(w==VK_DOWN)a->action=4;
-        else if(w=='R')a->action=5;else if(w==VK_SPACE)a->paused=!a->paused;
+        if(w==VK_LEFT)a->enqueue(1);else if(w==VK_RIGHT)a->enqueue(2);else if(w==VK_UP)a->enqueue(3);else if(w==VK_DOWN)a->enqueue(4);
+        else if(w=='R')a->enqueue(5);else if(w==VK_SPACE)a->paused=!a->paused;
         else if(w==VK_ESCAPE||w=='Q')DestroyWindow(hwnd);
         InvalidateRect(hwnd,nullptr,FALSE);return 0;
     case WM_APP+1:case WM_SIZE:InvalidateRect(hwnd,nullptr,FALSE);return 0;
@@ -162,9 +183,24 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
 }
 int main(int argc,char** argv){
     try{
-        if(argc>3||(argc==3&&std::string_view(argv[2])!="--scan-only"))throw std::invalid_argument("usage: fabric-video [PIPE_NAME] [--scan-only]");
-        app a;a.pipe=argc>=2?argv[1]:"video";(void)job::pipe_name(a.pipe);
-        if(argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
+        app a;
+        if(argc>=2&&std::string_view(argv[1])=="--cuda-test"){
+            if(argc!=2&&argc!=4)throw std::invalid_argument("usage: fabric-video --cuda-test [--cuda-device N]");
+            a.cuda_test=true;
+            if(argc==4){
+                if(std::string_view(argv[2])!="--cuda-device")throw std::invalid_argument("expected --cuda-device");
+                size_t consumed=0;auto ordinal=std::stoul(argv[3],&consumed);
+                if(consumed!=std::strlen(argv[3])||ordinal>255)throw std::invalid_argument("CUDA ordinal");
+                a.cuda_device=static_cast<int>(ordinal);
+            }
+#ifndef ROOTS_VIDEO_CUDA_PREVIEW
+            throw std::runtime_error("build with ROOTS_VIDEO_CUDA_PREVIEW=ON");
+#endif
+        }else{
+            if(argc>3||(argc==3&&std::string_view(argv[2])!="--scan-only"))throw std::invalid_argument("usage: fabric-video [PIPE_NAME] [--scan-only]");
+            a.pipe=argc>=2?argv[1]:"video";(void)job::pipe_name(a.pipe);
+        }
+        if(!a.cuda_test&&argc==3){for(const auto& c:scan(a.pipe,a.stop))std::cout<<c.r.name<<" offset="<<c.offset<<" format="<<label(c.f)<<" width="<<c.w<<" height="<<c.h<<" score="<<c.score<<'\n';return 0;}
         WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RootsFabricVideo";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
         job::check(RegisterClassW(&wc)!=0,"register window");
         a.hwnd=CreateWindowExW(0,wc.lpszClassName,L"Roots Video Tuner",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,1000,650,nullptr,nullptr,wc.hInstance,&a);
