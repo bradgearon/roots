@@ -133,6 +133,18 @@ class Recurrent:
             h=np.frombuffer(read_exact(self.proc.stdout,self.d*4),dtype="<f4").copy()
             scores=np.frombuffer(read_exact(self.proc.stdout,self.vocab*4),dtype="<f4").copy()
             return h,scores
+    def configure_predictor(self,tables):
+        x=np.asarray(tables,dtype="<f4").reshape(15,self.vocab,self.d)
+        self.proc.stdin.write(b"T");self.proc.stdin.write(x.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native predictor tables")
+    def predictor_frame(self,h,first,uniforms,temp=.9):
+        h=np.asarray(h,dtype="<f4").reshape(self.d)
+        u=np.asarray(uniforms,dtype="<f8").reshape(15)
+        self.proc.stdin.write(b"C"+struct.pack("<Id",first,temp)+u.tobytes()+h.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native predictor frame")
+        result=np.frombuffer(read_exact(self.proc.stdout,15*4),dtype="<u4").tolist()
+        if any(c>=self.vocab for c in result): raise RuntimeError("native predictor code range")
+        return result
     def close(self):
         try:
             if self.proc.poll() is None:
@@ -165,7 +177,7 @@ class BPE:
         return ids
 
 class Acoustic:
-    def __init__(self,exe,model,voice,work,capacity=512):
+    def __init__(self,exe,model,voice,work,capacity=512,native_predictor=False):
         self.model=model;self.voice=np.asarray(voice,dtype=np.float32).reshape(-1)
         self.stack=contextlib.ExitStack()
         try:
@@ -192,6 +204,11 @@ class Acoustic:
             self.prefix_embeddings={}
             self.projected_role=self.project([int(model.scalar("qwen3-tts.text.im_start_id"))]+self.bpe.encode("assistant\n"))
             if self.projected_role.shape[0]!=3: raise ValueError("unexpected Qwen role tokenization")
+            self.native_predictor=native_predictor
+            if native_predictor:
+                tables=[self.bridge(table[:self.pred.vocab]) for table in self.tables[:15]]
+                self.pred.configure_predictor(tables)
+                self.validate_predictor()
         except BaseException:
             self.stack.close();raise
     def project(self,ids):
@@ -225,6 +242,27 @@ class Acoustic:
         indices=np.argpartition(z,-min(topk,len(z)))[-min(topk,len(z)):]
         p=np.exp((z[indices]-z[indices].max())/temp);p/=p.sum()
         return int(rng.choice(indices,p=p))
+    def validate_predictor(self):
+        # Compare the native controller against independent host orchestration
+        # with the same stable top-k ordering and supplied uniform draws.
+        h=np.sin(np.arange(self.talker.d,dtype=np.float32)*.017)*.15
+        for temp in (0.,.9):
+            uniforms=np.random.default_rng(5080).random(15)
+            first=19
+            self.pred.reset();self.pred.prefill(self.bridge(h));code=first
+            expected=[]
+            for g in range(15):
+                logits=self.pred.logits(self.bridge(self.tables[g][code]),g).astype(np.float64)
+                ids=np.lexsort((np.arange(len(logits)),-logits))[:50]
+                if temp==0: code=int(ids[0])
+                else:
+                    p=np.exp((logits[ids]-logits[ids[0]])/temp)
+                    j=min(int(np.searchsorted(np.cumsum(p),uniforms[g]*p.sum(),side="right")),len(ids)-1)
+                    code=int(ids[j])
+                expected.append(code)
+            actual=self.pred.predictor_frame(self.bridge(h),first,uniforms,temp)
+            if actual!=expected: raise RuntimeError("native predictor frame sampling parity")
+        print("qwen_native_predictor_validated=yes greedy_and_topk=yes",flush=True)
     def generate(self,text,language="english",max_frames=128,seed=42,min_frames=0):
         if not 0<=min_frames<=max_frames: raise ValueError("generation frame bounds")
         start=time.perf_counter();prefix,prompt=self.prompt(text,language)
@@ -244,12 +282,15 @@ class Acoustic:
                 stop="eos";break
             if not 0<=c0<2048: raise RuntimeError("reserved acoustic code selected")
             seen.append(c0);codes=[c0]
-            self.pred.reset()
-            self.pred.prefill(self.bridge(h))
-            p=self.pred.logits(self.bridge(self.tables[0][c0]),0)
-            for g in range(15):
-                code=self.sample(p,rng);codes.append(code)
-                if g<14: p=self.pred.logits(self.bridge(self.tables[g+1][code]),g+1)
+            if self.native_predictor:
+                codes.extend(self.pred.predictor_frame(self.bridge(h),c0,rng.random(15)))
+            else:
+                self.pred.reset()
+                self.pred.prefill(self.bridge(h))
+                p=self.pred.logits(self.bridge(self.tables[0][c0]),0)
+                for g in range(15):
+                    code=self.sample(p,rng);codes.append(code)
+                    if g<14: p=self.pred.logits(self.bridge(self.tables[g+1][code]),g+1)
             frames.append(codes)
             if first is None: first=(time.perf_counter()-start)*1000
             next_x=self.special["pad"].copy()
@@ -330,11 +371,11 @@ def cached_codec_plans(codec,work,frames):
         return a.result(),b.result()
 
 class TTS:
-    def __init__(self,build,model,codec,voice,work,frames):
+    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False):
         self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
         try:
             print("qwen_tts_startup_stage=acoustic",flush=True)
-            self.acoustic=self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work))
+            self.acoustic=self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work,native_predictor=native_predictor))
             print("qwen_tts_startup_stage=codec_plans",flush=True)
             cp,dp=cached_codec_plans(codec,work,frames)
             print("qwen_tts_startup_stage=codec_graph",flush=True)
@@ -427,6 +468,7 @@ def main():
     p.add_argument("--output",type=pathlib.Path,required=True,help="private WAV output")
     p.add_argument("--repeat",type=int,default=2)
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
+    p.add_argument("--native-predictor",action="store_true",help="one native top-k predictor request per frame; alternate deterministic sampling order")
     p.add_argument("--storage-threads",type=int,choices=range(1,9),default=None,help="parallel checkpoint read and DMA workers")
     p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
     p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
@@ -442,7 +484,7 @@ def main():
                                  [a.model,a.codec],a.stripe_dir)
         os.environ["ROOTS_AUDIO_ROOTSMAP_DIR"]=str(prepared)
     model=Model(a.model);voice=cached_voice(a)
-    with TTS(a.build,model,a.codec,voice,a.work,a.frames) as engine:
+    with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         def request(text,number):
             pcm,stats=engine.synthesize(text,seed=42)
