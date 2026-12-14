@@ -186,6 +186,14 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
   string(REPLACE [=[        require(std::sqrt(err/std::max(norm,1e-30))<1e-10,"whole packed parity");]=]
     [=[        require(std::sqrt(err/std::max(norm,1e-30))<1e-10,"whole packed parity");
         }]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[    std::string mode=argv[1];
+    if(mode=="encode"){]=] [=[    std::string mode=argv[1];
+    if(mode=="encoder-check"){
+        require(argc==2,"encoder-check args");
+        require(rct_cuda_encoder_enabled(),"set ROOTS_RCT_ENCODER=cuda for GPU qualification");
+        return rct_encoder_check();
+    }
+    if(mode=="encode"){]=] encoder_text "${encoder_text}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp.tmp" "${encoder_text}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp" COPYONLY)
   add_executable(rct-whole-probe "${CMAKE_CURRENT_BINARY_DIR}/rct-gpu-encoder.cpp" ../computational-tensor/bridge-gpu.cu ../computational-tensor/encoder-cuda.cu)
