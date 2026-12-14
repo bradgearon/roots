@@ -185,15 +185,33 @@ class Recurrent:
             try: self.await_ready()
             except BaseException:
                 self.close();raise
+    def startup_handshake(self,expected,phase,release=False):
+        try:
+            if release:
+                self.proc.stdin.write(b"G");self.proc.stdin.flush()
+            actual=read_exact(self.proc.stdout,len(expected))
+            if actual!=expected:
+                raise RuntimeError(f"expected {expected!r}, received {actual!r}")
+        except (RuntimeError,OSError) as exc:
+            code=self.proc.poll()
+            if code is None:
+                try: code=self.proc.wait(timeout=.25)
+                except subprocess.TimeoutExpired: pass
+            status="running" if code is None else f"{code} (0x{code & 0xffffffff:08X})"
+            try:
+                with pathlib.Path(self.log.name).open("rb") as log:
+                    log.seek(0,os.SEEK_END)
+                    log.seek(max(0,log.tell()-4096))
+                    tail=log.read().decode("utf-8",errors="replace").strip()
+            except OSError: tail=""
+            raise RuntimeError(f"{self.name} {phase} readiness failed; exit={status}; log={self.log.name}"+("\n"+tail if tail else "")) from exc
     def await_loaded(self):
         if not self.deferred: return
-        if read_exact(self.proc.stdout,4)!=b"RQL1": raise RuntimeError(self.name+" load readiness")
+        self.startup_handshake(b"RQL1","load")
         print(f"qwen_startup_loaded={self.name} elapsed_ms={(time.perf_counter()-self.started)*1000:.3f}",flush=True)
     def await_ready(self):
         start=time.perf_counter()
-        if self.deferred:
-            self.proc.stdin.write(b"G");self.proc.stdin.flush()
-        if read_exact(self.proc.stdout,4)!=self.magic: raise RuntimeError(self.name+" graph readiness")
+        self.startup_handshake(self.magic,"graph",release=self.deferred)
         if self.deferred: print(f"qwen_startup_warmed={self.name} elapsed_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         self.deferred=False
     def command(self,value):
@@ -410,6 +428,7 @@ class CodecProcess:
             try: self.await_ready()
             except BaseException:
                 self.close();raise
+    startup_handshake=Recurrent.startup_handshake
     await_loaded=Recurrent.await_loaded
     await_ready=Recurrent.await_ready
     def run(self,values):
