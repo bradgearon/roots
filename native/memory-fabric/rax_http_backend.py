@@ -22,7 +22,7 @@ class RaxDecoder:
             str(args.gpu_layers), str(args.context), str(args.threads),
             str(args.threads_batch), args.selection,
         ]
-        self.persistent_requested = bool(os.environ.get("ROOTS_RAX_PERSIST_DIR"))
+        self.persistent_requested = bool(os.environ.get("ROOTS_RAX_PERSIST_DIR") or os.environ.get("ROOTS_RAX_PERSIST_ARCHIVE"))
         # Ctrl+C belongs to the parent. The child should retire its
         # CUDA leases and finish its write queue on the explicit quit.
         flags = (subprocess.CREATE_NEW_PROCESS_GROUP
@@ -145,7 +145,7 @@ class RaxDecoder:
                       "operation_memo_bytes", "operation_memo_slots_per_tensor", "operation_memo_lookups", "operation_memo_hits", "memo_slots",
                       "persistent_operation_records_restored", "persistent_operation_records_saved", "persistent_operation_records_dirty",
                       "persistent_kv_restored", "persistent_kv_saved", "persistent_profile_saved",
-                      "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes",
+                      "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes", "persistent_package_source_offset",
                       "persistent_operation_records_flushed", "persistent_kv_flushed", "persistent_profile_flushed", "persistent_kv_index_entries",
                       "predicted_promotions", "predicted_useful", "predicted_late"):
                 if k in record:

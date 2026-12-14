@@ -194,6 +194,10 @@ public:
     //  KV bank 0,KV bank 1,logical bound,source GGUF bytes,
     //  64 ASCII bytes of compatibility SHA256,header checksum]
     using Header=std::array<std::uint64_t,23>;
+    // Optional immutable package directory in reserved header space.
+    static constexpr std::uint64_t package_magic=0x3130474b50584152ull; // RAXPKG01
+    static constexpr std::uint64_t package_directory_offset=256,recipe_offset=512;
+    using Package=std::array<std::uint64_t,17>;
     using Bank=std::array<std::uint64_t,3>; // magic,generation,checksum
     using Entry=std::array<std::uint64_t,6>; // magic,generation,key,size,payload checksum,header checksum
 private:
@@ -203,6 +207,8 @@ private:
     std::vector<Ref> kv_; // oldest first; exact tokens remain in each payload
     unsigned bank_=0;
     std::uint64_t generation_=0,used_=sizeof(Bank);
+    bool packaged_=false;
+    std::uint64_t source_offset_=0;
     unsigned profile_slot_=0;
     std::uint64_t profile_generation_=0;
     static std::uint64_t add(std::uint64_t a,std::uint64_t b){
@@ -261,6 +267,21 @@ private:
         }
         return {key,off+sizeof(Entry),data.size(),e[4]};
     }
+    void inspect_package(){
+        if(file_.size()<=h_[12])return;
+        Package p{};
+        if(!get(package_directory_offset,p)||p[0]!=package_magic||p[1]!=1||p[2]!=2||
+            p[3]!=align(h_[12])||!p[4]||p[4]!=h_[13]||p[5]!=recipe_offset||
+            !p[6]||p[6]>header_bytes-recipe_offset||p[7]||p[16]!=seal(p)||
+            add(p[3],p[4])!=file_.size())
+            throw std::runtime_error("RAX package section extent");
+        std::array<char,4> gguf{};
+        if(!get(p[3],gguf)||gguf!=std::array<char,4>{'G','G','U','F'})
+            throw std::runtime_error("RAX package GGUF signature");
+        // The owner loader verifies the embedded GGUF and recipe before
+        // staging; the model key independently checks the actual source.
+        packaged_=true;source_offset_=p[3];
+    }
     void discover_profile(){
         for(unsigned s=0;s<2;++s){
             Entry e{};if(get(h_[8+s],e)&&e[0]==profile_magic&&e[1]>profile_generation_&&
@@ -293,8 +314,9 @@ public:
         if(file_.size()==0){put(0,h_);file_.flush();}
         else{
             Header actual{};
-            if(!get(0,actual)||actual!=h_||file_.size()>h_[12])
+            if(!get(0,actual)||actual!=h_)
                 throw std::runtime_error("RAX archive incompatible header");
+            inspect_package();
         }
         Bank a{},b{};const bool va=read_bank(0,a),vb=read_bank(1,b);
         if(va||vb){
@@ -304,6 +326,8 @@ public:
     }
     std::uint64_t size()const{return file_.size();}
     std::uint64_t bound()const{return h_[12];}
+    bool packaged()const noexcept{return packaged_;}
+    std::uint64_t source_offset()const noexcept{return source_offset_;}
     std::size_t kv_entries()const{return kv_.size();}
     void flush(){file_.flush();}
     void operation(std::uint64_t i,const Bytes& data){
@@ -436,11 +460,16 @@ class Store {
     }
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
-          std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0):
+          std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
+          const fs::path& explicit_archive={}):
         records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap){
         static_assert(std::endian::native==std::endian::little,"RAX archive v1 is little endian");
-        fs::create_directories(dir);
-        path_=dir/"model.rax";
+        if(explicit_archive.empty()){
+            fs::create_directories(dir);path_=dir/"model.rax";
+        }else{
+            if(!fs::is_regular_file(explicit_archive))throw std::runtime_error("explicit RAX archive missing");
+            path_=explicit_archive;
+        }
         archive_=std::make_unique<IndexedArchive>(path_,records_,record_bytes_,kv_cap_,profile_cap_,identity,source_bytes);
         archive_bytes_=archive_->size();kv_index_entries_=archive_->kv_entries();
         worker_=std::thread([this]{run();});
@@ -498,6 +527,8 @@ public:
     std::uint64_t profile_flushed()const{return profile_flushed_.load();}
     std::uint64_t archive_bytes()const{return archive_bytes_.load();}
     std::uint64_t archive_bound()const{return archive_->bound();}
+    bool packaged()const noexcept{return archive_->packaged();}
+    std::uint64_t source_offset()const noexcept{return archive_->source_offset();}
     std::uint64_t flushes()const{return flushes_.load();}
     std::uint64_t kv_index_entries()const{return kv_index_entries_.load();}
     bool failed()const{return failed_.load();}

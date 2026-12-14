@@ -1638,3 +1638,20 @@ Library rebuilds may still conservatively change identity, even if outputs
 are identical. Builds without the verified static library inventory keep
 the full executable identity fallback. This one-time identity policy change
 starts a new cache; do not import older archives without exact compatibility.
+
+### Model package increment: embedded GGUF and declarative entry point
+
+Use rax-package.py inspect, pack and run. Pack requires a closed indexed
+cache, the original GGUF and an explicit JSON launch recipe. It creates a
+new file, preserving the original cache. The GGUF is appended at a page-
+aligned address beyond the entire mutable archive bound. The package
+stores a checksummed section directory and SHA256 digests of the recipe
+and embedded model. Run verifies and stages the model into a temporary
+GGUF, then uses the existing trusted Windows API launcher and the package
+itself as the writable cache. The native host rejects mismatched model,
+numerical identity, geometry and configuration rather than silently
+starting cold. A package is still owner-local trusted data, not signed
+code; never run a package from an untrusted source. This is not direct
+GGUF loading from an offset, does not embed compiled CUBINs or a runtime,
+and requires the compatible installed host. Staging temporarily needs
+space for the entire GGUF. The original archive is not deleted or migrated.
