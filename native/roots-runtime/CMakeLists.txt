@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(roots_runtime LANGUAGES CXX)
-add_library(roots-runtime STATIC src/compiler.cpp)
+add_library(roots-runtime STATIC src/compiler.cpp src/mixed.cpp src/language.cpp)
 add_library(Roots::Runtime ALIAS roots-runtime)
 target_compile_features(roots-runtime PUBLIC cxx_std_20)
 target_include_directories(roots-runtime PUBLIC
