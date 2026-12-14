@@ -309,6 +309,7 @@ public:
             <<" unqualified="<<backend_unqualified_<<" filtered="<<backend_filtered_
             <<" stream_rejected="<<backend_stream_rejected_<<" count_scope=host_only_excludes_graph_replay\n";
     }
+    bool has_audit()const{return audited_!=0;}
     std::uint64_t launches()const{return launched_;}
     std::uint64_t fallbacks()const{return fallback_;}
     std::uint64_t prepared_reuses()const{return prepared_reuses_;}

@@ -1378,7 +1378,7 @@ struct Options{
     StartupOptions startup;
     unsigned threads=20,threads_batch=24;
     std::string prompt,selection="gpu@auto+elastic+workers";
-    bool serve=false;unsigned port=18083;
+    bool serve=false,formatted=false,log_content=false;unsigned port=18083;
     unsigned limit=128,ctx=512,seed=42,speed_repeat=1;
     bool limit_explicit=false,ctx_explicit=false;
     unsigned rax_live=0;
@@ -1461,6 +1461,7 @@ static Options options(int argc,char** argv){
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
         if(a=="--package")o.package=fs::u8path(val());
         else if(a=="--serve")o.serve=true;
+        else if(a=="--log-content")o.log_content=true;
         else if(a=="--port")o.port=number(val(),1024,65535);
         else if(a=="--selection")o.selection=val();
         else if(a=="--gpu-layers"){auto layers=number(val(),2,256);require(_putenv_s("ROOTS_RCT_GPU_LAYERS",std::to_string(layers).c_str())==0,"GPU placement");}
@@ -1584,13 +1585,13 @@ static void help(){
         <<"         roots-rct.exe optimize-package PACKAGE CACHE MAP_OR_AUTO [LANE_WEIGHT ...]\n"
         <<"         roots-rct.exe --optimized-profile PROFILE [--prompt TEXT | --interactive | --speed-test]\n";
 }
-static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
+static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat,bool formatted=false){
     require(!prompt.empty()&&prompt.size()<=65536,"prompt byte extent");
     std::string text=chat?roots::rct::chat::render(model,prompt):prompt;
     if(chat)std::cerr<<"rct_exec_prompt_template=yes renderer=pinned_jinja thinking=no rendered_bytes="<<text.size()<<"\n";
     auto* v=llama_model_get_vocab(model);std::vector<Token> out(text.size()+64);
-    int n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat,chat);
-    if(n<0){require(n>=-262144,"prompt token count");out.resize(-n);n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat,chat);}
+    int n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat&&!formatted,chat||formatted);
+    if(n<0){require(n>=-262144,"prompt token count");out.resize(-n);n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat&&!formatted,chat||formatted);}
     require(n>0,"prompt tokenization");out.resize(n);return out;
 }
 extern "C" void roots_rct_batch_counters(std::uint64_t*,std::uint64_t*);
@@ -1739,9 +1740,10 @@ struct Generator{
             <<" physical_io_measured=no original_q8_required=no\n";
     }
     unsigned generate(const Options& opt,const std::string& prompt,bool emit=true,
-                      const std::function<void(const float*,unsigned)>& observe={}){
+                      const std::function<void(const float*,unsigned)>& observe={},
+                      const std::function<void(std::string_view)>& on_piece={}){
         require(opt.ctx<=unsigned(llama_model_n_ctx_train(model.get())),"requested context exceeds model training context");
-        auto input=prompt_tokens(model.get(),prompt,opt.chat);last_prompt_tokens=unsigned(input.size());
+        auto input=prompt_tokens(model.get(),prompt,opt.chat,opt.formatted);last_prompt_tokens=unsigned(input.size());
         require(input.size()+opt.limit<=opt.ctx,"prompt and requested generation exceed context");
         auto cp=llama_context_default_params();cp.n_ctx=opt.ctx;cp.n_batch=128;cp.n_ubatch=128;cp.n_threads=opt.threads;cp.n_threads_batch=opt.threads_batch;
         const auto context_start=Clock::now();
@@ -1776,7 +1778,7 @@ struct Generator{
         last_tokens.clear();last_text.clear();last_eog=false;last_tps=0;last_wall_tps=0;last_decoded=0;
         auto* v=llama_model_get_vocab(model.get());unsigned nv=llama_vocab_n_tokens(v);
         require(nv>0&&nv<1000000,"generation vocabulary");
-        auto turn_stops=roots::rct::chat::turn_stops(model.get(),opt.chat);
+        auto turn_stops=roots::rct::chat::turn_stops(model.get(),opt.chat||opt.formatted);
         std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
         require(bool(sampler),"sampler init");
         if(opt.temperature==0)llama_sampler_chain_add(sampler.get(),llama_sampler_init_greedy());
@@ -1846,7 +1848,7 @@ struct Generator{
             std::vector<char> b(256);int n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);
             if(n<0){require(n>=-65536,"token piece extent");b.resize(-n);n=llama_token_to_piece(v,id,b.data(),int(b.size()),0,false);}
             require(n>=0&&std::size_t(n)<=b.size(),"token piece conversion");
-            if(n){if(!text_bytes)ttft_ms=ms(request_start);if(emit){std::cout.write(b.data(),n);std::cout.flush();}text_bytes+=n;last_text.append(b.data(),n);}
+            if(n){if(!text_bytes)ttft_ms=ms(request_start);if(emit){std::cout.write(b.data(),n);std::cout.flush();}text_bytes+=n;last_text.append(b.data(),n);if(on_piece)on_piece(std::string_view(b.data(),n));}
             ++generated;
             if(j+1<opt.limit){std::vector<Token> one{id};start=Clock::now();decode(one);decode_ms+=ms(start);++decoded;}
         }
@@ -1880,14 +1882,23 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     run.generate(check,prompt,false);auto reference=run.last_tokens;
     run.rax_live=std::make_unique<RaxLive>(*run.native,4,opt.rax_backend_filter);
     run.generate(check,prompt,false);
-    require(reference==run.last_tokens,"RAX stock shadow request token parity");
+    auto fallback=[&](const char* reason){
+        // Only a completed, retired qualification may fall back. Native
+        // decode/ownership exceptions still propagate, never swallowed.
+        llama_synchronize(run.resident_ctx.get());
+        run.resident_ctx.reset();run.resident_context_size=0;
+        run.rax_live.reset();opt.rax_live=0;opt.rax_backend_filter="all";
+        std::cerr<<"rax_request_fallback=yes route=rct_stock reason="<<reason<<"\n";
+    };
+    if(reference!=run.last_tokens){fallback("shadow_token_parity");return;}
+    if(!run.rax_live->has_audit()){fallback("no_eligible_audit");return;}
     run.rax_live->finish_audit();
     llama_synchronize(run.resident_ctx.get());
     run.resident_ctx.reset();run.resident_context_size=0;
     run.rax_live->activate_backend();
     run.generate(check,prompt,false);
-    require(reference==run.last_tokens,"RAX backend admission token parity");
-    require(run.rax_live->launches()>0,"RAX backend admission has no native submissions; use stock route");
+    if(reference!=run.last_tokens){fallback("backend_token_parity");return;}
+    if(!run.rax_live->launches()){fallback("no_native_submissions");return;}
     opt.speed=true;
     std::cerr<<"rax_request_admitted=yes token_parity=yes host_submissions="<<run.rax_live->launches()
         <<" admission_ms="<<ms(start)<<" scope=per_loaded_model prefill_stock=yes rct_archives_native=yes\n";
@@ -2033,6 +2044,7 @@ static int serve(Generator& run,Options o){
     auto telemetry=[&](){
         Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
             {"storage_workers",run.p.startup.workers},{"elastic_pool",bool(run.pager)},
+            {"total_slots",1},{"instance","standalone"},{"vocab",llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()))},{"rax_admitted",run.rax_live?"yes":"no"},
             {"residency_mode",run.pager?"dense_dma_next_use":"fixed_rct_placement"},{"context_capacity",o.ctx},
             {"workers_auto",run.pager?"yes":"no"},{"worker_catalog_bytes",run.pager?run.pager->catalog_bytes():0},
             {"worker_resident_bytes",run.pager?run.pager->backing():0},{"worker_budget_bytes",run.pager?run.pager->budget():0},
@@ -2087,50 +2099,156 @@ static int serve(Generator& run,Options o){
     server.Get("/v1/models",[&](const httplib::Request&,httplib::Response& res){
         reply(res,200,{{"object","list"},{"data",Json::array({{{"id","roots-rct"},{"object","model"}}})}});
     });
+    // Every HTTP request has an observable status, including errors before
+    // generation. Do not log prompts, auth headers, or response text by default.
+    server.set_logger([](const httplib::Request& req,const httplib::Response& res){
+        std::cerr<<"rct_http_request method="<<req.method<<" path="<<req.path<<" status="<<res.status<<"\n";
+    });
     auto complete=[&](const httplib::Request& req,httplib::Response& res){
+        const bool chat_api=req.path=="/v1/chat/completions",openai=chat_api||req.path=="/v1/completions";
+        Options request=o;std::string prompt,mode;bool streaming_response=false;
+        bool valid=false;
         owner.invoke([&]{
-        if(!healthy){reply(res,503,{{"error","runtime unavailable"}});return;}
-        Options request=o;std::string prompt;
-        try{
-            const auto j=Json::parse(req.body);
-            if(!j.is_object()||!j.contains("prompt")||!j["prompt"].is_string())throw std::invalid_argument("string prompt required");
-            prompt=j["prompt"].get<std::string>();
-            if(prompt.empty()||prompt.find('\0')!=std::string::npos)throw std::invalid_argument("invalid prompt");
-            if(j.value("stream",false))throw std::invalid_argument("streaming HTTP not implemented");
-            const auto count=j.contains("n_predict")?j["n_predict"]:j.value("max_tokens",Json(32));
-            if(!count.is_number_integer()||count.get<std::int64_t>()<1||count.get<std::int64_t>()>2048)throw std::invalid_argument("invalid token limit");
-            request.limit=count.get<unsigned>();
-            if(j.value("temperature",0.0)!=0)throw std::invalid_argument("temperature fixed at zero");
-            const auto mode=j.value("prompt_mode",std::string("raw"));
-            if(mode!="raw"&&mode!="chat"&&mode!="formatted")throw std::invalid_argument("invalid prompt_mode");
-            request.chat=mode=="chat";request.temperature=0;
-            if(prompt_tokens(run.model.get(),prompt,request.chat).size()+request.limit>request.ctx)throw std::invalid_argument("context limit");
-        }catch(const std::exception& e){reply(res,400,{{"error",e.what()}});return;}
-        try{
-            // The dense pager applies the shared owner cap/floor
-            // at request boundaries. Fixed placement cannot do so.
-            const auto limits=roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path());
-            if(!run.pager&&(limits.cap!=UINT64_MAX||free_gpu()<limits.floor)){
-                reply(res,503,{{"error","GPU residency headroom unavailable"}});return;
+            if(!healthy){reply(res,503,{{"error","runtime unavailable"}});return;}
+            try{
+                const auto j=Json::parse(req.body);
+                if(!j.is_object())throw std::invalid_argument("JSON object required");
+                streaming_response=j.value("stream",false);
+                if(j.value("temperature",0.0)!=0)throw std::invalid_argument("temperature fixed at zero");
+                if(j.value("n",1)!=1||j.value("echo",false))throw std::invalid_argument("one completion without echo is supported");
+                for(const char* k:{"stop","logprobs","logit_bias","tools","tool_choice"})
+                    if(j.contains(k)&&!j[k].is_null()&&!j[k].empty()&&j[k]!=false)throw std::invalid_argument(std::string("unsupported option: ")+k);
+                const auto count=j.contains("n_predict")?j["n_predict"]:
+                    j.contains("max_completion_tokens")?j["max_completion_tokens"]:j.value("max_tokens",Json(chat_api?o.limit:32));
+                if(!count.is_number_integer()||count.get<std::int64_t>()<1||count.get<std::int64_t>()>2048)throw std::invalid_argument("invalid token limit");
+                request.limit=count.get<unsigned>();
+                request.temperature=0;
+                if(chat_api){
+                    const auto& turns=j.at("messages");
+                    if(!turns.is_array()||turns.empty()||turns.size()>256)throw std::invalid_argument("messages array required");
+                    auto messages=common_json::array();std::string last_user;
+                    std::size_t bytes=0;
+                    for(const auto& turn:turns){
+                        const auto role=turn.at("role").get<std::string>(),content=turn.at("content").get<std::string>();
+                        if(role!="system"&&role!="user"&&role!="assistant")throw std::invalid_argument("unsupported message role");
+                        if(content.find('\0')!=std::string::npos||content.size()>65536-bytes)throw std::invalid_argument("message extent");
+                        bytes+=content.size();messages.push_back({{"role",role},{"content",content}});
+                        if(role=="user")last_user=content;
+                    }
+                    if(last_user.empty()||turns.back().at("role")!="user")throw std::invalid_argument("last message must be a nonempty user turn");
+                    prompt=roots::rct::chat::render_messages(run.model.get(),messages,last_user);
+                    request.chat=false;request.formatted=true;mode="chat";
+                }else{
+                    if(!j.contains("prompt")||!j["prompt"].is_string())throw std::invalid_argument("string prompt required");
+                    prompt=j["prompt"].get<std::string>();
+                    mode=j.value("prompt_mode",std::string("raw"));
+                    if(mode!="raw"&&mode!="chat"&&mode!="formatted")throw std::invalid_argument("invalid prompt_mode");
+                    request.chat=mode=="chat";request.formatted=mode=="formatted";
+                }
+                if(prompt.empty()||prompt.find('\0')!=std::string::npos)throw std::invalid_argument("invalid prompt");
+                if(prompt_tokens(run.model.get(),prompt,request.chat,request.formatted).size()+request.limit>request.ctx)
+                    throw std::invalid_argument("context limit");
+                valid=true;
+            }catch(const std::exception& e){
+                std::cerr<<"rct_http_request_rejected=yes reason="<<e.what()<<"\n";
+                reply(res,400,{{"error",e.what()}});
             }
+        });
+        if(!valid)return;
+        // Both transports use exactly the same native generation and
+        // response accounting. Only the network framing differs.
+        auto execute=[&,request,prompt,mode,chat_api,openai](const std::function<void(std::string_view)>& piece)->Json{
+            if(!healthy)throw std::runtime_error("runtime unavailable");
+            const auto limits=roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path());
+            if(!run.pager&&(limits.cap!=UINT64_MAX||free_gpu()<limits.floor))
+                throw std::runtime_error("GPU residency headroom unavailable");
             const auto before=run.memo?run.memo->lookups():0,hit=run.memo?run.memo->hits():0;
-            run.generate(request,prompt,false);
-            auto metrics=telemetry();metrics["operation_memo_lookups"]=(run.memo?run.memo->lookups():0)-before;
-            metrics["operation_memo_hits"]=(run.memo?run.memo->hits():0)-hit;
+            std::cerr<<"rct_http_generation_begin=yes prompt_mode="<<mode<<" n_predict="<<request.limit<<"\n";
+            try{run.generate(request,prompt,false,{},piece);}
+            catch(...){healthy=false;throw;}
+            auto metrics=telemetry();
+            const auto lookups=(run.memo?run.memo->lookups():0)-before,hits=(run.memo?run.memo->hits():0)-hit;
+            metrics["operation_memo_lookups"]=lookups;metrics["operation_memo_hits"]=hits;
+            metrics["operation_memo_hit_rate"]=lookups?double(hits)/lookups:0.;
             metrics["tokens_per_second"]=run.last_tps;metrics["prefill_ms"]=run.last_prefill_ms;
             metrics["decode_ms"]=run.last_tps>0?run.last_decoded*1000/run.last_tps:0;
             metrics["decoded_tokens"]=run.last_decoded;metrics["prefill_tokens_reused"]=run.last_reused;
-            Json result={{"content",run.last_text},{"tokens_evaluated",run.last_prompt_tokens},
+            metrics["prefill_tokens_executed"]=run.last_prompt_tokens-run.last_reused;
+            metrics["request_ttft_ms"]=run.last_ttft_ms;metrics["prompt_mode"]=mode;
+            metrics["content_bytes"]=run.last_text.size();
+            const std::vector<Token> tokens(run.last_tokens.begin(),run.last_tokens.begin()+run.last_generated);
+            Json result={{"content",run.last_text},{"tokens",tokens},{"tokens_evaluated",run.last_prompt_tokens},
                 {"tokens_predicted",run.last_generated},{"stop",run.last_eog},{"telemetry",metrics}};
-            if(req.path=="/v1/completions")result={{"object","text_completion"},{"model","roots-rct"},
-                {"choices",Json::array({{{"index",0},{"text",run.last_text},{"finish_reason",run.last_eog?"stop":"length"}}})},
-                {"usage",{{"prompt_tokens",run.last_prompt_tokens},{"completion_tokens",run.last_generated},
-                    {"total_tokens",run.last_prompt_tokens+run.last_generated}}},{"telemetry",metrics}};
-            reply(res,200,result);
-        }catch(const std::exception& e){healthy=false;reply(res,503,{{"error",e.what()}});}
+            if(openai){
+                Json choice={{"index",0},{"finish_reason",run.last_eog?"stop":"length"}};
+                if(chat_api)choice["message"]={{"role","assistant"},{"content",run.last_text}};
+                else choice["text"]=run.last_text;
+                result={{"id","roots-rct-completion"},{"object",chat_api?"chat.completion":"text_completion"},
+                    {"model","roots-rct"},{"choices",Json::array({choice})},
+                    {"usage",{{"prompt_tokens",run.last_prompt_tokens},{"completion_tokens",run.last_generated},
+                        {"total_tokens",run.last_prompt_tokens+run.last_generated}}},{"telemetry",metrics}};
+            }
+            std::cerr<<"rct_http_generation_end=yes generated="<<run.last_generated<<" content_bytes="<<run.last_text.size()
+                <<" decode_tps="<<run.last_tps<<" memo_hits="<<hits<<" memo_lookups="<<lookups<<"\n";
+            if(o.log_content)std::cerr<<"rct_http_content="<<Json(run.last_text).dump(-1,' ',false,Json::error_handler_t::replace)<<"\n";
+            if(run.last_text.empty())std::cerr<<"rct_http_empty_completion=yes eog="<<run.last_eog<<" generated="<<run.last_generated<<"\n";
+            return result;
+        };
+        if(!streaming_response){
+            owner.invoke([&]{
+                try{reply(res,200,execute({}));}
+                catch(const std::exception& e){std::cerr<<"rct_http_generation_error="<<e.what()<<"\n";reply(res,503,{{"error",e.what()}});}
+            });
+            return;
+        }
+        res.set_header("Cache-Control","no-cache");
+        res.set_chunked_content_provider("text/event-stream",[&,execute,chat_api,openai](std::size_t,httplib::DataSink& sink){
+            bool connected=true;
+            auto send=[&](const Json& j){
+                if(!connected)return;
+                const auto frame="data: "+j.dump(-1,' ',false,Json::error_handler_t::replace)+"\n\n";
+                connected=sink.write(frame.data(),frame.size());
+            };
+            auto chunk=[&](const std::string& text,const char* reason){
+                if(chat_api)send({{"id","roots-rct-completion"},{"object","chat.completion.chunk"},{"model","roots-rct"},
+                    {"choices",Json::array({{{"index",0},{"delta",reason?Json::object():Json{{"content",text}}},
+                        {"finish_reason",reason?Json(reason):Json(nullptr)}}})}});
+                else if(openai)send({{"id","roots-rct-completion"},{"object","text_completion"},{"model","roots-rct"},
+                    {"choices",Json::array({{{"index",0},{"text",text},{"finish_reason",reason?Json(reason):Json(nullptr)}}})}});
+                else send({{"content",text},{"stop",reason!=nullptr}});
+            };
+            try{
+                owner.invoke([&]{
+                    try{
+                        if(chat_api)send({{"id","roots-rct-completion"},{"object","chat.completion.chunk"},{"model","roots-rct"},
+                            {"choices",Json::array({{{"index",0},{"delta",{{"role","assistant"}}},{"finish_reason",nullptr}}})}});
+                        std::string pending;
+                        auto result=execute([&](std::string_view part){
+                            pending.append(part.data(),part.size());
+                            // Token pieces can split a UTF-8 code point.
+                            try{(void)Json(pending).dump();}
+                            catch(const Json::type_error&){return;}
+                            chunk(pending,nullptr);pending.clear();
+                        });
+                        if(!pending.empty())chunk(pending,nullptr);
+                        if(openai){
+                            chunk("",result["choices"][0]["finish_reason"].get_ref<const std::string&>().c_str());
+                        }else{
+                            result["content"]="";result["stop"]=true;send(result);
+                        }
+                    }catch(const std::exception& e){
+                        std::cerr<<"rct_http_generation_error="<<e.what()<<"\n";send({{"error",e.what()}});
+                    }
+                });
+            }catch(const std::exception& e){send({{"error",e.what()}});}
+            if(connected){
+                if(openai){const std::string done="data: [DONE]\n\n";connected=sink.write(done.data(),done.size());}
+                if(connected)sink.done();
+            }
+            return connected;
         });
     };
-    server.Post("/completion",complete);server.Post("/v1/completions",complete);
+    server.Post("/completion",complete);server.Post("/v1/completions",complete);server.Post("/v1/chat/completions",complete);
     require(server.bind_to_port("127.0.0.1",int(o.port)),"native RCT HTTP bind failed");
     bool success=false;std::exception_ptr network_error;
     active_server=&server;SetConsoleCtrlHandler(stop_server,TRUE);
@@ -2199,10 +2317,10 @@ static void serve_native(Generator& run,Options& opt){
             require(bool(in>>op>>n>>h)&&!(in>>extra)&&n>=1&&n<=1024&&
                 (op=="complete"||op=="chat"||op=="formatted"),"native request format");
             prompt=wire_unhex(h);
-            const auto ids=prompt_tokens(run.model.get(),prompt,op=="chat");
+            const auto ids=prompt_tokens(run.model.get(),prompt,op=="chat",op=="formatted");
             require(ids.size()+n<=opt.ctx,"native request context extent");
         }catch(const std::exception&){std::cout<<"rax_api_error code=invalid_request"<<std::endl;continue;}
-        auto request=opt;request.limit=n;request.chat=op=="chat";request.speed=true;
+        auto request=opt;request.limit=n;request.chat=op=="chat";request.formatted=op=="formatted";request.speed=true;
         // Device/ownership/parity failures terminate the owner, not merely
         // the request. Never continue with an unqualified CUDA graph.
         admit_rax(run,request,prompt);

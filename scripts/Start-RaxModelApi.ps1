@@ -27,7 +27,8 @@ $exe=(Resolve-Path -LiteralPath $HostExe).Path
 $gguf=$null
 if($rct){$Plan=(Resolve-Path -LiteralPath $Plan).Path;if($Map){$Map=(Resolve-Path -LiteralPath $Map).Path}}
 else{$gguf=(Resolve-Path -LiteralPath $Model).Path}
-$adapter=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\native\memory-fabric\serve-gemma-native.py')).Path
+$adapter=$null
+if(-not $rct){$adapter=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\native\memory-fabric\serve-gemma-native.py')).Path}
 # Serialize standalone launches of this user/port, including credential
 # creation. Also check the port before allocating model memory.
 $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -53,14 +54,17 @@ try{
     }
     $common=@('--exe',$exe,'--selection',$Selection,'--context',$ContextSize,'--threads',$Threads,'--threads-batch',$ThreadsBatch,'--port',$Port)
     if($rct){
-        $launch=@('--backend','rct','--plan',$Plan,'--rax',$Rax)+$common
+        $launch=@('--plan',$Plan,'--serve','--selection',$Selection,'--ctx',$ContextSize,'--threads',$Threads,'--threads-batch',$ThreadsBatch,'--port',$Port)
+        if($Rax -eq 'off'){$launch+=@('--rax-live','0','--rax-backend-filter','all')}
+        elseif($Rax -eq 'all'){$launch+=@('--rax-live','4','--rax-backend-filter','all')}
+        elseif($Rax -eq 'q6'){$launch+=@('--rax-live','4','--rax-backend-filter','q6')}
         if($Map){$launch+=@('--map',$Map)}
     }else{
         $env:ROOTS_RAX_MODEL=$gguf
         $launch=@('--backend','rax','--gguf',$gguf,'--gpu-layers',$GpuLayers)+$common
     }
     Write-Host "Roots API port $Port; RCT package mode: $rct; credential mode: $(if($EnvironmentKey){'environment'}else{'local Windows user'})."
-    & $Python $adapter @launch
+    if($rct){& $exe @launch}else{& $Python $adapter @launch}
     if($LASTEXITCODE -ne 0){throw "RAX model API exited with code $LASTEXITCODE"}
 }finally{
     $env:ROOTS_RESIDENT_API_KEY=$oldKey

@@ -26,14 +26,13 @@ inline bool spark(llama_model* model){
     auto n=llama_model_meta_val_str(model,"general.architecture",value,sizeof(value));
     return n>=0&&n<int(sizeof(value))&&std::string(value)=="spark2_5";
 }
-inline std::string render(llama_model* model,const std::string& prompt){
+inline std::string render_messages(llama_model* model,const common_json& messages,const std::string& prompt){
     const char* raw=llama_model_chat_template(model,nullptr);
     if(!raw||!*raw||std::strlen(raw)>262144)
         throw std::runtime_error("missing or oversized model chat template; use --raw for completion");
     const auto* v=llama_model_get_vocab(model);
     common_json vars=common_json::object();
-    vars["messages"]=common_json::array();
-    vars["messages"].push_back({{"role","user"},{"content",prompt}});
+    vars["messages"]=messages;
     vars["tools"]=common_json::array();
     vars["add_generation_prompt"]=true;
     vars["enable_thinking"]=false;
@@ -62,6 +61,11 @@ inline std::string render(llama_model* model,const std::string& prompt){
             throw std::runtime_error("Spark template missing system turn");
     }
     return text;
+}
+inline std::string render(llama_model* model,const std::string& prompt){
+    auto messages=common_json::array();
+    messages.push_back({{"role","user"},{"content",prompt}});
+    return render_messages(model,messages,prompt);
 }
 inline std::vector<llama_token> turn_stops(llama_model* model,bool chat_mode){
     std::vector<llama_token> out;
