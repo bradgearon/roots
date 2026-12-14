@@ -986,7 +986,7 @@ struct Package{
         std::string magic,base_hash,selection_hash;std::uint64_t selection_bytes=0;unsigned count=0;
         require(bool(f>>magic>>mode>>file_bytes>>base_hash>>selection_bytes>>selection_hash>>count)&&
             (magic=="RPK1"||magic=="RPK2")&&(mode=="legacy"||mode=="fused-graph"||mode=="fused-direct")&&
-            count>0&&count<=217&&file_bytes>0&&file_bytes<=64ull*1024*1024*1024&&selection_bytes<=1024*1024,
+            count>0&&count<=2048&&file_bytes>0&&file_bytes<=64ull*1024*1024*1024&&selection_bytes<=1024*1024,
             "invalid RPK1 package manifest");
         check_digest(dir/"selection.txt",selection_bytes,selection_hash);
         list=specs(dir/"selection.txt");require(list.size()==count,"package selection extent");
@@ -1241,7 +1241,7 @@ static void prepare_packed_map(const fs::path& package,const fs::path& original_
     std::uint64_t bytes=0,selection_bytes=0,block=0,blocks=0;
     unsigned matrices=0;
     require(bool(in>>magic>>mode>>bytes>>digest_base>>selection_bytes>>digest_selection>>matrices)&&
-        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=64ull*1024*1024*1024&&matrices>0&&matrices<=217&&selection_bytes<=1024*1024,
+        magic=="RPK2"&&mode=="fused-direct"&&bytes>0&&bytes<=64ull*1024*1024*1024&&matrices>0&&matrices<=2048&&selection_bytes<=1024*1024,
         "packed source package header");
     check_digest(dir/"selection.txt",selection_bytes,digest_selection);
     const auto list=specs(dir/"selection.txt");

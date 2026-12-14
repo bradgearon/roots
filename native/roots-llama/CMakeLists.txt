@@ -132,9 +132,9 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   set(new [=[        tile_progress("read-and-calibrate");
         auto w=read_tile(f,s,r,c,rows,cols);]=])
   string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
-  set(old [=[        auto variants=compress(w,{rows,cols,5,0},2);]=])
+  set(old [=[        auto variants=compress(w,{rows,cols,5,0},target>0&&samples.size()>=16&&energy>0?-2:2);]=])
   set(new [=[        tile_progress("compress");
-        auto variants=compress(w,{rows,cols,5,0},2);]=])
+        auto variants=compress(w,{rows,cols,5,0},target>0&&samples.size()>=16&&energy>0?-2:2);]=])
   string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
   set(old [=[                auto trial=feedback::refine(q,w,train,2.0,2);]=])
   set(new [=[                tile_progress("refine");
@@ -213,6 +213,7 @@ static std::vector<Packed> compress(]=])
   string(REPLACE [=[#include "spark-probe.cpp"]=] [=[#include "rct-encoder-spark.cpp"]=] encoder_text "${encoder_text}")
   string(REPLACE [=[static void encode(const char* model,]=] [=[#include "encoder-verify.h"
 static void encode(const char* model,]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[calibrated_error(candidate,w,validation)]=] [=[rct_encode_verify::score(candidate,w,validation)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(q,w,val)]=] [=[rct_encode_verify::score(q,w,val)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(trial.p,w,val)]=] [=[rct_encode_verify::score(trial.p,w,val)]=] encoder_text "${encoder_text}")
   set(old [=[        auto y=execute_float(q,x.data());std::vector<double> xd(x.begin(),x.end());]=])
