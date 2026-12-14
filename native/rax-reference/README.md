@@ -807,3 +807,46 @@ not replay or oracle future IDs. No batched prefill, asynchronous
 adoption, compressed source, or production route. The existing C++
 loader/scheduler generated files must recompile, but RAX and upstream
 CUDA source files are unchanged. Use the existing RAX runtime library.
+
+
+## RAX 3.9 — shared expert cache and trace-derived sizing
+
+3.8 passed 8,388,608 identical logits, 32 actual paged projections
+and deliberate no-hook rejection. The 285,474,816-byte tensor was
+omitted. The 64 MiB cache held 30 experts; 73 distinct experts were
+read, 109 promotions occurred, and 79 evictions. Stock 19.8498 vs
+paged 16.4331 tokens/s. This sequence's no-eviction footprint was
+162,809,856 bytes (156 MiB rounded up).
+
+    python expert-cache-plan.py model.gguf gemma.rmt --page-range 26-29
+    rax-live-probe model.gguf 20 8 --moe-page "26-29@768+warm"
+
+The planner validates the complete RMT1 catalog, then restricts the
+replay to exact Q4_K gate/up tensors in the inclusive layer range.
+It reports the union of (tensor, expert ID) regions, the exact
+no-eviction payload bound for that captured sequence, and rounded
+MiB. Without an explicit GPU budget the scoped replay uses that
+rounded footprint. No future-routing or GPU placement guarantee.
+
+Range syntax FIRST-LAST@GPU_MiB[+warm] selects up to 32 tensors with
+one shared payload cap below total omitted bytes. The legacy single
+tensor name still defaults to 64 MiB; tensor-name@MiB[+warm] also
+works. The actual stock control validates direct CUDA0 placement
+and exactly one selected projection per tensor per token before
+omission. No CPU/copied weight or unsupported geometry is admitted.
+The RAM budget is total selected packed bytes, allocated lazily by
+default; +warm preloads it into pinned RAM before trial execution.
+Preload time and bytes are separate from subsequent source traffic;
+warm mode requires no later source misses. GPU cache remains demand
+driven. Both prompt contexts share residency. All omission, exact
+logit and no-hook checks remain mandatory.
+
+Persistent pinned address-table and status buffers replace pageable
+metadata staging. Report router wait, owner lease wall time,
+consumer time and retired promotion time (nested measurements; not
+additive). Cache execution still waits at each live routing boundary.
+Minimum 256 MiB extra free GPU headroom is checked before trial
+contexts; it is not a guarantee of actual KV/allocator capacity.
+Warm preload can consume substantial pinned RAM. No CUDA, loader,
+scheduler, public ABI or RAX archive changes; rebuild the host probe
+only. No production policy or compressed/async live paging yet.

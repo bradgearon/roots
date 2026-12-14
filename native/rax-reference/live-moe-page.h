@@ -1,5 +1,5 @@
 // Included after the live probe's Trial/Compare and geometry helpers.
-// Experimental single-tensor omitted-weight paging. No changes to the
+// Experimental shared-budget omitted-weight paging. No changes to the
 // qualified RAX CUDA library. All work retires before releasing leases.
 #pragma once
 #include "fixture-source.h"
@@ -14,18 +14,12 @@ struct Spec{
     std::uint64_t offset{},file_bytes{},expert_bytes{},weight_bytes{};
     unsigned type{},rows{},cols{},experts{};
 };
-static Spec inspect(const char* path,const char* tensor){
-    Spec s;s.name=tensor;s.file_bytes=std::filesystem::file_size(path);
-    need(s.name.starts_with("blk.")&&s.name.ends_with(".ffn_gate_up_exps.weight"),"select one exact gate/up expert tensor");
-    std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
-        gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
-    need(bool(meta),"open GGUF metadata");
-    auto split=gguf_find_key(meta.get(),"split.count");
-    need(split<0||(gguf_get_kv_type(meta.get(),split)==GGUF_TYPE_UINT16&&gguf_get_val_u16(meta.get(),split)==1),
-        "paging fixture requires single GGUF");
-    auto i=gguf_find_tensor(meta.get(),tensor);need(i>=0,"selected tensor not in GGUF");
-    const auto* ne=gguf_get_tensor_ne(meta.get(),i);
-    s.type=unsigned(gguf_get_tensor_type(meta.get(),i));
+static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char* tensor){
+    Spec s;s.name=tensor;s.file_bytes=file_bytes;
+    need(s.name.starts_with("blk.")&&s.name.ends_with(".ffn_gate_up_exps.weight"),"select exact gate/up expert tensor");
+    auto i=gguf_find_tensor(meta,tensor);need(i>=0,"selected tensor not in GGUF");
+    const auto* ne=gguf_get_tensor_ne(meta,i);
+    s.type=unsigned(gguf_get_tensor_type(meta,i));
     // Only the exact geometry established by 3.2/3.3. A different
     // architecture or datatype requires separate qualification.
     need(ne&&s.type==GGML_TYPE_Q4_K&&ne[0]==2816&&ne[1]==1408&&ne[2]==128&&ne[3]==1,
@@ -34,22 +28,84 @@ static Spec inspect(const char* path,const char* tensor){
     rt::RoutedPlan p;
     need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,8,1,rt::Route::q8_1_shared),"catalog plan");
     s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;
-    auto base=gguf_get_data_offset(meta.get()),off=gguf_get_tensor_offset(meta.get(),i);
+    auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
     need(base<=s.file_bytes&&off<=s.file_bytes-base,"GGUF offset");
     s.offset=base+off;
-    need(s.weight_bytes==gguf_get_tensor_size(meta.get(),i),"GGUF extent mismatch");
+    need(s.weight_bytes==gguf_get_tensor_size(meta,i),"GGUF extent mismatch");
     mem::check_range(s.file_bytes,s.offset,s.weight_bytes);
     return s;
 }
+struct Catalog {
+    std::vector<Spec> specs;
+    std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
+    bool warm_ram=false;
+    const Spec* find(const ggml_tensor* w)const{
+        if(!w)return nullptr;
+        const std::string_view name=ggml_get_name(w);
+        for(const auto& s:specs)if(s.name==name)return &s;
+        return nullptr;
+    }
+};
+static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
+    need(!v.empty()&&v.size()<=10,"page selection numeric field");
+    std::uint64_t n=0;
+    for(char ch:v){
+        need(ch>='0'&&ch<='9',"page selection requires decimal digits");
+        n=n*10+unsigned(ch-'0');need(n<=hi,"page selection numeric bounds");
+    }
+    need(n>=lo,"page selection numeric bounds");return unsigned(n);
+}
+static Catalog inspect_catalog(const char* path,std::string_view text){
+    Catalog out;
+    if(text.ends_with("+warm")){out.warm_ram=true;text.remove_suffix(5);}
+    const auto at=text.find('@');
+    auto selector=text.substr(0,at);
+    if(at!=std::string_view::npos)out.budget=std::uint64_t(decimal(text.substr(at+1),1,8192))*1024*1024;
+    std::vector<std::string> names;
+    if(selector.starts_with("blk.")){
+        constexpr std::string_view suffix=".ffn_gate_up_exps.weight";
+        need(selector.ends_with(suffix)&&selector.size()>4+suffix.size(),"select exact gate/up expert tensor");
+        auto layer=decimal(selector.substr(4,selector.size()-4-suffix.size()),0,255);
+        names.push_back("blk."+std::to_string(layer)+std::string(suffix));
+        need(names.back()==selector,"noncanonical tensor name");
+    }else{
+        auto dash=selector.find('-');
+        need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB[+warm]");
+        auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
+        need(first<=last&&last-first<32,"page layer range bounds (max 32)");
+        for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
+    }
+    out.file_bytes=std::filesystem::file_size(path);
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
+        gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+    need(bool(meta),"open GGUF metadata");
+    const auto split=gguf_find_key(meta.get(),"split.count");
+    need(split<0||(gguf_get_kv_type(meta.get(),split)==GGUF_TYPE_UINT16&&gguf_get_val_u16(meta.get(),split)==1),
+        "paging fixture requires single GGUF");
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
+    for(const auto& name:names){
+        auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
+        need(spec.file_bytes==out.file_bytes&&spec.expert_bytes*8<=out.budget,"page source or routed group budget");
+        need(spec.weight_bytes<=UINT64_MAX-out.weight_bytes,"page catalog size");
+        out.weight_bytes+=spec.weight_bytes;
+        ranges.emplace_back(spec.offset,spec.offset+spec.weight_bytes);
+        out.specs.push_back(std::move(spec));
+    }
+    std::sort(ranges.begin(),ranges.end());
+    for(std::size_t i=1;i<ranges.size();++i)need(ranges[i-1].second<=ranges[i].first,"overlapping expert source extents");
+    need(!out.specs.empty()&&out.budget<out.weight_bytes,"GPU cache budget must be below omitted payload");
+    return out;
+}
 struct Stats {
     std::uint64_t nodes{},slots{},unique_slots{},id_read_bytes{},metadata_bytes{},status_read_bytes{};
+    double router_wait_ms=0,lease_wall_ms=0,consumer_wall_ms=0;
+    std::map<std::string,std::uint64_t> by_tensor;
 };
-static std::string key(unsigned id){return "rax-live-expert:"+std::to_string(id);}
+// Expert IDs are local to each tensor.
+static std::string key(const Spec& s,unsigned id){return s.name+":"+std::to_string(id);}
 class Cache{
-    // All native ranges are used inside an owner callback. A single
-    // tensor has at most 128 entries. The RAM tier may retain all 128;
-    // GPU cache capacity is deliberately much smaller than the tensor.
-    const Spec& spec_;
+    // One cache shared by all selected tensors. No native address escapes a lease.
+    const Catalog& catalog_;
     std::shared_ptr<Source> source_;
     std::shared_ptr<mem::native_cuda_context> context_;
     std::shared_ptr<mem::native_cuda_engine> engine_;
@@ -57,22 +113,27 @@ class Cache{
     rt::ExpertRegion* table_=nullptr;
     void* scratch_=nullptr;
     std::uint32_t* status_=nullptr;
-    static constexpr std::uint64_t budget_=64ull*1024*1024;
+    rt::ExpertRegion* host_table_=nullptr;
+    std::uint32_t* host_status_=nullptr;
+    std::uint64_t preload_bytes_=0;
+    double preload_ms_=0;
     void cleanup()noexcept{
         if(status_)(void)cudaFree(status_);
         if(scratch_)(void)cudaFree(scratch_);
         if(table_)(void)cudaFree(table_);
-        status_=nullptr;scratch_=nullptr;table_=nullptr;
+        if(host_table_)(void)cudaFreeHost(host_table_);
+        if(host_status_)(void)cudaFreeHost(host_status_);
+        status_=nullptr;scratch_=nullptr;table_=nullptr;host_table_=nullptr;host_status_=nullptr;
     }
 public:
     Stats stats;
-    Cache(const Spec& spec,std::shared_ptr<Source> source):spec_(spec),source_(std::move(source)),
+    Cache(const Catalog& catalog,std::shared_ptr<Source> source):catalog_(catalog),source_(std::move(source)),
         context_(std::make_shared<mem::native_cuda_context>()),engine_(std::make_shared<mem::native_cuda_engine>(context_)){
-        need(spec_.expert_bytes*8<=budget_&&budget_<spec_.weight_bytes,"GPU expert cache budget");
-        cache_=std::make_unique<mem::tiered_residency>("ram",std::make_shared<mem::native_cuda_provider>(context_,true),spec_.weight_bytes,
-            "gpu",std::make_shared<mem::native_cuda_provider>(context_,false),budget_,1024,
+        std::size_t entries=0;for(const auto& s:catalog_.specs)entries+=s.experts;
+        cache_=std::make_unique<mem::tiered_residency>("ram",std::make_shared<mem::native_cuda_provider>(context_,true),catalog_.weight_bytes,
+            "gpu",std::make_shared<mem::native_cuda_provider>(context_,false),catalog_.budget,std::max(std::size_t(1024),entries),
             [engine=engine_](mem::fabric& f,const mem::address& a,const mem::address& b,mem::bytes n){return engine->promote(f,a,b,n);});
-        cache_->register_source("live-gguf",spec_.file_bytes,[source=source_](mem::fabric& f,const std::string& hw,mem::bytes off,mem::bytes n){
+        cache_->register_source("live-gguf",catalog_.file_bytes,[source=source_](mem::fabric& f,const std::string& hw,mem::bytes off,mem::bytes n){
             auto addr=f.allocate(hw,n);
             try{
                 f.with_allocation(addr,n,[&](mem::allocation& owner,mem::bytes at,mem::bytes len){
@@ -81,18 +142,38 @@ public:
                 });return addr;
             }catch(...){f.release(addr);throw;}
         }).get();
-        for(unsigned i=0;i<spec_.experts;++i)
-            cache_->register_region(key(i),"live-gguf",spec_.offset+std::uint64_t(i)*spec_.expert_bytes,spec_.expert_bytes).get();
+        for(const auto& spec:catalog_.specs)for(unsigned i=0;i<spec.experts;++i)
+            cache_->register_region(key(spec,i),"live-gguf",spec.offset+std::uint64_t(i)*spec.expert_bytes,spec.expert_bytes).get();
         mem::native_cuda_context::scope scope(*context_);
         try{
-            ck(cudaMalloc(reinterpret_cast<void**>(&table_),spec_.experts*sizeof(rt::ExpertRegion)));
+            ck(cudaMalloc(reinterpret_cast<void**>(&table_),128*sizeof(rt::ExpertRegion)));
             ck(cudaMalloc(&scratch_,moe_workspace_cap));
             ck(cudaMalloc(reinterpret_cast<void**>(&status_),8*sizeof(std::uint32_t)));
+            ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),128*sizeof(rt::ExpertRegion)));
+            ck(cudaMallocHost(reinterpret_cast<void**>(&host_status_),8*sizeof(std::uint32_t)));
         }catch(...){cleanup();throw;}
     }
     ~Cache(){try{mem::native_cuda_context::scope scope(*context_);cleanup();}catch(...){std::abort();}}
     Cache(const Cache&)=delete;Cache& operator=(const Cache&)=delete;
-    void execute(ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p){
+    void preload(){
+        if(!catalog_.warm_ram)return;
+        auto begin=Clock::now();
+        for(const auto& spec:catalog_.specs){
+            std::vector<std::string> keys;keys.reserve(spec.experts);
+            for(unsigned id=0;id<spec.experts;++id)keys.push_back(key(spec,id));
+            cache_->use_many(std::move(keys),mem::tiered_residency::tier::ram,
+                [](mem::fabric&,const std::vector<mem::tiered_residency::region_view>&){}).get();
+        }
+        auto m=cache_->stats().get();
+        need(m.ram_bytes==catalog_.weight_bytes&&m.source_bytes==catalog_.weight_bytes&&
+             !m.device_bytes&&!m.promoted_bytes&&!m.ram_evictions,"warm RAM preload accounting");
+        preload_bytes_=m.source_bytes;preload_ms_=elapsed(begin);
+        std::cout<<"rax_moe_page_preload=yes source_bytes="<<preload_bytes_
+            <<" ram_resident_bytes="<<m.ram_bytes<<" wall_ms="<<preload_ms_<<std::endl;
+    }
+    void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p){
+        need(p.matrix.experts==spec.experts&&p.matrix.expert_bytes==spec.expert_bytes&&p.slots==8,
+            "live cache plan geometry");
         auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
         need(stream!=nullptr,"live paged backend stream");
         cudaStreamCaptureStatus capture{};ck(cudaStreamIsCapturing(stream,&capture));
@@ -100,18 +181,22 @@ public:
         // Actual current router IDs, never a trace or prediction.
         // This baseline intentionally waits at the routed boundary;
         // independent streams are not proof that future IDs are known.
+        auto router_begin=Clock::now();
         ggml_backend_synchronize(b);
         std::vector<std::int32_t> ids(p.slots);
         ggml_backend_tensor_get(t->src[2],ids.data(),0,p.id_bytes);
+        stats.router_wait_ms+=elapsed(router_begin);
         std::vector<unsigned> unique;std::vector<std::string> keys;
         for(auto id:ids){
-            need(id>=0&&unsigned(id)<spec_.experts,"live routed ID");
+            need(id>=0&&unsigned(id)<spec.experts,"live routed ID");
             if(std::find(unique.begin(),unique.end(),unsigned(id))==unique.end()){
-                unique.push_back(unsigned(id));keys.push_back(key(unsigned(id)));
+                unique.push_back(unsigned(id));keys.push_back(key(spec,unsigned(id)));
             }
         }
-        const auto tb=std::size_t(spec_.experts)*sizeof(rt::ExpertRegion);
+        const auto tb=std::size_t(spec.experts)*sizeof(rt::ExpertRegion);
+        const auto lease_begin=Clock::now();double consumer_ms=0;
         cache_->use_many(keys,mem::tiered_residency::tier::device,[&](mem::fabric& f,const std::vector<mem::tiered_residency::region_view>& regions){
+            const auto consumer_begin=Clock::now();
             need(regions.size()==unique.size(),"live expert lease count");
             std::vector<mem::fabric::native_binding> bindings;
             for(const auto& r:regions)bindings.push_back({r.location,r.length,false});
@@ -121,61 +206,78 @@ public:
                 mem::native_cuda_check(cuCtxGetCurrent(&actual),"live fabric context");
                 mem::native_cuda_check(cuStreamGetCtx(reinterpret_cast<CUstream>(stream),&owner),"live backend stream context");
                 need(actual&&actual==owner,"live fabric and GGML context mismatch");
-                std::vector<rt::ExpertRegion> table(spec_.experts);
-                std::vector<std::uint32_t> flags(p.slots);
+                std::fill_n(host_table_,spec.experts,rt::ExpertRegion{});
                 try{
                     for(std::size_t i=0;i<spans.size();++i){
                         const auto& r=spans[i];auto* gpu=dynamic_cast<mem::native_cuda_buffer*>(r.data);
-                        need(gpu&&gpu->context()==context_.get()&&r.length==spec_.expert_bytes,"live expert binding");
-                        table[unique.at(i)]={std::uint64_t(gpu->native_range(r.offset,r.length)),r.length};
+                        need(gpu&&gpu->context()==context_.get()&&r.length==spec.expert_bytes,"live expert binding");
+                        host_table_[unique.at(i)]={std::uint64_t(gpu->native_range(r.offset,r.length)),r.length};
                     }
-                    ck(cudaMemcpyAsync(table_,table.data(),tb,cudaMemcpyHostToDevice,stream));
+                    ck(cudaMemcpyAsync(table_,host_table_,tb,cudaMemcpyHostToDevice,stream));
                     ck(rt::submit_routed_indirect(p,table_,tb,static_cast<const float*>(t->src[1]->data),p.input_bytes,
                         static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
                         status_,p.status_bytes,scratch_,moe_workspace_cap,stream));
                     ck(cudaMemsetAsync(table_,0,tb,stream));
-                    ck(cudaMemcpyAsync(flags.data(),status_,p.status_bytes,cudaMemcpyDeviceToHost,stream));
+                    ck(cudaMemcpyAsync(host_status_,status_,p.status_bytes,cudaMemcpyDeviceToHost,stream));
                     ck(cudaStreamSynchronize(stream));
-                    for(auto flag:flags)need(flag==0,"live expert status");
+                    for(unsigned slot=0;slot<p.slots;++slot)need(host_status_[slot]==0,"live expert status");
+                    std::fill_n(host_table_,spec.experts,rt::ExpertRegion{});
                 }catch(...){
-                    // The host vectors and leases outlive this retirement.
+                    // Persistent host packets and leases outlive retirement.
                     if(cudaStreamSynchronize(stream)!=cudaSuccess)std::abort();
                     throw;
                 }
             });
+            consumer_ms=elapsed(consumer_begin);
         }).get();
-        ++stats.nodes;stats.slots+=p.slots;stats.unique_slots+=unique.size();
+        stats.lease_wall_ms+=elapsed(lease_begin);stats.consumer_wall_ms+=consumer_ms;
+        ++stats.by_tensor[spec.name];++stats.nodes;stats.slots+=p.slots;stats.unique_slots+=unique.size();
         stats.id_read_bytes+=p.id_bytes;stats.metadata_bytes+=tb;stats.status_read_bytes+=p.status_bytes;
     }
     void report(std::uint64_t original_bytes) {
         const auto m=cache_->stats().get();
-        need(m.device_bytes<=budget_&&m.ram_bytes<=spec_.weight_bytes&&
-             m.provider_copy_bytes==m.promoted_bytes,"live residency accounting");
+        need(original_bytes==catalog_.weight_bytes&&m.device_bytes<=catalog_.budget&&m.ram_bytes<=catalog_.weight_bytes&&
+             m.provider_copy_bytes==m.promoted_bytes&&m.source_bytes>=preload_bytes_,"live residency accounting");
+        const auto e=engine_->stats();
+        need(e.promoted==m.promoted_bytes&&e.transfers==m.promotions,"native promotion accounting");
+        if(catalog_.warm_ram)need(m.source_bytes==preload_bytes_&&!m.ram_evictions,"warm RAM source miss");
+        for(const auto& spec:catalog_.specs){
+            auto it=stats.by_tensor.find(spec.name);
+            need(it!=stats.by_tensor.end()&&it->second>0,"selected tensor not executed");
+            std::cout<<"rax_moe_page_tensor name="<<spec.name<<" nodes="<<it->second
+                <<" expert_bytes="<<spec.expert_bytes<<" original_bytes="<<spec.weight_bytes<<'\n';
+        }
         std::cout<<"rax_moe_page_cache=yes native_nodes="<<stats.nodes<<" selected_slots="<<stats.slots
             <<" unique_slot_requests="<<stats.unique_slots<<" source_bytes="<<m.source_bytes
             <<" uploaded_weight_bytes="<<m.promoted_bytes<<" provider_copy_bytes="<<m.provider_copy_bytes
             <<" gpu_hits="<<m.device_hits<<" gpu_evictions="<<m.device_evictions
-            <<" gpu_resident_bytes="<<m.device_bytes<<" gpu_budget_bytes="<<budget_
+            <<" gpu_resident_bytes="<<m.device_bytes<<" gpu_budget_bytes="<<catalog_.budget
             <<" ram_resident_bytes="<<m.ram_bytes<<" original_omitted_bytes="<<original_bytes
-            <<" bounded_payload_saving_bytes="<<original_bytes-budget_
+            <<" bounded_payload_saving_bytes="<<original_bytes-catalog_.budget
             <<" id_read_bytes="<<stats.id_read_bytes<<" metadata_upload_bytes="<<stats.metadata_bytes
             <<" status_read_bytes="<<stats.status_read_bytes
-            <<" live_router=yes serialized_leases=yes physical_traffic_measured=no"<<std::endl;
+            <<" tensor_count="<<catalog_.specs.size()<<" shared_cache=yes"
+            <<" startup_ram_preload_bytes="<<preload_bytes_<<" trial_source_bytes="<<m.source_bytes-preload_bytes_
+            <<" source_loads="<<m.source_loads<<" promotions="<<m.promotions<<" preload_ms="<<preload_ms_
+            <<" router_wait_ms="<<stats.router_wait_ms<<" lease_wall_ms="<<stats.lease_wall_ms
+            <<" consumer_wall_ms="<<stats.consumer_wall_ms<<" promotion_wall_ms="<<e.transfer_ms
+            <<" pinned_metadata=yes live_router=yes serialized_leases=yes physical_traffic_measured=no"<<std::endl;
     }
 };
 class Hook{
-    const Spec& spec_;
+    const Catalog& catalog_;
     Cache* cache_;
     std::exception_ptr failure_;
-    unsigned seen_=0,executed_=0;
+    std::map<std::string,unsigned> seen_,executed_;
     static Hook& self(void* u){return *static_cast<Hook*>(u);}
-    bool target(const ggml_tensor* w)const{return w&&spec_.name==ggml_get_name(w);}
+    bool target(const ggml_tensor* w)const{return catalog_.find(w)!=nullptr;}
     bool node(const ggml_tensor* t)const{return t&&target(t->src[0]);}
     rt::RoutedPlan validate(ggml_backend_t b,ggml_tensor* t)const{
         need(cuda0(b)&&t&&t->op==GGML_OP_MUL_MAT_ID&&node(t),"paged projection placement/op");
         const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
-        need(w&&x&&ids&&!w->view_src&&w->type==spec_.type&&w->ne[0]==spec_.cols&&
-            w->ne[1]==spec_.rows&&w->ne[2]==spec_.experts&&w->ne[3]==1,"paged weight geometry");
+        const auto* selected=catalog_.find(w);need(selected!=nullptr,"paged source identity");const auto& spec=*selected;
+        need(w&&x&&ids&&!w->view_src&&w->type==spec.type&&w->ne[0]==spec.cols&&
+            w->ne[1]==spec.rows&&w->ne[2]==spec.experts&&w->ne[3]==1,"paged weight geometry");
         if(!cache_){
             rt::RoutedPlan p;need(!moe_eligibility(b,t,p),"stock control routed layout");
             need(p.slots==8&&p.input_vectors==1,"stock qualified route shape");
@@ -185,15 +287,15 @@ class Hook{
             "paged weight unexpectedly backed");
         auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
         need(ggml_backend_buffer_get_type(w->buffer)==bt&&ggml_backend_buffer_get_base(w->buffer)==w->data&&
-            ggml_backend_buffer_get_size(w->buffer)>=spec_.weight_bytes,"paged virtual binding");
+            ggml_backend_buffer_get_size(w->buffer)>=spec.weight_bytes,"paged virtual binding");
         need(x->type==GGML_TYPE_F32&&ids->type==GGML_TYPE_I32&&t->type==GGML_TYPE_F32&&
-            x->ne[0]==spec_.cols&&x->ne[1]==1&&x->ne[2]==1&&x->ne[3]==1&&
+            x->ne[0]==spec.cols&&x->ne[1]==1&&x->ne[2]==1&&x->ne[3]==1&&
             ids->ne[0]==8&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
-            t->ne[0]==spec_.rows&&t->ne[1]==8&&t->ne[2]==1&&t->ne[3]==1,"paged single-token geometry");
+            t->ne[0]==spec.rows&&t->ne[1]==8&&t->ne[2]==1&&t->ne[3]==1,"paged single-token geometry");
         for(unsigned i=3;i<GGML_MAX_SRC;++i)need(!t->src[i],"extra paged projection source");
         need(ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
             owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
-        rt::RoutedPlan p;need(rt::prepare_routed(p,spec_.type,spec_.rows,spec_.cols,spec_.experts,8,1,rt::Route::q8_1_shared),
+        rt::RoutedPlan p;need(rt::prepare_routed(p,spec.type,spec.rows,spec.cols,spec.experts,8,1,rt::Route::q8_1_shared),
             "paged plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
             ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&
@@ -213,7 +315,7 @@ class Hook{
                     need(j==0&&h.target(w)&&cuda0(b)&&t->op==GGML_OP_MUL_MAT_ID&&!w->view_src,
                         "unsupported paged weight consumer");
                     need(bool(h.cache_)==roots_rct_omitted(w),"unexpected omission state");
-                    ++h.seen_;
+                    ++h.seen_[ggml_get_name(w)];
                 }
             }
             return true;
@@ -228,21 +330,25 @@ class Hook{
         try{
             if(!n||!h.node(nodes[0]))return 0;
             need(n==1,"paged window isolation");
-            auto p=h.validate(b,nodes[0]);++h.executed_;
+            auto p=h.validate(b,nodes[0]);const auto* spec=h.catalog_.find(nodes[0]->src[0]);
+            need(spec!=nullptr,"selected projection identity");++h.executed_[spec->name];
             if(!h.cache_)return 0;
-            h.cache_->execute(b,nodes[0],p);return 1;
+            h.cache_->execute(*spec,b,nodes[0],p);return 1;
         }catch(...){h.failure_=std::current_exception();return -1;}
     }
     roots_live_graph_hook hook_{this,check,window,prepare,dispatch,true,nullptr};
 public:
-    Hook(const Spec& s,Cache* c):spec_(s),cache_(c){}
+    Hook(const Catalog& c,Cache* cache):catalog_(c),cache_(cache){}
     void decode(llama_context* ctx,Token token){
-        seen_=executed_=0;
+        seen_.clear();executed_.clear();
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
         auto status=llama_decode(ctx,llama_batch_get_one(&token,1));llama_synchronize(ctx);
         if(failure_)std::rethrow_exception(failure_);
-        need(status==0&&seen_==1&&executed_==1,"paged decode requires exactly one selected projection per token");
+        need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),
+            "paged decode requires complete selected tensor coverage");
+        for(const auto& spec:catalog_.specs)need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,
+            "paged decode requires exactly one projection per selected tensor per token");
     }
 };
 // Tokenwise prompt processing on ALL controls so the same single-token
@@ -279,8 +385,11 @@ static std::size_t free_gpu(){
 
 static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned steps,const char* tensor){
     using namespace rax_page;
-    const auto spec=inspect(path,tensor);
-    auto source=std::make_shared<Source>(path,spec.file_bytes);
+    const auto catalog=inspect_catalog(path,tensor);
+    auto source=std::make_shared<Source>(path,catalog.file_bytes);
+    std::cout<<"rax_moe_page_plan=yes tensors="<<catalog.specs.size()<<" original_bytes="<<catalog.weight_bytes
+        <<" gpu_budget_bytes="<<catalog.budget<<" ram_budget_bytes="<<catalog.weight_bytes
+        <<" warm_ram="<<(catalog.warm_ram?"yes":"no")<<" exact_placement_required=yes"<<std::endl;
     const char* prompts[]={"Explain how a river delta forms.","Give an example of binary search."};
     using Model=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
     auto before=free_gpu();Model stock(llama_model_load_from_file(path,mp),llama_model_free);
@@ -289,24 +398,25 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
     double stock_ms=0,window_ms=0,native_ms=0;unsigned timed=0;
     for(auto prompt:prompts){
         auto t=trial(stock.get(),prompt,steps,nullptr,nullptr);
-        Hook control(spec,nullptr);auto w=trial(stock.get(),prompt,steps,&t,&control);
+        Hook control(catalog,nullptr);auto w=trial(stock.get(),prompt,steps,&t,&control);
         matched.add(t,w);stock_ms+=t.decode_ms;window_ms+=w.decode_ms;timed+=t.timed_steps;
         teachers.push_back(std::move(t));
     }
     need(matched.total_logits&&matched.exact_logits==matched.total_logits&&matched.matches==matched.steps,"paged matched stock control not exact");
     stock.reset();auto candidate_before=free_gpu();
     roots_rct_omit_state state;
-    state.weights.emplace(spec.name,roots_rct_weight_spec{spec.rows,spec.cols,spec.weight_bytes,int(spec.type),4,spec.experts});
+    for(const auto& spec:catalog.specs)
+        state.weights.emplace(spec.name,roots_rct_weight_spec{spec.rows,spec.cols,spec.weight_bytes,int(spec.type),4,spec.experts});
     Model model(nullptr,llama_model_free);
     {
         auto prev=roots_rct_omit_set(&state);
         struct Restore{roots_rct_omit_state* p;~Restore(){roots_rct_omit_set(p);}}restore{prev};
         model.reset(llama_model_load_from_file(path,mp));
     }
-    need(bool(model)&&state.allocations==1&&state.skipped==1&&state.omitted_bytes==spec.weight_bytes&&
-        state.skipped_bytes==spec.weight_bytes,"rank-three omission coverage");
+    need(bool(model)&&state.allocations==catalog.specs.size()&&state.skipped==catalog.specs.size()&&
+        state.omitted_bytes==catalog.weight_bytes&&state.skipped_bytes==catalog.weight_bytes,"rank-three omission coverage");
     auto candidate_free=free_gpu();
-    std::cout<<"rax_moe_page_omission=yes tensor="<<spec.name<<" omitted_bytes="<<state.omitted_bytes
+    std::cout<<"rax_moe_page_omission=yes tensors="<<catalog.specs.size()<<" omitted_bytes="<<state.omitted_bytes
         <<" skipped_original_reads="<<state.skipped_bytes<<" unbacked_virtual_bytes="<<state.reserved_bytes
         <<" stock_load_gpu_bytes="<<std::int64_t(before)-std::int64_t(stock_free)
         <<" omitted_load_gpu_bytes="<<std::int64_t(candidate_before)-std::int64_t(candidate_free)
@@ -320,18 +430,20 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
         auto st=llama_decode(ctx.get(),llama_batch_get_one(tokens.data(),1));llama_synchronize(ctx.get());
         need(st!=0,"omitted routed graph must fail without hook");
     }
-    Cache cache(spec,source);
+    need(catalog.budget+moe_workspace_cap+256ull*1024*1024<candidate_free,
+        "GPU payload budget leaves insufficient context headroom (minimum 256 MiB reserve)");
+    Cache cache(catalog,source);cache.preload();
     for(unsigned i=0;i<2;++i){
-        Hook hook(spec,&cache);auto t=trial(model.get(),prompts[i],steps,&teachers[i],&hook);
+        Hook hook(catalog,&cache);auto t=trial(model.get(),prompts[i],steps,&teachers[i],&hook);
         candidate.add(teachers[i],t);native_ms+=t.decode_ms;
     }
     source->check();cache.report(state.omitted_bytes);
     const bool pass=candidate.total_logits&&candidate.exact_logits==candidate.total_logits&&
-        candidate.matches==candidate.steps&&cache.stats.nodes==candidate.steps;
+        candidate.matches==candidate.steps&&cache.stats.nodes==std::uint64_t(candidate.steps)*catalog.specs.size();
     need(timed&&stock_ms>0&&window_ms>0&&native_ms>0,"page timing");
     std::cout<<"rax_moe_page_result="<<(pass?"exact_candidate":"not_qualified")
         <<" exact_logits="<<candidate.exact_logits<<" total_logits="<<candidate.total_logits
-        <<" matched_stock_exact=yes native_nodes="<<cache.stats.nodes
+        <<" matched_stock_exact=yes native_nodes="<<cache.stats.nodes<<" selected_tensors="<<catalog.specs.size()
         <<" mean_kl="<<candidate.kl/candidate.steps<<" top1_agreement="<<double(candidate.matches)/candidate.steps
         <<" stock_tps="<<1000*timed/stock_ms<<" matched_window_tps="<<1000*timed/window_ms
         <<" paged_tps="<<1000*timed/native_ms
