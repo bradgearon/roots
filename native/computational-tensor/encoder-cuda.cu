@@ -1,17 +1,50 @@
 #include "encoder-cuda.h"
+#include "../memory-fabric/cuda-destination.h"
+#include <cstring>
+#include <memory>
+#include <iostream>
+#include <chrono>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 namespace roots::rct::encode_gpu {
 namespace {
 void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
-template<class T> struct Buffer{
-    T* p=nullptr;explicit Buffer(std::size_t n){if(n)check(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));}
-    ~Buffer(){if(p)(void)cudaFree(p);}
-    void upload(const T* x,std::size_t n){if(n)check(cudaMemcpy(p,x,n*sizeof(T),cudaMemcpyHostToDevice));}
-    void download(T* x,std::size_t n){if(n)check(cudaMemcpy(x,p,n*sizeof(T),cudaMemcpyDeviceToHost));}
+struct Stream{
+    cudaStream_t p=nullptr;
+    Stream(){check(cudaStreamCreateWithFlags(&p,cudaStreamNonBlocking));}
+    ~Stream(){if(p){(void)cudaStreamSynchronize(p);(void)cudaStreamDestroy(p);}}
 };
+struct Slab{
+    unsigned char* p=nullptr;
+    std::size_t capacity=0;bool pinned;
+    explicit Slab(bool host):pinned(host){}
+    ~Slab(){if(p){if(pinned)(void)cudaFreeHost(p);else(void)cudaFree(p);}}
+    void reserve(std::size_t bytes){
+        if(bytes<=capacity)return;
+        if(p){if(pinned)check(cudaFreeHost(p));else check(cudaFree(p));p=nullptr;capacity=0;}
+        if(pinned)check(cudaMallocHost(reinterpret_cast<void**>(&p),bytes));
+        else check(cudaMalloc(reinterpret_cast<void**>(&p),bytes));
+        capacity=bytes;
+    }
+};
+// One bounded, reusable DMA arena per encoder process/thread. No new
+// allocation or default-stream barrier for subsequent same-size tiles.
+struct Workspace{
+    Slab host{true},device{false};
+    Stream upload,compute;
+    ~Workspace(){(void)cudaStreamSynchronize(upload.p);(void)cudaStreamSynchronize(compute.p);}
+};
+struct Span{std::size_t offset,bytes;};
+struct Layout{
+    std::size_t used=0;
+    Span add(std::size_t bytes){used=(used+63)&~std::size_t(63);Span s{used,bytes};used+=bytes;return s;}
+};
+template<class T> T* at(Slab& slab,Span span){return reinterpret_cast<T*>(slab.p+span.offset);}
+using Clock=std::chrono::steady_clock;
+double elapsed(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 __device__ double decode(unsigned short v){return ldexp(double(64+(v&127)),int(v>>7)-262);}
 __device__ double dot4(const float* a,const float* b,const double* h){
     double d=0;
@@ -78,15 +111,39 @@ void assign(const float* w,std::size_t blocks,unsigned groups,const std::int8_t*
     if(!w||!dict||!initial||!scales||!ids||!blocks||blocks>32768||entries!=32||groups>1024||(groups&&!h))
         throw std::invalid_argument("GPU encoding assignment extent");
     check(cudaSetDevice(0));
-    Buffer<float> dw(blocks*256);Buffer<signed char> dd(entries*4);
-    Buffer<double> dh(std::size_t(groups)*16);Buffer<unsigned short> ds(blocks);
-    Buffer<unsigned char> di(blocks*64);Buffer<unsigned> bad(1);
-    dw.upload(w,blocks*256);dd.upload(dict,entries*4);dh.upload(h,std::size_t(groups)*16);ds.upload(initial,blocks);
-    check(cudaMemset(bad.p,0,sizeof(unsigned)));
-    assign_blocks<<<static_cast<unsigned>(blocks),64>>>(dw.p,dd.p,entries,dh.p,groups,ds.p,di.p,bad.p);
-    check(cudaGetLastError());unsigned status=0;bad.download(&status,1);
-    if(status)throw std::runtime_error("GPU encoding scale extent");
-    ds.download(scales,blocks);di.download(ids,blocks*64);
+    static thread_local Workspace ws;
+    Layout layout;
+    auto weights=layout.add(blocks*256*sizeof(float)),dictionary=layout.add(entries*4),
+         metric=layout.add(std::size_t(groups)*16*sizeof(double)),scale=layout.add(blocks*sizeof(std::uint16_t));
+    const auto input_bytes=layout.used;
+    auto codes=layout.add(blocks*64),bad=layout.add(sizeof(unsigned));
+    if(layout.used>40ull*1024*1024)throw std::runtime_error("GPU encoder DMA arena bound");
+    ws.host.reserve(layout.used);ws.device.reserve(layout.used);
+    auto start=Clock::now();
+    std::memset(ws.host.p,0,input_bytes);
+    std::memcpy(ws.host.p+weights.offset,w,weights.bytes);
+    std::memcpy(ws.host.p+dictionary.offset,dict,dictionary.bytes);
+    if(metric.bytes)std::memcpy(ws.host.p+metric.offset,h,metric.bytes);
+    std::memcpy(ws.host.p+scale.offset,initial,scale.bytes);
+    // Use the same immutable range acquisition contract as RootsMap
+    // ingress. The pinned arena remains valid until the readback retires.
+    roots::memory::cuda_destination incoming(ws.device.p,input_bytes,ws.upload.p);
+    try{
+        incoming.append(ws.host.p,0,input_bytes);incoming.seal();incoming.wait_on(ws.compute.p);
+        auto st=ws.compute.p;
+        check(cudaMemsetAsync(at<unsigned>(ws.device,bad),0,bad.bytes,st));
+        assign_blocks<<<static_cast<unsigned>(blocks),64,0,st>>>(at<float>(ws.device,weights),
+            at<signed char>(ws.device,dictionary),entries,groups?at<double>(ws.device,metric):nullptr,groups,
+            at<unsigned short>(ws.device,scale),at<unsigned char>(ws.device,codes),at<unsigned>(ws.device,bad));
+        check(cudaGetLastError());
+        for(auto span:{scale,codes,bad})check(cudaMemcpyAsync(ws.host.p+span.offset,ws.device.p+span.offset,
+            span.bytes,cudaMemcpyDeviceToHost,st));
+        check(cudaStreamSynchronize(st));
+        if(*at<unsigned>(ws.host,bad))throw std::runtime_error("GPU encoding scale extent");
+        std::memcpy(scales,ws.host.p+scale.offset,scale.bytes);std::memcpy(ids,ws.host.p+codes.offset,codes.bytes);
+    }catch(...){(void)cudaStreamSynchronize(ws.compute.p);(void)cudaStreamSynchronize(ws.upload.p);throw;}
+    std::cout<<"rct_encode_dma=yes upload_bytes="<<input_bytes<<" download_bytes="<<(scale.bytes+codes.bytes+bad.bytes)
+        <<" arena_bytes="<<layout.used<<" elapsed_ms="<<elapsed(start)<<" pinned=yes compute_acquired=yes"<<std::endl;
 }
 void dense_reference(const float* w,const float* x,double* y,unsigned rows,unsigned cols,unsigned samples,void* stream){
     if(!w||!x||!y||!rows||rows>2048||!cols||cols>4096||!samples||samples>16||!stream)

@@ -104,6 +104,38 @@ can still be discovered independently through treemap. Other
 quant types/architectures require a new encoder/runtime capability before
 automatic conversion. The chosen native package can still have stock tensors.
 
+## Hybrid CPU/CUDA compile pipeline
+
+    roots compile MODEL.gguf --encoder cuda --cpu-share 10 --tile-verify gpu --workers 2
+
+The CUDA encoder is opt-in until measured qualification. Each matrix worker
+reads/dequantizes at most one next tile while processing the current tile.
+Base dictionary assignment and scale fitting are independent across blocks:
+the GPU receives a prefix, while a CPU worker processes a disjoint suffix
+(default 10%, configurable 0..50). The original CPU algorithm samples up to
+16 GPU blocks; a mismatch or CUDA assignment error falls back to the original
+whole-tile CPU assignment. Training, residual selection, packing and row
+feedback remain CPU operations. Calibration scoring uses the existing native
+compressed matrix assembly execution and independent dense CUDA reference.
+
+The encoder reuses a bounded pinned/device DMA arena (40 MiB maximum each per
+matrix process for base assignment). Its upload/compute dependency uses the
+memory fabric cuda_destination event contract. Numerical GPU tile verification
+executes all rows and checks finite outputs, while an independent CPU worker
+evaluates up to 16 sampled packed rows. This is not exhaustive numerical
+parity. Full structural checks, SHA-256 archive/block integrity, and the
+original teacher-forced and free-running model quality gates remain in force.
+Only an actual completed audit counts toward coverage. Timing and CPU fallback
+counts are printed in the per-matrix logs. CPU workers are joined before
+their input or output storage is reused.
+
+This local pipeline is compatible with the Roots memory fabric range contract;
+it does not currently dispatch compilation to remote mesh peers or read tiles
+directly from a peer lease. The immutable local GGUF snapshot is still the
+encoder source. The CPU share is a configurable starting policy, not a measured
+optimal ratio. Run rct-whole-probe encoder-check under ROOTS_RCT_ENCODER=cuda
+before larger compilations. CPU and CUDA modes retain the same RWM1 wire format.
+
 ## CUDA streaming qualification
 
 The direct packed RCT loader may allocate all weights but defer ordinary

@@ -13,7 +13,8 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     string? DeviceUuid = null, StorageArrayEndpoint[]? Endpoints = null,
     int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
     string? Planner = null, string Python = "python",
-    string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false);
+    string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false,
+    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10);
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)
@@ -75,6 +76,9 @@ public static partial class ModelOptimizationApi
             request.Matrices is < 1 or > 217 || request.Workers is < 1 or > 6 ||
             request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
             request.Coverage is not ("ffn" or "projections") ||
+            request.Encoder is not ("cpu" or "cuda") ||
+            (request.TileVerify is not null && request.TileVerify is not ("full" or "gpu")) ||
+            request.CpuShare is < 0 or > 50 ||
             string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("Invalid model plan policy.", nameof(request));
         var start = new ProcessStartInfo(request.Python) {
@@ -91,6 +95,8 @@ public static partial class ModelOptimizationApi
         Add("--context",N(request.Context));Add("--tokens",N(request.Tokens));
         Add("--matrices",N(request.Matrices));Add("--workers",N(request.Workers));Add("--prompt",request.Prompt);
         Add("--coverage",request.Coverage);Add("--rax",request.BenchmarkQ6Rax?"q6":"off");
+        Add("--encoder",request.Encoder);Add("--cpu-share",N(request.CpuShare));
+        if(request.TileVerify is not null) Add("--tile-verify",request.TileVerify);
         if (request.Engine is not null) Add("--engine",Path.GetFullPath(request.Engine));
         if (request.Probe is not null) Add("--probe",Path.GetFullPath(request.Probe));
         if (request.Map is not null) Add("--map",Path.GetFullPath(request.Map));
