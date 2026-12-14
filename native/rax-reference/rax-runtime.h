@@ -7,7 +7,7 @@
 // synchronization, or host activation copy inside submit. This is a C++
 // API, not a serialized plan or stable binary ABI.
 namespace roots::rax2::runtime {
-enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2 };
+enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3 };
 struct Plan {
     std::uint32_t type{}, rows{}, cols{}, experts{};
     Route route{};
@@ -17,6 +17,8 @@ struct Plan {
     bool operator==(const Plan&) const = default;
 };
 // Supported GGML types: 2,3,6,7,8,12,13,14. Contiguous rows and experts.
+// q8_1_compat is a separately qualified numerical policy for types
+// 6,8,12,13,14; 32 activation codes plus half-rounded scale and sum.
 // Explicit route: FP32 inputs are never silently quantized.
 bool prepare(Plan& out, std::uint32_t type, std::uint32_t rows,
              std::uint32_t cols, std::uint32_t experts, Route route) noexcept;
