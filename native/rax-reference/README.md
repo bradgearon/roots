@@ -1288,3 +1288,42 @@ The lossless packed ready catalog is the current qualified source
 for the native execution path. No CUDA rebuild or numerical change.
 Repeated activation results would require exact input/operation
 identity, not just matching expert membership; not implemented here.
+
+
+### RAX 4.6 — opt-in exact prompt-operation memo
+
+4.5 successfully retained the observed expert access profile across a
+zero-VRAM epoch and restored a 1,025-slot pool. Repeated generation
+was coherent with 99.01% GPU slot hits and zero submitted weight
+copies during the request; this excludes earlier idle refill copies.
+
+Set ROOTS_RAX_PROMPT_MEMO_MIB=64 (0 or unset disables, maximum 256)
+before starting the retained model API. The optional process-local
+single checkpoint stores exact prompt-prefix token IDs and the full
+native sequence state in RAM, including both base and sliding-window
+KV. It is scoped to the same loaded model and retained context, with
+no files, cross-model sharing, cached answer or sampled output. The
+snapshot persists across expert pool resize. Always leave at least
+one prompt token to evaluate live and regenerate logits. Longer
+prompts can reuse the checkpoint only on exact token-prefix equality.
+Save before the last prompt token. If state size exceeds the byte
+limit, do not cache it. On incomplete restore, clear/reset and
+disable memoization rather than continuing with partial state.
+
+Before enabling this feature, replay a fixed public prefix and
+compare two restored continuation positions bitwise against the
+existing independent stock-projection teacher. If the optional
+qualification fails, leave ordinary execution enabled without memo.
+This is a limited startup test, not a proof for arbitrary lengths.
+The existing --verify-completion diagnostic compares a cold mapped
+pass with all reference logits, then a second pass with any reused
+prefix explicitly excluded from the compared positions. Require the
+same generated tokens/content and exact suffix logits. No output
+memo, approximation, CUDA code or changed expert weights.
+
+Telemetry distinguishes logical prompt count from actually executed
+and restored prompt tokens, checkpoint bytes, save/restore time,
+and lifetime memo hits. Prefill includes checkpoint costs. Expert
+slot/group counts include only actually executed operations.
+Actual performance and CUDA/KV restore parity must be measured.
+RCT re-encoding and exact activation-result caching remain separate.

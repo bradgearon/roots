@@ -35,6 +35,12 @@ void reply(const Completion& c){
         <<" backfill_ms="<<c.backfill_ms;
     if(c.ready_telemetry)std::cout<<" ready_group_lookups="<<c.ready_group_lookups
         <<" ready_group_hits="<<c.ready_group_hits<<" ready_prefetch_bytes="<<c.ready_prefetch_bytes;
+    std::cout<<" prefill_tokens_reused="<<c.prefill_tokens_reused
+        <<" prefill_tokens_executed="<<c.prompt_tokens-c.prefill_tokens_reused
+        <<" prompt_memo_enabled="<<(c.prompt_memo_enabled?"yes":"no")
+        <<" prompt_memo_bytes="<<c.prompt_memo_bytes
+        <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
+        <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
 }
 }
@@ -63,6 +69,7 @@ int main(int argc,char** argv)try{
             const auto& p=result.passes[i];
             std::cout<<"rax_verify_pass run="<<i+1<<" exact="<<(p.exact?"yes":"no")
                 <<" same_tokens="<<(p.same_tokens?"yes":"no")<<" compared_positions="<<p.compared_positions
+                <<" reused_prompt_positions="<<p.completion.prefill_tokens_reused
                 <<" exact_logits="<<p.exact_logits<<" compared_logits="<<p.compared_logits
                 <<" first_difference=";
             if(p.first_difference==std::numeric_limits<std::size_t>::max())std::cout<<"none";

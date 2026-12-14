@@ -1,6 +1,7 @@
 #pragma once
 #include "live-moe-runtime.h"
 #include "rax-chat-template.h"
+#include "prompt-memo.h"
 #include <optional>
 #include <sstream>
 #include <iomanip>
@@ -20,6 +21,10 @@ struct Completion {
     double backfill_ms=0;
     bool ready_telemetry=false;
     std::uint64_t ready_group_lookups=0,ready_group_hits=0,ready_prefetch_bytes=0;
+    unsigned prefill_tokens_reused=0;
+    bool prompt_memo_enabled=false;
+    std::uint64_t prompt_memo_bytes=0;
+    double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -46,6 +51,9 @@ class ResidentModel {
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
+    std::unique_ptr<roots::rax2::prompt::Memo> memo_;
+    bool memo_qualified_=false;
+    std::uint64_t memo_hits_=0,memo_reused_tokens_=0;
     const llama_vocab* vocab_=nullptr;
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
@@ -70,6 +78,36 @@ class ResidentModel {
         auto memory=llama_get_memory(context_.get());
         llama_memory_clear(memory,false);
         need(llama_memory_seq_pos_max(memory,0)==-1,"resident context reset left sequence positions");
+    }
+    bool capture_prompt(const std::vector<Token>& input,std::size_t count){
+        if(!memo_||!count||count>=input.size())return false;
+        auto* ctx=context_.get();
+        need(llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1),
+            "prompt memo save position");
+        try{
+            // Full sequence state, flags NONE. In particular never
+            // use PARTIAL_ONLY for Gemma's mixed attention caches.
+            const auto bytes=llama_state_seq_get_size(ctx,0);
+            if(!memo_->prepare(input,count,bytes))return false;
+            return memo_->commit(llama_state_seq_get_data(ctx,memo_->write_data(),memo_->state_size(),0));
+        }catch(const std::bad_alloc&){
+            memo_->clear();return false;
+        }
+    }
+    std::size_t restore_prompt(const std::vector<Token>& input){
+        if(!memo_)return 0;
+        const auto count=memo_->match(input);
+        if(!count)return 0;
+        auto* ctx=context_.get();
+        const auto bytes=llama_state_seq_set_data(ctx,memo_->data(),memo_->state_size(),0);
+        llama_synchronize(ctx);
+        if(bytes==memo_->state_size()&&
+            llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1))return count;
+        // Failed or partial restores never feed a token. Reset the
+        // context and disable optional memoization for this session.
+        memo_->clear();memo_qualified_=false;reset();
+        std::cout<<"rax_prompt_memo_disabled=yes reason=restore_failed"<<std::endl;
+        return 0;
     }
     const float* decode(Hook& hook,Token token){
         hook.decode(context_.get(),token);
@@ -126,6 +164,35 @@ class ResidentModel {
             oracle.report();
         });
     }
+    void qualify_prompt_memo(const Catalog& epoch,MappedExecutor& executor){
+        if(!memo_||teachers_.empty())return;
+        const auto& q=teachers_.front();
+        if(q.inputs.size()<3)return;
+        // Save a full prefix, then compare both remaining positions
+        // with independent stock-projection teacher logits. This is
+        // separate from the mandatory full startup qualification.
+        const auto count=q.inputs.size()-2;
+        reset();Hook hook(epoch,&executor);
+        for(std::size_t i=0;i<count;++i)(void)decode(hook,q.inputs[i]);
+        const bool saved=capture_prompt(q.inputs,count);
+        reset();
+        auto restored=saved?restore_prompt(q.inputs):0;
+        std::uint64_t exact=0,total=0;
+        if(restored==count){
+            for(std::size_t i=count;i<q.inputs.size();++i){
+                const auto* logits=decode(hook,q.inputs[i]);
+                for(unsigned j=0;j<nv_;++j){
+                    exact+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(q.logits[i][j]);
+                    ++total;
+                }
+            }
+        }
+        memo_qualified_=restored==count&&total&&exact==total;
+        memo_->clear();reset();
+        std::cout<<"rax_prompt_memo_qualification="<<(memo_qualified_?"exact":"disabled")
+            <<" exact_logits="<<exact<<" compared_logits="<<total
+            <<" restored_prefix_tokens="<<restored<<" full_sequence_state=yes"<<std::endl;
+    }
     void qualify(const Catalog& epoch,MappedExecutor& executor){
         for(const auto& q:teachers_){
             reset();Hook hook(epoch,&executor);
@@ -139,6 +206,7 @@ class ResidentModel {
             }
         }
         need(qualification_values_>0,"empty native qualification");
+        qualify_prompt_memo(epoch,executor);
         reset();teachers_.clear();teachers_.shrink_to_fit();qualified_=true;
         std::cout<<"rax_api_qualification=exact_candidate exact_logits="<<qualification_values_
             <<" independent_stock_cuda_projection=yes full_stock_model_at_candidate_placement=no"
@@ -152,6 +220,11 @@ public:
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
+        if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
+            const auto limit=policy::parse_mib(setting,false);
+            need(limit<=256*policy::mib,"prompt memo maximum 256 MiB");
+            if(limit)memo_=std::make_unique<roots::rax2::prompt::Memo>(std::size_t(limit));
+        }
         auto start=Clock::now();loaded_=load_omitted(path,catalog_,mp);
         guard_stock(loaded_.model.get());
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
@@ -233,18 +306,36 @@ private:
     // One generation implementation is shared by HTTP requests and
     // the independent stock/mapped diagnostic. The observer receives
     // logits immediately after each actual decoded input token.
-    using Observer=std::function<void(Token,const float*)>;
+    using Observer=std::function<void(std::size_t,Token,const float*)>;
     Completion generate(const Catalog& epoch,Executor& executor,const std::vector<Token>& input,unsigned n,
-                        const Observer& observe={}){
+                        const Observer& observe={},bool use_memo=false){
         validate(input,n);
         reset();Hook hook(epoch,&executor);Completion out;out.prompt_tokens=unsigned(input.size());
-        auto feed=[&](Token token){
-            const auto* logits=decode(hook,token);
-            if(observe)observe(token,logits);
-            return logits;
-        };
+        std::size_t position=0;
         const float* logits=nullptr;auto start=Clock::now();
-        for(auto t:input)logits=feed(t);
+        if(use_memo&&memo_qualified_){
+            const auto begin=Clock::now();
+            position=restore_prompt(input);
+            out.prompt_memo_restore_ms=elapsed(begin);
+            out.prefill_tokens_reused=unsigned(position);
+            if(position){++memo_hits_;memo_reused_tokens_+=position;}
+        }
+        auto feed=[&](Token token){
+            const auto* result=decode(hook,token);
+            if(observe)observe(position,token,result);
+            ++position;
+            return result;
+        };
+        while(position<input.size()){
+            logits=feed(input[position]);
+            if(use_memo&&memo_qualified_&&position==input.size()-1&&position>out.prefill_tokens_reused){
+                const auto begin=Clock::now();
+                (void)capture_prompt(input,position);
+                out.prompt_memo_save_ms=elapsed(begin);
+            }
+        }
+        out.prompt_memo_enabled=use_memo&&memo_qualified_;
+        out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
         out.prefill_ms=elapsed(start);start=Clock::now();
         for(unsigned i=0;i<n;++i){
             auto next=Token(top_finite(logits,nv_));
@@ -263,7 +354,7 @@ private:
         const auto group_lookups=ready_?ready_->lookups():0,group_hits=ready_?ready_->hits():0;
         const auto prefetched=executor.ready_prefetch_bytes();
         executor.begin_request();
-        auto out=generate(epoch,executor,input,n,observe);
+        auto out=generate(epoch,executor,input,n,observe,true);
         const auto boundary=Clock::now();
         executor.finish_request();
         out.backfill_ms=elapsed(boundary);
@@ -282,7 +373,7 @@ private:
             need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*8==out.expert_slots,
                 "request ready group accounting");
         }
-        need(out.expert_slots==std::uint64_t(out.prompt_tokens+out.decoded_tokens)*epoch.specs.size()*8&&
+        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens)*epoch.specs.size()*8&&
             out.expert_gpu_slots<=out.expert_slots,"request expert accounting");
         return out;
     }
@@ -303,7 +394,8 @@ public:
         CompletionVerification result;
         backing_->with_pool(0,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes){
             StockKernelExecutor oracle(catalog_,context,spans);
-            result.reference=generate(catalog_,oracle,input,n,[&](Token token,const float* logits){
+            result.reference=generate(catalog_,oracle,input,n,[&](std::size_t pos,Token token,const float* logits){
+                need(pos==ref.inputs.size(),"stock diagnostic position");
                 (void)top_finite(logits,nv_);
                 ref.inputs.push_back(token);ref.logits.emplace_back(logits,logits+nv_);
             });
@@ -313,13 +405,15 @@ public:
         result.expected_logits=std::uint64_t(ref.inputs.size())*nv_;
         result.exact=true;
         with_epoch(policy::unlimited,[&](const Catalog& epoch,MappedExecutor& executor){
+            if(memo_)memo_->clear(); // first mapped diagnostic pass is cold
             for(auto& pass:result.passes){
                 std::size_t position=0;
                 bool prefix=true;
                 auto difference=[&](std::size_t pos){
                     pass.first_difference=std::min(pass.first_difference,pos);
                 };
-                pass.completion=generate_mapped(epoch,executor,input,n,[&](Token token,const float* logits){
+                pass.completion=generate_mapped(epoch,executor,input,n,[&](std::size_t pos,Token token,const float* logits){
+                    position=pos;
                     if(position>=ref.inputs.size()||ref.inputs[position]!=token){
                         prefix=false;difference(position);
                     }
@@ -338,8 +432,11 @@ public:
                 pass.same_tokens=pass.completion.tokens==result.reference.tokens&&
                     pass.completion.stopped==result.reference.stopped;
                 if(position!=ref.inputs.size())difference(std::min(position,ref.inputs.size()));
-                pass.exact=pass.same_tokens&&pass.compared_logits==result.expected_logits&&
-                    pass.exact_logits==result.expected_logits&&pass.completion.content==result.reference.content;
+                const auto skipped=std::uint64_t(pass.completion.prefill_tokens_reused)*nv_;
+                need(skipped<=result.expected_logits,"diagnostic memo extent");
+                const auto expected=result.expected_logits-skipped;
+                pass.exact=pass.same_tokens&&expected&&pass.compared_logits==expected&&
+                    pass.exact_logits==expected&&pass.completion.content==result.reference.content;
                 result.exact=result.exact&&pass.exact;
             }
         });
@@ -388,6 +485,11 @@ public:
             <<" ready_retired_experts="<<(ready_?ready_->retired():0)
             <<" ready_prefetch_bytes="<<executor.ready_prefetch_bytes()
             <<" prepared_projection_plans="<<catalog_.specs.size()
+            <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
+            <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)
+            <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
+            <<" prompt_memo_hits="<<memo_hits_
+            <<" prompt_memo_reused_tokens="<<memo_reused_tokens_
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")

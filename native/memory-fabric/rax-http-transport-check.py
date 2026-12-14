@@ -110,6 +110,30 @@ for line in sys.stdin:
         finally:
             decoder.close()
 
+    def test_prompt_memo_telemetry(self):
+        result = (RESULT.replace("prompt_tokens=1", "prompt_tokens=3") +
+                  " prefill_tokens_reused=2 prefill_tokens_executed=1"
+                  " prompt_memo_enabled=yes prompt_memo_bytes=1024"
+                  " prompt_memo_restore_ms=0.5 prompt_memo_save_ms=0")
+        code = f"""
+import sys
+print({READY!r})
+for line in sys.stdin:
+    if line.startswith("complete "):
+        print({result!r})
+    else:
+        break
+"""
+        decoder = self.decoder(code)
+        try:
+            telemetry = decoder.complete({"prompt": "x", "n_predict": 2})["telemetry"]
+            self.assertEqual(telemetry["prefill_tokens_reused"], 2)
+            self.assertEqual(telemetry["prefill_tokens_executed"], 1)
+            self.assertTrue(telemetry["prompt_memo_enabled"])
+            self.assertEqual(telemetry["prompt_memo_bytes"], 1024)
+        finally:
+            decoder.close()
+
     def test_startup_exit(self):
         with self.assertRaisesRegex(RuntimeError, r"exit_code=7 exit_hex=0x00000007"):
             self.decoder("raise SystemExit(7)")

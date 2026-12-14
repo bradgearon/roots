@@ -132,7 +132,8 @@ class RaxDecoder:
             for k in ("gpu_evictions", "uploaded_weight_bytes", "rebalance_batches",
                       "ram_ready_bytes", "ready_group_entries", "ready_group_lookups",
                       "ready_group_hits", "ready_retired_experts", "ready_prefetch_bytes",
-                      "prepared_projection_plans"):
+                      "prepared_projection_plans", "prompt_memo_bytes", "prompt_memo_cap_bytes",
+                      "prompt_memo_hits", "prompt_memo_reused_tokens"):
                 if k in record:
                     values[k] = int(record[k])
             if (record.get("version") != "1" or
@@ -227,6 +228,19 @@ class RaxDecoder:
                 ready["ready_group_hit_rate"] = (ready["ready_group_hits"] / ready["ready_group_lookups"]
                                                 if ready["ready_group_lookups"] else 0.0)
                 cache.update(ready)
+            memo_fields = ("prefill_tokens_reused", "prefill_tokens_executed", "prompt_memo_bytes")
+            if any(k in data for k in memo_fields):
+                memo = {k: int(data[k]) for k in memo_fields}
+                if (any(v < 0 for v in memo.values()) or
+                    memo["prefill_tokens_reused"] + memo["prefill_tokens_executed"] != evaluated or
+                    memo["prefill_tokens_executed"] < 1 or
+                    memo["prompt_memo_bytes"] > 256 * 1024 * 1024 or
+                    data.get("prompt_memo_enabled") not in ("yes", "no")):
+                    raise ValueError("invalid prompt memo accounting")
+                cache.update(memo)
+                cache["prompt_memo_enabled"] = data["prompt_memo_enabled"] == "yes"
+                metrics["prompt_memo_restore_ms"] = float(data["prompt_memo_restore_ms"])
+                metrics["prompt_memo_save_ms"] = float(data["prompt_memo_save_ms"])
             if (generated != len(tokens) or generated > count or not 0 <= decoded <= generated or
                 not 0 < evaluated <= self.capacity-count or
                 any(t < 0 or t >= self.vocab for t in tokens) or
