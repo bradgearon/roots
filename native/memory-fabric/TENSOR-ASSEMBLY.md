@@ -37,3 +37,27 @@ using real device-resident object mappings and explicit completion; compare
 with the reference across odd sizes, exceptional values and alias cases.
 Only advertise native support after hardware qualification. Then extend
 typed views for quantized blocks and matrices, and integrate the graph/RPC.
+
+## Unified runtime baseline (milestone 1)
+
+The public C++ facade is now native/roots-runtime. Existing tensor::program,
+view, instruction, validation and compile() remain authoritative; the
+historical v0.1 description above predates the current packed, matrix,
+transformer and audio opcodes in tensor-assembly.h. The C++ enum is not a wire
+ABI. RFA1 and its affine wire format remain unchanged.
+
+Use ProgramBuilder to construct the same typed program, Compiler to validate
+and obtain its pass plan, and the existing model-specific AOT inventory for
+trusted PTX generation. Existing CUDA execution is accessed with the caller's
+owner and executor; no secondary allocator or JIT cache is created. CPU
+reference execution retains all existing binding validation. See
+../roots-runtime/README.md for supported APIs and build commands.
+
+Compression is currently a planning/qualification sidecar. RCP page images
+and RCT bitplanes must not be represented as ordinary dense tensor views.
+Future compressed assembly operands must carry explicit encoding, logical
+shape, physical extent, range dependencies, precision and access contract,
+and lower through existing validated RCT/RAX/RCP routes. Do not append an
+opcode to the enum until its validator, access model, lowering, backend
+capability and reference qualification are defined. Never silently expand
+weights or dispatch an approximate operation under an exact policy.

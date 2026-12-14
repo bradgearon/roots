@@ -1,0 +1,70 @@
+# Roots C++ runtime facade (milestone 1)
+
+The existing typed tensor assembly is the baseline. No replacement graph ISA,
+allocator, loader, GPU cache, or wire format is introduced. The public include
+is `<roots/roots.hpp>`; CMake target is `Roots::Runtime`. The implementation
+is a C++20 library, while existing native targets retain their language level.
+
+## Build and test
+
+    cmake -S native/roots-runtime -B build/roots-runtime
+    cmake --build build/roots-runtime --config Release
+    ctest --test-dir build/roots-runtime -C Release --output-on-failure
+
+The existing memory-fabric build also exposes the library and contract test.
+
+## Public contract
+
+- assembly.hpp: builder for the existing tensor::view/instruction/program.
+- compiler.hpp: immutable compiled program, validated pass plan, AOT inventory.
+- compression.hpp: bounded actual RCP roundtrip + measured-cost admission;
+  RCT bitplane candidates with exact-by-default reconstruction and explicit
+  packed-consumer capability.
+- runtime.hpp: synchronous reference execution using existing host bindings.
+- cuda.hpp: opt-in adapter for the existing CUDA executor, fabric and module
+  cache. The calling owner supplies existing device allocations and options.
+
+```cpp
+#include <roots/roots.hpp>
+namespace rt=roots::runtime;
+rt::Runtime runtime;
+rt::ProgramBuilder builder;
+auto x=builder.bind({{1,0,16},rt::isa::dtype::f32,1,{4,0,0,0}});
+auto y=builder.bind({{2,0,16},rt::isa::dtype::f32,1,{4,0,0,0}});
+builder.emit({rt::isa::op::scale,y,x,rt::isa::none,2});
+auto compiled=runtime.compiler().compile(builder.build());
+runtime.compiler().emit_aot(compiled,"trusted-ptx");
+```
+
+Use the existing compile-tensor-aot.py / ptxas pipeline and
+ROOTS_TENSOR_AOT_DIR for CUBIN publication. The AOT emitter itself emits PTX
+only. JIT/hybrid use the existing CUDA executor's trusted generated sources,
+exact-source module loading and cache; the facade does not implement strict
+AOT-only or JIT-only GPU module selection. Reference execution currently
+revalidates through the existing interpreter rather than executing the saved
+pass plan directly. Never retain pointers from owner callbacks.
+
+RCT block selection returns candidates, not model-level admission. It does
+not change GGUF, create model archives, or register new GPU opcodes. The
+existing RCT bitplane contract requires compatible packed activations for
+dot execution. RCP is lossless u32 page packing, not arbitrary byte storage;
+sizes account for the existing image directory but not an external archive.
+Speed mode requires supplied measured route costs and uses a serial estimate.
+No candidate may mutate the original.
+
+## Next integration increments
+
+1. Add named, versioned assembly extensions for compressed tensor views,
+   typed RCT/RAX operations and RCP ingress, lowering to the existing
+   implementation rather than reimplementing packed arithmetic.
+2. Bind existing RootsMap, adaptive-device-plan, shared storage and residency
+   owner to a global plan, including memory reservations and completion gates.
+3. Import GGUF tensor descriptors and rank candidates using measured device
+   costs; retain original weights until held-out quality is accepted.
+4. Integrate existing Spark, Devstral, Gemma and audio hosts using this API;
+   validate matched-quality end-to-end performance before automatic promotion.
+5. Add persistent artifact identities, transactional publication, bounded
+   hot JIT tuning, and then the stable C ABI / managed bindings.
+
+No new remote executable payloads, unrestricted native pointers or approximate
+execution defaults are enabled by this milestone.
