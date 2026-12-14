@@ -165,28 +165,27 @@ struct fixture{
         std::cout<<"resident_fixture_bytes="<<bytes<<" fabric_budget_bytes="<<budget<<"\n";
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),budget);
         std::vector<address> addresses;std::vector<t::cuda_binding> bindings;
-        std::unique_ptr<striped::file> original;
-        std::unique_ptr<gguf_cuda_range_loader> loader;
-        if(!source_ranges.empty()){
-            original=std::make_unique<striped::file>(checkpoint->path(),false);
-            loader=std::make_unique<gguf_cuda_range_loader>(ctx);
-        }
+        std::vector<gguf_cuda_range_loader::range_request> weights;
         uint64_t half_bytes=0;
         const auto load_start=std::chrono::steady_clock::now();
         for(size_t i=0;i<data.size();++i){
             auto n=object_bytes(i);auto addr=mem.allocate("gpu",n);addresses.push_back(addr);
             auto range=source_ranges.find(i);
             if(range!=source_ranges.end()){
-                loader->load(mem,addr,n,*original,range->second.offset,checkpoint->size());
+                weights.push_back({addr,range->second.offset,n});
                 if(range->second.type==t::dtype::f16)half_bytes+=n;
             }else mem.upload(addr,data[i].data(),n);
             bindings.push_back({uint64_t(i)+1,addr,n,writable[i]});
         }
-        if(loader)std::cout<<"whisper_checkpoint_ranges_loaded=yes tensors="<<source_ranges.size()
-            <<" fp16_bytes="<<half_bytes<<" staged_dma_bytes="<<loader->uploaded
-            <<" physical_read="<<loader->physical_read<<" unbuffered="<<loader->unbuffered
+        if(!weights.empty()){
+            auto loader=gguf_cuda_range_loader::load_batch(ctx,mem,checkpoint->path(),weights,
+                gguf_cuda_range_loader::configured_workers(),gguf_cuda_range_loader::configured_map(checkpoint->path()));
+            std::cout<<"whisper_weight_ingress workers="<<loader.workers<<" lanes="<<loader.lanes<<" bytes="<<loader.uploaded<<" ms="<<loader.ms<<"\n";
+            std::cout<<"whisper_checkpoint_ranges_loaded=yes tensors="<<source_ranges.size()
+            <<" fp16_bytes="<<half_bytes<<" staged_dma_bytes="<<loader.uploaded
+            <<" physical_read="<<loader.physical_read<<" unbuffered="<<loader.unbuffered
             <<" setup_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-load_start).count()<<"\n";
-        loader.reset();original.reset();
+        }
         t::cuda_executor exec(ctx);t::execution_options opts;
         for(auto route:{t::cuda_route::interpreter,t::cuda_route::compiled}){
         opts.graph=graph&&route==t::cuda_route::compiled;
