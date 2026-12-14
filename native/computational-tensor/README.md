@@ -966,3 +966,27 @@ token parity plus all three functional tests. RSP5 records mode 4
 only on success; otherwise keep the published v4. This is concurrent
 CPU verification and assembly preparation, multi-disk I/O and CUDA
 transfer, not an early transformer execution or multi-GPU decoder.
+
+## RPK2 progressive tuned v6
+
+V5 four-worker qualification did not publish (559.526 vs 575.346 ms
+median for the installed mode 3). Subsequent local single trials:
+mode 3/4, four workers 583.615/627.708 ms, six workers
+564.385/543.293 ms, eight workers 561.970/543.832 ms.
+Reused pinned windows verified 214 blocks and up to 608,200,960
+bytes were submitted to the GPU before their full window completed.
+All six completed whole-base integrity with no repeated reads.
+
+Qualify the current published executable at its four-worker
+default against mode 3 and mode 4 at six and eight workers.
+Three rotated trials per candidate, same 192/768 MiB windows and
+8/8 MiB storage queues. Retain >=5% speedup over the installed
+control and, for mode 4, >=5% over the equally tuned mode 3.
+A faster mode 3 can independently qualify. Store the actual
+winner as RSP6 (RSP5 fields followed by verification worker
+count). RSP1-RSP5 remain readable. Explicit CLI flags override
+the auto profile; absent verification count defaults to four.
+Run the functional gate and exact generated-token comparison
+using the actual selected auto profile before launcher replacement.
+No new computation kernels, weight encodings, or decoder
+placement changes. --version reports RPK2-progressive-tuned-v6.

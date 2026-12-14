@@ -121,7 +121,7 @@ static unsigned verify_blocks(const VerifiedMapping& m,std::uint64_t block,
 struct StartupOptions {
     std::string route="auto";
     fs::path map;
-    unsigned window_mib=192,lookahead_mib=768,verify_workers=4;
+    unsigned window_mib=192,lookahead_mib=768,verify_workers=0; // 0 = profile/default, never passed to a worker
     unsigned map_depth=8,map_chunk_kib=8192;
     unsigned upload_depth=8,upload_chunk_mib=16;
     bool parallel=true,workers=true,pipeline=true;
@@ -142,24 +142,28 @@ struct StartupOptions {
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;return o;}
+    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
             std::ifstream f(dir/"startup.profile");
             if(f){
                 std::string magic,path;
-                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5")&&
+                require(bool(f>>magic>>o.route>>std::quoted(path))&&(magic=="RSP1"||magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6")&&
                     (o.route=="mapped"||o.route=="prefetch"||o.route=="rootsmap"),"startup profile");
-                if(magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"){
+                if(magic=="RSP2"||magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"){
                     int direct=0,overlap=0;
                     require(bool(f>>direct>>overlap)&&(direct==0||direct==1)&&(overlap==0||overlap==1),"startup profile flags");
                     if(o.direct<0)o.direct=direct;
                     if(o.overlap_native<0)o.overlap_native=overlap;
                 }
-                if(magic=="RSP3"||magic=="RSP4"||magic=="RSP5"){
-                    int slots=0;require(bool(f>>slots)&&slots>=0&&slots<=(magic=="RSP5"?4:magic=="RSP4"?3:1),"startup slot profile");
+                if(magic=="RSP3"||magic=="RSP4"||magic=="RSP5"||magic=="RSP6"){
+                    int slots=0;require(bool(f>>slots)&&slots>=0&&slots<=((magic=="RSP5"||magic=="RSP6")?4:magic=="RSP4"?3:1),"startup slot profile");
                     if(o.overlap_slots<0)o.overlap_slots=o.direct==1&&o.pipeline?slots:0;
+                }
+                if(magic=="RSP6"){
+                    unsigned workers=0;require(bool(f>>workers)&&workers>=1&&workers<=8,"startup verification profile");
+                    if(!o.verify_workers)o.verify_workers=workers;
                 }
                 require(!(f>>magic),"startup profile trailing data");
                 o.map=fs::u8path(path);
@@ -170,6 +174,7 @@ static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool 
     if(o.direct<0)o.direct=0;
     if(o.overlap_native<0)o.overlap_native=0;
     if(o.overlap_slots<0)o.overlap_slots=0;
+    if(!o.verify_workers)o.verify_workers=4;
     o.validate();return o;
 }
 
@@ -689,6 +694,7 @@ public:
             <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
             <<" early_upload_bytes="<<early_upload_bytes_<<" early_host_bytes="<<early_host_bytes_
             <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
+            <<" verify_workers="<<options_.verify_workers
             <<" worker_io_ms_sum="<<read_ms_<<" worker_hash_ms_sum="<<hash_ms_;
         if(reader_)std::cerr<<" rootsmap_read_bytes="<<reader_->read_bytes()<<" raw_read_bytes="<<reader_->raw_bytes()
             <<" parallel_reads="<<reader_->parallel_reads()<<" disk_workers="<<reader_->worker_count()
@@ -1100,7 +1106,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-progressive-ingress-v5\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-progressive-tuned-v6\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
