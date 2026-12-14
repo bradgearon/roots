@@ -382,10 +382,20 @@ def main():
     p.add_argument("--output",type=pathlib.Path,required=True,help="private WAV output")
     p.add_argument("--repeat",type=int,default=2)
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
+    p.add_argument("--storage-threads",type=int,choices=range(1,9),default=None,help="parallel checkpoint read and DMA workers")
+    p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
+    p.add_argument("--stripe-cache",type=pathlib.Path,help="persistent local map inventory directory")
     a=p.parse_args()
     if not 1<=a.frames<=32 or not 1<=a.repeat<=20: p.error("frames 1..32 and repeat 1..20")
     a.work.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
+    if a.storage_threads is not None: os.environ["ROOTS_AUDIO_STORAGE_THREADS"]=str(a.storage_threads)
+    if a.stripe_dir:
+        spec=importlib.util.spec_from_file_location("audio_storage",ROOT/"tests/prepare-audio-storage.py")
+        storage=importlib.util.module_from_spec(spec);spec.loader.exec_module(storage)
+        prepared=storage.prepare(a.build/"roots-striped-hello.exe",a.stripe_cache or a.work/"storage-cache",
+                                 [a.model,a.codec],a.stripe_dir)
+        os.environ["ROOTS_AUDIO_ROOTSMAP_DIR"]=str(prepared)
     model=Model(a.model);voice=cached_voice(a)
     with TTS(a.build,model,a.codec,voice,a.work,a.frames) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
