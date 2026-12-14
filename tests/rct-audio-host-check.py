@@ -53,14 +53,20 @@ def call(port,method,path,payload=None,headers=None):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--exe",type=pathlib.Path,required=True)
+    p.add_argument("--upstream",action="store_true",help="test qwentts.cpp tts-server --backend roots instead of the legacy Roots harness")
     a=p.parse_args()
     with socket.socket() as s:
         s.bind(("127.0.0.1",0));port=s.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="roots-http-core-") as folder:
         with (pathlib.Path(folder)/"host.log").open("w+b") as log:
-            proc=subprocess.Popen([str(a.exe.resolve()),"--python",sys.executable,
-                "--controller",str(pathlib.Path(__file__).resolve()),"--alias","roots-qwen","--port",str(port)],
-                stdout=log,stderr=subprocess.STDOUT)
+            command=[str(a.exe.resolve())]
+            if a.upstream:
+                command+=["--backend","roots","--roots-python",sys.executable,
+                    "--roots-controller",str(pathlib.Path(__file__).resolve()),"--alias","roots-qwen","--port",str(port)]
+            else:
+                command+=["--python",sys.executable,"--controller",str(pathlib.Path(__file__).resolve()),
+                    "--alias","roots-qwen","--port",str(port)]
+            proc=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT)
             try:
                 until=time.monotonic()+20
                 while time.monotonic()<until:
@@ -92,7 +98,11 @@ def main():
                 assert status==400 and "error" in json.loads(raw)
                 status,_,_=call(port,"GET","/health",headers={"Origin":"https://example.invalid"})
                 assert status==403
-                print("roots_rct_audio_http_contract=yes qwen_core=yes pcm=yes wav=yes model_list=yes voice_validation=yes persistent=yes")
+                if a.upstream:
+                    for payload in ({**base,"input":"bad\\u0000text"},{**base,"language":123}):
+                        status,_,raw=call(port,"POST","/v1/audio/speech",payload)
+                        assert status==400 and "error" in json.loads(raw)
+                print("roots_rct_audio_http_contract=yes qwen_core=yes pcm=yes wav=yes model_list=yes voice_validation=yes persistent=yes upstream="+("yes" if a.upstream else "no"))
             except Exception:
                 log.seek(0);print(log.read().decode(errors="replace"),file=sys.stderr);raise
             finally:
