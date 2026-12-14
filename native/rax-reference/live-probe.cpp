@@ -1043,8 +1043,9 @@ static int capture_moe_access(llama_model* model,unsigned steps,const char* cons
     std::cout<<"rax_moe_access_written=yes records="<<count<<" source_identity=extent_and_geometry_only production_enabled=no"<<std::endl;
     return 0;
 }
+#include "live-moe-page.h"
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt]");
+    need(argc>=2&&argc<=6,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow | --compat | --ordered | --qualified | --shared | --paired | --moe-shadow | --moe-native | --moe-trace output.rmt | --moe-page tensor-name]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
     std::string_view option=argc>=5?argv[4]:"";
@@ -1052,9 +1053,9 @@ int main(int argc,char** argv)try{
         diagnose=option=="--diagnose"||compat,shadow=option=="--shadow"||qualified_policy;
     Mode candidate=ordered?Mode::ordered:compat?Mode::compat:Mode::residual;
     bool moe_native=option=="--moe-native",moe_shadow=option=="--moe-shadow"||moe_native;
-    bool moe_trace=option=="--moe-trace";
-    need(moe_trace?argc==6:argc<=5,"trace mode requires an output filename; other modes take no extra argument");
-    need(argc<5||strict||diagnose||shadow||moe_shadow||moe_trace,"unknown option");
+    bool moe_trace=option=="--moe-trace",moe_page=option=="--moe-page";
+    need((moe_trace||moe_page)?argc==6:argc<=5,"trace/page modes require one extra argument");
+    need(argc<5||strict||diagnose||shadow||moe_shadow||moe_trace||moe_page,"unknown option");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     ck(cudaSetDevice(0));
@@ -1063,6 +1064,7 @@ int main(int argc,char** argv)try{
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
     mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;mp.use_extra_bufts=false;
+    if(moe_page)return roots_rax_moe_page(argv[1],mp,steps,argv[5]);
     auto start=Clock::now();
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(argv[1],mp),llama_model_free);
     need(bool(model),"model load failed");
