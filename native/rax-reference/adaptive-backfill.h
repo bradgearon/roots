@@ -1,0 +1,84 @@
+#pragma once
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace roots::rax2::backfill {
+inline constexpr std::size_t none=std::numeric_limits<std::size_t>::max();
+struct Replacement { std::size_t incoming,outgoing; };
+inline std::uint64_t update_heat(std::uint64_t previous,std::uint64_t observed){
+    const auto decay=previous/2;
+    return observed>UINT64_MAX-decay?UINT64_MAX:decay+observed;
+}
+// Rank only actually observed demand. No future routing information.
+// A gain threshold and a bounded batch avoid replacing equally useful
+// experts or moving the entire cache after one completion.
+inline std::vector<Replacement> choose(const std::vector<std::uint64_t>& heat,
+        const std::vector<unsigned char>& resident,std::size_t limit=32,std::uint64_t min_gain=2){
+    if(heat.size()!=resident.size()||!min_gain)throw std::invalid_argument("backfill ranking geometry");
+    std::vector<std::size_t> hot,cold;
+    for(std::size_t i=0;i<heat.size();++i){
+        if(resident[i]>1)throw std::invalid_argument("backfill resident flag");
+        if(resident[i])cold.push_back(i);
+        else if(heat[i])hot.push_back(i);
+    }
+    std::sort(hot.begin(),hot.end(),[&](auto a,auto b){return heat[a]!=heat[b]?heat[a]>heat[b]:a<b;});
+    std::sort(cold.begin(),cold.end(),[&](auto a,auto b){return heat[a]!=heat[b]?heat[a]<heat[b]:a<b;});
+    std::vector<Replacement> result;
+    for(std::size_t i=0;i<std::min({limit,hot.size(),cold.size()});++i){
+        const auto h=hot[i],c=cold[i];
+        if(heat[h]<heat[c]||heat[h]-heat[c]<min_gain)break;
+        result.push_back({h,c});
+    }
+    return result;
+}
+// A claim is an allocated or in-flight slot, not proof that its
+// address has been published. The caller must retire the old table
+// before releasing a slot, and both copy lanes before publishing it.
+class Slots {
+    std::vector<std::size_t> expert_slot_,owner_,free_;
+public:
+    Slots(std::size_t entries,std::size_t capacity):expert_slot_(entries,none),owner_(capacity,none){
+        if(capacity>entries)throw std::invalid_argument("backfill slot capacity");
+        free_.reserve(capacity);
+        for(std::size_t i=capacity;i>0;--i)free_.push_back(i-1);
+    }
+    std::size_t size()const noexcept{return owner_.size()-free_.size();}
+    std::size_t slot(std::size_t expert)const{return expert_slot_.at(expert);}
+    std::size_t claim(std::size_t expert){
+        if(expert_slot_.at(expert)!=none||free_.empty())throw std::logic_error("backfill slot claim");
+        const auto s=free_.back();
+        if(owner_.at(s)!=none)throw std::logic_error("backfill occupied free slot");
+        free_.pop_back();owner_[s]=expert;expert_slot_[expert]=s;return s;
+    }
+    void release(std::size_t expert){
+        const auto s=expert_slot_.at(expert);
+        if(s==none||owner_.at(s)!=expert)throw std::logic_error("backfill slot release");
+        owner_[s]=none;expert_slot_[expert]=none;free_.push_back(s);
+    }
+    void check(const std::vector<unsigned char>& resident)const{
+        if(resident.size()!=expert_slot_.size())throw std::logic_error("backfill slot coverage");
+        std::vector<unsigned char> free(owner_.size(),0);
+        for(auto s:free_){
+            if(s>=owner_.size()||free[s]||owner_[s]!=none)throw std::logic_error("backfill free list");
+            free[s]=1;
+        }
+        std::size_t n=0;
+        for(std::size_t e=0;e<expert_slot_.size();++e){
+            const auto s=expert_slot_[e];
+            if(s==none){if(resident[e])throw std::logic_error("resident without slot");continue;}
+            if(!resident[e]||s>=owner_.size()||owner_[s]!=e||free[s])throw std::logic_error("backfill slot bijection");
+            ++n;
+        }
+        for(std::size_t s=0;s<owner_.size();++s){
+            if(free[s])continue;
+            const auto e=owner_[s];
+            if(e>=expert_slot_.size()||expert_slot_[e]!=s||!resident[e])throw std::logic_error("backfill slot owner");
+        }
+        if(n!=size())throw std::logic_error("backfill count");
+    }
+};
+} // namespace roots::rax2::backfill

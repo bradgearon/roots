@@ -129,6 +129,9 @@ class RaxDecoder:
         )
         try:
             values = {k: int(record[k]) for k in numeric}
+            for k in ("gpu_evictions", "uploaded_weight_bytes", "rebalance_batches"):
+                if k in record:
+                    values[k] = int(record[k])
             if (record.get("version") != "1" or
                 record.get("status") not in ("ready", "pressure") or
                 any(v < 0 for v in values.values()) or
@@ -197,6 +200,19 @@ class RaxDecoder:
             evaluated, generated = int(data["prompt_tokens"]), int(data["generated"])
             decoded = int(data["decoded_tokens"])
             metrics = {k: float(data[k]) for k in ("prefill_ms", "decode_ms", "tokens_per_second")}
+            cache_fields = ("expert_slots", "expert_gpu_slots", "expert_mapped_slots",
+                            "expert_upload_bytes", "expert_evictions", "expert_pool_bytes",
+                            "expert_populated_bytes")
+            cache = {}
+            if any(k in data for k in cache_fields):
+                cache = {k: int(data[k]) for k in cache_fields}
+                if (any(v < 0 for v in cache.values()) or
+                    cache["expert_slots"] != cache["expert_gpu_slots"] + cache["expert_mapped_slots"] or
+                    cache["expert_populated_bytes"] > cache["expert_pool_bytes"]):
+                    raise ValueError("invalid request expert accounting")
+                cache["expert_gpu_hit_rate"] = (cache["expert_gpu_slots"] / cache["expert_slots"]
+                                                if cache["expert_slots"] else 0.0)
+                metrics["backfill_ms"] = float(data["backfill_ms"])
             if (generated != len(tokens) or generated > count or not 0 <= decoded <= generated or
                 not 0 < evaluated <= self.capacity-count or
                 any(t < 0 or t >= self.vocab for t in tokens) or
@@ -208,7 +224,7 @@ class RaxDecoder:
             raise RuntimeError("invalid native completion") from exc
         return {"content": content, "tokens": tokens, "tokens_predicted": generated,
                 "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
-                "telemetry": dict(metrics, decoded_tokens=decoded, backend="rax",
+                "telemetry": dict(metrics, **cache, decoded_tokens=decoded, backend="rax",
                                   prompt_mode=mode if isinstance(prompt, str) else "token_ids")}
 
     def close(self):
