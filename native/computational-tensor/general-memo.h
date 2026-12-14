@@ -31,7 +31,7 @@ class GeneralMemo {
     cudaStream_t stream_=nullptr;
     std::size_t stride_=0,slots_=0;
     std::uint64_t skipped_=0;
-    bool installed_=false,admitted_=false,kv_qualified_=false;
+    bool installed_=false,admitted_=false,kv_qualified_=false,kv_attempted_=false;
     std::uint64_t kv_hits_=0,kv_tokens_=0;
     static bool check(void* u,ggml_backend_t b,ggml_tensor* const* n,int count,ggml_tensor* const* in,int ni)noexcept{
         auto& s=*static_cast<GeneralMemo*>(u);return s.stock_.check(s.stock_.user,b,n,count,in,ni);
@@ -131,19 +131,20 @@ public:
     }
     void admit(){admitted_=true;}
     bool kv_enabled()const{return admitted_&&kv_qualified_&&bool(kv_);}
+    bool kv_pending()const{return admitted_&&bool(kv_)&&!kv_attempted_;}
     std::size_t kv_bytes()const{return kv_?kv_->bytes():0;}
     std::size_t kv_entries()const{return kv_?kv_->entry_count():0;}
     std::size_t kv_limit()const{return kv_?kv_->limit():0;}
     std::uint64_t kv_hits()const{return kv_hits_;}
     std::uint64_t kv_tokens()const{return kv_tokens_;}
     template<class Decode> void qualify_kv(llama_context* ctx,const std::vector<Token>& seed,unsigned vocab,Decode&& decode){
-        if(!kv_||!ctx||seed.empty())return;
+        if(!kv_pending()||!ctx||seed.size()<=128)return;
+        kv_attempted_=true;
         auto reset=[&]{llama_synchronize(ctx);llama_memory_clear(llama_get_memory(ctx),false);};
         try{
             reset();
-            std::vector<Token> prefix;prefix.reserve(128);
-            for(unsigned i=0;i<128;++i)prefix.push_back(seed[i%seed.size()]);
-            std::vector<Token> next{seed.back()};
+            std::vector<Token> prefix(seed.begin(),seed.begin()+128);
+            std::vector<Token> next{seed[128]};
             decode(prefix);
             const auto n=llama_state_seq_get_size(ctx,0);
             if(n&&n<=kv_->limit()){

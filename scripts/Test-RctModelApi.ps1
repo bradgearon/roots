@@ -1,4 +1,4 @@
-param([int]$Port=18083,[switch]$SkipStreaming)
+param([int]$Port=18083,[switch]$SkipStreaming,[switch]$RequireFastArray)
 $ErrorActionPreference='Stop'
 $headers=@{Authorization="Bearer $(& (Join-Path $PSScriptRoot 'Get-RaxModelApiKey.ps1') -Port $Port)"}
 $base="http://127.0.0.1:$Port"
@@ -9,6 +9,11 @@ function Request([string]$Path,[hashtable]$Body,[switch]$Raw){
 }
 $h=Invoke-RestMethod -Uri "$base/health" -Headers $headers
 if($h.backend -ne 'rct' -or $h.status -ne 'ready'){throw 'Native RCT not ready'}
+if($RequireFastArray){
+    if($h.storage_route -ne 'rootsmap' -or $h.storage_workers -ne $true){throw 'Native RCT did not select RootsMap workers'}
+    if($null -eq $h.base_hash_enabled -or $h.base_hash_enabled -ne $false){throw 'Native RCT base hashing not disabled'}
+    Write-Host 'Native RCT RootsMap worker ingress selected; base SHA-256 disabled.'
+}
 $q='Explain in one sentence why the sky is blue.'
 $r=Request '/completion' @{prompt=$q;prompt_mode='chat';n_predict=48;temperature=0}
 if([string]::IsNullOrWhiteSpace($r.content) -or @($r.tokens).Count -ne $r.tokens_predicted){throw 'Native completion content/token contract failed'}

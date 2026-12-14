@@ -136,6 +136,7 @@ struct StartupOptions {
     unsigned map_depth=8,map_chunk_kib=8192,map_readers=1;
     unsigned upload_depth=8,upload_chunk_mib=16;
     bool parallel=true,workers=true,pipeline=true;
+    bool verify_base=true; // qualification/default console; resident local storage can opt out
     int direct=-1,overlap_native=-1,overlap_slots=-1;
     bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
     bool progressive_first_hash=false; // first-use IO/hash overlap, lazy registration
@@ -227,6 +228,7 @@ static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool 
     if(!o.native_batch)o.native_batch=1;
     if(o.audit_split<0)o.audit_split=0;
     if(o.shared_batch<0)o.shared_batch=0;
+    if(!o.verify_base){o.progressive_first_wave=false;o.progressive_first_hash=false;}
     o.validate();return o;
 }
 
@@ -437,6 +439,7 @@ class VerifiedAhead {
     }
     void check_hashes(const unsigned char* data,std::uint64_t start,std::uint64_t n)const{
         require(start%block_==0&&start<=base_.bytes&&n<=base_.bytes-start&&n>0,"startup hash window geometry");
+        if(!options_.verify_base)return;
         const auto count=(n+block_-1)/block_;
         std::atomic<std::uint64_t> next{0};
         const unsigned lanes=unsigned(std::min<std::uint64_t>(options_.verify_workers,count));
@@ -746,7 +749,7 @@ public:
                 slots_.push_back(std::move(slot));
             }
             retiring_.resize(slots_.size());
-            if(options_.overlap_slots==4)hash_pool_=std::make_unique<HashPool>(options_.verify_workers,capacity_*std::size_t(window_/block_));
+            if(options_.verify_base&&options_.overlap_slots==4)hash_pool_=std::make_unique<HashPool>(options_.verify_workers,capacity_*std::size_t(window_/block_));
             slot_setup_ms_=ms(t);
         }
         // The same 64 MiB local metadata integrity gate is mandatory in
@@ -828,20 +831,22 @@ public:
         plan_.clear();cursor_=0;
         while(!pending_.empty())remove(pending_.begin());
         while(reap(true)){}
-        for(std::uint64_t i=0;i<windows_;){
+        // Unconsumed windows need no IO when full cryptographic verification is disabled.
+        for(std::uint64_t i=0;options_.verify_base&&i<windows_;){
             while(i<windows_&&can_submit()){if(!verified_[std::size_t(i)])submit(i,false);++i;}
             while(!pending_.empty())remove(pending_.begin());
             while(reap(true)){}
         }
-        require(verified_bytes_==base_.bytes&&loaded_bytes_==verified_bytes_+repeat_bytes_,"startup whole-base verification coverage");
+        require((!options_.verify_base||verified_bytes_==base_.bytes)&&loaded_bytes_==verified_bytes_+repeat_bytes_,"startup window coverage");
         if(reader_)require(reader_->read_bytes()+(second_reader_?second_reader_->read_bytes():0)+synthetic_bytes_+local_prefix_reused_==loaded_bytes_,
             "startup read plus synthetic plus local prefix coverage");
         std::cerr<<"rct_startup_pipeline=yes source="<<(reader_?"rootsmap":"mapped")
-            <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<verified_bytes_
+            <<" planned_ranges="<<planned_ranges_<<" verified_bytes="<<(options_.verify_base?verified_bytes_:0)
+            <<" unique_loaded_bytes="<<verified_bytes_<<" base_hash_enabled="<<(options_.verify_base?"yes":"no")
             <<" loaded_windows="<<loaded_windows_<<" read_ahead_bytes="<<read_ahead_bytes_
             <<" repeat_read_bytes="<<repeat_bytes_<<" forced_evictions="<<forced_evictions_
             <<" compact_zero_blocks="<<(options_.compact_zero_blocks?"yes":"no")<<" packed_map="<<(options_.packed_map?"yes":"no")<<" synthetic_zero_bytes="<<synthetic_bytes_
-            <<" integrity_scope="<<(options_.compact_zero_blocks?"logical_compact":"full_base")
+            <<" integrity_scope="<<(!options_.verify_base?"none":options_.compact_zero_blocks?"logical_compact":"full_base")
             <<" demand_windows="<<demand_windows_<<" cache_hits="<<cache_hits_
             <<" peak_slots="<<peak_slots_<<" staging_bound_bytes="<<(reader_?slots_.size()*window_:0)
             <<" pinned_window_bytes="<<(options_.direct?slots_.size()*window_:0)
@@ -852,7 +857,7 @@ public:
             <<" initial_pin_ms="<<initial_pin_ms_<<" lazy_pin_ms_sum="<<lazy_pin_ms_
             <<" metadata_verify_ms="<<prefix_ms_<<" prefix_route="<<options_.prefix_route
             <<" local_prefix_reused_bytes="<<local_prefix_reused_<<" prefix_copy_ms="<<prefix_copy_ms_
-            <<" staging_prefix_rehashed=yes early_windows="<<early_windows_
+            <<" staging_prefix_rehashed="<<(options_.verify_base?"yes":"no")<<" early_windows="<<early_windows_
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
             <<" deferred_window_retire="<<options_.deferred_retire<<" physical_slots="<<slots_.size()
             <<" peak_leased_slots="<<peak_leased_slots_<<" peak_retiring_slots="<<peak_retiring_slots_
@@ -868,7 +873,7 @@ public:
             <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
             <<" early_upload_bytes="<<early_upload_bytes_<<" early_host_bytes="<<early_host_bytes_
             <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
-            <<" verify_workers="<<options_.verify_workers
+            <<" verify_workers="<<(options_.verify_base?options_.verify_workers:0)
             <<" worker_io_ms_sum="<<read_ms_<<" worker_hash_ms_sum="<<hash_ms_;
         if(reader_){
             const auto* b=second_reader_.get();
@@ -881,9 +886,17 @@ public:
                 <<" queue_fallback_bytes="<<reader_->queue_fallback_bytes()+(b?b->queue_fallback_bytes():0)
                 <<" disk_read_ms="<<reader_->read_ms()+(b?b->read_ms():0)
                 <<" disk_read_ms_scope=reader_sum";
-            if(first_read_!=Clock::time_point{})std::cerr<<" disk_read_span_ms="<<std::chrono::duration<double,std::milli>(last_read_-first_read_).count();
+            if(first_read_!=Clock::time_point{}){
+                const auto elapsed=std::chrono::duration<double,std::milli>(last_read_-first_read_).count();
+                const auto bytes=reader_->read_bytes()+(b?b->read_bytes():0);
+                const auto raw=reader_->raw_bytes()+(b?b->raw_bytes():0);
+                std::cerr<<" disk_read_span_ms="<<elapsed
+                    <<" rootsmap_read_GBps="<<(elapsed>0?bytes/elapsed/1e6:0)
+                    <<" rootsmap_raw_read_GBps="<<(elapsed>0?raw/elapsed/1e6:0)
+                    <<" physical_device_counters=no";
+            }
         }
-        std::cerr<<" complete_integrity=yes"<<std::endl;
+        std::cerr<<" complete_integrity="<<(options_.verify_base?"yes":"not_checked")<<std::endl;
     }
     static void plan_callback(void* user,const roots_rct_load_range* ranges,std::size_t n){
         static_cast<VerifiedAhead*>(user)->prepare(ranges,n);
@@ -916,6 +929,43 @@ static std::vector<Spec> adapt(std::vector<Spec> list,const fs::path& path,std::
     }
     return list;
 }
+// Match the ordinary RootsMap to the actual package base, not just its name
+// or length. Nine small reads mirror the existing launcher discovery check;
+// this is not a full model hash. All native reader bounds remain in force.
+static bool matching_startup_map(const fs::path& base,const fs::path& map){
+    namespace ss=roots::memory::striped;
+    try{
+        auto layout=ss::read_map(map);
+        if(layout.size!=fs::file_size(base))return false;
+        auto lengths=ss::validate(layout);
+        std::ifstream original(base,std::ios::binary);
+        std::vector<std::ifstream> shards;
+        if(!original)return false;
+        for(std::size_t i=0;i<layout.files.size();++i){
+            if(fs::file_size(layout.files[i])!=lengths[i])return false;
+            shards.emplace_back(layout.files[i],std::ios::binary);
+            if(!shards.back())return false;
+        }
+        const auto n=std::min<std::uint64_t>(layout.size,65536);
+        std::vector<char> expected(std::size_t(n),0),actual(std::size_t(n),0);
+        for(unsigned i=0;i<9;++i){
+            const auto span=layout.size-n;
+            auto at=(span/8)*i+(span%8)*i/8;
+            original.seekg(std::streamoff(at));
+            if(!original.read(expected.data(),std::streamsize(n)))return false;
+            for(std::uint64_t done=0;done<n;){
+                const auto& r=layout.regions.at(std::size_t(at/layout.stripe));
+                const auto rel=at-r.logical,take=std::min<std::uint64_t>(n-done,r.length-rel);
+                auto& in=shards.at(r.lane);
+                in.seekg(std::streamoff(r.physical+rel));
+                if(!in.read(actual.data()+std::size_t(done),std::streamsize(take)))return false;
+                done+=take;at+=take;
+            }
+            if(expected!=actual)return false;
+        }
+        return true;
+    }catch(const std::exception&){return false;}
+}
 struct Package{
     fs::path dir,base,weights;
     std::string mode,manifest_identity;
@@ -947,6 +997,9 @@ struct Package{
         std::uint64_t block_bytes=0,block_count=0;
         std::vector<std::string> block_hashes;
         const bool rpk2=magic=="RPK2";
+        require(startup.verify_base||(!legacy_load&&rpk2),"fast startup requires RPK2 without legacy load");
+        if(!startup.verify_base&&startup.route=="rootsmap"&&!startup.packed_map)
+            require(matching_startup_map(base,startup.map),"RootsMap does not match RCT package base samples/geometry");
         if(rpk2){
             require(bool(f>>block_bytes>>block_count)&&block_bytes>=1024*1024&&block_bytes<=32ull*1024*1024&&
                 (block_bytes&(block_bytes-1))==0&&block_count==(file_bytes+block_bytes-1)/block_bytes&&block_count<=65536,
@@ -999,7 +1052,7 @@ struct Package{
                 auto archives=std::async(std::launch::async,[&]{
                     for(std::size_t i=1;i<files.size();++i)check_digest(files[i].path,files[i].size,files[i].hash);
                 });
-                lanes=verify_blocks(*verified_base,block_bytes,block_hashes)+1;archives.get();
+                lanes=startup.verify_base?verify_blocks(*verified_base,block_bytes,block_hashes)+1:1;archives.get();
             }
         }else if(speed){
             lanes=3;
@@ -1010,16 +1063,16 @@ struct Package{
             for(auto& job:jobs)job.get();
         }else for(const auto& item:files)check_digest(item.path,item.size,item.hash);
         const double verify_ms=ms(verify_start);
-        const auto measured_verify_bytes=ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):file_bytes+archive_bytes;
+        const auto measured_verify_bytes=!startup.verify_base?(ahead?0:archive_bytes):ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):file_bytes+archive_bytes;
         std::cerr<<"rct_exec_verify_io=yes lanes="<<lanes<<" bytes="<<measured_verify_bytes
             <<" total_integrity_bytes="<<file_bytes+archive_bytes
             <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?measured_verify_bytes/verify_ms/1e6:0)
-            <<" strategy="<<(ahead?"preemptive_block_sha256":verified_base?"mapped_block_sha256":"whole_file_sha256")
-            <<" complete_base_verification="<<(ahead?"pending":"yes")
-            <<" integrity_scope="<<(startup.compact_zero_blocks?"logical_compact":"full_base")<<" physical_io_measured=no\n";
+            <<" strategy="<<(!startup.verify_base?(ahead?"io_completion_only":"archive_sha256_only"):ahead?"preemptive_block_sha256":verified_base?"mapped_block_sha256":"whole_file_sha256")
+            <<" complete_base_verification="<<(!startup.verify_base?"not_checked":ahead?"pending":"yes")
+            <<" integrity_scope="<<(!startup.verify_base?"archive_only":startup.compact_zero_blocks?"logical_compact":"full_base")<<" physical_io_measured=no\n";
         list=adapt(std::move(list),base,ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):UINT64_MAX);for(auto& s:list){require(s.ops==1,"package qualified projection operation");omitted+=s.bytes;}
         require(omitted>archive_bytes,"package must save active weight bytes");
-        std::cerr<<(ahead?"rct_exec_package_prepared=yes matrices=":"rct_exec_package_verified=yes matrices=")<<list.size()<<" mode="<<mode
+        std::cerr<<(ahead||!startup.verify_base?"rct_exec_package_prepared=yes matrices=":"rct_exec_package_verified=yes matrices=")<<list.size()<<" mode="<<mode
             <<" base_file_bytes="<<file_bytes<<" archive_bytes="<<archive_bytes
             <<" verification_ms="<<ms(start)<<"\n";
     }
@@ -1391,6 +1444,34 @@ static unsigned number(const char* s,unsigned lo,unsigned hi){
     std::size_t pos=0;auto v=std::stoull(s,&pos);
     require(pos==std::strlen(s)&&v>=lo&&v<=hi,"invalid integer option");return unsigned(v);
 }
+// Port the worker launcher's storage discovery into the native plan reader.
+static fs::path discover_plan_map(const nlohmann::json& config,const fs::path& package){
+    std::vector<fs::path> choices;
+    if(config.contains("source")&&config["source"].is_object()){
+        auto source=fs::u8path(config["source"].value("path",std::string{}));
+        if(!source.empty()){
+            auto tuned=source;tuned+=L".tuned.rootsmap";choices.push_back(tuned);
+            auto adjacent=source;adjacent.replace_extension(L".rootsmap");choices.push_back(adjacent);
+            auto ordinary=source;ordinary+=L".rootsmap";choices.push_back(ordinary);
+        }
+    }
+    if(config.contains("map")&&config["map"].is_object()){
+        auto saved=fs::u8path(config["map"].value("path",std::string{}));
+        if(!saved.empty())choices.push_back(saved);
+    }
+    auto base=package/"base.gguf";
+    for(const auto& map:choices)if(matching_startup_map(base,map))return fs::absolute(map);
+    return {};
+}
+static void append_array_defaults(std::vector<std::string>& args,const fs::path& map){
+    const std::vector<std::string> flags={"--startup-route","rootsmap","--map",map.u8string(),
+        "--startup-direct","1","--startup-overlap-slots","4","--overlap-native","1",
+        "--prefix-route","2","--verify-workers","6","--audit-workers","8","--native-batch","16",
+        "--audit-split","0","--shared-batch-workspace","1","--map-io-chunk-kib","32768",
+        "--map-read-mib","192","--lookahead-mib","768","--map-queue-depth","8",
+        "--map-parallel","1","--map-workers","1","--map-pipeline","1"};
+    args.insert(args.end(),flags.begin(),flags.end());
+}
 static Options options(int argc,char** argv){
     // The local plan is data, not a command or executable path. Expand
     // only the qualified route's native storage options; explicit CLI
@@ -1435,8 +1516,8 @@ static Options options(int argc,char** argv){
             "--native-batch","--audit-split","--shared-batch-workspace","--map-parallel",
             "--map-workers","--map-pipeline","--map-queue-depth","--map-readers","--map-io-chunk-kib",
             "--upload-depth","--upload-chunk-mib","--threads","--threads-batch","--rax-live",
-            "--rax-backend-filter","--cuda-streaming"};
-        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve";
+            "--rax-backend-filter","--cuda-streaming","--verify-base"};
+        bool server=false;for(int j=1;j<argc;++j)server|=std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native";
         for(std::size_t j=0;j<flags.size();j+=2){
             auto flag=flags[j].get<std::string>(),value=flags[j+1].get<std::string>();
             require(allowed.count(flag)&&value.find('\0')==std::string::npos,"unsupported model plan option");
@@ -1445,6 +1526,37 @@ static Options options(int argc,char** argv){
             require(!server||flag!="--cuda-streaming"||value=="0","select a non-streaming RCT plan for server mode");
             args.push_back(std::move(flag));args.push_back(std::move(value));
         }
+        // A reference arithmetic candidate does not imply single-file storage.
+        // Keep explicit caller overrides, packed profiles and qualified map
+        // options. For old reference plans, recover the existing tuned array.
+        if(server){
+            std::string explicit_route;fs::path explicit_map;
+            for(int j=1;j<argc;++j){
+                const std::string flag=argv[j];
+                if((flag=="--startup-route"||flag=="--map")&&j+1<argc){
+                    if(flag=="--startup-route")explicit_route=argv[j+1];
+                    else explicit_map=fs::u8path(argv[j+1]);
+                    ++j;
+                }
+            }
+            bool saved_map=false;
+            for(std::size_t j=0;j<flags.size();j+=2)saved_map|=flags[j]=="--map";
+            const auto policy=c.value("storage",std::string("auto"));
+            const bool compact=fs::exists(package/"compact.zero-blocks");
+            if((explicit_route.empty()||explicit_route=="auto"||explicit_route=="rootsmap")&&
+                (!explicit_map.empty()||policy!="mapped")&&!saved_map&&!compact){
+                auto map=explicit_map.empty()?discover_plan_map(c,package):fs::absolute(explicit_map);
+                if(map.empty()){
+                    auto profile=resolve_startup(package,StartupOptions{},false);
+                    if(profile.route=="rootsmap"&&matching_startup_map(package/"base.gguf",profile.map))
+                        map=fs::absolute(profile.map);
+                }
+                require(!map.empty(),"RCT server auto storage requires existing matching RootsMap; pass --map PATH or explicitly select --startup-route mapped");
+                append_array_defaults(args,map);
+                std::cerr<<"rct_native_plan_storage=yes route=rootsmap origin="<<(explicit_map.empty()?"discovered":"explicit")
+                    <<" map="<<std::quoted(map.u8string())<<"\n";
+            }
+        }
         for(int j=1;j<argc;++j){
             if(j==i){++j;continue;}
             require(std::string(argv[j])!="--plan","multiple model plans");
@@ -1452,10 +1564,11 @@ static Options options(int argc,char** argv){
         }
         std::vector<char*> av;for(auto& arg:args)av.push_back(arg.data());
         std::cerr<<"rct_native_plan=yes route="<<p.at("route").get<std::string>()
-            <<" native_package_integrity=yes previous_performance_not_assumed=yes\n";
+            <<" native_manifest_identity=yes previous_performance_not_assumed=yes\n";
         return options(int(av.size()),av.data());
     }
     Options o;o.package=fs::absolute(argv[0]).parent_path();
+    for(int j=1;j<argc;++j)if(std::string(argv[j])=="--serve"||std::string(argv[j])=="--serve-native")o.startup.verify_base=false;
     for(int i=1;i<argc;++i){
         std::string a=argv[i];
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
@@ -1495,6 +1608,7 @@ static Options options(int argc,char** argv){
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
         else if(a=="--verify-workers")o.startup.verify_workers=number(val(),1,8);
+        else if(a=="--verify-base")o.startup.verify_base=number(val(),0,1)!=0;
         else if(a=="--audit-workers")o.startup.audit_workers=int(number(val(),0,8));
         else if(a=="--native-batch")o.startup.native_batch=int(number(val(),1,16));
         else if(a=="--audit-split")o.startup.audit_split=int(number(val(),0,1));
@@ -1524,7 +1638,8 @@ static Options options(int argc,char** argv){
         auto plan=read_optimized_plan(o.optimized_profile);
         o.package=plan.package;
         // Profile owns the storage configuration. Prompt/context settings remain caller-owned.
-        o.startup=StartupOptions{};o.startup.route="rootsmap";o.startup.map=plan.map;
+        const bool verify_base=o.startup.verify_base;
+        o.startup=StartupOptions{};o.startup.verify_base=verify_base;o.startup.route="rootsmap";o.startup.map=plan.map;
         o.startup.direct=1;o.startup.overlap_native=1;o.startup.overlap_slots=4;
         o.startup.compact_zero_blocks=true;o.startup.packed_map=true;o.startup.prefix_route=2;
         o.startup.verify_workers=6;o.startup.audit_workers=8;o.startup.native_batch=16;
@@ -1553,6 +1668,7 @@ static Options options(int argc,char** argv){
     }
     if(o.prompt.empty()&&!o.smoke&&!o.serve&&!o.native_wire)o.interactive=true;
     require(!o.workers||!o.cuda_streaming,"dense worker paging and first-prompt streaming are distinct ingress modes");
+    require(!o.cuda_streaming||o.startup.verify_base,"experimental streaming requires base verification");
     require(!o.cuda_streaming||(!o.interactive&&!o.smoke&&!o.load_test&&!o.legacy_load&&!o.rax_live&&!o.prompt.empty()),
         "CUDA streaming requires a known prompt, no isolated/RAX routes or legacy loader");
     return o;
@@ -1572,6 +1688,7 @@ static void help(){
         <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
         <<"         --map-readers 1|2 (mode 4, independent per-reader IOCP queues)\n"
         <<"         --verify-workers N --audit-workers 0..8 --audit-split 0|1 --native-batch 1..16 --shared-batch-workspace 0|1 --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
+        <<"         --verify-base 0|1 (server default 0, qualification default 1; archive checks retained)\n"
         <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
         <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
@@ -1733,7 +1850,8 @@ struct Generator{
         std::cerr<<"rct_exec_ready=yes mode="<<p.mode<<" matrices="<<p.list.size()<<" logical_weight_bytes="<<logical_bytes
             <<" skipped_original_reads="<<state.skipped_bytes<<" model_vram_delta="<<std::int64_t(before)-std::int64_t(after)
             <<" vram_delta_scope=device_wide"
-            <<" verified_reused_bytes="<<state.verified_read_bytes<<" verified_read_calls="<<state.verified_read_calls
+            <<" verified_reused_bytes="<<(p.startup.verify_base?state.verified_read_bytes:0)<<" verified_read_calls="<<(p.startup.verify_base?state.verified_read_calls:0)
+            <<" loaded_reused_bytes="<<state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")
             <<" direct_window_upload_bytes="<<state.direct_upload_bytes
             <<" gpu_pinned_upload_mib="<<(state.direct_upload_bytes?0:mapped?state.upload_bytes/(1024*1024):1)<<" upload_depth="<<(mapped?state.upload_depth:4)<<" load_ms="<<load_ms<<" logical_load_GBps="<<(load_ms>0?logical_bytes/load_ms/1e6:0)
             <<" target_logical_GBps=12 target_met="<<(load_ms>0&&logical_bytes/load_ms/1e6>=12?"yes":"no")
@@ -1787,6 +1905,13 @@ struct Generator{
             llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_p(.95f,1));
             llama_sampler_chain_add(sampler.get(),llama_sampler_init_temp(opt.temperature));
             llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(opt.seed));
+        }
+        if(memo&&!streaming&&memo->kv_pending()&&input.size()>128){
+            std::cerr<<"rct_prompt_memo_qualification=begin actual_prefix_tokens=128"<<std::endl;
+            memo->qualify_kv(ctx,input,nv,[&](std::vector<Token>& batch){
+                if(pager)worker_decode(*native,*pager,ctx,batch);else native->decode(ctx,batch);
+            });
+            if(pager)pager->reset_counts();
         }
         const auto begin_requests=native->requests;
         std::uint64_t launch_begin=0,token_begin=0;roots_rct_batch_counters(&launch_begin,&token_begin);
@@ -1877,7 +2002,7 @@ struct Generator{
 static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     if(opt.rax_live!=4||run.rax_live)return;
     auto start=Clock::now();
-    auto check=opt;check.speed=true;check.temperature=0;check.limit=8;
+    auto check=opt;check.speed=true;check.temperature=0;check.limit=opt.serve?4:8;
     std::cerr<<"rax_request_admission=yes phase=stock_reference tokens="<<check.limit<<"\n";
     run.generate(check,prompt,false);auto reference=run.last_tokens;
     run.rax_live=std::make_unique<RaxLive>(*run.native,4,opt.rax_backend_filter);
@@ -1892,7 +2017,7 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     };
     if(reference!=run.last_tokens){fallback("shadow_token_parity");return;}
     if(!run.rax_live->has_audit()){fallback("no_eligible_audit");return;}
-    run.rax_live->finish_audit();
+    run.rax_live->finish_audit(!opt.serve);
     llama_synchronize(run.resident_ctx.get());
     run.resident_ctx.reset();run.resident_context_size=0;
     run.rax_live->activate_backend();
@@ -1956,15 +2081,18 @@ static void enable_general_memo(Generator& run,const Options& o){
 }
 static void qualify_general_memo(Generator& run,Options o){
     if(run.memo)return;
-    auto check=o;check.speed=true;check.limit=8;check.temperature=0;
+    auto check=o;check.speed=true;check.limit=o.serve?3:8;check.temperature=0;
     const std::string prompt="Explain why light travels through a vacuum.";
+    std::cerr<<"rct_memo_qualification_phase=reference tokens="<<check.limit<<std::endl;
     std::vector<std::vector<float>> reference;
     run.generate(check,prompt,false,[&](const float* l,unsigned n){reference.emplace_back(l,l+n);});
     auto tokens=run.last_tokens;
+    std::cerr<<"rct_memo_qualification_phase=allocate_restore"<<std::endl;
     enable_general_memo(run,o);
     if(!run.memo)return;
     bool exact=true;
     for(unsigned pass=0;pass<2;++pass){
+        std::cerr<<"rct_memo_qualification_phase=replay pass="<<pass+1<<std::endl;
         std::size_t i=0;
         run.generate(check,prompt,false,[&](const float* l,unsigned n){
             if(i>=reference.size()||reference[i].size()!=n||std::memcmp(l,reference[i].data(),n*sizeof(float)))exact=false;
@@ -1979,12 +2107,9 @@ static void qualify_general_memo(Generator& run,Options o){
     }
     run.memo->admit();
     std::cerr<<"rct_operation_memo_qualification=exact replay_hits="<<run.memo->hits()<<" full_logits=yes\n";
-    auto seed=prompt_tokens(run.model.get(),prompt,false);
-    run.memo->qualify_kv(run.resident_ctx.get(),seed,llama_vocab_n_tokens(llama_model_get_vocab(run.model.get())),
-        [&](std::vector<Token>& batch){
-            if(run.pager)worker_decode(*run.native,*run.pager,run.resident_ctx.get(),batch);
-            else run.native->decode(run.resident_ctx.get(),batch);
-        });
+    // Long-prefill qualification belongs to the first actual long request,
+    // not the HTTP startup path. Short requests need no KV checkpoint.
+    if(run.memo->kv_pending())std::cerr<<"rct_prompt_memo_qualification=pending trigger=first_prompt_over_128_tokens\n";
     run.memo->flush();
 }
 static std::atomic<httplib::Server*> active_server{nullptr};
@@ -2030,6 +2155,7 @@ public:
 static int serve(Generator& run,Options o){
     const auto* env=std::getenv("ROOTS_RESIDENT_API_KEY");
     require(env&&*env,"ROOTS_RESIDENT_API_KEY is required");
+    std::cerr<<"rct_http_startup_phase=qualify_execution"<<std::endl;
     const std::string auth="Bearer "+std::string(env);
     ModelOwnerQueue owner;bool healthy=true;
     // Qualify the existing route before attaching memo hooks. Keep
@@ -2044,7 +2170,7 @@ static int serve(Generator& run,Options o){
     qualify_general_memo(run,o);
     auto telemetry=[&](){
         Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
-            {"storage_workers",run.p.startup.workers},{"elastic_pool",bool(run.pager)},
+            {"storage_workers",run.p.startup.workers},{"base_hash_enabled",run.p.startup.verify_base},{"elastic_pool",bool(run.pager)},
             {"total_slots",1},{"instance","standalone"},{"vocab",llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()))},{"rax_admitted",run.rax_live?"yes":"no"},
             {"residency_mode",run.pager?"dense_dma_next_use":"fixed_rct_placement"},{"context_capacity",o.ctx},
             {"workers_auto",run.pager?"yes":"no"},{"worker_catalog_bytes",run.pager?run.pager->catalog_bytes():0},
@@ -2059,7 +2185,7 @@ static int serve(Generator& run,Options o){
             j["operation_memo_lookups"]=m->lookups();j["operation_memo_hits"]=m->hits();
             j["operation_memo_bytes"]=m->bytes();j["operation_memo_host_copy_bytes"]=m->copy_bytes();
             j["operation_memo_skipped"]=m->skipped();
-            j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_bytes"]=m->kv_bytes();
+            j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_qualification"]=m->kv_pending()?"pending":m->kv_enabled()?"exact":"disabled";j["prompt_memo_bytes"]=m->kv_bytes();
             j["prompt_memo_entries"]=m->kv_entries();j["prompt_memo_hits"]=m->kv_hits();j["prompt_memo_reused_tokens"]=m->kv_tokens();
             if(auto* p=m->store()){
                 j["persistent_cache"]="yes";j["persistent_write_failed"]=p->failed()?"yes":"no";
@@ -2259,7 +2385,11 @@ static int serve(Generator& run,Options o){
         catch(...){network_error=std::current_exception();}
         owner.close();
     });
-    std::cerr<<"roots_rct_http_ready=yes port="<<o.port<<" backend=rct native_cpp=yes selection="<<o.selection<<" single_model_owner=yes\n";
+    server.wait_until_ready();
+    if(server.is_running()){
+        std::cout<<"Roots native model API: http://127.0.0.1:"<<o.port<<" backend=rct context="<<o.ctx<<std::endl;
+        std::cerr<<"roots_rct_http_ready=yes port="<<o.port<<" backend=rct native_cpp=yes selection="<<o.selection<<" single_model_owner=yes"<<std::endl;
+    }
     owner.run();network.join();
     active_server=nullptr;SetConsoleCtrlHandler(stop_server,FALSE);
     if(network_error)std::rethrow_exception(network_error);
@@ -2445,6 +2575,7 @@ int main(int argc,char** argv)try{
     if(o.help){runnable::help();return 0;}
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
+    if(o.serve)std::cout<<"Starting Roots native model API: http://127.0.0.1:"<<o.port<<" backend=rct context="<<o.ctx<<" (loading model)"<<std::endl;
     auto startup_start=Clock::now();
     runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming,o.workers);
     const double startup_ms=ms(startup_start);
@@ -2453,7 +2584,8 @@ int main(int argc,char** argv)try{
             <<" model_ready=no complete_integrity=pending physical_io_measured=no\n";
     }else std::cerr<<"rct_exec_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
-        <<" verified_reused_bytes="<<run.state.verified_read_bytes<<" physical_io_measured=no\n";
+        <<" verified_reused_bytes="<<(p.startup.verify_base?run.state.verified_read_bytes:0)
+        <<" loaded_reused_bytes="<<run.state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<" physical_io_measured=no\n";
     if(o.load_test)return 0;
     if(o.serve)return runnable::serve(run,o);
     if(o.native_wire){runnable::serve_native(run,o);return 0;}
