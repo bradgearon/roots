@@ -58,7 +58,7 @@ int main(){
         auto producer=std::async(std::launch::async,[&]{pipe.run();});
         bool released=false;
         try{
-            require(pipe.wait({0})&&!pipe.ready({1}),"first graph admission");
+            require(pipe.wait_for({0},std::chrono::seconds(30))&&!pipe.ready({1}),"first graph admission");
             {
                 std::lock_guard<std::mutex> lock(*submission);
                 require(ggml_backend_graph_compute(backend.get(),first)==GGML_STATUS_SUCCESS,"first GGML CUDA layer");
