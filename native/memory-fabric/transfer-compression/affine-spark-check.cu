@@ -2,6 +2,7 @@
 #include "affine-batch-check.h"
 #include "affine-adaptive.h"
 #include "affine-rate-distortion.h"
+#include "affine-program-cuda.cuh"
 #include <cuda_fp16.h>
 #include <chrono>
 #include <fstream>
@@ -88,7 +89,8 @@ template<class Launch> static baseline_result baseline(word rows,cudaStream_t st
     return {std::move(output),median(times)};
 }
 int main(int argc,char** argv)try{
-    require(argc==3,"usage: roots-affine-spark-check float-fixture q8-fixture");
+    const bool prepared_only=argc==4&&std::string(argv[3])=="--prepared";
+    require(argc==3||prepared_only,"usage: roots-affine-spark-check float-fixture q8-fixture [--prepared]");
     shape s{},qshape{};
     auto weights=load<float>(argv[1],s,false);
     auto q8=load<unsigned char>(argv[2],qshape,true);
@@ -150,6 +152,44 @@ int main(int argc,char** argv)try{
              <<" weight_rms="<<std::sqrt(weight_norm/weights.size())
              <<" fp32_reference_ms="<<fp.ms<<" q8_reference_ms="<<qb.ms
              <<" activation=synthetic_exact_dyadic validated=yes\n";
+    if(prepared_only){
+        namespace p=rac::program;
+        rate_plan rp(weights,{0.05,0.20,1u<<20,true});
+        auto compressed=rp.encode(weights,0.01);
+        const auto& w=compressed.encoded.tensor;
+        const auto mw=w.transform().get(),mx=exact_x.transform().get();
+        const double peak=double(s.cols)*std::ldexp(double(mw.bound),mw.exponent)*std::ldexp(double(mx.bound),mx.exponent);
+        int e=0;if(peak>0)(void)std::frexp(peak/100,&e);
+        e=std::max(min_exp,std::min(max_exp,e));
+        const double inherited=product_error_bound(w.transform(),exact_x.transform(),s.cols);
+        const double budget=error_add_up(inherited,std::ldexp(.5,e));
+        p::stage stage{s.rows,s.cols,std::max(min_exp,e-31),e,0,0,false,true,p::route::automatic,budget};
+        p::plan plan(s.cols,{stage});
+        auto expected=p::execute_cpu(plan,{&w},exact_x);
+        device_tensor dw(w,stream);
+        p::session adaptive(plan);
+        auto first=adaptive.execute({&dw},packed_x,stream,true);
+        require(first.output->matches_encoding(expected.output,stream),"Qwen RAX calibration parity");
+        auto fixed=p::specialize(plan,first.stages);
+        p::session resident(fixed);
+        std::vector<double> measurements;
+        for(unsigned i=0;i<12;++i){
+            auto begin=clock_type::now();
+            auto result=resident.execute({&dw},packed_x,stream);
+            auto elapsed_ms=elapsed(begin);
+            require(result.output->matches_encoding(expected.output,stream)&&result.stages[0].attempts==1,"Qwen RAX prepared parity");
+            if(i>=3)measurements.push_back(elapsed_ms);
+        }
+        double err=0;
+        for(word r=0;r<s.rows;++r){double v=expected.output.at(r).real()-reference[r];err+=v*v;}
+        const double error=std::sqrt(err/output_norm),prepared_ms=median(measurements);
+        std::cout<<"qwen_rax_projection_qualified=yes rows="<<s.rows<<" cols="<<s.cols
+                 <<" q8_ms="<<qb.ms<<" prepared_ms="<<prepared_ms
+                 <<" source_q8_bytes="<<q8.size()<<" rax_bytes="<<dw.resident_bytes()
+                 <<" output_nrmse="<<error<<" candidate="<<(error<=.015&&prepared_ms<qb.ms*.98?"yes":"no")
+                 <<" synthetic_activation=yes live_route=not_enabled\n";
+        return 0;
+    }
     struct profile{word bits;double fraction;};
     const profile profiles[]={{8,0},{8,1.0/1024},{8,1.0/512},{8,1.0/256},{8,1.0/128},{8,1.0/64},{8,1.0/32},
                               {4,1.0/32},{4,1.0/16},{4,1.0/8}};
