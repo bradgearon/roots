@@ -1,5 +1,5 @@
 // Standalone native authenticated loopback service, not an Android daemon.
-#include "packed-executor.h"
+#include "rax-packed.h"
 #include "gguf-session.h"
 #ifdef ROOTS_MOBILE_ONNX
 #include "onnx-json.h"
@@ -19,7 +19,7 @@ static unsigned number(const char* s,unsigned low,unsigned high){
     require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
 }
 int main(int argc,char** argv)try{
-    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rct|rwm|rct-project|rax-q4k PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider auto|cpu|xnnpack] [--ctx N] [--threads N] [--port N] [--packed-budget-mib N] [--verify-base 0|1]");
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rct|rwm|rct-project|rax-q4k|rax-q4_0 PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider auto|cpu|xnnpack] [--ctx N] [--threads N] [--port N] [--packed-budget-mib N] [--verify-base 0|1]");
     const std::string format=argv[1],path=argv[2];
     unsigned port=18083,threads=4,ctx=512,id=2048;bool gpu=false;std::string provider="cpu";
     unsigned rows=0,cols=0;uint64_t offset=0,budget=512ull*1024*1024;bool verify_base=false;
@@ -42,7 +42,7 @@ int main(int argc,char** argv)try{
     require(secret&&std::string(secret).size()>=16&&std::string(secret).size()<=256,"set ROOTS_RESIDENT_API_KEY (16-256 bytes)");
     const std::string key=secret;
     struct BackendGuard {bool active=false;~BackendGuard(){if(active)llama_backend_free();}} guard;
-    std::unique_ptr<GgufSession> gguf;std::unique_ptr<PackedMatrix> rct;std::unique_ptr<Q4K> rax;
+    std::unique_ptr<GgufSession> gguf;std::unique_ptr<PackedMatrix> rct;std::unique_ptr<RaxPackedMatrix> rax;
     std::unique_ptr<RowWorkers> packed_workers;PackedWorkspace packed_scratch;
 #ifdef ROOTS_MOBILE_ONNX
     std::unique_ptr<OnnxSession> onnx;
@@ -51,7 +51,11 @@ int main(int argc,char** argv)try{
     if(format=="gguf"){llama_backend_init();guard.active=true;gguf=std::make_unique<GgufSession>(path,gpu,ctx,threads,threads);route=gguf->device();}
     else if(format=="rwm"){require(!gpu,"RCT GPU route unavailable");rct=std::make_unique<PackedMatrix>(path);route="rct-packed-cpu-parallel";packed_workers=std::make_unique<RowWorkers>(std::min(threads,16u));}
     else if(format=="rct-project"){require(!gpu&&id<2048,"RCT package projection requires --id and CPU");rct=std::make_unique<PackedMatrix>(path,id);route="rct-packed-cpu-parallel";packed_workers=std::make_unique<RowWorkers>(std::min(threads,16u));}
-    else if(format=="rax-q4k"){require(!gpu&&rows&&cols,"RAX Q4_K reference requires explicit geometry");rax=std::make_unique<Q4K>(path,offset,rows,cols);route="rax-q4k-packed-cpu-reference";}
+    else if(format=="rax-q4k"||format=="rax-q4_0"){
+        require(!gpu&&rows&&cols,"RAX packed projection requires explicit geometry and CPU");
+        rax=std::make_unique<RaxPackedMatrix>(path,offset,rows,cols,format=="rax-q4k",threads);
+        route=format+"-"+RaxPackedMatrix::kernel();
+    }
     else if(format=="rct"){
         require(!gpu,"RCT Vulkan route unavailable; choose the packed CPU reference");
         llama_backend_init();guard.active=true;
