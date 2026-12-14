@@ -145,6 +145,8 @@ class RaxDecoder:
                       "operation_memo_bytes", "operation_memo_slots_per_tensor", "operation_memo_lookups", "operation_memo_hits", "memo_slots",
                       "persistent_operation_records_restored", "persistent_operation_records_saved", "persistent_operation_records_dirty",
                       "persistent_kv_restored", "persistent_kv_saved", "persistent_profile_saved",
+                      "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes",
+                      "persistent_operation_records_flushed", "persistent_kv_flushed", "persistent_profile_flushed", "persistent_kv_index_entries",
                       "predicted_promotions", "predicted_useful", "predicted_late"):
                 if k in record:
                     values[k] = int(record[k])

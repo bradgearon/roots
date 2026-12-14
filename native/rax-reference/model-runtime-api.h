@@ -297,7 +297,8 @@ public:
                 const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str());
                 const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
                 persistent_=std::make_unique<roots::rax2::persist::Store>(std::filesystem::path(dir)/id,records,
-                    records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0);
+                    records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
+                    ready_?ready_->profile_bytes():0);
                 if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes"<<std::endl;
             }catch(const std::exception&){persistent_.reset();std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";}
@@ -612,6 +613,13 @@ public:
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
             <<" persistent_operation_records_saved="<<(persistent_?persistent_->op_saved():0)
+            <<" persistent_archive_bytes="<<(persistent_?persistent_->archive_bytes():0)
+            <<" persistent_archive_bound="<<(persistent_?persistent_->archive_bound():0)
+            <<" persistent_archive_flushes="<<(persistent_?persistent_->flushes():0)
+            <<" persistent_operation_records_flushed="<<(persistent_?persistent_->op_flushed():0)
+            <<" persistent_kv_flushed="<<(persistent_?persistent_->kv_flushed():0)
+            <<" persistent_profile_flushed="<<(persistent_?persistent_->profile_flushed():0)
+            <<" persistent_kv_index_entries="<<(persistent_?persistent_->kv_index_entries():0)
             <<" persistent_operation_records_dirty="<<executor.dirty_records()
             <<" persistent_kv_restored="<<(persistent_?persistent_->kv_restored():0)
             <<" persistent_kv_saved="<<(persistent_?persistent_->kv_saved():0)

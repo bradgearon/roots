@@ -21,14 +21,14 @@ int main()try{
     for(unsigned t=0;t<12;++t){learner.observe(0,from,8);learner.observe(1,to,8);}
     learner.finish();
     {
-        persist::Store writer(dir,slots,stride,1024);
+        persist::Store writer(dir,slots,stride,1024,learner.profile_bytes());
         need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
         need(writer.operation(0,three.data())); // latest version wins
         need(writer.kv(tokens,kv.data(),kv.size())&&writer.kv(tokens2,kv2.data(),kv2.size()));
         need(writer.profile(learner.profile()));
     } // flush and close before reopening
     {
-        persist::Store reader(dir,slots,stride,1024);
+        persist::Store reader(dir,slots,stride,1024,learner.profile_bytes());
         std::array<std::uint8_t,slots*stride> restored{};
         reader.restore_operations(restored.data());
         need(reader.op_restored()==2);
@@ -52,15 +52,38 @@ int main()try{
     }
     // Simulate a torn write: corrupt payload while preserving header.
     {
-        std::fstream f(dir/"operations.raxmemo",std::ios::binary|std::ios::in|std::ios::out);
-        f.seekp(12);char bad=0;f.write(&bad,1);need(bool(f));
+        std::fstream f(dir/"model.rax",std::ios::binary|std::ios::in|std::ios::out);
+        persist::IndexedArchive::Header header{};
+        f.read(reinterpret_cast<char*>(header.data()),sizeof(header));
+        need(bool(f)&&header[0]==persist::IndexedArchive::magic);
+        f.seekp(std::streamoff(header[7]+4));char bad=0;f.write(&bad,1);need(bool(f));
     }
     {
-        persist::Store reader(dir,slots,stride,1024);
+        persist::Store reader(dir,slots,stride,1024,learner.profile_bytes());
         std::array<std::uint8_t,slots*stride> restored{};
         reader.restore_operations(restored.data());
         need(reader.op_restored()==1&&restored[0]==0&&restored[5*stride]==29);
     }
+    // Exercise variable-length bank rollover and bounded disk extent.
+    {
+        auto path=dir/"rollover.rax";
+        {
+            persist::IndexedArchive a(path,0,0,256,32);
+            for(unsigned i=1;i<=20;++i)a.kv(i,persist::Bytes(48,std::uint8_t(i)));
+            a.profile(persist::Bytes(12,9));a.profile(persist::Bytes(12,10));a.flush();
+            need(a.size()<=a.bound()&&a.kv_entries()==2);
+        }
+        {
+            persist::IndexedArchive a(path,0,0,256,32);
+            std::vector<unsigned> values;
+            a.visit_kv([&](const auto& x){values.push_back(x[0]);});
+            need(values==std::vector<unsigned>({19,20}));
+            need(a.restore_profile(32)==persist::Bytes(12,10));
+        }
+    }
+    std::size_t files=0;
+    for(const auto& entry:fs::directory_iterator(dir))if(entry.is_regular_file())++files;
+    need(files==2); // model.rax plus independent rollover test archive; no sidecars
     std::cout<<"rax_persistent_memo_validated=yes restart=yes exact_bytes=yes torn_record_rejected=yes profile=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
