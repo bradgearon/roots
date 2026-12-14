@@ -199,18 +199,28 @@ public:
     // Entire unique input set is preflighted before residency changes.
     // Already acquired copies cannot be evicted during later promotions.
     // The owner job holds all inputs until the synchronous consumer returns.
-    template<class F> auto use_many(std::vector<std::string> keys,tier t,F&& fn){
-        return queue_.submit([s=s_,keys=std::move(keys),t,fn=std::forward<F>(fn)](fabric& f)mutable{
+    struct region_state {bytes length;bool ram,device;};
+    // Placement and admission occur in the SAME owner job. The selector
+    // sees immutable availability, never native handles or stale addresses.
+    // It must not enqueue/reenter this cache. A selection grants no lease
+    // until all demand regions have been acquired and published.
+    template<class Select,class F> auto use_planned(std::vector<std::string> keys,Select&& select,F&& fn){
+        return queue_.submit([s=s_,keys=std::move(keys),select=std::forward<Select>(select),fn=std::forward<F>(fn)](fabric& f)mutable{
             if(keys.empty()||keys.size()>s->limit)throw std::invalid_argument("region batch size");
             std::vector<entry*> entries;entries.reserve(keys.size());
+            std::vector<region_state> state_view;state_view.reserve(keys.size());
             bytes total=0;
             for(const auto& key:keys){
                 auto& e=s->entries.at(key);
                 if(std::find(entries.begin(),entries.end(),&e)!=entries.end())
                     throw std::invalid_argument("duplicate region in batch");
-                if(e.length>s->budget(t)-total)throw std::length_error("region batch exceeds tier budget");
+                if(e.length>UINT64_MAX-total)throw std::length_error("region batch size overflow");
                 total+=e.length;entries.push_back(&e);
+                state_view.push_back({e.length,bool(e.ram.location),bool(e.device.location)});
             }
+            auto t=select(static_cast<const std::vector<region_state>&>(state_view),s->ram_budget,s->device_budget);
+            if(t!=tier::ram&&t!=tier::device)throw std::invalid_argument("unknown placement tier");
+            if(total>s->budget(t))throw std::length_error("region batch exceeds tier budget");
             bytes missing=0;
             for(auto* e:entries)if(!state::at(*e,t).location)missing+=e->length;
             if(!s->room_batch(f,missing,t,entries))throw std::length_error("region batch admission");
@@ -219,8 +229,12 @@ public:
                 s->demand(f,*e,t,entries);
                 views.push_back({*state::at(*e,t).location,e->length});
             }
-            fn(f,static_cast<const std::vector<region_view>&>(views));
+            fn(f,t,static_cast<const std::vector<region_view>&>(views));
         });
+    }
+    template<class F> auto use_many(std::vector<std::string> keys,tier t,F&& fn){
+        return use_planned(std::move(keys),[t](const auto&,bytes,bytes){return t;},
+            [fn=std::forward<F>(fn)](fabric& f,tier,const std::vector<region_view>& views)mutable{fn(f,views);});
     }
     // Explicit lookahead. Prefetch doesn't evict demand-resident copies;
     // a false result can still leave useful clean RAM backing retained.
