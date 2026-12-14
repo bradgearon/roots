@@ -14,6 +14,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -55,18 +57,23 @@ inline std::uint64_t checksum(const Image& v){
     return h;
 }
 inline bool elf(const Image& b){return b.size()>=64&&b[0]==0x7f&&b[1]=='E'&&b[2]=='L'&&b[3]=='F';}
-inline Image load(const fs::path& path){
+inline std::uint64_t key_checksum(std::string_view name){
+    std::uint64_t h=14695981039346656037ull;
+    for(unsigned char c:name){h^=c;h*=1099511628211ull;}return h;
+}
+inline Image load(const fs::path& path,std::string_view name){
     if(path.empty())return {};
     std::ifstream f(path,std::ios::binary);if(!f)return {};
-    char magic[8]{};std::uint64_t n=0,h=0;
+    char magic[8]{};std::uint64_t n=0,h=0,k=0;
     f.read(magic,8);f.read(reinterpret_cast<char*>(&n),8);f.read(reinterpret_cast<char*>(&h),8);
-    if(!f||std::string(magic,8)!="RAXCUB01"||n>image_limit||n<64)return {};
+    f.read(reinterpret_cast<char*>(&k),8);
+    if(!f||std::string(magic,8)!="RAXCUB02"||k!=key_checksum(name)||n>image_limit||n<64)return {};
     Image b(static_cast<std::size_t>(n));
     f.read(b.data(),static_cast<std::streamsize>(b.size()));
     if(!f||f.peek()!=std::char_traits<char>::eof()||checksum(b)!=h||!elf(b))return {};
     return b;
 }
-inline bool save(const fs::path& path,const Image& b){
+inline bool save(const fs::path& path,std::string_view name,const Image& b){
     if(path.empty()||!elf(b)||b.size()>image_limit)return false;
     std::error_code ec;fs::create_directories(path.parent_path(),ec);if(ec)return false;
     // Process-independent temporary name; never publish a partial image.
@@ -75,9 +82,10 @@ inline bool save(const fs::path& path,const Image& b){
         "-"+std::to_string(reinterpret_cast<std::uintptr_t>(&b));
     {
         std::ofstream f(tmp,std::ios::binary|std::ios::trunc);
-        std::uint64_t n=b.size(),h=checksum(b);
-        f.write("RAXCUB01",8);f.write(reinterpret_cast<const char*>(&n),8);
-        f.write(reinterpret_cast<const char*>(&h),8);f.write(b.data(),static_cast<std::streamsize>(b.size()));
+        std::uint64_t n=b.size(),h=checksum(b),k=key_checksum(name);
+        f.write("RAXCUB02",8);f.write(reinterpret_cast<const char*>(&n),8);
+        f.write(reinterpret_cast<const char*>(&h),8);f.write(reinterpret_cast<const char*>(&k),8);
+        f.write(b.data(),static_cast<std::streamsize>(b.size()));
         f.flush();if(!f){f.close();fs::remove(tmp,ec);return false;}
     }
     fs::rename(tmp,path,ec);
@@ -129,10 +137,10 @@ class Cache{
              if(stop_)return;e=std::move(pending_.front());pending_.pop_front();}
             try{
                 auto root=directory();auto path=root.empty()?fs::path{}:root/(e->name+".rax");
-                auto b=load(path);const bool disk=!b.empty();
+                auto b=load(path,e->name);const bool disk=!b.empty();
                 if(!disk)b=compile(e->shape);
                 if(b.empty()){e->failed=true;continue;}
-                const bool persisted=disk||save(path,b);
+                const bool persisted=disk||save(path,e->name,b);
                 std::fprintf(stderr,"rax_native_executable=%s sm=%u rows=%u cols=%u bytes=%zu persisted=%s\n",
                     disk?"disk_hit":"compiled",e->shape.sm,e->shape.rows,e->shape.cols,b.size(),persisted?"yes":"no");
                 e->image.store(std::make_shared<const Image>(std::move(b)),std::memory_order_release);
@@ -156,6 +164,7 @@ struct Live{
     std::shared_ptr<Entry> entry;
     CUmodule module{};CUfunction function{};
     bool qualified=false,rejected=false;
+    unsigned exact_checks=0;
     std::uint64_t launches=0;
     Live(Shape s,CUcontext c,unsigned long long id):shape(s),context(c),context_id(id){}
 };
@@ -222,9 +231,10 @@ static __global__ void compare(const float* a,const float* b,const std::uint32_t
     const std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(memo&&*memo){if(!i)atomicOr(bad,2u);return;}
     if(i<n&&__float_as_uint(a[i])!=__float_as_uint(b[i]))atomicOr(bad,1u);
-    if(i<slots&&sa[i]!=sb[i])atomicOr(bad,1u);
+    if(i<slots){if(sa[i]!=sb[i])atomicOr(bad,1u);
+        else if(sa[i])atomicOr(bad,2u);}
 }
-// First real cache miss per shape/context: shadow the already executed
+// First two real cache misses per shape/context: shadow the already executed
 // reference projection, bitwise compare outputs and status, then admit.
 // No compilation or disk I/O on this path; one bounded qualification wait.
 inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const ExpertRegion* table,
@@ -253,7 +263,7 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     (void)cudaFreeAsync(tmp,stream);
     if(!ok||!retired||(result&1)){
         e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u\n",e.shape.rows,e.shape.cols);
-    }else if(result==0){
+    }else if(result==0&&++e.exact_checks>=2){
         e.qualified=true;std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u\n",e.shape.rows,e.shape.cols);
     }
 }
