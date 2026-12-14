@@ -258,11 +258,11 @@ public:
     }
     void report_backend()const{
         require(mode_==4&&backend_active_,"RAX coverage report state");
-        std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,q8=0,q5_0=0,submissions=0;
+        std::uint64_t qualified_count=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,q8=0,q5_0=0,submissions=0;
         for(const auto& kv:records_){
             const auto& r=kv.second;
             if(!qualified(r))continue;
-            ++qualified;seen+=r.backend_seen!=0;
+            ++qualified_count;seen+=r.backend_seen!=0;
             if(r.backend_submitted){
                 ++used;bytes+=r.plan.weight_bytes;submissions+=r.backend_submitted;
                 attn+=filter_accepts("attn",r);ffn+=filter_accepts("ffn",r);
@@ -274,7 +274,7 @@ public:
                 <<" route="<<(r.backend_submitted?"rax":r.backend_seen?"stock":"not_observed")<<"\n";
         }
         require(submissions==launched_,"RAX backend coverage submission accounting");
-        std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified
+        std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified_count
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes
             <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5<<" q6_matrices="<<q6<<" q8_matrices="<<q8<<" q5_0_matrices="<<q5_0
             <<" host_submissions="<<submissions<<" geometry_rejected="<<backend_geometry_rejected_
