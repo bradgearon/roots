@@ -1,5 +1,8 @@
 #include "windows-memory-telemetry.h"
 #include "../docker-fabric/windows-video-scan.h"
+#ifdef ROOTS_HARDWARE_CUDA_SCAN
+#include "owned-cuda-video-scan.h"
+#endif
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -22,6 +25,8 @@ void usage(){
       L"hardware memory --dma [--device gpuN] [--json]\n"
       L"hardware memory --scan-video [--pipe NAME] [--start-chunk N] [--probe-count N] [--hot]\n"
       L"  Video scan: existing opt-in Fabric publications only; offsets are publication-relative.\n"
+      L"hardware memory --scan-video --cuda-test [--cuda-device N] [--probe-count N]\n"
+      L"  CUDA test: initialized synthetic image in an owned allocation (optional build).\n"
       L"gpuN = DXGI high-performance order. JSON watch is one object per line; all JSON sizes are bytes.\n";
 }
 unsigned number(const std::wstring& t,unsigned min,unsigned max){
@@ -261,7 +266,7 @@ void addressing_out(const adapter& a,bool dma,unsigned pid,const attributed_inve
 int scan_video(int argc,wchar_t** argv){
     namespace video=roots::memory::video_scan;
     video::scan_options options;options.sequential=true;
-    std::vector<std::string> pipes;bool hot=false,start=false;
+    std::vector<std::string> pipes;bool hot=false,start=false,cuda_test=false,cuda_device_set=false;unsigned cuda_device=0;
     for(int i=3;i<argc;++i){
         std::wstring arg=argv[i];
         auto next=[&](){if(++i>=argc)throw std::invalid_argument("missing video option");return std::wstring(argv[i]);};
@@ -271,12 +276,23 @@ int scan_video(int argc,wchar_t** argv){
             if(name.empty()||name.size()>64||name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::wstring::npos)
                 throw std::invalid_argument("invalid Fabric pipe name");
             pipes.emplace_back(name.begin(),name.end());
-        }else if(arg==L"--probe-count")options.max_probes=number(next(),1,256);
+        }else if(arg==L"--cuda-test")cuda_test=true;
+        else if(arg==L"--cuda-device"){cuda_device_set=true;cuda_device=number(next(),0,255);}
+        else if(arg==L"--probe-count")options.max_probes=number(next(),1,256);
         else if(arg==L"--start-chunk"){options.start_chunk=number(next(),0,1000000000);start=true;}
         else if(arg==L"--hot"){options.sequential=false;hot=true;}
         else throw std::invalid_argument("unknown video scan option");
     }
     if(hot&&start)throw std::invalid_argument("--hot and --start-chunk are mutually exclusive");
+    if(cuda_device_set&&!cuda_test)throw std::invalid_argument("--cuda-device requires --cuda-test");
+    if(cuda_test){
+        if(!pipes.empty()||start)throw std::invalid_argument("CUDA fixture does not accept --pipe or --start-chunk");
+#ifdef ROOTS_HARDWARE_CUDA_SCAN
+        return roots::memory::address_scan::fixture(static_cast<int>(cuda_device),options);
+#else
+        throw std::runtime_error("configure ROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON to enable owned CUDA fixture");
+#endif
+    }
     if(pipes.empty())pipes=video::existing_endpoints();
     std::cout<<"video_scan source=existing_fabric_publications raw_gpu_address_access=no chunk_bytes="<<video::probe
              <<" endpoints="<<pipes.size()<<" mode="<<(hot?"hot":"sequential")<<"\n";

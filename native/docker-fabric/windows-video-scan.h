@@ -137,10 +137,10 @@ inline std::vector<std::string> existing_endpoints(){
     }while(FindNextFileW(h,&data));
     std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;
 }
-inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>& stop,
+template<class Reader>
+inline std::vector<candidate> scan_ranges(std::vector<region> regions,Reader&& reader,const std::atomic<bool>& stop,
                                    scan_options opt={},scan_stats* report=nullptr){
     if(!opt.max_probes||opt.max_probes>256)throw std::invalid_argument("probe count must be 1..256");
-    auto regions=list(pipe);
     scan_stats stats;stats.regions=regions.size();
     for(const auto& r:regions)stats.logical_bytes+=r.length;
     std::sort(regions.begin(),regions.end(),[&](const auto&a,const auto&b){return opt.sequential?a.name<b.name:(a.commits==b.commits?a.name<b.name:a.commits>b.commits);});
@@ -164,7 +164,7 @@ inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>
             if(at>=r.length||!visited.insert(at).second)continue;
             --budget;++stats.probes_attempted;
             try{
-                auto s=read(pipe,r,at,static_cast<size_t>(std::min<uint64_t>(probe,r.length-at)));
+                auto s=reader(r,at,static_cast<size_t>(std::min<uint64_t>(probe,r.length-at)));
                 ++stats.probes_read;stats.bytes_read+=s.data.size();
                 auto sampled=r;sampled.gen=s.gen;
                 const auto first_candidate=found.size();
@@ -198,7 +198,7 @@ inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>
     for(const auto& o:observations){
         if(stop)break;
         try{
-            auto now=read(pipe,o.r,o.at,o.first.data.size());stats.bytes_read+=now.data.size();
+            auto now=reader(o.r,o.at,o.first.data.size());stats.bytes_read+=now.data.size();
             if(now.data!=o.first.data){
                 ++stats.changed_probes;
                 size_t changed=0;
@@ -221,5 +221,8 @@ inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>
     }
     return out;
 }
-
+inline std::vector<candidate> scan(std::string_view pipe,const std::atomic<bool>& stop,
+                                   scan_options opt={},scan_stats* report=nullptr){
+    return scan_ranges(list(pipe),[&](const region& r,uint64_t at,size_t n){return read(pipe,r,at,n);},stop,opt,report);
+}
 }
