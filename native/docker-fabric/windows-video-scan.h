@@ -142,7 +142,11 @@ inline std::vector<candidate> scan_ranges(std::vector<region> regions,Reader&& r
                                    scan_options opt={},scan_stats* report=nullptr){
     if(!opt.max_probes||opt.max_probes>256)throw std::invalid_argument("probe count must be 1..256");
     scan_stats stats;stats.regions=regions.size();
-    for(const auto& r:regions)stats.logical_bytes+=r.length;
+    for(const auto& r:regions){
+        if(!r.length||r.hot>r.length||r.hot_length>r.length-r.hot||r.length>UINT64_MAX-stats.logical_bytes)
+            throw std::invalid_argument("invalid scanner region geometry");
+        stats.logical_bytes+=r.length;
+    }
     std::sort(regions.begin(),regions.end(),[&](const auto&a,const auto&b){return opt.sequential?a.name<b.name:(a.commits==b.commits?a.name<b.name:a.commits>b.commits);});
     const std::array<std::pair<unsigned,unsigned>,14> dims={{{1920,1080},{1280,720},{2560,1440},{3840,2160},{1024,768},{800,600},{640,480},{720,480},{720,576},{854,480},{960,540},{1366,768},{512,512},{256,256}}};
     std::vector<candidate> found;unsigned budget=opt.max_probes;
@@ -164,7 +168,9 @@ inline std::vector<candidate> scan_ranges(std::vector<region> regions,Reader&& r
             if(at>=r.length||!visited.insert(at).second)continue;
             --budget;++stats.probes_attempted;
             try{
-                auto s=reader(r,at,static_cast<size_t>(std::min<uint64_t>(probe,r.length-at)));
+                const auto wanted=static_cast<size_t>(std::min<uint64_t>(probe,r.length-at));
+                auto s=reader(r,at,wanted);
+                if(s.data.size()!=wanted)throw std::runtime_error("short or excess scan read");
                 ++stats.probes_read;stats.bytes_read+=s.data.size();
                 auto sampled=r;sampled.gen=s.gen;
                 const auto first_candidate=found.size();
@@ -198,7 +204,9 @@ inline std::vector<candidate> scan_ranges(std::vector<region> regions,Reader&& r
     for(const auto& o:observations){
         if(stop)break;
         try{
-            auto now=reader(o.r,o.at,o.first.data.size());stats.bytes_read+=now.data.size();
+            auto now=reader(o.r,o.at,o.first.data.size());
+            if(now.data.size()!=o.first.data.size())throw std::runtime_error("short or excess resample");
+            stats.bytes_read+=now.data.size();
             if(now.data!=o.first.data){
                 ++stats.changed_probes;
                 size_t changed=0;

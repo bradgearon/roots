@@ -605,3 +605,39 @@ API; it is not proof of direct peer DMA.
 inventory. --? and -? are accepted help aliases. The Windows self-test
 also checks process filtering and sorting; no external process memory
 is read by these diagnostics.
+
+
+### Owned native CUDA address/readback qualification
+
+The video scanner now accepts a bounded region catalog and a reader
+callback. Existing Fabric endpoints use the same scan logic through
+the named-pipe backend. For real native GPU virtual addresses and
+driver readback testing, enable the existing CUDA driver build option:
+
+    cmake -S native/memory-fabric -B build/memory-fabric -DROOTS_MEMORY_FABRIC_CUDA_DRIVER=ON
+    cmake --build build/memory-fabric --config Release --target hardware
+    .\build\memory-fabric\Release\hardware.exe memory --scan-video --cuda-test
+
+The test owns a 512x512 BGRA allocation and initializes every byte
+before readback. It obtains and validates the CUDA allocation extent
+using cuMemGetAddressRange. Each bounded read checks the logical range
+and driver-reported allocation identity, then uses cuMemcpyDtoH into
+reusable pinned host staging. The allocation and context remain alive
+through the scan. The reported GPU VA is local to this process and
+valid only while the allocation is live. No input accepts a raw
+address or another process ID.
+
+The default pass scans 64 KiB chunks, reports inferred video layouts
+and the actual owned CUDA candidate address, verifies the complete
+frame against its known source, checks out-of-range rejection and
+reports measured synchronous transfer-call elapsed time. That metric
+does not establish physical copy-engine or peer-DMA bandwidth.
+Use --cuda-device N to select a CUDA ordinal (not a DXGI gpuN index).
+The hardware CTest skips if CUDA is unavailable:
+
+    ctest --test-dir build/memory-fabric -C Release -R hardware-owned-cuda-video-scan -V
+
+This is a synthetic qualification fixture, not a scanner of existing
+third-party VRAM. The generic scanner can accept another authorized
+resource backend in the future. Neither the fixture nor named-pipe
+backend assumes permission to read an unregistered native address.

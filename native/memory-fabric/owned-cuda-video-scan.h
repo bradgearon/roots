@@ -14,6 +14,7 @@ class owned_cuda_range {
     CUdeviceptr base_=0;
     uint64_t reads_=0,copied_=0;
     double copy_ms_=0;
+    bool initialized_=false;
 public:
     explicit owned_cuda_range(int device,bytes length)
         :context_(std::make_shared<native_cuda_context>(device)),buffer_(context_,length),
@@ -32,9 +33,11 @@ public:
     double copy_ms()const noexcept{return copy_ms_;}
     void initialize(const std::vector<unsigned char>& data){
         if(data.size()!=length_)throw std::invalid_argument("fixture initialization size");
-        buffer_.write(0,data.data(),data.size());
+        initialized_=false;
+        buffer_.write(0,data.data(),data.size());initialized_=true;
     }
     video::sample read(bytes offset,size_t n){
+        if(!initialized_)throw std::runtime_error("owned range not initialized");
         if(!n||n>video::cap)throw std::invalid_argument("readback cap");
         check_range(length_,offset,n);
         native_cuda_context::scope scope(*context_);
@@ -53,6 +56,11 @@ public:
     }
 };
 inline int fixture(int ordinal,video::scan_options options){
+    int count=0;
+    if(cuInit(0)!=CUDA_SUCCESS||cuDeviceGetCount(&count)!=CUDA_SUCCESS||!count){
+        std::cout<<"owned_cuda_fixture=unavailable\n";return 77;
+    }
+    if(ordinal<0||ordinal>=count)throw std::invalid_argument("CUDA device ordinal unavailable");
     constexpr size_t width=512,height=512,n=width*height*4;
     owned_cuda_range owned(ordinal,n);
     // Known image, not arbitrary process memory. Smooth color variation
@@ -92,6 +100,6 @@ inline int fixture(int ordinal,video::scan_options options){
              <<" readback_ms="<<owned.copy_ms()<<" readback_GBps="<<(owned.copy_ms()?owned.copied()/owned.copy_ms()/1e6:0)
              <<" frame_parity=yes bounds_rejected=yes bgra_candidate="<<(found?"yes":"no")
              <<" physical_dma_verified=no external_allocations_read=no\n";
-    return stats.read_failures?1:0;
+    return stats.read_failures||!found?1:0;
 }
 }
