@@ -220,10 +220,20 @@ def compare_one(a,kind,exe,work):
                 "frame_projections":max((fields(line).get("rax_projections",0) for line in frames),default=0),
                 "frame_prepared_reuses":max((fields(line).get("rax_prepared_reuses",0) for line in frames),default=0)}
     if kind.startswith("roots-shared-rax-"):
-        if a.rax_worker in ("all","predictor") and not rax_execution["code_pred"]["frame_projections"]:
-            raise RuntimeError("RAX not verified inside the actual predictor frame graph")
-        if a.rax_worker in ("all","talker") and not rax_execution["talker"]["max_projections"]:
-            raise RuntimeError("RAX not verified inside the talker graphs")
+        if kind.endswith("-mixed"):
+            # A shape may occur in only one worker. Do not demand packed
+            # execution in the other worker when no rule selected it.
+            selected={name:any(not line.endswith("policy=off") for line in info["shapes"])
+                      for name,info in rax_execution.items()}
+            if not any(selected.values()): raise RuntimeError("mixed RAX rules matched no compiled shapes")
+            for name,active in selected.items():
+                if active and not rax_execution[name]["max_projections"]:
+                    raise RuntimeError(f"mixed RAX selected but not executed in {name}")
+        else:
+            if a.rax_worker in ("all","predictor") and not rax_execution["code_pred"]["frame_projections"]:
+                raise RuntimeError("RAX not verified inside the actual predictor frame graph")
+            if a.rax_worker in ("all","talker") and not rax_execution["talker"]["max_projections"]:
+                raise RuntimeError("RAX not verified inside the talker graphs")
         print(json.dumps({"backend":kind,"rax_execution_verified":True,"rax_execution":rax_execution}),flush=True)
     warp_counts=[]
     if native:
