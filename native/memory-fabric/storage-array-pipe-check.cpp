@@ -39,7 +39,7 @@ int main(int argc,char** argv){
             auto producer=std::async(std::launch::async,[&]{pipe.run([](size_t id,const ap::range&){return id?0:1;});});
             bool released=false;
             try{
-                require(pipe.wait({1})&&!pipe.ready({0}),"dynamic layer priority");
+                require(pipe.wait_for({1},std::chrono::seconds(30))&&!pipe.ready({0}),"dynamic layer priority");
                 f.download(fabric::offset(destination,half),actual.data()+host_size(half),host_size(half));
                 require(std::equal(expected.begin()+host_size(half),expected.end(),actual.begin()+host_size(half)),"early range parity");
                 later.set_value();released=true;producer.get();
