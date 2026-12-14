@@ -5,9 +5,11 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
 inline constexpr int32_t ROOTS_RCT_OMITTED=1<<28;
 struct roots_rct_weight_spec {uint64_t rows,cols,bytes;int type;unsigned ops;};
 struct roots_rct_load_range {uint64_t offset,bytes;};
+struct roots_rct_deferred_tensor {ggml_tensor* tensor;uint64_t offset,bytes;};
 struct roots_rct_omit_state {
     std::map<std::string,roots_rct_weight_spec> weights;
     uint64_t omitted_bytes=0,reserved_bytes=0,skipped_bytes=0,allocations=0,skipped=0;
@@ -18,6 +20,10 @@ struct roots_rct_omit_state {
     void (*prepare_ranges)(void*,const roots_rct_load_range*,size_t)=nullptr;
     void (*upload_direct)(void*,ggml_backend_t,ggml_tensor*,uint64_t,size_t)=nullptr;
     uint64_t direct_upload_bytes=0;
+    // Opt-in: model allocation publishes immutable tensor destinations,
+    // while an external worker owns all verified payload reads and uploads.
+    bool defer_weights=false;
+    std::vector<roots_rct_deferred_tensor> deferred;
     unsigned upload_depth=8;
     uint64_t upload_bytes=8ull*1024*1024;
 };
