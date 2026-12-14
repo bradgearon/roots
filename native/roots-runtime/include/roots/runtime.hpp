@@ -3,6 +3,7 @@
 #include "roots/planner.hpp"
 #include "roots/mixed.hpp"
 #include "roots/language.hpp"
+#include "roots/methods.hpp"
 #include "roots/tiering.hpp"
 #include "roots/compression.hpp"
 namespace roots::runtime {
@@ -13,7 +14,16 @@ class Runtime {
     Compression compression_;
     Planner planner_;
 public:
-    language::Result compile_intent(std::string_view text,const language::Catalog& catalog) const {return language::compile(text,catalog);}
+    language::Result compile_intent(std::string_view text,const language::Catalog& catalog) const {return language::compile(language::lower_methods(text),catalog);}
+    language::PreparedIntent prepare_intent(std::string_view text,language::Catalog catalog,language::Limits limits={}) const {
+        return language::prepare(text,std::move(catalog),limits);
+    }
+    language::Invocation execute_intent(roots::memory::fabric& owner,const language::PreparedIntent& method,
+            const std::vector<mixed::Binding>& bindings,mixed::TensorProvider* provider,
+            const std::vector<mixed::PeerSource>& peers={},
+            const std::vector<std::shared_ptr<roots::memory::rootsmap_reader>>& readers={}) const {
+        return language::execute(owner,method,bindings,provider,peers,readers);
+    }
     mixed::Plan compile_mixed(const mixed::Program& program) const {return mixed::compile(program);}
     mixed::Stats execute_mixed(roots::memory::fabric& owner,const mixed::Program& program,
             const std::vector<mixed::Binding>& bindings,

@@ -11,7 +11,8 @@ static void help() {
     std::cout<<"roots runtime info\n"
              <<"roots runtime assembly [--aot-dir DIRECTORY]\n"
              <<"roots runtime mixed [--aot-dir DIRECTORY]\n"
-             <<"roots runtime intent-demo [--file FILE]\n"
+             <<"roots runtime intent-demo [--file FILE] [--plan] [--aot-dir DIR]\n"
+             <<"roots runtime intent-catalog\n"
              <<"roots runtime rcp-probe FILE [--capacity | --bandwidth-mb-s N --decode-us N]\n"
              <<"roots runtime rct-probe FILE [--allow-error N]\n"
              <<"Probe files: little-endian u32 or f32; bounded, read-only, no model conversion.\n";
@@ -101,17 +102,23 @@ static int run(const std::vector<std::string>& args) {
                  <<" backend=ram_reference aot_inventory="<<(args.size()==3?"yes":"no")<<"\n";
         return 0;
     }
+    if(action=="intent-catalog"&&args.size()==1)return rt::demo::intent({},true);
     if(action=="intent-demo"){
-        if(args.size()==1)return rt::demo::intent(rt::demo::default_intent);
-        if(args.size()!=3||args[1]!="--file")throw std::invalid_argument("intent-demo arguments");
-        auto path=std::filesystem::u8path(args[2]);
+        std::filesystem::path path,aot;bool plan=false;
+        for(size_t i=1;i<args.size();++i){
+            if(args[i]=="--file"&&path.empty()&&i+1<args.size())path=std::filesystem::u8path(args[++i]);
+            else if(args[i]=="--aot-dir"&&aot.empty()&&i+1<args.size())aot=std::filesystem::u8path(args[++i]);
+            else if(args[i]=="--plan"&&!plan)plan=true;
+            else throw std::invalid_argument("intent-demo arguments");
+        }
+        if(path.empty())return rt::demo::intent(rt::demo::default_intent,false,aot,plan);
         if(std::filesystem::file_size(path)>65536)throw std::length_error("intent file limit");
         std::ifstream in(path,std::ios::binary);
         if(!in)throw std::runtime_error("intent file open");
         std::string text;char c;
         while(in.get(c)){if(text.size()==65536)throw std::length_error("intent file limit");text.push_back(c);}
         if(!in.eof())throw std::runtime_error("intent file read");
-        return rt::demo::intent(text);
+        return rt::demo::intent(text,false,aot,plan);
     }
     if(action=="rcp-probe"&&args.size()>=2) {
         rt::CompressionPolicy p;

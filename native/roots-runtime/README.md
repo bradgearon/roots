@@ -187,3 +187,42 @@ existing memory RPC service in-process; it has no external network or model
 dependencies. A scalar port is an explicit 4-byte interface; its actual
 dtype and semantics remain part of the trusted contract. The language
 cannot create new stage templates, arbitrary commands, or files.
+
+## Intent methods and automatic stage binding
+
+    method chain src dst
+    invoke modelA.group1 src hidden
+    invoke modelB.group2 hidden dst
+    end
+    call chain input output
+    publish output
+
+prepare_intent expands bounded, nonrecursive methods, selects a qualified
+weight group replica on the output endpoint for each invoke, and lowers to
+mixed assembly. Activation movement is explicit. publish selects final
+output observations; it does not export them to a peer or make them public.
+The prepared program is immutable, with aggregate tensor-work, transfer-byte
+and node budgets; execute_intent verifies the actual binding endpoint,
+extent and access flags against the catalog before execution. Host remains
+responsible for actual content identity and initialized state. describe
+exposes a line-oriented catalog for an LLM without native pointers or leases.
+Methods expand to existing assembly, not independent native code bodies.
+
+Weight groups can also be supplied as trusted Storage catalog entries
+(RootsMap reader index and logical offset). ensure/invoke compare
+qualified local resident, peer and RootsMap costs, including preallocated
+RAM ingress + Fabric transfer. load explicitly selects a storage source.
+The same RAM ingress flag applies to both storage and remote reads; it
+does not authorize either source. execute_intent receives owner readers
+and authenticated peer sessions separately. Route search is bounded.
+
+CLI demo now uses the reusable chain method by default.
+`roots runtime intent-catalog` prints its authorized synthetic catalog;
+`roots runtime intent-demo --plan` compiles without allocating weights or
+opening a peer session. `--file FILE` accepts a method source, and
+`--aot-dir DIR` emits the existing tensor PTX inventory (not native
+binaries). The intent contract executes the same method against a real
+RootsMap fixture at a nonzero offset as well as in-process authenticated RPC.
+The existing private REP/2 DesktopMemoryRpcChannel supports ordered window
+exchange; binding a live negotiated channel to PeerSource is still host
+integration work, not a new public wire operation.
