@@ -50,16 +50,17 @@ def run(args,log,timeout=1800,env=None):
 def fields(text,prefix):
     return [opt.fields(line) for line in text.splitlines() if line.startswith(prefix)]
 
-def candidates(directory,base,size,limit):
+def candidates(directory,base,size,limit,first_gpu_layer=0):
     # First version uses the existing activation-calibrated RWM1 encoder,
     # only ordinary 2-D FFN projections; experts and unsupported types stay stock.
     rows=[]
     for name,(dims,typ,offset) in directory.items():
-        if not re.fullmatch(r"blk\.\d+\.ffn_(?:gate|up|down|gate_up)\.weight",name):continue
-        if len(dims)!=2 or typ not in (0,1,8,30):continue
+        match=re.fullmatch(r"blk\.(\d+)\.ffn_(?:gate|up|down|gate_up)\.weight",name)
+        if not match or int(match[1])<first_gpu_layer:continue
+        if len(dims)!=2 or typ not in (0,1,8,14,30):continue
         c,r=dims
-        if not (256<=c<=65536 and c%256==0 and 1<=r<=1048576 and 4096<=r*c<=128_000_000):continue
-        n=r*(c//32*34 if typ==8 else c*(4 if typ==0 else 2))
+        if not (256<=c<=65536 and c%256==0 and 1<=r<=1048576 and 4096<=r*c<=256_000_000):continue
+        n=r*(c//32*34 if typ==8 else c//256*210 if typ==14 else c*(4 if typ==0 else 2))
         require(base+offset+n<=size,"candidate exceeds GGUF extent")
         rows.append((r,c,typ,base+offset,n,0,name))
     rows.sort(key=lambda v:(-v[4],v[-1]))
@@ -148,11 +149,15 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens):
 
 def encode_rct(a,entry,source,info,engine,probe):
     size,base,directory,meta=info
-    require(size<=16*1024**3,"RCT package exceeds current runtime limit (16 GiB)")
-    require(size+1536*MIB<=gpu_free(),"RCT calibration requires full CUDA0 residency plus headroom")
+    require(size<=64*1024**3,"RCT package exceeds current runtime limit (64 GiB)")
+    layer_ids=sorted({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
+    require(layer_ids and layer_ids==list(range(len(layer_ids))),"unsupported model layer directory")
+    first_gpu=max(0,len(layer_ids)-(a.rct_layers-1))
+    require(a.rct_layers>=2,"RCT requires at least one GPU repeating layer")
+    print(f"rct_tier_plan=yes gpu_layers={a.rct_layers} first_gpu_layer={first_gpu} ordinary_overflow=system_ram execution=cpu_gpu_split dynamic_dma_paging=no",flush=True)
     require(meta.get("split.count",1)==1 and not any(v for k,v in meta.items() if k.endswith(".expert_count")),"RCT first version excludes split and MoE models")
-    rows=candidates(directory,base,size,a.matrices)
-    require(rows,"no eligible Q8_0/F16/F32/BF16 FFN matrices; retain ordinary GGUF")
+    rows=candidates(directory,base,size,a.matrices,first_gpu)
+    require(rows,"no eligible Q6_K/Q8_0/F16/F32/BF16 FFN matrices in GPU suffix; retain ordinary GGUF")
     package=entry/"package";package.mkdir();weights=package/"weights";weights.mkdir()
     work=entry/"calibration";work.mkdir()
     cand=work/"candidates.txt";write_selection(cand,rows)
@@ -262,6 +267,13 @@ def main_prepare(a):
     probe=(a.probe or engine.with_name("rct-whole-probe.exe")).resolve(strict=True) if fmt=="rct" else None
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
+    if fmt=="rct":
+        # Reserve additional room for native compressed workspaces and KV.
+        available=max(0,gpu["free"]-2560*MIB)
+        layer_count=len({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
+        require(layer_count>0 and available>0,"insufficient CUDA memory or unsupported layer directory")
+        a.rct_layers=a.layers or (256 if size<=available else max(2,min(layer_count,int(layer_count*available/size))))
+        os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
     source_id=opt.identity(source,True)
     requested=preferred_map(source,a.map)
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
@@ -274,7 +286,7 @@ def main_prepare(a):
         prompt=a.prompt,matrices=a.matrices,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
-        layers=a.layers)
+        layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
     # JSON round trip normalizes tuples for stable comparison.
     config=json.loads(json.dumps(config))
     key=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()[:32]
@@ -343,7 +355,7 @@ def main_prepare(a):
             best=select_route(rows,a.goal)
             result=dict(config=config,route=best["label"],package=best["package"],args=best["args"],
                 package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
-                placement=dict(device="CUDA0",requested_gpu_layers=256),arithmetic="RCT hybrid",
+                placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),arithmetic="RCT hybrid",
                 compression="RWM1 approximate selected projections; raw remaining quantized weights",
                 layer_order="dependency-gated CUDA graph" if best["label"]=="streaming" else "native runtime",quality=quality)
         require(opt.identity(source,True)==source_id,"source changed during qualification")
@@ -371,6 +383,7 @@ def validate(p,verify_source=False):
         require(c["format"]=="rct" and sha(Path(p["package"])/"package.rct")==p["package_sha256"],"RCT plan manifest changed")
         # Native loader validates actual file/archive/packed-map contents.
         require(gpu_free()>1536*MIB,"CUDA residency headroom unavailable")
+        os.environ["ROOTS_RCT_GPU_LAYERS"]=str(c.get("rct_layers") or 256)
 
 def replay(a):
     p=json.loads(a.plan.read_text(encoding="utf-8"));validate(p,a.verify_source);c=p["config"]
@@ -430,7 +443,7 @@ def main():
     q.add_argument("--format",choices=("auto","gguf","rct"))
     q.add_argument("--goal",choices=("startup","decode","total"),default="total")
     q.add_argument("--context",type=int,default=1024);q.add_argument("--tokens",type=int,default=32)
-    q.add_argument("--prompt",default=PROMPT);q.add_argument("--layers",type=int)
+    q.add_argument("--prompt",default=PROMPT);q.add_argument("--layers",type=int,help="GPU layers including output; default automatic")
     q.add_argument("--matrices",type=int,default=20);q.add_argument("--workers",type=int,default=2)
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
@@ -458,7 +471,7 @@ def main():
     require(512<=a.context<=8192 and 16<=a.tokens<=1024 and 1<=a.matrices<=217 and 1<=a.workers<=6
         and (a.layers is None or 1<=a.layers<=256) and .72<=a.min_agreement<=1 and 0<=a.max_kl<=.40
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
-    require(a.format!="rct" or a.layers in (None,256),"RCT requires full CUDA residency")
+    require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
     return main_prepare(a)
 
 if __name__=="__main__":
