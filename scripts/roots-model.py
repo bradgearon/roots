@@ -251,13 +251,17 @@ def encode_rct(a,entry,source,info,engine,probe):
     selected=read_selected(work/"selected.txt",rows)
     selection=package/"selection.txt";write_selection(selection,selected)
     stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
-    encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_MATRIX_MODE="fused-direct")
+    encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct")
     for row in selected:
         progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
     def encode(row):
         i=row[0];image=weights/f"{i}.rwm"
         progress("matrix_state",i,"encoding")
         report=run([probe,"encode",package/"base.gguf",selection,i,work,image],entry/f"encode-{i}.log",timeout=7200,env=encoder_env)
+        if a.encoder=="cuda":
+            assignments=fields(report,"rct_gpu_assign=yes")
+            fallbacks=fields(report,"rct_gpu_assign_fallback=yes")
+            progress("detail",f"matrix-{i}",f"CUDA assignment tiles={len(assignments)} CPU fallback tiles={len(fallbacks)}")
         if a.tile_verify=="gpu":
             audits=fields(report,"rct_gpu_tile_audit=yes")
             encoded=fields(report,"rct_whole_matrix_encoded=yes")
@@ -296,6 +300,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"qualified RCT subset does not save resident weight bytes")
     quality["selected_matrices"]=len(selected)
     quality["encoder"]=a.encoder
+    quality["cpu_share"]=a.cpu_share
     quality["tile_verify"]=a.tile_verify
     quality["teacher_tokens"]=96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
@@ -405,7 +410,7 @@ def main_prepare(a):
         engine=opt.identity(engine,True),probe=opt.identity(probe,True) if probe else None,
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
-        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,quality=[a.min_agreement,a.max_kl,a.max_nll],
+        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None)
@@ -641,6 +646,7 @@ def main():
     q.add_argument("--encoder",choices=("cpu","cuda"),default="cpu",help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
     q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
     q.add_argument("--rax",choices=("off","q6"),default="off")
+    q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
@@ -667,6 +673,7 @@ def main():
     require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
     a.model=a.model or a.model_pos
     a.tile_verify=a.tile_verify or ("gpu" if a.encoder=="cuda" else "full")
+    require(0<=a.cpu_share<=50,"CPU share must be 0..50")
     if a.action=="compile":
         require(a.format in (None,"rct"),"compile requires RCT format")
         a.format="rct"
