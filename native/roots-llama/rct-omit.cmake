@@ -295,7 +295,31 @@ string(REPLACE "${old}" "${new}" source "${source}")
 # tensor names: the tied embedding has multiple destination consumers.
 set(old [=[    // load tensor data
     for (auto & [ctx, bufs] : ctx_bufs) {]=])
-set(new [=[    if (auto * state = roots_rct_omit_current(); state && state->prepare_ranges) {
+set(new [=[    if (auto * state = roots_rct_omit_current(); state && state->defer_weights) {
+        // The model owns all allocations, but no weight payload is read
+        // until the external authenticated producer starts. No lazy views,
+        // derived/merged experts or post-load Hadamard transformations.
+        if (!state->verified_base || !state->prepare_ranges || !state->upload_direct ||
+            ml.files.size() != 1 || ml.use_mmap || ml.no_alloc || use_mlock ||
+            !hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty())
+            throw std::runtime_error("CUDA streaming model allocation unsupported");
+        for (auto & entry : ctx_bufs) {
+            for (auto * t = ggml_get_first_tensor(entry.first); t; t = ggml_get_next_tensor(entry.first,t)) {
+                auto * w = ml.get_weight(ggml_get_name(t));
+                if (!w || w->idx != 0 || t->view_src || !t->buffer || !t->data || ml.lazy.has(t))
+                    throw std::runtime_error("CUDA streaming requires explicit eager tensor destinations");
+                if (roots_rct_omitted(t)) {
+                    ++state->skipped;
+                    state->skipped_bytes += ggml_nbytes(t);
+                } else {
+                    state->deferred.push_back({t,uint64_t(w->offs),uint64_t(ggml_nbytes(t))});
+                }
+            }
+        }
+        if (state->deferred.empty()) throw std::runtime_error("CUDA streaming no ordinary tensors");
+        return true;
+    }
+    if (auto * state = roots_rct_omit_current(); state && state->prepare_ranges) {
         std::vector<roots_rct_load_range> ranges;
         for (auto & entry : ctx_bufs) {
             std::vector<ggml_tensor*> tensors;
