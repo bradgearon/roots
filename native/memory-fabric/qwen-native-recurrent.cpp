@@ -68,6 +68,8 @@ int main(int argc,char** argv){
         const auto enabled=[](const char* key){auto v=std::getenv(key);return v&&std::string(v)=="1";};
         const bool fuse_gate=enabled("ROOTS_AUDIO_FUSE_SWIGLU");
         const bool frame_graph=enabled("ROOTS_AUDIO_FRAME_GRAPH")&&heads==15&&vocab==2048;
+        const bool combined_talker=enabled("ROOTS_AUDIO_COMBINED_TALKER")&&heads==1;
+        const bool profile_frames=enabled("ROOTS_AUDIO_PROFILE_FRAMES");
         struct projection_source{t::dtype type;uint64_t rows,offset,length;};
         auto read_projection=[&](uint16_t input,uint64_t n){
             auto k=t::reg(p,input).shape[1];
@@ -204,6 +206,13 @@ int main(int argc,char** argv){
             std::cerr<<"qwen_frame_graph_plan=yes instructions="<<q.code.size()<<" registers="<<q.registers.size()<<"\n";
             programs.push_back(std::move(q));
         }
+        const size_t combined_index=programs.size();
+        if(combined_talker){
+            // Same weights, KV and scratch allocations; one graph instead of
+            // two synchronous trunk/head replays. Keep trunk-only prefill.
+            programs.push_back(phase(0,trunk_end+1));
+            (void)t::validate(programs.back());
+        }
         auto ctx=std::make_shared<native_cuda_context>();fabric mem;
         uint64_t total=0;for(auto& o:objects)total+=o.bytes;
         mem.add_device("gpu",std::make_shared<native_cuda_provider>(ctx,false),total+objects.size()*65536ull+64ull*1024*1024);
@@ -250,17 +259,37 @@ int main(int argc,char** argv){
                 std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
+            return stats.kernel_ms;
         };
         auto step=[&](const std::vector<float>& value,uint32_t head,bool project=true){
             require(position<capacity&&(!project||head<heads),"session context or head limit");
             float pf=float(position++);mem.upload(ptr(input),value.data(),d*4);mem.upload(ptr(pos),&pf,4);
-            launch(0);if(project)launch(head+1);
+            if(project&&combined_talker)launch(combined_index);
+            else {launch(0);if(project)launch(head+1);}
         };
         // Warm every head graph twice, with actual model weights and dynamic KV.
         const auto warm_start=std::chrono::steady_clock::now();
         std::vector<float> zero(d,0.01f);
         for(unsigned pass=0;pass<2;++pass){
-            position=0;for(uint32_t h=0;h<heads;++h)step(zero,h);
+            position=0;for(uint32_t h=0;h<heads;++h){
+                if(combined_talker){
+                    float pf=float(position++);mem.upload(ptr(input),zero.data(),d*4);mem.upload(ptr(pos),&pf,4);
+                    launch(0);launch(h+1);
+                }else step(zero,h);
+            }
+        }
+        if(combined_talker){
+            // Compare independent old and combined executions at position 0.
+            // No live request state exists here. Repeat the exact same input.
+            position=0;step(zero,0);
+            require(graphs[combined_index].ready(),"combined talker graph warmup failed");
+            std::vector<float> combined_hidden(d),combined_scores(vocab),reference_hidden(d),reference_scores(vocab);
+            mem.download(ptr(hidden),combined_hidden.data(),d*4);mem.download(ptr(logits[0]),combined_scores.data(),vocab*4);
+            float pf=0;mem.upload(ptr(input),zero.data(),d*4);mem.upload(ptr(pos),&pf,4);
+            launch(0);launch(1);
+            mem.download(ptr(hidden),reference_hidden.data(),d*4);mem.download(ptr(logits[0]),reference_scores.data(),vocab*4);
+            require(combined_hidden==reference_hidden&&combined_scores==reference_scores,"combined talker exact numerical parity");
+            std::cerr<<"qwen_combined_talker_ready=yes graph_launches=1 parity=exact\n";
         }
         // Only trunk and individual head graphs can be warmed here.
         // The optional frame graph consumes predictor tables supplied by T
@@ -324,13 +353,22 @@ int main(int argc,char** argv){
                     float first_code=float(first);
                     mem.upload(ptr(input),value.data(),d*4);mem.upload(ptr(frame_codes),&first_code,4);
                     mem.upload(ptr(frame_params),params.data(),sizeof(params));
-                    launch(programs.size()-1);
+                    const auto uploaded=std::chrono::steady_clock::now();
+                    const auto kernel_ms=launch(programs.size()-1);
+                    const auto executed=std::chrono::steady_clock::now();
                     require(graphs.back().ready(),"predictor frame graph warmup failed");
                     std::array<float,16> codes{};mem.download(ptr(frame_codes),codes.data(),sizeof(codes));
                     std::array<uint32_t,15> result{};
                     for(size_t g=0;g<heads;++g){float v=codes[g+1];require(std::isfinite(v)&&v>=0&&v<vocab&&std::floor(v)==v,"frame graph invalid token");result[g]=uint32_t(v);}
                     position=heads+1;prefix=0;
                     ++frame_graph_calls;
+                    if(profile_frames){
+                        const auto end=std::chrono::steady_clock::now();
+                        auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+                        std::cerr<<"qwen_predictor_profile=yes call="<<frame_graph_calls<<" upload_ms="<<ms(start,uploaded)
+                                 <<" graph_wait_ms="<<ms(uploaded,executed)<<" gpu_ms="<<kernel_ms
+                                 <<" readback_ms="<<ms(executed,end)<<" total_ms="<<ms(start,end)<<"\n";
+                    }
                     if(frame_graph_calls<=3||frame_graph_calls%64==0)std::cerr<<"qwen_frame_graph_complete=yes codes=15 graph_launches=1 call="<<frame_graph_calls<<" ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
                     std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(result.data()),sizeof(result)).flush();continue;
                 }

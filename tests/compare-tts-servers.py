@@ -96,7 +96,9 @@ def compare_one(a,kind,exe,work):
     native=kind.startswith("roots")
     cache=a.native_cache or work/"native-cache"
     env=dict(os.environ,ROOTS_AUDIO_GROUP_Q8="1",ROOTS_AUDIO_FUSE_SWIGLU="1",ROOTS_AUDIO_FRAME_GRAPH="1",
-             ROOTS_AUDIO_WARP_REDUCTION="1" if kind=="roots-warp" else "0")
+             ROOTS_AUDIO_WARP_REDUCTION="1" if kind=="roots-warp" else "0",
+             ROOTS_AUDIO_COMBINED_TALKER="1" if kind=="roots-shared-combined" else "0",
+             ROOTS_AUDIO_PROFILE_FRAMES="1" if a.profile_predictor else "0")
     talker=a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf"
     codec=a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf"
     if native:
@@ -110,7 +112,7 @@ def compare_one(a,kind,exe,work):
              "--stream-first-frames",str(a.stream_first_frames),"--stream-chunk-frames",str(a.stream_chunk_frames)]
         if a.shared_pcm: cmd.insert(cmd.index("--"),"--roots-shared-pcm")
         if kind=="roots-overlap": cmd+=["--stream-overlap"]
-        if kind=="roots-shared": cmd+=["--shared-stream"]
+        if kind.startswith("roots-shared"): cmd+=["--shared-stream"]
         for stripe in a.stripe_dir: cmd+=["--stripe-dir",str(stripe)]
     else:
         cmd=[str(exe),"--model",str(talker),"--codec",str(codec),"--alias","compare-tts",
@@ -157,7 +159,7 @@ def compare_one(a,kind,exe,work):
             if proc.poll() is None: proc.terminate()
             try: proc.wait(timeout=15)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
-    if kind=='roots': a.reference_pcm.update(first_pcm)
+    if kind=='roots' or (a.compare_combined and kind=='roots-shared'): a.reference_pcm.update(first_pcm)
     format_parity=pcm_difference(first_pcm['pcm'],first_pcm['wav'])
     # Print numeric-only per-stage timing records, never raw text or audio.
     stage_rows=[]
@@ -185,6 +187,18 @@ def compare_one(a,kind,exe,work):
                 stage_rows.append(record);print(json.dumps(record),flush=True)
     pred=cache/"code_pred.log"
     graph_active=bool(native and pred.exists() and "qwen_frame_graph_complete=yes" in pred.read_text(errors="replace"))
+    predictor_profile=[]
+    if native and a.profile_predictor and pred.exists():
+        for line in pred.read_text(errors="replace").splitlines():
+            if line.startswith("qwen_predictor_profile=yes"):
+                predictor_profile.append({k:float(v) for k,v in re.findall(r"(\w+_ms)=([0-9.eE+-]+)",line)})
+        # First two C calls are the native predictor startup oracle.
+        predictor_profile=predictor_profile[2:]
+        if predictor_profile:
+            print(json.dumps({"backend":kind,"predictor_frames":len(predictor_profile),
+                              "predictor_frame_mean_ms":{k:statistics.mean(x[k] for x in predictor_profile) for k in predictor_profile[0]}}),flush=True)
+    combined_verified=bool(native and (cache/"talker.log").exists() and "qwen_combined_talker_ready=yes" in (cache/"talker.log").read_text(errors="replace"))
+    if kind=="roots-shared-combined" and not combined_verified: raise RuntimeError("combined talker graph not verified")
     warp_counts=[]
     if native:
         for name in ("talker.log","code_pred.log"):
@@ -193,7 +207,7 @@ def compare_one(a,kind,exe,work):
                 warp_counts.extend(int(x) for x in re.findall(r"grouped_warp_reductions=(\d+)",log.read_text(errors="replace")))
     warp_verified=bool(warp_counts and max(warp_counts)>0)
     shared_verified=False
-    if kind=="roots-shared":
+    if kind.startswith("roots-shared"):
         shared_log=cache/"codec-dac-shared.log"
         shared_text=shared_log.read_text(errors="replace")
         shared_verified="qwen_shared_dac_storage=yes" in shared_text and "latent_alias=yes" in shared_text
@@ -216,6 +230,8 @@ def compare_one(a,kind,exe,work):
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
             "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"shared_pcm_transport_verified":pcm_transport_verified if native else None,"formats":summaries,
             "stages":stage_rows,"format_parity":format_parity,"reference_parity":parity,
+            "combined_talker_verified":combined_verified if native else None,
+            "predictor_frame_mean_ms":({k:statistics.mean(x[k] for x in predictor_profile) for k in predictor_profile[0]} if predictor_profile else None),
             "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
 
 def main():
@@ -233,6 +249,8 @@ def main():
     p.add_argument("--compare-shared",action="store_true",help="compare the combined codec/DAC shared-storage route")
     p.add_argument("--only-shared",action="store_true",help="run only the shared route; no live baseline comparison")
     p.add_argument("--shared-pcm",action="store_true",help="use RQA2 shared PCM publication with updated standard server")
+    p.add_argument("--compare-combined",action="store_true",help="with --only-shared, A/B test one talker graph instead of separate trunk and head")
+    p.add_argument("--profile-predictor",action="store_true",help="measure native frame upload, graph, GPU and readback timing")
     p.add_argument("--stream-first-frames",type=int,default=1)
     p.add_argument("--stream-chunk-frames",type=int,default=8)
     p.add_argument("--repeat",type=int,default=10)
@@ -240,11 +258,12 @@ def main():
     a=p.parse_args()
     if not 1<=a.repeat<=50: p.error("repeat 1..50")
     if not 1<=a.stream_first_frames<=32 or not 1<=a.stream_chunk_frames<=32: p.error("stream frames 1..32")
+    if a.compare_combined and not a.only_shared: p.error("--compare-combined requires --only-shared")
     if a.only_shared and (a.compare_shared or a.compare_warp or a.compare_overlap): p.error("--only-shared is exclusive with comparison flags")
     a.models=a.models.resolve();a.reference=a.reference.resolve();a.native_build=a.native_build.resolve();a.work=a.work.resolve()
     a.stripe_dir=[x.resolve() for x in a.stripe_dir]
     if a.native_cache: a.native_cache=a.native_cache.resolve()
-    elif a.compare_overlap or a.compare_warp or a.compare_shared: a.native_cache=a.work/"roots"/"native-cache"
+    elif a.compare_overlap or a.compare_warp or a.compare_shared or a.compare_combined: a.native_cache=a.work/"roots"/"native-cache"
     baseline=None if a.only_shared else executable(a.baseline);roots=executable(a.roots_server)
     for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
         if not path.is_file(): raise FileNotFoundError(path)
@@ -254,6 +273,7 @@ def main():
     if a.compare_overlap: cases.append(("roots-overlap",roots))
     if a.compare_warp: cases.append(("roots-warp",roots))
     if a.compare_shared: cases.append(("roots-shared",roots))
+    if a.compare_combined: cases.append(("roots-shared-combined",roots))
     for kind,exe in cases:
         result[kind]=compare_one(a,kind,exe,a.work/kind)
         # Preserve each completed benchmark even if a later route fails.
@@ -267,6 +287,10 @@ def main():
         result["shared_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-shared"]["pcm_hashes"])
         checks=result["roots-shared"]["reference_parity"]
         result["shared_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
+    if a.compare_combined:
+        result["combined_pcm_parity"]=(result["roots-shared"]["pcm_hashes"]==result["roots-shared-combined"]["pcm_hashes"])
+        checks=result["roots-shared-combined"]["reference_parity"]
+        result["combined_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
     print("COMPARISON "+json.dumps(result),flush=True)
     report="shared-only.json" if a.only_shared else "comparison.json"
     (a.work/report).write_text(json.dumps(result,indent=2),encoding="utf-8")
