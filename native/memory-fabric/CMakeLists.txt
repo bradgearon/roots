@@ -328,3 +328,31 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(memory-fabric-tensor-audio-chain-cuda PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
+
+# Native HTTP host: reuse the actual Qwen/ggml server core, not a second
+# HTTP implementation. No dependency on Qwen's inference runtime.
+set(ROOTS_QWEN_SERVER_SOURCE "" CACHE PATH "Pinned qwentts.cpp source checkout for the native OpenAI audio host")
+if(WIN32 AND ROOTS_QWEN_SERVER_SOURCE)
+  enable_language(C)
+  foreach(rel src/tts-server.h src/audio-io.h vendor/cpp-httplib/httplib.cpp vendor/yyjson/yyjson.c)
+    if(NOT EXISTS "${ROOTS_QWEN_SERVER_SOURCE}/${rel}")
+      message(FATAL_ERROR "Incomplete qwentts.cpp server source: ${rel}")
+    endif()
+  endforeach()
+  add_library(roots-qwen-http-vendor STATIC
+    "${ROOTS_QWEN_SERVER_SOURCE}/vendor/cpp-httplib/httplib.cpp"
+    "${ROOTS_QWEN_SERVER_SOURCE}/vendor/yyjson/yyjson.c")
+  target_include_directories(roots-qwen-http-vendor PUBLIC
+    "${ROOTS_QWEN_SERVER_SOURCE}/vendor/cpp-httplib"
+    "${ROOTS_QWEN_SERVER_SOURCE}/vendor/yyjson")
+  target_compile_features(roots-qwen-http-vendor PRIVATE cxx_std_17)
+  target_compile_definitions(roots-qwen-http-vendor PRIVATE NOMINMAX _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(roots-qwen-http-vendor PUBLIC ws2_32 Threads::Threads)
+  add_executable(roots-rct-audio-server rct-audio-server.cpp)
+  target_include_directories(roots-rct-audio-server PRIVATE "${ROOTS_QWEN_SERVER_SOURCE}/src")
+  target_compile_definitions(roots-rct-audio-server PRIVATE QWEN_STATIC NOMINMAX _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(roots-rct-audio-server PRIVATE roots-memory-fabric roots-qwen-http-vendor shell32)
+  if(MSVC)
+    target_compile_options(roots-rct-audio-server PRIVATE /utf-8)
+  endif()
+endif()
