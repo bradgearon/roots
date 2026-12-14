@@ -175,6 +175,30 @@ int main(int argc,char** argv){
             if(command=='R'){position=0;prefix=0;std::cout.put('K').flush();continue;}
             if(command=='M'){require(position>0,"empty session prefix");prefix=position;std::cout.put('K').flush();continue;}
             if(command=='B'){require(prefix>0,"session prefix not initialized");position=prefix;std::cout.put('K').flush();continue;}
+            // One bounded packet for prompt ingestion, one acknowledgment.
+            // Last-row output is optional; arithmetic and graph order are
+            // identical to the individual P/S commands.
+            if(command=='A'||command=='F'){
+                uint32_t count=0;
+                require(bool(std::cin.read(reinterpret_cast<char*>(&count),4))&&count&&count<=capacity-position,"batch prefill count");
+                std::vector<float> batch(size_t(count)*d);
+                require(bool(std::cin.read(reinterpret_cast<char*>(batch.data()),batch.size()*4)),"truncated batch prefill");
+                for(float x:batch)require(std::isfinite(x),"nonfinite batch prefill");
+                for(uint32_t i=0;i<count;++i){
+                    std::copy_n(batch.data()+size_t(i)*d,d,value.data());
+                    step(value,0,command=='F'&&i+1==count);
+                }
+                std::cout.put('K');
+                if(command=='F'){
+                    mem.download(ptr(hidden),h.data(),d*4);
+                    mem.download(ptr(logits[0]),scores.data(),vocab*4);
+                    for(float x:h)require(std::isfinite(x),"nonfinite batch hidden");
+                    for(float x:scores)require(std::isfinite(x),"nonfinite batch logits");
+                    std::cout.write(reinterpret_cast<const char*>(h.data()),d*4);
+                    std::cout.write(reinterpret_cast<const char*>(scores.data()),vocab*4);
+                }
+                std::cout.flush();continue;
+            }
             // P advances KV without a projection/readback. L returns logits
             // only; the predictor does not consume its final hidden state.
             require(command=='S'||command=='P'||command=='L',"session command");
