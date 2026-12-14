@@ -76,6 +76,14 @@ def atomic_json(path,value):
     finally:
         Path(name).unlink(missing_ok=True)
 
+def native_failure(code,log):
+    if code==0:return ""
+    with log.open("rb") as f:
+        f.seek(max(0,log.stat().st_size-8192))
+        tail=f.read().decode("utf-8",errors="replace").splitlines()
+    reason=next((line for line in reversed(tail) if "roots-rct:" in line or "rct-whole-probe:" in line),tail[-1] if tail else "no native diagnostic")
+    return f"native operation failed ({code}): {reason[:400]}; see {log}"
+
 def run(args,log,timeout=1800,env=None):
     # Native workers write directly to their own logs. A separate observer
     # tails complete lines without blocking the actual child process or
@@ -83,7 +91,7 @@ def run(args,log,timeout=1800,env=None):
     if not _progress_enabled:
         with log.open("w",encoding="utf-8") as f:
             p=subprocess.run([str(v) for v in args],stdout=f,stderr=subprocess.STDOUT,timeout=timeout,env=env)
-        require(p.returncode==0,f"native operation failed ({p.returncode}); see {log}")
+        require(p.returncode==0,native_failure(p.returncode,log))
         return log.read_text(encoding="utf-8",errors="replace")
     progress("log",log.name,str(log))
     stop=threading.Event()
@@ -115,7 +123,7 @@ def run(args,log,timeout=1800,env=None):
             p=subprocess.run([str(v) for v in args],stdout=f,stderr=subprocess.STDOUT,timeout=timeout,env=env)
         finally:
             stop.set();watcher.join()
-    require(p.returncode==0,f"native operation failed ({p.returncode}); see {log}")
+    require(p.returncode==0,native_failure(p.returncode,log))
     return log.read_text(encoding="utf-8",errors="replace")
 
 def fields(text,prefix):
@@ -208,7 +216,8 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens):
         require(len(overlap)==1 and overlap[0].get("actual_llama_graph")=="yes" and
             overlap[0].get("complete_integrity")=="yes" and overlap[0].get("compute_before_later_weights")=="yes" and
             int(overlap[0]["early_compute_nodes"])>0,"CUDA streaming overlap not qualified")
-    require(len(s)==1 and len(g)==4 and len(boot)==1 and s[0].get("token_parity")=="yes","incomplete RCT qualification")
+    expected_runs=6 if "--rax-live" in extra and extra[extra.index("--rax-live")+1]=="4" else 4
+    require(len(s)==1 and len(g)==expected_runs and len(boot)==1 and s[0].get("token_parity")=="yes","incomplete RCT qualification")
     hashes={x["token_sha256"] for x in g}
     require(len(hashes)==1,"RCT repeated token mismatch")
     row=dict(label=label,args=extra,token_sha256=hashes.pop(),startup_ms=float(boot[0]["startup_ms"]),
@@ -298,7 +307,8 @@ def encode_rct(a,entry,source,info,engine,probe):
     return package,quality
 
 def select_route(rows,goal,minimum=5):
-    require(rows,"no qualified execution routes")
+    rows=[r for r in rows if not r.get("benchmark_only")]
+    require(rows,"no qualified replayable execution routes")
     def metric(r):
         if goal=="decode":return 1/r["decode_tps"]
         first=r.get("first_token_from_launch_ms",r["startup_ms"]+r["ttft_ms"])
@@ -319,7 +329,10 @@ def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy):
         coverage=fields(log,"rax_backend_coverage=yes")
         require(coverage and int(coverage[-1].get("q6_matrices",0))>0,"Q6 RAX has no live backend submissions")
         require(candidate["token_sha256"]==baseline["token_sha256"],"Q6 RAX token parity rejected")
-        rows.append(dict(candidate,package=baseline["package"],tokens=tokens))
+        # The native RAX audit currently requires independent warmup and
+        # speed-test mode. Do not silently select it as a one-shot route.
+        rows.append(dict(candidate,package=baseline["package"],tokens=tokens,benchmark_only=True,
+            admission="qualified benchmark; single-request RAX runtime pending"))
     except (ValueError,OSError,subprocess.SubprocessError) as e:
         failures.append(str(e));progress("detail","RAX fallback",str(e))
 
@@ -500,6 +513,7 @@ def validate(p,verify_source=False):
 def requalify(a):
     # Rebind an already encoded RCT package to the current native runtime.
     # Never rewrite the previous qualified plan or its archives.
+    stage(1,"Inventory","Revalidate existing RCT archive manifest and select the original CUDA device")
     old=json.loads(a.plan.resolve(strict=True).read_text(encoding="utf-8"))
     c=dict(old["config"])
     require(c["schema"]==1 and c["format"]=="rct","requalification requires an existing RCT plan")
@@ -519,12 +533,14 @@ def requalify(a):
     for flag in ("--cuda-streaming","--rax-live","--rax-backend-filter"):
         if flag in flags:
             i=flags.index(flag);del flags[i:i+2]
+    stage(7,"Baseline execution","Retest the existing archives without reencoding")
     ref=rct_trial(engine,package,flags,entry,"reference",prompt,context,tokens)
     original_hash=next((x["token_sha256"] for x in old["candidates"] if x["label"]==old["route"]),None)
     require(ref["token_sha256"]==original_hash,"requalified runtime token mismatch against prior qualified plan")
     rows=[dict(ref,package=str(package),tokens=tokens)]
     if not (package/"compact.zero-blocks").exists():
         try:
+            stage(8,"Storage array","Prepare compact shards and retain original model files")
             source=Path(c["source"]["path"])
             chosen=preferred_map(source,a.map or (Path(c["map"]["path"]) if c.get("map") else None))
             require(chosen is not None,"original RootsMap unavailable")
@@ -537,6 +553,7 @@ def requalify(a):
             rows.append(dict(row,package=str(compact),tokens=tokens))
         except (ValueError,OSError,subprocess.SubprocessError) as e:
             failures.append(str(e));print("Packed route rejected:",e,flush=True)
+    stage(9,"Route qualification","Compare measured packed and audited RAX routes")
     try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,a.rax)
     best=select_route(rows,goal)
     c.update(engine=opt.identity(engine,True),planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
@@ -545,7 +562,9 @@ def requalify(a):
         package_sha256=sha(Path(best["package"])/"package.rct"),candidates=rows,failed=failures,
         placement=dict(device="CUDA0",requested_gpu_layers=layers,overflow="system RAM / CPU execution",dynamic_dma_paging=False),
         layer_order="native runtime")
+    stage(10,"Publish","Publish a new qualified plan without changing the previous one")
     plan=entry/"model.plan.json";atomic_json(plan,result)
+    progress("complete","qualified")
     print("roots_model_plan="+json.dumps(dict(path=str(plan),reused=False,format="rct")),flush=True)
     return 0
 
@@ -593,6 +612,7 @@ def self_test():
     candidate=dict(baseline,startup_ms=70)
     assert select_route([baseline,candidate],"startup")==candidate
     assert select_route([baseline,candidate],"decode")==baseline
+    assert select_route([baseline,dict(candidate,benchmark_only=True)],"startup")==baseline
     print("roots_model_plan_self_test=yes")
     return 0
 
