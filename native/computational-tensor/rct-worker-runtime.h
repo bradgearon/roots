@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdlib>
+#include <string_view>
 // Dense RCT adapter: reuse the existing graph pager, owner residency
 // policy and immutable DMA publication. No raw-model substitution.
 #include "../roots-llama/live-paged-weights.h"
@@ -21,17 +23,40 @@ inline uint64_t worker_budget(uint64_t free,uint64_t resident,uint64_t reserve=0
 // RCT archive operations. Synchronization remains conservative.
 struct RctWorkerHooks {
     roots_live_graph_hook native,page;
+    Whole& owner;DensePager& pager;RaxLive* rax;
+    ggml_backend_t first_backend=nullptr;
+    bool multiple_backends=false,started=false;
     roots_live_graph_hook hook{this,check,window,prepare,dispatch,false,after};
-    RctWorkerHooks(roots_live_graph_hook n,roots_live_graph_hook p):native(n),page(p){}
+    RctWorkerHooks(Whole& n,DensePager& p,RaxLive* r):native(n.hook),page(p.graph_hook()),owner(n),pager(p),rax(r){}
     static bool check(void* u,ggml_backend_t b,ggml_tensor* const* n,int c,ggml_tensor* const* i,int ni)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
+        if(c>0){
+            if(!s.first_backend)s.first_backend=b;
+            else if(s.first_backend!=b)s.multiple_backends=true;
+        }
         return s.native.check(s.native.user,b,n,c,i,ni)&&s.page.check(s.page.user,b,n,c,i,ni);
     }
     static int window(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
-        const int k=s.native.window(s.native.user,b,n,c);
-        if(k<=0||k>c)return -1;
-        return s.page.window(s.page.user,b,n,k);
+        try{
+            if(!s.started){
+                s.started=true;
+                // Whole::decode installs owner.hook, not mux.hook.
+                // Only the single-backend, no-remap path can remove
+                // scheduler fences. Every other graph retains them.
+                const bool ordered=s.native.ordered_only&&s.rax&&!s.multiple_backends&&
+                    s.first_backend==b&&s.pager.rct_can_order_graph();
+                s.owner.hook.ordered_only=ordered;
+                if(ordered)s.pager.rct_note_ordered_graph();
+            }
+            const int k=s.native.window(s.native.user,b,n,c);
+            if(k<=0||k>c)return -1;
+            int limit=k;
+            if(s.rax)for(int i=0;i<k;++i)if(s.pager.rct_direct_candidate(n[i])){
+                limit=i?i:1;break;
+            }
+            return s.page.window(s.page.user,b,n,limit);
+        }catch(...){s.owner.failure=std::current_exception();return -1;}
     }
     static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
@@ -39,7 +64,13 @@ struct RctWorkerHooks {
     }
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
-        return s.native.dispatch(s.native.user,b,n,c);
+        try{
+            if(s.rax&&c==1)if(const auto* weights=s.pager.rct_direct_weights(n[0]))
+                return s.rax->mapped_dispatch(b,n[0],weights);
+            // Excluded weights must never reach an unguarded stock kernel.
+            if(s.rax)for(int i=0;i<c;++i)if(s.pager.rct_direct_candidate(n[i]))return -1;
+            return s.native.dispatch(s.native.user,b,n,c);
+        }catch(...){s.owner.failure=std::current_exception();return -1;}
     }
     static bool after(void* u,ggml_backend_t b,ggml_tensor* const* n,int c)noexcept{
         auto& s=*static_cast<RctWorkerHooks*>(u);
@@ -47,9 +78,16 @@ struct RctWorkerHooks {
             (!s.page.after_stock||s.page.after_stock(s.page.user,b,n,c));
     }
 };
-inline void worker_decode(Whole& native,DensePager& page,llama_context* ctx,std::vector<Token>& batch){
+inline void worker_decode(Whole& native,DensePager& page,llama_context* ctx,std::vector<Token>& batch,RaxLive* rax=nullptr){
     DensePager::scope scope(&page);
-    RctWorkerHooks mux(native.hook,page.graph_hook());
+    // A/B the mapped-host bypass against staged, GPU-resident packed weights.
+    // RAX backend interception remains enabled: only the pager bypass changes.
+    // Keep the established route by default until the staged route is measured.
+    const auto* mapped_direct=std::getenv("ROOTS_RCT_MAPPED_DIRECT");
+    if(rax&&(!mapped_direct||std::string_view(mapped_direct)!="0"))
+        page.set_rct_direct([rax](auto buft,const auto* node){return rax->mapped_eligible(buft,node);});
+    struct ClearDirect{DensePager& p;~ClearDirect(){p.set_rct_direct({});}} clear{page};
+    RctWorkerHooks mux(native,page,rax);
     struct Restore{Whole& n;roots_live_graph_hook old;~Restore(){n.hook=old;}} restore{native,native.hook};
     native.hook=mux.hook;
     try{native.decode(ctx,batch);}catch(...){page.check_failure();throw;}
