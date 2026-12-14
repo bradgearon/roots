@@ -37,6 +37,14 @@ class RaxLive {
     std::string backend_filter_="all";
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
+    // Different legal FP32 reduction orders can differ by a few ULPs.
+    // Backend admission also requires request token parity before replay.
+    // Isolated diagnostic modes preserve strict bitwise equality.
+    static constexpr double backend_rel_limit_=2e-6;
+    bool qualified(const Record& r)const noexcept{
+        return r.audited==3&&std::isfinite(r.max_rel)&&
+            (r.exact==3||(mode_==4&&r.max_rel<=backend_rel_limit_));
+    }
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
     static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool extended=false){
         if(!buft)return false;
@@ -83,7 +91,7 @@ class RaxLive {
             if(!s.backend_active_||s.auditing_)return 0;
             if(!stream||!geometry_owned(buft,t,p,true)){++s.backend_geometry_rejected_;return 0;}
             auto it=s.records_.find(t->src[0]->data);
-            if(it==s.records_.end()||it->second.plan!=p||it->second.audited!=3||it->second.exact!=3||it->second.name!=t->src[0]->name){
+            if(it==s.records_.end()||it->second.plan!=p||!s.qualified(it->second)||it->second.name!=t->src[0]->name){
                 ++s.backend_unqualified_;return 0;
             }
             auto& record=it->second;++record.backend_seen;
@@ -102,7 +110,7 @@ class RaxLive {
         if(!geometry(b,t,plan,mode_==4))return false;
         auto it=records_.find(t->src[0]->data);
         if(auditing_)return it==records_.end()||it->second.audited<3;
-        return it!=records_.end()&&it->second.plan==plan&&it->second.audited==3&&it->second.exact==3;
+        return it!=records_.end()&&it->second.plan==plan&&qualified(it->second);
     }
     // Inputs are reused only inside one contiguous native graph window.
     // No activation cache survives a stock node, split or decode boundary.
@@ -228,13 +236,15 @@ public:
         require(auditing_&&!pending_&&audited_,"RAX live audit coverage");
         std::size_t accepted=0;double rel=0;
         for(const auto& pair:records_){
-            const auto& r=pair.second;const bool pass=r.audited==3&&r.exact==3;
+            const auto& r=pair.second;const bool pass=qualified(r);
             accepted+=pass;rel=std::max(rel,r.max_rel);
             std::cerr<<"rax_live_tensor_audit=yes tensor="<<r.name<<" samples="<<r.audited
                 <<" bitwise_samples="<<r.exact<<" relative_l2_max="<<r.max_rel<<" selected="<<(pass?"rax":"stock")<<"\n";
         }
         std::cerr<<"rax_live_audit=yes matrices="<<records_.size()<<" accepted="<<accepted
             <<" comparisons="<<audited_<<" exact="<<exact_<<" relative_l2_max="<<rel
+            <<" numerical_policy="<<(mode_==4?"relative_l2_and_token_parity":"bitwise")
+            <<" relative_l2_limit="<<(mode_==4?backend_rel_limit_:0.0)
             <<" stock_authoritative=yes prefill_unchanged=yes\n";
         std::cerr<<"rax_live_mode="<<mode_<<" grouped="<<(mode_==3?"yes":"no")
             <<" stock_control="<<(mode_==2?"yes":"no")<<"\n";
@@ -251,7 +261,7 @@ public:
         std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,q8=0,q5_0=0,submissions=0;
         for(const auto& kv:records_){
             const auto& r=kv.second;
-            if(r.audited!=3||r.exact!=3)continue;
+            if(!qualified(r))continue;
             ++qualified;seen+=r.backend_seen!=0;
             if(r.backend_submitted){
                 ++used;bytes+=r.plan.weight_bytes;submissions+=r.backend_submitted;
