@@ -142,6 +142,8 @@ public:
     }
     bool ready(const std::vector<size_t>& ids)const{return gate_.ready(ids);}
     bool wait(const std::vector<size_t>& ids){return gate_.wait(ids);}
+    template<class Rep,class Period>
+    bool wait_for(const std::vector<size_t>& ids,const std::chrono::duration<Rep,Period>& limit){return gate_.wait_for(ids,limit);}
     void cancel(){cancelled_=true;gate_.fail();}
     publication_gate::counts snapshot()const{return gate_.snapshot();}
     void run(const std::function<uint64_t(size_t,const range&)>& priority={}){
