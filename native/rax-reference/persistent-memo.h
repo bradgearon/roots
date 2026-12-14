@@ -101,7 +101,7 @@ class Store {
         return !n||bool(s.read(static_cast<char*>(data),std::streamsize(n)));
     }
     void atomic_blob(const fs::path& dest,const Bytes& data){
-        auto tmp=dest;tmp+=L".tmp";
+        auto tmp=dest;tmp+=".tmp";
         {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);if(!f)throw std::runtime_error("persistent blob open");
             const auto hash=checksum(data.data(),data.size());write(f,&hash,sizeof(hash));write(f,data.data(),data.size());
             f.flush();if(!f)throw std::runtime_error("persistent blob flush");}
@@ -163,9 +163,11 @@ class Store {
                 }else{
                     atomic_blob(dir_/"expert.raxprofile",job.data);++profile_saved_;
                 }
-                {std::lock_guard lock(mutex_);queued_-=job.data.size();
-                    if(jobs_.empty()&&op.is_open()){op.flush();if(!op)throw std::runtime_error("operation cache flush");}}
+                bool idle=false;
+                {std::lock_guard lock(mutex_);queued_-=job.data.size();idle=jobs_.empty();}
                 cv_.notify_all();
+                // Never hold the producer mutex over filesystem I/O.
+                if(idle&&op.is_open()){op.flush();if(!op)throw std::runtime_error("operation cache flush");}
             }
             if(op.is_open()){op.flush();if(!op)throw std::runtime_error("operation cache flush");}
         }catch(...){
@@ -203,6 +205,9 @@ public:
     ~Store(){
         {std::lock_guard lock(mutex_);stopping_=true;}cv_.notify_all();
         if(worker_.joinable())worker_.join();
+        std::cout<<"rax_persistent_cache_shutdown="<<(failed_?"failed":"flushed")
+            <<" operation_records_saved="<<op_saved_.load()
+            <<" kv_saved="<<kv_saved_.load()<<" profile_saved="<<profile_saved_.load()<<std::endl;
 #ifdef _WIN32
         if(lock_!=INVALID_HANDLE_VALUE)CloseHandle(lock_);
 #endif
@@ -244,10 +249,15 @@ public:
     template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
         if(!kv_cap_)return;
         const auto files=kv_files();
-        // Newest first, no eviction of newer records on restore.
+        // Select newest files within the disk budget, then replay
+        // oldest-to-newest to preserve the in-memory LRU order.
         std::uint64_t bytes=0;
+        std::vector<fs::directory_entry> selected;
         for(auto i=files.rbegin();i!=files.rend();++i){
             if(i->file_size()>kv_cap_-bytes)continue;
+            selected.push_back(*i);bytes+=i->file_size();
+        }
+        for(auto i=selected.rbegin();i!=selected.rend();++i){
             auto data=blob(i->path(),std::min<std::uint64_t>(kv_cap_,queue_limit));
             if(data.size()<16)continue;
             std::uint64_t count=0,n=0;std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);
@@ -256,7 +266,7 @@ public:
             std::memcpy(tokens.data(),data.data()+16,std::size_t(count)*4);
             if(std::any_of(tokens.begin(),tokens.end(),[&](auto t){return t<0||unsigned(t)>=vocab;}))continue;
             if(load(tokens,std::size_t(count),data.data()+16+count*4,std::size_t(n))){
-                ++kv_restored_;bytes+=i->file_size();
+                ++kv_restored_;
             }
         }
     }

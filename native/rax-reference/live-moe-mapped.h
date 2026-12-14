@@ -49,7 +49,7 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
-    std::vector<unsigned char> predicted_;
+    std::vector<unsigned char> predicted_,prefetch_intent_;
     std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
     std::size_t operation_layer_bytes_=0;
     std::uint64_t operation_hits_=0,operation_lookups_=0,memo_slots_=0;
@@ -201,6 +201,7 @@ class MappedExecutor final:public Executor {
             if(stream==lane_)lane_bytes_+=one_;
             host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
             ++used_;promotion_bytes_+=one_;
+            if(prefetch_intent_[index]){ready_prefetch_bytes_+=one_;prefetch_intent_[index]=0;}
         }
         if(lane_){ck(cudaEventRecord(lane_ready_,lane_));ck(cudaStreamWaitEvent(transfer_,lane_ready_,0));}
         ck(cudaMemcpyAsync(tables_[pending_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
@@ -234,7 +235,7 @@ public:
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
-        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),predicted_(entries_,0){
+        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),predicted_(entries_,0),prefetch_intent_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
         need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
@@ -460,9 +461,9 @@ public:
         for(auto e:refill_order_){
             if(used_+queued_.size()==capacity_||admitted==64)break;
             if(requested_[e])continue;
-            enqueue(e);++admitted;
+            enqueue(e);prefetch_intent_[e]=1;++admitted;
         }
-        if(admitted){submit_queued();ready_prefetch_bytes_+=admitted*one_;}
+        if(admitted)submit_queued();
     }
     void begin_request(){
         need(!active_&&!request_active_,"mapped request boundary");
@@ -547,7 +548,7 @@ public:
             if(catalog_.elastic_workers)protected_slots_[change.incoming]=1;
             if(!predicted.empty()&&predicted[change.incoming]){
                 predicted_[change.incoming]=1;++predicted_promotions_;
-                ready_prefetch_bytes_+=one_;
+                prefetch_intent_[change.incoming]=1;
             }
         }
         need(queued_.size()==changes.size(),"mapped replacement reservation");
@@ -574,7 +575,8 @@ public:
     void idle_backfill(){
         need(!active_,"idle backfill during token");
         service_promotions(false);
-        rebalance();ready_refill();persist_operations();
+        rebalance();ready_refill();
+        try{persist_operations();}catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_idle_checkpoint\n";}
         if(!catalog_.workers||capacity_!=entries_||!pending_.empty())return;
         unsigned admitted=0;
         for(std::size_t i=0;i<entries_&&admitted<32;++i){
@@ -604,7 +606,7 @@ public:
         // be recovered from the persistent ready profile. Never change
         // an address used by a live token.
         (void)publish_pending(true);
-        for(auto e:queued_){need(!resident_[e],"elastic queued resident");requested_[e]=0;}
+        for(auto e:queued_){need(!resident_[e],"elastic queued resident");requested_[e]=0;prefetch_intent_[e]=0;}
         queued_.clear();
         slots_ledger_.check(resident_);
         const auto old_used=used_;

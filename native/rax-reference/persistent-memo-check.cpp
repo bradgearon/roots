@@ -1,0 +1,66 @@
+#include "persistent-memo.h"
+#include "prompt-memo.h"
+#include "ready-groups.h"
+#include <chrono>
+#include <iostream>
+using namespace roots::rax2;
+static void need(bool ok){if(!ok)throw std::runtime_error("persistent memo regression");}
+int main()try{
+    namespace fs=std::filesystem;
+    const auto dir=fs::temp_directory_path()/("rax-persistence-check-"+std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup{fs::path path;~Cleanup(){std::error_code e;fs::remove_all(path,e);}}cleanup{dir};
+    constexpr std::size_t stride=64,slots=8;
+    std::array<std::uint8_t,stride> one{},two{},three{};
+    one.fill(17);two.fill(29);three.fill(43);
+    const std::vector<std::int32_t> tokens{1,2,3},tokens2{7,8,9};
+    const std::vector<std::uint8_t> kv{42,33,19,11},kv2{1,3,5,7,9};
+    ready::Groups learner(2,true);
+    std::uint32_t from[]={0,1,2,3,4,5,6,7},to[]={40,41,42,43,44,45,46,47};
+    learner.begin();
+    for(unsigned t=0;t<12;++t){learner.observe(0,from,8);learner.observe(1,to,8);}
+    learner.finish();
+    {
+        persist::Store writer(dir,slots,stride,1024);
+        need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
+        need(writer.operation(0,three.data())); // latest version wins
+        need(writer.kv(tokens,kv.data(),kv.size())&&writer.kv(tokens2,kv2.data(),kv2.size()));
+        need(writer.profile(learner.profile()));
+    } // flush and close before reopening
+    {
+        persist::Store reader(dir,slots,stride,1024);
+        std::array<std::uint8_t,slots*stride> restored{};
+        reader.restore_operations(restored.data());
+        need(reader.op_restored()==2);
+        need(std::equal(three.begin(),three.end(),restored.begin()));
+        need(std::equal(two.begin(),two.end(),restored.begin()+5*stride));
+        need(restored[stride]==0);
+        prompt::MultiMemo memo(1024);
+        reader.restore_kv(32,128,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+            if(!memo.prepare(input,count,n))return false;
+            std::memcpy(memo.write_data(),data,n);return memo.commit(n);
+        });
+        need(reader.kv_restored()==2&&memo.entry_count()==2);
+        need(memo.match({1,2,3,4})==3&&memo.state_size()==kv.size()&&memo.data()[0]==42);
+        need(memo.match({7,8,9,10})==3&&memo.state_size()==kv2.size()&&memo.data()[0]==1);
+        ready::Groups restored_profile(2,true);
+        need(restored_profile.restore_profile(reader.restore_profile(restored_profile.profile_bytes())));
+        need(restored_profile.heat()==learner.heat());
+        restored_profile.begin();restored_profile.observe(0,from,8);restored_profile.observe(1,to,8);
+        need(restored_profile.predict()[128+40]>0&&restored_profile.predict()[128+39]==0);
+        restored_profile.finish();
+    }
+    // Simulate a torn write: corrupt payload while preserving header.
+    {
+        std::fstream f(dir/"operations.raxmemo",std::ios::binary|std::ios::in|std::ios::out);
+        f.seekp(12);char bad=0;f.write(&bad,1);need(bool(f));
+    }
+    {
+        persist::Store reader(dir,slots,stride,1024);
+        std::array<std::uint8_t,slots*stride> restored{};
+        reader.restore_operations(restored.data());
+        need(reader.op_restored()==1&&restored[0]==0&&restored[5*stride]==29);
+    }
+    std::cout<<"rax_persistent_memo_validated=yes restart=yes exact_bytes=yes torn_record_rejected=yes profile=yes\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
