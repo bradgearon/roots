@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <llama.h>
+#include "gguf-loader.h"
 #include <ggml-backend.h>
 #include <ggml.h>
 #include <gguf.h>
@@ -193,8 +194,7 @@ static void load_model(JNIEnv *env,jstring path,jboolean use_vulkan,model_slot &
         std::string requested="CPU";
         if(use_vulkan==JNI_TRUE) {
 #if ROOTS_VULKAN
-            auto device=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-            if(!device)device=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            auto device=roots::mobile::gpu_device();
             if(!device)throw std::runtime_error("No supported Vulkan GPU was registered; select CPU");
             slot.devices[0]=device;
             mp.n_gpu_layers=-1;
@@ -203,7 +203,7 @@ static void load_model(JNIEnv *env,jstring path,jboolean use_vulkan,model_slot &
             throw std::runtime_error("Vulkan not built; select CPU or rebuild with rootsEnableVulkan=true");
 #endif
         }
-        slot.model=llama_model_load_from_file(filename.c_str(),mp);
+        slot.model=roots::mobile::load_gguf(filename,mp);
         if(!slot.model)throw std::runtime_error("llama_model_load_from_file returned null"+load_detail());
         slot.backend=requested;slot.path=filename;
         __android_log_write(ANDROID_LOG_INFO,"RootsPLaMo",("Model loaded: " ROOTS_PLAMO_LLAMA_REVISION " "+slot.backend).c_str());
