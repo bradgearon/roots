@@ -614,7 +614,7 @@ public:
                 if(i.code==op::channel_store){kernels.push_back(load_matrix(channel_store_,cuda_detail::audio_layout_ptx,"channel_store"));continue;}
                 if(i.code==op::window_pack){kernels.push_back(load_matrix(window_pack_,cuda_detail::window_pack_ptx,"window_pack"));continue;}
                 if(i.code==op::token_gather){kernels.push_back(load_matrix(token_gather_,cuda_detail::token_gather_ptx,"token_gather"));continue;}
-                if(i.code==op::predictor_sample){kernels.push_back(load_matrix(predictor_sample_,cuda_detail::predictor_sample_ptx,"predictor_sample"));continue;}
+                if(i.code==op::predictor_sample){if(ptr[i.b]%8)throw std::invalid_argument("unaligned predictor sampling parameters");kernels.push_back(load_matrix(predictor_sample_,cuda_detail::predictor_sample_ptx,"predictor_sample"));continue;}
                 if(i.code==op::argmax_token){auto source=cuda_detail::argmax_token_ptx();kernels.push_back(load_matrix(argmax_token_,source.c_str(),"argmax_token"));continue;}
                 if(i.code==op::attention_window){kernels.push_back(load_matrix(window_attention_,cuda_detail::window_attention_ptx,"window_attention"));continue;}
                 if(i.code==op::kv_store){kernels.push_back(load_matrix(kv_store_,cuda_detail::kv_store_ptx,"kv_store"));continue;}
