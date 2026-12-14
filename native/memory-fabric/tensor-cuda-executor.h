@@ -3,6 +3,7 @@
 #include "tensor-cuda-ptx.h"
 #include "tensor-transformer-ptx.h"
 #include "tensor-matrix-plan.h"
+#include "tensor-projection-group.h"
 #include "tensor-optimized-ptx.h"
 #include "tensor-subgraph.h"
 #include "quantized-cuda-gemv.h"
@@ -388,6 +389,11 @@ public:
     }
     cuda_stats execute(fabric& f,const program& p,const std::vector<cuda_binding>& bindings,
                        cuda_route route=cuda_route::automatic,bool fuse=true,execution_options options={},CUevent timeline_origin=nullptr,prepared_graph* prepared=nullptr){
+        if(options.group_contiguous_q8){
+            auto lowered=lower_contiguous_q8_groups(p);
+            options.group_contiguous_q8=false;
+            if(lowered.groups)return execute(f,lowered.graph,bindings,route,fuse,options,timeline_origin,prepared);
+        }
         if(prepared)*prepared=prepared_graph{};
         const auto begin=clock::now();
         const auto plan=compile(p,fuse);
