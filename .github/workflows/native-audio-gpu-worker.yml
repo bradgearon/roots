@@ -17,6 +17,10 @@ on:
       - 'native/memory-fabric/qwen-native-stack-check.cpp'
       - 'native/memory-fabric/qwen-native-recurrent.cpp'
       - 'tests/qwen-native-session.py'
+      - 'tests/prepare-audio-storage.py'
+      - 'native/memory-fabric/gguf-cuda-range-loader.h'
+      - 'native/memory-fabric/audio-stripe-ingress-check.cpp'
+      - 'native/memory-fabric/striped-*'
       - 'tests/qwen-native-recurrent-parity.py'
       - 'native/memory-fabric/whisper-checkpoint-ranges.h'
       - 'native/memory-fabric/audio-range-projection-check.cpp'
@@ -48,6 +52,9 @@ jobs:
         env:
           ROOTS_AUDIO_FIXTURE: ${{ vars.ROOTS_AUDIO_FIXTURE }}
           ROOTS_AUDIO_MODEL_DIR: ${{ vars.ROOTS_AUDIO_MODEL_DIR }}
+          ROOTS_AUDIO_STRIPE_DIRS: ${{ vars.ROOTS_AUDIO_STRIPE_DIRS }}
+          ROOTS_AUDIO_STORAGE_THREADS: ${{ vars.ROOTS_AUDIO_STORAGE_THREADS }}
+          ROOTS_AUDIO_ROOTSMAP_DIR: ${{ vars.ROOTS_AUDIO_ROOTSMAP_DIR }}
           PYTHONUNBUFFERED: '1'
         run: |
           if exist "C:\Python312\python.exe" (
