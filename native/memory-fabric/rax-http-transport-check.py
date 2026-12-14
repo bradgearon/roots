@@ -1,0 +1,86 @@
+"""CPU-only transport regressions; no model or GPU required."""
+import contextlib
+import io
+import os
+import socket
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from rax_http_backend import RaxDecoder
+
+READY = (
+    "rax_api_ready version=1 status=ready context_capacity=512 vocab=1000 "
+    "pool_bytes=200 populated_bytes=100 ram_packed_bytes=400 source_read_bytes=400 "
+    "trial_source_bytes=0 gpu_free_bytes=1000 floor_bytes=500 effective_cap_bytes=200 "
+    "requests=0 pool_epochs=1 selected_slots=2 gpu_slots=1 exact_startup_logits=1000 "
+    "workers=4 transfer_queues=2 packed_format=Q4_K"
+)
+RESULT = (
+    "rax_api_result prompt_tokens=1 generated=2 prefill_ms=1 decode_ms=2 "
+    "decoded_tokens=1 tokens_per_second=500 stopped=no tokens=10,11 content_hex=6f6b"
+)
+
+
+class RaxTransportCheck(unittest.TestCase):
+    def decoder(self, source):
+        return RaxDecoder(None, command=[sys.executable, "-u", "-c", source])
+
+    def test_live_and_exit(self):
+        code = f"""
+import sys
+print({READY!r})
+for line in sys.stdin:
+    if line.startswith("complete "):
+        print({RESULT!r})
+    elif line.strip() == "status":
+        print("rax_api_pool_retiring=yes epoch=2 pool_bytes=200")
+        sys.exit(23)
+    else:
+        sys.exit(0)
+"""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            decoder = self.decoder(code)
+            try:
+                self.assertEqual(decoder.capacity, 512)
+                self.assertEqual(decoder.complete({"prompt": "x", "n_predict": 2})["content"], "ok")
+                with self.assertRaisesRegex(RuntimeError, r"exit_code=23 exit_hex=0x00000017 last_record=rax_api_pool_retiring=yes"):
+                    decoder.refresh()
+            finally:
+                decoder.close()
+        self.assertIn("rax_api_pool_retiring=yes", out.getvalue())
+        self.assertNotIn("content_hex=", out.getvalue())
+
+    def test_startup_exit(self):
+        with self.assertRaisesRegex(RuntimeError, r"exit_code=7 exit_hex=0x00000007"):
+            self.decoder("raise SystemExit(7)")
+
+    def test_idle_exit(self):
+        decoder = self.decoder(f"print({READY!r}); raise SystemExit(19)")
+        try:
+            decoder.proc.wait(timeout=5)
+            self.assertIn("exit_code=19 exit_hex=0x00000013", str(decoder.exit_error()))
+        finally:
+            decoder.close()
+
+    def test_occupied_endpoint_before_child(self):
+        with socket.socket() as listener:
+            if os.name == "nt":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            env = dict(os.environ, ROOTS_RESIDENT_API_KEY="test-key")
+            p = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("serve-gemma-native.py")),
+                "--backend", "rax", "--exe", "must-not-launch-native.exe",
+                "--gguf", "unused.gguf", "--port", str(port),
+            ], env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("bind", p.stderr)
+            self.assertNotIn("FileNotFoundError", p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

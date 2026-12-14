@@ -174,7 +174,11 @@ public:
             if(!qualified_)qualify(epoch,executor);
             fn(epoch,executor);
             if(executor.stats.nodes)executor.report();
+            std::cout<<"rax_api_pool_retiring=yes epoch="<<epochs_
+                <<" pool_bytes="<<pool<<std::endl;
         });
+        std::cout<<"rax_api_pool_released=yes epoch="<<epochs_
+            <<" packed_ram_retained=yes"<<std::endl;
     }
     void status(const char* prefix,const MappedExecutor& executor,const policy::Plan& next)const{
         // The free-memory floor applies to the whole GPU, not just this
