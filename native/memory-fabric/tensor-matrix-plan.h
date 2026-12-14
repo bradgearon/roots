@@ -1,10 +1,36 @@
 #pragma once
 #include "tensor-assembly.h"
 #include <algorithm>
+#include <string_view>
 namespace roots::memory::compute::tensor {
 // The full program is bounded independently from individual kernel launches.
 enum class projection_policy { automatic, generic, tiled, tensor_fp16, tiled8, tiled16, tensor_shared, specialized_gemv };
 enum class projection_route { generic, specialized_gemv, tiled, tensor_fp16 };
+// A numerical policy, separate from geometry/launch planning. Selecting
+// packed activations is explicit: it must never silently change FP32 input
+// semantics. The native RAX runtime supplies the actual kernel implementation.
+enum class rax_projection_policy { off, fp32, digit8, digit8_residual, q8_1_compat, q8_1_ordered };
+inline const char* rax_projection_name(rax_projection_policy p){
+    switch(p){
+        case rax_projection_policy::off:return "off";
+        case rax_projection_policy::fp32:return "fp32";
+        case rax_projection_policy::digit8:return "digit8";
+        case rax_projection_policy::digit8_residual:return "digit8_residual";
+        case rax_projection_policy::q8_1_compat:return "q8_1_compat";
+        case rax_projection_policy::q8_1_ordered:return "q8_1_ordered";
+    }
+    throw std::invalid_argument("unknown RAX projection policy");
+}
+inline rax_projection_policy parse_rax_projection(std::string_view name){
+    for(auto p:{rax_projection_policy::off,rax_projection_policy::fp32,rax_projection_policy::digit8,
+                rax_projection_policy::digit8_residual,rax_projection_policy::q8_1_compat,rax_projection_policy::q8_1_ordered})
+        if(name==rax_projection_name(p))return p;
+    throw std::invalid_argument("unknown RAX projection policy");
+}
+inline bool rax_q8_eligible(q4_geometry s,dtype type,rax_projection_policy policy,uint64_t budget){
+    return policy!=rax_projection_policy::off&&type==dtype::q8_0&&s.m==1&&s.n&&s.n<=65536&&
+           s.k&&s.k<=65536&&s.k%32==0&&uint64_t(s.n)*s.k<=budget;
+}
 struct execution_options {
     projection_policy projection=projection_policy::automatic;
     uint64_t launch_mac_budget=max_work;
@@ -23,6 +49,7 @@ struct execution_options {
     bool tune_gemv=false;
     bool group_contiguous_q8=false; // opt-in symbolic grouping before JIT/graph compilation
     bool audio_f32_tiles=false;
+    rax_projection_policy rax_projection=rax_projection_policy::off;
 
     size_t graph_cache_limit=16;
 };

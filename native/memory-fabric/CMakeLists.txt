@@ -368,8 +368,8 @@ if(WIN32 AND ROOTS_QWEN_SERVER_SOURCE)
   endif()
 endif()
 
-# Optional isolated RAX2 speed qualification. No dependency or behavior
-# change for the working Qwen inference server.
+# Optional RAX2 qualification and live Qwen execution. The default
+# numerical policy remains native FP32 until an explicit route is selected.
 set(ROOTS_RAX_REFERENCE_SOURCE "" CACHE PATH "Path to the RAX2 native/rax-reference directory")
 if(ROOTS_RAX_REFERENCE_SOURCE AND ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   enable_language(CUDA)
@@ -379,6 +379,10 @@ if(ROOTS_RAX_REFERENCE_SOURCE AND ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   add_library(roots-qwen-rax-runtime STATIC "${ROOTS_RAX_REFERENCE_SOURCE}/rax-runtime.cu")
   set_target_properties(roots-qwen-rax-runtime PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_include_directories(roots-qwen-rax-runtime PUBLIC "${ROOTS_RAX_REFERENCE_SOURCE}")
+  if(TARGET roots-qwen-native-recurrent)
+    target_compile_definitions(roots-qwen-native-recurrent PRIVATE ROOTS_TENSOR_RAX_RUNTIME=1)
+    target_link_libraries(roots-qwen-native-recurrent PRIVATE roots-qwen-rax-runtime CUDA::cudart)
+  endif()
   add_executable(roots-qwen-rax-projection-bench qwen-rax-projection-bench.cpp)
   target_compile_features(roots-qwen-rax-projection-bench PRIVATE cxx_std_20)
   target_compile_definitions(roots-qwen-rax-projection-bench PRIVATE NOMINMAX)

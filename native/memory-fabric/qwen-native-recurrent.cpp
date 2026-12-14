@@ -248,6 +248,13 @@ int main(int argc,char** argv){
         // retains the original 128-lane tree for the returned lane-zero sum.
         // Keep it opt-in until the real audio cross-build oracle qualifies it.
         opts.grouped_warp_reduction=enabled("ROOTS_AUDIO_WARP_REDUCTION");
+        if(const auto* value=std::getenv("ROOTS_AUDIO_RAX"))opts.rax_projection=t::parse_rax_projection(value);
+        if(const auto* worker=std::getenv("ROOTS_AUDIO_RAX_WORKER")){
+            const std::string scope(worker);
+            require(scope=="all"||scope=="predictor"||scope=="talker","RAX worker scope");
+            if((scope=="predictor"&&heads!=15)||(scope=="talker"&&heads!=1))opts.rax_projection=t::rax_projection_policy::off;
+        }
+        std::cerr<<"qwen_rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" heads="<<heads<<"\n";
         std::cerr<<"qwen_projection_warp_reduction="<<(opts.grouped_warp_reduction?"yes":"no")<<"\n";
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
@@ -256,7 +263,7 @@ int main(int argc,char** argv){
             t::cuda_stats stats{};
             if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats)){
                 stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
-                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
+                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
             return stats.kernel_ms;
