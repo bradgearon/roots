@@ -255,6 +255,21 @@ private:
         // staging; the model key independently checks the actual source.
         packaged_=true;source_offset_=p[3];
     }
+    void inspect_package(){
+        if(file_.size()<=h_[12])return;
+        Package p{};
+        if(!get(package_directory_offset,p)||p[0]!=package_magic||p[1]!=1||p[2]!=2||
+            p[3]!=align(h_[12])||!p[4]||p[4]!=h_[13]||p[5]!=recipe_offset||
+            !p[6]||p[6]>header_bytes-recipe_offset||p[7]||p[16]!=seal(p)||
+            add(p[3],p[4])!=file_.size())
+            throw std::runtime_error("RAX package section extent");
+        std::array<char,4> gguf{};
+        if(!get(p[3],gguf)||gguf!=std::array<char,4>{'G','G','U','F'})
+            throw std::runtime_error("RAX package GGUF signature");
+        // The owner loader verifies the embedded GGUF and recipe before
+        // staging; the model key independently checks the actual source.
+        packaged_=true;source_offset_=p[3];
+    }
     void discover_profile(){
         for(unsigned s=0;s<2;++s){
             Entry e{};if(get(h_[8+s],e)&&e[0]==profile_magic&&e[1]>profile_generation_&&
