@@ -21,6 +21,7 @@ struct execution_options {
     bool grouped_compact_decode=false;
     bool grouped_pair_values=false;
     bool tune_gemv=false;
+    bool group_contiguous_q8=false; // opt-in symbolic grouping before JIT/graph compilation
     bool audio_f32_tiles=false;
 
     size_t graph_cache_limit=16;
