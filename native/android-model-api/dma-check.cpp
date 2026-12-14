@@ -1,5 +1,6 @@
 #include <roots/dma.hpp>
 #include <roots/projection.hpp>
+#include <roots/rax.hpp>
 #include <iostream>
 #ifdef ROOTS_MOBILE_VULKAN
 #include <roots/vulkan.hpp>
@@ -73,5 +74,5 @@ int main(int argc,char** argv)try{
 #endif
     }
     if(argc!=1)return 1;
-    mem::fabric owner;rt::dma::map_ram(owner,"ram",1u<<20);m::MappedRamProvider cpu;run(owner,"ram",cpu,false);return 0;
+    mem::fabric owner;rt::dma::map_ram(owner,"ram",1u<<20);rt::MixedRaxCpuProvider cpu;run(owner,"ram",cpu,false);check(cpu.rax_calls()==1);return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
