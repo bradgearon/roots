@@ -326,6 +326,15 @@ bool self_test(){
     auto signatures=video::encoded_signatures(avc);
     if(signatures.empty()||signatures.front().f!=video::format::h264||signatures.front().offset!=0||
        !video::encoded_signatures(std::vector<unsigned char>(4096)).empty())return false;
+    attributed_inventory rows;
+    attributed_process x,y,z;
+    x.pid=10;x.name=L"Chrome.exe";x.values[0]={true,8*1048576};x.values[2]={true,64*1048576};
+    y.pid=20;y.name=L"chrome.exe";y.values[0]={true,16*1048576};y.values[2]={true,32*1048576};
+    z.pid=30;z.name=L"other.exe";z.values[0]={true,128*1048576};
+    rows.processes={x,y,z};
+    process_filter filter;filter.name=L"CHROME";filter.min_mib=4;filter.sort=L"committed";filter.limit=1;
+    filter_inventory(rows,filter,0);
+    if(rows.processes.size()!=1||rows.processes[0].pid!=10)return false;
     const std::wstring luid=L"0x00000000_0x00019c2a";
     auto id=match_process_instance(L"pid_2864_luid_"+luid+L"_phys_0",luid);
     if(!id||*id!=2864||match_process_instance(L"pid_2864_luid_"+luid+L"_phys_1",luid)

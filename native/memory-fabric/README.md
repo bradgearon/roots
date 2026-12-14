@@ -573,3 +573,35 @@ addresses. Neither telemetry nor a GPU virtual address confers DMA
 read authority. No arbitrary process reads, physical VRAM dump,
 unregistered texture import or bypass of allocation isolation is
 performed. No existing readable endpoints is reported explicitly.
+
+
+### Detailed GPU process and DMA/addressing diagnostics
+
+    hardware memory --processes --details --limit 10
+    hardware memory --processes --name chrome --sort committed --min-mib 16
+    hardware memory --process 3800 --addressing --dma
+    hardware memory --processes --details --addressing --dma --limit 10 --json
+    hardware memory --device gpu0 --addressing --dma --json
+
+Process filters are case-insensitive substring matching, minimum local
+usage in MiB, limit (1..1024), and sorting by local, committed,
+dedicated, shared or PID. --details expands the selected PDH processes
+with the existing native VidMm per-process budget and segment queries,
+including errors when the OS denies access. Accounting counters must not
+be summed as unique physical allocations.
+
+--addressing reports adapter LUID, PCI location if supported, available
+address-space classes, and readable publication-relative ranges from
+existing same-user opt-in Fabric endpoints. --dma additionally reports
+the registered snapshot route and explicitly distinguishes unverified
+physical/peer DMA. These modes work standalone or as process modifiers.
+Publication rows are correlated by the pipe server PID; their GPU
+adapter is unknown, not inferred from the selected GPU. No native
+virtual or physical address is fabricated from accounting totals.
+The reported owner_snapshot route uses the owner's existing readback
+API; it is not proof of direct peer DMA.
+
+--scan-video now treats ERROR_NO_MORE_FILES as an empty endpoint
+inventory. --? and -? are accepted help aliases. The Windows self-test
+also checks process filtering and sorting; no external process memory
+is read by these diagnostics.
