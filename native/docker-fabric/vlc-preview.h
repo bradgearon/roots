@@ -26,16 +26,16 @@ inline bool stream_location(std::string_view s){
         if(s.substr(0,std::string_view(prefix).size())==prefix)return true;
     return false;
 }
-class module {
+class vlc_library {
     HMODULE handle_=nullptr;
 public:
-    explicit module(const std::filesystem::path& dir){
+    explicit vlc_library(const std::filesystem::path& dir){
         const auto path=std::filesystem::absolute(dir)/L"libvlc.dll";
         handle_=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if(!handle_)throw std::runtime_error("Cannot load 64-bit VLC 3.x libvlc.dll; install VLC or specify --vlc-dir (Win32 error "+std::to_string(GetLastError())+")");
     }
-    ~module(){if(handle_)FreeLibrary(handle_);}
-    module(const module&)=delete;
+    ~vlc_library(){if(handle_)FreeLibrary(handle_);}
+    vlc_library(const vlc_library&)=delete;
     template<class F> F resolve(const char* name){
         auto p=GetProcAddress(handle_,name);
         if(!p)throw std::runtime_error(std::string("VLC export missing: ")+name);
@@ -43,7 +43,7 @@ public:
     }
 };
 class source {
-    module lib_;
+    vlc_library lib_;
     instance* context_=nullptr;
     player* player_=nullptr;
 #define ROOTS_VLC_FN(ret,field,args,symbol) using field##_t=ret(__cdecl*) args; field##_t field=lib_.resolve<field##_t>(symbol)
