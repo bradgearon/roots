@@ -240,13 +240,13 @@ public:
         if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
     }
     RaxLive(const RaxLive&)=delete;RaxLive& operator=(const RaxLive&)=delete;
-    void finish_audit(){
+    void finish_audit(bool verbose=true){
         require(auditing_&&!pending_&&audited_,"RAX live audit coverage");
         std::size_t accepted=0;double rel=0;
         for(const auto& pair:records_){
             const auto& r=pair.second;const bool pass=qualified(r);
             accepted+=pass;rel=std::max(rel,r.max_rel);
-            std::cerr<<"rax_live_tensor_audit=yes tensor="<<r.name<<" samples="<<r.audited
+            if(verbose)std::cerr<<"rax_live_tensor_audit=yes tensor="<<r.name<<" samples="<<r.audited
                 <<" bitwise_samples="<<r.exact<<" relative_l2_max="<<r.max_rel<<" selected="<<(pass?"rax":"stock")<<"\n";
         }
         std::cerr<<"rax_live_audit=yes matrices="<<records_.size()<<" accepted="<<accepted

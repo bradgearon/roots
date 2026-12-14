@@ -1788,6 +1788,13 @@ struct Generator{
             llama_sampler_chain_add(sampler.get(),llama_sampler_init_temp(opt.temperature));
             llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(opt.seed));
         }
+        if(memo&&!streaming&&memo->kv_pending()&&input.size()>128){
+            std::cerr<<"rct_prompt_memo_qualification=begin actual_prefix_tokens=128"<<std::endl;
+            memo->qualify_kv(ctx,input,nv,[&](std::vector<Token>& batch){
+                if(pager)worker_decode(*native,*pager,ctx,batch);else native->decode(ctx,batch);
+            });
+            if(pager)pager->reset_counts();
+        }
         const auto begin_requests=native->requests;
         std::uint64_t launch_begin=0,token_begin=0;roots_rct_batch_counters(&launch_begin,&token_begin);
         unsigned batches=0;
@@ -1877,7 +1884,7 @@ struct Generator{
 static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     if(opt.rax_live!=4||run.rax_live)return;
     auto start=Clock::now();
-    auto check=opt;check.speed=true;check.temperature=0;check.limit=8;
+    auto check=opt;check.speed=true;check.temperature=0;check.limit=opt.serve?4:8;
     std::cerr<<"rax_request_admission=yes phase=stock_reference tokens="<<check.limit<<"\n";
     run.generate(check,prompt,false);auto reference=run.last_tokens;
     run.rax_live=std::make_unique<RaxLive>(*run.native,4,opt.rax_backend_filter);
@@ -1892,7 +1899,7 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     };
     if(reference!=run.last_tokens){fallback("shadow_token_parity");return;}
     if(!run.rax_live->has_audit()){fallback("no_eligible_audit");return;}
-    run.rax_live->finish_audit();
+    run.rax_live->finish_audit(!opt.serve);
     llama_synchronize(run.resident_ctx.get());
     run.resident_ctx.reset();run.resident_context_size=0;
     run.rax_live->activate_backend();
@@ -1956,15 +1963,18 @@ static void enable_general_memo(Generator& run,const Options& o){
 }
 static void qualify_general_memo(Generator& run,Options o){
     if(run.memo)return;
-    auto check=o;check.speed=true;check.limit=8;check.temperature=0;
+    auto check=o;check.speed=true;check.limit=o.serve?3:8;check.temperature=0;
     const std::string prompt="Explain why light travels through a vacuum.";
+    std::cerr<<"rct_memo_qualification_phase=reference tokens="<<check.limit<<std::endl;
     std::vector<std::vector<float>> reference;
     run.generate(check,prompt,false,[&](const float* l,unsigned n){reference.emplace_back(l,l+n);});
     auto tokens=run.last_tokens;
+    std::cerr<<"rct_memo_qualification_phase=allocate_restore"<<std::endl;
     enable_general_memo(run,o);
     if(!run.memo)return;
     bool exact=true;
     for(unsigned pass=0;pass<2;++pass){
+        std::cerr<<"rct_memo_qualification_phase=replay pass="<<pass+1<<std::endl;
         std::size_t i=0;
         run.generate(check,prompt,false,[&](const float* l,unsigned n){
             if(i>=reference.size()||reference[i].size()!=n||std::memcmp(l,reference[i].data(),n*sizeof(float)))exact=false;
@@ -1979,12 +1989,9 @@ static void qualify_general_memo(Generator& run,Options o){
     }
     run.memo->admit();
     std::cerr<<"rct_operation_memo_qualification=exact replay_hits="<<run.memo->hits()<<" full_logits=yes\n";
-    auto seed=prompt_tokens(run.model.get(),prompt,false);
-    run.memo->qualify_kv(run.resident_ctx.get(),seed,llama_vocab_n_tokens(llama_model_get_vocab(run.model.get())),
-        [&](std::vector<Token>& batch){
-            if(run.pager)worker_decode(*run.native,*run.pager,run.resident_ctx.get(),batch);
-            else run.native->decode(run.resident_ctx.get(),batch);
-        });
+    // Long-prefill qualification belongs to the first actual long request,
+    // not the HTTP startup path. Short requests need no KV checkpoint.
+    if(run.memo->kv_pending())std::cerr<<"rct_prompt_memo_qualification=pending trigger=first_prompt_over_128_tokens\n";
     run.memo->flush();
 }
 static std::atomic<httplib::Server*> active_server{nullptr};
@@ -2030,6 +2037,7 @@ public:
 static int serve(Generator& run,Options o){
     const auto* env=std::getenv("ROOTS_RESIDENT_API_KEY");
     require(env&&*env,"ROOTS_RESIDENT_API_KEY is required");
+    std::cerr<<"rct_http_startup_phase=qualify_execution"<<std::endl;
     const std::string auth="Bearer "+std::string(env);
     ModelOwnerQueue owner;bool healthy=true;
     // Qualify the existing route before attaching memo hooks. Keep
@@ -2059,7 +2067,7 @@ static int serve(Generator& run,Options o){
             j["operation_memo_lookups"]=m->lookups();j["operation_memo_hits"]=m->hits();
             j["operation_memo_bytes"]=m->bytes();j["operation_memo_host_copy_bytes"]=m->copy_bytes();
             j["operation_memo_skipped"]=m->skipped();
-            j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_bytes"]=m->kv_bytes();
+            j["prompt_memo_enabled"]=m->kv_enabled()?"yes":"no";j["prompt_memo_qualification"]=m->kv_pending()?"pending":m->kv_enabled()?"exact":"disabled";j["prompt_memo_bytes"]=m->kv_bytes();
             j["prompt_memo_entries"]=m->kv_entries();j["prompt_memo_hits"]=m->kv_hits();j["prompt_memo_reused_tokens"]=m->kv_tokens();
             if(auto* p=m->store()){
                 j["persistent_cache"]="yes";j["persistent_write_failed"]=p->failed()?"yes":"no";
@@ -2259,7 +2267,11 @@ static int serve(Generator& run,Options o){
         catch(...){network_error=std::current_exception();}
         owner.close();
     });
-    std::cerr<<"roots_rct_http_ready=yes port="<<o.port<<" backend=rct native_cpp=yes selection="<<o.selection<<" single_model_owner=yes\n";
+    server.wait_until_ready();
+    if(server.is_running()){
+        std::cout<<"Roots native model API: http://127.0.0.1:"<<o.port<<" backend=rct context="<<o.ctx<<std::endl;
+        std::cerr<<"roots_rct_http_ready=yes port="<<o.port<<" backend=rct native_cpp=yes selection="<<o.selection<<" single_model_owner=yes"<<std::endl;
+    }
     owner.run();network.join();
     active_server=nullptr;SetConsoleCtrlHandler(stop_server,FALSE);
     if(network_error)std::rethrow_exception(network_error);
@@ -2445,6 +2457,7 @@ int main(int argc,char** argv)try{
     if(o.help){runnable::help();return 0;}
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_WARN||l==GGML_LOG_LEVEL_ERROR)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
+    if(o.serve)std::cout<<"Starting Roots native model API: http://127.0.0.1:"<<o.port<<" backend=rct context="<<o.ctx<<" (loading model)"<<std::endl;
     auto startup_start=Clock::now();
     runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming,o.workers);
     const double startup_ms=ms(startup_start);
