@@ -167,3 +167,11 @@ some scheduler fragmentation cost; timings include decode and
 synchronization, not model loading or sampling. If no native projection
 executes the probe fails rather than reporting a false speed win.
 No generated text or private model contents are uploaded.
+
+## RAX 2.5 — same-activation shadow and weight-type ablation
+
+Live 2.4 measured Spark stock 162.13 t/s vs RAX residual 127.11 t/s (all 16 teacher top-1 tokens match, KL 0.001723), Gemma stock 26.46 t/s vs residual 27.43 t/s (75% agreement, KL 0.185973). Neither passed the smoke gate. FP32 failed too; mathematical dot accuracy is not proof of stock backend parity. Keep production disabled. Do not treat the low-memory partial-offload Gemma run as an all-GPU benchmark.
+
+`rax-live-probe <model> <layers> <steps> --shadow` runs the existing stock graph windows and observes the first single-token decode after prefill. An optional scheduler after-stock observer runs before the next window reuses buffers. On identical resident FP32 input and original weight bytes it compares complete stock outputs with FP32, digit8 and digit8_residual outputs in private device scratch. It never writes the actual graph output. Independently dequantizes up to three source rows (first/middle/last) via pinned GGML and compares stock and native FP32 against double dot products. Reports aggregate relative L2 to stock, worst tensor, max absolute difference, and math-normalized errors by GGML type. Bounded to 512 observed nodes per prompt; skipped nodes are counted. The first two teacher tokens must have identical stock logits with shadow enabled. This is diagnostic, not timed inference.
+
+`--diagnose` additionally replaces one observed quantized type at a time with the previous residual-mixed route; all other types and MoE operations remain stock. Each ablation is teacher-forced with the full existing decode step count; reports quality and end-to-end speed vs stock and all-windowed stock. A type passing this small independent trial is not automatically enabled and does not imply that combined types pass. No new CUDA kernels: this patch changes the host probe and scheduler observer only, so use the same incremental build. No model rewrite, saved policy, or production activation.

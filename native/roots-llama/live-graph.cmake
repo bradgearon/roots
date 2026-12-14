@@ -57,6 +57,8 @@ set(new [=[        if (roots_hook) {
                     struct ggml_cgraph gv = ggml_graph_view(&split->graph, j, j+n);
                     enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                     if (ec != GGML_STATUS_SUCCESS) return ec;
+                    if (roots_hook->after_stock && !roots_hook->after_stock(roots_hook->user, split_backend, nodes, n))
+                        return GGML_STATUS_FAILED;
                 }
                 // The next window may unmap weights used by this one.
                 if (!roots_hook->ordered_only) ggml_backend_synchronize(split_backend);

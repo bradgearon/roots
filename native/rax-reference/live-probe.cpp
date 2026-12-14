@@ -15,6 +15,8 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <array>
+#include <utility>
 #include <map>
 #include <memory>
 #include <set>
@@ -34,10 +36,11 @@ static unsigned arg_uint(const char* s,unsigned lo,unsigned hi){
     std::size_t used=0;std::string str(s);unsigned long n=std::stoul(str,&used);
     need(used==str.size()&&n>=lo&&n<=hi,"argument out of range");return unsigned(n);
 }
-enum class Mode {stock,windowed,fp32,residual};
+enum class Mode {stock,windowed,fp32,residual,shadow};
 static const char* label(Mode m){
     switch(m){case Mode::stock:return "stock";case Mode::windowed:return "windowed_stock";
-    case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";}
+    case Mode::fp32:return "rax_fp32";case Mode::residual:return "rax_residual_mixed";
+    case Mode::shadow:return "shadow_stock";}
     return "unknown";
 }
 static bool cuda0(ggml_backend_t b){
@@ -84,20 +87,75 @@ struct Counters{
         for(auto [t,n]:b.by_type)by_type[t]+=n;
     }
 };
+// Per-format errors for identical live activations. Aggregate squared
+// error and signal energy instead of averaging unstable per-row ratios.
+// Independent double math is sampled at the first, middle and last row.
+struct ShadowError{
+    double se=0,ss=0,max_abs=0,worst_l2=0;
+    std::string worst_tensor;
+    void add(const std::vector<float>& stock,const std::vector<float>& candidate,const char* name){
+        need(stock.size()==candidate.size(),"shadow output shape");
+        double e=0,s=0;
+        for(std::size_t i=0;i<stock.size();++i){
+            need(std::isfinite(stock[i])&&std::isfinite(candidate[i]),"shadow output finite");
+            double d=double(stock[i])-candidate[i];
+            e+=d*d;s+=double(stock[i])*stock[i];max_abs=std::max(max_abs,std::abs(d));
+        }
+        se+=e;ss+=s;
+        double rel=std::sqrt(e/std::max(s,1e-30));
+        if(rel>worst_l2||worst_tensor.empty()){worst_l2=rel;worst_tensor=name;}
+    }
+    void merge(const ShadowError& b){
+        se+=b.se;ss+=b.ss;max_abs=std::max(max_abs,b.max_abs);
+        if(b.worst_l2>worst_l2||worst_tensor.empty()){worst_l2=b.worst_l2;worst_tensor=b.worst_tensor;}
+    }
+    double rel()const{return std::sqrt(se/std::max(ss,1e-30));}
+};
+struct ShadowStat{
+    unsigned nodes{},math_rows{};
+    std::uint64_t outputs{};
+    ShadowError error[3];
+    double stock_math_max{},native_math_max{};
+    void merge(const ShadowStat& b){
+        nodes+=b.nodes;math_rows+=b.math_rows;outputs+=b.outputs;
+        for(unsigned i=0;i<3;++i)error[i].merge(b.error[i]);
+        stock_math_max=std::max(stock_math_max,b.stock_math_max);
+        native_math_max=std::max(native_math_max,b.native_math_max);
+    }
+};
+using ShadowStats=std::map<unsigned,ShadowStat>;
+static const char* digit_label(unsigned k){
+    static const char* n[]={"fp32","digit8","digit8_residual"};return n[k];
+}
 struct Live {
     Mode mode;
+    unsigned only_type; // zero means all; valid quantized types are nonzero
     roots_live_graph_hook hook;
     std::exception_ptr failure;
     void* scratch=nullptr;
+    float* shadow_out=nullptr;
     static constexpr std::size_t scratch_bytes=512*1024;
+    static constexpr unsigned shadow_rows=65536,shadow_limit=512;
+    ShadowStats shadow_stats;
+    unsigned shadow_seen=0,shadow_skipped=0;
     cudaStream_t previous_stream=nullptr;
     bool audit=false;
     std::set<unsigned> audited;
     Counters count;
-    explicit Live(Mode m):mode(m),hook{this,check,window,prepare,dispatch,true}{
-        if(m==Mode::residual){ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));}
+    explicit Live(Mode m,unsigned type=0):mode(m),only_type(type),
+        hook{this,check,window,prepare,dispatch,true,m==Mode::shadow?after_stock:nullptr}{
+        if(m==Mode::residual||m==Mode::shadow){
+            ck(cudaSetDevice(0));ck(cudaMalloc(&scratch,scratch_bytes));
+        }
+        if(m==Mode::shadow){
+            auto e=cudaMalloc(reinterpret_cast<void**>(&shadow_out),shadow_rows*sizeof(float));
+            if(e!=cudaSuccess){(void)cudaFree(scratch);scratch=nullptr;ck(e);}
+        }
     }
-    ~Live(){if(scratch)(void)cudaFree(scratch);}
+    ~Live(){if(shadow_out)(void)cudaFree(shadow_out);if(scratch)(void)cudaFree(scratch);}
+    bool match(ggml_backend_t b,const ggml_tensor* t,rt::Plan& p)const{
+        return eligible(b,t,mode,p)&&(!only_type||p.type==only_type);
+    }
     Live(const Live&)=delete;Live& operator=(const Live&)=delete;
     static bool check(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n,ggml_tensor* const*,int)noexcept{
         auto& s=*static_cast<Live*>(u);
@@ -109,8 +167,8 @@ struct Live {
         auto& s=*static_cast<Live*>(u);
         if(n<=0)return 0;
         rt::Plan p;
-        if(eligible(b,nodes[0],s.mode,p))return 1;
-        for(int i=1;i<n;++i)if(eligible(b,nodes[i],s.mode,p))return i;
+        if(s.match(b,nodes[0],p))return 1;
+        for(int i=1;i<n;++i)if(s.match(b,nodes[i],p))return i;
         return n;
     }
     static bool prepare(void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return true;}
@@ -150,14 +208,79 @@ struct Live {
             <<" projection_normalized_error="<<max_norm
             <<" projection_relative_l2="<<std::sqrt(se/std::max(1e-30,ss))<<std::endl;
     }
+    // Read the stock result before any next node can reuse it. Candidate
+    // results are written only to our independent scratch output buffer.
+    // Never substitute a candidate while gathering these comparisons.
+    static bool after_stock(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
+        auto& s=*static_cast<Live*>(u);
+        try{
+            if(s.failure)return false;
+            rt::Plan p;
+            if(s.mode!=Mode::shadow||!s.audit||n!=1||!s.match(b,nodes[0],p))return true;
+            if(s.shadow_seen>=shadow_limit){++s.shadow_skipped;return true;}
+            auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
+            if(!stream){++s.shadow_skipped;return true;}
+            cudaStreamCaptureStatus status{};
+            ck(cudaStreamIsCapturing(stream,&status));
+            if(status!=cudaStreamCaptureStatusNone){++s.shadow_skipped;return true;}
+            ggml_backend_synchronize(b);
+            auto* t=nodes[0];auto* w=t->src[0];auto* x=t->src[1];
+            // Reject an input that could have been overwritten by stock.
+            auto overlap=[](const ggml_tensor* a,const ggml_tensor* z){
+                auto x=reinterpret_cast<std::uintptr_t>(a->data),y=reinterpret_cast<std::uintptr_t>(z->data);
+                return x<y+ggml_nbytes(z)&&y<x+ggml_nbytes(a);
+            };
+            if(overlap(x,t)||overlap(w,t)){++s.shadow_skipped;return true;}
+            std::vector<float> stock(p.rows),input(p.cols),native(p.rows),fp(p.rows);
+            ggml_backend_tensor_get(t,stock.data(),0,stock.size()*sizeof(float));
+            ggml_backend_tensor_get(x,input.data(),0,input.size()*sizeof(float));
+            auto& stat=s.shadow_stats[p.type];
+            const rt::Route routes[]={rt::Route::fp32,rt::Route::digit8,rt::Route::digit8_residual};
+            for(unsigned k=0;k<3;++k){
+                rt::Plan q;
+                need(rt::prepare(q,p.type,p.rows,p.cols,1,routes[k]),"shadow plan");
+                need(q.workspace_bytes<=scratch_bytes&&q.rows<=shadow_rows,"shadow capacity");
+                ck(rt::submit(q,0,w->data,ggml_nbytes(w),static_cast<const float*>(x->data),ggml_nbytes(x),
+                              s.shadow_out,shadow_rows*sizeof(float),s.scratch,scratch_bytes,stream));
+                ck(cudaStreamSynchronize(stream));
+                ck(cudaMemcpy(native.data(),s.shadow_out,native.size()*sizeof(float),cudaMemcpyDeviceToHost));
+                stat.error[k].add(stock,native,ggml_get_name(w));
+                if(!k)fp=native;
+            }
+            // Independent audit of packed source bytes at multiple row
+            // positions. This differentiates stock approximation from
+            // incorrect reference indexing/weight decoding.
+            const auto stride=ggml_row_size(w->type,p.cols);
+            auto* traits=ggml_get_type_traits(w->type);
+            need(traits&&traits->to_float,"shadow GGML codec");
+            std::vector<std::uint8_t> raw(stride);
+            std::vector<float> decoded(p.cols);
+            std::set<unsigned> rows{0,p.rows/2,p.rows-1};
+            for(unsigned r:rows){
+                ggml_backend_tensor_get(w,raw.data(),std::size_t(r)*stride,stride);
+                traits->to_float(raw.data(),decoded.data(),p.cols);
+                double dot=0,bound=0;
+                for(unsigned j=0;j<p.cols;++j){
+                    need(std::isfinite(input[j])&&std::isfinite(decoded[j]),"shadow finite input/weight");
+                    double v=double(decoded[j])*input[j];dot+=v;bound+=std::abs(v);
+                }
+                double den=std::max(1.0,bound);
+                stat.stock_math_max=std::max(stat.stock_math_max,std::abs(double(stock[r])-dot)/den);
+                stat.native_math_max=std::max(stat.native_math_max,std::abs(double(fp[r])-dot)/den);
+                ++stat.math_rows;
+            }
+            ++s.shadow_seen;++stat.nodes;stat.outputs+=p.rows;
+            return true;
+        }catch(...){s.failure=std::current_exception();return false;}
+    }
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
         auto& s=*static_cast<Live*>(u);
         try{
             if(s.failure)return -1;
             rt::Plan p;
-            if(n!=1||!eligible(b,nodes[0],s.mode,p))return 0;
+            if(n!=1||!s.match(b,nodes[0],p))return 0;
             ++s.count.windowed;
-            if(s.mode==Mode::windowed)return 0;
+            if(s.mode==Mode::windowed||s.mode==Mode::shadow)return 0;
             auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
             if(!stream||(s.previous_stream&&s.previous_stream!=stream)){
                 ++s.count.stream_fallback;return 0;
@@ -201,11 +324,11 @@ static double lse(const std::vector<float>& x){
     return m+std::log(sum);
 }
 struct Step {Token fed;std::vector<float> logits;};
-struct Trial {std::vector<Step> steps;Counters count;double prefill_ms{},decode_ms{};unsigned timed_steps{};};
-static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher){
+struct Trial {std::vector<Step> steps;Counters count;ShadowStats shadow;double prefill_ms{},decode_ms{};unsigned timed_steps{},shadow_skipped{};};
+static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,const Trial* teacher,unsigned only_type=0){
     // Live outlives the context, and the context is destroyed before
     // freeing scratch. Warmup uses real decode activations but is not timed.
-    Live native(mode);
+    Live native(mode,only_type);
     auto cp=llama_context_default_params();cp.n_ctx=512;cp.n_batch=128;cp.n_ubatch=128;
     cp.n_threads=20;cp.n_threads_batch=24;
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model,cp),llama_free);
@@ -230,6 +353,7 @@ static Trial run(llama_model* model,const char* prompt,unsigned steps,Mode mode,
         out.steps.push_back({next,std::move(z)});z=out.steps.back().logits;
     }
     out.count=std::move(native.count);
+    out.shadow=std::move(native.shadow_stats);out.shadow_skipped=native.shadow_skipped;
     return out;
 }
 struct Compare{
@@ -255,11 +379,12 @@ struct Compare{
     }
 };
 int main(int argc,char** argv)try{
-    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality]");
+    need(argc>=2&&argc<=5,"usage: rax-live-probe model.gguf [gpu_layers=24] [steps=8] [--require-quality | --diagnose | --shadow]");
     unsigned layers=argc>=3?arg_uint(argv[2],1,256):24;
     unsigned steps=argc>=4?arg_uint(argv[3],2,32):8;
-    bool strict=argc==5&&std::string_view(argv[4])=="--require-quality";
-    need(argc<5||strict,"unknown option");
+    std::string_view option=argc==5?argv[4]:"";
+    bool strict=option=="--require-quality",diagnose=option=="--diagnose",shadow=option=="--shadow";
+    need(argc<5||strict||diagnose||shadow,"unknown option");
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     ck(cudaSetDevice(0));
@@ -286,6 +411,69 @@ int main(int argc,char** argv)try{
     need(stock_ms>0&&stock_timed,"stock timing");
     std::cout<<"rax_decoder mode=stock teacher_tokens="<<2*steps<<" timed_tokens="<<stock_timed
         <<" decode_ms="<<stock_ms<<" tokens_per_second="<<1000*stock_timed/stock_ms<<std::endl;
+    if(diagnose||shadow){
+        Compare control;ShadowStats stats;unsigned skipped=0;
+        for(unsigned j=0;j<2;++j){
+            // Only the first decode token is instrumented. The second
+            // verifies ordinary stock continuation; no shadow TPS claims.
+            auto t=run(model.get(),prompts[j],2,Mode::shadow,&teacher[j]);
+            Trial first;first.steps.assign(teacher[j].steps.begin(),teacher[j].steps.begin()+2);
+            control.add(first,t);
+            for(auto& [type,s]:t.shadow)stats[type].merge(s);
+            skipped+=t.shadow_skipped;
+        }
+        need(!stats.empty(),"no shadow projections");
+        // We must not change stock outputs or the resulting decoder logits.
+        need(control.matches==control.steps&&control.max_diff==0.0,"shadow changed stock decoder");
+        unsigned nodes=0;
+        for(const auto& [type,s]:stats){
+            nodes+=s.nodes;
+            std::cout<<"rax_shadow type="<<type<<" projections="<<s.nodes<<" outputs="<<s.outputs
+                <<" math_rows="<<s.math_rows<<" stock_vs_math_max_normalized="<<s.stock_math_max
+                <<" fp32_vs_math_max_normalized="<<s.native_math_max<<std::endl;
+            for(unsigned k=0;k<3;++k){
+                const auto& e=s.error[k];
+                std::cout<<"rax_shadow_route type="<<type<<" route="<<digit_label(k)
+                    <<" relative_l2_vs_stock="<<e.rel()<<" max_abs_vs_stock="<<e.max_abs
+                    <<" worst_projection_l2="<<e.worst_l2<<" worst_tensor="<<e.worst_tensor<<std::endl;
+            }
+        }
+        std::cout<<"rax_shadow_validated=yes stock_logits_identical=yes projections="<<nodes
+            <<" skipped="<<skipped<<" downstream_stock=yes production_enabled=no"<<std::endl;
+        if(shadow)return 0;
+        // Change one weight type at a time. Use the same complete
+        // windowed stock scheduling policy for all trials and teacher
+        // tokens; no tensor or model is modified. The residual mode is
+        // already precision-qualified against mathematical FP32.
+        double wms=0;unsigned wt=0;Compare wc;
+        for(unsigned j=0;j<2;++j){
+            auto t=run(model.get(),prompts[j],steps,Mode::windowed,&teacher[j]);
+            wc.add(teacher[j],t);wms+=t.decode_ms;wt+=t.timed_steps;
+        }
+        need(wc.matches==wc.steps&&wc.max_diff==0.0&&wms>0&&wt,"ablation stock control");
+        unsigned quality=0,faster=0;
+        for(const auto& [type,s]:stats){
+            (void)s;Compare comp;Counters cnt;double ms=0;unsigned timed=0;
+            for(unsigned j=0;j<2;++j){
+                auto t=run(model.get(),prompts[j],steps,Mode::residual,&teacher[j],type);
+                comp.add(teacher[j],t);cnt.merge(t.count);ms+=t.decode_ms;timed+=t.timed_steps;
+            }
+            need(cnt.projections&&comp.steps&&ms>0&&timed,"ablation did not execute");
+            double agreement=double(comp.matches)/comp.steps,kl=comp.kl/comp.steps;
+            bool pass=agreement==1.0&&kl<=1e-4;
+            bool speed=ms<stock_ms*0.97;
+            quality+=pass;faster+=pass&&speed;
+            std::cout<<"rax_ablation type="<<type<<" mode=residual_mixed teacher_tokens="<<comp.steps
+                <<" top1_agreement="<<agreement<<" mean_kl="<<kl<<" max_abs_logit_diff="<<comp.max_diff
+                <<" tokens_per_second="<<1000*timed/ms<<" speedup_vs_stock="<<stock_ms/ms
+                <<" speedup_vs_all_windowed="<<wms/ms<<" native_projections="<<cnt.projections
+                <<" smoke_quality="<<(pass?"pass":"fail")
+                <<" faster_than_stock_3pct="<<(speed?"yes":"no")<<std::endl;
+        }
+        std::cout<<"rax_ablation_complete=yes qualified_types="<<quality<<" faster_qualified_types="<<faster
+            <<" production_enabled=no"<<std::endl;
+        return 0;
+    }
     double window_ms=0;bool qualified=false;
     for(Mode m:{Mode::windowed,Mode::fp32,Mode::residual}){
         Compare compare;Counters count;double ms=0;unsigned timed=0;
