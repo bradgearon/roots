@@ -27,7 +27,8 @@ class RaxLive {
     ggml_tensor* pending_=nullptr;
     Record* pending_record_=nullptr;
     bool auditing_=true;
-    std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0;
+    unsigned mode_=1; // 1=isolated RAX, 2=isolated stock control, 3=grouped RAX
+    std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
     static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan){
         if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return false;
@@ -60,10 +61,17 @@ class RaxLive {
         if(auditing_)return it==records_.end()||it->second.audited<3;
         return it!=records_.end()&&it->second.plan==plan&&it->second.audited==3&&it->second.exact==3;
     }
-    void launch(ggml_backend_t b,ggml_tensor* t,const Plan& plan,float* dest){
+    // Inputs are reused only inside one contiguous native graph window.
+    // No activation cache survives a stock node, split or decode boundary.
+    static bool overlaps(const void* a,std::size_t an,const void* b,std::size_t bn){
+        const auto x=reinterpret_cast<std::uintptr_t>(a),y=reinterpret_cast<std::uintptr_t>(b);
+        return x<=y?y-x<an:x-y<bn;
+    }
+    void launch(ggml_backend_t b,ggml_tensor* t,const Plan& plan,float* dest,bool prepared=false){
         auto stream=roots_cuda_backend_compute_stream(b);
         require(stream,"RAX live ordered CUDA stream");
-        cuda_ok(roots::rax2::runtime::submit(plan,0,t->src[0]->data,plan.weight_bytes,
+        auto submit=prepared?roots::rax2::runtime::submit_prepared:roots::rax2::runtime::submit;
+        cuda_ok(submit(plan,0,t->src[0]->data,plan.weight_bytes,
             static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),dest,ggml_nbytes(t),
             work_,plan.workspace_bytes,reinterpret_cast<cudaStream_t>(stream)));
     }
@@ -75,7 +83,14 @@ class RaxLive {
         try{
             auto stock_count=s.stock_.window(s.stock_.user,b,n,count);
             if(stock_count<=0||stock_count>count)return stock_count;
-            for(int i=0;i<stock_count;++i){Plan p{};if(s.candidate(b,n[i],p))return i?i:1;}
+            for(int i=0;i<stock_count;++i){
+                Plan p{};if(!s.candidate(b,n[i],p))continue;
+                if(i)return i;
+                if(s.auditing_||s.mode_!=3)return 1;
+                int group=1;
+                for(;group<stock_count;++group){Plan q{};if(!s.candidate(b,n[group],q))break;}
+                return group;
+            }
             return stock_count;
         }catch(...){s.owner_.failure=std::current_exception();return 0;}
     }
@@ -87,6 +102,23 @@ class RaxLive {
         try{
             require(!s.pending_,"RAX live pending stock audit");
             Plan p{};
+            if(!s.auditing_&&s.mode_==3&&count>0&&s.candidate(b,n[0],p)){
+                // Consecutive native nodes use the same backend stream.
+                // Only immediately adjacent, identical source tensors can
+                // share prepared activation codes. Reject output aliasing.
+                const ggml_tensor* prior=nullptr;unsigned prior_cols=0;
+                for(int i=0;i<count;++i){
+                    auto* t=n[i];Plan q{};
+                    require(s.candidate(b,t,q)&&s.owner_.match(t)==SIZE_MAX,"RAX grouped projection binding");
+                    const auto* x=t->src[1];
+                    const bool reuse=prior==x&&prior_cols==q.cols;
+                    s.launch(b,t,q,static_cast<float*>(t->data),reuse);
+                    ++s.launched_;s.prepared_reuses_+=reuse;
+                    const bool alias=overlaps(x->data,ggml_nbytes(x),t->data,ggml_nbytes(t));
+                    prior=alias?nullptr:x;prior_cols=q.cols;
+                }
+                ++s.groups_;return 1;
+            }
             if(count!=1||!s.candidate(b,n[0],p)){
                 if(!s.auditing_&&count==1&&geometry(b,n[0],p))++s.fallback_;
                 return s.stock_.dispatch(s.stock_.user,b,n,count);
@@ -102,7 +134,8 @@ class RaxLive {
                 // Stock remains authoritative; compare before the next window.
                 return 0;
             }
-            s.launch(b,t,p,static_cast<float*>(t->data));++s.launched_;
+            if(s.mode_==2){++s.stock_windows_;return 0;}
+            s.launch(b,t,p,static_cast<float*>(t->data));++s.launched_;++s.groups_;
             return 1;
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }
@@ -130,7 +163,8 @@ class RaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return false;}
     }
 public:
-    explicit RaxLive(Whole& owner):owner_(owner),stock_(owner.hook){
+    explicit RaxLive(Whole& owner,unsigned mode=1):owner_(owner),stock_(owner.hook),mode_(mode){
+        require(mode>=1&&mode<=3,"RAX live mode");
         require(stock_.ordered_only,"RAX requires ordered live graph");
         try{
             cuda_ok(cudaSetDevice(0));cuda_ok(cudaMalloc(&work_,work_bytes_));
@@ -156,9 +190,14 @@ public:
         std::cerr<<"rax_live_audit=yes matrices="<<records_.size()<<" accepted="<<accepted
             <<" comparisons="<<audited_<<" exact="<<exact_<<" relative_l2_max="<<rel
             <<" stock_authoritative=yes prefill_unchanged=yes\n";
+        std::cerr<<"rax_live_mode="<<mode_<<" grouped="<<(mode_==3?"yes":"no")
+            <<" stock_control="<<(mode_==2?"yes":"no")<<"\n";
         auditing_=false;
     }
     std::uint64_t launches()const{return launched_;}
     std::uint64_t fallbacks()const{return fallback_;}
+    std::uint64_t prepared_reuses()const{return prepared_reuses_;}
+    std::uint64_t groups()const{return groups_;}
+    std::uint64_t stock_windows()const{return stock_windows_;}
 };
 }
