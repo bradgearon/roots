@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <filesystem>
+#include <stdexcept>
 #include <iomanip>
 #include <map>
 #include <mutex>
@@ -287,4 +289,71 @@ int run(int argc,wchar_t** argv){
     return cancelled?130:ok?0:code?static_cast<int>(code):1;
 }
 }
+#ifdef ROOTS_UNIFIED_CLI
+namespace {
+namespace fs=std::filesystem;
+fs::path module_path(){
+    std::vector<wchar_t> b(32768);
+    const auto n=GetModuleFileNameW(nullptr,b.data(),static_cast<DWORD>(b.size()));
+    if(!n||n>=b.size())throw std::runtime_error("cannot resolve roots.exe location");
+    return fs::path(std::wstring(b.data(),n));
+}
+fs::path find_root(fs::path p){
+    for(;!p.empty();){
+        if(fs::is_regular_file(p/"scripts"/"roots-model.py"))return p;
+        auto parent=p.parent_path();if(parent==p)break;p=std::move(parent);
+    }
+    return {};
+}
+int native_child(const fs::path& path,int argc,wchar_t** argv,int first){
+    if(!fs::is_regular_file(path)){
+        std::wcerr<<L"Roots native component not built: "<<path.wstring()<<L'\n';return 1;
+    }
+    auto exe=path.wstring();std::vector<const wchar_t*> args{exe.c_str()};
+    for(int i=first;i<argc;++i)args.push_back(argv[i]);
+    args.push_back(nullptr);return run_plain(args);
+}
+int unified(int argc,wchar_t** argv){
+    auto bin=module_path().parent_path(),root=find_root(bin);
+    if(argc<2||std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h"){
+        std::cout<<"roots.exe compile MODEL.gguf [options]\n"
+            <<"roots.exe treemap MODEL.gguf\n"
+            <<"roots.exe requalify --plan PLAN [--rax auto|all|q6|off]\n"
+            <<"roots.exe run --plan PLAN [--rax all|q6|off|plan] [--prompt TEXT | --interactive] [--benchmark N]\n"
+            <<"roots.exe rct [native RCT engine options]\n"
+            <<"roots.exe rax-host [native RAX host arguments]\n"
+            <<"roots.exe runtime [native assembly and mixed runtime commands]\n"
+            <<"roots.exe self-test | --self-test-argv | --self-test-render\n"
+            <<"Model compilation/plan management uses the existing Python planner; RCT and RAX execution are native.\n";
+        return 0;
+    }
+    auto action=std::wstring(argv[1]);
+    if(action==L"--self-test-render"||action==L"--self-test-argv")return run(argc,argv);
+    if(action==L"rct")return native_child(bin/"roots-rct.exe",argc,argv,2);
+    if(action==L"rax-host")return native_child(bin/"roots-rax-host.exe",argc,argv,2);
+    if(action==L"runtime"){
+        auto runtime=bin/"roots-runtime-cli.exe";
+        if(!fs::is_regular_file(runtime)&&!root.empty())runtime=root/"build"/"roots-runtime"/"Release"/"roots-runtime-cli.exe";
+        if(!fs::is_regular_file(runtime)&&!root.empty())runtime=root/"build"/"roots-runtime"/"roots-runtime-cli.exe";
+        return native_child(runtime,argc,argv,1);
+    }
+    std::wstring planner;
+    std::vector<wchar_t> env(32768);
+    auto n=GetEnvironmentVariableW(L"ROOTS_MODEL_PLANNER",env.data(),static_cast<DWORD>(env.size()));
+    if(n&&n<env.size())planner.assign(env.data(),n);
+    else if(!root.empty())planner=(root/"scripts"/"roots-model.py").wstring();
+    if(planner.empty()||!fs::is_regular_file(fs::path(planner))){
+        std::cerr<<"Cannot locate scripts/roots-model.py; set ROOTS_MODEL_PLANNER to its full path.\n";return 1;
+    }
+    std::vector<wchar_t*> forwarded{argv[0],planner.data()};
+    for(int i=1;i<argc;++i)forwarded.push_back(argv[i]);
+    forwarded.push_back(nullptr);
+    return run(argc+1,forwarded.data());
+}
+}
+int wmain(int argc,wchar_t** argv)try{return unified(argc,argv);}
+catch(const std::exception& e){std::cerr<<"roots: "<<e.what()<<'\n';return 1;}
+#else
 int wmain(int argc,wchar_t** argv){return run(argc,argv);}
+#endif
+
