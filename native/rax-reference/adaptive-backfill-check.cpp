@@ -19,6 +19,16 @@ int main()try{
     need(worker.size()==1&&worker[0].incoming==1&&worker[0].outgoing==0);
     need(choose_workers({0,0},{4,4},{1,0}).empty());
     need(choose_workers({0,0},{0,8},{1,0},0).empty());
+    {
+        const std::vector<std::uint64_t> history{0,0,0,0},recent{1,1,8,6};
+        const std::vector<unsigned char> resident{1,1,0,0},locked{1,0,0,0};
+        auto changes=choose_interleaved(history,recent,resident,locked,8,true);
+        need(changes.size()==1&&changes[0].incoming==2&&changes[0].outgoing==1);
+        need(choose_interleaved({0,0},{4,5},{1,0},{0,0},8,true).size()==1);
+        need(choose_interleaved({0,0},{8,9},{1,0},{0,0},8,true).empty());
+        need(choose_interleaved({0,0},{0,1},{1,0},{0,0},8,true).empty());
+        need(choose_interleaved({0,0},{0,8},{1,0},{1,0},8,false).empty());
+    }
     std::uint64_t cases=0,moves=0;
     // Enumerate every four-expert heat vector (0..4), every residency
     // mask, and several limits. Validate order, gain, uniqueness and

@@ -23,13 +23,18 @@ class MappedExecutor final:public Executor {
     // Online workers learn only from retired, actually executed routes.
     // Bound swaps per request and never wait for a pending weight copy.
     std::vector<std::uint64_t> recent_;
+    std::vector<unsigned char> protected_slots_;
+    std::uint64_t recent_gpu_=0,recent_host_=0,async_demotions_=0,demotion_waits_=0;
     unsigned worker_tokens_=0,worker_swaps_=0;
     std::uint64_t worker_batches_=0,worker_replacements_=0;
     static constexpr unsigned worker_interval_=16,worker_batch_=8,worker_request_cap_=64;
+    static constexpr std::size_t worker_dma_batch_=32;
     std::uint64_t evictions_=0,rebalance_batches_=0;
     double rebalance_ms_=0;
     std::vector<std::size_t> queued_,pending_;
-    rt::ExpertRegion* host_table_=nullptr;
+    rt::ExpertRegion* host_table_=nullptr,*demotion_staging_=nullptr;
+    cudaEvent_t demotion_ready_=nullptr;
+    bool demotion_pending_=false;
     rt::ExpertRegion* tables_[2]{};
     unsigned active_table_=0,pending_table_=1;
     cudaEvent_t copy_begin_=nullptr,copy_ready_=nullptr,lane_ready_=nullptr;
@@ -107,6 +112,7 @@ class MappedExecutor final:public Executor {
         if(copy_begin_)(void)cudaEventDestroy(copy_begin_);
         if(copy_ready_)(void)cudaEventDestroy(copy_ready_);
         if(lane_ready_)(void)cudaEventDestroy(lane_ready_);
+        if(demotion_ready_)(void)cudaEventDestroy(demotion_ready_);
         if(lane_)(void)cudaStreamDestroy(lane_);
         if(transfer_)(void)cudaStreamDestroy(transfer_);
         if(scratch_)(void)cudaFree(scratch_);
@@ -118,6 +124,7 @@ class MappedExecutor final:public Executor {
         for(auto* table:tables_)if(table)(void)cudaFree(table);
         if(host_audit_)(void)cudaFreeHost(host_audit_);
         if(host_table_)(void)cudaFreeHost(host_table_);
+        if(demotion_staging_)(void)cudaFreeHost(demotion_staging_);
     }
     std::size_t layer(const Spec& s)const{
         for(std::size_t i=0;i<catalog_.specs.size();++i)if(&catalog_.specs[i]==&s)return i;
@@ -149,7 +156,7 @@ class MappedExecutor final:public Executor {
             need(!resident_[index]&&requested_[index]&&slots_ledger_.slot(index)<capacity_,"mapped publication identity");
             resident_[index]=1;
         }
-        active_table_=pending_table_;pending_.clear();++published_batches_;
+        active_table_=pending_table_;pending_.clear();demotion_pending_=false;++published_batches_;
         return true;
     }
     void enqueue(std::size_t index){
@@ -163,7 +170,12 @@ class MappedExecutor final:public Executor {
         // Both previous compute and previous DMA have retired for the
         // inactive table. Never overwrite an occupied expert slot.
         if(catalog_.workers)std::stable_sort(queued_.begin(),queued_.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
-        pending_.swap(queued_);
+        if(catalog_.elastic_workers&&queued_.size()>worker_dma_batch_){
+            // Publish smaller batches so the next tokens can access
+            // completed promotions instead of waiting for a large upload.
+            pending_.assign(queued_.begin(),queued_.begin()+worker_dma_batch_);
+            queued_.erase(queued_.begin(),queued_.begin()+worker_dma_batch_);
+        }else pending_.swap(queued_);
         pending_table_=1-active_table_;
         if(catalog_.workers)++backfill_batches_;
         if(promotion_error_)ck(cudaMemsetAsync(promotion_error_,0,4,transfer_));
@@ -216,7 +228,7 @@ public:
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
-        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0){
+        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),recent_(entries_,0),protected_slots_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
         need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
@@ -245,6 +257,10 @@ public:
             ck(cudaMalloc(reinterpret_cast<void**>(&audit_),audit_bytes_));
             ck(cudaMalloc(&scratch_,moe_workspace_cap));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),table_bytes_));
+            if(catalog_.elastic_workers){
+                ck(cudaMallocHost(reinterpret_cast<void**>(&demotion_staging_),table_bytes_));
+                ck(cudaEventCreateWithFlags(&demotion_ready_,cudaEventDisableTiming));
+            }
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_));
             for(std::size_t i=0;i<entries_;++i){
                 const auto& r=spans[i];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
@@ -315,6 +331,11 @@ public:
             mem::native_cuda_check(cuStreamGetCtx(reinterpret_cast<CUstream>(stream),&owner),"mapped stream context");
             need(actual&&actual==owner,"mapped stream context mismatch");
             compute_=stream;
+            // Only the metadata handoff gates compute. Weight DMA
+            // continues on both nonblocking lanes after that event.
+            if(demotion_pending_){
+                ck(cudaStreamWaitEvent(compute_,demotion_ready_,0));++demotion_waits_;
+            }
         }
         // Preserve original IDs before allocator reuse, on the same
         // ordered stream. They never travel through the CPU here.
@@ -373,9 +394,9 @@ public:
                 if(catalog_.elastic_workers&&request_active_&&!memo_hit&&recent_[index]!=UINT64_MAX)++recent_[index];
                 if(request_active_&&catalog_.adaptive_backfill&&!ready_)++request_demand_[index];
                 if(memo_hit)++memo_slots_;
-                else if(resident_[index])++gpu_slots_;
+                else if(resident_[index]){++gpu_slots_;if(catalog_.elastic_workers&&request_active_)++recent_gpu_;}
                 else{
-                    ++host_slots_;rcp_materialized_slots_+=ram_table_[index].length<one_;
+                    ++host_slots_;if(catalog_.elastic_workers&&request_active_)++recent_host_;rcp_materialized_slots_+=ram_table_[index].length<one_;
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
@@ -397,7 +418,7 @@ public:
                 // RAM aliases before reusing any victim slot.
                 rebalance(true);
                 for(auto& n:recent_)n/=2;
-                worker_tokens_=0;
+                recent_gpu_=recent_host_=0;worker_tokens_=0;
             }
         }
     }
@@ -415,7 +436,11 @@ public:
         need(!active_&&!request_active_,"mapped request boundary");
         if(ready_){service_promotions(false);ready_refill();ready_->begin();}
         request_active_=true;
-        if(catalog_.elastic_workers){worker_tokens_=worker_swaps_=0;std::fill(recent_.begin(),recent_.end(),0);}
+        if(catalog_.elastic_workers){
+            worker_tokens_=worker_swaps_=0;recent_gpu_=recent_host_=0;
+            std::fill(recent_.begin(),recent_.end(),0);
+            std::fill(protected_slots_.begin(),protected_slots_.end(),0);
+        }
         if(catalog_.adaptive_backfill&&!ready_)std::fill(request_demand_.begin(),request_demand_.end(),0);
     }
     void rebalance(bool online=false){
@@ -430,9 +455,14 @@ public:
         if(!online)rebalance_due_=false;
         if(!capacity_||capacity_==entries_||used_!=capacity_)return;
         const auto start=Clock::now();
-        const auto changes=online?
-            roots::rax2::backfill::choose_workers(heat_,recent_,resident_,
-                std::min(worker_batch_,worker_request_cap_-worker_swaps_)):
+        // When mapped misses dominate, use a larger but bounded batch;
+        // when residency is already good, avoid perturbing the hot set.
+        unsigned batch=worker_batch_;
+        if(recent_host_>recent_gpu_)batch=16;
+        else if(recent_host_<recent_gpu_/8)batch=4;
+        const auto changes=catalog_.elastic_workers?
+            roots::rax2::backfill::choose_interleaved(heat_,recent_,resident_,protected_slots_,
+                online?std::min(batch,worker_request_cap_-worker_swaps_):32u,online):
             roots::rax2::backfill::choose(heat_,resident_);
         if(changes.empty())return;
         slots_ledger_.check(resident_);
@@ -448,8 +478,21 @@ public:
         // fallback for EVERY victim before any slot can be overwritten.
         // Only this small metadata copy waits at the request boundary.
         const auto demotion_table=1-active_table_;
-        ck(cudaMemcpyAsync(tables_[demotion_table],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
-        ck(cudaStreamSynchronize(transfer_));
+        if(catalog_.elastic_workers){
+            // The old compute token is retired. Use independent pinned
+            // staging: host_table_ will be modified by submit_queued.
+            // transfer_ orders demotion before weight copies; lane_
+            // waits on copy_begin_ recorded after demotion. New compute
+            // waits only on demotion_ready_, not on the weight copies.
+            need(!demotion_pending_,"interleaved demotion already pending");
+            std::copy_n(host_table_,entries_,demotion_staging_);
+            ck(cudaMemcpyAsync(tables_[demotion_table],demotion_staging_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
+            ck(cudaEventRecord(demotion_ready_,transfer_));
+            demotion_pending_=true;++async_demotions_;
+        }else{
+            ck(cudaMemcpyAsync(tables_[demotion_table],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
+            ck(cudaStreamSynchronize(transfer_));
+        }
         table_upload_bytes_+=table_bytes_;active_table_=demotion_table;
         for(const auto& change:changes){
             resident_[change.outgoing]=0;requested_[change.outgoing]=0;
@@ -458,7 +501,10 @@ public:
         }
         // Stage 2: reuse only now-unreachable slots. Normal async
         // publication joins both DMA lanes before exposing addresses.
-        for(const auto& change:changes)enqueue(change.incoming);
+        for(const auto& change:changes){
+            enqueue(change.incoming);
+            if(catalog_.elastic_workers)protected_slots_[change.incoming]=1;
+        }
         need(queued_.size()==changes.size(),"mapped replacement reservation");
         submit_queued();++rebalance_batches_;rebalance_ms_+=elapsed(start);
         if(online){
@@ -497,6 +543,8 @@ public:
     bool elastic_workers()const noexcept{return catalog_.elastic_workers;}
     std::uint64_t worker_batches()const noexcept{return worker_batches_;}
     std::uint64_t worker_replacements()const noexcept{return worker_replacements_;}
+    std::uint64_t async_demotions()const noexcept{return async_demotions_;}
+    std::uint64_t demotion_waits()const noexcept{return demotion_waits_;}
     std::uint64_t pool_segments()const noexcept{return segments_.size();}
     std::uint64_t pool_resizes()const noexcept{return resize_count_;}
     std::uint64_t pool_retired_slots()const noexcept{return resize_retired_;}
@@ -602,6 +650,8 @@ public:
             <<" rebalance_batches="<<rebalance_batches_<<" rebalance_ms="<<rebalance_ms_
             <<" elastic_workers="<<(catalog_.elastic_workers?"yes":"no")
             <<" online_worker_batches="<<worker_batches_<<" online_worker_replacements="<<worker_replacements_
+            <<" async_demotion_batches="<<async_demotions_<<" compute_demotion_event_waits="<<demotion_waits_
+            <<" worker_dma_batch_limit="<<(catalog_.elastic_workers?worker_dma_batch_:0)
             <<" gpu_populated_bytes="<<used_*one_<<" gpu_budget_bytes="<<capacity_*one_
             <<" original_omitted_bytes="<<catalog_.weight_bytes
             <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-capacity_*one_

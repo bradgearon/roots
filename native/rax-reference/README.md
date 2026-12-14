@@ -1490,3 +1490,28 @@ split_projection_ms and fused_ms values are sums of valid comparisons
 and split timings exclude preparation. The program cache key changes
 when the implementation digest changes, so an initial recompile after
 this build is expected.
+
+
+### RAX interleaved elastic worker scheduling
+
+Hybrid mode now bounds each DMA submission to 32 expert weights;
+partial queue publication lets subsequent tokens use completed
+promotions while remaining batches are in flight. Demotion uses
+a dedicated pinned table staging allocation and CUDA event instead
+of a blocking host stream synchronization. The borrowed decoder
+stream waits on the metadata event only; both copy lanes are ordered
+after it. Publication of the new GPU aliases still waits for both
+lanes. Previous compute must retire before any victim is reused.
+Resize and shutdown retain their existing retirement requirements.
+
+Online and boundary replacements share a score and a 25% relative
+gain threshold (minimum eight score units). Protect admissions from
+reverse replacement within the request. Online batches vary between
+4 and 16 based on recent mapped vs GPU executed slots; total online
+cap remains 64. The existing 32 boundary cap remains. No new
+background CPU threads are added; four startup I/O workers and
+two nonblocking CUDA transfer lanes remain. Logs expose
+async_demotion_batches and compute_demotion_event_waits, which count
+event dependencies, not measured hardware overlap. Plain workers
+and elastic paths remain matched controls. No change to owner VRAM
+floor or pool admission rules.

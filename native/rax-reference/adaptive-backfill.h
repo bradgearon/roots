@@ -53,6 +53,29 @@ inline std::vector<Replacement> choose_workers(const std::vector<std::uint64_t>&
         if(resident[i]||recent[i]>=2)scores[i]=worker_score(historical[i],recent[i]);
     return choose(scores,resident,limit,8);
 }
+// A unified online/boundary ranking avoids two schedulers undoing each
+// other's promotions. Protect this request's admissions; require a
+// meaningful margin over a resident before spending PCIe bandwidth.
+inline std::vector<Replacement> choose_interleaved(const std::vector<std::uint64_t>& historical,
+        const std::vector<std::uint64_t>& recent,const std::vector<unsigned char>& resident,
+        const std::vector<unsigned char>& protected_slots,std::size_t limit,bool online){
+    if(historical.size()!=recent.size()||recent.size()!=resident.size()||resident.size()!=protected_slots.size())
+        throw std::invalid_argument("interleaved worker ranking geometry");
+    std::vector<std::uint64_t> scores(recent.size());
+    for(std::size_t i=0;i<scores.size();++i){
+        if(resident[i]&&protected_slots[i])scores[i]=UINT64_MAX;
+        else if(resident[i]||!online||recent[i]>=2)
+            scores[i]=worker_score(historical[i],recent[i]);
+    }
+    auto swaps=choose(scores,resident,limit,8);
+    std::vector<Replacement> out;
+    for(auto change:swaps){
+        const auto h=scores[change.incoming],c=scores[change.outgoing];
+        if(protected_slots[change.outgoing]||h-c<std::max<std::uint64_t>(8,c/4))continue;
+        out.push_back(change);
+    }
+    return out;
+}
 // A claim is an allocated or in-flight slot, not proof that its
 // address has been published. The caller must retire the old table
 // before releasing a slot, and both copy lanes before publishing it.
