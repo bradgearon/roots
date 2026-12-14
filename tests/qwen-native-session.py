@@ -643,6 +643,14 @@ def native_channel(engine,output):
         if not 1<=n<=4096 or l>64 or stream not in (0,1): raise RuntimeError("native channel bounds")
         text=read_exact(source,n).decode("utf-8")
         language=read_exact(source,l).decode("utf-8") if l else "english"
+        # Reject unsupported input before mutating any recurrent state.
+        acoustic=engine.acoustic
+        if not text.strip() or (language!="auto" and language not in acoustic.languages):
+            output.write(b"I");output.flush();continue
+        tokens=acoustic.bpe.encode(text)
+        prefix_count=8 if language=="auto" else 9
+        if not tokens or prefix_count+len(tokens)+2+engine.frames>acoustic.capacity:
+            output.write(b"I");output.flush();continue
         def sink(samples):
             pcm=np.asarray(samples,dtype="<f4").reshape(-1)
             if not len(pcm) or len(pcm)>engine.frames*1920 or not np.isfinite(pcm).all():
