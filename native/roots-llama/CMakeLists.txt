@@ -105,6 +105,36 @@ if(ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
     message(FATAL_ERROR "RCT general placement anchor changed")
   endif()
   string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  # Instrument only the generated probe; keep the original encoder source stable.
+  set(old [=[    // Canonical row-major tile order. Keep only one source tile in memory.]=])
+  set(new [=[    const auto total_tiles=uint64_t((s.rows+2047u)/2048u)*((s.cols+4095u)/4096u);
+    const bool progress=std::getenv("ROOTS_PROGRESS")&&std::string(std::getenv("ROOTS_PROGRESS"))=="1";
+    auto tile_progress=[&](const char* phase){
+        if(progress)std::cout<<"rct_tile_progress=yes id="<<s.id<<" done="<<p.tiles.size()
+            <<" total="<<total_tiles<<" phase="<<phase<<std::endl;
+    };
+    // Canonical row-major tile order. Keep only one source tile in memory.]=])
+  string(FIND "${rct_general_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT progress tile anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        auto w=read_tile(f,s,r,c,rows,cols);]=])
+  set(new [=[        tile_progress("read-and-calibrate");
+        auto w=read_tile(f,s,r,c,rows,cols);]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        auto variants=compress(w,{rows,cols,5,0},2);]=])
+  set(new [=[        tile_progress("compress");
+        auto variants=compress(w,{rows,cols,5,0},2);]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[                auto trial=feedback::refine(q,w,train,2.0,2);]=])
+  set(new [=[                tile_progress("refine");
+                auto trial=feedback::refine(q,w,train,2.0,2);]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
+  set(old [=[        p.tiles.push_back({r,c,std::move(o)});weights+=w.size();]=])
+  set(new [=[        p.tiles.push_back({r,c,std::move(o)});weights+=w.size();
+        tile_progress("verified");]=])
+  string(REPLACE "${old}" "${new}" rct_general_text "${rct_general_text}")
   string(PREPEND rct_general_text "#include <cstdlib>\n")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${rct_general_text}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-general-probe.cpp" COPYONLY)
@@ -280,4 +310,13 @@ if(WIN32 AND ROOTS_LLAMA_VMM AND ROOTS_LLAMA_CUDA)
   target_compile_features(roots-array-graph-check PRIVATE cxx_std_17)
   target_compile_definitions(roots-array-graph-check PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
   target_link_libraries(roots-array-graph-check PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
+endif()
+
+if(WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(roots-progress roots-progress.cpp)
+  target_compile_features(roots-progress PRIVATE cxx_std_17)
+  target_compile_definitions(roots-progress PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+  target_link_libraries(roots-progress PRIVATE Threads::Threads)
+  install(TARGETS roots-progress RUNTIME DESTINATION bin)
 endif()
