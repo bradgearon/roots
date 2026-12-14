@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
-        shell: pwsh
+        shell: powershell
     steps:
       - name: Confirm worker and avoid competing with existing speech services
         run: |
