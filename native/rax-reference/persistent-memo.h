@@ -347,8 +347,8 @@ public:
         file_.write(h_[7]+i*h_[3],data.data(),data.size());
         file_.write(h_[6]+i*8,&hash,8);
     }
-    std::uint64_t restore_operations(void* dst){
-        if(!dst||!h_[2])return 0;
+    template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor){
+        if(!h_[2])return 0;
         constexpr std::size_t block=4096;
         std::array<std::uint64_t,block> index{};
         Bytes data(std::size_t(h_[3]),0);
@@ -361,12 +361,18 @@ public:
                 const auto n=first+i;
                 if(file_.read(h_[7]+n*h_[3],data.data(),data.size())&&checksum(data.data(),data.size())==index[i]){
                     std::uint32_t valid=0;if(data.size()>=4)std::memcpy(&valid,data.data(),4);
-                    if(valid){std::memcpy(static_cast<std::uint8_t*>(dst)+n*h_[3],data.data(),data.size());++restored;}
+                    if(valid){if(!visitor(n,data))return restored;++restored;}
                 }
             }
             first+=count;
         }
         return restored;
+    }
+    std::uint64_t restore_operations(void* dst){
+        if(!dst)return 0;
+        return visit_operations([&](std::uint64_t n,const Bytes& data){
+            std::memcpy(static_cast<std::uint8_t*>(dst)+n*h_[3],data.data(),data.size());return true;
+        });
     }
     void kv(std::uint64_t key,const Bytes& data){
         if(!generation_||sizeof(Entry)+data.size()>h_[4])throw std::invalid_argument("RAX KV budget");
@@ -505,6 +511,9 @@ public:
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
     // Startup only; no producer submissions until restoration returns.
     void restore_operations(void* dst){op_restored_=archive_->restore_operations(dst);}
+    template<class Visitor> void visit_operations(Visitor&& visitor){
+        op_restored_=archive_->visit_operations(visitor);
+    }
     bool operation(std::uint64_t index,const void* data,bool wait=false){
         return index<records_&&submit(Kind::operation,index,data,std::size_t(record_bytes_),wait);
     }
