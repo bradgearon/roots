@@ -285,8 +285,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
         SetTextColor(dc,RGB(230,230,230));SetBkMode(dc,TRANSPARENT);
         auto line=(a->paused?"PAUSED | ":"")+a->status;
         TextOutA(dc,8,6,line.c_str(),static_cast<int>(line.size()));
-        const char* help=a->stream?"                            Left/Right: tune   R: reconnect   Space: pause   Q: quit":a->desktop?"Left/Right: motion region   R: rescan   Space: pause   Q: quit":"Left/Right: tune   Up/Down: format   R: rescan   Space: pause   Q: quit";
-        TextOutA(dc,8,std::max<LONG>(24,rc.bottom-20),help,static_cast<int>(std::strlen(help)));
+        const char* help=a->stream?"Left/Right: tune   R: reconnect   Space: pause   Q: quit":a->desktop?"Left/Right: motion region   R: rescan   Space: pause   Q: quit":"Left/Right: tune   Up/Down: format   R: rescan   Space: pause   Q: quit";
+        TextOutA(dc,a->stream?195:8,std::max<LONG>(24,rc.bottom-20),help,static_cast<int>(std::strlen(help)));
         EndPaint(hwnd,&ps);return 0;
     }
     case WM_DESTROY:a->stop=true;PostQuitMessage(0);return 0;
@@ -296,7 +296,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
 int main(int argc,char** argv){
     try{
         app a;
-        if(argc>=2&&std::string_view(argv[1])=="--stream"){
+        if(argc>=2&&std::string_view(argv[1])=="--vlc-check"){
+            if(argc!=2&&argc!=4)throw std::invalid_argument("usage: fabric-video --vlc-check [--vlc-dir DIR]");
+            if(argc==4&&std::string_view(argv[2])!="--vlc-dir")throw std::invalid_argument("expected --vlc-dir");
+            namespace vlc=roots::memory::vlc_preview;
+            vlc::source check(argc==4?std::filesystem::path(argv[3]):vlc::default_directory(),nullptr);
+            std::cout<<"vlc_abi=3 runtime_loaded=yes player_created=yes\n";return 0;
+        }else if(argc>=2&&std::string_view(argv[1])=="--stream"){
             a.stream=true;
             for(int i=1;i<argc;++i){
                 const std::string_view arg=argv[i];
@@ -343,8 +349,8 @@ int main(int argc,char** argv){
         if(a.desktop)(void)SetWindowDisplayAffinity(a.hwnd,0x11); // WDA_EXCLUDEFROMCAPTURE on supported Windows
         if(a.stream){
             a.stream_host=CreateWindowExW(0,L"STATIC",nullptr,WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN|SS_BLACKRECT,0,28,1,1,a.hwnd,nullptr,wc.hInstance,nullptr);
-            a.previous_button=CreateWindowExW(0,L"BUTTON",L"Previous",WS_CHILD|WS_VISIBLE,0,0,85,28,a.hwnd,reinterpret_cast<HMENU>(101),wc.hInstance,nullptr);
-            a.next_button=CreateWindowExW(0,L"BUTTON",L"Next",WS_CHILD|WS_VISIBLE,0,0,85,28,a.hwnd,reinterpret_cast<HMENU>(102),wc.hInstance,nullptr);
+            a.previous_button=CreateWindowExW(0,L"BUTTON",L"Previous",WS_CHILD|WS_VISIBLE,0,0,85,28,a.hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(101)),wc.hInstance,nullptr);
+            a.next_button=CreateWindowExW(0,L"BUTTON",L"Next",WS_CHILD|WS_VISIBLE,0,0,85,28,a.hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(102)),wc.hInstance,nullptr);
             job::check(a.stream_host&&a.previous_button&&a.next_button,"create VLC video host");
             SendMessageW(a.hwnd,WM_SIZE,0,0);
             SetFocus(a.hwnd);

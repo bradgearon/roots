@@ -132,7 +132,9 @@ inline std::vector<std::string> existing_endpoints(){
         if(full.compare(0,prefix.size(),prefix)!=0)continue;
         const auto name=full.substr(prefix.size());
         if(name.empty()||name.size()>64||name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::wstring::npos)continue;
-        out.emplace_back(name.begin(),name.end());
+        std::string ascii;ascii.reserve(name.size());
+        for(wchar_t ch:name)ascii.push_back(static_cast<char>(ch)); // alphabet validated above
+        out.push_back(std::move(ascii));
         if(out.size()>=32)break;
     }while(FindNextFileW(h,&data));
     std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;

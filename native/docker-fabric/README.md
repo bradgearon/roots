@@ -1124,3 +1124,41 @@ It uses actual visible frames, not the synthetic CUDA fixture or
 arbitrary application VRAM. No owner or pipe is needed. Press R to
 rescan while video plays; move the tuner away from the video to avoid
 the self-exclusion mask. Protected content stays masked.
+
+
+### VLC-backed source tuner (Windows)
+
+Install the official 64-bit VLC 3.x desktop distribution. No SDK or
+import library is needed: the tuner dynamically loads libvlc.dll from
+the trusted VLC installation directory, checks the 3.x ABI and resolves
+its media/player APIs. Other preview modes do not load VLC.
+
+    fabric-video.exe --vlc-check
+    fabric-video.exe --stream "R:\videos\sample.mp4"
+    fabric-video.exe --stream "http://127.0.0.1:8090/stream" --stream "R:\videos\sample.mp4"
+
+Optional --vlc-dir "C:\Program Files\VideoLAN\VLC" selects the trusted
+installation directory. The default is ProgramFiles\VideoLAN\VLC.
+File paths use the Windows process's narrow command-line encoding in
+this initial implementation; network URLs should be ASCII/percent
+encoded. VLC accepts supported HTTP(S), RTSP(S), UDP and RTP URLs.
+Only explicitly selected sources are opened; there is no automatic
+network discovery or interception of application streams.
+
+LibVLC demultiplexes, decodes and renders the selected media in a
+native child HWND. It handles the media's aspect ratio and codec
+format; this path does not guess raw layout, perform CUDA readback
+or claim hardware acceleration. Audio is disabled for preview.
+Only one selected source plays at a time; channel switches stop and
+reopen the source, so they may incur buffering. Left/Right tunes
+with wraparound; click the parent status strip for keyboard focus
+if the video child has it. Previous/Next buttons are also available.
+R reconnects, Space requests pause/resume (where supported), Q/Escape
+closes. The decoder is stopped before its target HWND is destroyed.
+Local media can be previewed directly, or use VLC's documented stream
+output to publish a stream you control at an explicit URL.
+
+The desktop capture mode is still separate: it previews visible
+motion and excludes the tuner window from capture where supported.
+Neither mode acquires private application VRAM or protected media
+by bypassing OS/decoder restrictions.
