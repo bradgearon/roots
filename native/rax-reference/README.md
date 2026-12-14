@@ -1327,3 +1327,116 @@ and lifetime memo hits. Prefill includes checkpoint costs. Expert
 slot/group counts include only actually executed operations.
 Actual performance and CUDA/KV restore parity must be measured.
 RCT re-encoding and exact activation-result caching remain separate.
+
+
+### RAX 4.7 — GPU suffix and incremental expert pool
+
+    Start-RaxModelApi.ps1 -Model model.gguf -Selection "gpu@auto+elastic" -GpuLayers 30
+
+The gpu selector reads GGUF architecture and block count, selecting
+the supported Q4_K gate/up geometry within the requested suffix.
+Actual CUDA placement and every node's coverage still must qualify.
+For this 30-layer Gemma catalog, all 30 gate/up tensors can be
+selected when requesting 30 GPU layers. This is not a proof that
+all remaining weights/KV fit, or that changed placement matches a
+lower-offload model. Startup fails closed if the actual model or
+projection qualification fails.
+
++elastic extends +ready. A retained executor owns bounded CUDA
+segments (up to 64 expert slots each) within the shared Fabric RAM
+lease. Grow appends segments; shrink demotes only owners of removed
+suffix segments, publishes their RAM aliases, retires table upload,
+then releases those segments. All retained slot addresses and both
+device table buffers survive. Discard queued/unsubmitted hints,
+drain prior submitted promotions, preserve learned group/operation
+memo and prompt checkpoint. Shrink can round below target by at
+most one segment; allocation pressure stops growth at admitted
+capacity. The resource policy still decides all limits, and rechecks
+actual free memory. Existing modes retain whole-pool resize.
+This is not a new global Fabric allocation API: the exclusive
+trusted executor owns private CUDA segments under its RAM lease.
+No CUDA kernel changes in this step.
+
+
+### RAX 4.8 — lossless compact RAM-ready backing
+
++compact extends +elastic. Use the existing RCP1 transfer assembly
+with optional reversible Q4_K word-plane layout. Encode one layer at
+a time with four source/codec workers, keep only an actually smaller
+encoded expert or its exact raw fallback in pinned RAM. Verify every
+encoded expert by full CPU roundtrip before publication. No lossy
+RVQ/DICT conversion and no second full expanded catalog. The
+independent stock projection oracle reconstructs at most one original
+tensor in its scratch when needed. Original source reads and stored
+RAM bytes are distinct measurements.
+
+The CUDA adapter directly reads the mapped RCP1 representation into
+a bounded eight-expert materialization buffer for actual selected
+compressed misses, then calls the existing qualified raw arithmetic.
+Duplicate IDs share the first selected staging range. Promotion
+expands directly into the destination GPU slot; both copy queues
+retire and an error flag is checked before table publication.
+GPU-resident weights and raw RAM entries continue to use original
+Q4_K. When there are no compressed entries, the normal indirect
+projection is unchanged. This is staged lossless compressed-RAM
+execution, NOT fused arithmetic on RVQ/DICT codes. It may produce
+little or no compression on high-entropy quantized weights; startup
+reports compressed expert count and actual savings. No physical
+traffic or performance claim. Rebuild roots-rax-runtime once for the
+new CUDA materialization functions.
+
+
+### RAX 4.9 — exact activation-result memo
+
+Set ROOTS_RAX_OPERATION_MEMO_MIB=256 (unset/0 disables, max 512).
+Requires +ready, +elastic or +compact. Allocate one bounded mapped
+pinned-RAM record area under the same retained Fabric owner, split
+by immutable model tensor. Each record contains exact FP32 activation
+bits, ordered router IDs and original FP32 projection output. A hash
+only selects a candidate record; compare every key word before reuse.
+Never infer equality from group membership, approximate activations,
+or the hash alone. Records are process-local and may contain sensitive
+activation data; no disk persistence or mesh sharing.
+
+A CUDA lookup kernel on the borrowed ordered decoder stream copies a
+hit's result; the prepared activation and routed projection kernels
+return early, without reading expert weights. On miss run the same
+qualified arithmetic, optionally materializing RCP1 sources, then
+publish a record only after valid status and materialization checks.
+Use system-visible writes before the valid flag; the entire model
+session is single-threaded for decode. No per-projection host wait.
+Kernel dispatch still occurs on hits; speed depends on hit rate and
+mapped-memory costs. The startup qualification repeats an exact
+one-token input and compares all output logits against independent
+stock projections, requiring every selected node to hit on the second
+pass. Failure is fail-closed for the opt-in mode. The cache survives
+expert-pool resizing with its RAM backing.
+
+Telemetry splits logical selected expert slots into GPU, mapped RAM,
+and memo-reused slots. expert_gpu_hit_rate is over executed weight
+slots only; expert_executed_slots and expert_memo_slots are explicit.
+operation_memo_hits/lookups are projection-node counts. Group memo
+still observes actual router IDs even on operation hits. Prompt
+checkpoint reuse is separate. This does not cache complete answers,
+change sampling, or promise faster novel-token decode. Recompile the
+RAX runtime archive; no upstream GGML CUDA rebuild required.
+
+
+### Validation commands for 4.7–4.9
+
+Rebuild the standalone roots-rax-runtime archive and relink the
+retained host/probe against it. Do not rebuild the upstream GGML
+CUDA archive merely for these extensions. The CPU tests exercise
+the slot ledger, lossless RCP reader/codec, and exact memo keys.
+The opt-in rax-ready-extensions-gpu fixture checks mapped RCP
+expansion, raw versus compact routed output, actual memo hits,
+activation/ordered-ID changes under a forced single-record
+collision, duplicate routing IDs, and failure to publish corrupt
+compact input. It does not need a model file.
+
+    cmake --build build/rax-reference --config Release --target roots-rax-runtime rax-ready-extensions-gpu --parallel 4
+    build/rax-reference/Release/rax-ready-extensions-gpu.exe
+
+Then relink roots-rax-host, first try gpu@auto+elastic at 30 GPU
+layers with operation memo unset, then enable the memo, then
++compact. This isolates placement, resizing, memo and representation.

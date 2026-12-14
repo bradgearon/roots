@@ -9,7 +9,8 @@ class MappedExecutor final:public Executor {
     std::vector<std::size_t> refill_order_;
     std::uint64_t ready_prefetch_bytes_=0;
     bool ready_retired_=false;
-    const std::size_t entries_,one_,capacity_,table_bytes_,audit_bytes_;
+    const std::size_t entries_,one_,table_bytes_,audit_bytes_;
+    std::size_t capacity_=0;
     std::vector<const void*> hosts_;
     // resident_ describes the ACTIVE published table only. requested_
     // also includes pending DMA and queued admissions. Never change
@@ -29,8 +30,51 @@ class MappedExecutor final:public Executor {
     cudaStream_t lane_=nullptr;
     std::uint64_t lane_bytes_=0,backfill_batches_=0;
     std::uint32_t* host_audit_=nullptr,*audit_=nullptr;
+    std::uint32_t* promotion_error_=nullptr,*host_promotion_error_=nullptr;
+    rt::ExpertRegion* materialized_table_=nullptr;
+    void* materialized_weights_=nullptr;
+    std::size_t compact_entries_=0;
+    std::uint32_t* operation_records_=nullptr;
+    std::size_t operation_layer_bytes_=0;
+    std::uint64_t operation_hits_=0,operation_lookups_=0,memo_slots_=0;
+    std::uint64_t rcp_promotion_bytes_=0,rcp_materialized_slots_=0,ram_stored_bytes_=0;
     void* scratch_=nullptr;
     std::uint8_t* pool_=nullptr;
+    struct Segment{std::uint8_t* base;std::size_t first,count;};
+    std::vector<Segment> segments_;
+    std::uint64_t resize_count_=0,resize_retired_=0,resize_preserved_=0;
+    static constexpr std::size_t segment_slots_=64;
+    std::uint8_t* slot_address(std::size_t slot)const{
+        need(slot<capacity_,"pool slot extent");
+        if(!catalog_.elastic)return pool_+slot*one_;
+        for(const auto& s:segments_)if(slot>=s.first&&slot-s.first<s.count)
+            return s.base+(slot-s.first)*one_;
+        throw std::runtime_error("elastic slot not allocated");
+    }
+    void free_segments()noexcept{
+        for(const auto& s:segments_)if(cudaFree(s.base)!=cudaSuccess)std::abort();
+        segments_.clear();
+    }
+    // Called under the long-lived Fabric RAM lease, in its retained
+    // native CUDA context. Only the executor owns these raw allocations.
+    // No re-entry into the locked fabric; no addresses escape the session.
+    void grow_segments(std::size_t target){
+        need(catalog_.elastic&&target<=entries_&&target>=capacity_,"elastic grow bounds");
+        while(capacity_<target){
+            const auto count=std::min(segment_slots_,target-capacity_);
+            void* ptr=nullptr;
+            const auto status=cudaMalloc(&ptr,count*one_);
+            if(status==cudaErrorMemoryAllocation){
+                (void)cudaGetLastError();
+                std::cout<<"rax_elastic_allocation_pressure=yes requested_slots="<<target
+                    <<" admitted_slots="<<capacity_<<std::endl;break;
+            }
+            ck(status);
+            segments_.push_back({static_cast<std::uint8_t*>(ptr),capacity_,count});
+            capacity_+=count;
+        }
+        slots_ledger_.resize(capacity_);
+    }
     cudaStream_t transfer_=nullptr,compute_=nullptr;
     std::size_t used_=0;
     bool active_=false;
@@ -38,7 +82,7 @@ class MappedExecutor final:public Executor {
     std::uint64_t promotion_batches_=0,promotion_bytes_=0,distinct_host_uses_=0;
     std::uint64_t published_batches_=0,tokens_pending_at_entry_=0,pending_at_finish_=0;
     double audit_ms_=0,promotion_ms_=0,submit_ms_=0,promotion_event_ms_=0,final_drain_ms_=0;
-    static constexpr std::size_t experts=128,slots=8,packet_words=2*slots;
+    static constexpr std::size_t experts=128,slots=8,packet_words=2*slots+3;
     void retire()noexcept{
         // The borrowed compute stream is owned by the llama context
         // and may already be destroyed during exception unwinding.
@@ -53,6 +97,7 @@ class MappedExecutor final:public Executor {
     }
     void cleanup()noexcept{
         retire();
+        free_segments();
         if(copy_begin_)(void)cudaEventDestroy(copy_begin_);
         if(copy_ready_)(void)cudaEventDestroy(copy_ready_);
         if(lane_ready_)(void)cudaEventDestroy(lane_ready_);
@@ -60,6 +105,10 @@ class MappedExecutor final:public Executor {
         if(transfer_)(void)cudaStreamDestroy(transfer_);
         if(scratch_)(void)cudaFree(scratch_);
         if(audit_)(void)cudaFree(audit_);
+        if(promotion_error_)(void)cudaFree(promotion_error_);
+        if(host_promotion_error_)(void)cudaFreeHost(host_promotion_error_);
+        if(materialized_table_)(void)cudaFree(materialized_table_);
+        if(materialized_weights_)(void)cudaFree(materialized_weights_);
         for(auto* table:tables_)if(table)(void)cudaFree(table);
         if(host_audit_)(void)cudaFreeHost(host_audit_);
         if(host_table_)(void)cudaFreeHost(host_table_);
@@ -86,6 +135,7 @@ class MappedExecutor final:public Executor {
             if(status==cudaErrorNotReady)return false;
             ck(status);
         }
+        if(promotion_error_)need(*host_promotion_error_==0,"compressed promotion failed validation");
         float duration=0;ck(cudaEventElapsedTime(&duration,copy_begin_,copy_ready_));
         promotion_event_ms_+=duration;
         need(active_table_!=pending_table_,"mapped inactive table identity");
@@ -110,6 +160,7 @@ class MappedExecutor final:public Executor {
         pending_.swap(queued_);
         pending_table_=1-active_table_;
         if(catalog_.workers)++backfill_batches_;
+        if(promotion_error_)ck(cudaMemsetAsync(promotion_error_,0,4,transfer_));
         ck(cudaEventRecord(copy_begin_,transfer_));
         if(lane_)ck(cudaStreamWaitEvent(lane_,copy_begin_,0));
         std::size_t ordinal=0;
@@ -117,9 +168,13 @@ class MappedExecutor final:public Executor {
             need(used_<capacity_&&!resident_[index]&&requested_[index]&&hosts_[index],"mapped promotion identity");
             const auto slot=slots_ledger_.claim(index);
             need(slot<capacity_,"mapped slot extent");
-            auto* dst=pool_+slot*one_;
+            auto* dst=slot_address(slot);
             auto stream=lane_&&(ordinal++%2)?lane_:transfer_;
-            ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,stream));
+            if(ram_table_[index].length<one_){
+                need(promotion_error_!=nullptr,"compressed promotion state");
+                ck(rt::expand_ready_rcp1(ram_table_[index],dst,one_,promotion_error_,stream));
+                rcp_promotion_bytes_+=ram_table_[index].length;
+            }else ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,stream));
             if(stream==lane_)lane_bytes_+=one_;
             host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
             ++used_;promotion_bytes_+=one_;
@@ -127,6 +182,7 @@ class MappedExecutor final:public Executor {
         if(lane_){ck(cudaEventRecord(lane_ready_,lane_));ck(cudaStreamWaitEvent(transfer_,lane_ready_,0));}
         ck(cudaMemcpyAsync(tables_[pending_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
         table_upload_bytes_+=table_bytes_;
+        if(promotion_error_)ck(cudaMemcpyAsync(host_promotion_error_,promotion_error_,4,cudaMemcpyDeviceToHost,transfer_));
         ck(cudaEventRecord(copy_ready_,transfer_));++promotion_batches_;
         // The legacy mapped route is the matched synchronous control.
         if(!catalog_.async_promotions)(void)publish_pending(true);
@@ -149,9 +205,10 @@ public:
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr):
         catalog_(catalog),ready_(ready),entries_(catalog.specs.size()*experts),
-        one_(mem::host_size(catalog.specs.front().expert_bytes)),capacity_(mem::host_size(pool_bytes)/one_),
+        one_(mem::host_size(catalog.specs.front().expert_bytes)),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
+        capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
         heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_){
         queued_.reserve(entries_);pending_.reserve(entries_);
@@ -160,8 +217,9 @@ public:
             need(ready_->heat().size()==entries_,"ready group catalog identity");
             heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
         }
-        need(entries_&&capacity_<=entries_&&pool_bytes==capacity_*one_&&
-            spans.size()==entries_+(capacity_?1:0),"mapped session geometry");
+        need(entries_&&pool_bytes%one_==0&&pool_bytes/one_<=entries_&&
+            spans.size()==entries_+(catalog_.operation_memo_bytes?1:0)+(!catalog_.elastic&&capacity_?1:0),"mapped session geometry");
+        if(catalog_.elastic)segments_.reserve(entries_);
         CUdevice device=0;int uva=0,can_map=0;
         mem::native_cuda_check(cuCtxGetDevice(&device),"mapped session device");
         mem::native_cuda_check(cuDeviceGetAttribute(&uva,CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING,device),"mapped UVA support");
@@ -184,24 +242,49 @@ public:
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_));
             for(std::size_t i=0;i<entries_;++i){
                 const auto& r=spans[i];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
-                need(ram&&ram->context()==&context&&r.length==one_,"mapped RAM binding");
+                need(ram&&ram->context()==&context&&r.length&&r.length%4==0&&r.length<=one_&&
+                    (catalog_.compact||r.length==one_),"mapped RAM binding");
                 auto* host=ram->mapped_write(r.offset,r.length);CUdeviceptr alias=0;
                 // cuMemAllocHost allocations are directly accessible in
                 // UVA contexts. Query the actual device alias instead of
                 // assuming a CPU pointer is a valid device address.
                 mem::native_cuda_check(cuMemHostGetDevicePointer(&alias,ram->mapped_write(0,1),0),"map pinned expert device alias");
                 need(alias&&r.offset<=UINT64_MAX-alias,"mapped host offset");alias+=r.offset;
-                need(alias%4==0&&one_<=UINT64_MAX-alias,"mapped host address extent");
-                hosts_[i]=host;ram_table_[i]={std::uint64_t(alias),one_};host_table_[i]=ram_table_[i];
+                need(alias%4==0&&r.length<=UINT64_MAX-alias,"mapped host address extent");
+                hosts_[i]=host;ram_table_[i]={std::uint64_t(alias),r.length};host_table_[i]=ram_table_[i];
+                ram_stored_bytes_+=r.length;compact_entries_+=r.length<one_;
+            }
+            if(catalog_.operation_memo_bytes){
+                const auto& r=spans[entries_];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
+                need(ram&&ram->context()==&context&&r.length==catalog_.operation_memo_bytes&&!r.offset&&
+                    catalog_.operation_memo_slots,"operation memo owner");
+                CUdeviceptr alias=0;
+                mem::native_cuda_check(cuMemHostGetDevicePointer(&alias,ram->mapped_write(0,1),0),"map operation memo");
+                need(alias&&alias%4==0&&r.length<=UINT64_MAX-alias,"operation memo alias");
+                operation_records_=reinterpret_cast<std::uint32_t*>(alias);
+                operation_layer_bytes_=mem::host_size(r.length)/catalog_.specs.size();
+                const auto& p=catalog_.specs.front().ready_plan;
+                const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+                need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots&&
+                    operation_layer_bytes_*catalog_.specs.size()==r.length,"operation memo geometry");
+            }
+            if(compact_entries_){
+                ck(cudaMalloc(reinterpret_cast<void**>(&promotion_error_),4));
+                ck(cudaMallocHost(reinterpret_cast<void**>(&host_promotion_error_),4));
+                ck(cudaMalloc(reinterpret_cast<void**>(&materialized_table_),experts*sizeof(rt::ExpertRegion)));
+                ck(cudaMalloc(&materialized_weights_,slots*one_));
             }
             publish_initial(); // every entry has a valid immutable RAM fallback
+            if(catalog_.elastic){grow_segments(mem::host_size(pool_bytes)/one_);if(ready_)refill_order_=ready_->refill_order(capacity_);}
         }catch(...){cleanup();throw;}
         std::cout<<"rax_moe_mapped_session=yes entries="<<entries_<<" gpu_slot_capacity="<<capacity_
-            <<" gpu_pool_bytes="<<pool_bytes<<" table_bytes="<<table_bytes_<<" token_audit_bytes="<<audit_bytes_
+            <<" gpu_pool_bytes="<<capacity_*one_<<" table_bytes="<<table_bytes_<<" token_audit_bytes="<<audit_bytes_
             <<" all_entries_bound=yes uva=yes can_map_host=yes immutable_backing=yes"
             <<" table_buffers=2 async_promotions="<<(catalog_.async_promotions?"yes":"no")
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
-            <<" ready_group_memo="<<(ready_?"yes":"no")<<" ready_refill_candidates="<<refill_order_.size()<<std::endl;
+            <<" ready_group_memo="<<(ready_?"yes":"no")<<" ready_refill_candidates="<<refill_order_.size()
+            <<" elastic_pool="<<(catalog_.elastic?"yes":"no")<<" pool_segments="<<segments_.size()
+            <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_<<std::endl;
     }
     ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
@@ -231,10 +314,29 @@ public:
         // ordered stream. They never travel through the CPU here.
         auto* packet=audit_+i*packet_words;
         ck(cudaMemcpyAsync(packet+slots,t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
+        if(operation_records_){
+            const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+            need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
+            rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
+                operation_layer_bytes_,catalog_.operation_memo_slots};
+            ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
+                static_cast<const float*>(t->src[1]->data),p.input_bytes,
+                static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
+                packet,p.status_bytes,scratch_,moe_workspace_cap,memo,packet+2*slots+1,
+                materialized_table_,compact_entries_?experts*sizeof(rt::ExpertRegion):0,
+                materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream));
+        }else if(compact_entries_){
+            ck(rt::submit_routed_indirect_compact(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
+                static_cast<const float*>(t->src[1]->data),p.input_bytes,
+                static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
+                packet,p.status_bytes,scratch_,moe_workspace_cap,materialized_table_,experts*sizeof(rt::ExpertRegion),
+                materialized_weights_,slots*one_,packet+2*slots,stream));
+        }else{
         ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
             static_cast<const float*>(t->src[1]->data),p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
             packet,p.status_bytes,scratch_,moe_workspace_cap,stream));
+        }
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
         // Deliberately no host synchronization, table update or
@@ -252,14 +354,21 @@ public:
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
         for(std::size_t i=0;i<catalog_.specs.size();++i){
             const auto* packet=host_audit_+i*packet_words;
+            if(compact_entries_||operation_records_)need(packet[2*slots]==0,"ready routed materialization error");
+            const bool memo_hit=operation_records_&&packet[2*slots+1]!=0;
+            if(operation_records_){
+                need(packet[2*slots+1]<=1&&packet[2*slots+2]<catalog_.operation_memo_slots,"operation memo audit");
+                ++operation_lookups_;operation_hits_+=memo_hit;
+            }
             for(std::size_t j=0;j<slots;++j){
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
                 const auto index=i*experts+packet[slots+j];
                 ++demand_[index];
                 if(request_active_&&catalog_.adaptive_backfill&&!ready_)++request_demand_[index];
-                if(resident_[index])++gpu_slots_;
+                if(memo_hit)++memo_slots_;
+                else if(resident_[index])++gpu_slots_;
                 else{
-                    ++host_slots_;
+                    ++host_slots_;rcp_materialized_slots_+=ram_table_[index].length<one_;
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
@@ -357,11 +466,70 @@ public:
         }
         submit_queued();
     }
+    bool elastic_pool()const noexcept{return catalog_.elastic;}
+    std::uint64_t pool_segments()const noexcept{return segments_.size();}
+    std::uint64_t pool_resizes()const noexcept{return resize_count_;}
+    std::uint64_t pool_retired_slots()const noexcept{return resize_retired_;}
+    std::uint64_t pool_preserved_slots()const noexcept{return resize_preserved_;}
+    void resize_pool(std::uint64_t bytes){
+        need(catalog_.elastic&&!active_&&!request_active_&&bytes%one_==0&&bytes/one_<=entries_,
+            "elastic pool resize boundary");
+        const auto target=mem::host_size(bytes)/one_;
+        const auto previous=capacity_;
+        if(target==previous)return;
+        // Retire in-flight transfers. Drop unsubmitted hints; they can
+        // be recovered from the persistent ready profile. Never change
+        // an address used by a live token.
+        (void)publish_pending(true);
+        for(auto e:queued_){need(!resident_[e],"elastic queued resident");requested_[e]=0;}
+        queued_.clear();
+        slots_ledger_.check(resident_);
+        const auto old_used=used_;
+        if(target<capacity_){
+            std::size_t keep=segments_.size(),new_capacity=capacity_;
+            while(new_capacity>target){--keep;new_capacity=segments_[keep].first;}
+            std::vector<std::size_t> victims;
+            for(std::size_t e=0;e<entries_;++e)
+                if(resident_[e]&&slots_ledger_.slot(e)>=new_capacity){
+                    victims.push_back(e);host_table_[e]=ram_table_[e];
+                }
+            // Demote every victim before releasing physical segments.
+            if(!victims.empty()){
+                const auto next=1-active_table_;
+                ck(cudaMemcpyAsync(tables_[next],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
+                ck(cudaStreamSynchronize(transfer_));
+                table_upload_bytes_+=table_bytes_;active_table_=next;
+                for(auto e:victims){
+                    resident_[e]=requested_[e]=0;slots_ledger_.release(e);
+                    --used_;++evictions_;++resize_retired_;
+                    if(ready_)ready_->retire(1);
+                }
+            }
+            slots_ledger_.resize(new_capacity);
+            while(segments_.size()>keep){
+                ck(cudaFree(segments_.back().base));segments_.pop_back();
+            }
+            capacity_=new_capacity;
+        }else grow_segments(target);
+        slots_ledger_.check(resident_);
+        ++resize_count_;resize_preserved_+=std::min(old_used,used_);
+        if(ready_)refill_order_=ready_->refill_order(capacity_);
+        std::cout<<"rax_elastic_resize=yes old_pool_bytes="<<previous*one_
+            <<" target_bytes="<<bytes<<" actual_pool_bytes="<<capacity_*one_
+            <<" preserved_experts="<<std::min(old_used,used_)
+            <<" retired_experts="<<old_used-std::min(old_used,used_)
+            <<" segments="<<segments_.size()<<" table_retained=yes"<<std::endl;
+    }
     std::uint64_t pool_bytes()const noexcept{return capacity_*one_;}
     std::uint64_t populated_bytes()const noexcept{return std::uint64_t(std::count(resident_.begin(),resident_.end(),static_cast<unsigned char>(1)))*one_;}
     std::uint64_t selected_slots()const noexcept{return stats.slots;}
     std::uint64_t gpu_slots()const noexcept{return gpu_slots_;}
     std::uint64_t upload_bytes()const noexcept{return promotion_bytes_;}
+    std::uint64_t operation_lookups()const noexcept{return operation_lookups_;}
+    std::uint64_t operation_hits()const noexcept{return operation_hits_;}
+    std::uint64_t memo_slots()const noexcept{return memo_slots_;}
+    std::uint64_t rcp_promotion_bytes()const noexcept{return rcp_promotion_bytes_;}
+    std::uint64_t rcp_materialized_slots()const noexcept{return rcp_materialized_slots_;}
     std::uint64_t evictions()const noexcept{return evictions_;}
     std::uint64_t rebalance_batches()const noexcept{return rebalance_batches_;}
     bool adaptive_backfill()const noexcept{return catalog_.adaptive_backfill;}
@@ -373,7 +541,7 @@ public:
         slots_ledger_.check(resident_);
         ready_->retire(used_);ready_retired_=true;
         std::cout<<"rax_moe_ready_retirement=yes retired_gpu_copies="<<used_
-            <<" ram_ready_bytes="<<catalog_.weight_bytes
+            <<" ram_ready_bytes="<<ram_stored_bytes_
             <<" memo_groups="<<ready_->group_count()<<" cumulative_retired_experts="<<ready_->retired()
             <<" gpu_to_ram_copy_bytes=0 packed_format=Q4_K"<<std::endl;
     }
@@ -387,7 +555,8 @@ public:
              used_+queued_.size()<=capacity_,"mapped publication accounting");
         slots_ledger_.check(resident_);
         need(!active_&&token_count_&&stats.nodes==token_count_*catalog_.specs.size()&&
-             stats.slots==stats.nodes*slots&&stats.slots==host_slots_+gpu_slots_&&
+             stats.slots==stats.nodes*slots&&stats.slots==host_slots_+gpu_slots_+memo_slots_&&
+             operation_hits_<=operation_lookups_&&memo_slots_==operation_hits_*slots&&
              promotion_bytes_/one_==used_+evictions_&&promotion_bytes_%one_==0&&used_==slots_ledger_.size()&&used_<=capacity_&&
              used_==std::count(resident_.begin(),resident_.end(),static_cast<unsigned char>(1)),
              "mapped session byte/count conservation");
@@ -395,15 +564,20 @@ public:
             need(stats.by_tensor.at(spec.name)==token_count_,"mapped tensor coverage");
         std::cout<<"rax_moe_mapped_cache=yes native_nodes="<<stats.nodes<<" tokens="<<token_count_
             <<" selected_slots="<<stats.slots<<" gpu_slots="<<gpu_slots_<<" mapped_host_slots="<<host_slots_
+            <<" memo_slots="<<memo_slots_<<" operation_memo_lookups="<<operation_lookups_
+            <<" operation_memo_hits="<<operation_hits_
             <<" logical_mapped_selected_bytes="<<host_slots_*one_<<" unique_host_requests_per_token_sum="<<distinct_host_uses_
             <<" promoted_experts="<<used_<<" gpu_evictions="<<evictions_<<" gpu_pool_bytes="<<capacity_*one_
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
             <<" rebalance_batches="<<rebalance_batches_<<" rebalance_ms="<<rebalance_ms_
-            <<" gpu_populated_bytes="<<used_*one_<<" gpu_budget_bytes="<<catalog_.budget
+            <<" gpu_populated_bytes="<<used_*one_<<" gpu_budget_bytes="<<capacity_*one_
             <<" original_omitted_bytes="<<catalog_.weight_bytes
             <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-capacity_*one_
             <<" uploaded_weight_bytes="<<promotion_bytes_<<" promotion_batches="<<promotion_batches_
+            <<" rcp_promotion_source_bytes="<<rcp_promotion_bytes_<<" rcp_materialized_slots="<<rcp_materialized_slots_
+            <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_
             <<" metadata_upload_bytes="<<table_upload_bytes_<<" id_read_bytes="<<stats.id_read_bytes
+            <<" extended_audit_bytes="<<token_count_*catalog_.specs.size()*3*sizeof(std::uint32_t)
             <<" status_read_bytes="<<stats.status_read_bytes<<" audit_reads="<<token_count_
             <<" adapter_projection_host_waits=0 token_boundary_audit_ms="<<audit_ms_
             <<" token_boundary_promotion_ms="<<promotion_ms_<<" dispatch_submit_ms="<<submit_ms_

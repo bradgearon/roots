@@ -2,6 +2,9 @@
 class StockKernelExecutor final:public Executor{
     const Catalog& catalog_;
     std::vector<const void*> slabs_;
+    struct SourceRegion{const void* data;std::size_t bytes;};
+    std::vector<SourceRegion> encoded_;
+    std::vector<std::uint32_t> expanded_;
     ggml_backend_t backend_=nullptr;
     ggml_backend_buffer_t weights_=nullptr;
     ggml_context* graph_ctx_=nullptr;
@@ -37,6 +40,20 @@ public:
         need(spans.size()>=catalog.specs.size()*128,"oracle source coverage");
         for(std::size_t i=0;i<catalog.specs.size();++i){
             const auto& spec=catalog.specs[i];
+            if(catalog_.compact){
+                const auto& first=spans[i*128];
+                auto* ram=dynamic_cast<mem::native_cuda_ram*>(first.data);
+                need(ram&&ram->context()==&context,"oracle compact slab owner");
+                bool contiguous=true;
+                for(unsigned e=0;e<128;++e){
+                    const auto& r=spans[i*128+e];
+                    need(r.data==first.data&&r.length&&r.length<=spec.expert_bytes&&r.length%4==0,"oracle compact region");
+                    encoded_.push_back({ram->mapped_write(r.offset,r.length),mem::host_size(r.length)});
+                    contiguous=contiguous&&r.length==spec.expert_bytes&&r.offset==first.offset+e*spec.expert_bytes;
+                }
+                slabs_.push_back(contiguous?ram->mapped_write(first.offset,spec.weight_bytes):nullptr);
+                continue;
+            }
             const auto& first=spans[i*128];
             auto* ram=dynamic_cast<mem::native_cuda_ram*>(first.data);
             need(ram&&ram->context()==&context&&!first.offset&&first.length==spec.expert_bytes,
@@ -66,7 +83,18 @@ public:
             ggml_are_same_stride(&weight_,original)&&ggml_nbytes(&weight_)==spec.weight_bytes&&
             ggml_nbytes(original)==spec.weight_bytes,"oracle original weight layout");
         // Full original tensor, no compact remapping or RAX arithmetic.
-        ggml_backend_tensor_set(&weight_,slabs_[i],0,mem::host_size(spec.weight_bytes));
+        const void* raw=slabs_[i];
+        if(!raw){
+            need(catalog_.compact&&encoded_.size()==catalog_.specs.size()*128,"oracle compact source coverage");
+            expanded_.resize(mem::host_size(spec.weight_bytes)/4);
+            for(unsigned e=0;e<128;++e){
+                const auto& r=encoded_[i*128+e];
+                roots::rax2::rcp_ready::decode(r.data,r.bytes,
+                    expanded_.data()+e*mem::host_size(spec.expert_bytes)/4,mem::host_size(spec.expert_bytes));
+            }
+            raw=expanded_.data();
+        }
+        ggml_backend_tensor_set(&weight_,raw,0,mem::host_size(spec.weight_bytes));
         out_=*t;out_.src[0]=&weight_;
         need(!roots_rct_omitted(out_.src[0])&&ggml_backend_supports_op(backend_,&out_),"oracle stock operation");
         need(ggml_backend_graph_compute(backend_,graph_)==GGML_STATUS_SUCCESS,"oracle stock projection failed");
