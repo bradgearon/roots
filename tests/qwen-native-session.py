@@ -124,6 +124,15 @@ class Recurrent:
     def step(self,x,head=0): return self._step(x,head,b"S")
     def prefill(self,x): self._step(x,0,b"P")
     def logits(self,x,head=0): return self._step(x,head,b"L")[1]
+    def prefill_batch(self,rows,final=False):
+        x=np.asarray(rows,dtype="<f4").reshape(-1,self.d)
+        if not len(x): raise ValueError("empty prefill batch")
+        self.proc.stdin.write((b"F" if final else b"A")+struct.pack("<I",len(x))+x.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native batch prefill")
+        if final:
+            h=np.frombuffer(read_exact(self.proc.stdout,self.d*4),dtype="<f4").copy()
+            scores=np.frombuffer(read_exact(self.proc.stdout,self.vocab*4),dtype="<f4").copy()
+            return h,scores
     def close(self):
         try:
             if self.proc.poll() is None:
@@ -223,12 +232,11 @@ class Acoustic:
         first=None;stop="limit"
         if self.prefix_language!=language:
             self.talker.reset()
-            for x in prefix: self.talker.prefill(x)
+            self.talker.prefill_batch(prefix)
             self.talker.mark_prefix();self.prefix_language=language;self.prefix_count=len(prefix)
         else: self.talker.restore_prefix()
         rng=np.random.default_rng(seed);frames=[];seen=[]
-        for x in prompt[:-1]: self.talker.prefill(x)
-        h,scores=self.talker.step(prompt[-1])
+        h,scores=self.talker.prefill_batch(prompt,final=True)
         for i in range(max_frames):
             eos=self.cs["eos"];eos_score=float(scores[eos]);scores[2048:]=-np.inf;scores[eos]=eos_score if i>=min_frames else -np.inf
             c0=self.sample(scores,rng,repeat=seen)
@@ -271,27 +279,64 @@ class CodecProcess:
     __enter__=Recurrent.__enter__
     __exit__=Recurrent.__exit__
 
+def file_digest(path):
+    h=hashlib.sha256()
+    with pathlib.Path(path).open("rb") as stream:
+        for chunk in iter(lambda:stream.read(8*1024*1024),b""): h.update(chunk)
+    return h.hexdigest()
+
+def cached_codec_plans(codec,work,frames):
+    import json
+    import concurrent.futures
+    # Only deterministic model data and synthetic validation activations are
+    # cached here. No reference recording, voice embedding, or request text.
+    inputs=[codec,ROOT/"tests/prepare-qwen-native-stack.py",
+            ROOT/"tests/prepare-qwen-native-dac.py",ROOT/"native/memory-fabric/audio-model-ranges.py"]
+    identity={"version":1,"frames":frames,"numpy":np.__version__,
+              "sha256":[file_digest(p) for p in inputs]}
+    key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
+    folder=work/"codec-cache"/key
+    folder.mkdir(parents=True,exist_ok=True)
+    def prepare_one(name,script,args):
+        target=folder/(name+".bin");manifest=folder/(name+".json")
+        try:
+            saved=json.loads(manifest.read_text(encoding="utf-8"))
+            if saved=={"size":target.stat().st_size,"sha256":file_digest(target)}:
+                print("qwen_tts_plan_cache_hit="+name,flush=True)
+                return target
+        except (OSError,ValueError,KeyError): pass
+        print("qwen_tts_plan_started="+name,flush=True)
+        with tempfile.TemporaryDirectory(prefix=name+"-",dir=folder) as tmp:
+            tmp=pathlib.Path(tmp)
+            output=tmp/"fixture.bin"
+            env=dict(os.environ,OPENBLAS_NUM_THREADS="4",MKL_NUM_THREADS="4",OMP_NUM_THREADS="4")
+            with (work/(name+".log")).open("wb") as log:
+                result=subprocess.run([sys.executable,str(ROOT/script),"--model",str(codec),
+                    *args,"--rows",str(frames),"--output",str(output)],stdout=log,stderr=subprocess.STDOUT,env=env)
+            if result.returncode:
+                print(f"qwen_tts_plan_failed={name} exit={result.returncode}",flush=True)
+                result.check_returncode()
+            saved={"size":output.stat().st_size,"sha256":file_digest(output)}
+            if not saved["size"]: raise RuntimeError("empty codec plan")
+            sidecar=tmp/"identity.json";sidecar.write_text(json.dumps(saved),encoding="utf-8")
+            os.replace(output,target);os.replace(sidecar,manifest)
+        print("qwen_tts_plan_ready="+name,flush=True)
+        return target
+    # Independent reference programs can prepare simultaneously; limit each
+    # NumPy BLAS process to avoid exhausting all host cores.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        a=pool.submit(prepare_one,"codec-plan","tests/prepare-qwen-native-stack.py",["--stack","codec","--codes"])
+        b=pool.submit(prepare_one,"dac-plan","tests/prepare-qwen-native-dac.py",["--upsample"])
+        return a.result(),b.result()
+
 class TTS:
     def __init__(self,build,model,codec,voice,work,frames):
         self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
         try:
             print("qwen_tts_startup_stage=acoustic",flush=True)
             self.acoustic=self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work))
-            cp=work/"codec.bin";dp=work/"dac.bin"
-            # Generate independent fixed-shape warmup fixtures once per session.
-            # The PCM and embeddings are never put in repository files.
             print("qwen_tts_startup_stage=codec_plans",flush=True)
-            for command,name in [
-                ([sys.executable,ROOT/"tests/prepare-qwen-native-stack.py","--model",codec,"--stack","codec","--codes","--rows",frames,"--output",cp],"codec-plan"),
-                ([sys.executable,ROOT/"tests/prepare-qwen-native-dac.py","--model",codec,"--upsample","--rows",frames,"--output",dp],"dac-plan")
-            ]:
-                print("qwen_tts_plan_started="+name,flush=True)
-                with (work/(name+".log")).open("wb") as log:
-                    result=subprocess.run([str(x) for x in command],stdout=log,stderr=subprocess.STDOUT)
-                if result.returncode:
-                    print(f"qwen_tts_plan_failed={name} exit={result.returncode}",flush=True)
-                    result.check_returncode()
-                print("qwen_tts_plan_ready="+name,flush=True)
+            cp,dp=cached_codec_plans(codec,work,frames)
             print("qwen_tts_startup_stage=codec_graph",flush=True)
             self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log"))
             print("qwen_tts_startup_stage=dac_graph",flush=True)
