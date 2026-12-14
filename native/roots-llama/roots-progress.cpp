@@ -63,7 +63,7 @@ struct Matrix{std::string name,state="queued",phase;uint64_t done=0,total=0;};
 struct State{
     std::mutex mutex;
     uint64_t stage=0,count=10,done=0,total=0;
-    std::string title="Initializing",detail="Starting model planner",units,activity,receipt,error,completed,last;
+    std::string title="Initializing",detail="Starting model planner",units,unit_kind="bytes",activity,receipt,error,completed,last;
     std::map<uint64_t,Matrix> matrices;
     void consume(std::string line){
         if(!line.empty()&&line.back()=='\r')line.pop_back();
@@ -73,8 +73,8 @@ struct State{
             const auto& k=f[1];
             if(k=="stage"&&f.size()>=6){
                 stage=num(f[2]);count=std::max<uint64_t>(1,num(f[3]));title=f[4];detail=f[5];
-                done=total=0;units.clear();activity.clear();
-            }else if(k=="units"&&f.size()>=5){done=num(f[2]);total=num(f[3]);units=f[4];}
+                done=total=0;units.clear();unit_kind="bytes";activity.clear();
+            }else if(k=="units"&&f.size()>=5){done=num(f[2]);total=num(f[3]);units=f[4];unit_kind=f.size()>=6?f[5]:"bytes";}
             else if(k=="matrix"&&f.size()>=6){auto& m=matrices[num(f[2])];m.name=f[3];m.total=num(f[4]);m.state=f[5];}
             else if(k=="matrix_state"&&f.size()>=4){auto& m=matrices[num(f[2])];m.state=f[3];if(m.state=="complete")m.done=m.total;}
             else if(k=="tile"&&f.size()>=6){auto& m=matrices[num(f[2])];m.done=num(f[3]);m.total=num(f[4]);m.phase=f[5];}
@@ -178,7 +178,10 @@ void render(State& s,Clock::time_point started,Renderer& renderer,bool final=fal
     if(s.stage==4){
         desc=std::to_string(active)+" active | "+std::to_string(complete)+"/"+std::to_string(s.matrices.size())+" matrices | "+std::to_string(d)+"/"+std::to_string(t)+" verified tiles";
         for(auto& pair:s.matrices){auto& m=pair.second;if(m.state=="encoding"){desc+=" | "+m.name+" "+m.phase;break;}}
-    }else if(t>1)desc+=" | "+std::to_string(d/1048576)+"/"+std::to_string(t/1048576)+" MiB";
+    }else if(t>0&&!final){
+        if(s.unit_kind=="bytes")desc+=" | "+std::to_string(d/1048576)+"/"+std::to_string(t/1048576)+" MiB";
+        else desc+=" | "+std::to_string(d)+"/"+std::to_string(t)+" "+s.unit_kind;
+    }
     std::string last=s.activity.empty()?s.detail:s.activity;
     if(final){if(!s.error.empty())last=s.error;else if(success)last="Qualified plan "+s.completed;else if(!s.last.empty())last=s.last;}
     const Lines lines{clip(top.str(),width),clip(desc,width),clip(last,width)};
