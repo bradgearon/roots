@@ -3,6 +3,7 @@
 #include "rax-plan.h"
 #include "fixture-source.h"
 #include "../memory-fabric/row-workers.h"
+#include "../memory-fabric/tensor-ggml-lowering.h"
 #include <cmath>
 #include <filesystem>
 #include <span>
@@ -72,6 +73,46 @@ inline void rax_packed_project(std::span<const uint8_t> raw,unsigned rows,unsign
         }
     });
     ++ws.calls;
+}
+// The common RAX Plan supports exact FP32 activations as well as the
+// explicit int8 oracle. Borrow existing Roots allocation spans; no weights,
+// activation quantization, extra model state or staging is introduced.
+namespace tensor=roots::memory::compute::tensor;
+template<tensor::dtype Type> inline void project_rows_fp32(const runtime::Plan& p,
+        const unsigned char* weights,const unsigned char* input,unsigned char* output,
+        unsigned tokens,RowWorkers& workers){
+    for(unsigned token=0;token<tokens;++token){
+        const auto* x=input+size_t(token)*p.cols*4;
+        auto* y=output+size_t(token)*p.rows*4;
+        workers.rows(p.rows,[&](unsigned first,unsigned last){
+            for(unsigned row=first;row<last;++row){
+                float v=0;
+                for(unsigned k=0;k<p.cols;++k)
+                    v=std::fma(tensor::read_f32(x,k),tensor::read_quantized(Type,weights,uint64_t(row)*p.cols+k),v);
+                tensor::write_f32(y,row,v);
+            }
+        });
+    }
+}
+inline void submit_fp32(const runtime::Plan& plan,std::span<const unsigned char> weights,
+        std::span<const unsigned char> input,std::span<unsigned char> output,
+        unsigned tokens,RowWorkers& workers){
+    runtime::Plan expected;
+    need(runtime::prepare_plan(expected,plan.type,plan.rows,plan.cols,1,runtime::Route::fp32)&&
+         expected==plan&&tokens&&tokens<=256&&weights.size()==plan.weight_bytes&&
+         input.size()==uint64_t(tokens)*plan.cols*4&&output.size()==uint64_t(tokens)*plan.rows*4,
+         "RAX CPU submission geometry");
+    switch(plan.type){
+    case 2:project_rows_fp32<tensor::dtype::q4_0>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 3:project_rows_fp32<tensor::dtype::q4_1>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 6:project_rows_fp32<tensor::dtype::q5_0>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 7:project_rows_fp32<tensor::dtype::q5_1>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 8:project_rows_fp32<tensor::dtype::q8_0>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 12:project_rows_fp32<tensor::dtype::q4_k>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 13:project_rows_fp32<tensor::dtype::q5_k>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    case 14:project_rows_fp32<tensor::dtype::q6_k>(plan,weights.data(),input.data(),output.data(),tokens,workers);break;
+    default:throw std::invalid_argument("RAX CPU dtype");
+    }
 }
 class RaxPackedMatrix {
     runtime::Plan plan_{};
