@@ -2,6 +2,7 @@
 No reference audio, generated audio or raw engine logs are uploaded.
 """
 import argparse
+import array
 import base64
 import hashlib
 import http.client
@@ -47,14 +48,26 @@ def request(port,method,path,payload=None):
         return b"".join(parts),first,(time.perf_counter()-start)*1000
     finally: conn.close()
 
-def pcm_result(raw,fmt):
+def pcm_bytes(raw,fmt):
     if fmt=="wav":
         with wave.open(io.BytesIO(raw),"rb") as f:
             if (f.getframerate(),f.getnchannels(),f.getsampwidth())!=(24000,1,2):
                 raise RuntimeError("expected 24kHz mono PCM16")
             raw=f.readframes(f.getnframes())
     if not raw or len(raw)%2 or raw.startswith(b"RIFF"): raise RuntimeError("invalid PCM")
+    return raw
+
+def pcm_result(raw,fmt):
+    raw=pcm_bytes(raw,fmt)
     return len(raw)/48000,hashlib.sha256(raw).hexdigest()
+
+def pcm_difference(left,right):
+    if len(left)!=len(right): return {"same_length":False,"max_lsb":None,"changed_samples":None}
+    x=array.array('h');x.frombytes(left)
+    y=array.array('h');y.frombytes(right)
+    if sys.byteorder!='little': x.byteswap();y.byteswap()
+    diff=[abs(a-b) for a,b in zip(x,y)]
+    return {"same_length":True,"max_lsb":max(diff,default=0),"changed_samples":sum(v!=0 for v in diff)}
 
 def compare_one(a,kind,exe,work):
     port=free_port(); work.mkdir(parents=True,exist_ok=True)
@@ -80,7 +93,7 @@ def compare_one(a,kind,exe,work):
         cmd=[str(exe),"--model",str(talker),"--codec",str(codec),"--alias","compare-tts",
              "--host","127.0.0.1","--port",str(port),"--lang","english"]
     log_path=work/"server.log"
-    rows=[]
+    rows=[]; first_pcm={}; parity=[]
     with log_path.open("wb") as log:
         start=time.perf_counter()
         proc=subprocess.Popen(cmd,env=env,cwd=str(exe.parent),stdout=log,stderr=subprocess.STDOUT)
@@ -104,7 +117,13 @@ def compare_one(a,kind,exe,work):
             for i in range(a.repeat):
                 for fmt in ("pcm","wav"):
                     raw,first,elapsed=request(port,"POST","/v1/audio/speech",{**payload,"response_format":fmt})
-                    seconds,digest=pcm_result(raw,fmt)
+                    samples=pcm_bytes(raw,fmt)
+                    seconds,digest=len(samples)/48000,hashlib.sha256(samples).hexdigest()
+                    first_pcm.setdefault(fmt,samples)
+                    if native and kind!='roots' and fmt in a.reference_pcm:
+                        check=pcm_difference(a.reference_pcm[fmt],samples)
+                        parity.append({"format":fmt,"index":i+1,**check})
+                        print(json.dumps({"backend":kind,"reference_parity":check,"format":fmt,"index":i+1}),flush=True)
                     row={"backend":kind,"index":i+1,"format":fmt,"first_byte_ms":first,
                          "elapsed_ms":elapsed,"audio_seconds":seconds,"rtf":elapsed/1000/seconds,
                          "pcm_sha256":digest}
@@ -113,6 +132,8 @@ def compare_one(a,kind,exe,work):
             if proc.poll() is None: proc.terminate()
             try: proc.wait(timeout=15)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
+    if kind=='roots': a.reference_pcm.update(first_pcm)
+    format_parity=pcm_difference(first_pcm['pcm'],first_pcm['wav'])
     # Print numeric-only per-stage timing records, never raw text or audio.
     stage_rows=[]
     for line in log_path.read_text(errors="replace").splitlines():
@@ -159,7 +180,7 @@ def compare_one(a,kind,exe,work):
                         ("first_byte_ms","elapsed_ms","audio_seconds","rtf")}
     return {"startup_ms":startup,"voice_registration_ms":voice_ms,"warmup_ms":warm_ms,
             "frame_graph_verified":graph_active if native else None,"warp_reduction_verified":warp_verified if native else None,"shared_storage_verified":shared_verified if native else None,"formats":summaries,
-            "stages":stage_rows,
+            "stages":stage_rows,"format_parity":format_parity,"reference_parity":parity,
             "pcm_hashes":{fmt:sorted({r["pcm_sha256"] for r in rows if r["format"]==fmt}) for fmt in ("pcm","wav")}}
 
 def main():
@@ -187,7 +208,7 @@ def main():
     for path in (a.reference,a.models/"tts"/"qwen-talker-0.6b-base-Q8_0.gguf",a.models/"tts"/"qwen-tokenizer-12hz-Q8_0.gguf",a.native_build/"roots-qwen-native-recurrent.exe"):
         if not path.is_file(): raise FileNotFoundError(path)
     a.work.mkdir(parents=True,exist_ok=True)
-    result={}
+    result={};a.reference_pcm={}
     cases=[("ggml",baseline),("roots",roots)]
     if a.compare_overlap: cases.append(("roots-overlap",roots))
     if a.compare_warp: cases.append(("roots-warp",roots))
@@ -200,6 +221,8 @@ def main():
         result["warp_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-warp"]["pcm_hashes"])
     if a.compare_shared:
         result["shared_pcm_parity"]=(result["roots"]["pcm_hashes"]==result["roots-shared"]["pcm_hashes"])
+        checks=result["roots-shared"]["reference_parity"]
+        result["shared_within_one_lsb"]=bool(checks) and all(x["same_length"] and x["max_lsb"]<=1 for x in checks)
     print("COMPARISON "+json.dumps(result),flush=True)
     (a.work/"comparison.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
 

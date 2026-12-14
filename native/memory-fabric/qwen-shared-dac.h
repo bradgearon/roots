@@ -30,6 +30,7 @@ class shared_dac {
         fixture f;
         dac_graph_result plan{};
         t::program scheduled;
+        std::vector<bool> reuse_full;
         std::vector<address> storage;
         std::vector<t::cuda_binding> bindings;
         t::cuda_executor::prepared_graph graphs[2];
@@ -72,6 +73,21 @@ public:
         for(auto n:r->f.extent)logical_bytes_+=n;
         r->scheduled=t::schedule_subgraph(r->f.p);
         (void)t::validate(r->scheduled);
+        r->reuse_full.resize(r->f.data.size(),false);
+        if(!routes_.empty()){
+            const auto& full=*routes_.front();
+            dac_require(r->plan.rows<full.plan.rows,"shared DAC full shape must be first");
+            for(size_t i=0;i<r->f.data.size()&&i<full.f.data.size();++i){
+                if(i==object(*r,r->plan.input)||i==object(full,full.plan.input)||
+                   r->f.writable[i]!=full.f.writable[i]||r->f.extent[i]>full.f.extent[i])continue;
+                // Read-only values may share the exact matching prefix of a
+                // larger constant. Release duplicate host weights immediately.
+                if(r->f.writable[i]||std::memcmp(r->f.data[i].data(),full.f.data[i].data(),size_t(r->f.extent[i]))==0){
+                    r->reuse_full[i]=true;
+                    std::vector<float>().swap(r->f.data[i]);
+                }
+            }
+        }
         routes_.push_back(std::move(r));
     }
     uint64_t budget()const{return logical_bytes_;}
@@ -89,13 +105,7 @@ public:
             for(size_t i=0;i<r.f.data.size();++i){
                 auto n=r.f.extent[i];address addr{};bool reused=false;
                 if(i==input){addr=latent_;reused=true;}
-                else if(k&&i<full.f.data.size()&&i!=object(full,full.plan.input)&&r.f.writable[i]==full.f.writable[i]){
-                    // Only reuse an immutable range after an exact byte
-                    // comparison; mutable ranges never overlap within a graph.
-                    const bool same=r.f.writable[i]?n<=full.f.extent[i]:
-                        n==full.f.extent[i]&&std::memcmp(r.f.data[i].data(),full.f.data[i].data(),size_t(n))==0;
-                    if(same){addr=full.storage[i];reused=true;}
-                }
+                else if(k&&r.reuse_full[i]){addr=full.storage.at(i);reused=true;}
                 if(!reused){
                     addr=mem.allocate("gpu",n);allocated_bytes_+=n;
                     if(!r.f.writable[i])mem.upload(addr,r.f.data[i].data(),size_t(n));
