@@ -184,21 +184,21 @@ QuantAudit scalar_quant(std::span<const std::uint8_t> raw,unsigned typ,unsigned 
         auto p=raw.subspan((std::size_t(r)*blocks+k)*stride,stride);
         for(unsigned i=0;i<n;++i){
             double weight=0;
-            if(typ==8)weight=half(std::uint16_t(get_le(p,0,2)))*sbyte(p[i+2]);
+            if(typ==8)weight=roots::rax2::half(std::uint16_t(get_le(p,0,2)))*sbyte(p[i+2]);
             else if(typ==12){unsigned s,m;q4_scale(p,i/32,s,m);
-                weight=half(std::uint16_t(get_le(p,0,2)))*s*q4_id(p,i/32,i%32)-half(std::uint16_t(get_le(p,2,2)))*m;
+                weight=roots::rax2::half(std::uint16_t(get_le(p,0,2)))*s*q4_id(p,i/32,i%32)-roots::rax2::half(std::uint16_t(get_le(p,2,2)))*m;
             }else{
                 unsigned h=i/128,j=(i%128)/32,l=i%32;
                 unsigned lo=(p[h*64+(j%2)*32+l]>>(j>=2?4:0))&15;
                 unsigned hi=(p[128+h*32+l]>>(2*j))&3;
-                weight=half(std::uint16_t(get_le(p,208,2)))*sbyte(p[192+i/16])*(int(lo|hi<<4)-32);
+                weight=roots::rax2::half(std::uint16_t(get_le(p,208,2)))*sbyte(p[192+i/16])*(int(lo|hi<<4)-32);
             }
             double v=weight*x[std::size_t(k)*n+i];result.y[r]+=v;result.abs_sum[r]+=std::abs(v);
             // Q4_K cancellation may occur within the weight expression too.
             if(typ==12){unsigned s,m;q4_scale(p,i/32,s,m);
                 result.abs_sum[r]+=std::abs(double(x[std::size_t(k)*n+i]))*
-                    (std::abs(half(std::uint16_t(get_le(p,0,2)))*s*q4_id(p,i/32,i%32))+
-                     std::abs(half(std::uint16_t(get_le(p,2,2)))*m));}
+                    (std::abs(roots::rax2::half(std::uint16_t(get_le(p,0,2)))*s*q4_id(p,i/32,i%32))+
+                     std::abs(roots::rax2::half(std::uint16_t(get_le(p,2,2)))*m));}
         }
     }
     return result;
