@@ -1,6 +1,9 @@
 #pragma once
 #include "native-cuda-provider.h"
 #include "striped-storage.h"
+#include "striped-read-scheduler.h"
+#include <atomic>
+#include <cstdlib>
 namespace roots::memory {
 // Ordinary aligned file IO -> bounded pinned host double buffer -> CUDA.
 // Overlap CPU read/copy of chunk i+1 with device DMA of i, retire every
@@ -16,6 +19,37 @@ class gguf_cuda_range_loader {
         if(stream_&&cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();
         for(int i=0;i<2;++i){if(done_[i])(void)cuEventDestroy(done_[i]);if(pinned_[i])(void)cuMemFreeHost(pinned_[i]);}
         if(stream_)(void)cuStreamDestroy(stream_);
+    }
+    // Caller holds the fabric's validated native span lease and owns the
+    // stream and staging buffers; each parallel lane uses its own loader.
+    void load_native(CUdeviceptr ptr,uint64_t n,striped::file& source,uint64_t offset,uint64_t file_size){
+        check_range(file_size,offset,n);
+        native_cuda_context::scope scope(*ctx_);
+        bool busy[2]{};
+        try{
+            for(uint64_t at=0;at<n;){
+                unsigned slot=unsigned((at/chunk)%2);size_t count=host_size(std::min<uint64_t>(chunk,n-at));
+                uint64_t begin=offset+at,end=begin+count,read_begin=begin,read_end=end;
+#ifdef _WIN32
+                auto alignment=source.alignment();
+                if(alignment&&alignment<=pad){
+                    auto lo=begin&~uint64_t(alignment-1);
+                    auto hi=(end+alignment-1)&~uint64_t(alignment-1);
+                    if(hi<=file_size){read_begin=lo;read_end=hi;}
+                }
+#endif
+                auto actual=host_size(read_end-read_begin);
+                if(actual>chunk+2*pad)throw std::logic_error("GGUF staging extent");
+                if(source.read(read_begin,aligned_.data(),actual))unbuffered+=actual;
+                physical_read+=actual;++requests;
+                if(busy[slot])native_cuda_check(cuEventSynchronize(done_[slot]),"GGUF staging retirement");
+                std::memcpy(pinned_[slot],aligned_.data()+host_size(begin-read_begin),count);
+                native_cuda_check(cuMemcpyHtoDAsync(ptr+at,pinned_[slot],count,stream_),"GGUF asynchronous upload");
+                native_cuda_check(cuEventRecord(done_[slot],stream_),"GGUF upload record");
+                busy[slot]=true;uploaded+=count;at+=count;
+            }
+            native_cuda_check(cuStreamSynchronize(stream_),"GGUF upload completion");
+        }catch(...){if(cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();throw;}
     }
 public:
     uint64_t physical_read=0,unbuffered=0,uploaded=0,requests=0;
@@ -38,32 +72,100 @@ public:
             if(!gpu||gpu->context()!=ctx_.get())throw std::invalid_argument("GGUF CUDA destination");
             native_cuda_context::scope scope(*ctx_);
             auto ptr=gpu->native_range(base,n);
-            bool busy[2]{};
-            try{
-                for(uint64_t at=0;at<n;){
-                    unsigned slot=unsigned((at/chunk)%2);size_t count=host_size(std::min<uint64_t>(chunk,n-at));
-                    uint64_t begin=offset+at,end=begin+count,read_begin=begin,read_end=end;
-#ifdef _WIN32
-                    auto alignment=source.alignment();
-                    if(alignment&&alignment<=pad){
-                        auto lo=begin&~uint64_t(alignment-1);
-                        auto hi=(end+alignment-1)&~uint64_t(alignment-1);
-                        if(hi<=file_size){read_begin=lo;read_end=hi;}
-                    }
-#endif
-                    auto actual=host_size(read_end-read_begin);
-                    if(actual>chunk+2*pad)throw std::logic_error("GGUF staging extent");
-                    if(source.read(read_begin,aligned_.data(),actual))unbuffered+=actual;
-                    physical_read+=actual;++requests;
-                    if(busy[slot])native_cuda_check(cuEventSynchronize(done_[slot]),"GGUF staging retirement");
-                    std::memcpy(pinned_[slot],aligned_.data()+host_size(begin-read_begin),count);
-                    native_cuda_check(cuMemcpyHtoDAsync(ptr+at,pinned_[slot],count,stream_),"GGUF asynchronous upload");
-                    native_cuda_check(cuEventRecord(done_[slot],stream_),"GGUF upload record");
-                    busy[slot]=true;uploaded+=count;at+=count;
-                }
-                native_cuda_check(cuStreamSynchronize(stream_),"GGUF upload completion");
-            }catch(...){if(cuStreamSynchronize(stream_)!=CUDA_SUCCESS)std::abort();throw;}
+            load_native(ptr,n,source,offset,file_size);
         });
     }
+    struct range_request{address dest;uint64_t offset,length;};
+    // One lease for all destinations. Each worker owns a separate file,
+    // aligned staging pair and DMA stream. No callback re-enters fabric.
+    // All workers join and all streams retire before any tensor is published.
+    struct batch_stats{uint64_t uploaded=0,physical_read=0,unbuffered=0,requests=0;size_t workers=0,lanes=0;double ms=0;};
+    static batch_stats load_batch(std::shared_ptr<native_cuda_context> ctx,fabric& mem,
+            const std::filesystem::path& original,const std::vector<range_request>& ranges,
+            unsigned workers=4,const std::filesystem::path& trusted_map={}){
+        if(ranges.empty())return {};
+        if(!workers||workers>8||ranges.size()>16384)throw std::invalid_argument("GGUF batch limits");
+        const auto size=std::filesystem::file_size(original);
+        striped::layout layout;
+        if(trusted_map.empty()){
+            layout.size=size;layout.stripe=chunk;layout.files={std::filesystem::absolute(original)};
+            for(uint64_t at=0;at<size;){auto n=std::min<uint64_t>(chunk,size-at);layout.regions.push_back({at,at,n,0});at+=n;}
+        }else layout=striped::read_map(trusted_map);
+        const auto lengths=striped::validate(layout);
+        if(layout.size!=size)throw std::invalid_argument("GGUF RootsMap source size mismatch");
+        for(size_t i=0;i<lengths.size();++i)
+            if(std::filesystem::file_size(layout.files[i])!=lengths[i])throw std::runtime_error("GGUF RootsMap shard length mismatch");
+        std::vector<fabric::native_binding> bindings;
+        struct task{size_t destination,lane;uint64_t offset,relative,length;};
+        std::vector<task> tasks;
+        std::vector<std::vector<size_t>> lanes(layout.files.size());
+        for(size_t i=0;i<ranges.size();++i){
+            const auto& r=ranges[i];check_range(size,r.offset,r.length);
+            if(!r.length)throw std::invalid_argument("empty GGUF range");
+            // This entry point is for disjoint whole objects, not aliases.
+            for(size_t j=0;j<i;++j)if(r.dest.object==ranges[j].dest.object)
+                throw std::invalid_argument("duplicate GGUF destination object");
+            bindings.push_back({r.dest,r.length,true});
+            auto it=std::lower_bound(layout.regions.begin(),layout.regions.end(),r.offset,
+                [](const striped::region& x,uint64_t value){return x.logical+x.length<=value;});
+            for(uint64_t at=r.offset;at<r.offset+r.length;){
+                if(it==layout.regions.end()||at<it->logical||at>=it->logical+it->length)throw std::runtime_error("GGUF stripe range");
+                auto count=std::min<uint64_t>({chunk,r.offset+r.length-at,it->logical+it->length-at});
+                if(tasks.size()>=1048576)throw std::length_error("GGUF batch request budget");
+                lanes[it->lane].push_back(tasks.size());
+                tasks.push_back({i,it->lane,it->physical+at-it->logical,at-r.offset,count});
+                at+=count;if(at==it->logical+it->length)++it;
+            }
+        }
+        // Order by source offsets per lane, with existing weighted lane admission.
+        striped_read_scheduler scheduler(lanes.size());
+        for(size_t i=0;i<lanes.size();++i){
+            auto& lane=lanes[i];std::stable_sort(lane.begin(),lane.end(),[&](auto a,auto b){return tasks[a].offset<tasks[b].offset;});
+            for(auto j:lane)scheduler.add(i,j,tasks[j].length);
+        }
+        std::mutex schedule_mutex;std::atomic<bool> failed{false};
+        batch_stats result;result.lanes=lanes.size();result.workers=std::min<size_t>(workers,tasks.size());
+        auto start=std::chrono::steady_clock::now();
+        mem.with_allocations(bindings,[&](const std::vector<fabric::native_span>& spans){
+            std::vector<CUdeviceptr> pointers;
+            for(auto& span:spans){
+                auto* gpu=dynamic_cast<native_cuda_buffer*>(span.data);
+                if(!gpu||gpu->context()!=ctx.get())throw std::invalid_argument("GGUF batch CUDA destination");
+                pointers.push_back(gpu->native_range(span.offset,span.length));
+            }
+            std::vector<std::future<batch_stats>> work;
+            for(size_t w=0;w<result.workers;++w)work.push_back(std::async(std::launch::async,[&]{
+                try{
+                    gguf_cuda_range_loader loader(ctx);
+                    std::vector<std::unique_ptr<striped::file>> sources(lanes.size());
+                    while(!failed.load()){
+                        size_t id;
+                        {std::lock_guard<std::mutex> lock(schedule_mutex);if(!scheduler.remaining())break;id=scheduler.take(chunk);}
+                        const auto& job=tasks[id];
+                        auto& file=sources[job.lane];
+                        if(!file)file=std::make_unique<striped::file>(layout.files[job.lane],false);
+                        loader.load_native(pointers[job.destination]+job.relative,job.length,*file,job.offset,lengths[job.lane]);
+                        {std::lock_guard<std::mutex> lock(schedule_mutex);scheduler.complete(job.lane,job.length);}
+                    }
+                    batch_stats st;st.uploaded=loader.uploaded;st.physical_read=loader.physical_read;st.unbuffered=loader.unbuffered;st.requests=loader.requests;return st;
+                }catch(...){failed.store(true);throw;}
+            }));
+            std::exception_ptr error;
+            for(auto& worker:work)try{auto st=worker.get();result.uploaded+=st.uploaded;result.physical_read+=st.physical_read;result.unbuffered+=st.unbuffered;result.requests+=st.requests;}
+                catch(...){if(!error)error=std::current_exception();}
+            if(error)std::rethrow_exception(error);
+        });
+        uint64_t expected=0;for(auto& r:ranges)expected+=r.length;
+        if(result.uploaded!=expected)throw std::runtime_error("GGUF batch incomplete");
+        result.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        return result;
+    }
+    static unsigned configured_workers(){
+        const char* s=std::getenv("ROOTS_AUDIO_STORAGE_THREADS");if(!s||!*s)return 4;
+        char* end=nullptr;auto n=std::strtoul(s,&end,10);
+        if(*end||n<1||n>8)throw std::invalid_argument("ROOTS_AUDIO_STORAGE_THREADS must be 1..8");
+        return unsigned(n);
+    }
+
 };
 }
