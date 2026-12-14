@@ -19,10 +19,10 @@ static unsigned number(const char* s,unsigned low,unsigned high){
     require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
 }
 int main(int argc,char** argv)try{
-    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rwm|rct-project|rax-q4k PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider cpu|xnnpack] [--ctx N] [--threads N] [--port N]");
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|onnx|rct|rwm|rct-project|rax-q4k PATH [--id N] [--offset BYTES --rows N --cols N] [--gpu] [--provider cpu|xnnpack] [--ctx N] [--threads N] [--port N] [--packed-budget-mib N] [--verify-base 0|1]");
     const std::string format=argv[1],path=argv[2];
     unsigned port=18083,threads=4,ctx=512,id=2048;bool gpu=false;std::string provider="cpu";
-    unsigned rows=0,cols=0;uint64_t offset=0;
+    unsigned rows=0,cols=0;uint64_t offset=0,budget=512ull*1024*1024;bool verify_base=false;
     for(int i=3;i<argc;++i){
         std::string s=argv[i];if(s=="--gpu"){gpu=true;continue;}
         require(i+1<argc,"missing option value");
@@ -31,6 +31,8 @@ int main(int argc,char** argv)try{
         else if(s=="--ctx")ctx=number(argv[++i],128,32768);
         else if(s=="--id")id=number(argv[++i],0,2047);
         else if(s=="--provider")provider=argv[++i];
+        else if(s=="--packed-budget-mib")budget=uint64_t(number(argv[++i],16,2048))*1024*1024;
+        else if(s=="--verify-base")verify_base=number(argv[++i],0,1)!=0;
         else if(s=="--rows")rows=number(argv[++i],1,65536);
         else if(s=="--cols")cols=number(argv[++i],256,65536);
         else if(s=="--offset"){std::string v=argv[++i];require(!v.empty()&&v.find_first_not_of("0123456789")==std::string::npos,"offset must be decimal");offset=std::stoull(v);}
@@ -49,7 +51,11 @@ int main(int argc,char** argv)try{
     else if(format=="rwm"){require(!gpu,"RCT GPU route unavailable");rct=std::make_unique<PackedMatrix>(path);route="rct-packed-cpu-reference";}
     else if(format=="rct-project"){require(!gpu&&id<2048,"RCT package projection requires --id and CPU");rct=std::make_unique<PackedMatrix>(path,id);route="rct-packed-cpu-reference";}
     else if(format=="rax-q4k"){require(!gpu&&rows&&cols,"RAX Q4_K reference requires explicit geometry");rax=std::make_unique<Q4K>(path,offset,rows,cols);route="rax-q4k-packed-cpu-reference";}
-    else if(format=="rct")throw std::runtime_error("full RCT package generation requires native Android omitted-weight graph hooks; never substituting base.gguf");
+    else if(format=="rct"){
+        require(!gpu,"RCT Vulkan route unavailable; choose the packed CPU reference");
+        llama_backend_init();guard.active=true;
+        gguf=std::make_unique<GgufSession>(path,false,ctx,threads,threads,true,budget,verify_base);route=gguf->device();
+    }
     else if(format=="onnx"){
 #ifdef ROOTS_MOBILE_ONNX
         require(!gpu,"choose an explicit ONNX provider, not --gpu");
@@ -67,7 +73,7 @@ int main(int argc,char** argv)try{
         if(req.get_header_value("Authorization")=="Bearer "+key)return true;
         send(res,{{"error","unauthorized"}},401);return false;
     };
-    server.Get("/health",[&](const auto& req,auto& res){if(!authorized(req,res))return;send(res,{{"status","ok"},{"backend",route},{"format",format},{"rct_full_generation",false},{"package_integrity_verified",false}});});
+    server.Get("/health",[&](const auto& req,auto& res){if(!authorized(req,res))return;send(res,{{"status","ok"},{"backend",route},{"format",format},{"rct_full_generation",format=="rct"},{"package_integrity_verified",format=="rct"&&gguf->base_verified()},{"packed_resident_bytes",gguf?gguf->resident_packed_bytes():0},{"omitted_weight_bytes",gguf?gguf->omitted_bytes():0},{"qualification","unqualified_android_reference"}});});
     server.Get("/v1/models",[&](const auto& req,auto& res){if(!authorized(req,res))return;send(res,{{"object","list"},{"data",json::array({{{"id",model_id},{"object","model"},{"backend",route}}})}});});
     server.Post("/completion",[&](const auto& req,auto& res){
         if(!authorized(req,res))return;
@@ -78,7 +84,7 @@ int main(int argc,char** argv)try{
             require(p.value("temperature",0.0)==0.0&&!p.value("stream",false),"mobile API currently supports greedy nonstreaming completion");
             std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock){send(res,{{"error","model busy"}},429);return;}
             auto r=gguf->complete(p.at("prompt").get<std::string>(),p.value("n_predict",128u));
-            send(res,{{"content",r.content},{"tokens_predicted",r.generated},{"tokens_evaluated",r.prompt_tokens},{"stop",r.stopped},
+            send(res,{{"content",r.content},{"tokens_predicted",r.generated},{"tokens_evaluated",r.prompt_tokens},{"stop",r.stopped},{"packed_dispatches",r.packed_dispatches},{"packed_calls",r.packed_calls},
                 {"timings",{{"prompt_n",r.prompt_tokens},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},{"predicted_ms",r.decode_ms},
                 {"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
         }catch(const std::exception&){send(res,{{"error","completion rejected or native inference failed"}},400);}
@@ -115,6 +121,7 @@ int main(int argc,char** argv)try{
         }catch(const std::exception&){send(res,{{"error","tensor request rejected or execution failed"}},400);}
     });
     if(!server.bind_to_port("127.0.0.1",int(port)))throw std::runtime_error("loopback port bind failed");
-    std::cout<<"roots_mobile_api_ready=yes port="<<port<<" format="<<format<<" backend="<<route<<" rct_full_generation=no"<<std::endl;
+    std::cout<<"roots_mobile_api_ready=yes port="<<port<<" format="<<format<<" backend="<<route<<" rct_full_generation="<<(format=="rct"?"yes":"no")<<" packed_resident_bytes="<<(gguf?gguf->resident_packed_bytes():0)
+        <<" omitted_weight_bytes="<<(gguf?gguf->omitted_bytes():0)<<" qualified=no"<<std::endl;
     return server.listen_after_bind()?0:1;
 }catch(const std::exception& e){std::cerr<<"roots-mobile-api: "<<e.what()<<"\n";return 1;}
