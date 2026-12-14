@@ -128,6 +128,7 @@ public:
             for(;;){
                 char kind=0;read(&kind,1);
                 if(kind=='D'){if(!total)throw std::runtime_error("empty audio reply");return cancelled?-3:0;}
+                if(kind=='I'&&!total){err="invalid input, language, or context length";return -1;}
                 if(kind=='E')throw std::runtime_error("resident inference failed");
                 if(kind!='P')throw std::runtime_error("invalid audio reply");
                 uint32_t n=0;read(&n,4);
@@ -195,6 +196,10 @@ int wmain(int argc,wchar_t** argv){
             if(!doc){tts_json_error(res,400,"invalid_request_error","invalid JSON");return;}
             yyjson_val* root=yyjson_doc_get_root(doc);yyjson_val* model=yyjson_obj_get(root,"model");
             bool valid=yyjson_is_obj(root)&&(!model||(yyjson_is_str(model)&&std::string(yyjson_get_str(model),yyjson_get_len(model))==be.model_id));
+            for(const char* field:{"input","voice","language","instructions","response_format"}){
+                if(auto* v=yyjson_obj_get(root,field))valid=valid&&yyjson_is_str(v)&&std::strlen(yyjson_get_str(v))==yyjson_get_len(v);
+            }
+            if(auto* speed=yyjson_obj_get(root,"speed"))valid=valid&&yyjson_is_num(speed);
             yyjson_doc_free(doc);
             if(!valid){tts_json_error(res,400,"invalid_request_error","unknown model or invalid request");return;}
             tts_handle_speech(be,req,res);
