@@ -7,6 +7,7 @@ are private. Codec integration uses separately warmed native programs.
 """
 import argparse
 import contextlib
+import concurrent.futures
 import hashlib
 import importlib.util
 import os
@@ -98,15 +99,38 @@ def read_exact(pipe,n):
         b.extend(x)
     return bytes(b)
 
+def child_env(defer,storage_workers):
+    env=dict(os.environ)
+    env.pop("ROOTS_AUDIO_DEFER_WARMUP",None)
+    if defer: env["ROOTS_AUDIO_DEFER_WARMUP"]="1"
+    if storage_workers is not None: env["ROOTS_AUDIO_STORAGE_THREADS"]=str(storage_workers)
+    return env
+
 class Recurrent:
-    def __init__(self,exe,model,stack,work,capacity):
+    def __init__(self,exe,model,stack,work,capacity,defer=False,storage_workers=None):
         plan=work/(stack+".plan");self.d,self.vocab=model.plan(stack,plan,capacity)
         self.log=(work/(stack+".log")).open("wb")
-        self.proc=subprocess.Popen([str(exe),str(model.path),str(plan)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
+        self.magic=b"RQT1";self.deferred=defer;self.name=stack;self.started=time.perf_counter()
+        env=child_env(defer,storage_workers)
         try:
-            if read_exact(self.proc.stdout,4)!=b"RQT1": raise RuntimeError("native stack readiness")
+            self.proc=subprocess.Popen([str(exe),str(model.path),str(plan)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=env)
         except BaseException:
-            self.close();raise
+            self.log.close();raise
+        if not defer:
+            try: self.await_ready()
+            except BaseException:
+                self.close();raise
+    def await_loaded(self):
+        if not self.deferred: return
+        if read_exact(self.proc.stdout,4)!=b"RQL1": raise RuntimeError(self.name+" load readiness")
+        print(f"qwen_startup_loaded={self.name} elapsed_ms={(time.perf_counter()-self.started)*1000:.3f}",flush=True)
+    def await_ready(self):
+        start=time.perf_counter()
+        if self.deferred:
+            self.proc.stdin.write(b"G");self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,4)!=self.magic: raise RuntimeError(self.name+" graph readiness")
+        if self.deferred: print(f"qwen_startup_warmed={self.name} elapsed_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
+        self.deferred=False
     def command(self,value):
         self.proc.stdin.write(value);self.proc.stdin.flush()
         if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native session command")
@@ -177,12 +201,12 @@ class BPE:
         return ids
 
 class Acoustic:
-    def __init__(self,exe,model,voice,work,capacity=512,native_predictor=False):
+    def __init__(self,exe,model,voice,work,capacity=512,native_predictor=False,defer=False,storage_workers=None):
         self.model=model;self.voice=np.asarray(voice,dtype=np.float32).reshape(-1)
         self.stack=contextlib.ExitStack()
         try:
-            self.talker=self.stack.enter_context(Recurrent(exe,model,"talker",work,capacity))
-            self.pred=self.stack.enter_context(Recurrent(exe,model,"code_pred",work,16))
+            self.talker=self.stack.enter_context(Recurrent(exe,model,"talker",work,capacity,defer,storage_workers))
+            self.pred=self.stack.enter_context(Recurrent(exe,model,"code_pred",work,16,defer,storage_workers))
             if self.voice.size!=self.talker.d or not np.isfinite(self.voice).all(): raise ValueError("voice embedding width")
             print("qwen_tts_startup_stage=tokenizer",flush=True)
             self.bpe=BPE(model)
@@ -205,12 +229,14 @@ class Acoustic:
             self.projected_role=self.project([int(model.scalar("qwen3-tts.text.im_start_id"))]+self.bpe.encode("assistant\n"))
             if self.projected_role.shape[0]!=3: raise ValueError("unexpected Qwen role tokenization")
             self.native_predictor=native_predictor
-            if native_predictor:
-                tables=[self.bridge(table[:self.pred.vocab]) for table in self.tables[:15]]
-                self.pred.configure_predictor(tables)
-                self.validate_predictor()
+            if not defer: self.finish_startup()
         except BaseException:
             self.stack.close();raise
+    def finish_startup(self):
+        if self.native_predictor:
+            tables=[self.bridge(table[:self.pred.vocab]) for table in self.tables[:15]]
+            self.pred.configure_predictor(tables)
+            self.validate_predictor()
     def project(self,ids):
         x=self.model.tensor("talker.text_embd.weight",ids)
         h=x@self.text1.T+self.text1b
@@ -303,14 +329,20 @@ class Acoustic:
 
 
 class CodecProcess:
-    def __init__(self,command,magic,input_count,output_count,log):
+    def __init__(self,command,magic,input_count,output_count,log,defer=False,storage_workers=None):
         self.input_count=input_count;self.output_count=output_count
         self.log=log.open("wb")
-        self.proc=subprocess.Popen([str(x) for x in command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
+        self.magic=magic;self.deferred=defer;self.name=log.stem;self.started=time.perf_counter()
         try:
-            if read_exact(self.proc.stdout,4)!=magic: raise RuntimeError("codec session readiness")
+            self.proc=subprocess.Popen([str(x) for x in command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=child_env(defer,storage_workers))
         except BaseException:
-            self.close();raise
+            self.log.close();raise
+        if not defer:
+            try: self.await_ready()
+            except BaseException:
+                self.close();raise
+    await_loaded=Recurrent.await_loaded
+    await_ready=Recurrent.await_ready
     def run(self,values):
         x=np.asarray(values,dtype="<f4").reshape(self.input_count)
         self.proc.stdin.write(b"S"+x.tobytes());self.proc.stdin.flush()
@@ -371,17 +403,41 @@ def cached_codec_plans(codec,work,frames):
         return a.result(),b.result()
 
 class TTS:
-    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False):
+    def __init__(self,build,model,codec,voice,work,frames,native_predictor=False,parallel_startup=True):
         self.work=work;self.frames=frames;self.stack=contextlib.ExitStack()
         try:
-            print("qwen_tts_startup_stage=acoustic",flush=True)
-            self.acoustic=self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work,native_predictor=native_predictor))
-            print("qwen_tts_startup_stage=codec_plans",flush=True)
-            cp,dp=cached_codec_plans(codec,work,frames)
+            total_workers=int(os.environ.get("ROOTS_AUDIO_STORAGE_THREADS") or 4)
+            if not 1<=total_workers<=8: raise ValueError("storage thread budget")
+            workers=max(1,total_workers//3) if parallel_startup else total_workers
+            print(f"qwen_startup_parallel={'yes' if parallel_startup else 'no'} storage_workers_per_model={workers}",flush=True)
+            load_start=time.perf_counter()
+            def start_acoustic():
+                print("qwen_tts_startup_stage=acoustic",flush=True)
+                return self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work,
+                    native_predictor=native_predictor,defer=parallel_startup,storage_workers=workers))
+            def start_plans():
+                print("qwen_tts_startup_stage=codec_plans",flush=True)
+                return cached_codec_plans(codec,work,frames)
+            if parallel_startup:
+                # Preparation owns only its independent codec file and cache.
+                # Acoustic workers and host tokenizer load while it runs.
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    plans=pool.submit(start_plans)
+                    self.acoustic=start_acoustic()
+                    cp,dp=plans.result()
+            else:
+                self.acoustic=start_acoustic();cp,dp=start_plans()
             print("qwen_tts_startup_stage=codec_graph",flush=True)
-            self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log"))
+            self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log",parallel_startup,workers))
             print("qwen_tts_startup_stage=dac_graph",flush=True)
-            self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log"))
+            self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers))
+            if parallel_startup:
+                stages=(self.acoustic.talker,self.acoustic.pred,self.codec,self.dac)
+                for stage in stages: stage.await_loaded()
+                print(f"qwen_startup_all_loaded=yes elapsed_ms={(time.perf_counter()-load_start)*1000:.3f}",flush=True)
+                # Avoid concurrent GPU calibration corrupting route timing.
+                for stage in stages: stage.await_ready()
+                self.acoustic.finish_startup()
             self.requests=0
             # Real text passes through every component before readiness.
             print("qwen_tts_startup_stage=warm_utterance",flush=True)
@@ -468,6 +524,7 @@ def main():
     p.add_argument("--output",type=pathlib.Path,required=True,help="private WAV output")
     p.add_argument("--repeat",type=int,default=2)
     p.add_argument("--interactive",action="store_true",help="after warmup, accept one UTF-8 text line per request on stdin")
+    p.add_argument("--serial-startup",action="store_true",help="disable overlapping model loading for comparison")
     p.add_argument("--native-predictor",action="store_true",help="one native top-k predictor request per frame; alternate deterministic sampling order")
     p.add_argument("--storage-threads",type=int,choices=range(1,9),default=None,help="parallel checkpoint read and DMA workers")
     p.add_argument("--stripe-dir",type=pathlib.Path,action="append",default=[],help="existing storage directory; specify 2..8 for reusable RootsMap")
@@ -484,7 +541,7 @@ def main():
                                  [a.model,a.codec],a.stripe_dir)
         os.environ["ROOTS_AUDIO_ROOTSMAP_DIR"]=str(prepared)
     model=Model(a.model);voice=cached_voice(a)
-    with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor) as engine:
+    with TTS(a.build,model,a.codec,voice,a.work,a.frames,native_predictor=a.native_predictor,parallel_startup=not a.serial_startup) as engine:
         print(f"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms={(time.perf_counter()-start)*1000:.3f}",flush=True)
         def request(text,number):
             pcm,stats=engine.synthesize(text,seed=42)
