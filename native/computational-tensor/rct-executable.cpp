@@ -128,6 +128,7 @@ struct StartupOptions {
     unsigned upload_depth=8,upload_chunk_mib=16;
     bool parallel=true,workers=true,pipeline=true;
     int direct=-1,overlap_native=-1,overlap_slots=-1;
+    bool progressive_first_wave=false; // opt-in; retain RSP9 defaults
     void validate()const{
         require(route=="auto"||route=="mapped"||route=="prefetch"||route=="rootsmap","startup route");
         require(window_mib>=8&&window_mib<=256&&lookahead_mib>=window_mib&&lookahead_mib<=2048,"startup staging budget");
@@ -143,12 +144,13 @@ struct StartupOptions {
         require(direct==0||(direct==1&&route=="rootsmap"),"direct upload requires RootsMap");
         require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
         require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
+        require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
         require(upload_depth>=1&&upload_depth<=32&&upload_chunk_mib>=1&&upload_chunk_mib<=64&&
             std::uint64_t(upload_depth)*upload_chunk_mib<=2048,"pinned upload staging budget");
     }
 };
 static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool legacy){
-    if(legacy){o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
+    if(legacy){require(!o.progressive_first_wave,"progressive first wave is incompatible with legacy load");o.route="mapped";o.map.clear();o.direct=0;o.overlap_native=0;o.overlap_slots=0;if(!o.verify_workers)o.verify_workers=4;if(o.audit_workers<0)o.audit_workers=0;if(!o.native_batch)o.native_batch=1;if(o.audit_split<0)o.audit_split=0;if(o.shared_batch<0)o.shared_batch=0;return o;}
     if(o.route=="auto"){
         if(!o.map.empty())o.route="rootsmap";
         else{
@@ -407,9 +409,18 @@ class VerifiedAhead {
     std::unique_ptr<Window> load(std::uint64_t index,std::size_t slot,std::uint64_t ticket,std::shared_ptr<Progress> progress){
         try{
         std::unique_ptr<Window> w;
+        // First-use registration may overlap other windows and metadata hashing.
+        // A failure must still pass through ordered ticket retirement; no read
+        // or completion callback can publish bytes before registration succeeds.
+        double first_pin_ms=0;std::exception_ptr pin_failure;
+        if(options_.progressive_first_wave&&progress){
+            try{require(slot<slots_.size(),"progressive first-wave slot");first_pin_ms=slots_[slot]->pin();}
+            catch(...){pin_failure=std::current_exception();}
+        }
         auto read=[&]{
+            if(pin_failure)std::rethrow_exception(pin_failure);
             require(index<windows_,"startup window index");
-            w=std::make_unique<Window>();const auto at=index*window_;w->n=std::min(window_,base_.bytes-at);
+            w=std::make_unique<Window>();w->pin_ms=first_pin_ms;const auto at=index*window_;w->n=std::min(window_,base_.bytes-at);
             auto t=Clock::now();
             if(reader_){
                 require(slot<slots_.size(),"startup slot binding");
@@ -434,7 +445,7 @@ class VerifiedAhead {
         else{check_hashes(w->data,index*window_,w->n);w->hash_ms=ms(t);}
         // Disk reading of subsequent slots overlaps the previous slot's
         // authentication and registration. DMA cannot see it until ready.
-        if(reader_&&options_.direct&&options_.overlap_slots)w->pin_ms=slots_[slot]->pin();
+        if(reader_&&options_.direct&&options_.overlap_slots)w->pin_ms+=slots_[slot]->pin();
         return w;
         }catch(...){if(progress)progress->abort(std::current_exception());throw;}
     }
@@ -469,10 +480,11 @@ class VerifiedAhead {
             slots_[p.slot]->used=true;
         }
         auto slot=p.slot;
-        // First use of a slot retains the proven whole-window lazy pin
-        // path; only already registered storage is eligible for early DMA.
+        // Default retains proven whole-window lazy pin on first use.
+        // Opt-in first-wave mode registers on the worker before issuing IO;
+        // progress publication is still completion plus block SHA-256 gated.
         try{
-            if(hash_pool_&&slot!=SIZE_MAX&&slots_[slot]->pinned){
+            if(hash_pool_&&slot!=SIZE_MAX&&(slots_[slot]->pinned||options_.progressive_first_wave)){
                 auto at=index*window_,n=std::min(window_,base_.bytes-at);
                 p.progress=std::make_shared<Progress>(*hash_pool_,hashes_,at,block_,slots_[slot]->storage.data(),n);
             }
@@ -714,6 +726,7 @@ public:
             <<" deferred_retires="<<deferred_retires_<<" event_worker_ms_sum="<<event_worker_ms_
             <<" ordered_reads="<<(options_.overlap_slots>=2?"yes":"no")<<" ordered_read_wait_ms_sum="<<order_wait_ms_
             <<" read_tickets_completed="<<(options_.overlap_slots>=2?serving_ticket_:0)
+            <<" progressive_first_wave="<<(options_.progressive_first_wave?"yes":"no")
             <<" progressive_windows="<<progressive_windows_<<" progressive_verified_blocks="<<progressive_blocks_
             <<" early_upload_bytes="<<early_upload_bytes_<<" early_host_bytes="<<early_host_bytes_
             <<" block_wait_ms="<<block_wait_ms_<<" shared_hash_workers="<<(hash_pool_?options_.verify_workers:0)
@@ -879,6 +892,7 @@ static Options options(int argc,char** argv){
         else if(a=="--startup-direct")o.startup.direct=int(number(val(),0,1));
         else if(a=="--overlap-native")o.startup.overlap_native=int(number(val(),0,1));
         else if(a=="--startup-overlap-slots")o.startup.overlap_slots=int(number(val(),0,4));
+        else if(a=="--progressive-first-wave")o.startup.progressive_first_wave=number(val(),0,1)!=0;
         else if(a=="--map")o.startup.map=fs::u8path(val());
         else if(a=="--map-read-mib")o.startup.window_mib=number(val(),8,256);
         else if(a=="--lookahead-mib")o.startup.lookahead_mib=number(val(),8,2048);
@@ -919,6 +933,7 @@ static void help(){
         <<"         --verify-workers N --audit-workers 0..8 --audit-split 0|1 --native-batch 1..16 --shared-batch-workspace 0|1 --upload-depth N --upload-chunk-mib N --threads N --threads-batch N\n"
         <<"         --startup-direct 0|1 --overlap-native 0|1 --startup-overlap-slots 0|1|2|3|4\n"
         <<"         0=eager pin, 1=lazy pin/deferred retire, 2=ordered lazy pin/one early window, 3=ordered lazy pin/full early wave, 4=progressive authenticated blocks\n"
+        <<"         --progressive-first-wave 0|1 (mode 4 only; register first-use slots before IO)\n"
         <<"Prepare: roots-rct.exe prepare-map SOURCE.gguf OUTPUT.rootsmap DIRECTORY WEIGHT [DIRECTORY WEIGHT ...]\n";
 }
 static std::vector<Token> prompt_tokens(llama_model* model,const std::string& prompt,bool chat){
@@ -1161,7 +1176,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-shared-batch-v9\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-progressive-first-wave-v10\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-map"){
             if(argc<6||(argc-4)%2||(argc-4)/2>16)
