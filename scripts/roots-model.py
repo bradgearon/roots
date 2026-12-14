@@ -254,13 +254,13 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(size<=64*1024**3,"RCT package exceeds current runtime limit (64 GiB)")
     layer_ids=sorted({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
     require(layer_ids and layer_ids==list(range(len(layer_ids))),"unsupported model layer directory")
-    first_gpu=0 if a.resident_compile else max(0,len(layer_ids)-(a.rct_layers-1))
+    first_gpu=0 if a.resident_compile and a.rct_layers==256 else max(0,len(layer_ids)-(a.rct_layers-1))
     require(a.rct_layers>=2,"RCT requires at least one GPU repeating layer")
     print(f"rct_tier_plan=yes reference_gpu_layers={a.capture_layers} candidate_gpu_layers={a.rct_layers} first_encoded_layer={first_gpu} ordinary_overflow=system_ram",flush=True)
     require(meta.get("split.count",1)==1 and not any(v for k,v in meta.items() if k.endswith(".expert_count")),"RCT first version excludes split and MoE models")
     rows=candidates(directory,base,size,a.matrices,first_gpu,a.coverage)
     require(rows,"no eligible dense projection matrices; retain ordinary GGUF")
-    print(f"rct_compile_coverage_plan=yes candidates={len(rows)} candidate_original_bytes={sum(r[5] for r in rows)} all_layers={a.resident_compile}",flush=True)
+    print(f"rct_compile_coverage_plan=yes candidates={len(rows)} candidate_original_bytes={sum(r[5] for r in rows)} all_layers={first_gpu==0}",flush=True)
     package=entry/"package";package.mkdir();weights=package/"weights";weights.mkdir()
     work=entry/"calibration";work.mkdir()
     cand=work/"candidates.txt";write_selection(cand,rows)
@@ -356,7 +356,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     # against the original model. Native package runs are checked separately.
     stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
-    if a.resident_compile:env.update(ROOTS_RCT_CANDIDATE_GPU_LAYERS="256",ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
+    if a.resident_compile:env.update(ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(a.rct_layers),ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
     def qualify(label):
         progress("units",0,4 if a.qualification=="quick" else 16,"Loading original model","prompts")
         report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
@@ -370,15 +370,15 @@ def encode_rct(a,entry,source,info,engine,probe):
         if a.resident_compile:
             values.update({k:int(q[0][k]) for k in ("original_model_bytes","omitted_original_bytes","remaining_stock_logical_bytes","archive_bytes","packed_gpu_bytes","scratch_bytes","combined_logical_weight_bytes")})
             values["execution_representation_bytes"]=values["remaining_stock_logical_bytes"]+values["packed_gpu_bytes"]+values["scratch_bytes"]
-            values["resident_target_bytes"]=a.resident_mib*MIB
-            ok=ok and values["execution_representation_bytes"]<=values["resident_target_bytes"]
+            values["resident_target_bytes"]=a.gpu_budget_bytes
+            values["measured_candidate_gpu_delta_bytes"]=max(0,int(q[0]["combined_model_vram_delta"]))
+            values["host_overflow_allowed"]=a.rct_layers!=256
+            # Logical representation includes CPU weights; compare GPU allocation, not total model bytes.
+            ok=ok and values["measured_candidate_gpu_delta_bytes"]<=a.gpu_budget_bytes
         return ok,values
     if a.resident_compile:
-        # Reject a package that cannot possibly fit before an expensive
-        # decoder test. Exact device allocations are checked after loading.
         saving=sum(r[5] for r in selected)-sum(r[1] for r in records)
-        require(size-saving<=a.resident_mib*MIB,
-            f"encoded hybrid {size-saving} bytes exceeds resident target {a.resident_mib*MIB}; increase coverage or change precision")
+        print(f"rct_compile_memory_plan=yes logical_package_bytes={size-saving} gpu_budget_bytes={a.gpu_budget_bytes} cpu_overflow_allowed={a.rct_layers!=256}",flush=True)
     ok,quality=qualify("quality")
     if not ok and a.resident_compile:
         # Drop the least favorable measured calibration-risk/savings
@@ -397,12 +397,11 @@ def encode_rct(a,entry,source,info,engine,probe):
         for fraction in (.90,.80,.70):
             keep=max(1,int(initial*fraction))
             subset=pairs[:keep]
-            if size-sum(row[5]-rec[1] for row,rec in subset)>a.resident_mib*MIB:continue
             selected=[row for row,_ in subset];records=[rec for _,rec in subset]
             write_selection(selection,selected)
             ok,quality=qualify(f"quality-resident-{keep}")
             if ok:break
-        require(ok,"no resident-sized subset meets decoder quality and measured allocation targets")
+        require(ok,"no compressed subset meets decoder quality and measured GPU allocation targets")
     if not ok and len(selected)>1:
         # One bounded fallback: reduce the candidate coverage, reuse the
         # encoded archives, and repeat held-out decoder qualification.
@@ -519,9 +518,14 @@ def main_prepare(a):
         layer_count=len({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
         require(layer_count>0 and available>0,"insufficient CUDA memory or unsupported layer directory")
         a.capture_layers=a.layers or (256 if size<=available else max(2,min(layer_count,int(layer_count*available/size))))
-        a.rct_layers=256 if a.resident_compile else a.capture_layers
+        a.rct_layers=a.capture_layers
         if a.resident_compile:
-            require(a.resident_mib*MIB<=available,"resident target exceeds current VRAM after 2560 MiB headroom")
+            a.gpu_budget_bytes=min(a.resident_mib*MIB,available)
+            # Fixed mixed placement keeps CPU weights intact. The current native
+            # archive hook only executes on CUDA, so only encode GPU-side layers.
+            # Use original weight sizes as a conservative placement estimate.
+            a.rct_layers=256 if size<=a.gpu_budget_bytes else max(2,min(layer_count,int(layer_count*a.gpu_budget_bytes/size)))
+            print(f"rct_compile_placement=yes requested_gpu_mib={a.resident_mib} effective_gpu_mib={a.gpu_budget_bytes//MIB} gpu_layers={a.rct_layers} cpu_overflow={a.rct_layers!=256}",flush=True)
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
     source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
     requested=preferred_map(source,a.map)
@@ -537,7 +541,7 @@ def main_prepare(a):
         map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None,
-        resident_compile=a.resident_compile,resident_mib=a.resident_mib,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps)
+        resident_compile=a.resident_compile,resident_mib=a.resident_mib,gpu_budget_bytes=a.gpu_budget_bytes if a.resident_compile and fmt=="rct" else None,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps)
     # JSON round trip normalizes tuples for stable comparison.
     config=json.loads(json.dumps(config))
     key=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()[:32]
@@ -575,7 +579,7 @@ def main_prepare(a):
                 arithmetic="stock",compression="original quantization",layer_order="native runtime",quality="exact sampled token parity")
         else:
             package,quality=encode_rct(a,trial,source,info,engine,probe)
-            if a.resident_compile:os.environ["ROOTS_RCT_GPU_LAYERS"]="256"
+            if a.resident_compile:os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
             common=["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
@@ -633,8 +637,10 @@ def main_prepare(a):
                 accepted=None
                 for candidate in candidates_resident:
                     args=list(candidate["args"])
-                    for flag,value in (("--startup-route","mapped"),("--native-batch","16"),("--shared-batch-workspace","1"),("--workers-auto","1")):
+                    for flag,value in (("--startup-route","mapped"),("--native-batch","16"),("--shared-batch-workspace","1")):
                         if flag not in args:args.extend([flag,value])
+                    if a.rct_layers==256 and "--workers-auto" not in args:args.extend(["--workers-auto","1"])
+                    expected_workers="yes" if "--workers-auto" in args else "no"
                     # Store the settings actually measured, including the
                     # same workers mode the HTTP server will use.
                     log=trial/("cold-"+candidate["label"]+".log")
@@ -644,7 +650,7 @@ def main_prepare(a):
                             "--tokens",str(max(32,a.tokens))],log,env=dict(os.environ,ROOTS_RCT_QUALIFICATION=a.qualification))
                         q=fields(report,"rct_cold_qualification=yes")
                         require(len(q)==1 and q[0]["passed"]=="yes" and q[0]["memo"]=="no" and
-                            q[0]["kv_reused"]=="0" and q[0]["workers"]=="yes" and int(q[0]["prompts"])==3 and
+                            q[0]["kv_reused"]=="0" and q[0]["workers"]==expected_workers and int(q[0]["prompts"])==3 and
                             float(q[0]["min_tps"])>=a.min_cold_tps,"cold resident qualification incomplete")
                         candidate["args"]=args
                         candidate["cold_qualification"]=q[0]
@@ -659,7 +665,8 @@ def main_prepare(a):
                 compression="RWM1 approximate selected projections; raw remaining quantized weights",
                 layer_order="dependency-gated CUDA graph" if best["label"]=="streaming" else "native runtime",quality=quality)
         if a.resident_compile:
-            result["placement"]=dict(device="CUDA0",requested_gpu_layers=256,overflow="elastic workers",dynamic_dma_paging=True)
+            worker_route=best["cold_qualification"]["workers"]=="yes"
+            result["placement"]=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,overflow="elastic workers" if worker_route else "system RAM / CPU execution",dynamic_dma_paging=worker_route,gpu_budget_bytes=a.gpu_budget_bytes)
             result["cold_qualification"]=best["cold_qualification"]
         stage(10,"Publish","Verify source identity again and atomically publish the qualified execution plan")
         require(tracked_hash(source,"Final source SHA-256")==source_id,"source changed during qualification")
