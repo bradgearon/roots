@@ -152,3 +152,63 @@ display at EOT. This is not a full transcription policy: runtime early
 termination, timestamp/suppression rules, long-audio segmentation, and a
 reusable dynamic-position decoder are still pending. No external inference
 server is needed.
+
+
+## Standard Qwen server with selectable inference backend (Windows)
+
+Use the Qwen project's existing `tts-server.exe`, not a Roots-owned HTTP
+listener. The Windows integration is in
+[bradgearon/qwentts.cpp feature/roots-native-backend](https://github.com/bradgearon/qwentts.cpp/tree/feature/roots-native-backend),
+initial integration commit `578fa1c7ae41e3780af2e1040d66564ca9eb1125`.
+It is based on the newer upstream server interface with language and subtalker
+sampling fields, not the older immutable Six Stars `pinned-a8a7716` tag.
+Use a separate checkout/build; do not replace the existing installed engine
+until qualification succeeds.
+
+- `tts-server --backend ggml ...` (or omit the selector) runs normal GGML inference.
+- `tts-server --backend roots ... -- <controller arguments>` selects the
+  compiled Roots inference workers before any standard model context is
+  created. The Qwen server owns HTTP routes, parsing and audio framing;
+  RQA1 is a private worker channel, not an HTTP proxy.
+- Roots mode binds only to 127.0.0.1, rejects Origin headers and unrecognized
+  Host/model values, and exposes only its preconfigured private voice.
+  Dynamic voice registration is unsupported in that mode.
+- The legacy `roots-rct-audio-server` remains a comparison harness only.
+
+Build the fork's normal `tts-server` target, then from the Roots repo:
+
+~~~powershell
+$env:ROOTS_AUDIO_GROUP_Q8 = "1"
+$env:ROOTS_AUDIO_FUSE_SWIGLU = "1"
+$env:ROOTS_AUDIO_FRAME_GRAPH = "1"
+
+& $ttsServer --backend roots --roots-python (Get-Command python).Source `
+    --roots-controller (Join-Path $PWD "tests/qwen-native-session.py") `
+    --alias roots-qwen --port 8086 -- `
+    --build build/memory-fabric-native/Release `
+    --model "$models\tts\qwen-talker-0.6b-base-Q8_0.gguf" `
+    --codec "$models\tts\qwen-tokenizer-12hz-Q8_0.gguf" `
+    --reference "U:\roots-vulkan\elusiaa_clone.wav" --work build/tts-native `
+    --storage-threads 8 --map-read-mib 128 --map-queue-depth 8 `
+    --map-io-chunk-kib 8192 --frames 32 `
+    --stripe-dir "R:\roots-audio-cache" --stripe-dir "U:\roots-audio-cache" `
+    --native-predictor --stream-first-frames 1 --stream-chunk-frames 8
+~~~
+
+The three optimization flags are opt-in. Verify that the predictor actually
+executed the full graph with `qwen_frame_graph_complete=yes` in
+`build/tts-native/code_pred.log`, and inspect
+`qwen_graph_compiled` fusion counters and `qwen_projection_grouping`.
+PCM parity by itself cannot establish which route was active. RAX Q8 shared
+activation remains a separate qualified projection path; the residency and
+cross-device planners are not yet wired into live Qwen migration.
+
+The GPU-free HTTP contract test uses a deterministic RQA1 fixture:
+
+~~~powershell
+python tests/rct-audio-host-check.py --upstream --exe $ttsServer
+~~~
+
+Then run the existing real model `rct-audio-http-bench.py` against port 8086.
+Compare first PCM, total stream time, buffered time and cross-build PCM parity
+with frame graph disabled and enabled in separate fresh server processes.
