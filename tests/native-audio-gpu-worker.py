@@ -56,6 +56,7 @@ def main():
     if sys.platform != "win32":
         raise SystemExit("Windows runner required")
     print("worker_identity_validated=yes", flush=True)
+    run([sys.executable, ROOT/"tests/audio-cache-identity-check.py"])
     smi = executable("nvidia-smi", r"C:\Windows\System32\nvidia-smi.exe",
                      r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe")
     run([smi, "--query-gpu=name,memory.total,memory.free", "--format=csv"])
@@ -191,6 +192,26 @@ def main():
             if result.returncode or not (ready and complete and requests==2):
                 raise SystemExit("Native TTS session qualification failed; private local diagnostic log retained")
             print("grasshoppah_native_tts_validated=yes requests=2",flush=True)
+            # Restart with identical local fixtures to qualify reuse, not
+            # just a second request in the same resident process.
+            restart_log=log.with_suffix(".tts-restart.log")
+            with restart_log.open("w",encoding="utf-8") as private:
+                restart=subprocess.run([sys.executable,str(ROOT/"tests/qwen-native-session.py"),
+                    "--build",str(BUILD/"Release"),"--model",str(talker),"--codec",str(codec),
+                    "--voice",str(voice_embedding),"--work",str(session),"--frames","16",
+                    "--text","Hello.","--repeat","1","--native-predictor","--output",str(local/(os.environ["GITHUB_RUN_ID"]+"-cached-elusiaa.wav"))],
+                    cwd=ROOT,stdout=private,stderr=subprocess.STDOUT)
+            restart_text=restart_log.read_text(encoding="utf-8",errors="replace")
+            route_text=(session/"dac.log").read_text(encoding="utf-8",errors="replace")
+            if restart.returncode or not all(x in restart_text for x in (
+                    "qwen_tts_plan_cache_hit=codec-plan","qwen_tts_plan_cache_hit=dac-plan",
+                    "qwen_native_tts_session_complete=yes")) or not re.search(r"^qwen_dac_route_cache=hit selected=(tiled|baseline) parity=yes$",route_text,re.M):
+                raise SystemExit("Native TTS cached restart failed; private local logs retained")
+            for line in restart_text.splitlines():
+                if re.fullmatch(r"qwen_native_tts_ready=yes warmup_utterances=1 prefix_cached=yes cold_ms=[\d.]+",line):
+                    print("cached_restart "+line,flush=True)
+            print("grasshoppah_tts_cached_restart_validated=yes",flush=True)
+
         else:
             print("grasshoppah_qwen_speaker_skipped=reference_not_visible",flush=True)
 
