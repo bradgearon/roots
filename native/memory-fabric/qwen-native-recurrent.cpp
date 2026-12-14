@@ -261,6 +261,20 @@ int main(int argc,char** argv){
                 opts.rax_projection=t::rax_projection_policy::off;opts.rax_shape_rules.clear();
             }
         }
+        if(enabled("ROOTS_AUDIO_RAX_COALESCE")&&group_q8&&
+           (opts.rax_projection!=t::rax_projection_policy::off||!opts.rax_shape_rules.empty())){
+            for(size_t i=0;i<programs.size();++i){
+                // The owner already packed gate/up weight and output ranges.
+                // No allocation, copy, reorder or arithmetic change: use a
+                // single projection over the existing contiguous views.
+                auto packed=t::lower_contiguous_q8_groups(programs[i],false,&opts);
+                if(packed.groups){
+                    std::cerr<<"qwen_rax_coalesced=yes graph="<<i<<" groups="<<packed.groups
+                             <<" removed_projections="<<packed.removed<<"\n";
+                    programs[i]=std::move(packed.graph);
+                }
+            }
+        }
         std::cerr<<"qwen_rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" heads="<<heads
                  <<" shape_rules="<<opts.rax_shape_rules.size()<<" group_limit="<<opts.rax_group_limit<<"\n";
         // List actual compiled projection geometries (including symbolic QKV

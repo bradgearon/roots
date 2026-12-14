@@ -1,4 +1,4 @@
-#include "tensor-matrix-plan.h"
+#include "tensor-projection-group.h"
 #include <iostream>
 namespace t=roots::memory::compute::tensor;
 static void check(bool ok){if(!ok)throw std::runtime_error("RAX group contract");}
@@ -28,7 +28,23 @@ int main(){
         check(!t::rax_group_compatible(overlap,a,b));
         auto changed=b;changed.a=y2;changed.dst=x;
         check(!t::rax_group_compatible(p,a,changed));
-        std::cout<<"rax_group_contract=yes mixed_shape=yes dependency_hazards_rejected=yes\n";
+        auto packed=p;
+        packed.registers[w2].address.object=packed.registers[w1].address.object;
+        packed.registers[w2].address.offset=packed.registers[w1].address.bytes;
+        packed.registers[y2].address.object=packed.registers[y1].address.object;
+        packed.registers[y2].address.offset=packed.registers[y1].address.bytes;
+        packed.code={a,b};
+        t::execution_options opts;opts.rax_projection=t::rax_projection_policy::q8_1_ordered;
+        auto merged=t::lower_contiguous_q8_groups(packed,false,&opts);
+        check(merged.groups==1&&merged.removed==1&&merged.graph.code.size()==1);
+        check(t::quant_geometry(merged.graph,merged.graph.code.front()).n==96);
+        opts.rax_shape_rules=t::parse_rax_shape_rules("96x32=off");
+        check(t::lower_contiguous_q8_groups(packed,false,&opts).groups==0);
+        opts.rax_shape_rules=t::parse_rax_shape_rules("32x32=digit8");
+        check(t::lower_contiguous_q8_groups(packed,false,&opts).groups==0);
+        opts.rax_projection=t::rax_projection_policy::off;opts.rax_shape_rules.clear();
+        check(t::lower_contiguous_q8_groups(packed,false,&opts).groups==0);
+        std::cout<<"rax_group_contract=yes mixed_shape=yes dependency_hazards_rejected=yes route_aware_coalescing=yes\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
