@@ -15,7 +15,8 @@ The existing memory-fabric build also exposes the library and contract test.
 
 ## Public contract
 
-- assembly.hpp: builder for the existing tensor::view/instruction/program.
+- assembly.hpp: builder for the existing tensor::view/instruction/program,
+  plus typed local compressed PACK, UNPACK and DOT extensions.
 - compiler.hpp: immutable compiled program, validated pass plan, AOT inventory.
 - compression.hpp: bounded actual RCP roundtrip + measured-cost admission;
   RCT bitplane candidates with exact-by-default reconstruction and explicit
@@ -54,9 +55,9 @@ No candidate may mutate the original.
 
 ## Next integration increments
 
-1. Add named, versioned assembly extensions for compressed tensor views,
-   typed RCT/RAX operations and RCP ingress, lowering to the existing
-   implementation rather than reimplementing packed arithmetic.
+1. Extend the local RCP PACK/UNPACK and RCT DOT contracts to owner-bound
+   compressed tensor views, RAX operations and RCP ingress, lowering to the
+   existing implementation rather than reimplementing packed arithmetic.
 2. Bind existing RootsMap, adaptive-device-plan, shared storage and residency
    owner to a global plan, including memory reservations and completion gates.
 3. Import GGUF tensor descriptors and rank candidates using measured device

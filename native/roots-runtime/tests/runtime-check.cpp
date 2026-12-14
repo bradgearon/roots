@@ -54,6 +54,16 @@ int main(int argc,char** argv) {
         rp.allow_approximate=true;rp.max_absolute_error=0.2;
         auto approximate=runtime.compression().rct_auto(exact,rp);
         check(approximate.block.has_value() && !approximate.exact && approximate.max_absolute_error<=0.2);
+        // Compressed instructions reuse the packed arithmetic and page oracle.
+        std::vector<rt::rct::I> w={-2,3,1},x={4,-1,2};
+        auto wb=rt::rct::pack(w,1,4),xb=rt::rct::pack(x,-1,4);
+        auto dot=runtime.execute(rt::compressed_isa::dot_instruction{4},wb.get(),xb.get());
+        check(dot.coefficient==-9 && dot.exponent==0);
+        rejects([&]{runtime.execute(rt::compressed_isa::dot_instruction{5},wb.get(),xb.get());});
+        auto image=runtime.execute(rt::compressed_isa::pack{512},repeated);
+        check(runtime.execute(rt::compressed_isa::unpack{1,1},image)==std::vector<rt::rcp::word>(256,42));
+        rejects([&]{runtime.execute(rt::compressed_isa::unpack{2,1},image);});
+        rejects([&]{builder.budget(10,1);});
         std::cout<<"runtime assembly, AOT inventory and conservative RCT/RCP contracts passed\n";
         return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}

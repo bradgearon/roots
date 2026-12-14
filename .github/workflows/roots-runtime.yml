@@ -1,0 +1,28 @@
+name: Roots runtime assembly
+on:
+  push:
+    paths:
+      - 'native/roots-runtime/**'
+      - 'native/memory-fabric/**'
+      - 'native/computational-tensor/**'
+      - '.github/workflows/roots-runtime.yml'
+  pull_request:
+    paths:
+      - 'native/roots-runtime/**'
+      - 'native/memory-fabric/**'
+      - 'native/computational-tensor/**'
+      - '.github/workflows/roots-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contract:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native/roots-runtime -B build/roots-runtime -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/roots-runtime --config Release --parallel 2
+      - run: ctest --test-dir build/roots-runtime -C Release --output-on-failure

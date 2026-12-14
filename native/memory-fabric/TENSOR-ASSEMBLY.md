@@ -61,3 +61,15 @@ and lower through existing validated RCT/RAX/RCP routes. Do not append an
 opcode to the enum until its validator, access model, lowering, backend
 capability and reference qualification are defined. Never silently expand
 weights or dispatch an approximate operation under an exact policy.
+
+### Local compressed assembly extension
+
+compressed-assembly.h exposes the existing RCP PACK and page-range UNPACK
+instructions and the RCT packed DOT instruction with an explicit MSB prefix.
+The dot produces an exact signed dyadic coefficient/exponent relative to
+the encoded inputs. The adapters call the existing RCP and RCT oracles;
+they do not densify data, add a second arithmetic implementation or alter
+tensor::op values. Access is local and synchronous; no remote wire opcode,
+GPU dispatch, unified dependency scheduler, or implicit quantization is
+introduced. These are the first typed compressed operands for future
+owner-bound lowering and qualification.
