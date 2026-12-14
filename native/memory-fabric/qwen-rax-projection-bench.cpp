@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <random>
 #include <chrono>
+#include <sstream>
 using namespace roots::memory;
 namespace t=compute::tensor;
 namespace rt=roots::rax2::runtime;
@@ -29,9 +30,24 @@ struct graph_resources{
     }
 };
 int main(int argc,char** argv)try{
-    need(argc==4||argc==5,"usage: roots-qwen-rax-projection-bench raw-q8.bin rows cols [activation.f32]");
+    need(argc>=4&&argc<=6,"usage: roots-qwen-rax-projection-bench raw-q8.bin rows cols [activation.f32] [--segments=rows,rows,...]");
     const uint64_t rows=std::stoull(argv[2]),cols=std::stoull(argv[3]);
     need(rows&&cols&&rows<=32768&&cols<=32768&&cols%32==0&&rows*cols<=64ull*1024*1024,"Qwen projection bounds");
+    std::vector<uint64_t> segments;std::string activation;
+    for(int i=4;i<argc;++i){
+        std::string arg=argv[i];
+        if(arg.rfind("--segments=",0)==0){
+            need(segments.empty(),"duplicate segment list");
+            std::istringstream list(arg.substr(11));std::string field;
+            while(std::getline(list,field,',')){
+                size_t used=0;auto n=std::stoull(field,&used);
+                need(used==field.size()&&n&&n<=rows&&segments.size()<8,"segment bounds");
+                segments.push_back(n);
+            }
+            uint64_t sum=0;for(auto n:segments)sum+=n;
+            need(segments.size()>=2&&sum==rows,"segment coverage");
+        }else{need(activation.empty(),"duplicate activation");activation=arg;}
+    }
     const uint64_t wb=rows*cols/32*34,ab=cols*4,db=rows*4;
     std::vector<unsigned char> weight(host_size(wb));
     std::ifstream in(std::filesystem::u8path(argv[1]),std::ios::binary);
@@ -44,11 +60,25 @@ int main(int argc,char** argv)try{
         {{t::op::matmul_quantized,2,0,1}},t::max_program_work};
     std::vector<t::cuda_binding> bindings{{1,x,ab,false},{2,w,wb,false},{3,y,db,true}};
     t::cuda_executor baseline(ctx);t::execution_options opts;opts.graph=true;
-    t::cuda_executor::prepared_graph ticket;
+    t::cuda_executor::prepared_graph ticket,split_ticket;
+    t::program split=p;auto split_bindings=bindings;
+    if(!segments.empty()){
+        split.registers.resize(1);split.code.clear();split_bindings.resize(1);
+        uint64_t row=0;
+        for(auto n:segments){
+            const uint64_t bytes=n*cols/32*34,out_bytes=n*4;
+            uint16_t wi=uint16_t(split.registers.size()),yi=wi+1;
+            split.registers.push_back({{uint64_t(wi)+1,0,bytes},t::dtype::q8_0,2,{n,cols,0,0}});
+            split.registers.push_back({{uint64_t(yi)+1,0,out_bytes},t::dtype::f32,2,{1,n,0,0}});
+            split_bindings.push_back({uint64_t(wi)+1,fabric::offset(w,row*cols/32*34),bytes,false});
+            split_bindings.push_back({uint64_t(yi)+1,fabric::offset(y,row*4),out_bytes,true});
+            split.code.push_back({t::op::matmul_quantized,yi,0,wi});row+=n;
+        }
+    }
     std::vector<std::vector<float>> inputs;
-    if(argc==5){
-        std::ifstream f(std::filesystem::u8path(argv[4]),std::ios::binary);
-        const auto n=std::filesystem::file_size(std::filesystem::u8path(argv[4]));
+    if(!activation.empty()){
+        std::ifstream f(std::filesystem::u8path(activation),std::ios::binary);
+        const auto n=std::filesystem::file_size(std::filesystem::u8path(activation));
         need(n%ab==0&&n/ab>=3&&n/ab<=128,"activation fixture bounds");
         for(size_t i=0;i<n/ab;++i){inputs.emplace_back(cols);need(bool(f.read(reinterpret_cast<char*>(inputs.back().data()),ab)),"activation read");}
     }else{
@@ -59,14 +89,34 @@ int main(int argc,char** argv)try{
     baseline.execute(mem,p,bindings,t::cuda_route::compiled,true,opts,nullptr,&ticket);
     t::cuda_stats st;need(ticket.ready()&&baseline.replay(mem,ticket,st),"native Q8 graph");
     std::vector<std::vector<float>> references;
-    double base_ms=0,base_wall=0;constexpr unsigned reps=30;
+    double base_ms=0,base_wall=0,split_ms=0,split_wall=0,group_error=0;constexpr unsigned reps=30;
+    if(!segments.empty()){
+        baseline.execute(mem,split,split_bindings,t::cuda_route::compiled,true,opts,nullptr,&split_ticket);
+        need(split_ticket.ready()&&baseline.replay(mem,split_ticket,st),"native split graph");
+    }
     for(auto& input:inputs){
         mem.upload(x,input.data(),ab);
         need(baseline.replay(mem,ticket,st),"native Q8 replay");
         references.emplace_back(rows);mem.download(y,references.back().data(),db);
-        for(unsigned i=0;i<reps;++i){need(baseline.replay(mem,ticket,st),"native Q8 replay");base_ms+=st.kernel_ms;base_wall+=st.wall_ms;}
+        if(!segments.empty()){
+            need(baseline.replay(mem,split_ticket,st),"native split replay");
+            std::vector<float> separate(rows);mem.download(y,separate.data(),db);
+            double se=0,ss=0;for(size_t i=0;i<rows;++i){double a=separate[i],b=references.back()[i];need(std::isfinite(a)&&std::isfinite(b),"native group finite");se+=(a-b)*(a-b);ss+=a*a;}
+            group_error=std::max(group_error,std::sqrt(se/std::max(ss,1e-30)));
+        }
+        for(unsigned i=0;i<reps;++i){
+            need(baseline.replay(mem,ticket,st),"native Q8 replay");base_ms+=st.kernel_ms;base_wall+=st.wall_ms;
+            if(!segments.empty()){need(baseline.replay(mem,split_ticket,st),"native split replay");split_ms+=st.kernel_ms;split_wall+=st.wall_ms;}
+        }
     }
     base_ms/=inputs.size()*reps;base_wall/=inputs.size()*reps;
+    split_ms/=inputs.size()*reps;split_wall/=inputs.size()*reps;
+    if(!segments.empty()){
+        need(group_error<=2e-5,"native grouped projection parity");
+        std::cout<<"qwen_native_group_comparison=yes segments="<<segments.size()<<" rows="<<rows<<" cols="<<cols
+            <<" split_ms="<<split_ms<<" grouped_ms="<<base_ms<<" speedup="<<split_ms/std::max(base_ms,1e-12)
+            <<" split_wall_ms="<<split_wall<<" grouped_wall_ms="<<base_wall<<" max_output_nrmse="<<group_error<<"\n";
+    }
     for(auto route:{rt::Route::fp32,rt::Route::digit8,rt::Route::digit8_residual,rt::Route::q8_1_compat,rt::Route::q8_1_ordered}){
         rt::Plan plan;need(rt::prepare(plan,8,uint32_t(rows),uint32_t(cols),1,route),"RAX plan");
         need(plan.weight_bytes==wb,"RAX weight coverage");
@@ -90,9 +140,12 @@ int main(int argc,char** argv)try{
                 native_cuda_check(cuGraphLaunch(g.exec,g.stream),"RAX graph warm");
                 native_cuda_check(cuStreamSynchronize(g.stream),"RAX warm retirement");
                 native_cuda_check(cuMemcpyDtoH(actual.data(),yp,db),"RAX output");
-                double se=0,ss=0;
-                for(size_t i=0;i<rows;++i){need(std::isfinite(actual[i])&&std::isfinite(references[j][i]),"nonfinite projection");double d=double(actual[i])-references[j][i];se+=d*d;ss+=double(references[j][i])*references[j][i];}
-                error=std::max(error,std::sqrt(se/std::max(1e-30,ss)));
+                size_t begin=0;
+                for(auto count:segments.empty()?std::vector<uint64_t>{rows}:segments){
+                    double se=0,ss=0;
+                    for(size_t i=begin;i<begin+count;++i){need(std::isfinite(actual[i])&&std::isfinite(references[j][i]),"nonfinite projection");double d=double(actual[i])-references[j][i];se+=d*d;ss+=double(references[j][i])*references[j][i];}
+                    error=std::max(error,std::sqrt(se/std::max(1e-30,ss)));begin+=count;
+                }
                 for(unsigned i=0;i<reps;++i){
                     auto begin=clock_type::now();
                     native_cuda_check(cuEventRecord(g.begin,g.stream),"RAX timing start");
@@ -111,7 +164,9 @@ int main(int argc,char** argv)try{
                  <<" native_ms="<<base_ms<<" rax_ms="<<gpu_ms<<" speedup="<<base_ms/std::max(gpu_ms,1e-12)
                  <<" native_wall_ms="<<base_wall<<" rax_wall_ms="<<wall_ms<<" max_output_nrmse="<<error
                  <<" weight_bytes="<<wb<<" scratch_bytes="<<plan.workspace_bytes<<" samples="<<inputs.size()
-                 <<" synthetic_activations="<<(argc==5?"no":"yes")
+                 <<" synthetic_activations="<<(activation.empty()?"yes":"no")
+                 <<" segments="<<(segments.empty()?1:segments.size())
+                 <<" speedup_vs_split="<<(segments.empty()?base_ms:split_ms)/std::max(gpu_ms,1e-12)
                  <<" candidate="<<(error<=tol&&gpu_ms<base_ms*.95&&wall_ms<base_wall?"yes":"no")
                  <<" live_route=not_enabled\n";
         mem.release(scratch);
