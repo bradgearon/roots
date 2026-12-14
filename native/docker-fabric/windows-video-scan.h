@@ -22,8 +22,10 @@ struct candidate{region r;uint64_t offset=0;size_t size=0;unsigned w=0,h=0;forma
 struct image{unsigned w=0,h=0;std::vector<uint32_t> pixels;};
 struct sample{std::vector<unsigned char> data;std::string gen;};
 inline void ack(HANDLE h){job::send(h,"ACK");}
-inline std::vector<region> list(std::string_view pipe){
-    auto h=job::open(pipe);job::send(h.value,"RFW1 LIST");auto reply=job::receive(h.value);ack(h.value);
+inline std::vector<region> list(std::string_view pipe,unsigned* owner_pid=nullptr){
+    auto h=job::open(pipe);
+    if(owner_pid){ULONG pid=0;job::check(GetNamedPipeServerProcessId(h.value,&pid)!=0,"pipe owner PID");*owner_pid=pid;}
+    job::send(h.value,"RFW1 LIST");auto reply=job::receive(h.value);ack(h.value);
     std::istringstream in(reply);std::string header;std::getline(in,header);
     if(header!="OK WATCH LIST")throw std::runtime_error(header);
     std::vector<region> out;region r;
@@ -118,7 +120,8 @@ inline std::vector<std::string> existing_endpoints(){
     WIN32_FIND_DATAW data{};
     auto h=FindFirstFileW(L"\\\\.\\pipe\\RootsFabric-*",&data);
     if(h==INVALID_HANDLE_VALUE){
-        if(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND)return {};
+        const auto error=GetLastError();
+        if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND||error==ERROR_NO_MORE_FILES)return {};
         job::check(false,"enumerate Fabric endpoints");
     }
     struct close_find{HANDLE h;~close_find(){FindClose(h);}} guard{h};

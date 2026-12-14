@@ -5,6 +5,7 @@
 #include <thread>
 #include <atomic>
 #include <cmath>
+#include <cwctype>
 using namespace roots::memory::inspection;
 namespace {
 std::atomic<bool> running{true};
@@ -14,6 +15,11 @@ void usage(){
     std::wcout<<L"hardware memory [--device gpuN|LUID] [--segments|--allocations|--process PID|--processes|--residency|--watch|--activity|--pressure|--physical|--topology]\n"
       L"                [--interval-ms N] [--count N] [--delta] [--json|--bytes]\n"
       L"hardware memory --list [--json]\n"
+      L"hardware memory --processes [--details] [--name TEXT] [--min-mib N] [--limit N]\n"
+      L"                 [--sort local|committed|dedicated|shared|pid] [--addressing] [--dma]\n"
+      L"hardware memory --process PID [--addressing] [--dma] [--json]\n"
+      L"hardware memory --addressing [--dma] [--device gpuN] [--json]\n"
+      L"hardware memory --dma [--device gpuN] [--json]\n"
       L"hardware memory --scan-video [--pipe NAME] [--start-chunk N] [--probe-count N] [--hot]\n"
       L"  Video scan: existing opt-in Fabric publications only; offsets are publication-relative.\n"
       L"gpuN = DXGI high-performance order. JSON watch is one object per line; all JSON sizes are bytes.\n";
@@ -136,6 +142,27 @@ bool native_process_out(const process_snapshot& s){
     if(json)std::wcout<<L"]}";
     return any;
 }
+struct process_filter {
+    std::wstring name,sort=L"local";
+    unsigned limit=0,min_mib=0;
+};
+void filter_inventory(attributed_inventory& p,const process_filter& f,unsigned pid){
+    auto lower=[](std::wstring x){for(auto& c:x)c=static_cast<wchar_t>(std::towlower(c));return x;};
+    const auto needle=lower(f.name);
+    p.processes.erase(std::remove_if(p.processes.begin(),p.processes.end(),[&](const auto& row){
+        return (pid&&row.pid!=pid)||(!needle.empty()&&lower(row.name).find(needle)==std::wstring::npos)||
+            (f.min_mib&&(!row.values[0].valid||row.values[0].bytes<uint64_t(f.min_mib)*1048576));
+    }),p.processes.end());
+    const unsigned key=f.sort==L"committed"?2:f.sort==L"dedicated"?3:f.sort==L"shared"?4:0;
+    std::sort(p.processes.begin(),p.processes.end(),[&](const auto& a,const auto& b){
+        if(f.sort!=L"pid"){
+            if(a.values[key].valid!=b.values[key].valid)return a.values[key].valid;
+            if(a.values[key].valid&&a.values[key].bytes!=b.values[key].bytes)return a.values[key].bytes>b.values[key].bytes;
+        }
+        return a.pid<b.pid;
+    });
+    if(f.limit&&p.processes.size()>f.limit)p.processes.resize(f.limit);
+}
 bool inventory_out(const attributed_inventory& p,unsigned pid){
     bool first=true,any=false;
     if(json){
@@ -181,6 +208,56 @@ void begin(const adapter& a,unsigned i,const std::wstring& mode){
     else adapter_out(a,i);
 }
 void finish(){if(json)std::wcout<<L"}\n";std::wcout.flush();}
+// Address metadata and authorized logical ranges are deliberately separated
+// from VidMm segment accounting. No adapter address or PID implies DMA access.
+void addressing_out(const adapter& a,bool dma,unsigned pid,const attributed_inventory* selected=nullptr){
+    namespace video=roots::memory::video_scan;
+    auto pci=locate_pci(a);
+    if(json){
+        std::wcout<<L",\"addressing\":{\"adapter_luid\":"<<quote(luid_string(a.description.AdapterLuid))
+          <<L",\"gpu_virtual_addresses\":null,\"physical_vram_addresses\":null,\"allocation_handles\":null,"
+            L"\"arbitrary_dma_read\":false,\"address_scope\":\"publication_relative\",\"adapter_attribution_of_publications\":\"unknown\"";
+        if(dma)std::wcout<<L",\"dma\":{\"registered_readback\":\"owner_snapshot\",\"peer_dma_verified\":false,\"physical_dma_verified\":false}";
+        std::wcout<<L"}";
+    }else{
+        std::wcout<<L"Addressing: adapter LUID="<<luid_string(a.description.AdapterLuid)<<L'\n'
+          <<L"GPU virtual addresses=unavailable physical VRAM addresses=unavailable allocation handles=unavailable\n"
+          <<L"Address spaces: local video memory; nonlocal system memory; explicitly exported publication-relative ranges\n";
+        if(dma)std::wcout<<L"DMA/readback: registered owner snapshots only; peer DMA and physical DMA not verified; arbitrary DMA read=no\n";
+    }
+    topology_out(pci);
+    bool first=true;unsigned readable=0;std::vector<std::string> endpoints;
+    try{endpoints=video::existing_endpoints();}
+    catch(const std::exception& e){
+        if(!json)std::wcout<<L"Endpoint inventory unavailable: "<<e.what()<<L'\n';
+    }
+    if(json)std::wcout<<L",\"readable_publications\":[";
+    else std::wcout<<L"Existing authorized publications (GPU adapter attribution unknown):\n";
+    for(const auto& endpoint:endpoints){
+        try{
+            unsigned owner=0;auto regions=video::list(endpoint,&owner);
+            if(pid&&pid!=owner)continue;
+            if(selected&&!pid&&std::none_of(selected->processes.begin(),selected->processes.end(),[&](const auto& row){return row.pid==owner;}))continue;
+            ++readable;
+            for(const auto& r:regions){
+                const std::wstring pipe(endpoint.begin(),endpoint.end()),name(r.name.begin(),r.name.end()),gen(r.gen.begin(),r.gen.end()),instance(r.instance.begin(),r.instance.end());
+                if(json){
+                    if(!first)std::wcout<<L',';
+                    std::wcout<<L"{\"owner_pid\":"<<owner<<L",\"pipe\":"<<quote(pipe)<<L",\"name\":"<<quote(name)
+                        <<L",\"instance\":"<<quote(instance)<<L",\"generation\":"<<quote(gen)
+                        <<L",\"offset\":0,\"length\":"<<r.length<<L",\"segment_bytes\":"<<r.segment
+                        <<L",\"last_write_offset\":"<<r.hot<<L",\"last_write_length\":"<<r.hot_length
+                        <<L",\"commits\":"<<r.commits<<L",\"readback\":\"owner_snapshot\"}";
+                }else std::wcout<<L"  PID="<<owner<<L" pipe="<<pipe<<L" region="<<name<<L" generation="<<gen
+                    <<L" offset=0 length="<<size(r.length)<<L" segment="<<size(r.segment)
+                    <<L" last_write_offset="<<r.hot<<L" last_write_length="<<r.hot_length<<L" commits="<<r.commits<<L'\n';
+                first=false;
+            }
+        }catch(const std::exception&){}
+    }
+    if(json)std::wcout<<L"],\"readable_endpoints\":"<<readable;
+    else if(first)std::wcout<<L"No matching readable publications. Process usage alone does not authorize readback.\n";
+}
 int scan_video(int argc,wchar_t** argv){
     namespace video=roots::memory::video_scan;
     video::scan_options options;options.sequential=true;
@@ -266,16 +343,28 @@ int wmain(int argc,wchar_t** argv){
         if(argc<2||std::wstring(argv[1])!=L"memory"){usage();return 2;}
         if(argc>=3&&std::wstring(argv[2])==L"--scan-video")return scan_video(argc,argv);
         std::wstring mode,device=L"gpu0";unsigned pid=0,interval=1000,count=0;
+        process_filter filter;bool details=false,addressing=false,dma=false,filter_set=false;
         bool list=false,interval_set=false,count_set=false,device_set=false,delta=false;
         for(int i=2;i<argc;++i){
             std::wstring arg=argv[i];
             auto next=[&](){if(++i>=argc)throw std::invalid_argument("missing option value");return std::wstring(argv[i]);};
-            if(arg==L"--help"){usage();return 0;}
+            if(arg==L"--help"||arg==L"--?"||arg==L"-?"){usage();return 0;}
             if(arg==L"--device"){if(device_set)throw std::invalid_argument("duplicate device");device_set=true;device=next();}
             else if(arg==L"--list")list=true;
             else if(arg==L"--json")json=true;
             else if(arg==L"--bytes")raw=true;
             else if(arg==L"--delta")delta=true;
+            else if(arg==L"--details")details=true;
+            else if(arg==L"--addressing")addressing=true;
+            else if(arg==L"--dma")dma=true;
+            else if(arg==L"--name"){filter.name=next();filter_set=true;}
+            else if(arg==L"--limit"){filter.limit=number(next(),1,1024);filter_set=true;}
+            else if(arg==L"--min-mib"){filter.min_mib=number(next(),0,1048576);filter_set=true;}
+            else if(arg==L"--sort"){
+                filter.sort=next();filter_set=true;
+                if(filter.sort!=L"local"&&filter.sort!=L"committed"&&filter.sort!=L"dedicated"&&filter.sort!=L"shared"&&filter.sort!=L"pid")
+                    throw std::invalid_argument("sort: local, committed, dedicated, shared or pid");
+            }
             else if(arg==L"--interval-ms"){interval_set=true;interval=number(next(),100,60000);}
             else if(arg==L"--count"){count_set=true;count=number(next(),1,1000000);}
             else if(arg==L"--segments"||arg==L"--allocations"||arg==L"--process"||arg==L"--processes"||arg==L"--watch"||arg==L"--residency"||arg==L"--activity"||arg==L"--pressure"||arg==L"--physical"||arg==L"--topology"){
@@ -283,9 +372,12 @@ int wmain(int argc,wchar_t** argv){
                 mode=arg;if(arg==L"--process")pid=number(next(),1,std::numeric_limits<unsigned>::max());
             }else throw std::invalid_argument("unknown option");
         }
+        const bool process_mode=mode==L"--process"||mode==L"--processes";
+        if((details||filter_set)&&!process_mode)throw std::invalid_argument("process options require --processes or --process");
+        if((addressing||dma)&&!process_mode&&!mode.empty())throw std::invalid_argument("addressing and DMA are standalone or process modifiers");
         const bool watch=mode==L"--watch"||mode==L"--activity";
         if((interval_set||count_set||delta)&&!watch)throw std::invalid_argument("sampling options require watch or activity");
-        if(list&&(!mode.empty()||device_set))throw std::invalid_argument("--list is standalone");
+        if(list&&(!mode.empty()||device_set||addressing||dma))throw std::invalid_argument("--list is standalone");
         const auto devices=adapters();
         if(list){
             if(json)std::wcout<<L"{\"schema\":2,\"adapters\":[";
@@ -298,9 +390,21 @@ int wmain(int argc,wchar_t** argv){
         if(i>=devices.size())throw std::invalid_argument("adapter not found; use --list");
         const auto& a=devices[i];
         if(mode==L"--process"||mode==L"--processes"){
-            auto p=attributed_processes(a);
+            auto p=attributed_processes(a);filter_inventory(p,filter,pid);
             begin(a,i,mode);bool any=inventory_out(p,pid);
             if(pid)any=native_process_out(inspect_process(a,pid))||any;
+            else if(details){
+                if(json)std::wcout<<L",\"process_details\":[";
+                bool first=true;
+                for(const auto& row:p.processes){
+                    if(json){if(!first)std::wcout<<L',';std::wcout<<L"{\"pid\":"<<row.pid;}
+                    any=native_process_out(inspect_process(a,row.pid))||any;
+                    if(json)std::wcout<<L'}';
+                    first=false;
+                }
+                if(json)std::wcout<<L']';
+            }
+            if(addressing||dma)addressing_out(a,dma,pid,&p);
             finish();return any?0:1;
         }
         if(watch){
@@ -321,6 +425,9 @@ int wmain(int argc,wchar_t** argv){
                     std::this_thread::sleep_for(std::chrono::milliseconds((std::min)(100u,interval-ms)));
             }
             return any?0:1;
+        }
+        if(addressing||dma){
+            begin(a,i,dma?L"--dma":L"--addressing");segments_out(inspect(a));addressing_out(a,dma,0);finish();return 0;
         }
         auto s=inspect(a);begin(a,i,mode.empty()?L"summary":mode);
         bool any=segments_out(s);
