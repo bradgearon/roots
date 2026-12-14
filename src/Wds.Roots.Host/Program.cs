@@ -3,6 +3,8 @@ using System.Text.Json;
 using Wds.Roots.Host;
 using Wds.Roots.Host.Runtime;
 
+if (args.Length > 0 && args[0] == "--optimized-model") return await OptimizedModelHost.RunAsync(args);
+
 if (args.Contains("--lotus-node")) return await LotusNodeHost.RunAsync(args);
 
 if (args.Contains("--intelligence")) return await IntelligenceHost.RunAsync(args);
