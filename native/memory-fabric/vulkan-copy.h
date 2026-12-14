@@ -55,13 +55,13 @@ public:
     ~vulkan_copy_context(){cleanup();}
     // Returns false without modifying the destination for unsupported or
     // overlapping ranges. On submission failure, throw; do not silently retry.
-    bool copy(fabric& f,const address& src,const address& dst,bytes n){
-        if(!n)return false;
+    // Used by the existing fabric's provider copy path. The caller holds
+    // the validated allocation leases, never re-enters the fabric here.
+    bool copy_allocations(allocation& s,bytes so,allocation& d,bytes doff,bytes length){
+        if(!length)return false;
         std::lock_guard<std::mutex> lock(mutex_);
-        bool copied=false;
-        f.with_pair(src,dst,n,[&](allocation& s,bytes so,allocation& d,bytes doff,bytes length){
             std::vector<span> from,to;
-            if(!collect(s,so,length,from)||!collect(d,doff,length,to)||overlaps(from,to))return;
+            if(!collect(s,so,length,from)||!collect(d,doff,length,to)||overlaps(from,to))return false;
             vk_check(vkResetFences(device_,1,&fence_));vk_check(vkResetCommandBuffer(cmd_,0));
             VkCommandBufferBeginInfo b{};b.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;b.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(cmd_,&b));
@@ -84,7 +84,13 @@ public:
             vk_check(vkQueueSubmit(queue_,1,&si,fence_));
             const auto status=vkWaitForFences(device_,1,&fence_,VK_TRUE,UINT64_MAX);
             if(status!=VK_SUCCESS){(void)vkDeviceWaitIdle(device_);vk_check(status);}
-            copied=true;
+        return true;
+    }
+    bool copy(fabric& f,const address& src,const address& dst,bytes n){
+        if(!n)return false;
+        bool copied=false;
+        f.with_pair(src,dst,n,[&](allocation& s,bytes so,allocation& d,bytes at,bytes length){
+            copied=copy_allocations(s,so,d,at,length);
         });
         return copied;
     }
