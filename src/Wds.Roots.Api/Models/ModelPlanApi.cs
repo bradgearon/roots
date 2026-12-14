@@ -45,8 +45,47 @@ public sealed record PreparedModelPlan(string Python, string Planner, string Pro
     }
 }
 
+/// <summary>Local retained RAX session using the same host and transport as the RAX HTTP service.
+/// The host admits only its qualified expert catalog; this is not an RCT archive conversion.</summary>
+public sealed record RaxResidentModelRequest(string Model, string? Host = null,
+    string Selection = "gpu@auto+elastic+workers", int GpuLayers = 30,
+    int Context = 512, int Threads = 20, int ThreadsBatch = 24,
+    string? Planner = null, string Python = "python");
+
 public static partial class ModelOptimizationApi
 {
+    public static ProcessStartInfo CreateRaxResidentStartInfo(RaxResidentModelRequest request,
+        string? prompt = null, int tokens = 128, bool interactive = false,
+        int? benchmark = null, string promptMode = "chat")
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.GpuLayers is < 1 or > 256 || request.Context is < 128 or > 131072 ||
+            request.Threads is < 1 or > 128 || request.ThreadsBatch is < 1 or > 128 ||
+            tokens is < 1 or > 1024 || benchmark is < 1 or > 20 ||
+            string.IsNullOrWhiteSpace(request.Selection) ||
+            promptMode is not ("raw" or "chat" or "formatted") ||
+            (interactive && (prompt is not null || benchmark.HasValue)))
+            throw new ArgumentException("Invalid retained RAX execution policy.", nameof(request));
+        string planner = FindPlanner(request.Planner);
+        string model = Path.GetFullPath(request.Model);
+        if (!File.Exists(model)) throw new FileNotFoundException("GGUF model",model);
+        var start = new ProcessStartInfo(request.Python) {
+            UseShellExecute=false, WorkingDirectory=Path.GetDirectoryName(planner)!
+        };
+        void Add(string key,string value){start.ArgumentList.Add(key);start.ArgumentList.Add(value);}
+        string N(int n)=>n.ToString(CultureInfo.InvariantCulture);
+        start.ArgumentList.Add(planner);start.ArgumentList.Add("run");
+        Add("--model",model);Add("--selection",request.Selection);
+        Add("--gpu-layers",N(request.GpuLayers));Add("--context",N(request.Context));
+        Add("--threads",N(request.Threads));Add("--threads-batch",N(request.ThreadsBatch));
+        Add("--tokens",N(tokens));Add("--prompt-mode",promptMode);
+        if(request.Host is not null)Add("--host",Path.GetFullPath(request.Host));
+        if(prompt is not null)Add("--prompt",prompt);
+        if(interactive)start.ArgumentList.Add("--interactive");
+        if(benchmark.HasValue)Add("--benchmark",N(benchmark.Value));
+        return start;
+    }
+
     private static string FindPlanner(string? configured)
     {
         configured = string.IsNullOrWhiteSpace(configured)
