@@ -38,12 +38,12 @@ class RaxLive {
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
-    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan){
+    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool q6=false){
         if(!buft)return false;
         if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return false;
         const auto* w=t->src[0];const auto* x=t->src[1];
         if(roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
-           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K)||
+           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&(!q6||w->type!=GGML_TYPE_Q6_K))||
            w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
            w->ne[2]!=1||w->ne[3]!=1||x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||
            x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1]||
@@ -58,18 +58,19 @@ class RaxLive {
             return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==buft;
         };
         if(!owned(w)||!owned(x)||!owned(t))return false;
-        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,Route::q8_1_paired))return false;
+        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,w->type==GGML_TYPE_Q6_K?Route::q8_1_ordered:Route::q8_1_paired))return false;
         return plan.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(plan.cols)*4&&
             ggml_nbytes(t)==std::size_t(plan.rows)*4&&plan.workspace_bytes<=work_bytes_;
     }
-    static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan){
+    static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan,bool q6=false){
         auto dev=ggml_backend_get_device(b);
-        return dev&&std::string_view(ggml_backend_dev_name(dev))=="CUDA0"&&geometry_owned(ggml_backend_dev_buffer_type(dev),t,plan);
+        return dev&&std::string_view(ggml_backend_dev_name(dev))=="CUDA0"&&geometry_owned(ggml_backend_dev_buffer_type(dev),t,plan,q6);
     }
     static bool filter_accepts(std::string_view filter,const Record& r){
         if(filter=="all")return true;
         if(filter=="q4")return r.plan.type==GGML_TYPE_Q4_K;
         if(filter=="q5")return r.plan.type==GGML_TYPE_Q5_K;
+        if(filter=="q6")return r.plan.type==GGML_TYPE_Q6_K;
         if(filter=="attn")return r.name.find(".attn_")!=std::string::npos;
         if(filter=="ffn")return r.name.find(".ffn_")!=std::string::npos;
         return false;
@@ -79,7 +80,7 @@ class RaxLive {
         try{
             Plan p{};
             if(!s.backend_active_||s.auditing_)return 0;
-            if(!stream||!geometry_owned(buft,t,p)){++s.backend_geometry_rejected_;return 0;}
+            if(!stream||!geometry_owned(buft,t,p,true)){++s.backend_geometry_rejected_;return 0;}
             auto it=s.records_.find(t->src[0]->data);
             if(it==s.records_.end()||it->second.plan!=p||it->second.audited!=3||it->second.exact!=3||it->second.name!=t->src[0]->name){
                 ++s.backend_unqualified_;return 0;
@@ -97,7 +98,7 @@ class RaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }
     bool candidate(ggml_backend_t b,const ggml_tensor* t,Plan& plan)const{
-        if(!geometry(b,t,plan))return false;
+        if(!geometry(b,t,plan,mode_==4))return false;
         auto it=records_.find(t->src[0]->data);
         if(auditing_)return it==records_.end()||it->second.audited<3;
         return it!=records_.end()&&it->second.plan==plan&&it->second.audited==3&&it->second.exact==3;
@@ -205,7 +206,7 @@ class RaxLive {
     }
 public:
     explicit RaxLive(Whole& owner,unsigned mode=1,std::string filter="all"):owner_(owner),stock_(owner.hook),mode_(mode),backend_filter_(std::move(filter)){
-        require(backend_filter_=="all"||backend_filter_=="attn"||backend_filter_=="ffn"||backend_filter_=="q4"||backend_filter_=="q5","RAX backend filter");
+        require(backend_filter_=="all"||backend_filter_=="attn"||backend_filter_=="ffn"||backend_filter_=="q4"||backend_filter_=="q5"||backend_filter_=="q6","RAX backend filter");
         require(mode==4||backend_filter_=="all","RAX filter requires backend mode 4");
         require(mode>=1&&mode<=4,"RAX live mode");
         require(stock_.ordered_only,"RAX requires ordered live graph");
@@ -246,7 +247,7 @@ public:
     }
     void report_backend()const{
         require(mode_==4&&backend_active_,"RAX coverage report state");
-        std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,submissions=0;
+        std::uint64_t qualified=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,submissions=0;
         for(const auto& kv:records_){
             const auto& r=kv.second;
             if(r.audited!=3||r.exact!=3)continue;
@@ -254,7 +255,7 @@ public:
             if(r.backend_submitted){
                 ++used;bytes+=r.plan.weight_bytes;submissions+=r.backend_submitted;
                 attn+=filter_accepts("attn",r);ffn+=filter_accepts("ffn",r);
-                q4+=filter_accepts("q4",r);q5+=filter_accepts("q5",r);
+                q4+=filter_accepts("q4",r);q5+=filter_accepts("q5",r);q6+=filter_accepts("q6",r);
             }
             std::cerr<<"rax_backend_tensor=yes tensor="<<r.name<<" type="<<r.plan.type
                 <<" rows="<<r.plan.rows<<" cols="<<r.plan.cols<<" weight_bytes="<<r.plan.weight_bytes
@@ -264,7 +265,7 @@ public:
         require(submissions==launched_,"RAX backend coverage submission accounting");
         std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes
-            <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5
+            <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5<<" q6_matrices="<<q6
             <<" host_submissions="<<submissions<<" geometry_rejected="<<backend_geometry_rejected_
             <<" unqualified="<<backend_unqualified_<<" filtered="<<backend_filtered_
             <<" stream_rejected="<<backend_stream_rejected_<<" count_scope=host_only_excludes_graph_replay\n";
