@@ -39,6 +39,31 @@ std::wstring quote(const std::wstring& arg){
     }
     out.append(2*slash,L'\\');return out+L'"';
 }
+// MSVCRT spawn joins its argv strings without escaping embedded spaces.
+std::wstring command_line(const std::vector<const wchar_t*>& args){
+    std::wstring command;
+    for(auto arg:args){if(!arg)break;if(!command.empty())command+=L' ';command+=quote(arg);}
+    return command;
+}
+int run_plain(const std::vector<const wchar_t*>& args){
+    auto command=command_line(args);
+    STARTUPINFOW startup{};startup.cb=sizeof(startup);
+    // Inherit the parent's console or redirected standard streams.
+    PROCESS_INFORMATION pi{};
+    if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,0,nullptr,nullptr,&startup,&pi)){
+        std::cerr<<"Could not start Python planner: "<<GetLastError()<<"\n";return 1;
+    }
+    Handle process(pi.hProcess),thread(pi.hThread);
+    if(WaitForSingleObject(process.h,INFINITE)!=WAIT_OBJECT_0)return 1;
+    DWORD code=1;if(!GetExitCodeProcess(process.h,&code))return 1;
+    return static_cast<int>(code);
+}
+int argv_self_test(){
+    const std::vector<const wchar_t*> args{L"python",L"-c",
+        L"import sys; assert sys.argv[1:] == ['Explain how gravity works.', 'C:\\\\some path\\\\', 'say \"hello\"', '']; print('roots_progress_argv_self_test=yes')",
+        L"Explain how gravity works.",L"C:\\some path\\",L"say \"hello\"",L"",nullptr};
+    return run_plain(args);
+}
 std::vector<std::string> split(const std::string& line){
     std::vector<std::string> result;size_t at=0;
     for(;;){auto end=line.find('\t',at);result.push_back(line.substr(at,end-at));
@@ -191,6 +216,7 @@ void render(State& s,Clock::time_point started,Renderer& renderer,bool final=fal
 }
 int run(int argc,wchar_t** argv){
     if(argc==2&&std::wstring(argv[1])==L"--self-test-render")return render_self_test();
+    if(argc==2&&std::wstring(argv[1])==L"--self-test-argv")return argv_self_test();
     if(argc<2){std::cerr<<"Usage: roots-progress PLANNER [arguments]\n";return 2;}
     std::vector<const wchar_t*> args{L"python",L"-u"};
     for(int i=1;i<argc;++i)args.push_back(argv[i]);args.push_back(nullptr);
@@ -199,7 +225,7 @@ int run(int argc,wchar_t** argv){
     bool compile=argc>=3&&(std::wstring(argv[2])==L"compile"||std::wstring(argv[2])==L"prepare"||std::wstring(argv[2])==L"optimize"||std::wstring(argv[2])==L"requalify");
     for(int i=2;i<argc;++i)if(std::wstring(argv[i])==L"--help"||std::wstring(argv[i])==L"-h")compile=false;
     if(!interactive||!compile||GetEnvironmentVariableW(L"ROOTS_NO_PROGRESS",nullptr,0)){
-        auto code=_wspawnvp(_P_WAIT,L"python",args.data());return code==-1?1:static_cast<int>(code);
+        return run_plain(args);
     }
     bool vt=SetConsoleMode(console,mode|ENABLE_VIRTUAL_TERMINAL_PROCESSING)!=0;
     struct Restore{HANDLE h;DWORD mode;~Restore(){SetConsoleMode(h,mode);SetConsoleCtrlHandler(control,FALSE);}} restore{console,mode};
@@ -217,8 +243,7 @@ int run(int argc,wchar_t** argv){
     if(input.h==INVALID_HANDLE_VALUE)return 1;
     STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESTDHANDLES;
     startup.hStdInput=input.h;startup.hStdOutput=writer.h;startup.hStdError=writer.h;
-    std::wstring command;
-    for(auto arg:args){if(!arg)break;if(!command.empty())command+=L' ';command+=quote(arg);}
+    auto command=command_line(args);
     PROCESS_INFORMATION pi{};
     SetEnvironmentVariableW(L"ROOTS_PROGRESS",L"1");SetEnvironmentVariableW(L"PYTHONIOENCODING",L"utf-8");
     if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NEW_PROCESS_GROUP,nullptr,nullptr,&startup,&pi)){
