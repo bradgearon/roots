@@ -1926,11 +1926,11 @@ def self_test():
         root=Path(tmp);cache=root/"models";package=root/"package";package.mkdir()
         (package/"weights").mkdir()
         (package/"base.gguf").write_bytes(b"base")
-        (package/"selection.txt").write_bytes(b"selected")
+        (package/"selection.txt").write_text("RWC1 1\n0 1 256 14 0 210 1 blk.0.ffn_up.weight\n",encoding="ascii")
         (package/"weights/0.rwm").write_bytes(b"compiled"+b"\0"*32)
         (package/"weights/1.rwm").write_bytes(b"unused")
         (package/"calibration.log").write_text("not published",encoding="utf-8")
-        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 40 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
+        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" "+str((package/"selection.txt").stat().st_size)+" "+sha(package/"selection.txt")+" 1\n0 40 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
         route=dict(label="mapped",args=["--startup-route","mapped"],package=str(package),qualification="full")
         plan=dict(config=dict(format="rct",source=dict(path="fixture.gguf",sha256=sha(package/"base.gguf"))),
             package=str(package),package_sha256=sha(package/"package.rct"),route="mapped",
