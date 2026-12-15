@@ -333,7 +333,7 @@ static void qualify_projection_groups(){
         ~Env(){set(key.c_str(),had?prior.c_str():nullptr);}
     } mode("ROOTS_RCT_MATRIX_MODE","fused-direct"),shared("ROOTS_RCT_SHARED_BATCH","1"),
       batch("ROOTS_RCT_BATCH_TOKENS","16"),audit("ROOTS_RCT_RUNTIME_AUDIT","0"),
-      warp("ROOTS_RCT_WARP_ROWS","0");
+      warp("ROOTS_RCT_WARP_ROWS","0"),direct("ROOTS_RCT_WIDE_DIRECT","0");
     auto a=object(fixture(5,2)),b=object(fixture(5,8)),c=object(fixture(5,64));
     c.dict[4]^=1;
     ra::MatrixProgram q{128,512,1,{{0,0,a}}},k{128,512,1,{{0,0,b}}},v{128,512,1,{{0,0,c}}};
@@ -402,6 +402,8 @@ static void qualify_projection_groups(){
         ra::ResidentMatrix baseline(program,64ull*1024*1024);
         Env alternate("ROOTS_RCT_WARP_ROWS","1");
         ra::ResidentMatrix fast(program,64ull*1024*1024);
+        Env direct_on("ROOTS_RCT_WIDE_DIRECT","1");
+        ra::ResidentMatrix direct_fast(program,64ull*1024*1024);
         for(unsigned tokens:{1u,7u}){
             baseline.matmul(buf.x,buf.y[0],tokens,buf.stream);
             fast.matmul(buf.x,buf.y[1],tokens,buf.stream);
@@ -410,6 +412,10 @@ static void qualify_projection_groups(){
             ok(cudaMemcpy(expected.data(),buf.y[0],expected.size()*sizeof(float),cudaMemcpyDeviceToHost));
             ok(cudaMemcpy(actual.data(),buf.y[1],actual.size()*sizeof(float),cudaMemcpyDeviceToHost));
             require(std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0,"wide dictionary GPU parity");
+            direct_fast.matmul(buf.x,buf.y[1],tokens,buf.stream);
+            ok(cudaStreamSynchronize(buf.stream));
+            ok(cudaMemcpy(actual.data(),buf.y[1],actual.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            require(std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0,"wide direct dictionary GPU parity");
             for(unsigned j=0;j<tokens;++j){
                 const std::vector<float> input(x.begin()+j*512,x.begin()+(j+1)*512);
                 const auto reference=ra::matrix_project(program,input);
