@@ -28,6 +28,18 @@ static_assert(admission::includes(admission::Profile::exact_only,"output.weight"
 static_assert(!admission::includes(admission::Profile::exact_only,"output.weight",2,3));
 static_assert(!admission::includes(admission::Profile::exact_only,"output.weight",1,1));
 int main(){
+    using roots::rax2::dense_placement::effective_free;
+    using roots::rax2::dense_placement::runtime_fits;
+    constexpr std::uint64_t mib=1ull<<20;
+    static_assert(effective_free(2000,true,3000,2000)==1000);
+    static_assert(effective_free(2000,true,1000,2000)==0);
+    static_assert(effective_free(2000,false,0,0)==2000);
+    static_assert(!runtime_fits(27,12000,UINT64_MAX,1595400192,1500*mib,256*mib));
+    static_assert(!runtime_fits(27,12000,UINT64_MAX,1628127232,1500*mib,256*mib));
+    static_assert(runtime_fits(26,12000,UINT64_MAX,1756*mib,1500*mib,256*mib));
+    static_assert(!runtime_fits(26,12000,11999,4000*mib,1500*mib,256*mib));
+    static_assert(runtime_fits(0,0,0,0,1500*mib,256*mib));
+    static_assert(!runtime_fits(0,1,0,0,1500*mib,256*mib));
     const std::vector<std::uint64_t> blocks{100,200,300,400,500};
     auto all=fit(blocks,100,10,2000,100,50,UINT64_MAX,5);
     check(all.blocks==5&&all.weights==1600&&all.kv==50);

@@ -7,6 +7,16 @@
 #include <vector>
 
 namespace roots::rax2::dense_placement {
+// Allocation headroom is bounded by both CUDA and the current owner's
+// WDDM local budget. Missing WDDM telemetry leaves CUDA authoritative.
+constexpr std::uint64_t effective_free(std::uint64_t cuda_free,bool local_valid,
+        std::uint64_t local_budget,std::uint64_t local_usage) noexcept {
+    return local_valid?std::min(cuda_free,local_budget>local_usage?local_budget-local_usage:0):cuda_free;
+}
+constexpr bool runtime_fits(unsigned blocks,std::uint64_t weights,std::uint64_t cap,
+        std::uint64_t free,std::uint64_t floor,std::uint64_t workspace) noexcept {
+    return weights<=cap&&(!blocks?weights==0:(free>=floor&&free-floor>=workspace));
+}
 struct Fit {
     unsigned blocks=0;
     std::uint64_t weights=0,kv=0,available=0,weight_cap=0;

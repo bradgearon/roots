@@ -51,7 +51,7 @@ class RaxDecoder:
                     # Log phase records promptly, even when no HTTP call
                     # is awaiting a native reply. Never log result payloads.
                     if line.startswith(("rax_api_ready ", "rax_api_status ",
-                                        "rax_api_result ", "rax_api_error ")):
+                                        "rax_api_result ", "rax_api_error ", "rax_api_replanned ")):
                         self.last_native_record = line.split(" ", 1)[0]
                         self.lines.put(line)
                     else:
@@ -103,6 +103,19 @@ class RaxDecoder:
                 raise self.exit_error(stdout_closed=True)
             if line.startswith(prefix + " "):
                 return fields(line)
+            if line.startswith("rax_api_replanned "):
+                if prefix != "rax_api_result" or self.status_data.get("model_route") not in ("dense", "routed_resident"):
+                    self._abort()
+                    raise RuntimeError("unexpected native placement change")
+                record = fields(line)
+                try:
+                    if int(record["placement_epoch"]) <= int(self.status_data.get("placement_epoch", 1)):
+                        raise ValueError("nonmonotone placement epoch")
+                except (KeyError, ValueError, OverflowError) as exc:
+                    self._abort()
+                    raise RuntimeError("invalid native placement change") from exc
+                self._status(record)
+                continue
             if line.startswith("rax_api_error "):
                 code = fields(line).get("code")
                 if code in ("vram_pressure", "policy_changed"):
@@ -190,27 +203,43 @@ class RaxDecoder:
                     "gpu_free_bytes", "floor_bytes", "effective_cap_bytes", "dense_host_submissions")
             values = {k: int(record[k]) for k in keys}
             for k in ("gpu_free_before_bytes", "gpu_free_after_load_bytes", "estimated_kv_bytes", "loader_gpu_layers",
-                      "dense_prepared_reuses", "dense_pair_claims", "dense_glu_groups", "dense_glu_stock_qualified", "dense_glu_stock_rejected", "dense_used_matrices", "routed_host_submissions"):
+                      "dense_prepared_reuses", "dense_pair_claims", "dense_glu_groups", "dense_glu_stock_qualified", "dense_glu_stock_rejected", "dense_used_matrices", "routed_host_submissions",
+                      "placement_epoch", "gpu_effective_free_bytes", "dense_runtime_reserve_bytes",
+                      "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes"):
                 if k in record:
                     values[k] = int(record[k])
+            gpu = values["gpu_layers"]
+            epoch = values.get("placement_epoch", 1)
+            effective_free = values.get("gpu_effective_free_bytes", values["gpu_free_bytes"])
+            reserve = values.get("dense_runtime_reserve_bytes", 0)
+            ready = (values["gpu_weight_charge_bytes"] <= values["effective_cap_bytes"] and
+                     (not gpu or effective_free >= values["floor_bytes"] + reserve))
             if (record.get("model_route") not in ("dense", "routed_resident") or
                 record.get("version") != "1" or record.get("status") not in ("ready", "pressure") or
                 any(v < 0 for v in values.values()) or
                 not 0 < values["context_capacity"] <= 131072 or not 0 < values["vocab"] < 1000000 or
-                not 0 < values["gpu_layers"] <= values["gpu_layers"] + values["cpu_layers"] <= 256 or
-                not values["gpu_weight_charge_bytes"] or not values["exact_startup_logits"] or
+                not 0 < gpu + values["cpu_layers"] <= 256 or
+                bool(gpu) != bool(values["gpu_weight_charge_bytes"]) or
+                not epoch or effective_free > values["gpu_free_bytes"] or
+                (not gpu and (record.get("gpu_output") != "no" or record.get("rax_admitted") != "no")) or
+                not values["exact_startup_logits"] or
                 record.get("rax_admitted") not in ("yes", "no") or
                 record.get("elastic_pool") != "no" or
                 (record["rax_admitted"] == "yes" and not values["dense_host_submissions"]) or
-                (record["status"] == "ready") != (values["gpu_free_bytes"] >= values["floor_bytes"] and
-                                                      values["gpu_weight_charge_bytes"] <= values["effective_cap_bytes"])):
+                (record["status"] == "ready") != ready):
                 raise ValueError("invalid dense residency status")
             if record.get("model_route") == "routed_resident" and record.get("routed_kernel") not in ("stock", "qualified_resident"):
                 raise ValueError("invalid fixed routed kernel status")
-            if self.capacity and (self.status_data.get("model_route") != record.get("model_route") or
-                                  self.capacity != values["context_capacity"] or self.vocab != values["vocab"] or
-                                  any(self.status_data[k] != values[k] for k in ("gpu_layers", "cpu_layers"))):
-                raise ValueError("native dense model identity changed")
+            if self.capacity:
+                old = self.status_data
+                old_epoch = old.get("placement_epoch", 1)
+                if (old.get("model_route") != record.get("model_route") or
+                    self.capacity != values["context_capacity"] or self.vocab != values["vocab"] or
+                    gpu + values["cpu_layers"] != old["gpu_layers"] + old["cpu_layers"] or
+                    epoch < old_epoch or gpu > old["gpu_layers"] or
+                    (epoch == old_epoch and gpu != old["gpu_layers"]) or
+                    (epoch > old_epoch and gpu >= old["gpu_layers"])):
+                    raise ValueError("native dense model identity or placement epoch changed")
         except (KeyError, ValueError, OverflowError) as exc:
             self._abort()
             raise RuntimeError("invalid native dense residency status") from exc

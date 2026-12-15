@@ -71,14 +71,16 @@ int main(int argc,char** argv)try{
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
     if(model.fixed_resident()){
         need(!verify,"fixed resident startup already audits stock logits and native token parity; paged MoE verify-completion is not applicable");
+        model.dense_reconcile(argv[1],mp);
         model.dense_status("rax_api_ready");
         std::string line;
         while(std::getline(std::cin,line)){
             if(line=="quit")break;
             if(line.size()>512*1024){error("request_extent");continue;}
-            if(line=="status"){model.dense_status("rax_api_status");continue;}
+            if(line=="status"){model.dense_reconcile(argv[1],mp);model.dense_status("rax_api_status");continue;}
             if(!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
                !line.starts_with("chat ")&&!line.starts_with("formatted ")){error("unknown_command");continue;}
+            if(model.dense_reconcile(argv[1],mp))model.dense_status("rax_api_replanned");
             if(model.dense_pressure()){error("vram_pressure");continue;}
             try{
                 std::istringstream in(line);std::string op;unsigned n=0;
