@@ -498,12 +498,14 @@ def service(a):
         compact=(Path(p["package"])/"compact.zero-blocks").is_file()
         if not compact:
             source=Path(p["config"]["source"]["path"])
-            if not source.is_file():source=Path(p["package"])/"base.gguf"
+            # The compiled snapshot, not a subsequently edited original,
+            # is the authoritative byte layout for ordinary array ingress.
+            base=Path(p["package"])/"base.gguf"
             policy=a.map_policy
             storage=p["config"].get("storage","auto")
             selected=None
             if policy!="mapped" and (a.map or storage!="mapped"):
-                selected=choose_storage_map(source,a.map,policy,engine)
+                selected=choose_storage_map(base,a.map,policy,engine,lookup_model=source)
             if selected:
                 cmd.extend(array_flags(selected))
             else:
@@ -1073,6 +1075,7 @@ def old_map_channels(manifest):
     # Original tuning weights are not stored in ROOTS_STRIPE_1.
     # Recover the observed per-lane byte shares and original shard parents.
     # Do not silently drop a missing drive or switch to unrelated disks.
+    require(manifest.stat().st_size<=128*MIB,"old map exceeds size limit")
     with manifest.open(encoding="utf-8") as stream:
         header=stream.readline().split()
         require(len(header)==5 and header[0]=="ROOTS_STRIPE_1","invalid map header; specify --cache-channel for each desired drive")
@@ -1114,6 +1117,8 @@ def repair_rootsmap(model,manifest,engine,channels=None):
     for directory,weight in planned:print(f"  {directory} (relative weight {weight})",flush=True)
     print("Original manifest and shards remain intact until the replacement passes its storage check.",flush=True)
     opt.prepare_map(engine,model,candidate,planned)
+    new_layout=opt.map_identity(candidate)
+    require(len(new_layout["shards"])==len(planned),"replacement dropped an array lane; old map unchanged")
     require(opt.identity(model)==source_before,"source changed during rebuild; old map unchanged")
     require(opt.identity(manifest,True)==before,"old manifest changed during rebuild; refusing replacement")
     require(opt.map_problem(model,candidate) is None,"replacement map invalid; old map unchanged")
@@ -1122,9 +1127,10 @@ def repair_rootsmap(model,manifest,engine,channels=None):
     print(f"RootsMap repaired: {manifest}\nPrevious manifest: {backup}\nPrevious shards retained; remove only when no runtime uses them.",flush=True)
     return manifest
 
-def choose_storage_map(model,explicit,policy,engine,channels=None,create=False):
+def choose_storage_map(model,explicit,policy,engine,channels=None,create=False,lookup_model=None):
     model=Path(model).resolve(strict=True)
-    candidates=[Path(explicit).absolute()] if explicit else adjacent_maps(model)
+    lookup=Path(lookup_model) if lookup_model else model
+    candidates=[Path(explicit).absolute()] if explicit else adjacent_maps(lookup)
     bad=[]
     for manifest in candidates:
         if not manifest.is_file():
@@ -1134,15 +1140,20 @@ def choose_storage_map(model,explicit,policy,engine,channels=None,create=False):
         if problem is None:return manifest
         bad.append((manifest,problem))
         print(f"RootsMap needs attention: {manifest}\n  {problem}\n  Repair: {map_hint(model,manifest)}",file=sys.stderr,flush=True)
+        if policy=="repair":return repair_rootsmap(model,manifest,engine,channels)
     if bad:
         manifest,problem=bad[0]
-        if policy=="repair":return repair_rootsmap(model,manifest,engine,channels)
         if policy=="ask" and sys.stdin.isatty():
             answer=input("Rebuild RootsMap using the original array drives? [y/N] ").strip().lower()
             if answer in ("y","yes"):return repair_rootsmap(model,manifest,engine,channels)
         if explicit or policy=="fail" or create:
             raise ValueError(f"RootsMap not repaired. {map_hint(model,manifest)}")
         print("Using mapped-file storage for this launch. Existing array was not modified.",file=sys.stderr,flush=True)
+    elif policy=="fail":raise ValueError(f"No RootsMap found. Run roots.cmd rootsmap \"{model}\" to create one.")
+    elif not create:
+        other=preferred_map(model)
+        if other:return other
+        print(f"No compatible RootsMap found. To create one: roots.cmd rootsmap \"{model}\"",file=sys.stderr,flush=True)
     return None
 
 def treemap(a):
@@ -1726,6 +1737,35 @@ def self_test():
         with patch(__name__+".preferred_map",side_effect=AssertionError("unexpected map scan")):
             assert compile_storage_map(model,None,"auto",True) is None
             assert compile_storage_map(model,None,"mapped",False) is None
+    # Real small map fixtures, independent of the GPU and native writer.
+    with tempfile.TemporaryDirectory() as tmp:
+        folder=Path(tmp);model=folder/"fixture.gguf";model.write_bytes(b"abcdefgh")
+        lane=folder/"array"/"old-generation";lane.mkdir(parents=True)
+        shard=lane/"weights.bin";shard.write_bytes(b"abcdefgh")
+        manifest=Path(str(model)+".tuned.rootsmap")
+        def write_fixture(path,member,size=8):
+            path.write_text(f"ROOTS_STRIPE_1 {size} 8 1 1\n"+json.dumps(str(member))+f"\n0 0 {size} 0\n",encoding="utf-8")
+        write_fixture(manifest,shard)
+        assert opt.map_problem(model,manifest) is None
+        assert old_map_channels(manifest)==[(folder/"array",10000)]
+        assert choose_storage_map(model,None,"fail",None)==manifest
+        shard.write_bytes(b"bad")
+        assert "shard length mismatch" in opt.map_problem(model,manifest)
+        shard.write_bytes(b"ABCDEFGH")
+        assert "content mismatch" in opt.map_problem(model,manifest)
+        shard.unlink()
+        assert "missing" in opt.map_problem(model,manifest)
+        shard.write_bytes(b"ABCDEFGH")
+        before=manifest.read_bytes()
+        replacement=folder/"array"/"new-generation"/"weights.bin"
+        replacement.parent.mkdir()
+        def fake_prepare(engine,source,target,channels):
+            replacement.write_bytes(source.read_bytes());write_fixture(target,replacement);return target
+        with patch.object(opt,"plan_cache_channels",side_effect=lambda size,channels:channels),patch.object(opt,"prepare_map",side_effect=fake_prepare):
+            assert repair_rootsmap(model,manifest,None)==manifest
+        assert opt.map_problem(model,manifest) is None
+        assert shard.read_bytes()==b"ABCDEFGH"
+        assert next(folder.glob("*.backup-*")).read_bytes()==before
     # Exercise the actual CLI parser without opening a model or requiring CUDA.
     with patch(__name__+".main_prepare",side_effect=lambda args:args):
         resident=main(["compile","fixture.gguf"])
