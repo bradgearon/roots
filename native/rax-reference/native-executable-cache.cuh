@@ -244,7 +244,7 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
                cuModuleGetFunction(&live->function,live->module,"rax_native_projection")!=CUDA_SUCCESS){
                 live->rejected=true;std::fprintf(stderr,"rax_native_load_failed sm=%u\n",s.sm);return nullptr;
             }
-            if(!s.dense&&fusion_enabled()&&s.cols<=8192&&s.rows>=4)
+            if(fusion_enabled()&&s.cols<=8192&&s.rows>=4)
                 (void)cuModuleGetFunction(&live->fused_function,live->module,"rax_native_fused");
         }
         return live;
@@ -365,26 +365,59 @@ inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
     cudaStreamCaptureStatus capture{};
     if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return;
     void* tmp=nullptr;
-    if(cudaMallocAsync(&tmp,p.output_bytes+sizeof(unsigned),stream)!=cudaSuccess){(void)cudaGetLastError();return;}
+    if(cudaMallocAsync(&tmp,p.output_bytes+2*sizeof(unsigned),stream)!=cudaSuccess){(void)cudaGetLastError();return;}
     auto* yy=static_cast<float*>(tmp);
     auto* bad=reinterpret_cast<unsigned*>(static_cast<char*>(tmp)+p.output_bytes);
-    unsigned result=3;
-    bool ok=cudaMemsetAsync(bad,0,sizeof(unsigned),stream)==cudaSuccess&&
-        launch(e,p,w,nullptr,x,nullptr,yy,nullptr,scratch,memo,stream)==CUDA_SUCCESS;
+    unsigned result[2]={3,3};
+    struct Timing {
+        cudaEvent_t events[4]{};
+        bool init(){for(auto& event:events)if(cudaEventCreate(&event)!=cudaSuccess)return false;return true;}
+        ~Timing(){for(auto event:events)if(event)(void)cudaEventDestroy(event);}
+    } timing;
+    bool try_fused=e.fused_function&&!e.fused_rejected&&timing.init();
+    bool fused_ok=try_fused;
+    bool ok=cudaMemsetAsync(bad,0,2*sizeof(unsigned),stream)==cudaSuccess;
+    auto trial=[&](bool fused){
+        const unsigned index=fused?2:0;
+        bool timed=try_fused&&cudaEventRecord(timing.events[index],stream)==cudaSuccess;
+        bool good=launch(e,p,w,nullptr,x,nullptr,yy,nullptr,scratch,memo,stream,fused)==CUDA_SUCCESS;
+        if(timed)timed=cudaEventRecord(timing.events[index+1],stream)==cudaSuccess;
+        if(good){
+            const auto n=p.output_bytes/sizeof(float);
+            compare<<<unsigned((n+255)/256),256,0,stream>>>(y,yy,nullptr,nullptr,n,0,memo,bad+(fused?1:0));
+            good=cudaPeekAtLastError()==cudaSuccess;
+        }
+        if(fused)fused_ok=good&&timed;
+        else{ok=ok&&good;if(try_fused&&!timed)try_fused=false;}
+    };
     if(ok){
-        const auto n=p.output_bytes/sizeof(float);
-        compare<<<unsigned((n+255)/256),256,0,stream>>>(y,yy,nullptr,nullptr,n,0,memo,bad);
-        ok=cudaPeekAtLastError()==cudaSuccess&&cudaMemcpyAsync(&result,bad,sizeof(result),cudaMemcpyDeviceToHost,stream)==cudaSuccess;
+        if(try_fused&&(e.exact_checks%2))trial(true);
+        trial(false);
+        if(try_fused&&!(e.exact_checks%2))trial(true);
+        ok=ok&&cudaMemcpyAsync(result,bad,sizeof(result),cudaMemcpyDeviceToHost,stream)==cudaSuccess;
     }
     const bool retired=cudaStreamSynchronize(stream)==cudaSuccess;
     (void)cudaFreeAsync(tmp,stream);
-    if(!ok||!retired||(result&1)){
+    if(!ok||!retired||(result[0]&1)){
         e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);return;
     }
-    if(result!=0)return;
+    if(result[0]!=0)return;
+    if(try_fused){
+        float split=0,fused=0;
+        if(!fused_ok||(result[1]&1))e.fused_rejected=true;
+        else if(result[1]==0&&cudaEventElapsedTime(&split,timing.events[0],timing.events[1])==cudaSuccess&&
+                cudaEventElapsedTime(&fused,timing.events[2],timing.events[3])==cudaSuccess&&split>0&&fused>0){
+            ++e.fused_checks;e.fused_wins+=fused<=split*0.90f;
+            e.split_ms+=split;e.fused_ms+=fused;
+        }
+    }
     if(++e.exact_checks>=2){
-        e.qualified=true;revision().fetch_add(1,std::memory_order_release);
+        e.qualified=true;
+        e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
+        revision().fetch_add(1,std::memory_order_release);
         std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);
+        std::fprintf(stderr,"rax_native_fusion=%s route=dense rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f\n",
+            e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms);
     }
 }
 } // namespace roots::rax2::runtime::native_cache
