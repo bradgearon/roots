@@ -5,6 +5,7 @@
 #include "roots/rax.hpp"
 #include "roots-rax-projection-spv.h"
 #include <chrono>
+#include <iostream>
 namespace roots::runtime::dma {
 class VulkanDevice {
     VkInstance instance_=VK_NULL_HANDLE;VkDevice device_=VK_NULL_HANDLE;
@@ -49,7 +50,7 @@ public:
 };
 class RaxVulkanExecutor {
     VkDevice d_;VkQueue q_;VkPhysicalDeviceLimits limits_{};
-    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;std::map<uint32_t,VkPipeline> pipelines_;VkShaderModule shader_=VK_NULL_HANDLE;
+    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;std::map<std::pair<uint32_t,uint32_t>,VkPipeline> pipelines_;VkShaderModule shader_=VK_NULL_HANDLE;
     VkDescriptorPool descriptors_=VK_NULL_HANDLE;VkDescriptorSet set_=VK_NULL_HANDLE;
     VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
     struct Push{uint32_t type,rows,cols,row0,wb,xb,yb,tokens;};
@@ -60,17 +61,19 @@ class RaxVulkanExecutor {
         if(pl_)vkDestroyPipelineLayout(d_,pl_,nullptr);
         if(descriptors_)vkDestroyDescriptorPool(d_,descriptors_,nullptr);if(layout_)vkDestroyDescriptorSetLayout(d_,layout_,nullptr);
     }
-    VkPipeline pipeline(uint32_t type){
-        auto it=pipelines_.find(type);if(it!=pipelines_.end())return it->second;
-        VkSpecializationMapEntry entry{0,0,sizeof(uint32_t)};
-        VkSpecializationInfo spec{1,&entry,sizeof(type),&type};
+    VkPipeline pipeline(uint32_t type,uint32_t tile){
+        const auto key=std::make_pair(type,tile);
+        auto it=pipelines_.find(key);if(it!=pipelines_.end())return it->second;
+        uint32_t values[2]{type,tile};
+        VkSpecializationMapEntry entries[2]{{0,0,sizeof(uint32_t)},{1,sizeof(uint32_t),sizeof(uint32_t)}};
+        VkSpecializationInfo spec{2,entries,sizeof(values),values};
         VkComputePipelineCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;pc.layout=pl_;
         pc.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;pc.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
         pc.stage.module=shader_;pc.stage.pName="main";pc.stage.pSpecializationInfo=&spec;
         VkPipeline result=VK_NULL_HANDLE;
         auto status=vkCreateComputePipelines(d_,VK_NULL_HANDLE,1,&pc,nullptr,&result);
         if(status!=VK_SUCCESS){if(result)vkDestroyPipeline(d_,result,nullptr);mem::vk_check(status);}
-        try{pipelines_.emplace(type,result);}catch(...){vkDestroyPipeline(d_,result,nullptr);throw;}
+        try{pipelines_.emplace(key,result);}catch(...){vkDestroyPipeline(d_,result,nullptr);throw;}
         return result;
     }
     std::optional<Native> resolve(const mem::fabric::native_span& s)const{
@@ -109,6 +112,7 @@ public:
     }
     ~RaxVulkanExecutor(){cleanup();}
     RaxVulkanExecutor(const RaxVulkanExecutor&)=delete;
+    void prepare(uint32_t type,uint32_t tokens){(void)pipeline(type,tokens==1?1u:4u);}
     bool submit(uint32_t type,uint32_t rows,uint32_t cols,uint32_t tokens,const std::vector<mem::fabric::native_span>& spans){
         namespace rx=roots::rax2::runtime;
         rx::Plan plan{};
@@ -121,7 +125,8 @@ public:
         if(alias(*y,*w)||alias(*y,*x))return false;
         VkDescriptorBufferInfo info[3]{w->desc,x->desc,y->desc};VkWriteDescriptorSet writes[3]{};
         for(unsigned j=0;j<3;++j){writes[j].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[j].dstSet=set_;writes[j].dstBinding=j;writes[j].descriptorCount=1;writes[j].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[j].pBufferInfo=&info[j];}
-        auto selected=pipeline(type);
+        const unsigned tile=tokens==1?1u:4u;
+        auto selected=pipeline(type,tile);
         vkUpdateDescriptorSets(d_,3,writes,0,nullptr);
         mem::vk_check(vkResetFences(d_,1,&fence_));mem::vk_check(vkResetCommandBuffer(cmd_,0));
         VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;mem::vk_check(vkBeginCommandBuffer(cmd_,&bi));
@@ -130,7 +135,7 @@ public:
         vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,selected);vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&set_,0,nullptr);
         Push p{type,rows,cols,0,w->delta,x->delta/4,y->delta/4,tokens};
         for(uint32_t row=0;row<rows;){p.row0=row;auto count=std::min(rows-row,limits_.maxComputeWorkGroupCount[0]);
-            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd_,count,(tokens+3u)/4u,1);row+=count;}
+            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd_,count,(tokens+tile-1u)/tile,1);row+=count;}
         barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         mem::vk_check(vkEndCommandBuffer(cmd_));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cmd_;
@@ -143,6 +148,7 @@ class MixedRaxVulkanProvider final:public mixed::TensorProvider {
     RaxVulkanExecutor executor_;MappedVulkanReference mapped_;MixedRaxCpuProvider cpu_;std::string endpoint_;
     bool force_;
     uint64_t gpu_calls_=0,cpu_calls_=0,qualified_=0;
+    double gpu_ms_=0,cpu_ms_=0;
     struct Decision{bool gpu;double cpu_us,gpu_us;};
     std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,Decision> decisions_;
 public:
@@ -157,10 +163,13 @@ public:
         }),endpoint_(std::move(endpoint)),force_(force){}
     uint64_t gpu_calls()const{return gpu_calls_;}uint64_t cpu_calls()const{return cpu_calls_;}
     uint64_t qualified_shapes()const{return qualified_;}
+    double gpu_ms()const{return gpu_ms_;}double cpu_ms()const{return cpu_ms_;}
     bool supports(const mixed::Tensor& t,const std::vector<mixed::Binding>& b)const override{return cpu_.supports(t,b);}
     void execute(mem::fabric& owner,const mixed::Tensor& t,const std::vector<mixed::Binding>& b)override{
         if(!supports(t,b))throw std::invalid_argument("RAX Vulkan bindings");
-        auto fallback=[&]{cpu_.execute(owner,t,b);++cpu_calls_;};
+        using clock=std::chrono::steady_clock;
+        auto fallback=[&]{auto start=clock::now();cpu_.execute(owner,t,b);++cpu_calls_;
+            cpu_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();};
         if(t.program.code.size()!=1){fallback();return;}
         auto i=t.program.code.front();const bool quant=isa::quantized_matmul(i.code);
         if(!quant&&i.code!=isa::op::matmul_f32_t&&i.code!=isa::op::matmul_f16_weight){fallback();return;}
@@ -174,11 +183,10 @@ public:
         if(!mixed::binding(b,y.address.object).writable)throw std::invalid_argument("RAX output read-only");
         auto key=std::make_tuple(type,s.n,s.k,s.m);auto decision=decisions_.find(key);
         if(!force_&&decision!=decisions_.end()&&!decision->second.gpu){fallback();return;}
-        using clock=std::chrono::steady_clock;
         auto gpu=[&]{
-            bool ran=false;owner.with_allocations({{wa,w.address.bytes,false},{xa,x.address.bytes,false},{ya,y.address.bytes,true}},[&](const auto& spans){
+            auto start=clock::now();bool ran=false;owner.with_allocations({{wa,w.address.bytes,false},{xa,x.address.bytes,false},{ya,y.address.bytes,true}},[&](const auto& spans){
                 ran=executor_.submit(type,s.n,s.k,s.m,spans);
-            });if(ran)++gpu_calls_;return ran;
+            });if(ran){++gpu_calls_;gpu_ms_+=std::chrono::duration<double,std::milli>(clock::now()-start).count();}return ran;
         };
         if(force_||decision!=decisions_.end()){
             if(!gpu())fallback();return;
@@ -186,6 +194,9 @@ public:
         // First actual shape qualification: compare the candidate to the
         // optimized CPU path on the same immutable weights/activation. No
         // replay after native submission errors. Keep only a small result.
+        // Create format/tile pipelines before timing. A compile must not
+        // be mistaken for the steady-state cost of this projection.
+        executor_.prepare(type,s.m);
         auto start=clock::now();fallback();auto end=clock::now();
         double cu=std::chrono::duration<double,std::micro>(end-start).count();
         std::vector<float> ref(size_t(s.m)*s.n),candidate(ref.size());
@@ -201,6 +212,9 @@ public:
         valid=valid&&error<=0.0005+0.001*peak&&residual<=0.000001*energy+1e-8*ref.size();
         if(valid)++qualified_;
         bool use=valid&&gu<cu;decisions_.emplace(key,Decision{use,cu,gu});
+        std::clog<<"roots_rax_shape_route="<<(use?"vulkan":"cpu")<<" dtype="<<type
+                 <<" rows="<<s.n<<" cols="<<s.k<<" tokens="<<s.m
+                 <<" cpu_ms="<<cu/1000<<" gpu_ms="<<gu/1000<<" parity="<<(valid?"yes":"no")<<std::endl;
         if(!use)owner.upload(ya,ref.data(),ref.size()*4);
     }
 };
