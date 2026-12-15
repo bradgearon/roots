@@ -972,6 +972,51 @@ __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* 
     for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
     table[t.lut_offset+i]=v;
 }
+// Wide codebooks can be cheaper to evaluate on demand than to materialize
+// and gather every possible activation-dependent entry. Retain the same
+// four FMAs, residual addition and four-warp reduction order as the LUT path.
+__device__ __forceinline__ float rwm_code_dot(const I8* d,const float* x){
+    float v=0;
+#pragma unroll
+    for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[z],v);
+    return v;
+}
+__global__ void rwm_direct_code_rows(const MatrixFastTile* plan,const float* input,
+                                    float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
+    const unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
+    if(row>=rows)return;
+    const unsigned first=(row/2048)*column_tiles,local=row%2048;
+    __shared__ float partial[4];
+    float total=0;
+    for(unsigned c=0;c<column_tiles;++c){
+        const auto t=plan[first+c];const auto* x=input+t.col;
+        float sum=0;
+        for(unsigned b0=warp;b0<t.blocks;b0+=4){
+            const unsigned b=local*t.blocks+b0,g=b0*64+lane;
+            const unsigned a=rwm_base_selector(t,b,lane),h=rwm_base_selector(t,b,lane+32);
+            float v=rwm_code_dot(t.dict+4*a,x+4*g)+rwm_code_dot(t.dict+4*h,x+4*(g+32));
+            if(t.corrections==64){
+                const unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
+                const unsigned w=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
+                v+=rwm_code_dot(t.residual+4*u,x+4*g)+rwm_code_dot(t.residual+4*w,x+4*(g+32));
+            }else{
+                for(unsigned j=lane;j<t.corrections;j+=32){
+                    const unsigned id=rwm_sparse_selector(t.extra,b*t.extra_bytes,j);
+                    v+=rwm_code_dot(t.residual+4*(id&15),x+4*(b0*64+(id>>4)));
+                }
+            }
+            for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
+            if(!lane){const auto scale=scale_at(t.scales,b,t.wide);
+                sum+=ldexpf(v*float(64+(scale&127)),int(scale>>7)-262);}
+        }
+        if(!lane)partial[warp]=sum;
+        __syncthreads();
+        if(!threadIdx.x)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
+        if(c+1<column_tiles)__syncthreads();
+    }
+    if(!threadIdx.x)out[row]=total;
+}
 __global__ void rwm_single_rows(const MatrixFastTile* plan,const float* table,
                              float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
@@ -1117,6 +1162,7 @@ struct ResidentMatrix::Impl{
     MatrixMode mode=MatrixMode::legacy;
     unsigned column_tiles=0,max_lut_values=0,batch_tokens=1;
     bool warp_rows=[](){const auto* v=std::getenv("ROOTS_RCT_WARP_ROWS");return v&&std::string_view(v)=="1";}();
+    bool wide_direct=false;
     std::size_t table_stride=0;
     StreamOwner stream;
     // Destroy the non-owning tile views before releasing their single slab.
@@ -1139,6 +1185,9 @@ struct ResidentMatrix::Impl{
         m.lut_tables=lut_layout.unique_tables;m.lut_shared_tables=lut_layout.offsets.size()-lut_layout.unique_tables;
         m.lut_saved_bytes=(lut_layout.unshared_words-lut_layout.words)*sizeof(float);
         column_tiles=(cols+4095)/4096;
+        const auto* direct=std::getenv("ROOTS_RCT_WIDE_DIRECT");
+        wide_direct=mode==MatrixMode::fused_direct&&direct&&std::string_view(direct)=="1"&&
+            std::any_of(p.tiles.begin(),p.tiles.end(),[](const auto& t){return t.object.shape.bits>5;});
         for(auto& t:p.tiles){
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
             max_lut_values=std::max(max_lut_values,s.groups()*(s.entries()+16));
@@ -1248,8 +1297,12 @@ struct ResidentMatrix::Impl{
     }
     void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1,const std::uint32_t* memo_hit=nullptr){
         ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
-        // Keep the v7 single-token CUDA code and launch geometry exact.
-        // Batch only actual multi-token prefill; never change decode.
+        // No LUT preparation or arena lease is needed for direct dictionary
+        // decode. Prefill retains the existing shared batched tables.
+        if(tokens==1&&wide_direct){
+            rwm_direct_code_rows<<<rows,128,0,s>>>(fast_plan.p,x,y,rows,column_tiles,memo_hit);
+            ck(cudaGetLastError());return;
+        }
         auto submit_batch=[&](float* table){
             if(tokens==1){
                 dim3 grid((max_lut_values+255)/256,prepare_count);
@@ -1366,7 +1419,7 @@ ResidentProjectionGroup::ResidentProjectionGroup(const std::vector<ResidentMatri
     for(std::size_t i=0;i<matrices.size();++i){
         if(!matrices[i]||!programs[i])return;
         auto& m=*matrices[i]->p_;
-        if(m.mode!=MatrixMode::fused_direct||!(m.ops&1)||!m.batch_workspace||
+        if(m.wide_direct||m.mode!=MatrixMode::fused_direct||!(m.ops&1)||!m.batch_workspace||
             !m.batch_workspace->sealed||m.rows!=programs[i]->rows||m.cols!=programs[i]->cols)return;
         if(!i){g->workspace=m.batch_workspace;g->device=m.device;g->cols=m.cols;}
         if(m.batch_workspace!=g->workspace||m.device!=g->device||m.cols!=g->cols)return;
