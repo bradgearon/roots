@@ -244,7 +244,7 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
                cuModuleGetFunction(&live->function,live->module,"rax_native_projection")!=CUDA_SUCCESS){
                 live->rejected=true;std::fprintf(stderr,"rax_native_load_failed sm=%u\n",s.sm);return nullptr;
             }
-            if(fusion_enabled()&&s.cols<=8192&&s.rows>=4)
+            if(fusion_enabled()&&(s.cols<=8192||(s.dense&&s.type==8))&&s.rows>=4)
                 (void)cuModuleGetFunction(&live->fused_function,live->module,"rax_native_fused");
         }
         return live;
@@ -267,9 +267,12 @@ inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
         return false;
     }
     last_executable=e.entry?e.entry->name.c_str():nullptr;
-    if(++e.launches==1||e.launches%1024==0)
-        std::fprintf(stderr,"rax_native_dispatch=yes rows=%u cols=%u launches=%llu fused=%s preparation_launches=%u route=%s type=%u\n",
-            e.shape.rows,e.shape.cols,static_cast<unsigned long long>(e.launches),fused?"yes":"no",fused?0u:1u,e.shape.dense?"dense":"routed",e.shape.type);
+    if(++e.launches==1||e.launches%1024==0){
+        const bool tiled=fused&&e.shape.dense&&e.shape.type==8;
+        std::fprintf(stderr,"rax_native_dispatch=yes rows=%u cols=%u launches=%llu fused=%s preparation_launches=%u route=%s type=%u variant=%s\n",
+            e.shape.rows,e.shape.cols,static_cast<unsigned long long>(e.launches),fused&&!tiled?"yes":"no",fused&&!tiled?0u:1u,e.shape.dense?"dense":"routed",e.shape.type,
+            tiled?"prepared_tile4":fused?"fused":"split");
+    }
     return true;
 }
 static __global__ void compare(const float* a,const float* b,const std::uint32_t* sa,
@@ -416,8 +419,9 @@ inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
         e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
         revision().fetch_add(1,std::memory_order_release);
         std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);
-        std::fprintf(stderr,"rax_native_fusion=%s route=dense rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f\n",
-            e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms);
+        std::fprintf(stderr,"rax_native_fusion=%s route=dense rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f candidate=%s\n",
+            e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms,
+            e.shape.type==8?"prepared_tile4":"fused_prepare");
     }
 }
 } // namespace roots::rax2::runtime::native_cache
