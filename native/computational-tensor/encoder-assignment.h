@@ -4,11 +4,41 @@
 #include "encoder-cuda.h"
 #include <cstdlib>
 #include <future>
+#include <thread>
+#include <algorithm>
+#include <exception>
 #include <string>
 #include <string_view>
 static bool rct_cuda_encoder_enabled(){
     const char* mode=std::getenv("ROOTS_RCT_ENCODER");
     return mode&&std::string_view(mode)=="cuda";
+}
+// Independent weight blocks write disjoint packed ranges. Keep each
+// block's arithmetic and tie-breaking identical to the serial reference.
+static unsigned rct_encoder_threads(){
+    const auto* value=std::getenv("ROOTS_RCT_ENCODE_THREADS");
+    if(!value)return 1;
+    std::size_t used=0;auto n=std::stoul(value,&used);
+    require(used==std::string_view(value).size()&&n>=1&&n<=128,"RCT encode threads");
+    return unsigned(n);
+}
+template<class F> static void rct_parallel_blocks(std::size_t count,F&& fn){
+    const auto threads=std::min<std::size_t>(rct_encoder_threads(),(count+255)/256);
+    if(threads<=1){for(std::size_t i=0;i<count;++i)fn(i);return;}
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(threads-1);
+    for(std::size_t t=1;t<threads;++t)jobs.push_back(std::async(std::launch::async,[&,t]{
+        for(std::size_t i=count*t/threads;i<count*(t+1)/threads;++i)fn(i);
+    }));
+    for(std::size_t i=0;i<count/threads;++i)fn(i);
+    for(auto& job:jobs)job.get();
+}
+static unsigned rct_encoder_refine_passes(){
+    const auto* value=std::getenv("ROOTS_RCT_REFINE_PASSES");
+    if(!value)return 2;
+    std::size_t used=0;auto n=std::stoul(value,&used);
+    require(used==std::string_view(value).size()&&n<=2,"RCT refine passes");
+    return unsigned(n);
 }
 static void rct_cpu_assign_block(const std::vector<float>& w,const std::vector<I8>& dict,
     std::size_t b,U16& scale,U8* ids){
@@ -42,9 +72,10 @@ static bool rct_gpu_assign(const std::vector<float>& w,const std::vector<I8>& di
         std::future<double> cpu;
         if(cpu_blocks)cpu=std::async(std::launch::async,[&]{
             auto t=Clock::now();
-            for(std::size_t b=gpu_blocks;b<scales.size();++b){
+            rct_parallel_blocks(cpu_blocks,[&](std::size_t i){
+                const auto b=gpu_blocks+i;
                 result[b]=original[b];rct_cpu_assign_block(w,dict,b,result[b],codes.data()+b*64);
-            }
+            });
             return ms(t);
         });
         auto gpu_start=Clock::now();

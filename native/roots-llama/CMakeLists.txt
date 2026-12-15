@@ -171,6 +171,29 @@ static std::vector<Packed> compress(]=])
     message(FATAL_ERROR "RCT encoder assignment loop anchor changed")
   endif()
   string(REPLACE "${old}" "${new}" encoder_refine "${encoder_refine}")
+  # Parallel residual search and packing: each block owns disjoint bytes.
+  set(old [=[    struct Candidate {unsigned pos,id;float gain;};
+    for(std::size_t b=0;b<blocks;++b){]=])
+  set(new [=[    struct Candidate {unsigned pos,id;float gain;};
+    rct_parallel_blocks(blocks,[&](std::size_t b){]=])
+  string(FIND "${encoder_refine}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT parallel residual anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_refine "${encoder_refine}")
+  set(old [=[            p.scales[b]=fit_scale(x,dict,residual,ix,rid.data(),scales[b],b);
+        }
+    }
+    return variants;]=])
+  set(new [=[            p.scales[b]=fit_scale(x,dict,residual,ix,rid.data(),scales[b],b);
+        }
+    });
+    return variants;]=])
+  string(FIND "${encoder_refine}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT parallel residual end anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_refine "${encoder_refine}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-refine.cpp.tmp" "${encoder_refine}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-refine.cpp.tmp" "${CMAKE_CURRENT_BINARY_DIR}/rct-encoder-refine.cpp" COPYONLY)
   file(READ "${encoder_dir}/spark-probe.cpp" encoder_spark)
@@ -216,6 +239,23 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(candidate,w,validation)]=] [=[rct_encode_verify::score(candidate,w,validation)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(q,w,val)]=] [=[rct_encode_verify::score(q,w,val)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(trial.p,w,val)]=] [=[rct_encode_verify::score(trial.p,w,val)]=] encoder_text "${encoder_text}")
+  # The fast compiler skips optional row feedback, never the decoder quality gate.
+  # Still record the calibration proxy for risk-based subset qualification.
+  set(old [=[                tile_progress("refine");
+                auto trial=feedback::refine(q,w,train,2.0,2);
+                double after=rct_encode_verify::score(trial.p,w,val);
+                if(after<before){q=std::move(trial.p);++feedback_tiles;before=after;}]=])
+  set(new [=[                if(const auto passes=rct_encoder_refine_passes()){
+                    tile_progress("refine");
+                    auto trial=feedback::refine(q,w,train,2.0,passes);
+                    double after=rct_encode_verify::score(trial.p,w,val);
+                    if(after<before){q=std::move(trial.p);++feedback_tiles;before=after;}
+                }]=])
+  string(FIND "${encoder_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT fast feedback anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_text "${encoder_text}")
   set(old [=[        auto y=execute_float(q,x.data());std::vector<double> xd(x.begin(),x.end());]=])
   set(new [=[        if(rct_encode_verify::enabled())rct_encode_verify::verify(q,x);
         else {

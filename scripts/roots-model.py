@@ -422,7 +422,8 @@ def encode_rct(a,entry,source,info,engine,probe):
         selected=read_selected(work/"selected.txt",rows)
         selection=package/"selection.txt";write_selection(selection,selected)
         stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
-        encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct")
+        encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_ENCODE_THREADS=str(a.encode_threads),ROOTS_RCT_REFINE_PASSES=str(a.refine_passes))
+        print(f"rct_encoder_parallel=yes workers={a.workers} cpu_threads_per_worker={a.encode_threads} refine_passes={a.refine_passes}",flush=True)
         if a.resident_compile:encoder_env["ROOTS_RCT_ADAPTIVE_ERROR"]=str(a.adaptive_error)
         for row in selected:
             progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
@@ -533,6 +534,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["selected_matrices"]=len(selected)
     quality["encoder"]=a.encoder
     quality["cpu_share"]=a.cpu_share
+    quality["refine_passes"]=a.refine_passes
     quality["tile_verify"]=a.tile_verify
     quality["teacher_tokens"]=16 if a.qualification=="quick" else 96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
@@ -655,7 +657,7 @@ def main_prepare(a):
         engine=opt.identity(engine,True),probe=opt.identity(probe,True) if probe else None,
         planner=sha(Path(__file__)),optimizer=sha(ROOT/"scripts/roots-optimize.py"),
         hardware=opt.hardware(),device_uuid=gpu["uuid"],format=fmt,goal=a.goal,context=a.context,tokens=a.tokens,
-        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,qualification=a.qualification,reuse_encoded=str(a.reuse_encoded.resolve()) if a.reuse_encoded else None,quality=[a.min_agreement,a.max_kl,a.max_nll],
+        prompt=a.prompt,matrices=a.matrices,coverage=a.coverage,rax=a.rax,encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,refine_passes=a.refine_passes,qualification=a.qualification,reuse_encoded=str(a.reuse_encoded.resolve()) if a.reuse_encoded else None,quality=[a.min_agreement,a.max_kl,a.max_nll],
         map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None,
@@ -1182,6 +1184,8 @@ def main(argv=None):
     q.add_argument("--storage",choices=("auto","array","mapped"),default="auto",help="Prefer qualified existing RootsMap, require array, or use mapped storage")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
+    q.add_argument("--encode-threads",type=int,help="CPU threads per matrix worker; auto divides CPU threads among workers")
+    q.add_argument("--refine-passes",type=int,choices=(0,1,2),help="Optional row feedback sweeps; resident default 0, legacy default 2; decoder quality gate remains mandatory")
     q.add_argument("--qualification",choices=("quick","full"),help="16-token sampled validation or 96-token full diagnostic suite")
     q.add_argument("--reuse-encoded",type=Path,help="Reuse completed archives from an explicitly chosen local attempt; revalidate quality")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
@@ -1251,6 +1255,9 @@ def main(argv=None):
     a.qualification=a.qualification or ("full" if a.resident_compile else "quick")
     a.tile_verify=a.tile_verify or ("gpu" if a.encoder=="cuda" else "full")
     require(0<=a.cpu_share<=50,"CPU share must be 0..50")
+    if a.encode_threads is None:a.encode_threads=min(32,max(1,(os.cpu_count() or 1)//max(1,a.workers)))
+    require(1<=a.encode_threads<=128,"encoder CPU thread bounds")
+    if a.refine_passes is None:a.refine_passes=0 if a.resident_compile else 2
     if a.action=="compile":
         require(a.format in (None,"rct"),"compile requires RCT format")
         a.format="rct"
