@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 MIB=1024**2
@@ -94,6 +95,162 @@ def cache_setting(a):
     print(str(model_cache()))
     return 0
 
+def model_work_root(cache):
+    cache=cache.expanduser().resolve()
+    configured=os.environ.get("ROOTS_MODEL_WORK")
+    return Path(configured).expanduser().resolve() if configured else cache.parent/(cache.name+".work")
+
+def bundle_name(name):
+    require(bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name)),"model name must be 1..96 letters, digits, dots, underscores or hyphens")
+    return name.casefold()
+
+def default_bundle_name(source):
+    stem=re.sub(r"[^A-Za-z0-9_.-]+","-",Path(source).stem).strip(".-_")
+    require(stem,"supply --name for this model")
+    return stem[:80]+"-"+hashlib.sha256(stem.encode()).hexdigest()[:8] if len(stem)>96 else stem
+
+def package_entries(package):
+    # The package manifest, not the directory listing, determines the
+    # executable payload. Never archive calibration, logs or unused matrices.
+    manifest=package/"package.rct"
+    require(manifest.stat().st_size<=8*MIB,"RCT manifest extent")
+    with manifest.open("r",encoding="ascii") as stream:
+        header=stream.readline().split()
+        require(len(header)==7 and header[0] in ("RPK1","RPK2"),"RCT package manifest")
+        count=int(header[6]);base_size=int(header[2]);selection_size=int(header[4])
+        require(1<=count<=2048 and 0<base_size<=64*1024**3 and 0<selection_size<=MIB,"RCT manifest geometry")
+        entries={"base.gguf":base_size,"selection.txt":selection_size,"package.rct":manifest.stat().st_size}
+        for _ in range(count):
+            fields_=stream.readline().split()
+            require(len(fields_)==3,"RCT matrix manifest")
+            i,n=int(fields_[0]),int(fields_[1])
+            name=f"weights/{i}.rwm"
+            require(0<=i<2048 and 0<n<=256*MIB and name not in entries,"RCT matrix extent")
+            entries[name]=n
+    compact=package/"compact.zero-blocks"
+    if compact.is_file():entries["compact.zero-blocks"]=compact.stat().st_size
+    for name,n in entries.items():
+        require((package/name).is_file() and (package/name).stat().st_size==n,"RCT package entry extent: "+name)
+    return entries
+
+def bundle_metadata(path):
+    with zipfile.ZipFile(path,"r") as archive:
+        info=archive.getinfo("model.plan.json")
+        require(info.file_size<=4*MIB,"RCT bundle plan extent")
+        data=json.loads(archive.read(info))
+        require(data.get("bundle_schema")==1 and data["config"]["format"]=="rct","RCT bundle format")
+        return data
+
+def publish_bundle(cache,name,plan):
+    cache=cache.expanduser().resolve();cache.mkdir(parents=True,exist_ok=True)
+    source=plan["config"]["source"]["path"]
+    name=bundle_name(name or default_bundle_name(source))
+    target=cache/(name+".rct")
+    package=Path(plan["package"]).resolve(strict=True)
+    require(sha(package/"package.rct")==plan["package_sha256"],"RCT package manifest identity")
+    entries=package_entries(package)
+    chosen=[x for x in plan["candidates"] if x["label"]==plan["route"] and x["args"]==plan["args"] and x["package"]==plan["package"] and not x.get("benchmark_only")]
+    require(len(chosen)==1,"RCT bundle selected route contract")
+    # Only the selected executable route is needed. Absolute paths in
+    # config remain provenance, not embedded package dependencies.
+    data=dict(plan,bundle_schema=1,model_name=name,package="package",
+        candidates=[dict(chosen[0],package="package")],bundle_entries=entries)
+    payload=json.dumps(data,sort_keys=True,ensure_ascii=False).encode("utf-8")
+    require(len(payload)<=4*MIB,"RCT bundle plan extent")
+    if target.exists():
+        previous=bundle_metadata(target)
+        require(previous["config"]["source"].get("sha256")==plan["config"]["source"].get("sha256"),
+            "model name already belongs to different source weights; choose --name")
+        if previous["package_sha256"]==data["package_sha256"] and previous["config"]==data["config"] and previous["args"]==data["args"]:
+            return target
+    fd,temp=tempfile.mkstemp(prefix="."+name+"-",suffix=".tmp",dir=cache);os.close(fd)
+    try:
+        # Store already-compressed data verbatim. ZIP64 supplies a directory
+        # and large-file offsets, not a second compression codec.
+        with zipfile.ZipFile(temp,"w",compression=zipfile.ZIP_STORED,allowZip64=True) as archive:
+            archive.writestr("model.plan.json",payload)
+            for member in entries:
+                archive.write(package/member,"package/"+member)
+        with open(temp,"r+b") as stream:os.fsync(stream.fileno())
+        os.replace(temp,target)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+    return target
+
+def materialize_bundle(path,cache):
+    path=path.resolve(strict=True)
+    data=bundle_metadata(path)
+    entries=data["bundle_entries"]
+    allowed={"base.gguf","selection.txt","package.rct","compact.zero-blocks"}
+    require(isinstance(entries,dict) and 3<=len(entries)<=2052 and
+        all(n in entries for n in ("base.gguf","selection.txt","package.rct")) and
+        all((n in allowed or re.fullmatch(r"weights/[0-9]{1,4}\.rwm",n)) and
+            isinstance(size,int) and 0<size<=64*1024**3 for n,size in entries.items()),"RCT bundle member geometry")
+    with zipfile.ZipFile(path,"r") as archive:
+        infos=archive.infolist()
+        expected={"model.plan.json",*("package/"+n for n in entries)}
+        require(len(infos)==len(expected) and {i.filename for i in infos}==expected,"RCT bundle directory")
+        require(all(i.compress_type==zipfile.ZIP_STORED and not i.is_dir() for i in infos),"RCT bundle requires stored entries")
+        for n,size in entries.items():
+            require(archive.getinfo("package/"+n).file_size==size,"RCT bundle member extent")
+        # Avoid re-extracting a large immutable bundle on every launch.
+        # The native loader still checks the actual package manifest/archives.
+        stamp=path.stat()
+        key=hashlib.sha256(json.dumps([str(path),stamp.st_size,stamp.st_mtime_ns,data["package_sha256"],
+            [(i.filename,i.CRC,i.file_size) for i in infos]],sort_keys=True).encode()).hexdigest()
+        root=model_work_root(cache)/"runtime";root.mkdir(parents=True,exist_ok=True)
+        destination=root/key;result=destination/"model.plan.json"
+        if result.is_file():
+            try:
+                existing=json.loads(result.read_text(encoding="utf-8"))
+                require(existing["package_sha256"]==data["package_sha256"],"cached bundle identity")
+                require(sha(destination/"package/package.rct")==data["package_sha256"],"cached bundle manifest")
+                require(package_entries(destination/"package")==entries,"cached bundle extent")
+                return result
+            except (ValueError,OSError,KeyError,TypeError):
+                raise ValueError("cached runtime package invalid; remove "+str(destination)+" and reopen the bundle")
+        temp=Path(tempfile.mkdtemp(prefix="unpack-",dir=root))
+        try:
+            print("roots_model_materialize=yes first_open=yes file="+str(path),file=sys.stderr,flush=True)
+            for n in entries:
+                out=temp/"package"/n
+                out.parent.mkdir(parents=True,exist_ok=True)
+                with archive.open("package/"+n) as src,out.open("xb") as dst:
+                    shutil.copyfileobj(src,dst,8*MIB)
+            require(package_entries(temp/"package")==entries and sha(temp/"package/package.rct")==data["package_sha256"],"RCT bundle package identity")
+            package=str(destination/"package")
+            restored=dict(data,package=package,candidates=[dict(x,package=package) for x in data["candidates"]])
+            atomic_json(temp/"model.plan.json",restored)
+            try:temp.rename(destination)
+            except OSError:
+                if not result.is_file():raise
+        finally:
+            if temp.exists():shutil.rmtree(temp)
+        require(result.is_file(),"RCT runtime package publication")
+        return result
+
+def bundle_path(cache,name):
+    if not name:return None
+    explicit=Path(name).expanduser()
+    if explicit.suffix.casefold()==".rct" and explicit.is_file():return explicit.resolve()
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name):
+        p=cache/(name.casefold().removesuffix(".rct")+".rct")
+        if p.is_file():return p
+    return None
+
+def pack_model(a):
+    cache=a.cache.expanduser().resolve()
+    existing=bundle_path(cache,a.model)
+    if existing and (not a.name or existing.stem==bundle_name(a.name)):
+        print(str(existing));return 0
+    if a.plan:plan=a.plan.resolve(strict=True)
+    elif existing:plan=materialize_bundle(existing,cache)
+    else:plan=resolve_model_plan(cache,a.model)
+    if plan.suffix.casefold()==".rct":plan=materialize_bundle(plan,cache)
+    data=json.loads(plan.read_text(encoding="utf-8"))
+    target=publish_bundle(cache,a.name or (a.model if a.model and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",a.model) else None),data)
+    print(str(target));return 0
+
 def alias_file(cache,name):
     require(bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name)),"model name must be 1..96 letters, digits, dots, underscores or hyphens")
     return cache/"aliases"/(name.casefold()+".json")
@@ -116,6 +273,12 @@ def published_plans(cache):
 
 def resolve_model_plan(cache,name):
     cache=cache.expanduser().resolve()
+    direct=bundle_path(cache,name)
+    if direct:return materialize_bundle(direct,cache)
+    if not name:
+        bundles=sorted(cache.glob("*.rct"))
+        if len(bundles)==1:return materialize_bundle(bundles[0],cache)
+        require(not bundles,"multiple compiled models found; specify a model name")
     if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name):
         alias=alias_file(cache,name)
         if alias.is_file():
@@ -141,8 +304,17 @@ def list_models(a):
             if target.is_relative_to(cache):aliases.setdefault(target,[]).append(data["name"])
         except (OSError,ValueError,KeyError,TypeError):continue
     rows=[]
+    bundled_sources=set()
+    for path in sorted(cache.glob("*.rct")):
+        try:
+            p=bundle_metadata(path);c=p["config"];bundled_sources.add(c["source"]["path"])
+            rows.append(dict(name=path.stem,aliases=[],format="rct",resident_qualified=bool(p.get("cold_qualification")),
+                selected_matrices=p.get("quality",{}).get("selected_matrices"),plan=str(path)))
+        except (ValueError,OSError,KeyError,TypeError,zipfile.BadZipFile):
+            print("roots_model_bundle_invalid="+str(path),file=sys.stderr,flush=True)
     for path,p in published_plans(cache):
         c=p["config"]
+        if c["source"]["path"] in bundled_sources:continue
         rows.append(dict(name=Path(c["source"]["path"]).stem,aliases=aliases.get(path.resolve(),[]),
             format="rct",resident_qualified=bool(p.get("cold_qualification")),selected_matrices=p.get("quality",{}).get("selected_matrices"),plan=str(path)))
     if a.json:print(json.dumps(rows))
@@ -184,6 +356,7 @@ def service(a):
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
         plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model)
+        if plan.suffix.casefold()==".rct":plan=materialize_bundle(plan,a.cache)
         p=json.loads(plan.read_text(encoding="utf-8"))
         require(p["config"]["format"]=="rct","RCT plan required")
         engine=native_executable("roots-rct",a.host)
@@ -498,7 +671,7 @@ def encode_rct(a,entry,source,info,engine,probe):
                 encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,
                 refine_passes=a.refine_passes,adaptive_error=a.adaptive_error if a.resident_compile else None)
             key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
-            checkpoint=encoded_checkpoint(a.cache.resolve(),key)
+            checkpoint=encoded_checkpoint(model_work_root(a.cache),key)
             progress("matrix_state",i,"encoding")
             reused=restore_encoded(checkpoint,image,log,identity)
             if reused:
@@ -758,7 +931,9 @@ def main_prepare(a):
     # JSON round trip normalizes tuples for stable comparison.
     config=json.loads(json.dumps(config))
     key=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()[:32]
-    entry=cache/key;entry.mkdir(exist_ok=True)
+    work_cache=model_work_root(cache) if fmt=="rct" else cache
+    work_cache.mkdir(parents=True,exist_ok=True)
+    entry=work_cache/key;entry.mkdir(exist_ok=True)
     plan=entry/"model.plan.json"
     if plan.is_file():
         saved=json.loads(plan.read_text(encoding="utf-8"))
@@ -768,8 +943,9 @@ def main_prepare(a):
         validate(saved)
         stage(10,"Complete","Existing qualified model plan reused")
         progress("complete","reused")
-        register_plan(cache,a.name,plan)
-        print("roots_model_plan="+json.dumps({"path":str(plan),"reused":True,"format":fmt}),flush=True)
+        published=publish_bundle(cache,a.name,saved) if fmt=="rct" else plan
+        if fmt!="rct":register_plan(cache,a.name,plan)
+        print("roots_model_plan="+json.dumps({"path":str(published),"reused":True,"format":fmt}),flush=True)
         return 0
     # Exclusive writer. An interrupted candidate is not a published plan.
     lock=entry/"preparing.lock"
@@ -889,9 +1065,10 @@ def main_prepare(a):
         stage(10,"Publish","Verify source identity again and atomically publish the qualified execution plan")
         require(tracked_hash(source,"Final source SHA-256")==source_id,"source changed during qualification")
         atomic_json(plan,result)
-        register_plan(cache,a.name,plan)
+        published=publish_bundle(cache,a.name,result) if fmt=="rct" else plan
+        if fmt!="rct":register_plan(cache,a.name,plan)
         progress("complete","qualified")
-        print("roots_model_plan="+json.dumps({"path":str(plan),"reused":False,"format":fmt}),flush=True)
+        print("roots_model_plan="+json.dumps({"path":str(published),"reused":False,"format":fmt}),flush=True)
         return 0
     finally:
         lock.unlink(missing_ok=True)
@@ -1263,6 +1440,11 @@ def main(argv=None):
     models=sub.add_parser("models",help="List published local RCT models")
     models.add_argument("--cache",type=Path,default=model_cache())
     models.add_argument("--json",action="store_true")
+    pack=sub.add_parser("pack",help="Publish an existing RCT plan as a single model file without encoding")
+    pack.add_argument("model",nargs="?")
+    pack.add_argument("--plan",type=Path)
+    pack.add_argument("--name")
+    pack.add_argument("--cache",type=Path,default=model_cache())
     serve=sub.add_parser("serve",help="Serve a named compiled model without recompilation")
     serve.add_argument("model",nargs="?")
     serve.add_argument("--plan",type=Path)
@@ -1349,6 +1531,7 @@ def main(argv=None):
     if a.action=="self-test":return self_test()
     if a.action=="model-cache":return cache_setting(a)
     if a.action=="models":return list_models(a)
+    if a.action=="pack":return pack_model(a)
     if a.action=="serve":return service(a)
     if a.action=="run":
         if a.name:
@@ -1356,8 +1539,13 @@ def main(argv=None):
             # A named plan remains usable after a runtime upgrade. Native
             # manifest and backend admission checks still run; no reencoding.
             if a.host is None:a.host=native_executable("roots-rct")
+        if a.plan and a.plan.suffix.casefold()==".rct":
+            a.plan=materialize_bundle(a.plan,a.cache)
+            if a.host is None:a.host=native_executable("roots-rct")
         return replay(a)
-    if a.action=="requalify":return requalify(a)
+    if a.action=="requalify":
+        if a.plan.suffix.casefold()==".rct":a.plan=materialize_bundle(a.plan,model_cache())
+        return requalify(a)
     if a.action=="qualify-stream":return qualify_stream(a)
     if a.action in ("treemap","rootsmap"):return treemap(a)
     require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
@@ -1398,6 +1586,6 @@ def main(argv=None):
 
 if __name__=="__main__":
     try:sys.exit(main())
-    except (ValueError,OSError,KeyError,subprocess.SubprocessError) as e:
+    except (ValueError,OSError,KeyError,zipfile.BadZipFile,subprocess.SubprocessError) as e:
         progress("failure",str(e))
         print("roots-model: "+str(e),file=sys.stderr);sys.exit(1)
