@@ -11,6 +11,9 @@ namespace roots::rax2::runtime {
 // Monotonic executable publication/admission generation and pending audit.
 std::uint64_t native_cache_revision() noexcept;
 bool native_cache_needs_direct() noexcept;
+// Diagnostic: return and clear the last admitted executable on this host thread.
+// Borrowed key remains valid while the executable cache entry lives.
+const char* native_cache_take_executable() noexcept;
 enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4, q8_1_shared=5, q8_1_paired=6 };
 struct Plan {
     std::uint32_t type{}, rows{}, cols{}, experts{};

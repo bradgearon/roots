@@ -3,6 +3,7 @@
 // hook, borrow only CUDA0 stream and resident, non-omitted GGML weights.
 // Audit against the actual stock kernel before replacing any projection.
 #include "../rax-reference/rax-runtime.h"
+#include "../rax-reference/cognition-trace.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
 #include <cstring>
 #include <cmath>
@@ -95,7 +96,7 @@ template<class Owner> class BasicRaxLive {
         auto& s=*static_cast<BasicRaxLive*>(u);
         const auto revision=roots::rax2::runtime::native_cache_revision();
         const bool changed=revision!=s.jit_revision_;s.jit_revision_=revision;
-        return s.backend_active_&&(changed||roots::rax2::runtime::native_cache_needs_direct());
+        return s.backend_active_&&(roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -113,8 +114,11 @@ template<class Owner> class BasicRaxLive {
             if(s.owner_.match(t)!=SIZE_MAX){++s.backend_unqualified_;return 0;}
             // No allocation, sync, host copies or activation caching inside capture.
             s.backend_stream_=stream;
-            if(record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
-               (!*s.memo_stream_||*s.memo_stream_==stream)){
+            auto* trace=roots::rax2::cognition::active;
+            if(trace)(void)roots::rax2::runtime::native_cache_take_executable();
+            const bool memo_enabled=record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
+               (!*s.memo_stream_||*s.memo_stream_==stream);
+            if(memo_enabled){
                 *s.memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
                     static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
@@ -122,6 +126,25 @@ template<class Owner> class BasicRaxLive {
             }else cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
                 static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
                 static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
+            if(trace){
+                // Copy the cache key before another native invocation. In
+                // sample mode only, synchronize these diagnostic readbacks.
+                const auto* executable=roots::rax2::runtime::native_cache_take_executable();
+                roots::rax2::cognition::Sample x{},y{};bool sampled=false;
+                if(trace->want_samples()&&p.cols>=x.size()&&p.rows>=y.size()){
+                    cudaStreamCaptureStatus status{};
+                    if(cudaStreamIsCapturing(stream,&status)==cudaSuccess&&status==cudaStreamCaptureStatusNone){
+                        const auto a=cudaMemcpyAsync(x.data(),t->src[1]->data,sizeof(x),cudaMemcpyDeviceToHost,stream);
+                        const auto b=cudaMemcpyAsync(y.data(),t->data,sizeof(y),cudaMemcpyDeviceToHost,stream);
+                        const auto c=cudaStreamSynchronize(stream);
+                        sampled=a==cudaSuccess&&b==cudaSuccess&&c==cudaSuccess;
+                        for(unsigned i=0;i<x.size()&&sampled;++i)
+                            sampled=std::isfinite(x[i])&&std::isfinite(y[i]);
+                    }
+                }
+                trace->add(p.type,p.rows,p.cols,unsigned(p.route),record.name.c_str(),
+                    t->src[1]->name,t->name,executable,memo_enabled,sampled,x,y);
+            }
             ++s.launched_;++record.backend_submitted;return 1;
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }

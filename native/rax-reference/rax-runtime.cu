@@ -596,6 +596,15 @@ static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights
     if(result==cudaSuccess&&memo)return generic_memo::save(*memo,tensor,2,x,p.cols,y,p.rows,stream);
     return result;
 }
+const char* native_cache_take_executable() noexcept {
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    const auto* result=native_cache::last_executable;
+    native_cache::last_executable=nullptr;
+    return result;
+#else
+    return nullptr;
+#endif
+}
 std::uint64_t native_cache_revision() noexcept {
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     if(native_cache::enabled())return native_cache::revision().load(std::memory_order_acquire);
