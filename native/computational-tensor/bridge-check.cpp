@@ -290,7 +290,14 @@ static void qualify_lut_layout(){
     v.tiles[0].object.residual[4]^=1;
     cross=ra::compile_projection_lut({&q,&k,&v});
     require(cross.unique_tables==2&&cross.offsets[0]==cross.offsets[1]&&cross.offsets[2]!=cross.offsets[0],"cross-projection changed residual");
-    std::cout<<"rct_lut_layout_validated=yes exact_dictionary_reuse=yes\n";
+    for(unsigned bits:{6u,8u}){
+        auto wide=object(fixture(bits,64));
+        ra::MatrixProgram w{wide.shape.rows,wide.shape.cols,1,{{0,0,wide}}};
+        (void)ra::validate_matrix(w);
+        auto layout=ra::compile_matrix_lut(w);
+        require(layout.words==std::size_t(wide.shape.groups())*(wide.shape.entries()+16),"wide dictionary LUT extent");
+    }
+    std::cout<<"rct_lut_layout_validated=yes exact_dictionary_reuse=yes wide_dictionary_layout=yes\n";
 }
 static void qualify_packed_matrix_image(){
     auto o=object(fixture(5,8));
