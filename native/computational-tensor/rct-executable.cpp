@@ -1776,7 +1776,15 @@ static std::vector<Token> prompt_tokens(llama_model* model,const std::string& pr
     auto* v=llama_model_get_vocab(model);std::vector<Token> out(text.size()+64);
     int n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat&&!formatted,chat||formatted);
     if(n<0){require(n>=-262144,"prompt token count");out.resize(-n);n=llama_tokenize(v,text.data(),int(text.size()),out.data(),int(out.size()),!chat&&!formatted,chat||formatted);}
-    require(n>0,"prompt tokenization");out.resize(n);return out;
+    require(n>0,"prompt tokenization");out.resize(n);
+    // Match the retained GGUF RAX host: formatted/chat input may already
+    // contain a BOS from Jinja, but a model requiring BOS must receive one.
+    if((chat||formatted)&&llama_vocab_get_add_bos(v)&&out.front()!=llama_vocab_bos(v)){
+        const auto bos=llama_vocab_bos(v);
+        require(bos>=0&&bos<llama_vocab_n_tokens(v),"required BOS token");
+        out.insert(out.begin(),bos);
+    }
+    return out;
 }
 extern "C" void roots_rct_batch_counters(std::uint64_t*,std::uint64_t*);
 struct Generator{

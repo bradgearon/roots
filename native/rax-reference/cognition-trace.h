@@ -83,7 +83,8 @@ struct Trace {
         try{
             const auto* raw=path();if(!raw)return;
             const std::string_view filename(raw);
-            const auto p=std::filesystem::path(std::u8string(filename.begin(),filename.end()));
+            // u8path accepts UTF-8 char iterators in both C++17 and C++20.
+            const auto p=std::filesystem::u8path(filename.begin(),filename.end());
             if(p.has_parent_path())std::filesystem::create_directories(p.parent_path());
             std::ofstream out(p,std::ios::binary|std::ios::app);
             if(!out)throw std::runtime_error("trace open");
