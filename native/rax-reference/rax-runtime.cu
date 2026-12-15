@@ -13,6 +13,8 @@ using namespace roots::rax2::packed_cuda;
 static constexpr bool shared_policy(Route r){return r==Route::q8_1_shared||r==Route::q8_1_paired;}
 static constexpr bool q8_policy(Route r){return r==Route::q8_1_compat||r==Route::q8_1_ordered||shared_policy(r);}
 bool prepare(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,std::uint32_t experts,Route route) noexcept {
+    static_assert(sizeof(float2)==2*sizeof(float));
+    return prepare_plan(out,type,rows,cols,experts,route);
     out={};
     unsigned block=32,stride=0,gw=32;
     switch(type){

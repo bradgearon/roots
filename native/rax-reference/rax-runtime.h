@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "generic-operation-memo.h"
+#include "rax-plan.h"
 
 // Prepared, borrowed-buffer CUDA executor. No model loading, allocation,
 // synchronization, or host activation copy inside submit. This is a C++

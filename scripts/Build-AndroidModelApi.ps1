@@ -2,6 +2,8 @@ param(
     [string]$Sdk = "G:\sdk",
     [string]$Ndk,
     [string]$OrtRoot,
+    [string]$GgmlDir,
+    [switch]$NoGguf,
     [switch]$NoOnnx,
     [switch]$Vulkan,
     [switch]$Push
@@ -49,29 +51,39 @@ if (-not $NoOnnx) {
     if (-not (Test-Path (Join-Path $OrtRoot 'jni/arm64-v8a/libonnxruntime.so'))) { throw 'ORT ARM64 library missing.' }
 }
 $profile = if ($Vulkan) {'vulkan'} else {'cpu'}
-$build = Join-Path $root "build/mobile-api-$profile"
+# Separate directory from the earlier llama-based experimental build.
+$build = Join-Path $root "build/mobile-native-$profile"
 $source = Join-Path $root 'native/android-model-api'
 $native = $build
-$extra = @()
-if ($Vulkan) {
-    if (-not $env:VULKAN_SDK) { throw 'Set VULKAN_SDK to the host Vulkan SDK.' }
-    $source = Join-Path $root 'android/contextual-overlay/src/main/cpp'
-    $native = Join-Path $build 'roots-mobile-model-api'
-    $extra += @('-DROOTS_ENABLE_VULKAN=ON','-DROOTS_MOBILE_BUILD_NATIVE_API=ON','-DROOTS_ENABLE_TREE=OFF',"-DROOTS_VULKAN_SDK=$env:VULKAN_SDK")
+if ($NoGguf -and $GgmlDir) { throw '-NoGguf and -GgmlDir are mutually exclusive.' }
+if (-not $NoGguf -and -not $GgmlDir) {
+    # Reuse a pinned GGML source already fetched by the previous build.
+    foreach ($candidate in @('build/mobile-api-cpu/_deps/llama-src/ggml','build/mobile-api-vulkan/_deps/llama-src/ggml')) {
+        $dir = Join-Path $root $candidate
+        if (Test-Path (Join-Path $dir 'src/gguf.cpp')) { $GgmlDir = $dir; break }
+    }
 }
+$gguf = if ($NoGguf) {'OFF'} else {'ON'}
+$vk = if ($Vulkan) {'ON'} else {'OFF'}
+$extra = @("-DROOTS_MOBILE_GGUF=$gguf","-DROOTS_MOBILE_VULKAN=$vk","-DROOTS_MOBILE_GGML_DIR=$GgmlDir")
+$targets = @('roots-mobile-api','roots-mobile-packed-check','roots-mobile-dma-check','roots-runtime-cli')
+if (-not $NoGguf) { $targets += 'roots-mobile-gguf-check' }
 $ortArg = if ($NoOnnx) { '-DROOTS_MOBILE_ORT_ROOT=' } else { "-DROOTS_MOBILE_ORT_ROOT=$OrtRoot" }
 & $cmake -S $source -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
     "-DCMAKE_TOOLCHAIN_FILE=$Ndk/build/cmake/android.toolchain.cmake" `
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared `
-    -DCMAKE_BUILD_TYPE=Release -DROOTS_MOBILE_HTTP=ON -DROOTS_MOBILE_RCT_FULL=ON `
-    -DROOTS_MOBILE_SHARED_RUNTIME=ON $ortArg @extra
+    -DCMAKE_BUILD_TYPE=Release -DROOTS_MOBILE_HTTP=ON `
+    $ortArg @extra
 if ($LASTEXITCODE -ne 0) { throw 'Android native configure failed.' }
-& $cmake --build $build --target roots-mobile-api roots-mobile-packed-check roots-runtime-cli --parallel 4
+& $cmake --build $build --target @targets --parallel 4
 if ($LASTEXITCODE -ne 0) { throw 'Android native build failed.' }
 $dist = Join-Path $build 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item (Join-Path $native 'roots-mobile-api') $dist -Force
 Copy-Item (Join-Path $native 'roots-mobile-packed-check') $dist -Force
+Copy-Item (Join-Path $native 'roots-mobile-dma-check') $dist -Force
+if (-not $NoGguf) { Copy-Item (Join-Path $native 'roots-mobile-gguf-check') $dist -Force }
+elseif (Test-Path (Join-Path $dist 'roots-mobile-gguf-check')) { Remove-Item (Join-Path $dist 'roots-mobile-gguf-check') }
 Copy-Item (Join-Path $native 'roots-runtime/roots-runtime-cli') $dist -Force
 $std = Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so'
 Copy-Item $std $dist -Force
@@ -87,10 +99,21 @@ if ($Push) {
         & $adb push $file.FullName "$remote/"
         if ($LASTEXITCODE -ne 0) { throw "ADB push failed: $($file.Name)" }
     }
-    & $adb shell "chmod 755 $remote/roots-mobile-api $remote/roots-mobile-packed-check $remote/roots-runtime-cli"
+    & $adb shell "chmod 755 $remote/roots-mobile-api $remote/roots-mobile-packed-check $remote/roots-mobile-dma-check $remote/roots-runtime-cli"
     if ($LASTEXITCODE -ne 0) { throw 'ADB chmod failed.' }
     & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-packed-check"
     if ($LASTEXITCODE -ne 0) { throw 'Android packed arithmetic qualification failed.' }
+    & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-dma-check"
+    if ($LASTEXITCODE -ne 0) { throw 'Android DMA/assembly qualification failed.' }
+    if ($Vulkan) {
+        & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-dma-check vulkan"
+        if ($LASTEXITCODE -eq 77) { Write-Warning 'No coherent device-local Vulkan mapping was available.' }
+        elseif ($LASTEXITCODE -ne 0) { throw 'Android Vulkan mapping qualification failed.' }
+    }
+    if (-not $NoGguf) {
+        & $adb shell "cd $remote && chmod 755 roots-mobile-gguf-check && LD_LIBRARY_PATH=. ./roots-mobile-gguf-check roots-test.gguf"
+        if ($LASTEXITCODE -ne 0) { throw 'Android native GGUF qualification failed.' }
+    }
     & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-runtime-cli runtime mixed"
     if ($LASTEXITCODE -ne 0) { throw 'Android Roots mixed-runtime qualification failed.' }
 }

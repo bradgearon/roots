@@ -1,122 +1,91 @@
-# Roots native Android model API
-This feature is based on the current native Roots C++ sources, including
-the RCT/RAX worker, memo and residency updates merged from
-`feature/windows-native-gds` at a13904badcce3ff7512b8d3834d3e739b2dc6cba.
-It is experimental and not enabled in the production overlay.
+# Roots Android native adapter
+Android uses the existing `Roots::Runtime`, memory fabric, RCP/RCT
+assembly and RAX Plan. No separate llama inference frontend, allocator,
+tensor instruction set or model runtime is built by this target.
 
-## Build and run
-From Windows with Android SDK, NDK, Ninja and CMake installed:
+## Build
+From the existing Windows checkout:
 
-    .\scripts\Build-AndroidModelApi.ps1 -Sdk G:\sdk -Push
+    .\scripts\Build-AndroidModelApi.ps1 -Sdk G:\sdk -Vulkan -Push
 
-The default provisions ONNX Runtime 1.23.2 (matching official AAR headers
-and ARM64 library). Use `-OrtRoot` to supply an already extracted AAR,
-`-NoOnnx` for an explicit core-only build, and `-Vulkan` to use the
-existing Android llama.cpp Vulkan build (host Vulkan SDK required).
-The script builds and, with -Push, executes the device's packed parity
-and shared Roots::Runtime mixed-assembly tests. It does not install an APK.
+The script builds in build/mobile-native-vulkan (or mobile-native-cpu),
+not the previous llama-based build directory. The NDK supplies Vulkan
+headers and library; a desktop Vulkan SDK is not required. -Push deploys
+the native binaries and runs on-device packed, DMA, GGUF and mixed
+assembly checks. It does not install an APK or replace the existing app.
 
-Standalone CPU build:
+GGUF requires only the pinned b11960 `ggml-base` metadata dependency.
+No llama target, model definitions, tokenizer, sampler, GGML CPU backend,
+KleidiAI or GGML Vulkan backend is configured. -GgmlDir accepts an existing
+pinned ggml directory; the script reuses the prior cached checkout when
+present. Otherwise CMake fetches the pinned source but only builds ggml-base.
+Use -NoGguf for RCT/RAX raw ranges and ONNX without any GGML.
+The HTTP/JSON headers are independently pinned. ONNX uses the matching
+official ONNX Runtime Android 1.23.2 AAR; -OrtRoot supplies a cached
+extraction, -NoOnnx explicitly omits it.
 
-    cmake -S native/android-model-api -B build/mobile-ref -DCMAKE_BUILD_TYPE=Release
-    cmake --build build/mobile-ref --config Release
-    ctest --test-dir build/mobile-ref -C Release --output-on-failure
+## Existing native API
+- roots/dma.hpp binds symbolic objects to the existing fabric, reads model
+  ranges through a bounded or direct RAM ingress, and executes mixed programs.
+- roots/vulkan.hpp registers the existing Vulkan provider and copy context.
+  The same fabric Move uses native Vulkan copy when compatible; the
+  mapped reference TensorProvider executes CPU tensor operations on
+  coherent mapped Vulkan buffers. This is not GPU tensor computation.
+- roots/gguf.hpp uses GGML-base for metadata only, the existing RAX
+  checked source for named tensor ranges, and existing GGML metadata
+  lowering for the Roots tensor dtype and dimensions.
+- roots/projection.hpp emits existing matmul_quantized or dense instructions.
+- roots/rax.hpp implements the existing mixed::TensorProvider interface.
+  Single supported packed projections use the shared RAX Plan and CPU
+  runner on borrowed RAM spans. Other supported assembly uses the existing
+  mapped reference. No hidden activation quantization or dense weight copy.
+- RCT MatrixProgram, RCP page directories and packed execution remain
+  in the computational-tensor library. RAX Plan, direct packed arithmetic,
+  and CPU/NEON paths remain in rax-reference. Android headers only alias
+  these shared implementations.
 
-ADB shell model service (copy the model to a directory accessible to the
-ADB shell user; use a strong locally generated secret, not the example):
-    
-    cd /data/local/tmp/roots-model-api
-    export LD_LIBRARY_PATH=.
-    export ROOTS_RESIDENT_API_KEY=<local-random-secret>
-    ./roots-mobile-api gguf /data/local/tmp/model.gguf --ctx 512 --threads 4 --port 18083
+Example with caller-owned registrations:
 
-For a PLaMo GGUF, supply the publisher's exact PFML3-formatted prompt.
-Existing app-side PLaMo formatting and JNI remain unchanged; the same
-pinned b11960 ingress is used. Do not pass an arbitrary chat template
-as a PLaMo formatted prompt.
+    auto op = roots::runtime::projection(rows, cols, roots::runtime::isa::dtype::q4_0);
+    roots::runtime::MixedRaxCpuProvider provider(4);
+    runtime.execute_mixed(owner, {op}, bindings, {}, &provider);
 
-    ./roots-mobile-api rct /data/local/tmp/package --ctx 512 --threads 4 --packed-budget-mib 512 --verify-base 0 --port 18083
-    ./roots-mobile-api onnx /data/local/tmp/model.onnx --provider auto --threads 4 --port 18083
+The existing tiered and intent APIs can use the same TensorProvider.
+Native GPU tensor submission is a separate hardware backend task:
+CUDA instructions cannot execute merely by replacing their pointers.
+
+## Service
+One resident projection or ONNX model per process. Local immutable model
+files only; authenticated loopback. Set ROOTS_RESIDENT_API_KEY to a strong
+local secret and run from /data/local/tmp/roots-model-api with LD_LIBRARY_PATH=.
+
+    ./roots-mobile-api gguf /data/local/tmp/plamo.gguf --tensor TENSOR_NAME --threads 4
+    ./roots-mobile-api rax /data/local/tmp/plamo.gguf --tensor TENSOR_NAME --threads 4
+    ./roots-mobile-api rct /data/local/tmp/package --id 0 --threads 4
     ./roots-mobile-api rwm /data/local/tmp/weights/0.rwm --threads 4
-    ./roots-mobile-api rax-q4k /data/local/tmp/model.gguf --offset 1234 --rows 256 --cols 512 --threads 4
-    ./roots-mobile-api rax-q4_0 /data/local/tmp/model.gguf --offset 1234 --rows 256 --cols 512 --threads 4
+    ./roots-mobile-api onnx /data/local/tmp/model.onnx --provider auto --threads 4
 
-The RAX offset examples are placeholders. Use actual GGUF data offset
-plus the selected tensor's offset, and its exact shape/type.
+Use the actual GGUF tensor name. gguf accepts FP32 activations and runs
+the existing typed assembly with RAX CPU dispatch for supported quantized
+matrices. rax accepts explicit signed int8 codes and selects Q4_0/Q4_K
+from the named GGUF tensor. Raw RAX modes rax-q4_0/rax-q4k also accept
+--offset, --rows and --cols. RCT uses the existing packed archive decoder
+and shared CPU matrix runner, not the raw GGUF base.
 
-One process owns one resident model; multiple model IDs in a single
-owner, Android service/JNI session routing, remote TLS/mesh, and GPU
-compressed execution are follow-up work. API binds only 127.0.0.1,
-requires a bearer key, and has bounded serialized requests. No HTTP
-model path, executable, remote native address or arbitrary command input.
+GET /health, GET /v1/models and POST /tensor require Bearer authentication.
+POST /tensor for RCT/RAX/GGUF accepts {"data":[...]}. ONNX accepts
+{"inputs":[{"name":"input_ids","dtype":"int64","shape":[1,3],"data":[1,2,3]}]}.
+ONNX typed numeric/bool and FP16/BF16 bit-pattern inputs are supported,
+using ONNX Runtime graph optimization with CPU/XNNPACK selection.
+ONNX graph import into native Roots assembly is not implemented.
 
-Forward a port from the computer:
-
-    adb forward tcp:18083 tcp:18083
-
-GET /health, GET /v1/models, POST /completion accept Authorization:
-Bearer <key>. Completion accepts {"prompt":"...", "prompt_mode":
-"formatted", "n_predict":64, "temperature":0}. The response includes
-prefill/decode timings and compressed-dispatch counts. Raw or formatted
-greedy completions only; streaming and chat rendering not yet exposed.
-
-POST /tensor for RWM/RCT-projection and RAX accepts {"data":[...]}.
-RAX activation data must be signed int8; no implicit activation
-quantization. ONNX POST /tensor accepts ordered named inputs:
-
-    {"inputs":[{"name":"input_ids","dtype":"int64","shape":[1,3],"data":[1,2,3]}]}
-
-ONNX supported IO: float32 (default), float64, int8/16/32/64,
-uint8/16/32/64, bool, float16_bits and bfloat16_bits. Half formats are
-raw 16-bit patterns, not decimal values. Static shape, rank, type,
-finite floats and aggregate request/response bounds are checked.
-Positive dimensions and scalar tensors are supported. String,
-sequence, map, sparse and zero-sized tensor IO are not yet supported.
-ORT graph optimization is enabled; auto selects XNNPACK if available
-or CPU otherwise. XNNPACK can partition unsupported ops to CPU.
-
-## Compressed CPU execution
-- The latest native RWM1, RCP page view and RVQ contracts are reused.
-  CPU row workers persist per model, LUT scratch grows on demand,
-  dictionary IDs are read directly from packed words, and weights are
-  never expanded into dense floating-point matrices.
-- RAX Q4_K/Q4_0 use exact integer dot products on packed nibbles, with
-  ARM64 baseline NEON and a portable scalar oracle. They are standalone
-  primitives, not yet replacements for the PLaMo GGML kernels.
-- The experimental full RCT route reuses the pinned desktop graph
-  scheduler's fail-closed omission checks. Selected tensors are
-  registered as read-only CPU mmap placeholders. The loader rejects
-  copied selected buffers, disables full-file prefetch for RCT, checks
-  selected geometry, and refuses incomplete omission coverage.
-  Unsupported consumers, routed experts, transformed/Hadamard models,
-  non-contiguous activations or GPU placement fail rather than fall back
-  to the selected raw weights. The ordinary GGML CPU path handles the
-  remaining graph, tokenizer and KV cache.
-- RCT verifies the selected archives and selection manifest SHA-256
-  against the trusted package. By default it does not rehash the base
-  or its individual blocks at startup; `--verify-base 1` enables a
-  whole-file check. Compact RCZ1 ranges are checked for exclusive
-  selected-tensor coverage. Artifacts must be app-owned, immutable and
-  prepared by a trusted producer. Manifest digests are not signatures.
-- Mapped selected virtual ranges are not claimed as freed physical RAM;
-  Linux/Android page cache and neighboring ordinary reads can fault pages
-  in. Report actual PSS and storage telemetry before claiming savings.
-  The packed budget limits resident packed data, not all process memory.
-- Windows CUDA executable caches are device-specific and cannot be
-  reused as Android executable code. Do not use a Windows CUDA plan or
-  map paths directly on Android. Requalify the local package and device.
-
-## Validation and remaining work
-The portable fixture exercises sparse and dense RVQ residuals, multiple
-column tiles, persistent parallel execution, SHA-256 known answers and
-current RAX packed reference arithmetic. Host CI and ARM64 build profiles
-are independent of the ONNX AAR download. Device parity and matched-model
-translation/decode latency, memory, thermal behavior and energy still
-need qualification. Report `packed_dispatches>0` for RCT completions;
-a successful loader alone does not establish model generation or quality.
-
-Remaining: Vulkan/SPIR-V packed RCT/RAX projections sharing GGML's
-actual buffer/queue owner, Android AHardwareBuffer/DMA interoperability,
-full model and tokenizer qualification, automatic measured route admission,
-resident multi-model owner and production application integration.
-No measured Android speedup is claimed.
+## Qualification boundary
+The previous experimental llama-backed generation path is deliberately
+removed from this standalone build. Full native PLaMo text generation
+requires its graph and tokenizer implementation in Roots; full RCT/RAX
+model orchestration and native Vulkan compute remain unfinished.
+POST /completion explicitly returns 501 rather than silently falling
+back to llama or claiming generation from a single projection.
+The existing production overlay is not switched until those paths pass
+full model qualification. Device parity, throughput and memory measurements
+are still required. No Android speedup is asserted from host fixture tests.

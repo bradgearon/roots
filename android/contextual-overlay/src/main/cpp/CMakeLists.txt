@@ -116,14 +116,7 @@ if(ROOTS_ENABLE_VULKAN AND ANDROID AND TARGET ggml-vulkan)
     # The upstream package check does not itself propagate header include paths.
     target_link_libraries(ggml-vulkan PRIVATE SPIRV-Headers::SPIRV-Headers)
 endif()
-# The app and standalone service use the same pinned GGUF ingress.
-set(ROOTS_MOBILE_LLAMA_SOURCE "${llama_SOURCE_DIR}")
-option(ROOTS_MOBILE_BUILD_NATIVE_API "Build Android native packed-model and loopback API targets" OFF)
-if(ROOTS_MOBILE_BUILD_NATIVE_API)
-    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../../../native/android-model-api" "${CMAKE_CURRENT_BINARY_DIR}/roots-mobile-model-api")
-endif()
 add_library(roots_plamo SHARED roots_plamo.cpp)
-target_include_directories(roots_plamo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../native/android-model-api")
 target_link_libraries(roots_plamo PRIVATE llama android log)
 target_compile_definitions(roots_plamo PRIVATE ROOTS_PLAMO_LLAMA_REVISION="${ROOTS_PLAMO_LLAMA_REVISION}"
     ROOTS_KLEIDIAI=$<BOOL:${GGML_CPU_KLEIDIAI}> ROOTS_VULKAN=$<BOOL:${GGML_VULKAN}>)
