@@ -1056,11 +1056,35 @@ struct Package{
             auto source=std::make_shared<BundleArchiveSource>(bundle_index);
             require(source->ranges.size()==count,"RCT bundle matrix inventory");
             auto specs_copy=list;
-            prepared_archives=std::async(std::launch::async,[source,files,specs_copy]{
-                std::vector<ra::MatrixProgram> programs;programs.reserve(specs_copy.size());
-                for(std::size_t i=0;i<specs_copy.size();++i){
-                    const auto& f=files[i+1];programs.push_back(source->load(specs_copy[i].id,f.size,f.hash));
-                }
+            // Independent packed archives can be parsed concurrently; keep
+            // the final order identical to selection.txt. Workers never write
+            // the source map or device state.
+            const unsigned archive_workers=std::min<unsigned>({8u,startup.verify_workers,
+                std::max(1u,std::thread::hardware_concurrency()),count});
+            prepared_archives=std::async(std::launch::async,[source,files,specs_copy,archive_workers]{
+                auto start=Clock::now();
+                std::vector<ra::MatrixProgram> programs(specs_copy.size());
+                std::atomic<std::size_t> next{0};
+                std::atomic<bool> failed{false};
+                std::vector<std::future<void>> jobs;
+                for(unsigned lane=0;lane<archive_workers;++lane)
+                    jobs.emplace_back(std::async(std::launch::async,[&]{
+                        try{
+                            while(!failed.load(std::memory_order_relaxed)){
+                                const auto i=next.fetch_add(1,std::memory_order_relaxed);
+                                if(i>=specs_copy.size())return;
+                                const auto& f=files[i+1];
+                                programs[i]=source->load(specs_copy[i].id,f.size,f.hash);
+                            }
+                        }catch(...){failed.store(true,std::memory_order_relaxed);throw;}
+                    }));
+                // Join every worker even if one rejects an archive.
+                std::exception_ptr error;
+                for(auto& job:jobs)try{job.get();}catch(...){if(!error)error=std::current_exception();}
+                if(error)std::rethrow_exception(error);
+                std::cerr<<"rct_archive_decode=yes workers="<<archive_workers
+                    <<" matrices="<<programs.size()<<" elapsed_ms="<<ms(start)
+                    <<" integrity=sha256_and_wire_validation ordered=yes\n";
                 return programs;
             });
             std::cerr<<"rct_bundle_archive_source=yes matrices="<<count<<" packed_bytes="<<archive_bytes<<" mapped_offsets=yes extracted_matrix_files=0\n";
@@ -1117,9 +1141,15 @@ struct Package{
             for(auto& job:jobs)job.get();
         }else for(const auto& item:files)check_digest(item.path,item.size,item.hash);
         const double verify_ms=ms(verify_start);
-        const auto measured_verify_bytes=!startup.verify_base?(ahead?0:archive_bytes):ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):file_bytes+archive_bytes;
+        // Bundle archive work is asynchronous: do not credit pending bytes
+        // to the elapsed time of launching the job.
+        const bool archive_pending=!bundle_index.empty();
+        const auto measured_verify_bytes=archive_pending
+            ? (!startup.verify_base?std::uint64_t(0):ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):file_bytes)
+            : !startup.verify_base?(ahead?0:archive_bytes):ahead?std::min<std::uint64_t>(file_bytes,((64ull*1024*1024+block_bytes-1)/block_bytes)*block_bytes):file_bytes+archive_bytes;
         std::cerr<<"rct_exec_verify_io=yes lanes="<<lanes<<" bytes="<<measured_verify_bytes
             <<" total_integrity_bytes="<<file_bytes+archive_bytes
+            <<" archive_verification_pending="<<(archive_pending?"yes":"no")
             <<" elapsed_ms="<<verify_ms<<" effective_GBps="<<(verify_ms>0?measured_verify_bytes/verify_ms/1e6:0)
             <<" strategy="<<(!startup.verify_base?(ahead?"io_completion_only":"archive_sha256_only"):ahead?"preemptive_block_sha256":verified_base?"mapped_block_sha256":"whole_file_sha256")
             <<" complete_base_verification="<<(!startup.verify_base?"not_checked":ahead?"pending":"yes")
