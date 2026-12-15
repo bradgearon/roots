@@ -16,7 +16,9 @@ struct roots_rax_backend_hook {
     // Execute the original stock projection, then compare on the same stream.
     bool (*after_shadow)(void*,ggml_tensor*,cudaStream_t) noexcept=nullptr;
     void (*begin_node)(void*,ggml_tensor*,bool,bool) noexcept=nullptr;
-    // Claim a qualified pair before stock fusion; GLU remains stock.
+    // 1: separate native projections; 2: native fused group; 3: shadow
+    // group, run stock fusion and report the real authoritative output.
     int (*claim_pair)(void*,ggml_backend_buffer_type_t,ggml_tensor*,ggml_tensor*,ggml_tensor*,cudaStream_t) noexcept=nullptr;
+    void (*after_pair_shadow)(void*,ggml_tensor*,int,cudaStream_t) noexcept=nullptr;
 };
 extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*) noexcept;

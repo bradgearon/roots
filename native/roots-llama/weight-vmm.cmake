@@ -93,7 +93,8 @@ if(rax_loop_found EQUAL -1)
 endif()
 string(REPLACE "${rax_loop_old}" "${rax_loop_new}" source "${source}")
 set(rax_fuse_old [=[                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);]=])
-set(rax_fuse_new [=[                if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_pair &&
+set(rax_fuse_new [=[                bool roots_pair_shadow = false;
+                if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_pair &&
                     cuda_ctx->device == 0 && cuda_ctx->curr_stream_no == 0 && !is_concurrent_event_active &&
                     i + 2 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT &&
                     cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i+2]->op == GGML_OP_GLU &&
@@ -102,8 +103,13 @@ set(rax_fuse_new [=[                if (i > roots_pair_last && roots_rax_current
                         node, cgraph->nodes[i+1], cgraph->nodes[i+2], cuda_ctx->stream());
                     if (claim == 2) { i += 2; continue; }
                     if (claim == 1) roots_pair_last = i + 1;
+                    roots_pair_shadow = claim == 3;
                 }
-                int nodes_to_skip = i <= roots_pair_last ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);]=])
+                int nodes_to_skip = i <= roots_pair_last ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (roots_pair_shadow && roots_rax_current->after_pair_shadow) {
+                    roots_rax_current->after_pair_shadow(roots_rax_current->user, cgraph->nodes[i+2],
+                        nodes_to_skip, cuda_ctx->stream());
+                }]=])
 string(FIND "${source}" "${rax_fuse_old}" rax_fuse_found)
 if(rax_fuse_found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA fusion dispatch changed")

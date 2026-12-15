@@ -610,9 +610,34 @@ private:
                 fresh_context();dense_rax_->set_backend_shadow(false);
                 need(parity,"RAX backend shadow changed stock generation");
             }
-            for(const auto profile:admission::profiles){
+            // Qualify complete groups against the pinned stock CUDA fusion
+            // on identical real activations; the local JIT oracle alone
+            // cannot establish stock activation arithmetic.
+            fresh_context();
+            dense_rax_->set_admission_profile(admission::Profile::all);
+            if(!activated){dense_rax_->activate_backend();activated=true;}
+            if(dense_rax_->backend_glu_enabled()){
+                dense_rax_->set_backend_glu_audit(true);
+                const auto control=generate(catalog_,nullptr,input,predictions);
+                const bool parity=control.tokens==stock.tokens&&control.stopped==stock.stopped;
+                std::cout<<"rax_glu_stock_summary=yes qualified_pairs="<<dense_rax_->backend_glu_qualified()
+                    <<" rejected_pairs="<<dense_rax_->backend_glu_rejected()
+                    <<" stock_token_parity="<<(parity?"yes":"no")<<std::endl;
+                fresh_context();dense_rax_->set_backend_glu_audit(false);
+                need(parity,"GLU shadow changed stock generation");
+                if(!dense_rax_->backend_glu_qualified())dense_rax_->disable_backend_glu();
+            }
+            for(std::size_t trial=0;trial<admission::profiles.size();){
+                const auto profile=admission::profiles[trial++];
                 fresh_context(); // retire graphs and stream bindings before changing eligibility
+                dense_rax_->reset_backend_coverage();
                 dense_rax_->set_admission_profile(profile);
+                auto retry_without_glu=[&](){
+                    if(!dense_rax_->backend_glu_enabled())return;
+                    fresh_context();dense_rax_->disable_backend_glu();--trial;
+                    std::cout<<"rax_dense_group_fallback=yes profile="<<admission::name(profile)
+                        <<" route=native_pairs reason=group_token_parity"<<std::endl;
+                };
                 const auto eligible=dense_rax_->admission_count();
                 if(!eligible)continue;
                 if(!activated){dense_rax_->activate_backend();activated=true;}
@@ -630,7 +655,7 @@ private:
                     <<" stock_token="<<(first<stock.tokens.size()?stock.tokens[first]:-1)
                     <<" native_token="<<(first<native.tokens.size()?native.tokens[first]:-1);
                 std::cout<<std::endl;
-                if(!parity||!submissions)continue;
+                if(!parity||!submissions){retry_without_glu();continue;}
                 // Exercise real graph replay and late-created JIT shapes
                 // before admitting this profile. Keep exact greedy parity.
                 const auto sustained=generate(catalog_,nullptr,long_input,long_predictions);
@@ -643,7 +668,7 @@ private:
                     <<" stock_decode_ms="<<long_stock.decode_ms<<" native_decode_ms="<<sustained.decode_ms;
                 if(!sustained_parity)std::cout<<" first_difference="<<long_first;
                 std::cout<<std::endl;
-                if(!sustained_parity)continue;
+                if(!sustained_parity){retry_without_glu();continue;}
                 dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
                     <<" host_submissions="<<submissions<<std::endl;
@@ -748,6 +773,8 @@ public:
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
             <<" dense_pair_claims="<<(dense_rax_?dense_rax_->backend_pair_claims():0)
             <<" dense_glu_groups="<<(dense_rax_?dense_rax_->backend_glu_groups():0)
+            <<" dense_glu_stock_qualified="<<(dense_rax_?dense_rax_->backend_glu_qualified():0)
+            <<" dense_glu_stock_rejected="<<(dense_rax_?dense_rax_->backend_glu_rejected():0)
             <<" dense_used_matrices="<<(dense_rax_?dense_rax_->backend_used_matrices():0)
             <<" dense_counter_scope=host_only"
             <<" rax_profile="<<dense_profile_<<" rax_admission_reason="<<dense_admission_reason_
