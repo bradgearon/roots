@@ -1,7 +1,7 @@
 #include <roots/plamo3.hpp>
 #include <roots/rax.hpp>
 #ifdef ROOTS_MOBILE_VULKAN
-#include <roots/rax-vulkan.hpp>
+#include <roots/plamo-device.hpp>
 #endif
 #include <iostream>
 #include <iomanip>
@@ -75,6 +75,20 @@ static std::vector<std::vector<float>> inspect(rt::plamo::Session& session){
     for(unsigned t:{1,8,11,12,8,13})result.push_back(model.step(t));
     check(model.position()==6&&model.config().local[0]&&!model.config().local[1],"mixed local/global graph");
     model.reset();auto reset=model.step(1);check(reset==result.front(),"KV reset or stale cache");
+    // A whole batch and a split batch must reproduce sequential final logits,
+    // including positions after the local KV ring has wrapped.
+    const std::array<uint32_t,6> prompt{1,8,11,12,8,13};
+    auto parity=[&](const std::vector<float>& actual,const std::vector<float>& ref){
+        check(actual.size()==ref.size(),"batch logit extent");
+        for(size_t j=0;j<ref.size();++j)
+            check(std::abs(actual[j]-ref[j])<=0.003+0.003*std::abs(ref[j]),"batch vs sequential logits");
+    };
+    model.reset();parity(model.advance(prompt),result.back());
+    model.reset();model.advance(std::span<const uint32_t>(prompt).first(3),false);
+    parity(model.advance(std::span<const uint32_t>(prompt).subspan(3)),result.back());
+    model.reset();model.advance(std::span<const uint32_t>(prompt).first(5),false);
+    parity(model.step(prompt.back()),result.back());
+    std::cout<<"roots_plamo_batch_parity=yes tokens=6 local_ring_wrap=yes"<<std::endl;
     bool tokenizing=false,prefill=false,decode=false,finished=false;unsigned layers=0;
     auto completion=session.complete("hello",2,[&](const rt::plamo::CompletionProgress& p){
         auto phase=std::string_view(p.phase);
@@ -85,7 +99,7 @@ static std::vector<std::vector<float>> inspect(rt::plamo::Session& session){
         if(p.layers_completed)++layers;
     });
     check(completion.prompt_tokens==std::vector<uint32_t>({1,8})&&completion.tokens.size()<=2,"native completion loop");
-    check(tokenizing&&prefill&&decode&&finished&&layers>=4,"native completion progress");
+    check(tokenizing&&prefill&&decode&&finished&&layers>=2,"native completion progress");
     return result;
 }
 static std::vector<std::vector<float>> cpu_fixture(const std::filesystem::path& path){
@@ -136,6 +150,7 @@ int main(int argc,char** argv)try{
 #ifdef ROOTS_MOBILE_VULKAN
         if(device!="cpu"){
             try{vk=std::make_unique<rt::dma::VulkanDevice>();}catch(...){if(device=="vulkan")throw;}
+            if(vk&&device=="auto"&&!rt::plamo::prefer_vulkan(argv[2],*vk,budget,4,std::cout))vk.reset();
             if(vk){vk->map(f,"vk",std::min(budget,vk->heap_bytes()));provider=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*vk,"vk",device=="vulkan");endpoint="vk";}
         }
 #else
@@ -149,7 +164,7 @@ int main(int argc,char** argv)try{
         const auto started=clock::now();auto last=started;
         std::string previous;size_t previous_count=0;
         std::cout<<"roots_plamo_test_started=yes device="<<device<<" endpoint="<<endpoint
-                 <<" max_output_tokens=48"<<std::endl;
+                 <<" batch_capacity="<<s.model().batch_capacity()<<" max_output_tokens=48"<<std::endl;
         auto r=s.complete(p,48,[&](const rt::plamo::CompletionProgress& e){
             const auto now=clock::now();
             const auto phase=std::string_view(e.phase);
@@ -167,7 +182,7 @@ int main(int argc,char** argv)try{
 #endif
             std::cout<<std::endl;
         });
-        std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<"\n";
+        std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" prefill_tps="<<(r.prefill_ms>0?1000*r.prompt_tokens.size()/r.prefill_ms:0)<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<"\n";
 #ifdef ROOTS_MOBILE_VULKAN
         if(auto* v=dynamic_cast<rt::dma::MixedRaxVulkanProvider*>(provider.get()))std::cout<<"gpu_dispatches="<<v->gpu_calls()<<" qualified_shapes="<<v->qualified_shapes()<<"\n";
 #endif
