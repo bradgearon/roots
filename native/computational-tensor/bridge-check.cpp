@@ -325,7 +325,8 @@ static void qualify_projection_groups(){
         Env(const char* k,const char* v):key(k){if(const auto* old=std::getenv(k)){prior=old;had=true;}set(k,v);}
         ~Env(){set(key.c_str(),had?prior.c_str():nullptr);}
     } mode("ROOTS_RCT_MATRIX_MODE","fused-direct"),shared("ROOTS_RCT_SHARED_BATCH","1"),
-      batch("ROOTS_RCT_BATCH_TOKENS","16"),audit("ROOTS_RCT_RUNTIME_AUDIT","0");
+      batch("ROOTS_RCT_BATCH_TOKENS","16"),audit("ROOTS_RCT_RUNTIME_AUDIT","0"),
+      warp("ROOTS_RCT_WARP_ROWS","0");
     auto a=object(fixture(5,2)),b=object(fixture(5,8)),c=object(fixture(5,64));
     c.dict[4]^=1;
     ra::MatrixProgram q{128,512,1,{{0,0,a}}},k{128,512,1,{{0,0,b}}},v{128,512,1,{{0,0,c}}};
@@ -368,6 +369,21 @@ static void qualify_projection_groups(){
             require(std::memcmp(actual.data(),expected[i].data(),actual.size()*sizeof(float))==0,"grouped packed output bit parity");
         }
     }
+    // Compare the alternate decode launch geometry against the existing
+    // CTA-per-row implementation without changing weights or activation.
+    for(const auto* program:{&q,&k,&v}){
+        auto* baseline=program==&q?qm.get():program==&k?km.get():vm.get();
+        Env alternate("ROOTS_RCT_WARP_ROWS","1");
+        ra::ResidentMatrix fast(*program,64ull*1024*1024);
+        baseline->matmul(buf.x,buf.y[0],1,buf.stream);
+        fast.matmul(buf.x,buf.y[1],1,buf.stream);
+        ok(cudaStreamSynchronize(buf.stream));
+        std::vector<float> expected(128),actual(128);
+        ok(cudaMemcpy(expected.data(),buf.y[0],expected.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        ok(cudaMemcpy(actual.data(),buf.y[1],actual.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        require(std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0,"warp row bit parity");
+    }
+    std::cout<<"rct_warp_rows_validated=yes sparse_and_dense=yes bitwise_parity=yes\n";
     auto alias=buf.y;alias[1]=alias[0];
     require(!trio.matmul(buf.x,alias.data(),1,buf.stream),"group overlapping output rejected");
     require(trio.launch_pairs_saved()>0&&pair.launch_pairs_saved()>0,"group launch savings");

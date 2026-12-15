@@ -517,6 +517,13 @@ def check_model(a):
     plan=direct_bundle_plan(bundle,cache)
     p=json.loads(plan.read_text(encoding="utf-8"));c=p["config"]
     package=Path(p["package"])
+    # Compacted packages zero omitted source blocks. Never compare their
+    # approximation against a zeroed "stock" reference.
+    reference=package/"base.gguf"
+    if (package/"compact.zero-blocks").exists():
+        reference=Path(c["source"]["path"])
+        require(reference.is_file() and sha(reference)==c["source"]["sha256"],
+            "quality comparison requires the unchanged original GGUF")
     select_gpu(c["device_uuid"])
     engine=native_executable("roots-rct",a.host)
     probe=native_executable("rct-whole-probe",engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else "")))
@@ -531,7 +538,7 @@ def check_model(a):
         weights=Path(tmp)/"weights";weights.mkdir()
         count=extract_quality_matrices(bundle,package,weights)
         print(f"Quality input: {count} packed matrices | Log: {log}",flush=True)
-        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],log,env=env)
+        report=run([probe,"test",reference,package/"selection.txt",weights],log,env=env)
         rows=fields(report,"rct_whole_validated=yes")
         require(len(rows)==1,"missing native quality report")
         q=rows[0];agreement=float(q["top1_agreement"]);kl=float(q["mean_kl"]);nll=float(q["teacher_nll_delta"])

@@ -1001,7 +1001,7 @@ struct BundleArchiveSource{
         auto it=ranges.find(id);require(it!=ranges.end()&&it->second.bytes==n,"RCT bundle matrix manifest extent");
         const auto* data=mapping->data+it->second.offset;
         require(hash_span(data,std::size_t(n))==hash,"RCT bundle matrix manifest identity");
-        return ra::load_matrix_view(data,std::size_t(n));
+        return ra::load_matrix_view(data,std::size_t(n),true);
     }
 };
 struct Package{

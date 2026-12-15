@@ -39,11 +39,14 @@ inline std::size_t save_matrix(const MatrixProgram& p,const std::filesystem::pat
     f.write(reinterpret_cast<const char*>(b.b.data()),std::streamsize(b.b.size()));
     f.close();ffn_require(bool(f),"RWM1 write");return h.b.size()+b.b.size();
 }
-inline MatrixProgram load_matrix_view(const U8* data,std::size_t n){
+// A mapped bundle caller may omit the redundant wire checksum only
+// after verifying the entire immutable extent against its SHA-256 manifest.
+// Lengths, stream bounds, scales, residuals and geometry remain validated.
+inline MatrixProgram load_matrix_view(const U8* data,std::size_t n,bool manifest_sha_verified=false){
     ffn_require(data&&n>=40&&n<=ffn_wire::max_file,"RWM1 file extent");
     const ffn_wire::ByteView b{data,n};
     ffn_wire::Reader r{b};ffn_require(r.u32()==0x314d5752&&r.u32()==1,"RWM1 header");
-    auto len=r.u64(),hash=r.u64();ffn_require(len==b.size()-r.pos&&hash==ffn_wire::hash(b,r.pos),"RWM1 checksum");
+    auto len=r.u64(),hash=r.u64();ffn_require(len==b.size()-r.pos&&(manifest_sha_verified||hash==ffn_wire::hash(b,r.pos)),"RWM1 checksum");
     MatrixProgram p;p.rows=r.u32();p.cols=r.u32();p.ops=r.u32();auto count=r.u32();
     ffn_require(count&&count<=4096,"RWM1 count");
     for(unsigned i=0;i<count;++i){
