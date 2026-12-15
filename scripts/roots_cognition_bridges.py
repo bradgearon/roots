@@ -27,7 +27,7 @@ def need(ok,msg):
 # The old reports predate capture_options. These are the original bridge
 # driver's defaults, not inferred settings from the model or replay outputs.
 CAPTURE_DEFAULTS=dict(gpu_layers=256,context=512,threads=20,threads_batch=24,
-    selection="gpu@auto+elastic+workers",tokens=8,seed=20261216)
+    selection="gpu@auto+elastic+workers",tokens=8,seed=20261216,capture_mode="auto")
 
 
 def original_cases(report,model):
@@ -117,6 +117,8 @@ def main(argv,api):
     p.add_argument("--queries",type=int,default=4);p.add_argument("--seed",type=int,default=20261216)
     p.add_argument("--cases-from",type=P,help="recapture exact questions from an earlier bridge-report.json")
     p.add_argument("--match",default="",help="optional tensor-name substring; empty captures all eligible ops")
+    p.add_argument("--capture-mode",choices=("auto","native","split"),default="auto",
+        help="auto preserves mapped MoE windows; dense retains the existing split capture")
     p.add_argument("--host-build",type=P,default=root_dir/"build/rax-live");p.add_argument("--host-exe",type=P)
     p.add_argument("--replay-build",type=P,default=root_dir/"build/rax-cognition-replay")
     p.add_argument("--llama-source",type=P);p.add_argument("--cuda-arch");p.add_argument("--cache-dir",type=P)
@@ -159,7 +161,8 @@ def main(argv,api):
         cache=(a.cache_dir or root/"executables").resolve();cache.mkdir(parents=True,exist_ok=True)
         env.update(ROOTS_RAX_COGNITION_TRACE=str(root/"trace.jsonl"),ROOTS_RAX_COGNITION_VALUES="1",
             ROOTS_RAX_COGNITION_INTERVENTION=str(root/"intervention.txt"),ROOTS_RAX_COGNITION_BRIDGE_DIR=str(folder),
-            ROOTS_RAX_COGNITION_BRIDGE_MATCH=a.match,ROOTS_RAX_NATIVE_CACHE_DIR=str(cache),ROOTS_RAX_NATIVE_CACHE="1")
+            ROOTS_RAX_COGNITION_BRIDGE_MATCH=a.match,ROOTS_RAX_COGNITION_BRIDGE_MODE=a.capture_mode,
+            ROOTS_RAX_NATIVE_CACHE_DIR=str(cache),ROOTS_RAX_NATIVE_CACHE="1")
         api["plan"](root/"intervention.txt","scan")
         sys.path.insert(0,str(root_dir/"native/memory-fabric"))
         from rax_http_backend import RaxDecoder
@@ -186,7 +189,9 @@ def main(argv,api):
                 if decoder.proc.poll() is not None:raise
             persist()
             print("rax_cognition_bridge_capture="+str(row.get("records",0))+" case="+case["id"]
-                  +" baseline_exact="+str(row.get("normal_scan_parity",{}).get("exact",False)),flush=True)
+                  +" baseline_exact="+str(row.get("normal_scan_parity",{}).get("exact",False))
+                  +" baseline_preserved="+str(row.get("normal_scan_parity",{}).get("baseline_preserved",False))
+                  +" capture_mode="+a.capture_mode,flush=True)
         decoder.close();decoder=None
         report["stage"]="archive_trace";persist()
         try:

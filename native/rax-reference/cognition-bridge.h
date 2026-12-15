@@ -4,6 +4,9 @@
 #include "cognition-trace.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../roots-llama/roots-rax-backend-hook.h"
+#include "../roots-llama/roots-rct-omit.h"
+#include <exception>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -97,6 +100,12 @@ inline Record load(std::istream& in){
 inline bool capture_enabled() noexcept{
     auto* t=active;return t&&t->intervention.bridges&&t->prompt_tokens&&t->position==t->prompt_tokens-1;
 }
+inline bool native_capture(bool mapped) noexcept{
+    if(!capture_enabled())return false;
+    const char* mode=std::getenv("ROOTS_RAX_COGNITION_BRIDGE_MODE");
+    if(mode&&std::string_view(mode)=="split")return false;
+    return mapped||(mode&&std::string_view(mode)=="native");
+}
 inline bool accessible(const ggml_tensor* t,ggml_backend_t b) noexcept{
     if(!t||t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t)||!t->buffer||!t->data)return false;
     const auto n=ggml_nbytes(t);
@@ -108,20 +117,34 @@ inline bool accessible(const ggml_tensor* t,ggml_backend_t b) noexcept{
     const auto extent=ggml_backend_buffer_get_size(t->buffer);
     return base&&address>=base&&address-base<=extent&&n<=extent-(address-base);
 }
-inline bool candidate(ggml_backend_t b,const ggml_tensor* t) noexcept{
-    if(!capture_enabled()||!t||!allowed(t->op)||!accessible(t,b))return false;
+template<class Accessible>
+inline bool candidate_if(const ggml_tensor* t,Accessible accessible_tensor) noexcept{
+    if(!capture_enabled()||!t||!allowed(t->op)||!accessible_tensor(t))return false;
     if(const auto* match=std::getenv("ROOTS_RAX_COGNITION_BRIDGE_MATCH");match&&*match&&
        std::string_view(t->name).find(match)==std::string_view::npos)return false;
     if(t->op==GGML_OP_GLU){
         const auto kind=ggml_get_glu_op(t);
         if(kind!=GGML_GLU_OP_SWIGLU&&kind!=GGML_GLU_OP_GEGLU)return false;
     }
-    if(!accessible(t->src[0],b))return false;
+    if(!accessible_tensor(t->src[0]))return false;
     const bool binary=t->op==GGML_OP_ADD||t->op==GGML_OP_MUL||t->op==GGML_OP_DIV;
     if(binary&&!t->src[1])return false;
-    if(t->src[1]&&(!accessible(t->src[1],b)||(!binary&&t->op!=GGML_OP_GLU)))return false;
+    if(t->src[1]&&(!accessible_tensor(t->src[1])||(!binary&&t->op!=GGML_OP_GLU)))return false;
     for(unsigned i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
     return true;
+}
+inline bool candidate(ggml_backend_t b,const ggml_tensor* t) noexcept{
+    return candidate_if(t,[b](const ggml_tensor* x){return accessible(x,b);});
+}
+inline bool native_accessible(const ggml_tensor* t,ggml_backend_buffer_type_t bt) noexcept{
+    if(!t||t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t)||!t->buffer||!t->data||
+        roots_rct_omitted(t)||ggml_backend_buffer_is_host(t->buffer)||
+        ggml_backend_buffer_get_type(t->buffer)!=bt)return false;
+    const auto n=ggml_nbytes(t);
+    const auto base=reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
+    const auto address=reinterpret_cast<std::uintptr_t>(t->data);
+    const auto extent=ggml_backend_buffer_get_size(t->buffer);
+    return n&&n<=tensor_cap&&base&&address>=base&&address-base<=extent&&n<=extent-(address-base);
 }
 inline int limit(ggml_backend_t b,ggml_tensor* const* nodes,int n) noexcept{
     if(capture_enabled())for(int i=0;i<n;++i)if(candidate(b,nodes[i]))return i?i:1;
@@ -140,10 +163,10 @@ inline void snapshot(const ggml_tensor* t,Tensor& dest){
 struct Capture {
     const ggml_tensor* pending=nullptr;
     Record r;
-    void before(ggml_backend_t b,ggml_tensor* const* nodes,int n){
+    template<class Snapshot>
+    void begin(const ggml_tensor* node,Snapshot take){
         bridge_require(!pending,"unretired bridge observation");
-        if(n!=1||!candidate(b,nodes[0]))return;
-        auto& trace=*active;auto* node=nodes[0];
+        auto& trace=*active;
         if(trace.bridge_records>=record_cap||trace.bridge_bytes>=file_cap){
             ++trace.bridge_budget_skips;return;
         }
@@ -154,14 +177,14 @@ struct Capture {
         for(unsigned j=0;j<2&&node->src[j];++j)next.inputs.push_back(describe(trace,node->src[j]));
         // The upcoming op may be in-place. Capture inputs before dispatch.
         if(bytes(next)+trace.bridge_bytes+8>file_cap){++trace.bridge_budget_skips;return;}
-        ggml_backend_synchronize(b);
-        for(unsigned j=0;j<next.inputs.size();++j)snapshot(node->src[j],next.inputs[j]);
+        for(unsigned j=0;j<next.inputs.size();++j)take(node->src[j],next.inputs[j]);
         r=std::move(next);pending=node;
     }
-    void after(ggml_backend_t b,ggml_tensor* const* nodes,int n){
+    template<class Snapshot>
+    void end(const ggml_tensor* node,Snapshot take){
         if(!pending)return;
-        bridge_require(active&&n==1&&nodes[0]==pending,"bridge output window identity");
-        ggml_backend_synchronize(b);snapshot(pending,r.output);pending=nullptr;
+        bridge_require(active&&node==pending,"bridge output identity");
+        take(pending,r.output);pending=nullptr;
         auto& trace=*active;
         // Some otherwise eligible stock operations have nonfinite values or
         // unsupported scalar/layout parameters. Retain no executable claim.
@@ -181,6 +204,56 @@ struct Capture {
         store(out,r);out.flush();bridge_require(bool(out),"bridge record flush");
         trace.bridge_bytes+=bytes(r);++trace.bridge_records;r={};
     }
+    void before(ggml_backend_t b,ggml_tensor* const* nodes,int n){
+        bridge_require(!pending,"unretired bridge observation");
+        if(n!=1||!candidate(b,nodes[0]))return;
+        ggml_backend_synchronize(b);
+        begin(nodes[0],snapshot);
+    }
+    void after(ggml_backend_t b,ggml_tensor* const* nodes,int n){
+        if(!pending)return;
+        bridge_require(n==1,"bridge output window identity");
+        ggml_backend_synchronize(b);
+        end(nodes[0],snapshot);
+    }
+};
+inline void cuda_snapshot(cudaStream_t stream,const ggml_tensor* t,Tensor& dest){
+    auto status=cudaMemcpyAsync(dest.values.data(),t->data,dest.values.size()*sizeof(float),
+        cudaMemcpyDeviceToHost,stream);
+    bridge_require(status==cudaSuccess,"bridge CUDA readback submission");
+    bridge_require(cudaStreamSynchronize(stream)==cudaSuccess,"bridge CUDA readback completion");
+}
+// Separate lifetime from the scheduler hook. No graph cuts; only capture
+// actual serial unfused dispatch with backed device operands.
+struct NativeCaptureScope {
+    Capture capture;
+    std::exception_ptr failure;
+    roots_bridge_backend_hook hook{
+        this,
+        [](void* u,ggml_backend_buffer_type_t bt,ggml_tensor* node,cudaStream_t stream)noexcept{
+            auto& self=*static_cast<NativeCaptureScope*>(u);
+            if(self.failure||!candidate_if(node,[bt](const ggml_tensor* x){return native_accessible(x,bt);}))return;
+            try{
+                cudaStreamCaptureStatus state{};
+                bridge_require(cudaStreamIsCapturing(stream,&state)==cudaSuccess,"bridge CUDA capture state");
+                if(state!=cudaStreamCaptureStatusNone)return;
+                self.capture.begin(node,[stream](const ggml_tensor* t,Tensor& value){cuda_snapshot(stream,t,value);});
+            }catch(...){self.failure=std::current_exception();}
+        },
+        [](void* u,ggml_tensor* node,cudaStream_t stream,bool ok)noexcept{
+            auto& self=*static_cast<NativeCaptureScope*>(u);
+            if(!self.capture.pending)return;
+            try{
+                if(!ok){self.capture.pending=nullptr;self.capture.r={};return;}
+                self.capture.end(node,[stream](const ggml_tensor* t,Tensor& value){cuda_snapshot(stream,t,value);});
+            }catch(...){self.capture.pending=nullptr;self.failure=std::current_exception();}
+        }};
+    roots_bridge_backend_hook* previous;
+    explicit NativeCaptureScope(bool enabled):previous(roots_bridge_backend_set(enabled?&hook:nullptr)){}
+    ~NativeCaptureScope(){roots_bridge_backend_set(previous);}
+    NativeCaptureScope(const NativeCaptureScope&)=delete;
+    NativeCaptureScope& operator=(const NativeCaptureScope&)=delete;
+    void check()const{if(failure)std::rethrow_exception(failure);bridge_require(!capture.pending,"unfinished native bridge capture");}
 };
 }
 }
