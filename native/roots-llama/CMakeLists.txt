@@ -31,6 +31,12 @@ set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory("${ROOTS_LLAMA_SOURCE}" llama-upstream EXCLUDE_FROM_ALL)
+# The pinned upstream has src/llama.cpp and src/models/llama.cpp.
+# Give the latter an explicit unique object path in Visual Studio.
+if(CMAKE_GENERATOR MATCHES "Visual Studio" AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+  set_property(SOURCE "${ROOTS_LLAMA_SOURCE}/src/models/llama.cpp" TARGET_DIRECTORY llama
+    APPEND PROPERTY VS_SETTINGS "ObjectFileName=$(IntDir)roots_model_llama.obj")
+endif()
 add_executable(roots-llama main.cpp)
 include("${CMAKE_CURRENT_SOURCE_DIR}/mapped-loader.cmake")
 add_executable(roots-llama-map-check ../memory-fabric/rootsmap-reader-check.cpp)

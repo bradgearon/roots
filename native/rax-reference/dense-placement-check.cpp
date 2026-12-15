@@ -1,5 +1,6 @@
 #include "dense-placement.h"
 #include "model-adapter.h"
+#include "fixed-admission.h"
 #include <stdexcept>
 using roots::rax2::dense_placement::fit;
 static void check(bool ok){if(!ok)throw std::runtime_error("dense placement regression");}
@@ -11,6 +12,17 @@ static_assert(select(true,true,30,true)==Route::paged_routed);
 static_assert(select(true,true,33,true)==Route::fixed_routed);
 static_assert(select(true,true,0,false)==Route::unsupported);
 static_assert(select(false,true,0,true)==Route::unsupported);
+namespace admission=roots::rax2::fixed_admission;
+static_assert(admission::profiles.size()==5);
+static_assert(admission::includes(admission::Profile::all,"output.weight",0,3));
+static_assert(!admission::includes(admission::Profile::no_output,"output.weight",3,3));
+static_assert(!admission::includes(admission::Profile::no_output,"token_embd.weight",3,3));
+static_assert(admission::includes(admission::Profile::ffn,"blk.1.ffn_up.weight",0,3));
+static_assert(!admission::includes(admission::Profile::ffn,"blk.1.attn_q.weight",3,3));
+static_assert(admission::includes(admission::Profile::attention,"blk.1.attn_q.weight",0,3));
+static_assert(admission::includes(admission::Profile::exact_only,"output.weight",3,3));
+static_assert(!admission::includes(admission::Profile::exact_only,"output.weight",2,3));
+static_assert(!admission::includes(admission::Profile::exact_only,"output.weight",1,1));
 int main(){
     const std::vector<std::uint64_t> blocks{100,200,300,400,500};
     auto all=fit(blocks,100,10,2000,100,50,UINT64_MAX,5);

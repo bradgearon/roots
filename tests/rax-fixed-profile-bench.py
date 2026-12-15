@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Compare fixed-resident stock and auto RAX through the identical API.
+
+No CMake or model conversion. The native host must already be built.
+Two phases are sequential to avoid double VRAM residency.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "native/memory-fabric"))
+from rax_host_build import resolve_rax_host
+from rax_http_backend import RaxDecoder
+
+
+def summarize(samples):
+    tps = [row["telemetry"]["tokens_per_second"] for row in samples]
+    return dict(samples=len(tps), median_tps=statistics.median(tps),
+                min_tps=min(tps), max_tps=max(tps),
+                median_prefill_ms=statistics.median(row["telemetry"]["prefill_ms"] for row in samples),
+                median_decode_ms=statistics.median(row["telemetry"]["decode_ms"] for row in samples))
+
+
+def phase(args, mode):
+    # Pass the environment to the native child only; do not change user policy.
+    env = dict(os.environ, ROOTS_RAX_FIXED_PROFILE=mode)
+    env.pop("ROOTS_RAX_COGNITION_TRACE", None)
+    env["ROOTS_RAX_OPERATION_MEMO_MIB"] = "0"
+    env["ROOTS_RAX_PROMPT_MEMO_MIB"] = "0"
+    start = time.monotonic()
+    decoder = RaxDecoder(args, env=env)
+    try:
+        status = decoder.status_data.copy()
+        startup_ms = (time.monotonic() - start) * 1000
+        if status.get("model_route") not in ("dense", "routed_resident"):
+            raise RuntimeError("benchmark supports fixed-resident models only")
+        if mode == "stock" and status.get("rax_admitted") != "no":
+            raise RuntimeError("stock control was not honored; rebuild the native host explicitly")
+        if "rax_profile" not in status:
+            raise RuntimeError("native profile telemetry missing; rebuild the native host explicitly")
+        body = dict(prompt=args.prompt, prompt_mode=args.prompt_mode,
+                    n_predict=args.tokens, temperature=0)
+        for _ in range(args.warmup):
+            decoder.complete(body)
+        samples = [decoder.complete(body) for _ in range(args.repeat)]
+        print("rax_fixed_phase=" + json.dumps(dict(mode=mode,
+              startup_ms=startup_ms, status=status, **summarize(samples))), flush=True)
+        return status, samples
+    finally:
+        decoder.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", type=Path, required=True)
+    p.add_argument("--host", type=Path)
+    p.add_argument("--selection", default="gpu@auto+elastic+workers")
+    p.add_argument("--gpu-layers", type=int, default=30)
+    p.add_argument("--context", type=int, default=2048)
+    p.add_argument("--threads", type=int, default=20)
+    p.add_argument("--threads-batch", type=int, default=24)
+    p.add_argument("--tokens", type=int, default=512)
+    p.add_argument("--repeat", type=int, default=3)
+    p.add_argument("--warmup", type=int, default=1)
+    p.add_argument("--prompt", default="Explain the nature of love in detail.")
+    p.add_argument("--prompt-mode", choices=("raw", "chat", "formatted"), default="chat")
+    p.add_argument("--order", choices=("stock-first", "rax-first"), default="stock-first")
+    a = p.parse_args()
+    if not (1 <= a.repeat <= 100 and 0 <= a.warmup <= 20 and 1 <= a.tokens <= 1024
+            and 128 <= a.context <= 131072 and a.tokens < a.context
+            and 1 <= a.gpu_layers <= 256 and 1 <= a.threads <= 128 and 1 <= a.threads_batch <= 128):
+        p.error("invalid benchmark bounds")
+    a.gguf = a.model.resolve(strict=True)
+    a.exe = resolve_rax_host(a.host)
+    modes = ("stock", "auto") if a.order == "stock-first" else ("auto", "stock")
+    results = {mode: phase(a, mode) for mode in modes}
+    stock_status, stock = results["stock"]
+    auto_status, auto = results["auto"]
+    # Compare exact token IDs and end-of-generation status, not rendered text.
+    expected = (stock[0]["tokens"], stock[0]["stop"])
+    stock_repeat = all((row["tokens"], row["stop"]) == expected for row in stock)
+    parity = stock_repeat and all((row["tokens"], row["stop"]) == expected for row in auto)
+    a_tps, s_tps = summarize(auto)["median_tps"], summarize(stock)["median_tps"]
+    admitted = auto_status.get("rax_admitted") == "yes"
+    print("rax_fixed_comparison=" + json.dumps(dict(
+        model=str(a.gguf), rax_admitted=admitted, profile=auto_status["rax_profile"],
+        stock_repeat_parity=stock_repeat, token_parity=parity,
+        stock_median_tps=s_tps, auto_median_tps=a_tps,
+        speedup=(a_tps / s_tps if admitted and parity and s_tps > 0 else None),
+        stock_gpu_layers=stock_status["gpu_layers"], auto_gpu_layers=auto_status["gpu_layers"],
+        same_gpu_placement=stock_status["gpu_layers"] == auto_status["gpu_layers"])), flush=True)
+    return 0 if admitted and parity else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
