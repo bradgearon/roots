@@ -391,6 +391,35 @@ static void qualify_projection_groups(){
         require(std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0,"warp row bit parity");
     }
     std::cout<<"rct_warp_rows_validated=yes sparse_and_dense=yes bitwise_parity=yes\n";
+    // Exercise high selector bits, sparse and dense residuals, and both
+    // independent GPU launch shapes against the CPU mathematical oracle.
+    for(unsigned bits:{6u,8u})for(unsigned quota:{8u,64u}){
+        auto packed=fixture(bits,quota);
+        std::fill(packed.codes.begin(),packed.codes.end(),U8(0));
+        for(std::size_t b=0;b<packed.blocks();++b)for(unsigned i=0;i<64;++i)
+            putbits(packed.codes.data()+b*packed.s.base_bytes(),i,bits,unsigned((b*13+i*29)%(1u<<bits)));
+        ra::MatrixProgram program{128,512,1,{{0,0,object(packed)}}};
+        ra::ResidentMatrix baseline(program,64ull*1024*1024);
+        Env alternate("ROOTS_RCT_WARP_ROWS","1");
+        ra::ResidentMatrix fast(program,64ull*1024*1024);
+        for(unsigned tokens:{1u,7u}){
+            baseline.matmul(buf.x,buf.y[0],tokens,buf.stream);
+            fast.matmul(buf.x,buf.y[1],tokens,buf.stream);
+            ok(cudaStreamSynchronize(buf.stream));
+            std::vector<float> expected(128*tokens),actual(128*tokens);
+            ok(cudaMemcpy(expected.data(),buf.y[0],expected.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            ok(cudaMemcpy(actual.data(),buf.y[1],actual.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            require(std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0,"wide dictionary GPU parity");
+            for(unsigned j=0;j<tokens;++j){
+                const std::vector<float> input(x.begin()+j*512,x.begin()+(j+1)*512);
+                const auto reference=ra::matrix_project(program,input);
+                double err=0,norm=0;
+                for(unsigned r=0;r<128;++r){const double d=reference[r]-actual[j*128+r];err+=d*d;norm+=reference[r]*reference[r];}
+                require(std::sqrt(err/std::max(norm,1e-30))<2e-4,"wide dictionary CPU/GPU parity");
+            }
+        }
+    }
+    std::cout<<"rct_wide_dictionary_validated=yes widths=6,8 sparse_and_dense=yes decode_prefill=yes\n";
     auto alias=buf.y;alias[1]=alias[0];
     require(!trio.matmul(buf.x,alias.data(),1,buf.stream),"group overlapping output rejected");
     require(trio.launch_pairs_saved()>0&&pair.launch_pairs_saved()>0,"group launch savings");

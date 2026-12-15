@@ -1131,7 +1131,13 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["selected_archive_bytes"]=sum(rec[1] for rec in records)
     quality["logical_savings_pct"]=100*(quality["selected_original_bytes"]-quality["selected_archive_bytes"])/size
     require(quality["logical_savings_pct"]>=a.min_savings_pct,f"Candidate saves only {quality['logical_savings_pct']:.2f}% of source bytes; minimum is {a.min_savings_pct:.2f}%. Existing model unchanged.")
-    quality["representation_plan"]=[dict(tensor=row[-1],representation="rwm_dictionary",original_bytes=row[5],archive_bytes=rec[1]) for row,rec in zip(selected,records)]
+    quality["representation_plan"]=[]
+    for row,rec in zip(selected,records):
+        receipt=fields((entry/f"encode-{row[0]}.log").read_text(encoding="utf-8",errors="replace"),"rct_whole_matrix_encoded=yes")[0]
+        widths={str(bits):int(receipt[f"bits{bits}_tiles"]) for bits in (5,6,8) if f"bits{bits}_tiles" in receipt}
+        if widths:require(sum(widths.values())==int(receipt["tiles"]),"matrix dictionary-width inventory")
+        quality["representation_plan"].append(dict(tensor=row[-1],representation="rwm_dictionary",
+            original_bytes=row[5],archive_bytes=rec[1],dictionary_width_tiles=widths or None))
     quality["remaining_representation"]="original_quantized_weights (RAX eligible where supported)"
     quality["dictionary_bits_limit"]=a.dictionary_bits
     quality["encoder"]=a.encoder

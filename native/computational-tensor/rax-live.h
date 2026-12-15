@@ -53,8 +53,16 @@ template<class Owner> class BasicRaxLive {
     bool auditing_=true;
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
     std::uint64_t jit_revision_=0;
-    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node,backend_claim_pair};
-    bool backend_reuse_=false,backend_pairs_=false,backend_glu_=false;
+    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node,backend_claim_pair,backend_after_pair_shadow};
+    bool backend_reuse_=false,backend_pairs_=false,backend_glu_=false,backend_glu_audit_=false;
+    // Local JIT arithmetic qualification is necessary but insufficient.
+    // Bind stock-fusion parity to the actual ordered weight pair, not
+    // merely to its shape. No device addresses persist to disk.
+    struct GluAudit {const void* up=nullptr;unsigned activation=0,samples=0;bool rejected=false;};
+    std::map<const void*,GluAudit> glu_audits_;
+    GluAudit* pending_glu_=nullptr;
+    const ggml_tensor* pending_glu_node_=nullptr;
+    static constexpr unsigned glu_stock_samples_=3;
     struct PreparedInput {
         const ggml_tensor* tensor=nullptr;
         const void* data=nullptr;
@@ -186,7 +194,7 @@ template<class Owner> class BasicRaxLive {
         auto& s=*static_cast<BasicRaxLive*>(u);
         const auto revision=roots::rax2::runtime::native_cache_revision();
         const bool changed=revision!=s.jit_revision_;s.jit_revision_=revision;
-        return s.backend_active_&&(s.backend_shadow_||roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
+        return s.backend_active_&&(s.backend_shadow_||s.backend_glu_audit_||roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
     }
     static void backend_begin_node(void* u,ggml_tensor* t,bool ordered,bool adjacent)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -225,22 +233,81 @@ template<class Owner> class BasicRaxLive {
                glu->buffer&&ggml_backend_buffer_get_type(glu->buffer)==buft&&ggml_nbytes(glu)==std::size_t(p.rows)*4){
                 const auto op=ggml_get_glu_op(glu);
                 const unsigned activation=op==GGML_GLU_OP_SWIGLU?1u:op==GGML_GLU_OP_GEGLU?2u:0u;
-                if(activation&&roots::rax2::runtime::try_submit_glu_pair(p,glu->src[0]->src[0]->data,glu->src[1]->src[0]->data,
-                        static_cast<const float*>(x->data),static_cast<float*>(glu->data),s.work_,work_bytes_,activation,stream)){
-                    for(auto* t:{a,b}){auto& rec=s.records_.at(t->src[0]->data);++rec.backend_seen;++rec.backend_submitted;}
-                    s.launched_+=2;++s.backend_glu_groups_;s.backend_stream_=stream;
-                    s.previous_prepared_={};s.current_prepared_={};s.prepared_node_=nullptr;
-                    return 2;
+                if(activation&&ggml_nbytes(glu)<=shadow_bytes_){
+                    const auto* gw=glu->src[0]->src[0]->data;
+                    const auto* uw=glu->src[1]->src[0]->data;
+                    auto found=s.glu_audits_.find(gw);
+                    if(s.backend_glu_audit_){
+                        if(found==s.glu_audits_.end())
+                            found=s.glu_audits_.emplace(gw,GluAudit{uw,activation,0,false}).first;
+                        auto& audit=found->second;
+                        if(audit.up!=uw||audit.activation!=activation||audit.rejected||audit.samples>=glu_stock_samples_)return 0;
+                        cudaStreamCaptureStatus capture{};
+                        if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return 0;
+                        require(!s.pending_glu_,"pending stock GLU comparison");
+                        if(roots::rax2::runtime::try_submit_glu_pair(p,gw,uw,static_cast<const float*>(x->data),
+                                s.shadow_,s.work_,work_bytes_,activation,stream)){
+                            s.pending_glu_=&audit;s.pending_glu_node_=glu;s.backend_stream_=stream;
+                            return 3;
+                        }
+                        return 0; // original stock fusion during audit
+                    }
+                    if(found!=s.glu_audits_.end()&&found->second.up==uw&&found->second.activation==activation&&
+                       !found->second.rejected&&found->second.samples==glu_stock_samples_&&
+                       roots::rax2::runtime::try_submit_glu_pair(p,gw,uw,static_cast<const float*>(x->data),
+                            static_cast<float*>(glu->data),s.work_,work_bytes_,activation,stream)){
+                        for(auto* t:{a,b}){auto& rec=s.records_.at(t->src[0]->data);++rec.backend_seen;++rec.backend_submitted;}
+                        s.launched_+=2;++s.backend_glu_groups_;s.backend_stream_=stream;
+                        s.previous_prepared_={};s.current_prepared_={};s.prepared_node_=nullptr;
+                        return 2;
+                    }
                 }
             }
+            if(s.backend_glu_audit_)return 0;
             ++s.backend_pair_claims_;return 1;
         }catch(...){return false;}
+    }
+    static void backend_after_pair_shadow(void* u,ggml_tensor* glu,int skipped,cudaStream_t stream)noexcept{
+        auto& s=*static_cast<BasicRaxLive*>(u);
+        try{
+            require(s.pending_glu_&&s.pending_glu_node_==glu&&stream==s.backend_stream_,"GLU stock shadow binding");
+            auto& audit=*s.pending_glu_;
+            s.pending_glu_=nullptr;s.pending_glu_node_=nullptr;
+            if(skipped!=2){
+                audit.rejected=true;
+                std::cerr<<"rax_glu_stock_audit=no reason=stock_group_not_fused tensor="<<glu->name<<std::endl;
+                return;
+            }
+            const auto n=ggml_nbytes(glu)/sizeof(float);
+            std::vector<float> stock(n),native(n);
+            cuda_ok(cudaMemcpyAsync(stock.data(),glu->data,n*sizeof(float),cudaMemcpyDeviceToHost,stream));
+            cuda_ok(cudaMemcpyAsync(native.data(),s.shadow_,n*sizeof(float),cudaMemcpyDeviceToHost,stream));
+            cuda_ok(cudaStreamSynchronize(stream));
+            std::size_t different=0,first=n;double err=0,norm=0;bool finite=true;
+            for(std::size_t i=0;i<n;++i){
+                if(std::memcmp(&stock[i],&native[i],sizeof(float))){++different;first=std::min(first,i);}
+                finite=finite&&std::isfinite(stock[i])&&std::isfinite(native[i]);
+                const double d=double(stock[i])-native[i];err+=d*d;norm+=double(stock[i])*stock[i];
+            }
+            const bool exact=finite&&!different;
+            if(exact)++audit.samples;else audit.rejected=true;
+            std::cerr<<"rax_glu_stock_audit=yes tensor="<<glu->name
+                <<" activation="<<audit.activation<<" sample="<<audit.samples
+                <<" exact="<<(exact?"yes":"no")<<" differing_values="<<different
+                <<" relative_l2="<<std::sqrt(err/std::max(norm,1e-30));
+            if(first<n){
+                std::uint32_t sb=0,nb=0;
+                std::memcpy(&sb,&stock[first],4);std::memcpy(&nb,&native[first],4);
+                std::cerr<<" first_row="<<first<<" stock_bits="<<sb<<" native_bits="<<nb;
+            }
+            std::cerr<<std::endl;
+        }catch(...){s.pending_glu_=nullptr;s.pending_glu_node_=nullptr;s.owner_.failure=std::current_exception();}
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
         try{
             Plan p{};
-            if(!s.backend_active_||s.auditing_)return 0;
+            if(!s.backend_active_||s.auditing_||s.backend_glu_audit_)return 0;
             if(t&&t->op==GGML_OP_MUL_MAT_ID){
                 roots::rax2::runtime::RoutedPlan routed{};
                 if(!s.routed_enabled_||s.backend_shadow_||roots::rax2::cognition::active||!stream||
@@ -670,6 +737,32 @@ public:
     void detach_memo(){memo_={};memo_stream_=nullptr;}
     // Caller has retired and destroyed the previous context/graphs.
     void reset_backend_stream(){backend_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
+    bool backend_glu_enabled()const{return backend_glu_;}
+    void set_backend_glu_audit(bool enabled){
+        require(mode_==4&&backend_active_&&!backend_stream_&&!pending_glu_,"GLU oracle requires fresh context");
+        backend_glu_audit_=enabled;
+    }
+    void disable_backend_glu(){
+        require(!backend_stream_&&!pending_glu_,"GLU fallback requires fresh context");
+        backend_glu_=false;backend_glu_audit_=false;
+    }
+    std::size_t backend_glu_qualified()const{
+        std::size_t n=0;
+        for(const auto& kv:glu_audits_)n+=!kv.second.rejected&&kv.second.samples==glu_stock_samples_;
+        return n;
+    }
+    std::size_t backend_glu_rejected()const{
+        std::size_t n=0;for(const auto& kv:glu_audits_)n+=kv.second.rejected;return n;
+    }
+    // Retired graph/profile only. Audit evidence remains immutable.
+    void reset_backend_coverage(){
+        require(!backend_stream_&&!pending_&&!pending_glu_,"coverage reset requires fresh context");
+        for(auto& kv:records_)kv.second.backend_seen=kv.second.backend_submitted=0;
+        for(auto& kv:routed_records_)kv.second.audit.backend_seen=kv.second.audit.backend_submitted=0;
+        launched_=routed_submissions_=backend_prepared_reuses_=backend_pair_claims_=backend_glu_groups_=0;
+        backend_geometry_rejected_=backend_unqualified_=backend_filtered_=backend_stream_rejected_=0;
+        geometry_reasons_.fill(0);ffn_geometry_reasons_.fill(0);
+    }
     std::uint64_t backend_prepared_reuses()const{return backend_prepared_reuses_;}
     std::uint64_t backend_pair_claims()const{return backend_pair_claims_;}
     std::uint64_t backend_glu_groups()const{return backend_glu_groups_;}

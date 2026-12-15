@@ -188,6 +188,7 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
     ra::MatrixProgram p{s.rows,s.cols,s.ops,{}};
     unsigned feedback_tiles=0;double proxy=0;std::uint64_t weights=0;
     std::array<unsigned,65> rates{};
+    std::array<unsigned,9> widths{};
     double target=0;
     if(const char* env=std::getenv("ROOTS_RCT_ADAPTIVE_ERROR")){
         std::size_t used=0;target=std::stod(env,&used);
@@ -237,7 +238,7 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
                 proxy+=before*double(w.size());
             }
         }
-        ++rates[q.s.corrections];
+        ++rates[q.s.corrections];++widths.at(q.s.bits);
         auto o=ra::bind(q.s,q.dict,q.residual,q.scales,q.codes,q.extra);
         // Per-tile parity on one real (or deterministic lookup-only) input.
         std::vector<float> x(cols,.125f);if(!samples.empty())x=samples.front();
@@ -252,7 +253,8 @@ static void encode(const char* model,const Spec& s,const fs::path& acts,const fs
         <<" bpw="<<8.0*bytes/weights<<" tiles="<<p.tiles.size()<<" feedback_tiles="<<feedback_tiles
         <<" calibration_proxy="<<proxy/weights<<" ops="<<s.ops
         <<" adaptive_error_target="<<target<<" quota2_tiles="<<rates[2]<<" quota8_tiles="<<rates[8]
-        <<" quota16_tiles="<<rates[16]<<" quota64_tiles="<<rates[64]<<std::endl;
+        <<" quota16_tiles="<<rates[16]<<" quota64_tiles="<<rates[64]
+        <<" bits5_tiles="<<widths[5]<<" bits6_tiles="<<widths[6]<<" bits8_tiles="<<widths[8]<<std::endl;
 }
 static void import_first(const std::vector<Spec>& list,const fs::path& archive,const fs::path& out){
     auto p=ra::load_ffn(archive);
