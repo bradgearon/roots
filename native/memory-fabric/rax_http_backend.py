@@ -370,7 +370,7 @@ class RctDecoder(RaxDecoder):
         request=argparse.Namespace(plan=args.plan,host=args.exe,selection=args.selection,
             map=args.map,rax=args.rax,verify_source=False,full_audit=False,gpu_layers=None,
             context=args.context,tokens=128,threads=args.threads,threads_batch=args.threads_batch,
-            interactive=False,benchmark=None,prompt_mode="chat",prompt=None)
+            interactive=False,benchmark=None,prompt_mode="raw",prompt=None)
         cmd,env=planner.rct_launch(request,serve=True)
         super().__init__(args,command=cmd,env=env)
 

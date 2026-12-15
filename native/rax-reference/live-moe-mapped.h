@@ -354,26 +354,56 @@ public:
         ck(cudaMemcpyAsync(packet+slots,t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
         auto* trace=roots::rax2::cognition::active;
         if(trace)(void)rt::native_cache_take_executable();
+        // The router and other graph consumers keep the original tensor.
+        // Only this RAX projection receives a private replacement input.
+        struct InputSwapBuffer{
+            float* data=nullptr;
+            ~InputSwapBuffer(){if(data)cudaFree(data);}
+        } replacement;
+        const float* projection_input=static_cast<const float*>(t->src[1]->data);
+        const bool boundary=trace&&trace->prompt_tokens&&trace->position==trace->prompt_tokens-1;
+        const bool swap=boundary&&trace->intervention.input_swap&&trace->intervention_target(spec.name);
+        const bool scan=boundary&&trace->intervention.scan;
+        if(scan||swap){
+            need(p.input_vectors==1&&p.input_bytes==std::size_t(p.matrix.cols)*sizeof(float),
+                 "cognition scan input extent");
+            std::vector<float> original(p.matrix.cols);
+            ck(cudaMemcpyAsync(original.data(),projection_input,p.input_bytes,cudaMemcpyDeviceToHost,stream));
+            ck(cudaStreamSynchronize(stream));
+            for(float v:original)need(std::isfinite(v),"cognition scan nonfinite");
+            ++trace->intervention_visits;
+            if(scan){
+                trace->layer_inputs.push_back({spec.name,std::move(original)});
+            }else{
+                need(!operation_records_&&trace->intervention.replacement.size()==p.matrix.cols,
+                     "input swap requires exact extent and no operation memo");
+                trace->full_input=std::move(original);
+                ck(cudaMalloc(reinterpret_cast<void**>(&replacement.data),p.input_bytes));
+                ck(cudaMemcpyAsync(replacement.data,trace->intervention.replacement.data(),p.input_bytes,cudaMemcpyHostToDevice,stream));
+                projection_input=replacement.data;
+                ++trace->input_applied;
+            }
+        }
         if(operation_records_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
-                static_cast<const float*>(t->src[1]->data),p.input_bytes,
+                projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
                 packet,p.status_bytes,scratch_,moe_workspace_cap,memo,packet+2*slots+1,
                 materialized_table_,compact_entries_?experts*sizeof(rt::ExpertRegion):0,
                 materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream));
         }else if(compact_entries_){
             ck(rt::submit_routed_indirect_compact(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
-                static_cast<const float*>(t->src[1]->data),p.input_bytes,
+                projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
                 packet,p.status_bytes,scratch_,moe_workspace_cap,materialized_table_,experts*sizeof(rt::ExpertRegion),
                 materialized_weights_,slots*one_,packet+2*slots,stream));
         }else{
         ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
-            static_cast<const float*>(t->src[1]->data),p.input_bytes,
+            projection_input,p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
             packet,p.status_bytes,scratch_,moe_workspace_cap,stream));
         }
@@ -388,7 +418,7 @@ public:
                 // Explicit diagnostic mode only. Capture before any later
                 // graph node can reuse these activation buffers. Sample the
                 // leading coordinates of every expert output, in route order.
-                const auto a=cudaMemcpyAsync(x.data(),t->src[1]->data,sizeof(x),cudaMemcpyDeviceToHost,stream);
+                const auto a=cudaMemcpyAsync(x.data(),projection_input,sizeof(x),cudaMemcpyDeviceToHost,stream);
                 const auto b2=cudaMemcpy2DAsync(outputs.data(),sizeof(y),t->data,
                     std::size_t(p.matrix.rows)*sizeof(float),sizeof(y),slots,cudaMemcpyDeviceToHost,stream);
                 const auto retired=cudaStreamSynchronize(stream);
@@ -413,7 +443,7 @@ public:
         // After the genuine projection and observational sampling, but
         // before the consumer can see the result. Only the local trace
         // plan enables this diagnostic. Original route IDs are unchanged.
-        if(trace&&trace->intervention_target(spec.name)){
+        if(trace&&!trace->intervention.input_swap&&trace->intervention_target(spec.name)){
             ++trace->intervention_visits;
             std::array<std::int32_t,slots> ids{};
             ck(cudaMemcpyAsync(ids.data(),t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToHost,stream));
@@ -445,6 +475,7 @@ public:
                 }
             }
         }
+        if(swap)ck(cudaStreamSynchronize(stream)); // private input lifetime
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
         // Deliberately no host synchronization, table update or

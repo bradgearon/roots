@@ -1636,7 +1636,9 @@ def run_resident(a):
         1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
     print("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api",flush=True)
     start=time.monotonic()
-    decoder=RaxDecoder(a)
+    env=dict(os.environ)
+    if a.prompt_mode!="chat":env["ROOTS_RAX_SKIP_CHAT_PROBE"]="1"
+    decoder=RaxDecoder(a,env=env)
     try:
         print("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=(time.monotonic()-start)*1000)),flush=True)
         def complete(prompt):
@@ -1717,7 +1719,7 @@ def rct_launch(a,serve=False):
     if serve:cmd+=["--serve-native"]
     elif a.interactive:cmd+=["--interactive"]
     else:cmd+=["--prompt",a.prompt or c["prompt"]]
-    if a.prompt_mode!="chat":cmd+=["--raw"]
+    cmd+=[{"raw":"--raw","chat":"--chat","formatted":"--formatted"}[a.prompt_mode]]
     if a.benchmark:cmd+=["--speed-test","--speed-repeat",a.benchmark]
     if "--map" in flags:
         print("roots_execution_storage=rootsmap map="+str(flags[flags.index("--map")+1]),file=sys.stderr,flush=True)
@@ -1737,7 +1739,7 @@ def replay(a):
         cmd,env=rct_launch(a)
     else:
         require(a.selection is None and a.host is None and a.gpu_layers is None and a.context is None and
-            a.threads is None and a.threads_batch is None and a.prompt_mode=="chat" and
+            a.threads is None and a.threads_batch is None and a.prompt_mode=="raw" and
             a.rax in ("plan","off") and not a.benchmark and not a.interactive and not a.map,
             "these options require an RCT plan")
         validate(p,a.verify_source)
@@ -1820,7 +1822,7 @@ def self_test():
             candidates=[dict(label="mapped",qualification="quick")])),encoding="utf-8")
         req=argparse.Namespace(plan=plan,host=None,selection="gpu@auto+elastic+workers",
             map=mp,rax="all",verify_source=False,full_audit=False,gpu_layers=None,context=None,tokens=16,
-            threads=20,threads_batch=24,interactive=False,benchmark=None,prompt_mode="chat",prompt=None)
+            threads=20,threads_batch=24,interactive=False,benchmark=None,prompt_mode="raw",prompt=None)
         with patch(__name__+".validate"):
             cli,_=rct_launch(req);service,_=rct_launch(req,serve=True)
         for cmd in (cli,service):
@@ -1830,6 +1832,13 @@ def self_test():
             assert cmd[cmd.index("--rax-live")+1]=="4"
             assert "--gguf" not in cmd
         assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
+        assert "--raw" in cli and "--chat" not in cli
+        with patch(__name__+".validate"):
+            for mode,flag in (("chat","--chat"),("formatted","--formatted")):
+                req.prompt_mode=mode
+                explicit,_=rct_launch(req)
+                assert flag in explicit and "--raw" not in explicit
+        req.prompt_mode="raw"
         req.map=None
         with patch(__name__+".validate"):
             mapped_cli,_=rct_launch(req)
@@ -2063,7 +2072,7 @@ def main(argv=None):
     r.add_argument("--host",type=Path,help="Explicit local native engine override for RCT tests, or resident RAX host executable")
     r.add_argument("--gpu-layers",type=int);r.add_argument("--context",type=int)
     r.add_argument("--threads",type=int);r.add_argument("--threads-batch",type=int)
-    r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="chat")
+    r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="raw",help="Raw text by default; explicitly request chat formatting or already formatted input")
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")

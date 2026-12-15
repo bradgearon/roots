@@ -148,6 +148,9 @@ class ResidentModel {
         return std::string(bytes.data(),std::size_t(n));
     }
     void probe_chat_template(){
+        // Raw CLI execution needs neither a Jinja render nor a synthetic chat
+        // prompt at startup. The HTTP chat service retains its capability probe.
+        if(const auto* skip=std::getenv("ROOTS_RAX_SKIP_CHAT_PROBE");skip&&std::string_view(skip)=="1")return;
         // Run once, before the API exposes status. Do not repeatedly
         // parse a Jinja program on every idle status poll. This sample
         // is not request content, so bounded error details are useful.
@@ -753,10 +756,14 @@ public:
                 // persisted operation state. Ordinary requests unchanged.
                 if(catalog_.operation_memo_slots||persistent_)
                     throw RequestError("disable operation memo and persistent cache for cognition intervention");
-                const auto found=std::find_if(epoch.specs.begin(),epoch.specs.end(),[&](const auto& spec){
-                    return spec.name==trace.intervention.binding&&trace.intervention.expert<spec.experts;
-                });
-                if(found==epoch.specs.end())throw RequestError("intervention target not in mapped catalog");
+                if(!trace.intervention.scan){
+                    const auto found=std::find_if(epoch.specs.begin(),epoch.specs.end(),[&](const auto& spec){
+                        return spec.name==trace.intervention.binding&&
+                            (trace.intervention.input_swap?trace.intervention.replacement.size()==spec.cols:
+                                trace.intervention.expert<spec.experts);
+                    });
+                    if(found==epoch.specs.end())throw RequestError("intervention target or input extent not in mapped catalog");
+                }
             }
             const auto before=executor.selected_slots();
             auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n);}();

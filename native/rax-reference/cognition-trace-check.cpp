@@ -49,6 +49,20 @@ int main(int argc,char** argv)try{
     research.intervention_zeroed=1;research.full_input={1,2};research.full_output={3,4};
     research.first_logits.push_back({1,2.5f,"A"});
     research.write("research_fixture",0,true);
-    std::cout<<"rax_cognition_trace_contract=yes steps=7 routed=yes intervention=yes\n";
+    std::istringstream scan_plan("scan");
+    auto scan=Intervention::parse(scan_plan);need(scan.enabled()&&scan.scan&&!scan.input_swap);
+    std::istringstream input_plan("input blk.19.ffn_gate_up_exps.weight 3 1 -2 0.25");
+    auto patch=Intervention::parse(input_plan);
+    need(patch.enabled()&&patch.input_swap&&patch.replacement.size()==3&&patch.replacement[1]==-2);
+    for(const auto* bad:{"scan extra","input b 2 1","input b 2 1 2 3","input b 0","input b 2 1 nan"}){
+        bool invalid=false;
+        try{std::istringstream line(bad);(void)Intervention::parse(line);}
+        catch(const std::exception&){invalid=true;}
+        need(invalid);
+    }
+    Trace layers(1);layers.intervention=scan;layers.step(0);
+    layers.layer_inputs.push_back({"layer",{1,2,3}});
+    layers.write("scan_fixture",0,true);
+    std::cout<<"rax_cognition_trace_contract=yes steps=7 routed=yes intervention=yes scan=yes input_swap=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
