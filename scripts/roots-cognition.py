@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from roots_cognition_curriculum import collect, operand_key
+import roots_cognition_groups as groups
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 P = pathlib.Path
@@ -443,6 +444,7 @@ def run(a):
     path=root/"compiler-report.json";write_json(path,report)
     decoder=None
     pending=[]
+    group_graphs={}
     try:
         catalog=runpy.run_path(str(PACKAGE))["CATALOG"]
         stat=model.stat()
@@ -489,9 +491,15 @@ def run(a):
             if min(len(train),len(test))<a.min_teacher_pairs*2:
                 info["status"]="insufficient_balanced_teacher_pairs";write_json(path,report);continue
             ranked=rank(train,train_s,budget)
-            info["ranked_bindings"]=ranked;info["selected_bindings"]=[x["binding"] for x in ranked[:a.max_candidates]]
+            discovery_graph=groups.relations(train_s)
+            validation_graph=groups.relations(test_s)
+            graph=groups.joint_relations(discovery_graph,validation_graph)
+            group_graphs[skill]=graph
+            info["observed_graph"]=dict(discovery=discovery_graph,validation=validation_graph,stable=graph)
+            selected=groups.expand_candidates(ranked,ranked[:a.max_candidates],discovery_graph,a.max_group_companions)
+            info["ranked_bindings"]=ranked;info["selected_bindings"]=[x["binding"] for x in selected]
             info["status"]="testing";write_json(path,report)
-            for i,item in enumerate(ranked[:a.max_candidates]):
+            for i,item in enumerate(selected):
                 item=dict(item)
                 folder=root/"fragments"/skill/f"{i:03d}";folder.mkdir(parents=True)
                 item.update(skill=skill,directory=str(folder.relative_to(root)))
@@ -524,8 +532,16 @@ def run(a):
             write_json(fixture_path.parent/"candidate.json",item);write_json(path,report)
         report["qualified_projections"]=sum(f.get("full_projection_replay_qualified",False) for f in report["fragments"])
         report["qualified_native_fragments"]=sum(f.get("native_artifacts_qualified",False) for f in report["fragments"])
+        report["stage"]="compose_groups";report["groups"]=[];write_json(path,report)
+        for skill,graph in group_graphs.items():
+            items=[f for f in report["fragments"] if f["skill"]==skill]
+            report["groups"].extend(groups.qualify(root,skill,items,graph,replay,env,
+                a.max_group_weight_mib*1024**2,a.max_groups))
+            write_json(path,report)
+        report["qualified_groups"]=sum(g.get("native_group_qualified",False) for g in report["groups"])
         write_json(root/"catalog.json",dict(schema="roots.rax.fragment-catalog.v1",
             fragments=[f for f in report["fragments"] if f.get("native_artifacts_qualified")],
+            groups=[g for g in report["groups"] if g.get("native_group_qualified")],
             admitted_cognitive_programs=0))
         report["stage"]="complete" if report["qualified_projections"] else "no_qualified_projection"
         return 0 if report["qualified_projections"] else 2
@@ -558,12 +574,16 @@ def self_test():
     assert frozen_probe(cs[:8],scans[:8],cs[8:],scans[8:],"learned","op")["accuracy"]==1
     from roots_cognition_curriculum import self_test as curriculum_test
     curriculum_test()
+    groups.self_test()
     runpy.run_path(str(PACKAGE))["self_test"]()
     print("roots_cognition_self_test=yes")
     return 0
 
 
 def main(argv=None):
+    args=sys.argv[1:] if argv is None else argv
+    if args[:1]==["invoke-group"]:
+        return groups.invoke(args[1:])
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))
@@ -571,6 +591,9 @@ def main(argv=None):
     p.add_argument("--max-extra-pairs",type=int,default=8,help="additional attempts per orientation per split")
     p.add_argument("--min-teacher-pairs",type=int,default=2,help="minimum balanced complete pairs per split")
     p.add_argument("--max-candidates",type=int,default=2);p.add_argument("--max-weight-mib",type=int,default=256)
+    p.add_argument("--max-group-companions",type=int,default=2)
+    p.add_argument("--max-group-weight-mib",type=int,default=448)
+    p.add_argument("--max-groups",type=int,default=4,help="group attempts per skill")
     p.add_argument("--seed",type=int,default=20261215)
     p.add_argument("--host-build",type=P,default=ROOT/"build/rax-live");p.add_argument("--host-exe",type=P)
     p.add_argument("--replay-build",type=P,default=ROOT/"build/rax-cognition-replay")
@@ -586,6 +609,7 @@ def main(argv=None):
     if (not a.model or not a.out or not a.skills or set(a.skills)-set(SKILLS) or len(a.skills)!=len(set(a.skills))
         or not 4<=a.pairs<=32 or a.pairs%2 or not 0<=a.max_extra_pairs<=32
         or not 2<=a.min_teacher_pairs<=a.pairs or a.min_teacher_pairs%2 or not 1<=a.max_candidates<=16
+        or not 0<=a.max_group_companions<=8 or not 0<=a.max_groups<=16 or not 1<=a.max_group_weight_mib<=480
         or not 1<=a.max_weight_mib<=512 or not 1<=a.gpu_layers<=256 or not 128<=a.context<=8192
         or not 1<=a.tokens<=64 or not 1<=a.threads<=128 or not 1<=a.threads_batch<=128):
         p.error("invalid model or discovery bounds")
