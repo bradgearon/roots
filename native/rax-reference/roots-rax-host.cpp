@@ -45,6 +45,8 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(!c.execution_route.empty())std::cout<<" execution_route="<<c.execution_route<<" rax_profile="<<c.rax_profile
+        <<" rax_host_submissions="<<c.rax_host_submissions;
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
 }
 }

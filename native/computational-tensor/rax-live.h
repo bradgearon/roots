@@ -4,6 +4,7 @@
 // Audit against the actual stock kernel before replacing any projection.
 #include "../rax-reference/rax-runtime.h"
 #include "../rax-reference/cognition-trace.h"
+#include "../rax-reference/fixed-admission.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
 #include <cstring>
 #include <cmath>
@@ -43,6 +44,7 @@ template<class Owner> class BasicRaxLive {
     roots::rax2::generic_memo::View memo_{};
     cudaStream_t* memo_stream_=nullptr;
     std::string backend_filter_="all";
+    roots::rax2::fixed_admission::Profile admission_profile_=roots::rax2::fixed_admission::Profile::all;
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     // Different legal FP32 reduction orders can differ by a few ULPs.
@@ -83,6 +85,9 @@ template<class Owner> class BasicRaxLive {
         auto dev=ggml_backend_get_device(b);
         return dev&&std::string_view(ggml_backend_dev_name(dev))=="CUDA0"&&geometry_owned(ggml_backend_dev_buffer_type(dev),t,plan,q6);
     }
+    bool profile_accepts(const Record& r)const noexcept{
+        return roots::rax2::fixed_admission::includes(admission_profile_,r.name,r.exact,r.audited);
+    }
     static bool filter_accepts(std::string_view filter,const Record& r){
         if(filter=="all")return true;
         if(filter=="q4")return r.plan.type==GGML_TYPE_Q4_K;
@@ -109,7 +114,7 @@ template<class Owner> class BasicRaxLive {
                 ++s.backend_unqualified_;return 0;
             }
             auto& record=it->second;++record.backend_seen;
-            if(!filter_accepts(s.backend_filter_,record)){++s.backend_filtered_;return 0;}
+            if(!filter_accepts(s.backend_filter_,record)||!s.profile_accepts(record)){++s.backend_filtered_;return 0;}
             if(s.backend_stream_&&s.backend_stream_!=stream){++s.backend_stream_rejected_;return 0;}
             if(s.owner_.match(t)!=SIZE_MAX){++s.backend_unqualified_;return 0;}
             // No allocation, sync, host copies or activation caching inside capture.
@@ -294,6 +299,16 @@ public:
         auditing_=false;
         if(mode_==4)owner_.hook=stock_; // restore original graph windows
     }
+    // Caller must destroy all previous CUDA graphs before changing a profile.
+    void set_admission_profile(roots::rax2::fixed_admission::Profile profile){
+        require(mode_==4&&!auditing_&&!backend_stream_,"RAX admission profile requires fresh context");
+        admission_profile_=profile;
+    }
+    std::size_t admission_count()const{
+        std::size_t count=0;
+        for(const auto& kv:records_)if(qualified(kv.second)&&filter_accepts(backend_filter_,kv.second)&&profile_accepts(kv.second))++count;
+        return count;
+    }
     void activate_backend(){
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
         previous_backend_=roots_rax_backend_set(&backend_hook_);
@@ -306,7 +321,7 @@ public:
         if(mode_!=4||auditing_||!backend_active_||!geometry_owned(buft,t,p,true))return false;
         auto it=records_.find(t->src[0]->data);
         return it!=records_.end()&&it->second.plan==p&&qualified(it->second)&&
-            it->second.name==t->src[0]->name&&filter_accepts(backend_filter_,it->second)&&
+            it->second.name==t->src[0]->name&&filter_accepts(backend_filter_,it->second)&&profile_accepts(it->second)&&
             owner_.match(t)==SIZE_MAX&&
             !overlaps(t->src[1]->data,ggml_nbytes(t->src[1]),t->data,ggml_nbytes(t));
     }
@@ -332,7 +347,7 @@ public:
         std::size_t stride=0;
         if(mode_==4&&!auditing_)for(const auto& kv:records_){
             const auto& r=kv.second;
-            if(qualified(r)&&filter_accepts(backend_filter_,r))
+            if(qualified(r)&&filter_accepts(backend_filter_,r)&&profile_accepts(r))
                 stride=std::max(stride,roots::rax2::generic_memo::extent(r.plan.cols,r.plan.rows));
         }
         return stride;

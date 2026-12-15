@@ -23,6 +23,8 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false,cache_telemetry=false;
+    std::string execution_route,rax_profile;
+    std::uint64_t rax_host_submissions=0;
     std::uint64_t expert_slots=0,expert_gpu_slots=0,expert_upload_bytes=0,expert_evictions=0,expert_pool_bytes=0,expert_populated_bytes=0;
     double backfill_ms=0;
     bool ready_telemetry=false;
@@ -60,6 +62,7 @@ class ResidentModel {
     std::unique_ptr<DenseRax> dense_rax_;
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
+    std::string dense_profile_="stock";
     std::string cognition_model_;
     unsigned dense_gpu_layers_=0;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
@@ -522,6 +525,20 @@ private:
         const auto stock=generate(catalog_,nullptr,input,predictions,[&](std::size_t,Token t,const float* logits){
             ref.inputs.push_back(t);ref.logits.emplace_back(logits,logits+nv_);
         });
+        const char* requested_profile=std::getenv("ROOTS_RAX_FIXED_PROFILE");
+        const std::string_view requested_mode=requested_profile?requested_profile:"auto";
+        need(requested_mode=="auto"||requested_mode=="stock","ROOTS_RAX_FIXED_PROFILE must be auto or stock");
+        if(requested_mode=="stock"){
+            const auto control=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
+                need(p<ref.inputs.size()&&t==ref.inputs[p],"stock control position");
+                for(unsigned j=0;j<nv_;++j)
+                    qualification_values_+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
+            });
+            need(control.tokens==stock.tokens&&control.stopped==stock.stopped&&qualification_values_>0,"stock control repeat qualification");
+            dense_admission_reason_="explicit_stock_control";
+            std::cout<<"rax_dense_admitted=no reason=explicit_stock_control route=stock_projection"<<std::endl;
+            reset();qualified_=true;return;
+        }
         dense_rax_=std::make_unique<DenseRax>(dense_owner_,4,"all");
         dense_audit_=true;
         std::uint64_t exact=0;std::size_t positions=0;
@@ -533,7 +550,7 @@ private:
             ++positions;
         });
         dense_audit_=false;
-        const bool shadow_parity=shadow.tokens==stock.tokens&&positions==ref.inputs.size();
+        const bool shadow_parity=shadow.tokens==stock.tokens&&shadow.stopped==stock.stopped&&positions==ref.inputs.size();
         qualification_values_=exact;
         auto fresh_context=[&](){
             llama_synchronize(context_.get());context_.reset();
@@ -542,6 +559,7 @@ private:
         };
         auto fallback=[&](const char* why){
             if(dense_admission_reason_=="not_evaluated"||dense_admission_reason_=="admitted")dense_admission_reason_=why;
+            dense_profile_="stock";
             llama_synchronize(context_.get());context_.reset();dense_rax_.reset();
             context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
             std::cout<<"rax_dense_admitted=no reason="<<why<<" route=stock_projection"<<std::endl;
@@ -549,14 +567,36 @@ private:
         if(!shadow_parity)fallback("shadow_token_parity");
         else if(!dense_rax_->has_audit())fallback("no_eligible_projection");
         else{
-            dense_rax_->finish_audit(roots::rax2::cognition::Trace::path()!=nullptr);fresh_context();dense_rax_->activate_backend();
-            const auto native=generate(catalog_,nullptr,input,predictions);
-            if(native.tokens!=stock.tokens)fallback("native_token_parity");
-            else if(!dense_rax_->launches())fallback("no_native_submission");
-            else{
-                dense_admission_reason_="admitted";
-                std::cout<<"rax_dense_admitted=yes token_parity=yes host_submissions="<<dense_rax_->launches()<<std::endl;
+            namespace admission=roots::rax2::fixed_admission;
+            dense_rax_->finish_audit(roots::rax2::cognition::Trace::path()!=nullptr);
+            bool admitted=false,activated=false,saw_submission=false;
+            for(const auto profile:admission::profiles){
+                fresh_context(); // retire graphs and stream bindings before changing eligibility
+                dense_rax_->set_admission_profile(profile);
+                const auto eligible=dense_rax_->admission_count();
+                if(!eligible)continue;
+                if(!activated){dense_rax_->activate_backend();activated=true;}
+                const auto before=dense_rax_->launches();
+                const auto native=generate(catalog_,nullptr,input,predictions);
+                const auto submissions=dense_rax_->launches()-before;
+                saw_submission|=submissions!=0;
+                const bool parity=native.tokens==stock.tokens&&native.stopped==stock.stopped;
+                std::size_t first=0;
+                while(first<native.tokens.size()&&first<stock.tokens.size()&&native.tokens[first]==stock.tokens[first])++first;
+                std::cout<<"rax_dense_profile_trial=yes profile="<<admission::name(profile)
+                    <<" eligible_matrices="<<eligible<<" host_submissions="<<submissions
+                    <<" token_parity="<<(parity?"yes":"no");
+                if(!parity)std::cout<<" first_difference="<<first
+                    <<" stock_token="<<(first<stock.tokens.size()?stock.tokens[first]:-1)
+                    <<" native_token="<<(first<native.tokens.size()?native.tokens[first]:-1);
+                std::cout<<std::endl;
+                if(!parity||!submissions)continue;
+                dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
+                std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
+                    <<" host_submissions="<<submissions<<std::endl;
+                break;
             }
+            if(!admitted)fallback(saw_submission?"native_token_parity":"no_native_submission");
         }
         // Exact shadow logits are diagnostic, not a stronger admission
         // rule than the existing RCT relative-error/greedy parity policy.
@@ -618,14 +658,18 @@ private:
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
-        if(roots::rax2::cognition::Trace::path()){
+        const auto before=dense_rax_?dense_rax_->launches():0;
+        auto result=[&]{
+            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n);
             roots::rax2::cognition::Trace trace(input.size());
-            const auto before=dense_rax_?dense_rax_->launches():0;
-            auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n);}();
+            auto out=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n);}();
             trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_),dense_admission_reason_);
-            ++completed_;return result;
-        }
-        auto result=generate(catalog_,nullptr,input,n);++completed_;return result;
+            return out;
+        }();
+        result.execution_route=dense_rax_?"rax_projection":"stock_projection";
+        result.rax_profile=dense_profile_;
+        result.rax_host_submissions=dense_rax_?dense_rax_->launches()-before:0;
+        ++completed_;return result;
     }
     bool dense_pressure()const{
         const auto limits=policy::runtime_limits(limits_,rule_);
@@ -644,6 +688,7 @@ public:
             <<" gpu_output=yes loader_gpu_layers="<<dense_gpu_layers_+1
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
+            <<" rax_profile="<<dense_profile_<<" rax_admission_reason="<<dense_admission_reason_
             <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?"stock":"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja"<<std::endl;
     }

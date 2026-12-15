@@ -313,6 +313,18 @@ class RaxDecoder:
                 cache["prompt_memo_enabled"] = data["prompt_memo_enabled"] == "yes"
                 metrics["prompt_memo_restore_ms"] = float(data["prompt_memo_restore_ms"])
                 metrics["prompt_memo_save_ms"] = float(data["prompt_memo_save_ms"])
+            # The transport can be RAX even when stock owns every projection.
+            if self.status_data.get("model_route") in ("dense", "routed_resident"):
+                admitted = self.status_data.get("rax_admitted") == "yes"
+                route = "rax_projection" if admitted else "stock_projection"
+                profile = self.status_data.get("rax_profile", "all" if admitted else "stock")
+                if "execution_route" in data:
+                    submissions = int(data["rax_host_submissions"])
+                    if (data["execution_route"] != route or data["rax_profile"] != profile or
+                        submissions < 0 or (not admitted and submissions)):
+                        raise ValueError("invalid fixed projection execution telemetry")
+                    cache["rax_host_submissions"] = submissions
+                cache.update(execution_route=route, rax_profile=profile, rax_admitted=admitted)
             if (generated != len(tokens) or generated > count or not 0 <= decoded <= generated or
                 not 0 < evaluated <= self.capacity-count or
                 any(t < 0 or t >= self.vocab for t in tokens) or
