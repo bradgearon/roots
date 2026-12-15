@@ -5,6 +5,7 @@
 #include "fabric-paged.h"
 #include "expert-pipeline.h"
 #include "whole-matrix.h"
+#include "packed-matrix-image.h"
 #include <chrono>
 namespace ra=roots::rct::assembly;
 static void qualify_bridge(const Packed& p,const char* label){
@@ -281,8 +282,27 @@ static void qualify_lut_layout(){
     require(l.words*4==l.unshared_words*3,"RWM1 LUT accounting");
     std::cout<<"rct_lut_layout_validated=yes exact_dictionary_reuse=yes\n";
 }
+static void qualify_packed_matrix_image(){
+    auto o=object(fixture(5,8));
+    ra::MatrixProgram p{o.shape.rows,o.shape.cols,1,{{0,0,o}}};
+    auto image=ra::compile_packed_matrix_image(p,ra::validate_matrix(p));
+    require(image.tiles.size()==1,"packed matrix tile count");
+    const auto check=[&](const auto& v,ra::PackedSpan span){
+        using T=typename std::decay_t<decltype(v)>::value_type;
+        require(span.bytes==v.size()*sizeof(T)&&span.offset%alignof(T)==0&&
+            span.offset<=image.bytes.size()&&span.bytes<=image.bytes.size()-span.offset,"packed matrix range");
+        if(span.bytes)require(std::memcmp(image.bytes.data()+span.offset,v.data(),span.bytes)==0,"packed matrix byte parity");
+    };
+    const auto check_stream=[&](const ra::Stream& s,const ra::PackedStreamLayout& l){
+        if(s.compressed){check(s.packed.payload,l.data);check(s.packed.desc,l.descriptors);check(s.packed.offset,l.offsets);}
+        else {check(s.raw,l.data);require(!l.descriptors.bytes&&!l.offsets.bytes,"raw stream layout");}
+    };
+    const auto& t=image.tiles[0];check_stream(o.codes,t.codes);check_stream(o.extra,t.extra);check_stream(o.scales.stream,t.scales);
+    check(o.dict,t.dict);check(o.residual,t.residual);
+    std::cout<<"rct_packed_matrix_image_validated=yes packed_bytes="<<image.bytes.size()<<" byte_parity=yes relocatable=yes\n";
+}
 int main(int argc,char**argv)try{
-    qualify_lut_layout();
+    qualify_lut_layout();qualify_packed_matrix_image();
     std::cout<<std::setprecision(9);
     require(argc==2,"usage: rct-rcp-bridge --self-test | rvq.bin");
     if(std::string_view(argv[1])=="--self-test"){
