@@ -1,7 +1,7 @@
 #pragma once
 // Opt-in capture at real scheduler window boundaries. Read only backed,
 // contiguous FP32 activations, never quantized or omitted weight tensors.
-#include "cognition-trace.h"
+#include "cognition-topology.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
@@ -170,6 +170,7 @@ struct Capture {
         if(trace.bridge_records>=record_cap||trace.bridge_bytes>=file_cap){
             ++trace.bridge_budget_skips;return;
         }
+        capture_topology(trace,node);
         Record next;next.op=unsigned(node->op);next.name=node->name;
         static_assert(sizeof(next.params)==sizeof(node->op_params));
         std::memcpy(next.params.data(),node->op_params,sizeof(next.params));
@@ -223,27 +224,110 @@ inline void cuda_snapshot(cudaStream_t stream,const ggml_tensor* t,Tensor& dest)
     bridge_require(status==cudaSuccess,"bridge CUDA readback submission");
     bridge_require(cudaStreamSynchronize(stream)==cudaSuccess,"bridge CUDA readback completion");
 }
+// Capture all routed inputs/outputs only in the explicit research mode.
+// Stock operations are never inserted into the native event inventory.
+inline bool routed_enabled() noexcept{
+    const auto* flag=std::getenv("ROOTS_RAX_COGNITION_ROUTED_CAPTURE");
+    return capture_enabled()&&flag&&std::string_view(flag)=="on";
+}
+inline bool routed_buffer(const ggml_tensor* t,ggml_backend_buffer_type_t bt) noexcept{
+    if(!t||!t->buffer||!t->data||roots_rct_omitted(t)||
+        ggml_backend_buffer_is_host(t->buffer)||ggml_backend_buffer_get_type(t->buffer)!=bt)return false;
+    const auto base=reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(t->buffer));
+    const auto address=reinterpret_cast<std::uintptr_t>(t->data);
+    const auto size=ggml_backend_buffer_get_size(t->buffer);
+    const auto n=ggml_nbytes(t);
+    return n&&base&&address>=base&&address-base<=size&&n<=size-(address-base);
+}
+inline bool routed_shape(const ggml_tensor* t,std::int64_t width,std::int64_t height,ggml_type type,
+                         ggml_backend_buffer_type_t bt) noexcept{
+    return t&&t->type==type&&t->ne[0]==width&&t->ne[1]==height&&t->ne[2]==1&&t->ne[3]==1&&
+        width>0&&height>0&&t->nb[0]==4&&t->nb[1]>=std::uint64_t(width)*4&&routed_buffer(t,bt);
+}
+inline void routed_copy(const ggml_tensor* t,void* host,std::size_t width,std::size_t height,cudaStream_t stream){
+    bridge_require(cudaMemcpy2DAsync(host,width,t->data,t->nb[1],width,height,
+        cudaMemcpyDeviceToHost,stream)==cudaSuccess,"routed capture readback");
+    bridge_require(cudaStreamSynchronize(stream)==cudaSuccess,"routed capture sync");
+}
+struct RoutedCapture{
+    const ggml_tensor* pending=nullptr;
+    Trace::RoutedBoundary record;
+    void begin(const ggml_tensor* t,ggml_backend_buffer_type_t bt,cudaStream_t stream,
+               bool mapped=false,unsigned route=0){
+        if(!routed_enabled()||!t||t->op!=GGML_OP_MUL_MAT_ID)return;
+        bridge_require(!pending,"unretired routed boundary");
+        auto& trace=*active;
+        const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
+        if(!w||!x||!ids||w->view_src||!ggml_is_contiguous(w)||
+            (!mapped&&!routed_buffer(w,bt))||w->ne[0]<=0||w->ne[0]>65536||
+            w->ne[1]<=0||w->ne[1]>65536||w->ne[2]<=1||w->ne[2]>1024||w->ne[3]!=1||
+            ids->ne[0]<=0||ids->ne[0]>32||ids->ne[0]>w->ne[2]||
+            (x->ne[1]!=1&&x->ne[1]!=ids->ne[0])||
+            !routed_shape(x,w->ne[0],x->ne[1],GGML_TYPE_F32,bt)||
+            !routed_shape(ids,ids->ne[0],1,GGML_TYPE_I32,bt)||
+            !routed_shape(t,w->ne[1],ids->ne[0],GGML_TYPE_F32,bt)){
+            ++trace.routed_capture_skips;return;
+        }
+        for(unsigned j=3;j<GGML_MAX_SRC;++j)if(t->src[j]){
+            ++trace.routed_capture_skips;return;
+        }
+        const auto nx=std::uint64_t(x->ne[0])*x->ne[1],ny=std::uint64_t(t->ne[0])*t->ne[1];
+        const auto bytes=4*(nx+ny+std::uint64_t(ids->ne[0]));
+        constexpr std::uint64_t cap=32ull*1024*1024;
+        if(nx>tensor_cap/4||ny>tensor_cap/4||trace.routed_boundaries.size()>=256||
+            bytes>cap-trace.routed_capture_bytes){++trace.routed_capture_skips;return;}
+        capture_topology(trace,t);
+        Trace::RoutedBoundary next;
+        next.binding=w->name;next.origin=mapped?"mapped_rax":"stock_cuda";
+        next.type=unsigned(w->type);next.rows=unsigned(w->ne[1]);next.cols=unsigned(w->ne[0]);
+        next.experts=unsigned(w->ne[2]);next.slots=unsigned(ids->ne[0]);next.input_vectors=unsigned(x->ne[1]);
+        next.route=route;next.input_slot=trace.tensor(x);next.output_slot=trace.tensor(t);
+        next.weight_slot=trace.tensor(w);next.ids_slot=trace.tensor(ids);
+        next.ids.resize(next.slots);next.input.resize(std::size_t(nx));next.output.resize(std::size_t(ny));
+        routed_copy(ids,next.ids.data(),next.slots*4ull,1,stream);
+        routed_copy(x,next.input.data(),next.cols*4ull,next.input_vectors,stream);
+        for(auto i:next.ids)bridge_require(i>=0&&unsigned(i)<next.experts,"routed capture ID");
+        for(auto v:next.input)bridge_require(std::isfinite(v),"nonfinite routed capture input");
+        record=std::move(next);pending=t;
+    }
+    void end(const ggml_tensor* t,cudaStream_t stream,bool ok){
+        if(!pending)return;
+        bridge_require(t==pending&&active,"routed capture identity");
+        pending=nullptr;
+        if(!ok){record={};return;}
+        routed_copy(t,record.output.data(),record.rows*4ull,record.slots,stream);
+        for(auto v:record.output)bridge_require(std::isfinite(v),"nonfinite routed capture output");
+        auto& trace=*active;
+        trace.routed_capture_bytes+=4ull*(record.ids.size()+record.input.size()+record.output.size());
+        trace.routed_boundaries.push_back(std::move(record));record={};
+    }
+};
 // Separate lifetime from the scheduler hook. No graph cuts; only capture
 // actual serial unfused dispatch with backed device operands.
 struct NativeCaptureScope {
     Capture capture;
+    RoutedCapture routed;
     std::exception_ptr failure;
     roots_bridge_backend_hook hook{
         this,
         [](void* u,ggml_backend_buffer_type_t bt,ggml_tensor* node,cudaStream_t stream)noexcept{
             auto& self=*static_cast<NativeCaptureScope*>(u);
-            if(self.failure||!candidate_if(node,[bt](const ggml_tensor* x){return native_accessible(x,bt);}))return;
+            if(self.failure)return;
+            const bool is_routed=routed_enabled()&&node&&node->op==GGML_OP_MUL_MAT_ID;
+            if(!is_routed&&!candidate_if(node,[bt](const ggml_tensor* x){return native_accessible(x,bt);}))return;
             try{
                 cudaStreamCaptureStatus state{};
                 bridge_require(cudaStreamIsCapturing(stream,&state)==cudaSuccess,"bridge CUDA capture state");
                 if(state!=cudaStreamCaptureStatusNone)return;
-                self.capture.begin(node,[stream](const ggml_tensor* t,Tensor& value){cuda_snapshot(stream,t,value);});
+                if(is_routed)self.routed.begin(node,bt,stream);
+                else self.capture.begin(node,[stream](const ggml_tensor* t,Tensor& value){cuda_snapshot(stream,t,value);});
             }catch(...){self.failure=std::current_exception();}
         },
         [](void* u,ggml_tensor* node,cudaStream_t stream,bool ok)noexcept{
             auto& self=*static_cast<NativeCaptureScope*>(u);
-            if(!self.capture.pending)return;
+            if(!self.capture.pending&&!self.routed.pending)return;
             try{
+                if(self.routed.pending){self.routed.end(node,stream,ok);return;}
                 if(!ok){self.capture.pending=nullptr;self.capture.r={};return;}
                 self.capture.end(node,[stream](const ggml_tensor* t,Tensor& value){cuda_snapshot(stream,t,value);});
             }catch(...){self.capture.pending=nullptr;self.failure=std::current_exception();}
@@ -253,7 +337,8 @@ struct NativeCaptureScope {
     ~NativeCaptureScope(){roots_bridge_backend_set(previous);}
     NativeCaptureScope(const NativeCaptureScope&)=delete;
     NativeCaptureScope& operator=(const NativeCaptureScope&)=delete;
-    void check()const{if(failure)std::rethrow_exception(failure);bridge_require(!capture.pending,"unfinished native bridge capture");}
+    void check()const{if(failure)std::rethrow_exception(failure);
+        bridge_require(!capture.pending&&!routed.pending,"unfinished native bridge capture");}
 };
 }
 }

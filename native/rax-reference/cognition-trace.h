@@ -109,13 +109,27 @@ struct Trace {
     std::vector<LogitSample> first_logits;
     struct LayerInput{std::string binding;std::vector<float> values;};
     std::vector<LayerInput> layer_inputs;
+    // Distinct from admitted native Events: stock operations are evidence
+    // only, not RAX submissions. Full FP32 slot-order boundary snapshots.
+    struct RoutedBoundary {
+        std::string binding,origin;
+        unsigned type{},rows{},cols{},experts{},slots{},input_vectors{},route{};
+        unsigned input_slot{},output_slot{},weight_slot{},ids_slot{};
+        std::vector<std::int32_t> ids;
+        std::vector<float> input,output;
+    };
+    std::vector<RoutedBoundary> routed_boundaries;
+    std::size_t routed_capture_bytes=0,routed_capture_skips=0;
     // Topology metadata at the scanned boundary only. No tensor bytes,
     // op-parameter pointers or weight contents are serialized here.
     struct GraphNode{
         unsigned slot{},op{},type{};
         std::string name,operation;
         std::array<std::int64_t,4> shape{};
-        std::vector<unsigned> parents;
+        std::vector<unsigned> parents,source_slots;
+        unsigned view_source{};
+        std::uint64_t view_offset{};
+        std::array<std::uint64_t,4> strides{};
     };
     std::vector<GraphNode> graph_nodes;
     std::unordered_set<unsigned> graph_seen;
@@ -223,6 +237,23 @@ struct Trace {
                     for(std::size_t j=0;j<v.size();++j){if(j)out<<',';out<<v[j];}
                     out<<"]}";
                 }
+                out<<"],\"routed_capture_bytes\":"<<routed_capture_bytes
+                   <<",\"routed_capture_skips\":"<<routed_capture_skips
+                   <<",\"routed_boundaries\":[";
+                for(std::size_t i=0;i<routed_boundaries.size();++i){
+                    if(i)out<<',';const auto& r=routed_boundaries[i];
+                    out<<"{\"binding\":";str(r.binding);out<<",\"origin\":";str(r.origin);
+                    out<<",\"type\":"<<r.type<<",\"rows\":"<<r.rows<<",\"cols\":"<<r.cols
+                       <<",\"experts\":"<<r.experts<<",\"slots\":"<<r.slots<<",\"input_vectors\":"<<r.input_vectors
+                       <<",\"route\":"<<r.route<<",\"input_slot\":"<<r.input_slot<<",\"output_slot\":"<<r.output_slot
+                       <<",\"weight_slot\":"<<r.weight_slot<<",\"ids_slot\":"<<r.ids_slot<<",\"expert_ids\":[";
+                    for(std::size_t j=0;j<r.ids.size();++j){if(j)out<<',';out<<r.ids[j];}
+                    out<<"],\"input\":[";
+                    for(std::size_t j=0;j<r.input.size();++j){if(j)out<<',';out<<r.input[j];}
+                    out<<"],\"output\":[";
+                    for(std::size_t j=0;j<r.output.size();++j){if(j)out<<',';out<<r.output[j];}
+                    out<<"]}";
+                }
                 out<<"],\"bridge_file\":";str(bridge_file);
                 out<<",\"bridge_records\":"<<bridge_records<<",\"bridge_bytes\":"<<bridge_bytes
                    <<",\"bridge_budget_skips\":"<<bridge_budget_skips;
@@ -234,6 +265,11 @@ struct Trace {
                        <<",\"name\":";str(n.name);out<<",\"operation\":";str(n.operation);
                     out<<",\"shape\":[";
                     for(unsigned j=0;j<4;++j){if(j)out<<',';out<<n.shape[j];}
+                    out<<"],\"view_source\":"<<n.view_source<<",\"view_offset\":"<<n.view_offset
+                       <<",\"strides\":[";
+                    for(unsigned j=0;j<4;++j){if(j)out<<',';out<<n.strides[j];}
+                    out<<"],\"source_slots\":[";
+                    for(std::size_t j=0;j<n.source_slots.size();++j){if(j)out<<',';out<<n.source_slots[j];}
                     out<<"],\"parents\":[";
                     for(std::size_t j=0;j<n.parents.size();++j){if(j)out<<',';out<<n.parents[j];}
                     out<<"]}";
