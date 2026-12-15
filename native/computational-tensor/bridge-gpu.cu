@@ -1025,14 +1025,24 @@ struct BatchWorkspace {
         if(data)(void)cudaFree(data);
     }
 };
+// One bounded transfer ring per construction owner, not per matrix.
+struct PackedBuildUpload {
+    StreamOwner stream;
+    roots::memory::packed_dma_upload dma{stream.p};
+};
+static thread_local std::shared_ptr<PackedBuildUpload> construction_upload;
+static thread_local bool construction_upload_enabled=false;
 static thread_local std::shared_ptr<BatchWorkspace> construction_batch_workspace;
-BatchBuildScope::BatchBuildScope(std::shared_ptr<BatchWorkspace>& owner):previous_(construction_batch_workspace){
+BatchBuildScope::BatchBuildScope(std::shared_ptr<BatchWorkspace>& owner):previous_(construction_batch_workspace),previous_upload_(std::move(construction_upload)),previous_upload_enabled_(construction_upload_enabled){
+    construction_upload_enabled=true;
     const char* enabled=std::getenv("ROOTS_RCT_SHARED_BATCH");
     if(enabled&&std::string_view(enabled)=="1")current_=std::make_shared<BatchWorkspace>();
     owner=current_;construction_batch_workspace=current_;
 }
 BatchBuildScope::~BatchBuildScope(){
     if(current_)current_->sealed=true;
+    construction_upload=std::move(previous_upload_);
+    construction_upload_enabled=previous_upload_enabled_;
     construction_batch_workspace=std::move(previous_);
 }
 std::size_t batch_workspace_bytes(const std::shared_ptr<BatchWorkspace>& owner)noexcept{
@@ -1104,9 +1114,18 @@ struct ResidentMatrix::Impl{
             // Allocate the complete group before scheduling copies: cudaMalloc
             // between DMA submissions could serialize the transfer stream.
             for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,true)});
-            roots::memory::packed_dma_upload dma(stream.p);
-            for(std::size_t i=0;i<tiles.size();++i)tiles[i].w->upload(p.tiles[i].object,&dma);
-            dma.finish();m.packed_dma_bytes=dma.bytes();m.packed_dma_calls=dma.calls();
+            std::shared_ptr<PackedBuildUpload> upload;
+            if(construction_upload_enabled){
+                if(!construction_upload)construction_upload=std::make_shared<PackedBuildUpload>();
+                upload=construction_upload;
+            }else upload=std::make_shared<PackedBuildUpload>();
+            auto& dma=upload->dma;
+            const auto bytes=dma.bytes(),calls=dma.calls();
+            try{
+                for(std::size_t i=0;i<tiles.size();++i)tiles[i].w->upload(p.tiles[i].object,&dma);
+                dma.finish();
+            }catch(...){dma.finish();throw;}
+            m.packed_dma_bytes=dma.bytes()-bytes;m.packed_dma_calls=dma.calls()-calls;
         }
         if(ops&2){
             std::vector<GatherTile> descriptors;
@@ -1115,7 +1134,9 @@ struct ResidentMatrix::Impl{
             gather.alloc(descriptors.size());gather.upload(descriptors);
         }
         if(!(ops&1))return;
-        input.alloc(cols);output.alloc(rows);
+        const auto* runtime_audit=std::getenv("ROOTS_RCT_RUNTIME_AUDIT");
+        const bool no_warmup=mode==MatrixMode::fused_direct&&runtime_audit&&std::string_view(runtime_audit)=="0";
+        if(!no_warmup){input.alloc(cols);output.alloc(rows);}else m.scratch_bytes-=sizeof(float)*(std::size_t(rows)+cols);
         if(mode==MatrixMode::legacy){tmp.alloc(mr);lut.alloc(nl);rlut.alloc(nr);}
         else{
             std::vector<MatrixFastTile> descriptors;descriptors.reserve(tiles.size());
@@ -1128,6 +1149,7 @@ struct ResidentMatrix::Impl{
             if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
             else fast_table.alloc(fast_entries*batch_tokens);
         }
+        if(no_warmup)return;
         bool capturing=false;
         try{
             ck(cudaMemsetAsync(input.p,0,cols*sizeof(float),stream.p));submit(stream.p);ck(cudaGetLastError());ck(cudaStreamSynchronize(stream.p));
