@@ -4,6 +4,7 @@
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
 #include "dense-placement.h"
+#include "dense-memory.h"
 #include "cognition-trace.h"
 #include <optional>
 #include <sstream>
@@ -64,7 +65,8 @@ class ResidentModel {
     std::string dense_admission_reason_="not_evaluated";
     std::string dense_profile_="stock";
     std::string cognition_model_;
-    unsigned dense_gpu_layers_=0;
+    unsigned dense_gpu_layers_=0,dense_placement_epoch_=1;
+    static constexpr std::uint64_t dense_workspace_=256*policy::mib;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
@@ -469,7 +471,7 @@ private:
         out.decode_ms=elapsed(start);
         return out;
     }
-    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity){
+    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max()){
         // Dense weights are used every token: fit a fixed CUDA suffix
         // within local memory policy, keep the other layers in CPU RAM.
         // Do not pretend this is an elastic MoE promotion pool.
@@ -478,9 +480,9 @@ private:
         const auto requested_layers=unsigned(mp.n_gpu_layers);
         // @auto is a placement request, not an upper limit on block count.
         // Fixed @MiB selection still respects the explicit loader layer cap.
-        unsigned max_blocks=catalog_.auto_budget?count:std::min(count,requested_layers-1);
+        unsigned max_blocks=std::min(ceiling,catalog_.auto_budget?count:std::min(count,requested_layers-1));
         const auto weight_cap=std::min(limits.cap,requested_);
-        constexpr std::uint64_t workspace=256*policy::mib;
+        constexpr auto workspace=dense_workspace_;
         const auto padded_ctx=(std::uint64_t(capacity)+255)/256*256;
         need(catalog_.dense_kv_token_bytes<=UINT64_MAX/padded_ctx,"dense KV budget overflow");
         const auto kv_per_block=catalog_.dense_kv_token_bytes*padded_ctx;
@@ -492,34 +494,61 @@ private:
         // allocation is larger, retire the attempt and back off; no silent
         // CPU-only load and no driver oversubscription.
         for(;;){
-            const auto free=free_gpu();
+            const auto mem=roots::rax2::dense_memory::sample(free_gpu());
+            const auto free=mem.cuda_free;
             const auto fit=roots::rax2::dense_placement::fit(catalog_.dense_layer_bytes,catalog_.dense_output_bytes,
-                kv_per_block,free,limits.floor,workspace,weight_cap,max_blocks);
-            need(fit.blocks>0,"dense placement cannot fit output and one GPU block with VRAM headroom");
-            dense_gpu_layers_=fit.blocks;dense_gpu_charge_=fit.weights;dense_kv_charge_=fit.kv;
+                kv_per_block,mem.available(),limits.floor,workspace,weight_cap,max_blocks);
+            need(fit.blocks>0||catalog_.auto_budget,"dense placement cannot fit output and one GPU block with VRAM headroom");
+            dense_gpu_layers_=fit.blocks;dense_gpu_charge_=fit.blocks?fit.weights:0;dense_kv_charge_=fit.kv;
             // b11960 counts the output as a layer. Omitting +1 left
             // one transformer block unexpectedly on the CPU.
-            mp.n_gpu_layers=int(dense_gpu_layers_+1);
+            mp.n_gpu_layers=dense_gpu_layers_?int(dense_gpu_layers_+1):0;
+            // A CPU-only placement must not retain a GPU compute device.
+            static ggml_backend_dev_t cpu_devices[]={nullptr};
+            if(!dense_gpu_layers_)mp.devices=cpu_devices;
+            const auto cpu_file=catalog_.file_bytes>dense_gpu_charge_?catalog_.file_bytes-dense_gpu_charge_:0;
+            const auto cpu_blocks=count-dense_gpu_layers_;
+            const auto cpu_kv=cpu_blocks&&kv_per_block>UINT64_MAX/cpu_blocks?UINT64_MAX:kv_per_block*cpu_blocks;
+            const auto cpu_estimate=policy::add_saturated(cpu_file,cpu_kv);
+            const bool ram_tight=mem.ram_valid&&(cpu_estimate>mem.ram_available||cpu_estimate>mem.commit_available);
+            // File-backed spill remains possible even when RAM cannot hold
+            // all CPU weights at once. Don't force eager copies or page locks.
+            if(catalog_.auto_budget&&cpu_blocks&&ram_tight){mp.use_mmap=true;mp.use_mlock=false;}
             std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<requested_layers
                 <<" auto_fit="<<(catalog_.auto_budget?"yes":"no")<<" gpu_layers="<<dense_gpu_layers_
                 <<" cpu_layers="<<count-dense_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers
-                <<" gpu_output=yes gpu_weight_charge_bytes="<<dense_gpu_charge_
+                <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" gpu_weight_charge_bytes="<<dense_gpu_charge_
                 <<" estimated_kv_bytes="<<dense_kv_charge_<<" budget_bytes="<<fit.available
                 <<" gpu_free_before_bytes="<<free<<" vram_floor_bytes="<<limits.floor
-                <<" workspace_reserve_bytes="<<workspace<<" elastic_expert_pool=no"<<std::endl;
+                <<" workspace_reserve_bytes="<<workspace<<" elastic_expert_pool=no"
+                <<" placement_epoch="<<dense_placement_epoch_
+                <<" gpu_effective_free_bytes="<<mem.available()<<" dxgi_local_valid="<<(mem.local_valid?"yes":"no")
+                <<" dxgi_local_budget_bytes="<<mem.local_budget<<" dxgi_local_usage_bytes="<<mem.local_usage
+                <<" ram_available_bytes="<<mem.ram_available<<" ram_commit_available_bytes="<<mem.commit_available
+                <<" ram_telemetry_valid="<<(mem.ram_valid?"yes":"no")
+                <<" estimated_cpu_file_bytes="<<cpu_file<<" estimated_cpu_kv_bytes="<<cpu_kv
+                <<" cpu_ram_pressure="<<(mem.ram_valid?(ram_tight?"yes":"no"):"unknown")
+                <<" cpu_mmap_requested="<<(mp.use_mmap?"yes":"no")<<std::endl;
             loaded_.model.reset(llama_model_load_from_file(path,mp));
             if(loaded_.model){
                 auto cp=llama_context_default_params();
                 cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+                if(!dense_gpu_layers_)cp.offload_kqv=false;
                 cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
                 need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(loaded_.model.get())),"context exceeds model training context");
                 context_.reset(llama_init_from_model(loaded_.model.get(),cp));
                 if(context_&&llama_get_memory(context_.get())){
-                    dense_gpu_free_loaded_=free_gpu();
-                    if(dense_gpu_free_loaded_>=limits.floor)break;
+                    const auto after=roots::rax2::dense_memory::sample(free_gpu());
+                    dense_gpu_free_loaded_=after.cuda_free;
+                    // The actual model/context must leave the same runtime
+                    // workspace reserved by the metadata planner.
+                    if(roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_gpu_charge_,weight_cap,
+                            after.available(),limits.floor,workspace))break;
+                    std::cout<<"rax_dense_postload_budget=no effective_free_bytes="<<after.available()
+                        <<" required_free_bytes="<<policy::add_saturated(limits.floor,workspace)<<std::endl;
                 }
             }
-            need(catalog_.auto_budget&&dense_gpu_layers_>1,"dense model/context does not fit selected VRAM placement");
+            need(catalog_.auto_budget&&dense_gpu_layers_>0,"dense model/context does not fit selected memory placement");
             std::cout<<"rax_dense_placement_retry=yes previous_gpu_layers="<<dense_gpu_layers_
                 <<" reason=model_or_context_budget"<<std::endl;
             context_.reset();loaded_.model.reset();
@@ -531,7 +560,9 @@ private:
             <<std::endl;
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
-        need(free_gpu()>=limits.floor,"dense fixed placement exceeds VRAM floor; lower GPU layers");
+        // Automatic placement is checked again after warm qualification by
+        // the host, which can retire and shrink it if WDDM changes its budget.
+        if(!catalog_.auto_budget)need(!dense_pressure(),"dense fixed placement exceeds runtime memory budget");
         std::cout<<"rax_api_model_loaded=yes model_route="<<catalog_.model_route()<<" omitted_bytes=0 context_capacity="
             <<capacity_<<" load_ms="<<elapsed(start)<<std::endl;
         probe_chat_template();
@@ -546,15 +577,15 @@ private:
         const char* requested_profile=std::getenv("ROOTS_RAX_FIXED_PROFILE");
         const std::string_view requested_mode=requested_profile?requested_profile:"auto";
         need(requested_mode=="auto"||requested_mode=="stock","ROOTS_RAX_FIXED_PROFILE must be auto or stock");
-        if(requested_mode=="stock"){
+        if(requested_mode=="stock"||!dense_gpu_layers_){
             const auto control=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
                 need(p<ref.inputs.size()&&t==ref.inputs[p],"stock control position");
                 for(unsigned j=0;j<nv_;++j)
                     qualification_values_+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
             });
             need(control.tokens==stock.tokens&&control.stopped==stock.stopped&&qualification_values_>0,"stock control repeat qualification");
-            dense_admission_reason_="explicit_stock_control";
-            std::cout<<"rax_dense_admitted=no reason=explicit_stock_control route=stock_projection"<<std::endl;
+            dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":"cpu_memory_fallback";
+            std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route=stock_projection"<<std::endl;
             reset();qualified_=true;return;
         }
         // The audit only needs three samples per projection. Separately
@@ -755,19 +786,49 @@ public:
     }
     bool dense_pressure()const{
         const auto limits=policy::runtime_limits(limits_,rule_);
-        return free_gpu()<limits.floor||dense_gpu_charge_>std::min(limits.cap,requested_);
+        if(!dense_gpu_layers_)return false;
+        const auto mem=roots::rax2::dense_memory::sample(free_gpu());
+        return !roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_gpu_charge_,
+            std::min(limits.cap,requested_),mem.available(),limits.floor,dense_workspace_);
+    }
+    // Replan only between independent requests. Retire graphs/hooks before
+    // moving weights, requalify the new placement, never increase a cap.
+    // A monotonically shrinking ceiling prevents WDDM pressure oscillation.
+    bool dense_reconcile(const char* path,llama_model_params mp){
+        bool changed=false;
+        while(catalog_.auto_budget&&dense_pressure()&&dense_gpu_layers_){
+            const unsigned old=dense_gpu_layers_,ceiling=old-1;
+            std::cout<<"rax_dense_replan=yes previous_gpu_layers="<<old
+                <<" max_gpu_layers="<<ceiling<<" reason=owner_memory_budget"<<std::endl;
+            llama_synchronize(context_.get());
+            context_.reset();dense_rax_.reset();loaded_.model.reset();
+            dense_owner_.failure=nullptr;dense_audit_=false;qualified_=false;
+            dense_profile_="stock";dense_admission_reason_="not_evaluated";qualification_values_=0;
+            vocab_=nullptr;nv_=0;++dense_placement_epoch_;
+            initialize_dense(path,mp,capacity_,ceiling);
+            changed=true;
+        }
+        return changed;
     }
     void dense_status(const char* prefix)const{
         const auto limits=policy::runtime_limits(limits_,rule_);
-        const auto free=free_gpu();
-        std::cout<<prefix<<" version=1 status="<<(free>=limits.floor&&dense_gpu_charge_<=std::min(limits.cap,requested_)?"ready":"pressure")
+        const auto mem=roots::rax2::dense_memory::sample(free_gpu());
+        const auto free=mem.cuda_free;
+        const bool ready=roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_gpu_charge_,
+            std::min(limits.cap,requested_),mem.available(),limits.floor,dense_workspace_);
+        std::cout<<prefix<<" version=1 status="<<(ready?"ready":"pressure")
             <<" model_route="<<catalog_.model_route()<<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
             <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
             <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" gpu_free_bytes="<<free
             <<" gpu_free_before_bytes="<<dense_gpu_free_before_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
             <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
-            <<" gpu_output=yes loader_gpu_layers="<<dense_gpu_layers_+1
+            <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_gpu_layers_?dense_gpu_layers_+1:0)
+            <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
+            <<" dense_runtime_reserve_bytes="<<dense_workspace_
+            <<" dxgi_local_valid="<<(mem.local_valid?"yes":"no")<<" dxgi_local_budget_bytes="<<mem.local_budget
+            <<" dxgi_local_usage_bytes="<<mem.local_usage<<" ram_available_bytes="<<mem.ram_available
+            <<" ram_commit_available_bytes="<<mem.commit_available
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)

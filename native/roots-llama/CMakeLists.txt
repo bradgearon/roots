@@ -577,6 +577,9 @@ if(ROOTS_LLAMA_RAX_PROBE)
   target_compile_features(roots-rax-host PRIVATE cxx_std_20)
   target_compile_definitions(roots-rax-host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(roots-rax-host PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  if(WIN32)
+    target_link_libraries(roots-rax-host PRIVATE dxgi)
+  endif()
   # Only the separately built arithmetic library route admits stable
   # cache identity. Hash the actual linked numerical archives at build
   # time, so a stale external CUDA library cannot inherit a new source ID.

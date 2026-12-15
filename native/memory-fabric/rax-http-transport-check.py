@@ -81,6 +81,39 @@ for line in sys.stdin:
         finally:
             decoder.close()
 
+    def test_dense_replan_same_api(self):
+        ready = ("rax_api_ready version=1 status=ready model_route=dense "
+                 "context_capacity=512 vocab=1000 requests=0 exact_startup_logits=1000 "
+                 "gpu_layers=26 cpu_layers=14 gpu_weight_charge_bytes=12000 "
+                 "gpu_free_bytes=1000 floor_bytes=500 effective_cap_bytes=20000 dense_host_submissions=30 "
+                 "rax_admitted=yes rax_profile=all elastic_pool=no placement_epoch=1 "
+                 "gpu_effective_free_bytes=900 dense_runtime_reserve_bytes=100 gpu_output=yes")
+        replanned = (ready.replace("rax_api_ready", "rax_api_replanned")
+                     .replace("gpu_layers=26 cpu_layers=14", "gpu_layers=0 cpu_layers=40")
+                     .replace("gpu_weight_charge_bytes=12000", "gpu_weight_charge_bytes=0")
+                     .replace("dense_host_submissions=30", "dense_host_submissions=0")
+                     .replace("rax_admitted=yes rax_profile=all", "rax_admitted=no rax_profile=stock")
+                     .replace("placement_epoch=1", "placement_epoch=2")
+                     .replace("gpu_output=yes", "gpu_output=no"))
+        code = f"""
+import sys
+print({ready!r})
+for line in sys.stdin:
+    if line.startswith("complete "):
+        print({replanned!r})
+        print({RESULT!r}+" execution_route=stock_projection rax_profile=stock rax_host_submissions=0")
+    else:
+        break
+"""
+        decoder = self.decoder(code)
+        try:
+            result = decoder.complete({"prompt": "x", "n_predict": 2})
+            self.assertEqual(result["telemetry"]["execution_route"], "stock_projection")
+            self.assertEqual(decoder.status_data["gpu_layers"], 0)
+            self.assertEqual(decoder.status_data["placement_epoch"], 2)
+        finally:
+            decoder.close()
+
     def test_prompt_modes(self):
         code = f"""
 import sys
