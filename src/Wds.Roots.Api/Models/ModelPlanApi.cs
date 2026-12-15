@@ -16,7 +16,7 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false,
     string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto", string StoragePolicy = "auto",
     string? Name = null, bool ResidentCompile = false, int ResidentMib = 9216, int MinColdTps = 25,
-    double AdaptiveError = .16, int? EncodeThreads = null, int? RefinePasses = null);
+    double AdaptiveError = .05, int? EncodeThreads = null, int? RefinePasses = null);
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)

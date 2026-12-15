@@ -872,6 +872,13 @@ def encode_rct(a,entry,source,info,engine,probe):
             require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and int(encoded[0]["stored_bytes"])==n,"encoded matrix completion report mismatch")
             digest=sha(image)
             if not reused and save_encoded(checkpoint,image,log,identity,digest):a.created_checkpoints.append(checkpoint)
+            if a.resident_compile:
+                receipt=encoded[0]
+                require("calibration_target_met" in receipt and "calibration_max" in receipt,"missing encoder calibration guard; rebuild rct-whole-probe")
+                measured=int(receipt["measured_tiles"]);error=float(receipt["calibration_max"])
+                if receipt["calibration_target_met"]!="yes" or measured!=int(receipt["tiles"]) or not math.isfinite(error) or error>a.adaptive_error or n>=row[5]:
+                    print(f"rct_matrix_stock=yes tensor={row[-1]} calibration_max={error:.6g} target={a.adaptive_error} measured_tiles={measured} archive_bytes={n} original_bytes={row[5]}",flush=True)
+                    progress("matrix_state",i,"complete");return (i,0,"")
             result=(i,n,digest)
             progress("matrix_state",i,"complete")
             return result
@@ -898,7 +905,12 @@ def encode_rct(a,entry,source,info,engine,probe):
                 for future in pending:future.cancel()
                 pool.shutdown(wait=False,cancel_futures=True)
                 raise
+        attempted=len(selected)
+        selected=[row for row in selected if records_by_id[row[0]][1]>0]
         records=[records_by_id[row[0]] for row in selected]
+        require(selected,"No matrix passed the requested calibration error budget; keep the original GGUF or explicitly choose a different error target. No new compiled model published.")
+        write_selection(selection,selected)
+        print(f"rct_calibration_selection=yes attempted={attempted} compressed={len(selected)} stock={attempted-len(selected)} target={a.adaptive_error if a.resident_compile else None}",flush=True)
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
     if a.resident_compile:
         a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
@@ -984,6 +996,8 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["encoder"]=a.encoder
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
+    quality["calibration_error_budget"]=a.adaptive_error if a.resident_compile else None
+    quality["calibration_guard"]="active" if a.resident_compile and not a.reuse_encoded else "legacy_or_recovered"
     quality["tile_verify"]=a.tile_verify
     quality["teacher_tokens"]=0 if a.qualification=="none" else 16 if a.qualification=="quick" else 96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
@@ -1197,12 +1211,12 @@ def treemap(a):
         verification="geometry_and_sample_match")),flush=True)
     return 0
 
-def check_encoder_capabilities(probe,tile_verify):
+def check_encoder_capabilities(probe,tile_verify,require_guard=False):
     # The Python planner may have been updated without rebuilding its native
     # companion. Check before hashing, copying or calibrating any weights.
-    if tile_verify!="none":return
+    if tile_verify!="none" and not require_guard:return
     result=subprocess.run([str(probe),"encoder-capabilities"],capture_output=True,text=True,timeout=15)
-    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout:
+    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout and (not require_guard or "calibration_guard=1" in result.stdout):
         return
     if os.name=="nt":
         rebuild=f'cmake --build "{probe.parent.parent if probe.parent.name.lower() in ("release","debug","relwithdebinfo","minsizerel") else probe.parent}" --config Release --target rct-whole-probe --parallel'
@@ -1223,7 +1237,7 @@ def main_prepare(a):
     if fmt=="rct":
         sibling=engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else ""))
         probe=native_executable("rct-whole-probe",a.probe or (sibling if sibling.is_file() else None))
-        check_encoder_capabilities(probe,a.tile_verify)
+        check_encoder_capabilities(probe,a.tile_verify,a.resident_compile and not a.reuse_encoded)
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
     if fmt=="rct":
@@ -1941,7 +1955,7 @@ def main(argv=None):
     mode.add_argument("--legacy-compile",dest="resident_compile",action="store_false",help="Use the previous limited-matrix compiler instead of resident RCT")
     q.set_defaults(resident_compile=None)
     q.add_argument("--resident-mib",type=int,default=9216)
-    q.add_argument("--adaptive-error",type=float,default=.16)
+    q.add_argument("--adaptive-error",type=float,default=.05,help="Maximum measured held-out relative projection error per tile; matrices that miss it remain stock (resident compiler)")
     q.add_argument("--min-cold-tps",type=int,default=25)
     q.add_argument("--coverage",choices=("ffn","projections"))
     q.add_argument("--encoder",choices=("cpu","cuda"),help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
