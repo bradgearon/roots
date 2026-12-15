@@ -13,12 +13,13 @@ namespace bridges {
 inline constexpr std::uint64_t file_cap=64ull*1024*1024;
 inline constexpr std::uint64_t tensor_cap=2ull*1024*1024;
 inline constexpr std::uint32_t record_cap=4096;
-inline void need(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
+// Distinct from the global runtime need() to avoid GGML ADL collisions.
+inline void bridge_require(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
 template<class T> inline void write(std::ostream& out,const T* p,std::size_t n){
-    out.write(reinterpret_cast<const char*>(p),std::streamsize(n*sizeof(T)));need(bool(out),"bridge write");
+    out.write(reinterpret_cast<const char*>(p),std::streamsize(n*sizeof(T)));bridge_require(bool(out),"bridge write");
 }
 template<class T> inline void read(std::istream& in,T* p,std::size_t n){
-    need(bool(in.read(reinterpret_cast<char*>(p),std::streamsize(n*sizeof(T)))),"truncated bridge record");
+    bridge_require(bool(in.read(reinterpret_cast<char*>(p),std::streamsize(n*sizeof(T)))),"truncated bridge record");
 }
 struct Tensor{
     std::uint32_t slot{};
@@ -27,7 +28,7 @@ struct Tensor{
 };
 inline std::size_t elements(const std::array<std::int64_t,4>& shape){
     std::uint64_t n=1;
-    for(auto v:shape){need(v>0&&std::uint64_t(v)<=tensor_cap/4/n,"bridge tensor extent");n*=std::uint64_t(v);}
+    for(auto v:shape){bridge_require(v>0&&std::uint64_t(v)<=tensor_cap/4/n,"bridge tensor extent");n*=std::uint64_t(v);}
     return std::size_t(n);
 }
 struct Record{
@@ -43,29 +44,29 @@ inline bool allowed(ggml_op op) noexcept{
 }
 inline bool shape_matches(const Tensor& a,const Tensor& b){return a.shape==b.shape;}
 inline void validate(const Record& r){
-    need(allowed(ggml_op(r.op))&&r.name.size()<=255&&r.output.slot&&
+    bridge_require(allowed(ggml_op(r.op))&&r.name.size()<=255&&r.output.slot&&
         r.inputs.size()>=1&&r.inputs.size()<=2,"unsupported bridge operation");
     auto tensor=[](const Tensor& t){
-        need(t.slot&&elements(t.shape)==t.values.size(),"bridge value extent");
-        for(auto v:t.values)need(std::isfinite(v),"nonfinite bridge activation");
+        bridge_require(t.slot&&elements(t.shape)==t.values.size(),"bridge value extent");
+        for(auto v:t.values)bridge_require(std::isfinite(v),"nonfinite bridge activation");
     };
     tensor(r.output);for(const auto& t:r.inputs)tensor(t);
     const auto& a=r.inputs[0];const auto& y=r.output;
     const auto op=ggml_op(r.op);
     if(op==GGML_OP_ADD||op==GGML_OP_MUL||op==GGML_OP_DIV){
-        need(r.inputs.size()==2&&shape_matches(a,y),"binary bridge geometry");
-        for(unsigned j=0;j<4;++j)need(y.shape[j]%r.inputs[1].shape[j]==0,"binary broadcast geometry");
+        bridge_require(r.inputs.size()==2&&shape_matches(a,y),"binary bridge geometry");
+        for(unsigned j=0;j<4;++j)bridge_require(y.shape[j]%r.inputs[1].shape[j]==0,"binary broadcast geometry");
     }else if(op==GGML_OP_SCALE||op==GGML_OP_RMS_NORM){
-        need(r.inputs.size()==1&&shape_matches(a,y),"unary bridge geometry");
+        bridge_require(r.inputs.size()==1&&shape_matches(a,y),"unary bridge geometry");
         float parameter=0;std::memcpy(&parameter,r.params.data(),sizeof(float));
-        need(std::isfinite(parameter)&&(op!=GGML_OP_RMS_NORM||parameter>0),"bridge scalar parameter");
+        bridge_require(std::isfinite(parameter)&&(op!=GGML_OP_RMS_NORM||parameter>0),"bridge scalar parameter");
     }else{
-        need(r.params[0]==GGML_GLU_OP_SWIGLU||r.params[0]==GGML_GLU_OP_GEGLU,"unsupported GLU variant");
-        need(r.params[1]==0||r.params[1]==1,"invalid GLU ordering");
-        if(r.inputs.size()==2)need(shape_matches(a,y)&&shape_matches(r.inputs[1],y),"two-input GLU geometry");
+        bridge_require(r.params[0]==GGML_GLU_OP_SWIGLU||r.params[0]==GGML_GLU_OP_GEGLU,"unsupported GLU variant");
+        bridge_require(r.params[1]==0||r.params[1]==1,"invalid GLU ordering");
+        if(r.inputs.size()==2)bridge_require(shape_matches(a,y)&&shape_matches(r.inputs[1],y),"two-input GLU geometry");
         else{
-            need(a.shape[0]==2*y.shape[0],"split GLU width");
-            for(unsigned j=1;j<4;++j)need(a.shape[j]==y.shape[j],"split GLU geometry");
+            bridge_require(a.shape[0]==2*y.shape[0],"split GLU width");
+            for(unsigned j=1;j<4;++j)bridge_require(a.shape[j]==y.shape[j],"split GLU geometry");
         }
     }
 }
@@ -88,7 +89,7 @@ inline Tensor load_tensor(std::istream& in){
 }
 inline Record load(std::istream& in){
     Record r;std::uint32_t h[3];read(in,h,3);
-    need(allowed(ggml_op(h[0]))&&h[1]>=1&&h[1]<=2&&h[2]<=255,"bridge record header");
+    bridge_require(allowed(ggml_op(h[0]))&&h[1]>=1&&h[1]<=2&&h[2]<=255,"bridge record header");
     r.op=h[0];read(in,r.params.data(),r.params.size());r.name.resize(h[2]);read(in,r.name.data(),r.name.size());
     for(unsigned i=0;i<h[1];++i)r.inputs.push_back(load_tensor(in));
     r.output=load_tensor(in);validate(r);return r;
@@ -130,7 +131,7 @@ inline Tensor describe(Trace& trace,const ggml_tensor* t){
     Tensor out;out.slot=trace.tensor(t);
     for(unsigned i=0;i<4;++i)out.shape[i]=t->ne[i];
     out.values.resize(elements(out.shape));
-    need(out.slot&&out.values.size()*sizeof(float)==ggml_nbytes(t),"bridge contiguous extent");
+    bridge_require(out.slot&&out.values.size()*sizeof(float)==ggml_nbytes(t),"bridge contiguous extent");
     return out;
 }
 inline void snapshot(const ggml_tensor* t,Tensor& dest){
@@ -140,7 +141,7 @@ struct Capture {
     const ggml_tensor* pending=nullptr;
     Record r;
     void before(ggml_backend_t b,ggml_tensor* const* nodes,int n){
-        need(!pending,"unretired bridge observation");
+        bridge_require(!pending,"unretired bridge observation");
         if(n!=1||!candidate(b,nodes[0]))return;
         auto& trace=*active;auto* node=nodes[0];
         if(trace.bridge_records>=record_cap||trace.bridge_bytes>=file_cap){
@@ -159,25 +160,25 @@ struct Capture {
     }
     void after(ggml_backend_t b,ggml_tensor* const* nodes,int n){
         if(!pending)return;
-        need(active&&n==1&&nodes[0]==pending,"bridge output window identity");
+        bridge_require(active&&n==1&&nodes[0]==pending,"bridge output window identity");
         ggml_backend_synchronize(b);snapshot(pending,r.output);pending=nullptr;
         auto& trace=*active;
         // Some otherwise eligible stock operations have nonfinite values or
         // unsupported scalar/layout parameters. Retain no executable claim.
         try{validate(r);}catch(const std::exception&){++trace.bridge_budget_skips;r={};return;}
         const auto* dir=std::getenv("ROOTS_RAX_COGNITION_BRIDGE_DIR");
-        need(dir&&*dir,"bridge plan requires ROOTS_RAX_COGNITION_BRIDGE_DIR");
+        bridge_require(dir&&*dir,"bridge plan requires ROOTS_RAX_COGNITION_BRIDGE_DIR");
         auto folder=std::filesystem::u8path(dir);std::filesystem::create_directories(folder);
         if(trace.bridge_file.empty()){
             trace.bridge_file="bridge-"+std::to_string(trace.started.time_since_epoch().count())+".rxb";
             const auto p=folder/trace.bridge_file;
-            need(!std::filesystem::exists(p),"bridge capture destination exists");
+            bridge_require(!std::filesystem::exists(p),"bridge capture destination exists");
             std::ofstream header(p,std::ios::binary);
-            write(header,"RAXBRG01",8);header.flush();need(bool(header),"bridge header flush");
+            write(header,"RAXBRG01",8);header.flush();bridge_require(bool(header),"bridge header flush");
             trace.bridge_bytes=8;
         }
         std::ofstream out(folder/trace.bridge_file,std::ios::binary|std::ios::app);
-        store(out,r);out.flush();need(bool(out),"bridge record flush");
+        store(out,r);out.flush();bridge_require(bool(out),"bridge record flush");
         trace.bridge_bytes+=bytes(r);++trace.bridge_records;r={};
     }
 };
