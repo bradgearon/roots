@@ -91,8 +91,8 @@ def main():
     p.add_argument("--disable-native-fusion", action="store_true", help="Diagnostic: use split native executables")
     p.add_argument("--disable-native-cache", action="store_true", help="Diagnostic: use RAX reference kernels without JIT executable cache")
     p.add_argument("--shadow-projections", action="store_true", help="Compare real backend projection outputs before replacing them; startup diagnostics only")
-    p.add_argument("--prepared-reuse", action="store_true", help="Share prepared Q8_0 inputs across adjacent native nodes")
-    p.add_argument("--native-pairs", action="store_true", help="Opt in to native Q8_0 projection pairs before stock GLU (implies prepared reuse)")
+    p.add_argument("--prepared-reuse", action="store_true", help="Share compatible prepared inputs across adjacent native nodes")
+    p.add_argument("--native-pairs", action="store_true", help="Opt in to exact native projection pairs before stock GLU (implies prepared reuse)")
     a = p.parse_args()
     if not (1 <= a.repeat <= 100 and 0 <= a.warmup <= 20 and 1 <= a.tokens <= 1024
             and 128 <= a.context <= 131072 and a.tokens < a.context

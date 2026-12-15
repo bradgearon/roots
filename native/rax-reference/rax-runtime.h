@@ -30,6 +30,20 @@ struct Plan {
     }
     bool operator!=(const Plan& p) const noexcept {return !(*this==p);}
 };
+// Activation layout is independent of model architecture, weight type
+// and row count. These are the only ordered routes with reusable scratch.
+constexpr unsigned prepared_layout(Route route) noexcept {
+    return route==Route::q8_1_ordered?1u:
+        (route==Route::q8_1_shared||route==Route::q8_1_paired)?2u:0u;
+}
+inline bool prepared_compatible(const Plan& a,const Plan& b) noexcept {
+    return prepared_layout(a.route)!=0&&prepared_layout(a.route)==prepared_layout(b.route)&&
+        a.cols==b.cols&&a.workspace_bytes==b.workspace_bytes&&a.high_offset==b.high_offset&&
+        a.low_offset==b.low_offset&&a.scale_offset==b.scale_offset&&a.group_width==b.group_width&&
+        a.group_count==b.group_count&&a.packed_words==b.packed_words;
+}
+static_assert(prepared_layout(Route::q8_1_ordered)==1&&prepared_layout(Route::q8_1_paired)==2&&
+    prepared_layout(Route::q8_1_shared)==2&&prepared_layout(Route::q8_1_compat)==0&&prepared_layout(Route::fp32)==0);
 // Supported GGML types: 2,3,6,7,8,12,13,14. Contiguous rows and experts.
 // q8_1_compat is a separately qualified numerical policy for types
 // 6,8,12,13,14; 32 activation codes plus half-rounded scale and sum.
@@ -69,9 +83,10 @@ cudaError_t submit_memo(const Plan& plan,const void* weights,std::size_t weight_
                    const float* input,std::size_t input_bytes,float* output,std::size_t output_bytes,
                    void* workspace,std::size_t workspace_bytes,cudaStream_t stream,
                    generic_memo::View view,unsigned tensor) noexcept;
-// Shared routes or Q8_0 q8_1_compat/q8_1_ordered/digit8/digit8_residual:
+// Ordered/shared routes, or Q8_0 q8_1_compat/digit8/digit8_residual:
 // reuse workspace from submit. Output rows may differ.
-// For Q8_0 the producer and consumer must use the identical route.
+// For ordered/shared routes use prepared_compatible to compare producer and consumer.
+// For legacy Q8_0 compat/digit routes use the identical route.
 // For shared routes, reuse the workspace produced by a successful submit
 // of q8_1_shared or q8_1_paired with the same input address, contents,
 // columns and stream. Both routes use the same workspace representation.

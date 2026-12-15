@@ -44,7 +44,7 @@ template<class Owner> class BasicRaxLive {
     struct PreparedInput {
         const ggml_tensor* tensor=nullptr;
         const void* data=nullptr;
-        unsigned cols=0;
+        Plan plan{};
         cudaStream_t stream=nullptr;
     };
     PreparedInput previous_prepared_{},current_prepared_{};
@@ -134,8 +134,7 @@ template<class Owner> class BasicRaxLive {
                !((glu->src[0]==a&&glu->src[1]==b)||(glu->src[0]==b&&glu->src[1]==a)))return false;
             Plan p{},q{};
             if(!geometry_owned(buft,a,p,true)||!geometry_owned(buft,b,q,true)||
-               p.type!=GGML_TYPE_Q8_0||q.type!=p.type||q.route!=p.route||p.route!=Route::q8_1_ordered||
-               q.cols!=p.cols||q.rows!=p.rows)return false;
+                !roots::rax2::runtime::prepared_compatible(p,q)||q.rows!=p.rows)return false;
             const auto eligible=[&](ggml_tensor* t,const Plan& plan){
                 auto it=s.records_.find(t->src[0]->data);
                 return it!=s.records_.end()&&it->second.plan==plan&&it->second.exact==3&&
@@ -227,13 +226,14 @@ template<class Owner> class BasicRaxLive {
                 cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
                     projection_input,ggml_nbytes(t->src[1]),
                     static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream,s.memo_,record.memo_id));
-            }else if(!trace&&s.backend_reuse_&&s.prepared_node_==t&&p.type==GGML_TYPE_Q8_0&&p.route==Route::q8_1_ordered){
+            }else if(!trace&&s.backend_reuse_&&s.prepared_node_==t&&roots::rax2::runtime::prepared_layout(p.route)){
                 const auto* x=t->src[1];const auto prior=s.previous_prepared_;
-                const bool reuse=prior.tensor==x&&prior.data==x->data&&prior.cols==p.cols&&prior.stream==stream;
+                const bool reuse=prior.tensor==x&&prior.data==x->data&&prior.stream==stream&&
+                    roots::rax2::runtime::prepared_compatible(prior.plan,p);
                 auto submit=reuse?roots::rax2::runtime::submit_prepared:roots::rax2::runtime::submit_materialized;
                 cuda_ok(submit(p,0,t->src[0]->data,p.weight_bytes,projection_input,ggml_nbytes(x),
                     static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
-                s.current_prepared_={x,x->data,p.cols,stream};
+                s.current_prepared_={x,x->data,p,stream};
                 s.backend_prepared_reuses_+=reuse;
             }else cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
                 projection_input,ggml_nbytes(t->src[1]),

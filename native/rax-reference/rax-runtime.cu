@@ -621,7 +621,7 @@ bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
 static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse,const generic_memo::View* memo=nullptr,unsigned tensor=0,bool materialize=false) noexcept {
-    if(reuse&&!shared_policy(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::q8_1_ordered||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
+    if(reuse&&!prepared_layout(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
     Plan canonical;
     if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
        weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)
