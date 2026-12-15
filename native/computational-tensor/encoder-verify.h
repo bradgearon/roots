@@ -136,7 +136,14 @@ static int rct_encoder_check(){
     rct_encode_verify::verify(q,inputs.front());
     double cpu=calibrated_error(q,w,inputs),gpu=rct_encode_verify::score(q,w,inputs);
     require(std::isfinite(gpu)&&std::abs(cpu-gpu)<2e-4,"GPU encoder calibration score");
-    std::cout<<"rct_gpu_encoder_check=yes blocks="<<rows<<" exact_assignment=yes hybrid_assignment=yes assembly_audit=yes score_parity=yes cpu_score="
+    for(unsigned bits:{6u,8u}){
+        auto wide=compress(w,{rows,cols,bits,0},64);
+        require(wide.size()==1,"wide encoder fixture variant");
+        rct_encode_verify::verify(wide.front(),inputs.front());
+        const auto reference=calibrated_error(wide.front(),w,inputs),device=rct_encode_verify::score(wide.front(),w,inputs);
+        require(std::isfinite(device)&&std::abs(reference-device)<2e-4,"wide dictionary calibration parity");
+    }
+    std::cout<<"rct_gpu_encoder_check=yes wide_dictionary_check=yes blocks="<<rows<<" exact_assignment=yes hybrid_assignment=yes assembly_audit=yes score_parity=yes cpu_score="
         <<cpu<<" gpu_score="<<gpu<<std::endl;
     return 0;
 }
