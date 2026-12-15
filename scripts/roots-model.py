@@ -1023,6 +1023,8 @@ def encode_rct(a,entry,source,info,engine,probe):
             digest=sha(dst)
             records.append((i,n,digest))
             shutil.copyfile(prior/f"encode-{i}.log",entry/f"encode-{i}.log")
+            activation=prior/"calibration"/f"{i}.rch"
+            if a.quality_search and activation.is_file():link_or_copy(activation,work/f"{i}.rch")
             progress("units",j+1,len(selected),"Copying completed archives","matrices")
         stage(4,"Tensor encoding","Skipped: completed local archives reused; native quality and integrity checks still required")
         progress("detail","reuse",f"Reused {len(records)} matrices without reencoding")
@@ -1100,6 +1102,7 @@ def encode_rct(a,entry,source,info,engine,probe):
                 raise
         records=[records_by_id[row[0]] for row in selected]
     write_selection(entry/"encoded-selection.txt",selected)
+    all_encoded={row[0]:(row,rec) for row,rec in zip(selected,records)}
     search_fallback=False
     portfolio=[]
     if a.resident_compile:
@@ -1167,7 +1170,8 @@ def encode_rct(a,entry,source,info,engine,probe):
             values["host_overflow_allowed"]=a.rct_layers!=256
             # Logical representation includes CPU weights; compare GPU allocation, not total model bytes.
             if values["measured_candidate_gpu_delta_bytes"]>a.gpu_budget_bytes:reasons.append("gpu_budget")
-        values.update(label=label,selected_matrices=len(selected),logical_savings_pct=savings,rejected_by=reasons,measured=True)
+        values.update(label=label,selected_matrices=len(selected),matrix_ids=[row[0] for row in selected],
+            logical_savings_pct=savings,rejected_by=reasons,measured=True)
         quality_attempts.append({k:(None if isinstance(v,float) and not math.isfinite(v) else v) for k,v in values.items()})
         atomic_json(quality_report,dict(thresholds=dict(min_agreement=a.min_agreement,max_kl=a.max_kl,max_nll=a.max_nll,min_relative_tps=a.min_relative_tps,min_savings_pct=a.min_savings_pct),attempts=quality_attempts))
         detail=f"{label}: {len(selected)} matrices, savings={savings:.2f}%, top1={values['top1_agreement']:.4f}, KL={values['mean_kl']:.4f}, NLL={values['teacher_nll_delta']:.4f}, stock={stock_tps:.2f} t/s, packed={packed_tps:.2f} t/s, rejected={','.join(reasons) or 'none'}"
@@ -1203,10 +1207,84 @@ def encode_rct(a,entry,source,info,engine,probe):
             ok,quality=qualify("quality-"+label)
             if ok:ok,quality=qualify("quality-full-"+label,"full")
             if ok:break
+        if not ok and a.dictionary_bits>5:
+            # One bounded repair round. Reuse captured activations and
+            # immutable original weights, never train on the quality prompts.
+            # Keep the original archives/logs and only replace private trial
+            # paths via rename (they may initially be hard links).
+            measured=[v for v in quality_attempts if v.get("measured") and v.get("matrix_ids") and
+                all(v.get(k) is not None for k in ("top1_agreement","mean_kl","teacher_nll_delta","relative_decode_tps"))]
+            def deficit(v):
+                return (max(0,a.min_agreement-v["top1_agreement"])+
+                    max(0,v["mean_kl"]-a.max_kl)+max(0,v["teacher_nll_delta"]-a.max_nll)+
+                    max(0,a.min_relative_tps-v["relative_decode_tps"]))
+            if measured:
+                best=min(measured,key=deficit)
+                repair_pairs=[all_encoded[i] for i in best["matrix_ids"]]
+                repair_dir=entry/"repair";repair_dir.mkdir(exist_ok=True)
+                repair_selection=repair_dir/"selection.txt"
+                write_selection(repair_selection,[row for row,_ in repair_pairs])
+                def receipt_for(i,log=None):
+                    q=fields((log or entry/f"encode-{i}.log").read_text(encoding="utf-8",errors="replace"),"rct_whole_matrix_encoded=yes")
+                    require(len(q)==1,"repair matrix receipt")
+                    return q[0]
+                def preparation(q):
+                    tiles=int(q["tiles"])
+                    return sum(int(q.get(f"bits{bits}_tiles",0))*n for bits,n in ((5,48),(6,80),(8,272)))/max(1,tiles) or 48
+                speed_only=all(reason=="minimum_throughput" for reason in best["rejected_by"])
+                def impact(pair):
+                    row,rec=pair;q=receipt_for(row[0])
+                    return row[5]*(preparation(q) if speed_only else float(q["calibration_max"])**2)
+                changes=[];repaired=[]
+                available=[p for p in repair_pairs if (work/f"{p[0][0]}.rch").is_file()]
+                chosen=sorted(available,key=impact,reverse=True)[:4]
+                if chosen:progress("detail","repair",f"Reencoding {len(chosen)} high-impact matrices; all other archives retained")
+                for row,rec in chosen:
+                    i=row[0];old=receipt_for(i)
+                    # Accuracy repair keeps full allowed width; speed repair
+                    # tries a narrower dictionary and one feedback pass.
+                    width=6 if speed_only and preparation(old)>80 else 5 if speed_only else a.dictionary_bits
+                    image=repair_dir/f"{i}.rwm";log=repair_dir/f"encode-{i}.log"
+                    repair_env=dict(env,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,
+                        ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_ENCODE_THREADS=str(a.encode_threads),
+                        ROOTS_RCT_REFINE_PASSES=str(max(1,a.refine_passes)),ROOTS_RCT_DICTIONARY_BITS=str(width),
+                        ROOTS_RCT_ADAPTIVE_ERROR=str(a.adaptive_error))
+                    try:
+                        run([probe,"encode",package/"base.gguf",repair_selection,i,work,image],log,timeout=7200,env=repair_env)
+                        q=receipt_for(i,log);n=image.stat().st_size
+                        require(int(q["id"])==i and q["tensor"]==row[-1] and int(q["weights"])==row[1]*row[2] and int(q["stored_bytes"])==n,"repair archive identity")
+                        require(0<n<=256*MIB and int(q["measured_tiles"])==int(q["tiles"]),"repair coverage")
+                        error=float(q["calibration_max"]);old_error=float(old["calibration_max"])
+                        require(math.isfinite(error) and error>=0,"repair error")
+                        improved=(preparation(q)<preparation(old) and error<=old_error+0.005) if speed_only else error<old_error
+                        if improved and n<row[5]:
+                            backup=repair_dir/f"{i}.original.rwm";backup_log=repair_dir/f"{i}.original.log"
+                            link_or_copy(weights/f"{i}.rwm",backup)
+                            shutil.copyfile(entry/f"encode-{i}.log",backup_log)
+                            digest=sha(image)
+                            os.replace(image,weights/f"{i}.rwm");os.replace(log,entry/f"encode-{i}.log")
+                            all_encoded[i]=(row,(i,n,digest));repaired.append(i)
+                        changes.append(dict(id=i,width_limit=width,old_error=old_error,new_error=error,
+                            old_lookup=preparation(old),new_lookup=preparation(q),accepted=i in repaired))
+                    except (ValueError,OSError,subprocess.SubprocessError) as exc:
+                        changes.append(dict(id=i,accepted=False,error=str(exc)))
+                atomic_json(repair_dir/"repair-report.json",dict(strategy="speed" if speed_only else "quality",changes=changes))
+                if repaired:
+                    pairs=[all_encoded[i] for i in best["matrix_ids"]]
+                    selected=[row for row,_ in pairs];records=[rec for _,rec in pairs]
+                    a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
+                    pairs=[(row,rec) for row,rec in pairs if int(re.match(r"blk\.(\d+)\.",row[-1])[1])>=first]
+                    if pairs:
+                        selected=[row for row,_ in pairs];records=[rec for _,rec in pairs]
+                        env["ROOTS_RCT_CANDIDATE_GPU_LAYERS"]=str(a.rct_layers)
+                        write_selection(selection,selected)
+                        ok,quality=qualify("quality-repaired")
+                        if ok:ok,quality=qualify("quality-full-repaired","full")
+                if not chosen:progress("detail","repair","No retained activation captures; existing archives not changed")
         if not ok:
             measured=[v for v in quality_attempts if v.get("measured")]
             details="; ".join(f"{v['label']}: {v['logical_savings_pct']:.2f}% saved, {v['compressed_decode_tps']:.1f}/{v['stock_decode_tps']:.1f} t/s, rejected={','.join(v['rejected_by'])}" for v in measured[-3:])
-            raise ValueError(f"No alternate representation mix met all targets. {details or 'Minimum savings not attainable at this placement'}; report: {quality_report}; reuse: --resume {entry} --dictionary-bits {a.dictionary_bits}")
+            raise ValueError(f"No alternate representation mix or bounded repair met all targets. {details or 'Minimum savings not attainable at this placement'}; report: {quality_report}; reuse: --resume {entry} --dictionary-bits {a.dictionary_bits}")
     if not ok and a.resident_compile:
         # Drop the least favorable measured calibration-risk/savings
         # candidates first, never below the requested memory target.
@@ -1263,6 +1341,7 @@ def encode_rct(a,entry,source,info,engine,probe):
             original_bytes=row[5],archive_bytes=rec[1],dictionary_width_tiles=widths or None))
     quality["remaining_representation"]="original_quantized_weights (RAX eligible where supported)"
     quality["dictionary_bits_limit"]=a.dictionary_bits
+    quality["automatic_repair_report"]=str(entry/"repair"/"repair-report.json") if (entry/"repair"/"repair-report.json").exists() else None
     quality["encoder"]=a.encoder
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
