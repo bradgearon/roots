@@ -99,7 +99,7 @@ struct Plan{Shape shape;bool relu;};
 inline Plan compile(const Program& p){
     auto s=p.shape;
     if(!s.rows||s.rows>2048||s.cols<256||s.cols>4096||s.cols%256||
-       (s.bits!=4&&s.bits!=5)||s.corrections>64||
+       (s.bits!=4&&s.bits!=5&&s.bits!=6&&s.bits!=8)||s.corrections>64||
        p.code.empty()||p.code.size()>2||p.code[0]!=Op::matvec_rvq||
        (p.code.size()==2&&p.code[1]!=Op::relu))
         throw std::invalid_argument("invalid RCP-RVQ typed assembly plan");

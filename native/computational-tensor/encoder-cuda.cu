@@ -108,7 +108,7 @@ __global__ void dense(const float* w,const float* x,double* y,unsigned rows,unsi
 }
 void assign(const float* w,std::size_t blocks,unsigned groups,const std::int8_t* dict,
     unsigned entries,const double* h,const std::uint16_t* initial,std::uint16_t* scales,std::uint8_t* ids){
-    if(!w||!dict||!initial||!scales||!ids||!blocks||blocks>32768||entries!=32||groups>1024||(groups&&!h))
+    if(!w||!dict||!initial||!scales||!ids||!blocks||blocks>32768||(entries!=32&&entries!=64&&entries!=256)||groups>1024||(groups&&!h))
         throw std::invalid_argument("GPU encoding assignment extent");
     check(cudaSetDevice(0));
     static thread_local Workspace ws;

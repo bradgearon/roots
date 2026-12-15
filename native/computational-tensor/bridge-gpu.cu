@@ -866,7 +866,7 @@ __global__ void rwm_lookup(const GatherTile* tiles,const int32_t* ids,float* out
 struct MatrixFastTile{
     PageView codes,extra,scales;
     const I8* dict;const I8* residual;
-    unsigned col,groups,blocks,corrections,extra_bytes,lut_offset;
+    unsigned col,groups,blocks,corrections,extra_bytes,lut_offset,bits;
     bool wide,prepare;
 };
 template<unsigned B>
@@ -888,14 +888,20 @@ __device__ __forceinline__ unsigned rwm_sparse_selector(PageView p,unsigned at,u
     if(shift>22)v|=p.get(idx+1)<<(32-shift);
     return v&1023u;
 }
+__device__ __forceinline__ unsigned rwm_base_selector(const MatrixFastTile& t,unsigned b,unsigned lane){
+    if(t.bits==5)return rwm_aligned_bits<5>(t.codes,b*10,lane);
+    if(t.bits==6)return rwm_aligned_bits<6>(t.codes,b*12,lane);
+    return rwm_aligned_bits<8>(t.codes,b*16,lane);
+}
 __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table,unsigned cols,std::size_t table_stride){
     x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
     const auto t=plan[blockIdx.y];
     if(!t.prepare)return;
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=t.groups*48)return;
-    unsigned g=i/48,j=i%48;
-    const I8* d=j<32?t.dict+j*4:t.residual+(j-32)*4;
+    const unsigned entries=1u<<t.bits,stride=entries+16;
+    if(i>=t.groups*stride)return;
+    unsigned g=i/stride,j=i%stride;
+    const I8* d=j<entries?t.dict+j*4:t.residual+(j-entries)*4;
     float v=0;
     for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
     table[t.lut_offset+i]=v;
@@ -907,21 +913,21 @@ __device__ __forceinline__ void rwm_row(const MatrixFastTile* plan,const float* 
     unsigned first=(row/2048)*column_tiles,local=row%2048;
     float total=0;
     for(unsigned c=0;c<column_tiles;++c){
-        auto t=plan[first+c];const float* lut=table+t.lut_offset;
+        auto t=plan[first+c];const float* lut=table+t.lut_offset;const unsigned entries=1u<<t.bits,stride=entries+16;
         float sum=0;
         for(unsigned b0=warp;b0<t.blocks;b0+=4){
             unsigned b=local*t.blocks+b0,g=b0*64+lane;
-            unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
-            unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
-            float v=lut[g*48+a]+lut[(g+32)*48+h];
+            unsigned a=rwm_base_selector(t,b,lane);
+            unsigned h=rwm_base_selector(t,b,lane+32);
+            float v=lut[g*stride+a]+lut[(g+32)*stride+h];
             if(t.corrections==64){
                 unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
                 unsigned w=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
-                v+=lut[g*48+32+u]+lut[(g+32)*48+32+w];
+                v+=lut[g*stride+entries+u]+lut[(g+32)*stride+entries+w];
             }else{
                 for(unsigned j=lane;j<t.corrections;j+=32){
                     unsigned id=rwm_sparse_selector(t.extra,b*t.extra_bytes,j);
-                    v+=lut[(b0*64+(id>>4))*48+32+(id&15)];
+                    v+=lut[(b0*64+(id>>4))*stride+entries+(id&15)];
                 }
             }
             for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
@@ -958,9 +964,10 @@ __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* 
     const auto t=plan[blockIdx.y];
     if(!t.prepare)return;
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=t.groups*48)return;
-    unsigned g=i/48,j=i%48;
-    const I8* d=j<32?t.dict+j*4:t.residual+(j-32)*4;
+    const unsigned entries=1u<<t.bits,stride=entries+16;
+    if(i>=t.groups*stride)return;
+    unsigned g=i/stride,j=i%stride;
+    const I8* d=j<entries?t.dict+j*4:t.residual+(j-entries)*4;
     float v=0;
     for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
     table[t.lut_offset+i]=v;
@@ -981,24 +988,24 @@ __device__ __forceinline__ void rwm_warp_row(const MatrixFastTile* plan,const fl
     const unsigned first=(row/2048)*column_tiles,local=row%2048;
     float total=0;
     for(unsigned c=0;c<column_tiles;++c){
-        const auto t=plan[first+c];const float* lut=table+t.lut_offset;
+        const auto t=plan[first+c];const float* lut=table+t.lut_offset;const unsigned entries=1u<<t.bits,stride=entries+16;
         float partial[4]={0,0,0,0};
         for(unsigned b0=0;b0<t.blocks;b0+=4){
 #pragma unroll
             for(unsigned w=0;w<4;++w){
                 if(b0+w>=t.blocks)continue;
                 const unsigned block=b0+w,b=local*t.blocks+block,g=block*64+lane;
-                const unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
-                const unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
-                float v=lut[g*48+a]+lut[(g+32)*48+h];
+                const unsigned a=rwm_base_selector(t,b,lane);
+                const unsigned h=rwm_base_selector(t,b,lane+32);
+                float v=lut[g*stride+a]+lut[(g+32)*stride+h];
                 if(t.corrections==64){
                     const unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
                     const unsigned z=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
-                    v+=lut[g*48+32+u]+lut[(g+32)*48+32+z];
+                    v+=lut[g*stride+entries+u]+lut[(g+32)*stride+entries+z];
                 }else{
                     for(unsigned j=lane;j<t.corrections;j+=32){
                         const unsigned id=rwm_sparse_selector(t.extra,b*t.extra_bytes,j);
-                        v+=lut[(block*64+(id>>4))*48+32+(id&15)];
+                        v+=lut[(block*64+(id>>4))*stride+entries+(id&15)];
                     }
                 }
                 for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
@@ -1108,7 +1115,7 @@ std::size_t batch_workspace_bytes(const std::shared_ptr<BatchWorkspace>& owner)n
 struct ResidentMatrix::Impl{
     unsigned rows,cols,ops;int device;Metrics m;
     MatrixMode mode=MatrixMode::legacy;
-    unsigned column_tiles=0,max_groups=0,batch_tokens=1;
+    unsigned column_tiles=0,max_lut_values=0,batch_tokens=1;
     bool warp_rows=[](){const auto* v=std::getenv("ROOTS_RCT_WARP_ROWS");return v&&std::string_view(v)=="1";}();
     std::size_t table_stride=0;
     StreamOwner stream;
@@ -1134,7 +1141,7 @@ struct ResidentMatrix::Impl{
         column_tiles=(cols+4095)/4096;
         for(auto& t:p.tiles){
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
-            max_groups=std::max(max_groups,s.groups());
+            max_lut_values=std::max(max_lut_values,s.groups()*(s.entries()+16));
         }
         if(mode==MatrixMode::fused_direct){
             const char* value=std::getenv("ROOTS_RCT_BATCH_TOKENS");
@@ -1215,7 +1222,7 @@ struct ResidentMatrix::Impl{
             for(std::size_t i=0;i<tiles.size();++i){
                 const auto& t=tiles[i];const auto& o=*t.w;auto sh=o.s;
                 descriptors.push_back({o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,t.col,sh.groups(),sh.tiles(),
-                    sh.corrections,sh.extra_bytes(),lut_layout.offsets.at(i),o.wide,bool(lut_layout.prepare.at(i))});
+                    sh.corrections,sh.extra_bytes(),lut_layout.offsets.at(i),sh.bits,o.wide,bool(lut_layout.prepare.at(i))});
             }
             fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);
             std::vector<MatrixFastTile> preparations;preparations.reserve(lut_layout.unique_tables);
@@ -1245,13 +1252,13 @@ struct ResidentMatrix::Impl{
         // Batch only actual multi-token prefill; never change decode.
         auto submit_batch=[&](float* table){
             if(tokens==1){
-                dim3 grid((max_groups*48+255)/256,prepare_count);
+                dim3 grid((max_lut_values+255)/256,prepare_count);
                 rwm_single_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,memo_hit);
                 if(warp_rows)rwm_warp_rows<<<(rows+3)/4,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
                 else rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
                 return;
             }
-            dim3 grid((max_groups*48+255)/256,prepare_count,tokens);
+            dim3 grid((max_lut_values+255)/256,prepare_count,tokens);
             rwm_fast_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,cols,table_stride);
             dim3 output_grid(rows,tokens);
             rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,table_stride);
@@ -1277,7 +1284,13 @@ struct ResidentMatrix::Impl{
             auto& o=*t.w;auto sh=o.s;auto* x=input.p+t.col;
             float_lut<<<(sh.groups()*sh.entries()+255)/256,256,0,s>>>(o.d.p,x,lut.p,sh.groups(),sh.entries());
             float_lut<<<(sh.groups()*16+255)/256,256,0,s>>>(o.rd.p,x,rlut.p,sh.groups(),16);
-            if(sh.corrections==64)project_launch<5,true>(o,lut.p,rlut.p,tmp.p,false,s);
+            if(sh.bits==8){
+                if(sh.corrections==64)project_launch<8,true>(o,lut.p,rlut.p,tmp.p,false,s);
+                else project_launch<8,false>(o,lut.p,rlut.p,tmp.p,false,s);
+            }else if(sh.bits==6){
+                if(sh.corrections==64)project_launch<6,true>(o,lut.p,rlut.p,tmp.p,false,s);
+                else project_launch<6,false>(o,lut.p,rlut.p,tmp.p,false,s);
+            }else if(sh.corrections==64)project_launch<5,true>(o,lut.p,rlut.p,tmp.p,false,s);
             else project_launch<5,false>(o,lut.p,rlut.p,tmp.p,false,s);
             ffn_accumulate<<<(sh.rows+255)/256,256,0,s>>>(output.p+t.row,tmp.p,sh.rows);
         }
@@ -1340,7 +1353,7 @@ struct ResidentProjectionGroup::Impl {
     std::array<unsigned,3> offsets{};
     std::shared_ptr<BatchWorkspace> workspace;
     Device<MatrixFastTile> plan,preparations;
-    unsigned count=0,cols=0,max_rows=0,max_groups=0,batch=0,prepare_count=0;
+    unsigned count=0,cols=0,max_rows=0,max_lut_values=0,batch=0,prepare_count=0;
     std::size_t stride=0,shared=0;
     std::uint64_t saved=0;
     int device=-1;
@@ -1359,7 +1372,7 @@ ResidentProjectionGroup::ResidentProjectionGroup(const std::vector<ResidentMatri
         if(m.batch_workspace!=g->workspace||m.device!=g->device||m.cols!=g->cols)return;
         g->warp_rows&=m.warp_rows;
         g->matrices[i]=&m;g->max_rows=std::max(g->max_rows,m.rows);
-        g->max_groups=std::max(g->max_groups,m.max_groups);
+        g->max_lut_values=std::max(g->max_lut_values,m.max_lut_values);
     }
     const auto layout=compile_projection_lut(programs);
     if(!layout.words||layout.words>g->workspace->words||layout.unique_tables>65535)return;
@@ -1373,7 +1386,7 @@ ResidentProjectionGroup::ResidentProjectionGroup(const std::vector<ResidentMatri
             const auto& o=*tile.w;const auto sh=o.s;
             const auto j=rows.size();
             MatrixFastTile d{o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,tile.col,sh.groups(),sh.tiles(),
-                sh.corrections,sh.extra_bytes(),layout.offsets[j],o.wide,bool(layout.prepare[j])};
+                sh.corrections,sh.extra_bytes(),layout.offsets[j],sh.bits,o.wide,bool(layout.prepare[j])};
             rows.push_back(d);if(d.prepare)prep.push_back(d);
         }
     }
@@ -1420,7 +1433,7 @@ bool ResidentProjectionGroup::matmul(const float* input,float* const* outputs,un
             const auto& m=*g.matrices[i];
             bindings.items[i]={g.plan.p+g.offsets[i],outputs[i]+std::size_t(j)*m.rows,m.rows,m.column_tiles};
         }
-        dim3 prep_grid((g.max_groups*48+255)/256,g.prepare_count,n);
+        dim3 prep_grid((g.max_lut_values+255)/256,g.prepare_count,n);
         rwm_fast_lut<<<prep_grid,256,0,s>>>(g.preparations.p,input+std::size_t(j)*g.cols,table,g.cols,g.stride);
         // Honor the chosen compressed decode geometry in grouped windows
         // as well as standalone matrices. Preserve the existing batch path.

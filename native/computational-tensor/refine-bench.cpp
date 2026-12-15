@@ -252,7 +252,7 @@ static std::vector<Packed> compress(const std::vector<float>& w,Shape shape,int 
 static void validate(const Packed& p){
     auto s=p.s;
     require(s.rows && s.rows<=2048 && s.cols>=256 && s.cols<=4096 && s.cols%256==0 &&
-            (s.bits==4 || s.bits==5) && s.corrections<=64,"bad packed shape");
+            (s.bits==4 || s.bits==5 || s.bits==6 || s.bits==8) && s.corrections<=64,"bad packed shape");
     require(p.dict.size()==s.entries()*4 && p.residual.size()==64 &&
             p.scales.size()==p.blocks() && p.codes.size()==p.blocks()*s.base_bytes() &&
             p.extra.size()==p.blocks()*s.extra_bytes(),"bad payload lengths");
