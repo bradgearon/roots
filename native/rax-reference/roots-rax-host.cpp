@@ -2,6 +2,7 @@
 // No HTTP socket, remote file loading, or raw pointer RPC here.
 #include "model-runtime-api.h"
 #include "cognition-bridge-replay.h"
+#include "cognition-mixed.h"
 
 namespace {
 using namespace rax_page;
@@ -52,6 +53,9 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==5&&std::string_view(argv[1])=="--invoke-mixed")
+        return roots::rax2::cognition::mixed::run(std::filesystem::u8path(argv[2]),
+            std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]));
     if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
