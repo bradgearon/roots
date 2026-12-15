@@ -36,12 +36,15 @@ struct DenseProjectionOwner {
             catch(...){owner.failure=std::current_exception();return false;}}};
     void decode(llama_context* ctx,Token token,bool audit){
         failure=nullptr;
+        const bool native=roots::rax2::cognition::bridges::native_capture(false)&&!audit;
+        roots::rax2::cognition::bridges::NativeCaptureScope capture(native);
         auto prev=roots_live_graph_set(audit?&hook:
-            roots::rax2::cognition::bridges::capture_enabled()?&bridge_hook:nullptr);
+            roots::rax2::cognition::bridges::capture_enabled()&&!native?&bridge_hook:nullptr);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
         const auto result=llama_decode(ctx,llama_batch_get_one(&token,1));
         llama_synchronize(ctx);
         if(failure)std::rethrow_exception(failure);
+        capture.check();
         need(result==0,"dense native decode failed");
     }
 };

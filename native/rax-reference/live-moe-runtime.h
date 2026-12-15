@@ -522,14 +522,19 @@ class Hook{
     }
     static int window(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
         auto& h=self(u);for(int i=0;i<n;++i)if(h.node(nodes[i])){n=i?i:1;break;}
+        if(roots::rax2::cognition::bridges::native_capture(true))return n;
         return roots::rax2::cognition::bridges::limit(b,nodes,n);
     }
     static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
-        auto& h=self(u);try{h.bridge_.before(b,nodes,n);return true;}
+        auto& h=self(u);try{
+            if(!roots::rax2::cognition::bridges::native_capture(true))h.bridge_.before(b,nodes,n);
+            return true;}
         catch(...){h.failure_=std::current_exception();return false;}
     }
     static bool after_stock(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
-        auto& h=self(u);try{h.bridge_.after(b,nodes,n);return true;}
+        auto& h=self(u);try{
+            if(!roots::rax2::cognition::bridges::native_capture(true))h.bridge_.after(b,nodes,n);
+            return true;}
         catch(...){h.failure_=std::current_exception();return false;}
     }
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
@@ -549,10 +554,13 @@ public:
     void decode(llama_context* ctx,Token token){
         seen_.clear();executed_.clear();
         if(cache_)cache_->begin_token();
+        roots::rax2::cognition::bridges::NativeCaptureScope capture(
+            roots::rax2::cognition::bridges::native_capture(true));
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
         auto status=llama_decode(ctx,llama_batch_get_one(&token,1));llama_synchronize(ctx);
         if(failure_)std::rethrow_exception(failure_);
+        capture.check();
         need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),
             "paged decode requires complete selected tensor coverage");
         for(const auto& spec:catalog_.specs)need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,
