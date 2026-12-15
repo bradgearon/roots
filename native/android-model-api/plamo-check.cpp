@@ -127,7 +127,7 @@ int main(int argc,char** argv)try{
 #ifdef ROOTS_MOBILE_VULKAN
         if(device!="cpu"){
             try{vk=std::make_unique<rt::dma::VulkanDevice>();}catch(...){if(device=="vulkan")throw;}
-            if(vk){vk->map(f,"vk",budget);provider=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*vk,"vk",device=="vulkan");endpoint="vk";}
+            if(vk){vk->map(f,"vk",std::min(budget,vk->heap_bytes()));provider=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*vk,"vk",device=="vulkan");endpoint="vk";}
         }
 #else
         check(device!="vulkan","Vulkan not built");
