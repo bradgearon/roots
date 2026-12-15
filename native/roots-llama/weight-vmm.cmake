@@ -46,7 +46,7 @@ extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*
     return old;
 }
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
-    if (roots_rax_current && ctx.device == 0 && ctx.curr_stream_no == 0 && dst->op == GGML_OP_MUL_MAT) {
+    if (roots_rax_current && ctx.device == 0 && ctx.curr_stream_no == 0 && (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_MUL_MAT_ID)) {
         const int rc = roots_rax_current->submit(roots_rax_current->user,
             ggml_backend_cuda_buffer_type(ctx.device), dst, ctx.stream());
         if (rc == 2) {

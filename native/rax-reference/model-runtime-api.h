@@ -568,7 +568,7 @@ private:
         need(long_input.size()<capacity_,"fixed verification prompt exceeds context");
         const unsigned long_predictions=std::min(requested_verify,unsigned(capacity_-long_input.size()));
         const auto long_stock=generate(catalog_,nullptr,long_input,long_predictions);
-        dense_rax_=std::make_unique<DenseRax>(dense_owner_,4,"all");
+        dense_rax_=std::make_unique<DenseRax>(dense_owner_,4,"all",catalog_.routed_resident);
         dense_audit_=true;
         std::uint64_t exact=0;std::size_t positions=0;
         const auto shadow=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
@@ -751,7 +751,8 @@ public:
             <<" dense_used_matrices="<<(dense_rax_?dense_rax_->backend_used_matrices():0)
             <<" dense_counter_scope=host_only"
             <<" rax_profile="<<dense_profile_<<" rax_admission_reason="<<dense_admission_reason_
-            <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?"stock":"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
+            <<" routed_host_submissions="<<(dense_rax_?dense_rax_->routed_submissions():0)
+            <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){

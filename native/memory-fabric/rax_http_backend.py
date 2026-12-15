@@ -204,7 +204,7 @@ class RaxDecoder:
                 (record["status"] == "ready") != (values["gpu_free_bytes"] >= values["floor_bytes"] and
                                                       values["gpu_weight_charge_bytes"] <= values["effective_cap_bytes"])):
                 raise ValueError("invalid dense residency status")
-            if record.get("model_route") == "routed_resident" and record.get("routed_kernel") != "stock":
+            if record.get("model_route") == "routed_resident" and record.get("routed_kernel") not in ("stock", "qualified_resident"):
                 raise ValueError("invalid fixed routed kernel status")
             if self.capacity and (self.status_data.get("model_route") != record.get("model_route") or
                                   self.capacity != values["context_capacity"] or self.vocab != values["vocab"] or
