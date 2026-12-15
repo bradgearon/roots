@@ -4,7 +4,7 @@
 using namespace roots::rax2::cognition;
 static void need(bool ok){if(!ok)throw std::runtime_error("cognition trace contract");}
 int main(int argc,char** argv)try{
-    need(argc==2&&Trace::path(),"trace fixture path");
+    need(argc==2&&Trace::path());
     const auto output=std::filesystem::path(argv[1]);
     std::error_code ec;std::filesystem::remove(output,ec);
     Trace t(4);Sample x{},y{};x.fill(1);y.fill(-1);
