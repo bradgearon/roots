@@ -9,6 +9,10 @@
 #include <map>
 #include <string_view>
 
+// The generated RCT runtime currently defines its execution owner at global
+// scope. Forward-declare that actual type, not a second namespaced class.
+struct Whole;
+
 namespace runnable {
 template<class Owner> class BasicRaxLive {
     using Plan=roots::rax2::runtime::Plan;
@@ -352,6 +356,7 @@ public:
     std::uint64_t groups()const{return groups_;}
     std::uint64_t stock_windows()const{return stock_windows_;}
 };
-struct Whole;
+// RCT workers and memoization must refer to the existing execution owner.
+using Whole=::Whole;
 using RaxLive=BasicRaxLive<Whole>;
 }
