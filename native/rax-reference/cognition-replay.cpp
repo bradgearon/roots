@@ -31,7 +31,9 @@ template<class T> struct Device {
 struct Stream{cudaStream_t s=nullptr;Stream(){ck(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));}~Stream(){if(s)cudaStreamDestroy(s);}};
 int main(int argc,char** argv)try{
     static_assert(std::endian::native==std::endian::little);
-    need(argc==2||argc==3,"usage: rax-cognition-replay package.rxc [full-output.f32]");
+    const bool invoke=argc==5&&std::string(argv[2])=="--invoke";
+    need(invoke||argc==2||argc==3,
+         "usage: rax-cognition-replay package.rxc [full-output.f32] | package.rxc --invoke inputs.bin output.f32");
     const std::filesystem::path source(argv[1]);
     const auto bytes=std::filesystem::file_size(source);
     std::ifstream in(source,std::ios::binary);need(bool(in),"open replay package");
@@ -70,9 +72,20 @@ int main(int argc,char** argv)try{
     Device<float> x(cols),y(std::size_t(rows)*slots);
     Device<std::int32_t> ids(slots);Device<std::uint32_t> status(slots);
     Device<std::uint8_t> work(p.workspace_bytes);Stream stream;
+    std::ifstream supplied;
+    std::uint64_t trials=cases;
+    if(invoke){
+        const std::filesystem::path path(argv[3]);
+        const auto input_size=std::filesystem::file_size(path);
+        const auto record=p.id_bytes+p.input_bytes;
+        need(record&&input_size&&input_size%record==0,"invocation input extent");
+        trials=input_size/record;
+        need(trials<=4096&&trials*p.output_bytes<=512ull*1024*1024,"invocation budget");
+        supplied.open(path,std::ios::binary);need(bool(supplied),"open invocation inputs");
+    }
     std::ofstream full;
-    if(argc==3){
-        const std::filesystem::path destination(argv[2]);
+    if(invoke||argc==3){
+        const std::filesystem::path destination(argv[invoke?4:2]);
         need(!std::filesystem::exists(destination),"full-output destination exists");
         full.open(destination,std::ios::binary);need(bool(full),"open full output");
     }
@@ -80,8 +93,10 @@ int main(int argc,char** argv)try{
     std::vector<std::int32_t> selected(slots);
     std::size_t exact=0,total=0,native=0;
     float max_abs=0;
-    for(unsigned trial=0;trial<cases;++trial){
-        read(in,selected.data(),selected.size());read(in,input.data(),input.size());read(in,oracle.data(),oracle.size());
+    for(unsigned trial=0;trial<trials;++trial){
+        auto& source_stream=invoke?static_cast<std::istream&>(supplied):static_cast<std::istream&>(in);
+        read(source_stream,selected.data(),selected.size());read(source_stream,input.data(),input.size());
+        if(!invoke)read(in,oracle.data(),oracle.size());
         for(auto id:selected)need(id>=0&&unsigned(id)<experts&&regions[id].address,"case references absent weight");
         for(auto v:input)need(std::isfinite(v),"nonfinite input");
         for(auto v:oracle)need(std::isfinite(v),"nonfinite oracle");
@@ -98,20 +113,29 @@ int main(int argc,char** argv)try{
         auto got=y.download();
         for(auto v:got)need(std::isfinite(v),"nonfinite replay output");
         unsigned matched=0;
-        for(unsigned j=0;j<slots;++j)for(unsigned k=0;k<width;++k){
+        if(!invoke)for(unsigned j=0;j<slots;++j)for(unsigned k=0;k<width;++k){
             const float a=got[std::size_t(j)*rows+k],b=oracle[std::size_t(j)*width+k];
             matched+=std::bit_cast<std::uint32_t>(a)==std::bit_cast<std::uint32_t>(b);
             max_abs=std::max(max_abs,std::fabs(a-b));
         }
-        total+=oracle.size();exact+=matched;native+=!executable.empty();
-        std::cout<<"rax_cognition_replay_case="<<trial<<" exact="<<matched<<"/"<<oracle.size()
-            <<" executable="<<(executable.empty()?"static":executable)<<std::endl;
+        native+=!executable.empty();
+        if(!invoke){
+            total+=oracle.size();exact+=matched;
+            std::cout<<"rax_cognition_replay_case="<<trial<<" exact="<<matched<<"/"<<oracle.size()
+                <<" executable="<<(executable.empty()?"static":executable)<<std::endl;
+        }else std::cout<<"rax_cognition_invoke_case="<<trial<<" executable="
+                <<(executable.empty()?"static":executable)<<std::endl;
         if(full.is_open()){
             full.write(reinterpret_cast<const char*>(got.data()),std::streamsize(got.size()*sizeof(float)));
             need(bool(full),"full output write");
         }
     }
     if(full.is_open()){full.flush();need(bool(full),"full output flush");}
+    if(invoke){
+        std::cout<<"rax_cognition_projection_invoke=yes cases="<<trials<<" native_calls="<<native
+            <<" output_bytes="<<trials*p.output_bytes<<" model_loaded=no"<<std::endl;
+        return 0;
+    }
     std::cout<<"rax_cognition_projection_replay="<<(exact==total?"yes":"no")<<" cases="<<cases
         <<" exact_samples="<<exact<<"/"<<total<<" max_abs="<<max_abs<<" native_calls="<<native
         <<" weight_bytes="<<std::uint64_t(count)*p.matrix.expert_bytes

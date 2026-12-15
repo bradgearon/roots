@@ -109,7 +109,18 @@ def self_test():
         assert struct.unpack_from("<I",raw,48+one)==(2,) and raw[52+one:52+2*one]==b"\x03"*one
         assert struct.unpack_from("<2i",raw,52+2*one)==(2,0)
         assert r["weight_bytes"]==one*2
-    print("rax_cognition_package_self_test=yes")
+        dense=root/"dense.gguf";dout=root/"dense.rxc"
+        dn=b"unfamiliar.projection"
+        dh=b"GGUF"+struct.pack("<IQQQ",3,1,0,len(dn))+dn+struct.pack("<I2QIQ",2,32,16,8,0)
+        dense.write_bytes(dh+b"\0"*((-len(dh))%32)+b"\x04"*(16*34))
+        f.update(model=dense.name,binding=dn.decode(),execution_kind="dense",type=8,
+            rows=16,cols=32,experts=1,slots=1,route=4,sample_width=16,expert_ids=[0],
+            cases=[dict(expert_ids=[0],input=[0.0]*32,expected_output_prefixes=[[0.0]*16])])
+        fixture.write_text(json.dumps(f),encoding="utf-8")
+        dr=package(fixture,dense,dout)
+        assert dout.read_bytes()[:8]==b"RAXCG002" and dr["weight_bytes"]==16*34
+        assert dr["full_output_oracle"] and dr["execution_kind"]=="dense"
+    print("rax_cognition_package_self_test=yes dense=yes routed=yes")
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

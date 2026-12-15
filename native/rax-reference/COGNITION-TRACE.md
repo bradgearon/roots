@@ -105,3 +105,39 @@ No tokenizer or model owner is loaded. This is a replayable projection fragment,
 not an independent comparison program. Treat only locally generated packages
 as trusted research inputs. Keep source model/license and bindings with any
 retained package; no automatic promotion or publication into Willow.
+
+## Automatic cognition compiler
+
+Run `roots.cmd cognition MODEL.gguf --out OUTPUT --skills comparison,arithmetic,parity`
+(or python scripts/roots-cognition.py). It builds the existing host and the
+standalone replay target, owns a native teacher process using the existing
+RaxDecoder transport, inspects GGUF metadata, generates balanced labeled
+operand pairs, and scans admitted final-prompt projections. It ranks binding
+candidates using only discovery cases; each selected binding receives a new
+held-out test set, exact original-input control and three paired donor swaps.
+The original source model stays fixed. The teacher is retired before extracting
+and replaying each fragment. RAXCG002 adds fixed-resident dense replay;
+RAXCG001 remains compatible with old routed fixtures. Full-row output fixtures
+are mandatory for automatic publication; native executable keys are checked
+against actual cache files. Results, failed candidates, and source binding
+metadata are preserved in compiler-report.json and catalog.json, with partial
+request journal and raw traces. No model architecture or expert ID is assumed
+by the discovery driver, but the existing RAX host still determines eligible
+architectures, numeric formats and projection coverage. Stock fallback and
+incorrect teacher answers are recorded rather than admitted. Use an isolated
+GPU run and a fresh output directory. A pinned existing host build is preferred;
+--llama-source is needed for first-time host configuration. The default candidate
+budget is 256 MiB per projection. The manifest reports full-coordinate replay
+qualification separately from held-out causal evidence. It is not an autonomous
+text-to-answer program, a complete extracted model graph, or a Willow admission.
+
+The standalone executable also accepts `PACKAGE --invoke INPUT.bin OUTPUT.f32`.
+Each little-endian input record consists of the original int32 expert IDs in
+slot order (dense: one ID equal to zero), followed by cols FP32 activations.
+It accepts multiple records, preserves original slot order, rejects unknown
+expert bindings and writes full FP32 output rows per slot. It does not require
+or receive expected outputs. The compiler separately verifies the invocation
+interface against one recorded full output after replay passes. This checks the
+interface, not novel-task generalization. Validation recognition scores use
+frozen discovery examples; the answer-specific contrast threshold is a
+predeclared descriptive heuristic, not proof of necessary or sufficient cognition.
