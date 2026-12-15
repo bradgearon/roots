@@ -14,7 +14,7 @@ inline void capture_topology(Trace& trace,const ggml_tensor* root) {
         const auto* t=pending.back();pending.pop_back();
         const auto id=trace.tensor(t);
         if(!id){trace.graph_truncated=true;continue;}
-        if(trace.graph_seen.contains(id))continue;
+        if(trace.graph_seen.find(id)!=trace.graph_seen.end())continue;
         if(trace.graph_nodes.size()>=cap){trace.graph_truncated=true;return;}
         trace.graph_seen.insert(id);
         Trace::GraphNode n;
@@ -26,7 +26,7 @@ inline void capture_topology(Trace& trace,const ggml_tensor* root) {
             const auto k=trace.tensor(p);
             if(!k){trace.graph_truncated=true;return;}
             n.parents.push_back(k);
-            if(!trace.graph_seen.contains(k))pending.push_back(p);
+            if(trace.graph_seen.find(k)==trace.graph_seen.end())pending.push_back(p);
         };
         for(int j=0;j<GGML_MAX_SRC;++j)parent(t->src[j]);
         // View ancestry may not appear as a normal source on every graph.
