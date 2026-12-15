@@ -3,6 +3,7 @@
 #include "model-runtime-api.h"
 #include "cognition-bridge-replay.h"
 #include "cognition-mixed.h"
+#include "cognition-routed-chain.h"
 
 namespace {
 using namespace rax_page;
@@ -53,6 +54,10 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==5&&(std::string_view(argv[1])=="--invoke-routed-chain"||std::string_view(argv[1])=="--invoke-routed-chain-final"))
+        return roots::rax2::cognition::routed_chain::run(std::filesystem::u8path(argv[2]),
+            std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),
+            std::string_view(argv[1])=="--invoke-routed-chain-final");
     if(argc==5&&std::string_view(argv[1])=="--invoke-mixed")
         return roots::rax2::cognition::mixed::run(std::filesystem::u8path(argv[2]),
             std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]));
