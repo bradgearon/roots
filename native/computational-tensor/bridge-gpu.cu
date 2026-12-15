@@ -5,6 +5,7 @@
 #include "expert-pipeline.h"
 #include "ffn-executable.h"
 #include "whole-matrix.h"
+#include "packed-matrix-image.h"
 #include "../rax-reference/generic-operation-memo.cuh"
 #include "runtime-batch-workspace.h"
 #include <mutex>
@@ -19,11 +20,16 @@ extern "C" void roots_rct_batch_counters(std::uint64_t* launches,std::uint64_t* 
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 template<class T>struct Device {
     T* p=nullptr;
+    bool owns=true;
     Device()=default;
     Device(const Device&)=delete;
     Device& operator=(const Device&)=delete;
-    ~Device(){if(p)cudaFree(p);}
+    ~Device(){if(p&&owns)cudaFree(p);}
     void alloc(std::size_t n){if(n)ck(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));}
+    void bind(U8* base,std::size_t extent,PackedSpan r){
+        ffn_require(!p&&r.offset<=extent&&r.bytes<=extent-r.offset&&r.offset%alignof(T)==0&&r.bytes%sizeof(T)==0,"packed device binding");
+        owns=false;p=r.bytes?reinterpret_cast<T*>(base+r.offset):nullptr;
+    }
     void upload(const std::vector<T>& h,roots::memory::packed_dma_upload* dma=nullptr){
         if(h.empty())return;
         if(dma)dma->append(p,h.data(),h.size()*sizeof(T));
@@ -38,6 +44,9 @@ struct DeviceStream {
     explicit DeviceStream(const Stream& s){
         data.alloc(s.compressed?s.packed.payload.size():s.raw.size());
         if(s.compressed){desc.alloc(s.packed.desc.size());offsets.alloc(s.packed.offset.size());}
+    }
+    DeviceStream(U8* base,std::size_t bytes,const PackedStreamLayout& layout){
+        data.bind(base,bytes,layout.data);desc.bind(base,bytes,layout.descriptors);offsets.bind(base,bytes,layout.offsets);
     }
     std::size_t upload(const Stream& s,roots::memory::packed_dma_upload* dma=nullptr){
         if(s.compressed){data.upload(s.packed.payload,dma);desc.upload(s.packed.desc,dma);offsets.upload(s.packed.offset,dma);}
@@ -147,6 +156,10 @@ struct ResidentWeights{
       c(o.codes),e(o.extra),sc(o.scales.stream){
         d.alloc(o.dict.size());rd.alloc(o.residual.size());
         if(!defer_upload)upload(o);
+    }
+    ResidentWeights(const Object& o,U8* base,std::size_t bytes,const PackedTileLayout& t):s(o.shape),wide(o.scales.wide),
+      c(base,bytes,t.codes),e(base,bytes,t.extra),sc(base,bytes,t.scales){
+        d.bind(base,bytes,t.dict);rd.bind(base,bytes,t.residual);
     }
     void upload(const Object& o,roots::memory::packed_dma_upload* dma=nullptr){
         c.upload(o.codes,dma);e.upload(o.extra,dma);sc.upload(o.scales.stream,dma);
@@ -1055,6 +1068,8 @@ struct ResidentMatrix::Impl{
     unsigned column_tiles=0,max_groups=0,batch_tokens=1;
     std::size_t table_stride=0;
     StreamOwner stream;
+    // Destroy the non-owning tile views before releasing their single slab.
+    Device<U8> weight_slab;
     struct Entry{unsigned row,col;std::unique_ptr<ResidentWeights> w;};
     std::vector<Entry> tiles;
     Device<float> input,output,tmp,lut,rlut;
@@ -1111,9 +1126,20 @@ struct ResidentMatrix::Impl{
             // for every temporary dictionary candidate.
             for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object)});
         }else{
-            // Allocate the complete group before scheduling copies: cudaMalloc
-            // between DMA submissions could serialize the transfer stream.
-            for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,true)});
+            const bool slab=mode==MatrixMode::fused_direct;
+            PackedMatrixImage image;
+            if(slab){
+                image=compile_packed_matrix_image(p,m.weight_bytes);
+                m.weight_bytes=image.bytes.size();
+                ffn_require(m.weight_bytes<=budget&&m.scratch_bytes<=budget-m.weight_bytes&&m.weight_bytes<=free&&m.scratch_bytes<=free-m.weight_bytes,"RWM1 slab budget");
+                weight_slab.alloc(image.bytes.size());
+                for(std::size_t i=0;i<p.tiles.size();++i){
+                    const auto& t=p.tiles[i];
+                    tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,weight_slab.p,image.bytes.size(),image.tiles[i])});
+                }
+            }else{
+                for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,true)});
+            }
             std::shared_ptr<PackedBuildUpload> upload;
             if(construction_upload_enabled){
                 if(!construction_upload)construction_upload=std::make_shared<PackedBuildUpload>();
@@ -1122,7 +1148,8 @@ struct ResidentMatrix::Impl{
             auto& dma=upload->dma;
             const auto bytes=dma.bytes(),calls=dma.calls();
             try{
-                for(std::size_t i=0;i<tiles.size();++i)tiles[i].w->upload(p.tiles[i].object,&dma);
+                if(slab)dma.append(weight_slab.p,image.bytes.data(),image.bytes.size());
+                else for(std::size_t i=0;i<tiles.size();++i)tiles[i].w->upload(p.tiles[i].object,&dma);
                 dma.finish();
             }catch(...){dma.finish();throw;}
             m.packed_dma_bytes=dma.bytes()-bytes;m.packed_dma_calls=dma.calls()-calls;
