@@ -427,6 +427,21 @@ private:
         auto feed=[&](Token token){
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
+            if(auto* trace=roots::rax2::cognition::active;
+               trace&&trace->intervention.enabled()&&position==input.size()-1){
+                // First answer-token distribution, before sampling. Include
+                // token text to support model-neutral downstream evaluation.
+                (void)top_finite(result,nv_);
+                std::vector<unsigned> order(nv_);
+                for(unsigned j=0;j<nv_;++j)order[j]=j;
+                const auto count=std::min<unsigned>(32,nv_);
+                std::partial_sort(order.begin(),order.begin()+count,order.end(),
+                    [&](unsigned a,unsigned b){return result[a]!=result[b]?result[a]>result[b]:a<b;});
+                for(unsigned j=0;j<count;++j){
+                    const auto id=order[j];
+                    trace->first_logits.push_back({id,result[id],piece(Token(id))});
+                }
+            }
             if(observe)observe(position,token,result);
             ++position;
             return result;
@@ -720,6 +735,18 @@ public:
         auto out=[&]{
             if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n);
             roots::rax2::cognition::Trace trace(input.size());
+            try{trace.intervention=roots::rax2::cognition::Intervention::local();}
+            catch(const std::exception& e){throw RequestError(e.what());}
+            if(trace.intervention.enabled()){
+                // Do not mix an intentionally perturbed experiment with
+                // persisted operation state. Ordinary requests unchanged.
+                if(catalog_.operation_memo_slots||persistent_)
+                    throw RequestError("disable operation memo and persistent cache for cognition intervention");
+                const auto found=std::find_if(epoch.specs.begin(),epoch.specs.end(),[&](const auto& spec){
+                    return spec.name==trace.intervention.binding&&trace.intervention.expert<spec.experts;
+                });
+                if(found==epoch.specs.end())throw RequestError("intervention target not in mapped catalog");
+            }
             const auto before=executor.selected_slots();
             auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n);}();
             // Each mapped projection selects eight experts, independently

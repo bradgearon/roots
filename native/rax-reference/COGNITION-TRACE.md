@@ -54,3 +54,20 @@ before publishing any independently executable group into Whirlwind/Willow.
 This covers the retained fixed-resident and mapped routed MoE runners. RCT
 invocation tracing is a separate extension. The schema is model-neutral;
 raw tensor names and executable keys remain model/backend-specific bindings.
+
+## Local intervention experiment (mapped MoE only)
+
+Set `ROOTS_RAX_COGNITION_INTERVENTION` on the traced server to an explicit local
+plan file. At each mapped request boundary the host reads one line of the form
+`observe blk.19.ffn_gate_up_exps.weight 118` or `zero blk.19.ffn_gate_up_exps.weight 118`.
+The target is the final prompt position only. Full input and selected output
+vectors are captured before any zeroing, and first-token top-32 logits are
+recorded. A zero intervention clears the selected gate/up projection output
+slot on the same ordered stream before the next graph consumer. The router,
+weights, and ordinary API remain unchanged. The trace distinguishes target
+absence from applied interventions. Do not use this diagnostic on production
+requests; use an isolated local server, with operation memo and persistence
+disabled. `tests/rax-cognition-intervention.py` controls the file between
+sequential requests and compares baseline, candidate and matched-control
+interventions. This is a causal perturbation experiment, not cognitive program
+admission. It does not extract the full downstream FFN or model graph.

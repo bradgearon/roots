@@ -101,11 +101,15 @@ struct MatrixLutLayout {
     std::vector<unsigned char> prepare;
     std::size_t words=0,unique_tables=0,unshared_words=0;
 };
-inline MatrixLutLayout compile_matrix_lut(const MatrixProgram& p){
+inline MatrixLutLayout compile_projection_lut(const std::vector<const MatrixProgram*>& programs){
     using Key=std::tuple<unsigned,unsigned,std::vector<I8>,std::vector<I8>>;
     std::map<Key,unsigned> seen;
     MatrixLutLayout result;
-    for(const auto& tile:p.tiles){
+    ffn_require(!programs.empty()&&programs.size()<=3&&programs.front(),"RWM1 projection group extent");
+    const auto cols=programs.front()->cols;
+    for(const auto* p:programs){
+        ffn_require(p&&p->cols==cols&&(p->ops&1),"RWM1 shared activation geometry");
+        for(const auto& tile:p->tiles){
         const auto& o=tile.object;
         ffn_require(o.shape.bits==5&&o.shape.groups()&&o.dict.size()==128&&o.residual.size()==64,"RWM1 LUT dictionary geometry");
         const auto words=std::size_t(o.shape.groups())*48;
@@ -115,10 +119,14 @@ inline MatrixLutLayout compile_matrix_lut(const MatrixProgram& p){
         result.offsets.push_back(it->second);result.prepare.push_back(inserted?1:0);
         result.unshared_words+=words;
         if(inserted){result.words+=words;++result.unique_tables;}
+        }
     }
     return result;
 }
+inline MatrixLutLayout compile_matrix_lut(const MatrixProgram& p){return compile_projection_lut({&p});}
+class ResidentProjectionGroup;
 class ResidentMatrix {
+    friend class ResidentProjectionGroup;
     struct Impl;std::unique_ptr<Impl> p_;
 public:
     struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0,lut_tables=0,lut_shared_tables=0,lut_saved_bytes=0,packed_dma_bytes=0,packed_dma_calls=0;};
@@ -131,5 +139,19 @@ public:
     bool matmul_memo(const float* input,float* output,void* stream,roots::rax2::generic_memo::View view,unsigned tensor);
     void lookup(const int32_t* ids,float* output,unsigned tokens,void* stream);
     Metrics metrics()const;
+};
+// A bounded, immutable plan for two or three independent projections
+// sharing exactly one activation. No output pointers are retained.
+class ResidentProjectionGroup {
+    struct Impl;std::unique_ptr<Impl> p_;
+public:
+    ResidentProjectionGroup(const std::vector<ResidentMatrix*>& matrices,
+                            const std::vector<const MatrixProgram*>& programs);
+    ~ResidentProjectionGroup();
+    ResidentProjectionGroup(const ResidentProjectionGroup&)=delete;
+    ResidentProjectionGroup& operator=(const ResidentProjectionGroup&)=delete;
+    bool matmul(const float* input,float* const* outputs,unsigned tokens,void* stream);
+    std::size_t shared_tables()const noexcept;
+    std::uint64_t launch_pairs_saved()const noexcept;
 };
 }

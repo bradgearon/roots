@@ -34,6 +34,21 @@ int main(int argc,char** argv)try{
     need(raw.find("weight\\\"")!=std::string::npos&&raw.find("\"x\":[1,1")!=std::string::npos);
     need(raw.find("\"expert_ids\":[9,2,5,2,8,1,4,3]")!=std::string::npos);
     need(raw.find("\"memo_hit\":true")!=std::string::npos);
-    std::cout<<"rax_cognition_trace_contract=yes steps=7 routed=yes\n";
+    std::istringstream spec("zero blk.19.ffn_gate_up_exps.weight 118");
+    auto intervention=Intervention::parse(spec);
+    need(intervention.enabled()&&intervention.zero&&intervention.expert==118);
+    Trace research(2);research.intervention=intervention;
+    research.step(0);need(!research.intervention_target(intervention.binding));
+    research.step(1);need(research.intervention_target(intervention.binding));
+    need(!research.intervention_target("other"));
+    bool rejected=false;
+    try{std::istringstream invalid("zero binding -1");(void)Intervention::parse(invalid);}
+    catch(const std::exception&){rejected=true;}
+    need(rejected);
+    research.intervention_visits=1;research.intervention_slots={4};
+    research.intervention_zeroed=1;research.full_input={1,2};research.full_output={3,4};
+    research.first_logits.push_back({1,2.5f,"A"});
+    research.write("research_fixture",0,true);
+    std::cout<<"rax_cognition_trace_contract=yes steps=7 routed=yes intervention=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

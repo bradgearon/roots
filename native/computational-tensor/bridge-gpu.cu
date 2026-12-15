@@ -891,14 +891,12 @@ __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* ta
     for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[t.col+g*4+z],v);
     table[t.lut_offset+i]=v;
 }
-__global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
-                             float* out,unsigned rows,unsigned column_tiles,std::size_t table_stride){
-    table+=std::size_t(blockIdx.y)*table_stride;out+=std::size_t(blockIdx.y)*rows;
+__device__ __forceinline__ void rwm_row(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles,float* partial){
     unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
     if(row>=rows)return;
     unsigned first=(row/2048)*column_tiles,local=row%2048;
     float total=0;
-    __shared__ float partial[4];
     for(unsigned c=0;c<column_tiles;++c){
         auto t=plan[first+c];const float* lut=table+t.lut_offset;
         float sum=0;
@@ -928,6 +926,24 @@ __global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
         __syncthreads();
     }
     if(!threadIdx.x)out[row]=total;
+}
+__global__ void rwm_fast_rows(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles,std::size_t table_stride){
+    __shared__ float partial[4];
+    rwm_row(plan,table+std::size_t(blockIdx.y)*table_stride,
+        out+std::size_t(blockIdx.y)*rows,rows,column_tiles,partial);
+}
+struct GroupOutput {
+    const MatrixFastTile* plan;
+    float* output;
+    unsigned rows,columns;
+};
+struct GroupOutputs {GroupOutput items[3];};
+__global__ void rwm_group_rows(GroupOutputs group,const float* table,std::size_t stride){
+    const auto t=group.items[blockIdx.z];
+    __shared__ float partial[4];
+    rwm_row(t.plan,table+std::size_t(blockIdx.y)*stride,
+        t.output+std::size_t(blockIdx.y)*t.rows,t.rows,t.columns,partial);
 }
 __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* table,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
@@ -1074,7 +1090,8 @@ struct ResidentMatrix::Impl{
     std::vector<Entry> tiles;
     Device<float> input,output,tmp,lut,rlut;
     Device<GatherTile> gather;
-    Device<MatrixFastTile> fast_plan;
+    Device<MatrixFastTile> fast_plan,fast_prepare;
+    unsigned prepare_count=0;
     Device<float> fast_table;
     std::shared_ptr<BatchWorkspace> batch_workspace;
     GraphOwner graph;
@@ -1113,7 +1130,7 @@ struct ResidentMatrix::Impl{
                 // to this matrix. The aggregate Whole budget sums exactly
                 // the final arena capacity plus private allocation bytes.
                 auto private_tokens=batch_workspace?0:batch_tokens;
-                m.scratch_bytes+=fast_entries*private_tokens*sizeof(float)+p.tiles.size()*sizeof(MatrixFastTile);
+                m.scratch_bytes+=fast_entries*private_tokens*sizeof(float)+(p.tiles.size()+lut_layout.unique_tables)*sizeof(MatrixFastTile);
                 if(batch_workspace)m.scratch_bytes+=batch_workspace->growth(fast_entries*batch_tokens);
             }
         }
@@ -1173,6 +1190,10 @@ struct ResidentMatrix::Impl{
                     sh.corrections,sh.extra_bytes(),lut_layout.offsets.at(i),o.wide,bool(lut_layout.prepare.at(i))});
             }
             fast_plan.alloc(descriptors.size());fast_plan.upload(descriptors);
+            std::vector<MatrixFastTile> preparations;preparations.reserve(lut_layout.unique_tables);
+            for(const auto& d:descriptors)if(d.prepare)preparations.push_back(d);
+            prepare_count=unsigned(preparations.size());
+            fast_prepare.alloc(prepare_count);fast_prepare.upload(preparations);
             if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
             else fast_table.alloc(fast_entries*batch_tokens);
         }
@@ -1196,13 +1217,13 @@ struct ResidentMatrix::Impl{
         // Batch only actual multi-token prefill; never change decode.
         auto submit_batch=[&](float* table){
             if(tokens==1){
-                dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()));
-                rwm_single_lut<<<grid,256,0,s>>>(fast_plan.p,x,table,memo_hit);
+                dim3 grid((max_groups*48+255)/256,prepare_count);
+                rwm_single_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,memo_hit);
                 rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
                 return;
             }
-            dim3 grid((max_groups*48+255)/256,unsigned(tiles.size()),tokens);
-            rwm_fast_lut<<<grid,256,0,s>>>(fast_plan.p,x,table,cols,table_stride);
+            dim3 grid((max_groups*48+255)/256,prepare_count,tokens);
+            rwm_fast_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,cols,table_stride);
             dim3 output_grid(rows,tokens);
             rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,table_stride);
         };
@@ -1284,4 +1305,100 @@ void ResidentMatrix::lookup(const int32_t* ids,float* output,unsigned tokens,voi
     ck(cudaGetLastError());++g.m.lookup_calls;
 }
 ResidentMatrix::Metrics ResidentMatrix::metrics()const{return p_->m;}
+
+struct ResidentProjectionGroup::Impl {
+    std::array<ResidentMatrix::Impl*,3> matrices{};
+    std::array<unsigned,3> offsets{};
+    std::shared_ptr<BatchWorkspace> workspace;
+    Device<MatrixFastTile> plan,preparations;
+    unsigned count=0,cols=0,max_rows=0,max_groups=0,batch=0,prepare_count=0;
+    std::size_t stride=0,shared=0;
+    std::uint64_t saved=0;
+    int device=-1;
+};
+ResidentProjectionGroup::ResidentProjectionGroup(const std::vector<ResidentMatrix*>& matrices,
+        const std::vector<const MatrixProgram*>& programs){
+    if(matrices.size()<2||matrices.size()>3||matrices.size()!=programs.size())return;
+    auto g=std::make_unique<Impl>();
+    for(std::size_t i=0;i<matrices.size();++i){
+        if(!matrices[i]||!programs[i])return;
+        auto& m=*matrices[i]->p_;
+        if(m.mode!=MatrixMode::fused_direct||!(m.ops&1)||!m.batch_workspace||
+            !m.batch_workspace->sealed||m.rows!=programs[i]->rows||m.cols!=programs[i]->cols)return;
+        if(!i){g->workspace=m.batch_workspace;g->device=m.device;g->cols=m.cols;}
+        if(m.batch_workspace!=g->workspace||m.device!=g->device||m.cols!=g->cols)return;
+        g->matrices[i]=&m;g->max_rows=std::max(g->max_rows,m.rows);
+        g->max_groups=std::max(g->max_groups,m.max_groups);
+    }
+    const auto layout=compile_projection_lut(programs);
+    if(!layout.words||layout.words>g->workspace->words||layout.unique_tables>65535)return;
+    g->stride=layout.words;g->batch=unsigned(std::min<std::size_t>(16,g->workspace->words/g->stride));
+    g->count=unsigned(matrices.size());g->shared=layout.offsets.size()-layout.unique_tables;
+    std::vector<MatrixFastTile> rows,prep;
+    rows.reserve(layout.offsets.size());prep.reserve(layout.unique_tables);
+    for(unsigned i=0;i<g->count;++i){
+        const auto& m=*g->matrices[i];g->offsets[i]=unsigned(rows.size());
+        for(const auto& tile:m.tiles){
+            const auto& o=*tile.w;const auto sh=o.s;
+            const auto j=rows.size();
+            MatrixFastTile d{o.c.view(),o.e.view(),o.sc.view(),o.d.p,o.rd.p,tile.col,sh.groups(),sh.tiles(),
+                sh.corrections,sh.extra_bytes(),layout.offsets[j],o.wide,bool(layout.prepare[j])};
+            rows.push_back(d);if(d.prepare)prep.push_back(d);
+        }
+    }
+    // Cache only immutable descriptors; reuse the existing bounded LUT
+    // arena. No activation or output data is retained between invocations.
+    ck(cudaSetDevice(g->device));
+    g->plan.alloc(rows.size());g->plan.upload(rows);
+    g->prepare_count=unsigned(prep.size());
+    g->preparations.alloc(prep.size());g->preparations.upload(prep);
+    p_=std::move(g);
+}
+ResidentProjectionGroup::~ResidentProjectionGroup()=default;
+bool ResidentProjectionGroup::matmul(const float* input,float* const* outputs,unsigned tokens,void* stream){
+    if(!p_||!input||!outputs||!stream||!tokens||tokens>128)return false;
+    auto& g=*p_;
+    const unsigned launches=(tokens+g.batch-1)/g.batch;
+    unsigned separate=0;
+    for(unsigned i=0;i<g.count;++i){
+        const auto& m=*g.matrices[i];
+        separate+=(tokens+m.batch_tokens-1)/m.batch_tokens;
+    }
+    if(launches>=separate)return false; // no launch-count regression
+    const auto overlap=[](const void* a,std::size_t an,const void* b,std::size_t bn){
+        const auto x=reinterpret_cast<std::uintptr_t>(a),y=reinterpret_cast<std::uintptr_t>(b);
+        return x<=y?y-x<an:x-y<bn;
+    };
+    const auto input_bytes=std::size_t(tokens)*g.cols*sizeof(float);
+    for(unsigned i=0;i<g.count;++i){
+        const auto size=std::size_t(tokens)*g.matrices[i]->rows*sizeof(float);
+        if(!outputs[i]||overlap(input,input_bytes,outputs[i],size))return false;
+        for(unsigned j=0;j<i;++j)
+            if(overlap(outputs[j],std::size_t(tokens)*g.matrices[j]->rows*sizeof(float),outputs[i],size))return false;
+    }
+    ck(cudaSetDevice(g.device));
+    g.matrices[0]->ptr(input);
+    for(unsigned i=0;i<g.count;++i)g.matrices[i]->ptr(outputs[i]);
+    auto s=reinterpret_cast<cudaStream_t>(stream);
+    std::lock_guard<std::mutex> lock(g.workspace->mutex);
+    for(unsigned j=0;j<tokens;){
+        const unsigned n=std::min(g.batch,tokens-j);
+        auto* table=g.workspace->acquire(s,g.stride*n,g.device);
+        GroupOutputs bindings{};
+        for(unsigned i=0;i<g.count;++i){
+            const auto& m=*g.matrices[i];
+            bindings.items[i]={g.plan.p+g.offsets[i],outputs[i]+std::size_t(j)*m.rows,m.rows,m.column_tiles};
+        }
+        dim3 prep_grid((g.max_groups*48+255)/256,g.prepare_count,n);
+        rwm_fast_lut<<<prep_grid,256,0,s>>>(g.preparations.p,input+std::size_t(j)*g.cols,table,g.cols,g.stride);
+        rwm_group_rows<<<dim3(g.max_rows,n,g.count),128,0,s>>>(bindings,table,g.stride);
+        ck(cudaGetLastError());g.workspace->release(s);
+        ++rwm_direct_batches;rwm_direct_tokens+=std::uint64_t(n)*g.count;j+=n;
+    }
+    for(unsigned i=0;i<g.count;++i)++g.matrices[i]->m.matmul_calls;
+    g.saved+=separate-launches;
+    return true;
+}
+std::size_t ResidentProjectionGroup::shared_tables()const noexcept{return p_?p_->shared:0;}
+std::uint64_t ResidentProjectionGroup::launch_pairs_saved()const noexcept{return p_?p_->saved:0;}
 }
