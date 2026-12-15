@@ -467,6 +467,15 @@ def native_executable(name,explicit=None):
     if value:return Path(value).resolve()
     raise ValueError(f"{name} native backend not installed; specify --host or add it to PATH")
 
+def normal_runtime_policy(env,full_audit=False):
+    if not full_audit:
+        # Opt-in memoization; its qualification can otherwise generate
+        # three entire responses before the server accepts a request.
+        env.setdefault("ROOTS_RAX_OPERATION_MEMO_MIB","0")
+        env.setdefault("ROOTS_RAX_PROMPT_MEMO_MIB","0")
+        env.setdefault("ROOTS_RCT_RUNTIME_AUDIT","0")
+    return env
+
 def service(a):
     require(1024<=a.port<=65535,"port bounds")
     env=dict(os.environ)
@@ -515,6 +524,9 @@ def service(a):
                 cmd.extend(["--startup-route","mapped"])
         elif a.map:raise ValueError("Packed compact plans require their existing packed map; use an ordinary RCT bundle for repair")
         if a.rax!="plan":cmd.extend(["--rax-live","0" if a.rax=="off" else "4","--rax-backend-filter","all" if a.rax=="off" else a.rax])
+        elif "--rax-live" not in p["args"] and p["config"].get("rax","auto")!="off":cmd.extend(["--rax-live","4","--rax-backend-filter","all"])
+        normal_runtime_policy(env,a.full_audit)
+        if not a.full_audit:cmd.extend(["--verify-base","0","--audit-workers","0"])
     return subprocess.run(cmd,env=env,check=False).returncode
 
 def encoded_checkpoint(cache,key):
@@ -1618,6 +1630,8 @@ def rct_launch(a,serve=False):
     require(512<=ctx<=8192 and 1<=tokens<=1024,"RCT context/token bounds")
     cmd=[str(engine),"--package",p["package"],"--speed","--ctx",ctx,"--tokens",tokens,*flags]
     if p.get("bundle_index"):cmd+=["--bundle-index",p["bundle_index"]]
+    if not (a.full_audit or a.verify_source or a.benchmark):cmd+=["--verify-base","0","--audit-workers","0"]
+    if a.rax=="plan" and "--rax-live" not in flags and c.get("rax","auto")!="off":cmd+=["--rax-live","4","--rax-backend-filter","all"]
     for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
         if value is not None:
             require(1<=value<=128,"thread bounds");cmd += [flag,value]
@@ -1631,6 +1645,7 @@ def rct_launch(a,serve=False):
     else:print("roots_execution_storage=mapped no_explicit_array=yes",file=sys.stderr,flush=True)
     chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
     env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full_audit else chosen.get("qualification","full"))
+    normal_runtime_policy(env,a.full_audit or bool(a.benchmark))
     if workers:
         print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner remote_mesh=no",file=sys.stderr,flush=True)
     return [str(v) for v in cmd],env
@@ -1905,6 +1920,7 @@ def main(argv=None):
     serve.add_argument("--selection")
     serve.add_argument("--rax",choices=("plan","all","q6","off"),default="plan")
     serve.add_argument("--auth",choices=("none","key","auto"),default="none")
+    serve.add_argument("--full-audit",action="store_true",help="Run optional startup numerical checks and memo qualification")
     q=sub.add_parser("prepare",aliases=["compile","optimize"],
         help="Compile defaults to resident adaptive RCT; prepare/optimize retain existing behavior",
         description="compile uses model-wide adaptive resident RCT by default; use --legacy-compile for the previous compiler.")

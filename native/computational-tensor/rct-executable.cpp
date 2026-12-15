@@ -2146,11 +2146,17 @@ struct Generator{
 static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     if(opt.rax_live!=4||run.rax_live)return;
     auto start=Clock::now();
-    auto check=opt;check.speed=true;check.temperature=0;check.limit=opt.serve?4:8;
-    std::cerr<<"rax_request_admission=yes phase=stock_reference tokens="<<check.limit<<"\n";
-    run.generate(check,prompt,false);auto reference=run.last_tokens;
+    // Shadow kernels leave stock outputs authoritative. That pass already
+    // supplies the reference tokens; a separate full stock pass is redundant.
+    // Do not render the user's chat template (potentially hundreds of system
+    // tokens) for a local kernel qualification.
+    (void)prompt;
+    const std::string probe="The capital of France is";
+    auto check=opt;check.speed=true;check.temperature=0;check.limit=4;
+    check.chat=false;check.formatted=false;
+    std::cerr<<"rax_request_admission=yes phase=shadow_stock_reference tokens="<<check.limit<<" raw_probe=yes\n";
     run.rax_live=std::make_unique<RaxLive>(*run.native,4,opt.rax_backend_filter);
-    run.generate(check,prompt,false);
+    run.generate(check,probe,false);auto reference=run.last_tokens;
     auto fallback=[&](const char* reason){
         // Only a completed, retired qualification may fall back. Native
         // decode/ownership exceptions still propagate, never swallowed.
@@ -2159,13 +2165,12 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
         run.rax_live.reset();opt.rax_live=0;opt.rax_backend_filter="all";
         std::cerr<<"rax_request_fallback=yes route=rct_stock reason="<<reason<<"\n";
     };
-    if(reference!=run.last_tokens){fallback("shadow_token_parity");return;}
-    if(!run.rax_live->has_audit()){fallback("no_eligible_audit");return;}
+    if(!run.rax_live->has_audit()){fallback("no_eligible_stock_projection_rct_lookup_active");return;}
     run.rax_live->finish_audit(!opt.serve);
     llama_synchronize(run.resident_ctx.get());
     run.resident_ctx.reset();run.resident_context_size=0;
     run.rax_live->activate_backend();
-    run.generate(check,prompt,false);
+    run.generate(check,probe,false);
     if(reference!=run.last_tokens){fallback("backend_token_parity");return;}
     if(!run.rax_live->launches()){fallback("no_native_submissions");return;}
     opt.speed=true;
@@ -2229,7 +2234,8 @@ static void qualify_general_memo(Generator& run,Options o){
     const auto* kv=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
     if(op&&kv&&!roots::rax2::policy::parse_memo_mib(op)&&!roots::rax2::policy::parse_memo_mib(kv))return;
     auto check=o;check.speed=true;check.limit=o.serve?3:8;check.temperature=0;
-    const std::string prompt="Explain why light travels through a vacuum.";
+    check.chat=false;check.formatted=false;
+    const std::string prompt="The capital of France is";
     std::cerr<<"rct_memo_qualification_phase=reference tokens="<<check.limit<<std::endl;
     std::vector<std::vector<float>> reference;
     run.generate(check,prompt,false,[&](const float* l,unsigned n){reference.emplace_back(l,l+n);});
@@ -2308,16 +2314,13 @@ static int serve(Generator& run,Options o){
     // the first audited output independent of cache contents.
     if(o.rax_live==4){
         admit_rax(run,o,"Explain why light travels through a vacuum.");
-    }else{
-        auto warm=o;warm.limit=1;warm.temperature=0;
-        run.generate(warm,"Explain why light travels through a vacuum.",false);
     }
     std::cerr<<"rct_http_startup_phase=memo_qualification\n";
     qualify_general_memo(run,o);
     auto telemetry=[&](){
         Json j={{"backend","rct"},{"selection",o.selection},{"storage_route",run.p.startup.route},
             {"storage_workers",run.p.startup.workers},{"base_hash_enabled",run.p.startup.verify_base},{"elastic_pool",bool(run.pager)},
-            {"total_slots",1},{"instance","standalone"},{"vocab",llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()))},{"rax_admitted",run.rax_live?"yes":"no"},
+            {"total_slots",1},{"instance","standalone"},{"vocab",llama_vocab_n_tokens(llama_model_get_vocab(run.model.get()))},{"rax_admitted",run.rax_live?"yes":"no"},{"rct_lookup_active",!run.native->entries.empty()},{"rax_stock_projection_submissions",run.rax_live?run.rax_live->launches():0},
             {"residency_mode",run.pager?"dense_dma_next_use":"fixed_rct_placement"},{"context_capacity",o.ctx},
             {"workers_auto",run.pager?"yes":"no"},{"worker_catalog_bytes",run.pager?run.pager->catalog_bytes():0},
             {"worker_resident_bytes",run.pager?run.pager->backing():0},{"worker_budget_bytes",run.pager?run.pager->budget():0},
@@ -2760,6 +2763,13 @@ int main(int argc,char** argv)try{
         <<" effective_GBps="<<(startup_ms>0?run.logical_bytes/startup_ms/1e6:0)
         <<" verified_reused_bytes="<<(p.startup.verify_base?run.state.verified_read_bytes:0)
         <<" loaded_reused_bytes="<<run.state.verified_read_bytes<<" base_hash_enabled="<<(p.startup.verify_base?"yes":"no")<<" physical_io_measured=no\n";
+    if(const auto* audit=std::getenv("ROOTS_RCT_RUNTIME_AUDIT");audit&&std::string_view(audit)=="0"&&!o.speed_test&&!o.cold_qualify&&!o.smoke){
+        // Explicit compile-only runtime policy. Geometry and package binding
+        // checks remain active; do not repeat the CPU reconstruction audit.
+        run.native->audit=false;
+        for(auto& entry:run.native->entries)entry.seen=entry.s.ops;
+        std::cerr<<"rct_native_audit=not_requested structural_checks=active\n";
+    }
     if(o.load_test)return 0;
     if(o.cold_qualify){
         // Exercise the actual resident worker route without constructing

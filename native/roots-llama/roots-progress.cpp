@@ -210,7 +210,7 @@ void render(State& s,Clock::time_point started,Renderer& renderer,bool final=fal
         else desc+=" | "+std::to_string(d)+"/"+std::to_string(t)+" "+s.unit_kind;
     }
     std::string last=s.activity.empty()?s.detail:s.activity;
-    if(final){if(!s.error.empty())last=s.error;else if(success)last="Qualified plan "+s.completed;else if(!s.last.empty())last=s.last;}
+    if(final){if(!s.error.empty())last=s.error;else if(success)last="Model "+s.completed;else if(!s.last.empty())last=s.last;}
     const Lines lines{clip(top.str(),width),clip(desc,width),clip(last,width)};
     const auto stage=s.stage;
     guard.unlock(); // Never block the native output reader on console I/O.
