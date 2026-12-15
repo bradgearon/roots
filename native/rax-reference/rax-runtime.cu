@@ -482,6 +482,25 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
 #endif
     return result;
 }
+template<int T,bool SHARED=false,bool PAIRED=false>
+cudaError_t launch_ordered_dense(const Plan& p,const std::uint8_t* w,const float* x,
+        float* y,std::uint8_t* scratch,cudaStream_t stream,const std::uint32_t* memo_hit){
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    const auto native=native_cache::dense_plan(p);
+    auto* executable=native_cache::find(native,false,stream,true);
+    if(executable&&native_cache::execute(*executable,native,w,nullptr,x,nullptr,y,nullptr,scratch,memo_hit,stream))
+        return cudaSuccess;
+#endif
+    const auto* q=reinterpret_cast<const std::uint32_t*>(scratch+p.high_offset);
+    const auto* ds=reinterpret_cast<const float2*>(scratch+p.scale_offset);
+    const auto* sums=SHARED?reinterpret_cast<const std::int16_t*>(ds+p.cols/32):nullptr;
+    projection_ordered<T,SHARED,PAIRED><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,p.cols/QSpec<T>::n,sums,memo_hit);
+    const auto result=cudaPeekAtLastError();
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    if(result==cudaSuccess&&executable)native_cache::qualify_dense(*executable,native,w,x,y,scratch,memo_hit,stream);
+#endif
+    return result;
+}
 template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream,bool reuse,const std::uint32_t* memo_hit=nullptr){
     using S=QSpec<T>;unsigned blocks=p.cols/S::n;
     const dim3 grid((p.rows+3)/4),threads(128);
@@ -497,15 +516,15 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
                     prepare_q8_1<true,true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,sums,memo_hit);
                     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
                 }
-                if(p.route==Route::q8_1_paired)projection_ordered<T,true,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums,memo_hit);
-                else projection_ordered<T,true><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,sums,memo_hit);
+                if(p.route==Route::q8_1_paired)return launch_ordered_dense<T,true,true>(p,w,x,y,scratch,stream,memo_hit);
+                return launch_ordered_dense<T,true>(p,w,x,y,scratch,stream,memo_hit);
             }else return cudaErrorInvalidValue;
         }else if(p.route==Route::q8_1_ordered){
             if(!reuse){
     prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,memo_hit);
                 auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
             }
-            projection_ordered<T><<<p.rows,128,0,stream>>>(w,x,q,ds,y,p.rows,blocks,nullptr,memo_hit);
+            return launch_ordered_dense<T>(p,w,x,y,scratch,stream,memo_hit);
         }else{
             if(!reuse){
     prepare_q8_1<false><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,nullptr);
@@ -576,6 +595,19 @@ static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights
     }
     if(result==cudaSuccess&&memo)return generic_memo::save(*memo,tensor,2,x,p.cols,y,p.rows,stream);
     return result;
+}
+std::uint64_t native_cache_revision() noexcept {
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    if(native_cache::enabled())return native_cache::revision().load(std::memory_order_acquire);
+#endif
+    return 0;
+}
+bool native_cache_needs_direct() noexcept {
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    return native_cache::needs_direct();
+#else
+    return false;
+#endif
 }
 cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,

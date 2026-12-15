@@ -6,7 +6,7 @@ The normal packed reference projection remains the fallback. No model weights,
 routing IDs, user prompts, activation values, or device pointers are written to
 the cache. This is a CUDA CUBIN, not a result memo or a serialized CUDA graph.
 
-Each observed routed projection geometry queues one bounded worker job.
+Each observed ordered dense or routed projection geometry queues one bounded worker job.
 The worker reads an existing image or compiles exact checked-in device source
 with NVRTC for the actual SM, specializing geometry and packing policy.
 The cache key incorporates the generated source hash and CUDA toolkit version.
@@ -37,10 +37,9 @@ and host if ROOTS_LLAMA_RAX_RUNTIME_LIB is in use.
 5. Compare output tokens and logits against ROOTS_RAX_NATIVE_CACHE=0 and
    measure new prompts independently of prompt memoization.
 
-Scope: routed Q4_K/Q5_K projection, including indirect tables and memo-aware
-dispatch. Activation preparation still uses the existing kernel. This does
+Scope: ordered dense Q5_0/Q8_0/Q4_K/Q5_K/Q6_K and routed Q4_K/Q5_K projections, including indirect tables and memo-aware dispatch. Activation preparation still uses the existing kernel. This does
 not yet fuse layers, materialize RCP backing or compile a separate binary per
-expert ID. The cache is bounded to 64 geometries per process; automatic
+expert ID. The cache is bounded to 256 geometries per process; automatic
 cross-version disk pruning and asynchronous GPU shadow validation are future
 work. Native performance must be measured; shape specialization alone does
 not guarantee a speedup.
@@ -85,3 +84,7 @@ of which route wins. The test-only environment ROOTS_RAX_NATIVE_CACHE_TEST_WAIT=
 allows each discovery to wait up to 60 seconds for the worker so a small
 fixture cannot terminate before asynchronous compilation finishes.
 Never enable this wait in production inference.
+
+## Dense/RCT default executable generation
+
+The same asynchronous compiler and persistent cache now serve ordered dense RAX projections. Dense images reuse the reference ordered arithmetic, including Q6_K, and qualify twice without expert IDs. RCT's embedded RAX archive enables the cache by default as well. CUDA graph replay temporarily returns to ordinary evaluation when a new executable is ready; after qualification, existing graph warmup is reset so subsequent capture uses the admitted kernels. This is not dense fused activation or support for every scalar/FP32/digit route; those retain the existing static kernels. The dense restart fixture checks cold compile, exact qualification, real dispatch, and warm disk reuse for the five ordered formats.
