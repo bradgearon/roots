@@ -14,6 +14,8 @@
 #include <chrono>
 #include <string>
 #include <cstdlib>
+#include <cstdio>
+#include <cstring>
 namespace roots::rct::assembly {
 static thread_local std::uint64_t rwm_direct_batches=0,rwm_direct_tokens=0;
 extern "C" void roots_rct_batch_counters(std::uint64_t* launches,std::uint64_t* tokens){if(launches)*launches=rwm_direct_batches;if(tokens)*tokens=rwm_direct_tokens;}
@@ -981,6 +983,28 @@ __device__ __forceinline__ float rwm_code_dot(const I8* d,const float* x){
     for(unsigned z=0;z<4;++z)v=fmaf(float(d[z]),x[z],v);
     return v;
 }
+// A half-warp owns one activation group. Reuse its four activation
+// registers across every dictionary entry, eliminating the per-entry
+// division and repeated activation loads of the original wide LUT kernel.
+__global__ void rwm_wide_lut(const MatrixFastTile* plan,const float* x,float* table,
+                             unsigned cols,std::size_t table_stride,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
+    x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
+    const auto t=plan[blockIdx.y];
+    const unsigned g=blockIdx.x*16+threadIdx.x/16,lane=threadIdx.x%16;
+    if(g>=t.groups||!t.prepare)return;
+    const unsigned entries=1u<<t.bits,stride=entries+16;
+    const float* a=x+t.col+g*4;
+    const float a0=a[0],a1=a[1],a2=a[2],a3=a[3];
+    for(unsigned j=lane;j<stride;j+=16){
+        const I8* d=j<entries?t.dict+j*4:t.residual+(j-entries)*4;
+        float v=fmaf(float(d[0]),a0,0.f);
+        v=fmaf(float(d[1]),a1,v);
+        v=fmaf(float(d[2]),a2,v);
+        v=fmaf(float(d[3]),a3,v);
+        table[t.lut_offset+g*stride+j]=v;
+    }
+}
 __global__ void rwm_direct_code_rows(const MatrixFastTile* plan,const float* input,
                                     float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
@@ -1162,7 +1186,8 @@ struct ResidentMatrix::Impl{
     MatrixMode mode=MatrixMode::legacy;
     unsigned column_tiles=0,max_lut_values=0,batch_tokens=1;
     bool warp_rows=[](){const auto* v=std::getenv("ROOTS_RCT_WARP_ROWS");return v&&std::string_view(v)=="1";}();
-    bool wide_direct=false;
+    bool wide_direct=false,wide_lut=false,wide_auto=false;
+    unsigned max_activation_groups=0;
     std::size_t table_stride=0;
     StreamOwner stream;
     // Destroy the non-owning tile views before releasing their single slab.
@@ -1186,11 +1211,16 @@ struct ResidentMatrix::Impl{
         m.lut_saved_bytes=(lut_layout.unshared_words-lut_layout.words)*sizeof(float);
         column_tiles=(cols+4095)/4096;
         const auto* direct=std::getenv("ROOTS_RCT_WIDE_DIRECT");
-        wide_direct=mode==MatrixMode::fused_direct&&direct&&std::string_view(direct)=="1"&&
+        const auto* lut_policy=std::getenv("ROOTS_RCT_WIDE_LUT");
+        const bool wide=mode==MatrixMode::fused_direct&&
             std::any_of(p.tiles.begin(),p.tiles.end(),[](const auto& t){return t.object.shape.bits>5;});
+        wide_lut=wide&&(!lut_policy||std::string_view(lut_policy)!="0");
+        wide_direct=wide&&direct&&std::string_view(direct)=="1";
+        wide_auto=wide&&direct&&std::string_view(direct)=="auto"&&!std::getenv("ROOTS_RCT_ENCODER");
         for(auto& t:p.tiles){
             auto s=t.object.shape;nl=std::max(nl,s.groups()*s.entries());nr=std::max(nr,s.groups()*16);mr=std::max(mr,s.rows);
             max_lut_values=std::max(max_lut_values,s.groups()*(s.entries()+16));
+            max_activation_groups=std::max(max_activation_groups,s.groups());
         }
         if(mode==MatrixMode::fused_direct){
             const char* value=std::getenv("ROOTS_RCT_BATCH_TOKENS");
@@ -1281,6 +1311,7 @@ struct ResidentMatrix::Impl{
             if(batch_workspace)batch_workspace->ensure(fast_entries*batch_tokens,device);
             else fast_table.alloc(fast_entries*batch_tokens);
         }
+        if(wide_auto)select_wide_route();
         if(no_warmup)return;
         bool capturing=false;
         try{
@@ -1295,6 +1326,42 @@ struct ResidentMatrix::Impl{
             if(cudaStreamSynchronize(stream.p)!=cudaSuccess)std::abort();throw;
         }
     }
+    void select_wide_route(){
+        // Explicit experimental tuning: no new persistent tensor data.
+        // Compare exact outputs on a nonzero deterministic activation,
+        // then use the faster route only with a modest timing margin.
+        Device<float> x,a,b;
+        x.alloc(cols);a.alloc(rows);b.alloc(rows);
+        std::vector<float> hx(cols),ha(rows),hb(rows);
+        for(unsigned i=0;i<cols;++i)hx[i]=float(int(i%131)-65)*0.0125f;
+        x.upload(hx);
+        wide_direct=false;
+        fused(x.p,a.p,stream.p);ck(cudaStreamSynchronize(stream.p));
+        wide_direct=true;
+        fused(x.p,b.p,stream.p);ck(cudaStreamSynchronize(stream.p));
+        ck(cudaMemcpy(ha.data(),a.p,rows*sizeof(float),cudaMemcpyDeviceToHost));
+        ck(cudaMemcpy(hb.data(),b.p,rows*sizeof(float),cudaMemcpyDeviceToHost));
+        const bool exact=std::memcmp(ha.data(),hb.data(),rows*sizeof(float))==0;
+        wide_direct=false;
+        if(!exact){
+            std::fprintf(stderr,"rct_wide_route=yes rows=%u cols=%u parity=no selected=lut\n",rows,cols);
+            return;
+        }
+        Event start,end;
+        const auto measure=[&](bool direct){
+            wide_direct=direct;
+            ck(cudaEventRecord(start.e,stream.p));
+            for(unsigned i=0;i<5;++i)fused(x.p,a.p,stream.p);
+            ck(cudaEventRecord(end.e,stream.p));
+            return elapsed(start,end)/5.f;
+        };
+        const auto lut0=measure(false),direct0=measure(true);
+        const auto direct1=measure(true),lut1=measure(false);
+        const auto lm=(lut0+lut1)*.5f,dm=(direct0+direct1)*.5f;
+        wide_direct=dm<lm*.97f;
+        std::fprintf(stderr,"rct_wide_route=yes rows=%u cols=%u parity=yes lut_ms=%.6f direct_ms=%.6f selected=%s\n",
+            rows,cols,lm,dm,wide_direct?"direct":"lut");
+    }
     void fused(const float* x,float* y,cudaStream_t s,unsigned tokens=1,const std::uint32_t* memo_hit=nullptr){
         ffn_require(tokens&&tokens<=batch_tokens,"RWM1 fused batch extent");
         // No LUT preparation or arena lease is needed for direct dictionary
@@ -1306,13 +1373,15 @@ struct ResidentMatrix::Impl{
         auto submit_batch=[&](float* table){
             if(tokens==1){
                 dim3 grid((max_lut_values+255)/256,prepare_count);
-                rwm_single_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,memo_hit);
+                if(wide_lut)rwm_wide_lut<<<dim3((max_activation_groups+15)/16,prepare_count,1),256,0,s>>>(fast_prepare.p,x,table,cols,table_stride,memo_hit);
+                else rwm_single_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,memo_hit);
                 if(warp_rows)rwm_warp_rows<<<(rows+3)/4,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
                 else rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
                 return;
             }
             dim3 grid((max_lut_values+255)/256,prepare_count,tokens);
-            rwm_fast_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,cols,table_stride);
+            if(wide_lut)rwm_wide_lut<<<dim3((max_activation_groups+15)/16,prepare_count,tokens),256,0,s>>>(fast_prepare.p,x,table,cols,table_stride,nullptr);
+            else rwm_fast_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,cols,table_stride);
             dim3 output_grid(rows,tokens);
             rwm_fast_rows<<<output_grid,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,table_stride);
         };
