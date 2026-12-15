@@ -272,6 +272,11 @@ struct Whole{
     std::map<std::string,std::size_t> names;
     std::exception_ptr failure;
     bool audit=true;double max_rel=0;std::uint64_t audit_bytes=0,requests=0,matmuls=0,lookups=0;
+    // Group only graph-proven independent projections. Cache the compiled
+    // descriptors by matrix identity, not by activation address or model name.
+    std::map<std::vector<std::size_t>,std::unique_ptr<ra::ResidentProjectionGroup>> projection_groups;
+    std::uint64_t grouped_windows=0,grouped_projections=0,grouped_saved_pairs=0,grouped_shared_tables=0;
+    bool group_enabled=[](){const auto* v=std::getenv("ROOTS_RCT_GROUPED");return !v||std::string_view(v)!="0";}();
     roots_live_graph_hook hook;
     explicit Whole(const std::vector<Spec>& list,const fs::path& dir):hook{this,check,window,prepare,dispatch,true}{
         std::size_t budget=12ull*1024*1024*1024;
@@ -308,9 +313,32 @@ struct Whole{
             return true;
         }catch(...){g.failure=std::current_exception();return false;}
     }
+    static bool overlap(const ggml_tensor* a,const ggml_tensor* b){
+        if(!a||!b||!a->data||!b->data)return true;
+        auto x=reinterpret_cast<std::uintptr_t>(a->data),y=reinterpret_cast<std::uintptr_t>(b->data);
+        return x<=y?y-x<ggml_nbytes(a):x-y<ggml_nbytes(b);
+    }
+    int group_window(ggml_tensor* const* nodes,int n)const{
+        if(!group_enabled||audit||n<2)return 1;
+        auto* x=nodes[0]->src[1];if(!x)return 1;
+        int k=0;
+        for(;k<std::min(n,3);++k){
+            auto* t=nodes[k];const auto i=match(t);
+            if(i==SIZE_MAX||t->src[1]!=x||valid_op(entries[i].s,t)!=1||
+                !(entries[i].seen&1)||overlap(x,t))break;
+            bool independent=true;
+            for(int j=0;j<k;++j){
+                if(match(nodes[j])==i||overlap(nodes[j],t))independent=false;
+                for(auto* src:t->src)if(src==nodes[j]||(src&&overlap(src,nodes[j])))independent=false;
+                for(auto* src:nodes[j]->src)if(src==t||(src&&overlap(src,t)))independent=false;
+            }
+            if(!independent)break;
+        }
+        return std::max(1,k);
+    }
     static int window(void* u,ggml_backend_t,ggml_tensor* const* nodes,int n)noexcept{
         auto& g=*static_cast<Whole*>(u);if(n<=0)return 0;
-        if(g.match(nodes[0])!=SIZE_MAX)return 1;
+        if(g.match(nodes[0])!=SIZE_MAX)return g.group_window(nodes,n);
         for(int j=1;j<n;++j)if(g.match(nodes[j])!=SIZE_MAX)return j;return n;
     }
     static bool prepare(void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return true;}
@@ -318,6 +346,35 @@ struct Whole{
         auto& g=*static_cast<Whole*>(u);
         try{
             auto i=g.match(nodes[0]);if(i==SIZE_MAX)return 0;
+            if(n>1){
+                require(n<=3&&g.group_window(nodes,n)==n,"whole independent projection group");
+                std::vector<std::size_t> key;
+                std::vector<ra::ResidentMatrix*> matrices;
+                std::vector<const ra::MatrixProgram*> programs;
+                std::array<float*,3> outputs{};
+                for(int j=0;j<n;++j){
+                    const auto idx=g.match(nodes[j]);require(g.verify(b,nodes[j],idx)==1,"grouped projection binding");
+                    auto& e=g.entries[idx];key.push_back(idx);matrices.push_back(e.gpu.get());programs.push_back(&e.program);
+                    outputs[j]=static_cast<float*>(nodes[j]->data);
+                }
+                auto* x=nodes[0]->src[1];
+                auto stream=roots_cuda_backend_compute_stream(b);require(stream,"grouped projection stream");
+                auto it=g.projection_groups.find(key);
+                if(it==g.projection_groups.end()&&g.projection_groups.size()<512)
+                    it=g.projection_groups.emplace(key,std::make_unique<ra::ResidentProjectionGroup>(matrices,programs)).first;
+                if(it!=g.projection_groups.end()){
+                    auto& plan=*it->second;const auto before=plan.launch_pairs_saved();
+                    if(plan.matmul(static_cast<const float*>(x->data),outputs.data(),unsigned(x->ne[1]),stream)){
+                        ++g.grouped_windows;g.grouped_projections+=n;
+                        g.grouped_saved_pairs+=plan.launch_pairs_saved()-before;g.grouped_shared_tables+=plan.shared_tables();
+                        g.requests+=n;g.matmuls+=n;return 1;
+                    }
+                }
+                // The scheduler has already assigned this window to the
+                // compressed runtime. Never fall through to omitted weights.
+                for(int j=0;j<n;++j)if(dispatch(u,b,nodes+j,1)!=1)return -1;
+                return 1;
+            }
             require(n==1,"whole native isolated window");
             auto* t=nodes[0];auto* x=t->src[1];unsigned op=g.verify(b,t,i);
             auto& e=g.entries[i];auto stream=roots_cuda_backend_compute_stream(b);require(stream,"whole ordered backend stream");

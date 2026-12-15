@@ -280,6 +280,12 @@ static void qualify_lut_layout(){
     require(l.unique_tables==3&&l.prepare==std::vector<unsigned char>({1,0,1,1}),"RWM1 exact LUT sharing");
     require(l.offsets[0]==l.offsets[1]&&l.offsets[0]!=l.offsets[2]&&l.offsets[0]!=l.offsets[3],"RWM1 LUT input/dictionary identity");
     require(l.words*4==l.unshared_words*3,"RWM1 LUT accounting");
+    ra::MatrixProgram q{128,512,1,{{0,0,a}}},k{128,512,1,{{0,0,b}}},v{128,512,1,{{0,0,c}}};
+    auto cross=ra::compile_projection_lut({&q,&k,&v});
+    require(cross.unique_tables==1&&cross.prepare==std::vector<unsigned char>({1,0,0}),"cross-projection LUT identity");
+    v.tiles[0].object.residual[4]^=1;
+    cross=ra::compile_projection_lut({&q,&k,&v});
+    require(cross.unique_tables==2&&cross.offsets[0]==cross.offsets[1]&&cross.offsets[2]!=cross.offsets[0],"cross-projection changed residual");
     std::cout<<"rct_lut_layout_validated=yes exact_dictionary_reuse=yes\n";
 }
 static void qualify_packed_matrix_image(){

@@ -2096,6 +2096,8 @@ struct Generator{
             if(pager)pager->reset_counts();
         }
         const auto begin_requests=native->requests;
+        const auto group_begin=native->grouped_windows,group_projection_begin=native->grouped_projections,
+            group_saved_begin=native->grouped_saved_pairs,group_shared_begin=native->grouped_shared_tables;
         std::uint64_t launch_begin=0,token_begin=0;roots_rct_batch_counters(&launch_begin,&token_begin);
         unsigned batches=0;
         auto decode=[&](std::vector<Token>& batch){
@@ -2171,6 +2173,12 @@ struct Generator{
             <<" request_ttft_ms="<<ttft_ms<<" decode_tps="<<last_tps<<" generation_wall_tps="<<last_wall_tps
             <<" native_matmuls="<<native->requests-begin_requests<<" native_host_activation_bytes_after_audit=0"
             <<" token_sha256="<<hash_span(reinterpret_cast<const unsigned char*>(last_tokens.data()),last_tokens.size()*sizeof(Token))<<"\n";
+        std::cerr<<"rct_projection_groups=yes enabled="<<(native->group_enabled?"yes":"no")
+            <<" windows="<<native->grouped_windows-group_begin
+            <<" projections="<<native->grouped_projections-group_projection_begin
+            <<" avoided_launch_pairs="<<native->grouped_saved_pairs-group_saved_begin
+            <<" shared_lut_table_uses="<<native->grouped_shared_tables-group_shared_begin
+            <<" cached_plans="<<native->projection_groups.size()<<"\n";
         if(pager&&!opt.serve)pager->report("rct-workers",0);
         if(opt.smoke)require(generated>0&&text_bytes>0,"executable produced no text");
         return generated;
