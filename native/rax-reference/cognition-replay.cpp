@@ -29,11 +29,14 @@ template<class T> struct Device {
     std::vector<T> download(){std::vector<T> v(n);ck(cudaMemcpy(v.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost));return v;}
 };
 struct Stream{cudaStream_t s=nullptr;Stream(){ck(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));}~Stream(){if(s)cudaStreamDestroy(s);}};
+#include "cognition-group.h"
 int main(int argc,char** argv)try{
+    if(argc==5&&std::string(argv[1])=="--group")
+        return cognition_group::run(argv[2],argv[3],argv[4]);
     static_assert(std::endian::native==std::endian::little);
     const bool invoke=argc==5&&std::string(argv[2])=="--invoke";
     need(invoke||argc==2||argc==3,
-         "usage: rax-cognition-replay package.rxc [full-output.f32] | package.rxc --invoke inputs.bin output.f32");
+         "usage: rax-cognition-replay package.rxc [full-output.f32] | package.rxc --invoke inputs.bin output.f32 | --group manifest inputs.bin output.f32");
     const std::filesystem::path source(argv[1]);
     const auto bytes=std::filesystem::file_size(source);
     std::ifstream in(source,std::ios::binary);need(bool(in),"open replay package");
