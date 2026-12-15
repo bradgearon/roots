@@ -745,6 +745,9 @@ public:
             <<" gpu_output=yes loader_gpu_layers="<<dense_gpu_layers_+1
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
+            <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
+            <<" dense_used_matrices="<<(dense_rax_?dense_rax_->backend_used_matrices():0)
+            <<" dense_counter_scope=host_only"
             <<" rax_profile="<<dense_profile_<<" rax_admission_reason="<<dense_admission_reason_
             <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?"stock":"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja"<<std::endl;

@@ -7,6 +7,7 @@
 #include "../rax-reference/fixed-admission.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <map>
 #include <string_view>
@@ -38,7 +39,17 @@ template<class Owner> class BasicRaxLive {
     bool auditing_=true;
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
     std::uint64_t jit_revision_=0;
-    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow};
+    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node};
+    bool backend_reuse_=false;
+    struct PreparedInput {
+        const ggml_tensor* tensor=nullptr;
+        const void* data=nullptr;
+        unsigned cols=0;
+        cudaStream_t stream=nullptr;
+    };
+    PreparedInput previous_prepared_{},current_prepared_{};
+    const ggml_tensor* prepared_node_=nullptr;
+    std::uint64_t backend_prepared_reuses_=0;
     bool backend_shadow_=false;
     std::uint64_t backend_shadow_samples_=0,backend_shadow_exact_=0;
     roots_rax_backend_hook* previous_backend_=nullptr;
@@ -105,6 +116,13 @@ template<class Owner> class BasicRaxLive {
         const auto revision=roots::rax2::runtime::native_cache_revision();
         const bool changed=revision!=s.jit_revision_;s.jit_revision_=revision;
         return s.backend_active_&&(s.backend_shadow_||roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
+    }
+    static void backend_begin_node(void* u,ggml_tensor* t,bool ordered,bool adjacent)noexcept{
+        auto& s=*static_cast<BasicRaxLive*>(u);
+        if(!s.backend_reuse_)return;
+        s.previous_prepared_=ordered&&adjacent?s.current_prepared_:PreparedInput{};
+        s.current_prepared_={};
+        s.prepared_node_=ordered?t:nullptr;
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -179,9 +197,18 @@ template<class Owner> class BasicRaxLive {
                 cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
                     projection_input,ggml_nbytes(t->src[1]),
                     static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream,s.memo_,record.memo_id));
+            }else if(!trace&&s.backend_reuse_&&s.prepared_node_==t&&p.type==GGML_TYPE_Q8_0&&p.route==Route::q8_1_ordered){
+                const auto* x=t->src[1];const auto prior=s.previous_prepared_;
+                const bool reuse=prior.tensor==x&&prior.data==x->data&&prior.cols==p.cols&&prior.stream==stream;
+                auto submit=reuse?roots::rax2::runtime::submit_prepared:roots::rax2::runtime::submit_materialized;
+                cuda_ok(submit(p,0,t->src[0]->data,p.weight_bytes,projection_input,ggml_nbytes(x),
+                    static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
+                s.current_prepared_={x,x->data,p.cols,stream};
+                s.backend_prepared_reuses_+=reuse;
             }else cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
                 projection_input,ggml_nbytes(t->src[1]),
                 static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
+            s.previous_prepared_={};s.prepared_node_=nullptr;
             if(trace){
                 // Copy the cache key before another native invocation. In
                 // sample mode only, synchronize these diagnostic readbacks.
@@ -407,6 +434,8 @@ public:
     std::uint64_t backend_shadow_exact()const{return backend_shadow_exact_;}
     void activate_backend(){
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
+        const char* reuse=std::getenv("ROOTS_RAX_FIXED_PREPARED_REUSE");
+        backend_reuse_=reuse&&std::string_view(reuse)=="1";
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
     }
@@ -458,7 +487,13 @@ public:
     }
     void detach_memo(){memo_={};memo_stream_=nullptr;}
     // Caller has retired and destroyed the previous context/graphs.
-    void reset_backend_stream(){backend_stream_=nullptr;}
+    void reset_backend_stream(){backend_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
+    std::uint64_t backend_prepared_reuses()const{return backend_prepared_reuses_;}
+    std::size_t backend_used_matrices()const{
+        std::size_t count=0;
+        for(const auto& kv:records_)count+=kv.second.backend_submitted!=0;
+        return count;
+    }
     void report_backend()const{
         require(mode_==4&&backend_active_,"RAX coverage report state");
         std::uint64_t qualified_count=0,seen=0,used=0,bytes=0,attn=0,ffn=0,q4=0,q5=0,q6=0,q8=0,q5_0=0,submissions=0;

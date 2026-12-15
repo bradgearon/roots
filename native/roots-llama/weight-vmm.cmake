@@ -62,6 +62,24 @@ if(rax_found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA forward dispatch anchor changed")
 endif()
 string(REPLACE "${rax_old}" "${rax_new}" source "${source}")
+# Every node, including a skipped or fused node, invalidates the
+# previous native scratch provenance unless explicitly renewed.
+set(rax_node_old [=[                prev_i = i;
+
+                if (ggml_cuda_is_view_or_noop(node)) {]=])
+set(rax_node_new [=[                if (roots_rax_current && cuda_ctx->device == 0 && roots_rax_current->begin_node) {
+                    roots_rax_current->begin_node(roots_rax_current->user, node,
+                        !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0,
+                        i > 0 && i == prev_i + 1);
+                }
+                prev_i = i;
+
+                if (ggml_cuda_is_view_or_noop(node)) {]=])
+string(FIND "${source}" "${rax_node_old}" rax_node_found)
+if(rax_node_found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA node ordering anchor changed")
+endif()
+string(REPLACE "${rax_node_old}" "${rax_node_new}" source "${source}")
 # Existing graph instances may contain the generic kernels. At a safe
 # graph boundary, reset warmup for every graph in this backend context.
 # The subsequent normal warmup recaptures qualified executable dispatch.

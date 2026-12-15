@@ -15,5 +15,6 @@ struct roots_rax_backend_hook {
     // Diagnostic only: submit returns 2 after writing a disjoint shadow.
     // Execute the original stock projection, then compare on the same stream.
     bool (*after_shadow)(void*,ggml_tensor*,cudaStream_t) noexcept=nullptr;
+    void (*begin_node)(void*,ggml_tensor*,bool,bool) noexcept=nullptr;
 };
 extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*) noexcept;
