@@ -3,7 +3,8 @@
 This is an observational layer in the existing roots-rax-host and existing HTTP
 adapter. It does not start a second model or change prompt handling. It links each
 admitted RAX backend call to its model-local weight binding, generic geometry,
-input/output tensor names, token position, submission order and actual native
+input/output tensor names and per-token ordinal tensor identities, token position,
+submission order and actual native
 cache key when the qualified executable was submitted. The native cache still
 compiles/persists asynchronously under its existing admission rules.
 
@@ -34,7 +35,8 @@ Client terminal:
     python tests/rax-cognition-probe.py --trace R:\roots-cognition\gemma-trace.jsonl --cache-dir R:\roots-cognition\executables --out R:\roots-cognition\report
 
 The report checks trace coverage and separates code identity, model-local
-bindings, invocation sequences, candidate shared-input groups and activation
+bindings, invocation sequences, candidate groups sharing an observed tensor object, partial producer-consumer
+edges and activation
 contrasts. It compares different queries, trains candidate ranking on labeled
 examples, and reports held-out separation separately. A dense model can have
 identical schedules for different tasks; a shared geometry/sequence alone is

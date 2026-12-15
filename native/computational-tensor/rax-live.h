@@ -143,7 +143,8 @@ template<class Owner> class BasicRaxLive {
                     }
                 }
                 trace->add(p.type,p.rows,p.cols,unsigned(p.route),record.name.c_str(),
-                    t->src[1]->name,t->name,executable,memo_enabled,sampled,x,y);
+                    t->src[1]->name,t->name,executable,memo_enabled,sampled,x,y,
+                    trace->tensor(t->src[1]),trace->tensor(t));
             }
             ++s.launched_;++record.backend_submitted;return 1;
         }catch(...){s.owner_.failure=std::current_exception();return -1;}

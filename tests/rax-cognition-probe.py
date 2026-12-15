@@ -105,16 +105,31 @@ def analyze(rows, cache_dir=None):
     schedules=collections.Counter()
     groups=collections.Counter()
     transitions=collections.Counter()
+    edges=collections.Counter()
+    step_schedules=collections.Counter()
     executables=collections.Counter()
     for r in good:
         t=r["trace"];ev=boundary(t)
         schedules[tuple(site(e) for e in ev)]+=1
         for a,b in zip(ev,ev[1:]):
             transitions[(site(a),site(b))]+=1
-        for (_,cols),members in itertools.groupby(ev, key=lambda e:(e["input"],e["cols"])):
-            members=list(members)
-            if len(members)>1 and members[0]["input"]:
-                groups[tuple(site(e) for e in members)]+=1
+        # A slot is the ordinal of a GGML tensor object within this token,
+        # not a pointer, address, global identity, or alias proof.
+        by_input=collections.defaultdict(list)
+        producer={}
+        for e in ev:
+            i=e.get("input_slot",0);o=e.get("output_slot",0)
+            if i:
+                by_input[(i,e["cols"])].append(site(e))
+                if i in producer:
+                    edges[(producer[i],site(e))]+=1
+            if o:
+                producer[o]=site(e)
+        for members in by_input.values():
+            if len(members)>1:
+                groups[tuple(members)]+=1
+        for _,step in itertools.groupby(t["events"],key=lambda e:e["position"]):
+            step_schedules[tuple(site(e) for e in step)]+=1
         executables.update(e["executable"] for e in t["events"] if e["executable"])
     # Select discriminative sites on train ONLY, then report held-out separation.
     train=[(r["label"],sampled(r["trace"])) for r in good if r["split"]=="train" and r["correct"]]
@@ -142,15 +157,18 @@ def analyze(rows, cache_dir=None):
         "teacher_correct":sum(r["correct"] for r in rows),
         "distinct_boundary_schedules":len(schedules),
         "boundary_schedule_support":sorted(schedules.values(),reverse=True),
+        "distinct_token_schedules":len(step_schedules),
+        "token_schedule_support":sorted(step_schedules.values(),reverse=True),
         "native_executables":artifacts,
         "static_or_unidentified_calls":sum(not e["executable"] for r in good for e in r["trace"]["events"]),
-        "shared_input_name_group_candidates":[{"sites":[list(s) for s in k],"support":n} for k,n in groups.most_common(30)],
+        "shared_tensor_group_candidates":[{"sites":[list(s) for s in k],"support":n} for k,n in groups.most_common(30)],
+        "observed_tensor_edges":[{"from":list(a),"to":list(b),"support":n} for (a,b),n in edges.most_common(100)],
         "ordered_adjacency_candidates":[{"from":list(a),"to":list(b),"support":n} for (a,b),n in transitions.most_common(30)],
         "activation_candidates":candidates,
         "activation_sample_sites":len(keys),
         "admitted_cognitive_programs":0,
         "limitations":["Dense invocation schedules may be identical across all tasks.",
-                       "Adjacent calls and shared tensor names are hypotheses, not dataflow proofs.",
+                       "Adjacency and shared tensor objects are partial evidence; stock ops and aliases are not traced.",
                        "Sampled values are 16 leading input/output floats, not complete activation state.",
                        "Small train/heldout sets are exploratory; no standalone computation or cross-model semantic transfer is demonstrated."]
     }
@@ -162,16 +180,21 @@ def self_test():
         for i in range(2):
             t["events"].append({"order":i,"position":0,"binding":"weight"+str(i),
                 "type":12,"rows":256,"cols":256,"route":6,"input":"shared",
-                "output":"out"+str(i),"executable":"test-key","x":[v]*16,"y":[v]*16})
+                "output":"out"+str(i),"input_slot":1,"output_slot":i+2,
+                "executable":"test-key","x":[v]*16,"y":[v]*16})
         return {"label":label,"split":split,"correct":True,"trace":t}
     rows=[row(label,split,v) for split in ("train","heldout") for label,v in (("a",1),("b",-1)) for _ in range(2)]
     result=analyze(rows)
     assert result["distinct_boundary_schedules"]==1
     assert result["valid_traces"]==8
     assert result["native_executables"][0]["calls"]==16
-    assert result["shared_input_name_group_candidates"][0]["support"]==8
+    assert result["shared_tensor_group_candidates"][0]["support"]==8
     assert result["activation_candidates"][0]["heldout_separation"]==2
     assert result["admitted_cognitive_programs"]==0
+    assert not result["observed_tensor_edges"]
+    chained=row("a","train",1)
+    chained["trace"]["events"][1]["input_slot"]=2
+    assert analyze([chained])["observed_tensor_edges"][0]["support"]==1
     rows[0]["trace"]["dropped"]=1
     assert analyze(rows)["valid_traces"]==7
     print("rax_cognition_analyzer_self_test=yes")
