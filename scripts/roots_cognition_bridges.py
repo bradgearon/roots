@@ -31,8 +31,10 @@ def compare(base,observed):
     result=dict(answer_equal=base["answer"]==observed["answer"],logits_equal=base["logits"]==observed["logits"],
         common_projection_inputs=len(common),missing_inputs=sorted(set(a)-set(b)),
         additional_inputs=sorted(set(b)-set(a)),changed_inputs=changed,changed_routes=routes)
-    result["exact"]=bool(common) and result["answer_equal"] and result["logits_equal"] and not any(
-        result[k] for k in ("missing_inputs","additional_inputs","changed_inputs","changed_routes"))
+    result["baseline_preserved"]=bool(common) and result["answer_equal"] and result["logits_equal"] and not any(
+        result[k] for k in ("missing_inputs","changed_inputs","changed_routes"))
+    result["exact"]=result["baseline_preserved"] and not result["additional_inputs"]
+    result["coverage_expanded"]=result["baseline_preserved"] and bool(result["additional_inputs"])
     return result
 
 
@@ -140,7 +142,7 @@ def main(argv,api):
             result=parse_replay(proc.stdout,row["records"])
             row["projection_adjacency"]=links(result.pop("records"),sites)
             row["replay"]=result
-            row["qualified"]=proc.returncode==0 and result["exact"] and row["normal_scan_parity"]["exact"]
+            row["qualified"]=proc.returncode==0 and result["exact"] and row["normal_scan_parity"]["baseline_preserved"]
             persist()
             print("rax_cognition_bridge_archive_qualified="+("yes" if row["qualified"] else "no")
                   +" records="+str(row["records"]),flush=True)
@@ -161,7 +163,10 @@ def self_test():
     x=dict(answer="A",logits=[{"token":1,"logit":2.0}],vectors={"x":[1.,2.]},
            sites={"x":{"expert_ids":[1],"input_slot":3,"output_slot":1}})
     assert compare(x,x)["exact"]
-    assert not compare(x,dict(x,vectors={"x":[1.,3.]}))["exact"]
+    assert not compare(x,dict(x,vectors={"x":[1.,3.]}))["baseline_preserved"]
+    expanded=compare(x,dict(x,vectors={"x":[1.,2.],"y":[3.,4.]},
+        sites=dict(x["sites"],y={"input_slot":3,"output_slot":4})))
+    assert expanded["baseline_preserved"] and expanded["coverage_expanded"] and not expanded["exact"]
     log=("rax_cognition_bridge_case=0 slot=3 op=MUL inputs=1,2 exact=2/2 max_abs=0\n"
          "rax_cognition_bridge_replay=yes records=1 exact_records=1 exact_coordinates=2/2 backend=existing_ggml_cuda model_loaded=no admitted_cognitive_programs=0\n")
     parsed=parse_replay(log,1);assert parsed["exact"] and parsed["operations"]["MUL"]["coordinates"]==2

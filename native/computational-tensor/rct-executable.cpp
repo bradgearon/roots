@@ -2207,7 +2207,7 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     auto fallback=[&](const char* reason){
         // Only a completed, retired qualification may fall back. Native
         // decode/ownership exceptions still propagate, never swallowed.
-        llama_synchronize(run.resident_ctx.get());
+        if(run.resident_ctx)llama_synchronize(run.resident_ctx.get());
         run.resident_ctx.reset();run.resident_context_size=0;
         run.rax_live.reset();opt.rax_live=0;opt.rax_backend_filter="all";
         std::cerr<<"rax_request_fallback=yes route=rct_stock reason="<<reason<<"\n";
@@ -2217,7 +2217,41 @@ static void admit_rax(Generator& run,Options& opt,const std::string& prompt){
     llama_synchronize(run.resident_ctx.get());
     run.resident_ctx.reset();run.resident_context_size=0;
     run.rax_live->activate_backend();
+    // Share the stock GLU oracle with the retained raw GGUF owner.
+    // Only run the extra admission pass when fused GLU is explicitly
+    // requested. Retire captured graphs before changing the route.
+    const auto fresh_context=[&]{
+        llama_synchronize(run.resident_ctx.get());
+        run.resident_ctx.reset();run.resident_context_size=0;
+        run.rax_live->reset_backend_stream();
+    };
+    if(run.rax_live->backend_glu_enabled()){
+        run.rax_live->set_backend_glu_audit(true);
+        run.generate(check,probe,false);
+        const bool parity=reference==run.last_tokens;
+        const auto qualified=run.rax_live->backend_glu_qualified();
+        std::cerr<<"rax_rct_glu_stock_summary=yes qualified_pairs="<<qualified
+            <<" rejected_pairs="<<run.rax_live->backend_glu_rejected()
+            <<" stock_token_parity="<<(parity?"yes":"no")<<"\n";
+        fresh_context();
+        run.rax_live->set_backend_glu_audit(false);
+        if(!parity){fallback("glu_shadow_token_parity");return;}
+        if(!qualified){
+            run.rax_live->disable_backend_glu();
+            std::cerr<<"rax_rct_glu_fallback=yes route=native_pairs reason=no_qualified_groups\n";
+        }
+        run.rax_live->reset_backend_coverage();
+    }
     run.generate(check,probe,false);
+    if(run.rax_live->backend_glu_enabled()&&
+       (reference!=run.last_tokens||!run.rax_live->backend_glu_groups())){
+        const bool parity=reference==run.last_tokens;
+        fresh_context();run.rax_live->disable_backend_glu();
+        run.rax_live->reset_backend_coverage();
+        std::cerr<<"rax_rct_glu_fallback=yes route=native_pairs reason="
+            <<(parity?"no_group_submissions":"group_token_parity")<<"\n";
+        run.generate(check,probe,false);
+    }
     if(reference!=run.last_tokens){fallback("backend_token_parity");return;}
     if(!run.rax_live->launches()){fallback("no_native_submissions");return;}
     opt.speed=true;
