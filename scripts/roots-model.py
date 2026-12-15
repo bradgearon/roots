@@ -476,6 +476,40 @@ def normal_runtime_policy(env,full_audit=False):
         env.setdefault("ROOTS_RCT_RUNTIME_AUDIT","0")
     return env
 
+def check_model(a):
+    # Explicit diagnostic only: compare the original weights and actual
+    # compressed execution, never reencode or rewrite the published model.
+    cache=a.cache.resolve()
+    bundle=bundle_path(cache,a.model)
+    require(bundle is not None,"check requires a published named .rct model")
+    plan=direct_bundle_plan(bundle,cache)
+    p=json.loads(plan.read_text(encoding="utf-8"));c=p["config"]
+    package=Path(p["package"])
+    select_gpu(c["device_uuid"])
+    engine=native_executable("roots-rct",a.host)
+    probe=native_executable("rct-whole-probe",engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else "")))
+    env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full else "quick",
+        ROOTS_RCT_GPU_LAYERS=str(c.get("layers") or 256),
+        ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(c.get("rct_layers") or 256),
+        ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
+    print("Checking original versus RCT model; no model recompilation.",flush=True)
+    with tempfile.TemporaryDirectory(prefix="quality-",dir=model_work_root(cache)) as tmp:
+        weights=Path(tmp)/"weights";weights.mkdir()
+        with zipfile.ZipFile(bundle,"r") as archive:
+            for info in archive.infolist():
+                m=re.fullmatch(r"package/weights/([0-9]{1,4})\\.rwm",info.filename)
+                if not m:continue
+                with archive.open(info) as src,(weights/(m[1]+".rwm")).open("wb") as dst:
+                    shutil.copyfileobj(src,dst,8*MIB)
+        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],Path(tmp)/"quality.log",env=env)
+        rows=fields(report,"rct_whole_validated=yes")
+        require(len(rows)==1,"missing native quality report")
+        q=rows[0];agreement=float(q["top1_agreement"]);kl=float(q["mean_kl"]);nll=float(q["teacher_nll_delta"])
+        passed=all(math.isfinite(x) for x in (agreement,kl,nll)) and agreement>=.90 and kl<=.10 and nll<=.15
+        print(f"RCT quality: {'PASS' if passed else 'FAIL'} | top-1 agreement {agreement:.1%} | KL {kl:.6g} | NLL delta {nll:.6g}",flush=True)
+        print(f"Stock decode: {q['stock_decode_tps']} t/s | RCT decode: {q['compressed_decode_tps']} t/s",flush=True)
+        return 0 if passed else 1
+
 def service(a):
     require(1024<=a.port<=65535,"port bounds")
     env=dict(os.environ)
@@ -1918,6 +1952,9 @@ def main(argv=None):
     pack.add_argument("--plan",type=Path)
     pack.add_argument("--name")
     pack.add_argument("--cache",type=Path,default=model_cache())
+    check=sub.add_parser("check",help="Compare a published RCT model with its original weights without recompiling")
+    check.add_argument("model");check.add_argument("--cache",type=Path,default=model_cache());check.add_argument("--host",type=Path)
+    check.add_argument("--full",action="store_true",help="Use the larger held-out decoder suite")
     serve=sub.add_parser("serve",help="Serve a named compiled model without recompilation")
     serve.add_argument("model",nargs="?")
     serve.add_argument("--plan",type=Path)
@@ -2011,6 +2048,7 @@ def main(argv=None):
     if a.action=="model-cache":return cache_setting(a)
     if a.action=="models":return list_models(a)
     if a.action=="pack":return pack_model(a)
+    if a.action=="check":return check_model(a)
     if a.action=="serve":return service(a)
     if a.action=="run":
         if a.name:

@@ -321,6 +321,7 @@ int unified(int argc,wchar_t** argv){
             <<"roots.exe rootsmap MODEL.gguf [--check | --repair] [--map PATH]\n"
             <<"roots.exe model-cache [DIRECTORY]\n"
             <<"roots.exe models [--json]\n"
+            <<"roots.exe check NAME [--full] (compare compiled and original model)\n"
             <<"roots.exe pack [NAME] [--name NAME] (publish existing plan as one .rct file)\n"
             <<"roots.exe serve [NAME] [--threads N] [--port N] [--auth none|key]\n"
             <<"roots.exe requalify --plan PLAN [--rax auto|all|q6|off]\n"
