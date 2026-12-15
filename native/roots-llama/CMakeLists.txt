@@ -239,6 +239,16 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(candidate,w,validation)]=] [=[rct_encode_verify::score(candidate,w,validation)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(q,w,val)]=] [=[rct_encode_verify::score(q,w,val)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(trial.p,w,val)]=] [=[rct_encode_verify::score(trial.p,w,val)]=] encoder_text "${encoder_text}")
+  # Enforce the encoder calibration budget per tile. A failed approximation
+  # remains an ordinary original-weight projection, not a lossy archive.
+  string(REPLACE [=[unsigned feedback_tiles=0;double proxy=0;std::uint64_t weights=0;]=]
+    [=[unsigned feedback_tiles=0,measured_tiles=0;double proxy=0,max_proxy=0;std::uint64_t weights=0;]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[                proxy+=before*double(w.size());]=]
+    [=[                require(std::isfinite(before)&&before>=0,"RCT calibration error");
+                proxy+=before*double(w.size());max_proxy=std::max(max_proxy,before);++measured_tiles;]=] encoder_text "${encoder_text}")
+  string(REPLACE [=[<<" calibration_proxy="<<proxy/weights<<" ops="<<s.ops]=]
+    [=[<<" calibration_proxy="<<proxy/weights<<" calibration_max="<<max_proxy
+        <<" measured_tiles="<<measured_tiles<<" calibration_target_met="<<(target<=0||(measured_tiles==p.tiles.size()&&max_proxy<=target)?"yes":"no")<<" ops="<<s.ops]=] encoder_text "${encoder_text}")
   # The fast compiler skips optional row feedback, never the decoder quality gate.
   # Still record the calibration proxy for risk-based subset qualification.
   set(old [=[                tile_progress("refine");
@@ -272,7 +282,7 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
     if(mode=="encode"){]=] [=[    std::string mode=argv[1];
     if(mode=="encoder-capabilities"){
         require(argc==2,"encoder-capabilities args");
-        std::cout<<"rct_encoder_capabilities=yes tile_verify=none,full,gpu refine_passes=0,1,2 encode_threads=1\n";
+        std::cout<<"rct_encoder_capabilities=yes tile_verify=none,full,gpu refine_passes=0,1,2 encode_threads=1 calibration_guard=1\n";
         return 0;
     }
     if(mode=="encoder-check"){

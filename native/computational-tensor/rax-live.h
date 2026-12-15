@@ -29,7 +29,7 @@ template<class Owner> class BasicRaxLive {
     std::map<const void*,Record> records_;
     void* work_=nullptr;
     float* shadow_=nullptr;
-    static constexpr std::size_t work_bytes_=128*1024,shadow_bytes_=65536*4;
+    static constexpr std::size_t work_bytes_=128*1024,shadow_bytes_=262144*4;
     ggml_tensor* pending_=nullptr;
     Record* pending_record_=nullptr;
     bool auditing_=true;
@@ -60,7 +60,7 @@ template<class Owner> class BasicRaxLive {
         if(roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
            (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&
             (!extended||(w->type!=GGML_TYPE_Q6_K&&w->type!=GGML_TYPE_Q8_0&&w->type!=GGML_TYPE_Q5_0)))||
-           w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
+           w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>262144||
            w->ne[2]!=1||w->ne[3]!=1||x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||
            x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1]||
            x->ne[1]!=1||x->ne[2]!=1||x->ne[3]!=1||t->ne[1]!=1||t->ne[2]!=1||t->ne[3]!=1||
@@ -68,7 +68,7 @@ template<class Owner> class BasicRaxLive {
            !w->data||!x->data||!t->data||reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
         for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
         const std::string_view name(w->name);
-        if(name!="output.weight"&&(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight"))return false;
+        if(name!="output.weight"&&name!="token_embd.weight"&&(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight"))return false;
         auto owned=[&](const ggml_tensor* a){
             while(a&&!a->buffer)a=a->view_src;
             return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==buft;

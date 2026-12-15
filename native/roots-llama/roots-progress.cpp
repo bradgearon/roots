@@ -210,7 +210,7 @@ void render(State& s,Clock::time_point started,Renderer& renderer,bool final=fal
         else desc+=" | "+std::to_string(d)+"/"+std::to_string(t)+" "+s.unit_kind;
     }
     std::string last=s.activity.empty()?s.detail:s.activity;
-    if(final){if(!s.error.empty())last=s.error;else if(success)last="Qualified plan "+s.completed;else if(!s.last.empty())last=s.last;}
+    if(final){if(!s.error.empty())last=s.error;else if(success)last="Model "+s.completed;else if(!s.last.empty())last=s.last;}
     const Lines lines{clip(top.str(),width),clip(desc,width),clip(last,width)};
     const auto stage=s.stage;
     guard.unlock(); // Never block the native output reader on console I/O.
@@ -321,6 +321,7 @@ int unified(int argc,wchar_t** argv){
             <<"roots.exe rootsmap MODEL.gguf [--check | --repair] [--map PATH]\n"
             <<"roots.exe model-cache [DIRECTORY]\n"
             <<"roots.exe models [--json]\n"
+            <<"roots.exe check NAME [--full] (compare compiled and original model)\n"
             <<"roots.exe pack [NAME] [--name NAME] (publish existing plan as one .rct file)\n"
             <<"roots.exe serve [NAME] [--threads N] [--port N] [--auth none|key]\n"
             <<"roots.exe requalify --plan PLAN [--rax auto|all|q6|off]\n"

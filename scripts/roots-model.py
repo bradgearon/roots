@@ -467,6 +467,49 @@ def native_executable(name,explicit=None):
     if value:return Path(value).resolve()
     raise ValueError(f"{name} native backend not installed; specify --host or add it to PATH")
 
+def normal_runtime_policy(env,full_audit=False):
+    if not full_audit:
+        # Opt-in memoization; its qualification can otherwise generate
+        # three entire responses before the server accepts a request.
+        env.setdefault("ROOTS_RAX_OPERATION_MEMO_MIB","0")
+        env.setdefault("ROOTS_RAX_PROMPT_MEMO_MIB","0")
+        env.setdefault("ROOTS_RCT_RUNTIME_AUDIT","0")
+    return env
+
+def check_model(a):
+    # Explicit diagnostic only: compare the original weights and actual
+    # compressed execution, never reencode or rewrite the published model.
+    cache=a.cache.resolve()
+    bundle=bundle_path(cache,a.model)
+    require(bundle is not None,"check requires a published named .rct model")
+    plan=direct_bundle_plan(bundle,cache)
+    p=json.loads(plan.read_text(encoding="utf-8"));c=p["config"]
+    package=Path(p["package"])
+    select_gpu(c["device_uuid"])
+    engine=native_executable("roots-rct",a.host)
+    probe=native_executable("rct-whole-probe",engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else "")))
+    env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full else "quick",
+        ROOTS_RCT_GPU_LAYERS=str(c.get("layers") or 256),
+        ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(c.get("rct_layers") or 256),
+        ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
+    print("Checking original versus RCT model; no model recompilation.",flush=True)
+    with tempfile.TemporaryDirectory(prefix="quality-",dir=model_work_root(cache)) as tmp:
+        weights=Path(tmp)/"weights";weights.mkdir()
+        with zipfile.ZipFile(bundle,"r") as archive:
+            for info in archive.infolist():
+                m=re.fullmatch(r"package/weights/([0-9]{1,4})\\.rwm",info.filename)
+                if not m:continue
+                with archive.open(info) as src,(weights/(m[1]+".rwm")).open("wb") as dst:
+                    shutil.copyfileobj(src,dst,8*MIB)
+        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],Path(tmp)/"quality.log",env=env)
+        rows=fields(report,"rct_whole_validated=yes")
+        require(len(rows)==1,"missing native quality report")
+        q=rows[0];agreement=float(q["top1_agreement"]);kl=float(q["mean_kl"]);nll=float(q["teacher_nll_delta"])
+        passed=all(math.isfinite(x) for x in (agreement,kl,nll)) and agreement>=.90 and kl<=.10 and nll<=.15
+        print(f"RCT quality: {'PASS' if passed else 'FAIL'} | top-1 agreement {agreement:.1%} | KL {kl:.6g} | NLL delta {nll:.6g}",flush=True)
+        print(f"Stock decode: {q['stock_decode_tps']} t/s | RCT decode: {q['compressed_decode_tps']} t/s",flush=True)
+        return 0 if passed else 1
+
 def service(a):
     require(1024<=a.port<=65535,"port bounds")
     env=dict(os.environ)
@@ -515,6 +558,9 @@ def service(a):
                 cmd.extend(["--startup-route","mapped"])
         elif a.map:raise ValueError("Packed compact plans require their existing packed map; use an ordinary RCT bundle for repair")
         if a.rax!="plan":cmd.extend(["--rax-live","0" if a.rax=="off" else "4","--rax-backend-filter","all" if a.rax=="off" else a.rax])
+        elif "--rax-live" not in p["args"] and p["config"].get("rax","auto")!="off":cmd.extend(["--rax-live","4","--rax-backend-filter","all"])
+        normal_runtime_policy(env,a.full_audit)
+        if not a.full_audit:cmd.extend(["--verify-base","0","--audit-workers","0"])
     return subprocess.run(cmd,env=env,check=False).returncode
 
 def encoded_checkpoint(cache,key):
@@ -860,6 +906,13 @@ def encode_rct(a,entry,source,info,engine,probe):
             require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and int(encoded[0]["stored_bytes"])==n,"encoded matrix completion report mismatch")
             digest=sha(image)
             if not reused and save_encoded(checkpoint,image,log,identity,digest):a.created_checkpoints.append(checkpoint)
+            if a.resident_compile:
+                receipt=encoded[0]
+                require("calibration_target_met" in receipt and "calibration_max" in receipt,"missing encoder calibration guard; rebuild rct-whole-probe")
+                measured=int(receipt["measured_tiles"]);error=float(receipt["calibration_max"])
+                if receipt["calibration_target_met"]!="yes" or measured!=int(receipt["tiles"]) or not math.isfinite(error) or error>a.adaptive_error or n>=row[5]:
+                    print(f"rct_matrix_stock=yes tensor={row[-1]} calibration_max={error:.6g} target={a.adaptive_error} measured_tiles={measured} archive_bytes={n} original_bytes={row[5]}",flush=True)
+                    progress("matrix_state",i,"complete");return (i,0,"")
             result=(i,n,digest)
             progress("matrix_state",i,"complete")
             return result
@@ -886,7 +939,12 @@ def encode_rct(a,entry,source,info,engine,probe):
                 for future in pending:future.cancel()
                 pool.shutdown(wait=False,cancel_futures=True)
                 raise
+        attempted=len(selected)
+        selected=[row for row in selected if records_by_id[row[0]][1]>0]
         records=[records_by_id[row[0]] for row in selected]
+        require(selected,"No matrix passed the requested calibration error budget; keep the original GGUF or explicitly choose a different error target. No new compiled model published.")
+        write_selection(selection,selected)
+        print(f"rct_calibration_selection=yes attempted={attempted} compressed={len(selected)} stock={attempted-len(selected)} target={a.adaptive_error if a.resident_compile else None}",flush=True)
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
     if a.resident_compile:
         a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
@@ -972,6 +1030,8 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["encoder"]=a.encoder
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
+    quality["calibration_error_budget"]=a.adaptive_error if a.resident_compile else None
+    quality["calibration_guard"]="active" if a.resident_compile and not a.reuse_encoded else "legacy_or_recovered"
     quality["tile_verify"]=a.tile_verify
     quality["teacher_tokens"]=0 if a.qualification=="none" else 16 if a.qualification=="quick" else 96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
@@ -1185,12 +1245,12 @@ def treemap(a):
         verification="geometry_and_sample_match")),flush=True)
     return 0
 
-def check_encoder_capabilities(probe,tile_verify):
+def check_encoder_capabilities(probe,tile_verify,require_guard=False):
     # The Python planner may have been updated without rebuilding its native
     # companion. Check before hashing, copying or calibrating any weights.
-    if tile_verify!="none":return
+    if tile_verify!="none" and not require_guard:return
     result=subprocess.run([str(probe),"encoder-capabilities"],capture_output=True,text=True,timeout=15)
-    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout:
+    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout and (not require_guard or "calibration_guard=1" in result.stdout):
         return
     if os.name=="nt":
         rebuild=f'cmake --build "{probe.parent.parent if probe.parent.name.lower() in ("release","debug","relwithdebinfo","minsizerel") else probe.parent}" --config Release --target rct-whole-probe --parallel'
@@ -1211,7 +1271,7 @@ def main_prepare(a):
     if fmt=="rct":
         sibling=engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else ""))
         probe=native_executable("rct-whole-probe",a.probe or (sibling if sibling.is_file() else None))
-        check_encoder_capabilities(probe,a.tile_verify)
+        check_encoder_capabilities(probe,a.tile_verify,a.resident_compile and not a.reuse_encoded)
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
     if fmt=="rct":
@@ -1618,6 +1678,8 @@ def rct_launch(a,serve=False):
     require(512<=ctx<=8192 and 1<=tokens<=1024,"RCT context/token bounds")
     cmd=[str(engine),"--package",p["package"],"--speed","--ctx",ctx,"--tokens",tokens,*flags]
     if p.get("bundle_index"):cmd+=["--bundle-index",p["bundle_index"]]
+    if not (a.full_audit or a.verify_source or a.benchmark):cmd+=["--verify-base","0","--audit-workers","0"]
+    if a.rax=="plan" and "--rax-live" not in flags and c.get("rax","auto")!="off":cmd+=["--rax-live","4","--rax-backend-filter","all"]
     for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
         if value is not None:
             require(1<=value<=128,"thread bounds");cmd += [flag,value]
@@ -1631,6 +1693,7 @@ def rct_launch(a,serve=False):
     else:print("roots_execution_storage=mapped no_explicit_array=yes",file=sys.stderr,flush=True)
     chosen=next((x for x in p["candidates"] if x["label"]==p["route"]),{})
     env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full_audit else chosen.get("qualification","full"))
+    normal_runtime_policy(env,a.full_audit or bool(a.benchmark))
     if workers:
         print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner remote_mesh=no",file=sys.stderr,flush=True)
     return [str(v) for v in cmd],env
@@ -1889,6 +1952,9 @@ def main(argv=None):
     pack.add_argument("--plan",type=Path)
     pack.add_argument("--name")
     pack.add_argument("--cache",type=Path,default=model_cache())
+    check=sub.add_parser("check",help="Compare a published RCT model with its original weights without recompiling")
+    check.add_argument("model");check.add_argument("--cache",type=Path,default=model_cache());check.add_argument("--host",type=Path)
+    check.add_argument("--full",action="store_true",help="Use the larger held-out decoder suite")
     serve=sub.add_parser("serve",help="Serve a named compiled model without recompilation")
     serve.add_argument("model",nargs="?")
     serve.add_argument("--plan",type=Path)
@@ -1905,6 +1971,7 @@ def main(argv=None):
     serve.add_argument("--selection")
     serve.add_argument("--rax",choices=("plan","all","q6","off"),default="plan")
     serve.add_argument("--auth",choices=("none","key","auto"),default="none")
+    serve.add_argument("--full-audit",action="store_true",help="Run optional startup numerical checks and memo qualification")
     q=sub.add_parser("prepare",aliases=["compile","optimize"],
         help="Compile defaults to resident adaptive RCT; prepare/optimize retain existing behavior",
         description="compile uses model-wide adaptive resident RCT by default; use --legacy-compile for the previous compiler.")
@@ -1925,7 +1992,7 @@ def main(argv=None):
     mode.add_argument("--legacy-compile",dest="resident_compile",action="store_false",help="Use the previous limited-matrix compiler instead of resident RCT")
     q.set_defaults(resident_compile=None)
     q.add_argument("--resident-mib",type=int,default=9216)
-    q.add_argument("--adaptive-error",type=float,default=.16)
+    q.add_argument("--adaptive-error",type=float,default=.05,help="Maximum measured held-out relative projection error per tile; matrices that miss it remain stock (resident compiler)")
     q.add_argument("--min-cold-tps",type=int,default=25)
     q.add_argument("--coverage",choices=("ffn","projections"))
     q.add_argument("--encoder",choices=("cpu","cuda"),help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
@@ -1981,6 +2048,7 @@ def main(argv=None):
     if a.action=="model-cache":return cache_setting(a)
     if a.action=="models":return list_models(a)
     if a.action=="pack":return pack_model(a)
+    if a.action=="check":return check_model(a)
     if a.action=="serve":return service(a)
     if a.action=="run":
         if a.name:
