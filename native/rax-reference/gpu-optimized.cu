@@ -749,7 +749,7 @@ template<int T> void glu_fixture(){
     gate.upload(weight());up.upload(weight());
     Dev<float> x(cols),a(rows),b(rows),ref(rows),got(rows);
     Stream stream;
-    for(unsigned kind:{1u,2u}){
+    for(bool stock_math:{false,true})for(unsigned kind:{1u,2u}){
         unsigned successful=0;
         for(unsigned k=0;k<6;++k){
             std::vector<float> input(cols);
@@ -759,11 +759,15 @@ template<int T> void glu_fixture(){
             ck(rt::submit(p,0,up.p,up.n,x.p,x.n*4,b.p,b.n*4,scratch.p,scratch.n,stream.s));
             test_glu_values<<<(rows+127)/128,128,0,stream.s>>>(a.p,b.p,ref.p,rows,kind);
             ck(cudaPeekAtLastError());
-            const bool executed=rt::try_submit_glu_pair(p,gate.p,up.p,x.p,got.p,scratch.p,scratch.n,kind,stream.s);
+            const bool executed=rt::try_submit_glu_pair(p,gate.p,up.p,x.p,got.p,scratch.p,scratch.n,kind,stream.s,stock_math);
             ck(cudaStreamSynchronize(stream.s));
             if(executed){
                 const auto expect=ref.read(),actual=got.read();
-                for(unsigned i=0;i<rows;++i)need(std::bit_cast<std::uint32_t>(expect[i])==std::bit_cast<std::uint32_t>(actual[i]),"persisted GLU exact output");
+                for(unsigned i=0;i<rows;++i){
+                    need(std::isfinite(actual[i]),"persisted GLU finite output");
+                    if(!stock_math)need(std::bit_cast<std::uint32_t>(expect[i])==std::bit_cast<std::uint32_t>(actual[i]),"persisted GLU exact output");
+                    else need(std::abs(double(expect[i])-actual[i])<=1e-4*std::max(1.0,std::abs(double(expect[i]))),"stock-math GLU bounded error versus precise");
+                }
                 ++successful;
             }
         }

@@ -29,6 +29,7 @@ struct Shape {
     unsigned type,rows,cols,experts,slots,vectors,route,sm;
     bool indirect,dense;
     std::size_t expert_bytes,stride;
+    bool stock_glu_math=false;
     bool operator==(const Shape&)const=default;
 };
 inline std::string key(const Shape& s){
@@ -36,7 +37,7 @@ inline std::string key(const Shape& s){
         std::to_string(s.type)+"-"+std::to_string(s.rows)+"-"+std::to_string(s.cols)+"-"+
         std::to_string(s.experts)+"-"+std::to_string(s.slots)+"-"+std::to_string(s.vectors)+"-"+
         std::to_string(s.route)+"-"+std::to_string(s.indirect)+"-"+std::to_string(s.dense)+"-"+
-        std::to_string(s.expert_bytes)+"-"+std::to_string(s.stride);
+        std::to_string(s.expert_bytes)+"-"+std::to_string(s.stride)+"-"+std::to_string(s.stock_glu_math);
 }
 inline bool enabled(){
     static const bool value=[] { const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE");return !p||std::string(p)!="0"; }();
@@ -107,13 +108,17 @@ inline Image compile(const Shape& s){
     struct Cleanup{nvrtcProgram* p;~Cleanup(){nvrtcDestroyProgram(p);}}cleanup{&prog};
     std::vector<std::string> opts={"--std=c++17","--gpu-architecture=sm_"+std::to_string(s.sm),
         std::string("-I")+toolkit_include,std::string("-I")+toolkit_include+"/cccl",
-        "--fmad=true","--ftz=false","--prec-div=true","--prec-sqrt=true"};
+        "--fmad=true"};
+    // Match pinned ggml-cuda's -use_fast_math for GLU only. Never use
+    // this module for regular projections or activation preparation.
+    if(s.stock_glu_math)opts.push_back("--use_fast_math");
+    else{opts.push_back("--ftz=false");opts.push_back("--prec-div=true");opts.push_back("--prec-sqrt=true");}
     auto def=[&](const char* name,auto value){opts.push_back(std::string("-D")+name+"="+std::to_string(value));};
     def("RAX_TYPE",s.type);def("RAX_ROWS",s.rows);def("RAX_COLS",s.cols);
     def("RAX_EXPERTS",s.experts);def("RAX_VECTORS",s.vectors);def("RAX_INDIRECT",s.indirect);
     def("RAX_DENSE",s.dense);def("RAX_SHARED",s.route==unsigned(Route::q8_1_shared)||s.route==unsigned(Route::q8_1_paired));
     def("RAX_PAIRED",s.route==unsigned(Route::q8_1_paired));def("RAX_EXPERT_BYTES",s.expert_bytes);
-    def("RAX_SCRATCH_STRIDE",s.stride);
+    def("RAX_SCRATCH_STRIDE",s.stride);def("RAX_GLU_STOCK_MATH",s.stock_glu_math);
     std::vector<const char*> args;for(auto& v:opts)args.push_back(v.c_str());
     if(nvrtcCompileProgram(prog,int(args.size()),args.data())!=NVRTC_SUCCESS){
         std::size_t n=0;nvrtcGetProgramLogSize(prog,&n);
@@ -151,8 +156,8 @@ class Cache{
                 if(!disk)b=compile(e->shape);
                 if(b.empty()){e->failed=true;continue;}
                 const bool persisted=disk||save(path,e->name,b);
-                std::fprintf(stderr,"rax_native_executable=%s sm=%u rows=%u cols=%u bytes=%zu persisted=%s route=%s type=%u\n",
-                    disk?"disk_hit":"compiled",e->shape.sm,e->shape.rows,e->shape.cols,b.size(),persisted?"yes":"no",e->shape.dense?"dense":"routed",e->shape.type);
+                std::fprintf(stderr,"rax_native_executable=%s sm=%u rows=%u cols=%u bytes=%zu persisted=%s route=%s type=%u math=%s\n",
+                    disk?"disk_hit":"compiled",e->shape.sm,e->shape.rows,e->shape.cols,b.size(),persisted?"yes":"no",e->shape.dense?"dense":"routed",e->shape.type,e->shape.stock_glu_math?"stock_glu":"precise");
                 e->image.store(std::make_shared<const Image>(std::move(b)),std::memory_order_release);
                 revision().fetch_add(1,std::memory_order_release);
             }catch(...){e->failed=true;}
@@ -173,9 +178,10 @@ inline Cache& cache(){static Cache c;return c;}
 struct Live{
     Shape shape;CUcontext context{};unsigned long long context_id{};
     std::shared_ptr<Entry> entry;
-    CUmodule module{};CUfunction function{},fused_function{},glu_function{};
+    CUmodule module{};CUfunction function{},fused_function{},glu_function{},glu_reference_function{};
     unsigned glu_exact[2]{},glu_failed[2]{};
     std::uint64_t glu_launches=0;
+    bool stock_glu_waited=false;
     bool qualified=false,rejected=false,fused=false,fused_rejected=false;
     unsigned exact_checks=0,fused_checks=0,fused_wins=0;
     double split_ms=0,fused_ms=0;
@@ -195,7 +201,7 @@ inline bool needs_direct()noexcept{
     const auto now=std::chrono::steady_clock::now();
     bool pending=false;
     for(auto& e:local.entries){
-        if(!e->shape.dense||e->qualified||e->rejected||!e->entry||e->entry->failed||
+        if(!e->shape.dense||e->shape.stock_glu_math||e->qualified||e->rejected||!e->entry||e->entry->failed||
            !e->entry->image.load(std::memory_order_acquire))continue;
         // Do not leave an unused or always-memoized shape in direct mode forever.
         if(e->direct_until==std::chrono::steady_clock::time_point{})
@@ -204,7 +210,7 @@ inline bool needs_direct()noexcept{
     }
     return pending;
 }
-inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool dense=false)noexcept{
+inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool dense=false,bool stock_glu_math=false)noexcept{
     if(!enabled())return nullptr;
     try{
         CUcontext ctx{};if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx)return nullptr;
@@ -220,7 +226,7 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
             local.ctx=ctx;local.id=context_id;local.sm=unsigned(major*10+minor);
         }
         const auto& m=p.matrix;
-        Shape s{m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,unsigned(m.route),local.sm,indirect,dense,m.expert_bytes,m.workspace_bytes};
+        Shape s{m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,unsigned(m.route),local.sm,indirect,dense,m.expert_bytes,m.workspace_bytes,stock_glu_math};
         Live* live=nullptr;
         for(auto& e:local.entries)if(e->shape==s){live=e.get();break;}
         if(!live){
@@ -234,8 +240,11 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
             cudaStreamCaptureStatus capture{};
             if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return nullptr;
             auto image=live->entry->image.load(std::memory_order_acquire);
-            if(!image&&test_wait()){
-                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
+            if(!image&&(test_wait()||(stock_glu_math&&!live->stock_glu_waited))){
+                live->stock_glu_waited=true;
+                // Bound first startup wait for this optional group image.
+                // Other modules retain their existing async policy.
+                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(test_wait()?60:2);
                 while(!image&&!live->entry->failed&&std::chrono::steady_clock::now()<until){
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     image=live->entry->image.load(std::memory_order_acquire);
@@ -246,10 +255,13 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
                cuModuleGetFunction(&live->function,live->module,"rax_native_projection")!=CUDA_SUCCESS){
                 live->rejected=true;std::fprintf(stderr,"rax_native_load_failed sm=%u\n",s.sm);return nullptr;
             }
-            if(fusion_enabled()&&(s.cols<=8192||(s.dense&&s.type==8))&&s.rows>=4)
+            if(!s.stock_glu_math&&fusion_enabled()&&(s.cols<=8192||(s.dense&&s.type==8))&&s.rows>=4)
                 (void)cuModuleGetFunction(&live->fused_function,live->module,"rax_native_fused");
-            if(s.dense&&(s.type==8||s.type==14))
+            if(s.dense&&(s.type==8||s.type==14)){
                 (void)cuModuleGetFunction(&live->glu_function,live->module,"rax_native_glu");
+                if(s.stock_glu_math)
+                    (void)cuModuleGetFunction(&live->glu_reference_function,live->module,"rax_native_glu_reference");
+            }
         }
         return live;
     }catch(...){return nullptr;}
@@ -265,7 +277,7 @@ inline thread_local const char* last_executable=nullptr;
 inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const ExpertRegion* table,
     const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
     const std::uint8_t* scratch,const std::uint32_t* memo,cudaStream_t stream,bool fused=false)noexcept{
-    if(!e.qualified||e.rejected||(fused&&!e.fused))return false;
+    if(e.shape.stock_glu_math||!e.qualified||e.rejected||(fused&&!e.fused))return false;
     if(launch(e,p,w,table,x,ids,y,status,scratch,memo,stream,fused)!=CUDA_SUCCESS){
         if(fused){e.fused=false;e.fused_rejected=true;}else e.rejected=true;
         return false;

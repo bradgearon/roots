@@ -256,7 +256,7 @@ template<class Owner> class BasicRaxLive {
                         if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return 0;
                         require(!s.pending_glu_,"pending stock GLU comparison");
                         if(roots::rax2::runtime::try_submit_glu_pair(p,gw,uw,static_cast<const float*>(x->data),
-                                s.shadow_,s.work_,work_bytes_,activation,stream)){
+                                s.shadow_,s.work_,work_bytes_,activation,stream,true)){
                             s.pending_glu_=&audit;s.pending_glu_node_=glu;s.backend_stream_=stream;
                             return 3;
                         }
@@ -265,7 +265,7 @@ template<class Owner> class BasicRaxLive {
                     if(found!=s.glu_audits_.end()&&found->second.up==uw&&found->second.activation==activation&&
                        !found->second.rejected&&found->second.samples==glu_stock_samples_&&
                        roots::rax2::runtime::try_submit_glu_pair(p,gw,uw,static_cast<const float*>(x->data),
-                            static_cast<float*>(glu->data),s.work_,work_bytes_,activation,stream)){
+                            static_cast<float*>(glu->data),s.work_,work_bytes_,activation,stream,true)){
                         for(auto* t:{a,b}){auto& rec=s.records_.at(t->src[0]->data);++rec.backend_seen;++rec.backend_submitted;}
                         s.launched_+=2;++s.backend_glu_groups_;s.backend_stream_=stream;
                         s.previous_prepared_={};s.current_prepared_={};s.prepared_node_=nullptr;

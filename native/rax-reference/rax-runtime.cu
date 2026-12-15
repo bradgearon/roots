@@ -697,7 +697,7 @@ static __global__ void glu_reference(const float* a,const float* b,float* y,unsi
     }
 }
 bool try_submit_glu_pair(const Plan& p,const void* gate,const void* up,const float* x,float* y,
-        void* workspace,std::size_t bytes,unsigned activation,cudaStream_t stream) noexcept{
+        void* workspace,std::size_t bytes,unsigned activation,cudaStream_t stream,bool stock_math) noexcept{
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     Plan canonical{};
     if((p.type!=8&&p.type!=14)||p.experts!=1||p.route!=Route::q8_1_ordered||
@@ -710,8 +710,10 @@ bool try_submit_glu_pair(const Plan& p,const void* gate,const void* up,const flo
        overlaps(workspace,sn,gate,p.weight_bytes)||overlaps(workspace,sn,up,p.weight_bytes)||
        overlaps(workspace,sn,x,xn)||overlaps(workspace,sn,y,yn))return false;
     const auto native=native_cache::dense_plan(p);
-    auto* e=native_cache::find(native,false,stream,true);
-    if(!e||!e->qualified||!e->glu_function||e->glu_failed[activation-1])return false;
+    auto* split=native_cache::find(native,false,stream,true);
+    if(!split||!split->qualified)return false;
+    auto* e=stock_math?native_cache::find(native,false,stream,true,true):split;
+    if(!e||!e->glu_function||(stock_math&&!e->glu_reference_function)||e->glu_failed[activation-1])return false;
     auto& exact=e->glu_exact[activation-1];
     cudaStreamCaptureStatus capture{};
     if(exact<2&&(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone))return false;
@@ -737,31 +739,44 @@ bool try_submit_glu_pair(const Plan& p,const void* gate,const void* up,const flo
         auto* bad=reinterpret_cast<unsigned*>(got+p.rows);
         bool ok=cudaMemsetAsync(bad,0,4,stream)==cudaSuccess;
         auto single=[&](const void* w,float* out){
-            return native_cache::launch(*e,native,static_cast<const std::uint8_t*>(w),nullptr,x,nullptr,out,nullptr,scratch,nullptr,stream,false)==CUDA_SUCCESS;
+            return native_cache::launch(*split,native,static_cast<const std::uint8_t*>(w),nullptr,x,nullptr,out,nullptr,scratch,nullptr,stream,false)==CUDA_SUCCESS;
         };
         ok=ok&&single(gate,a)&&single(up,b);
-        if(ok){glu_reference<<<(p.rows+255)/256,256,0,stream>>>(a,b,ref,p.rows,activation);ok=cudaPeekAtLastError()==cudaSuccess;}
+        if(ok){
+            if(stock_math){
+                void* args[]={&a,&b,&ref,&activation};
+                ok=cuLaunchKernel(e->glu_reference_function,(p.rows+255)/256,1,1,256,1,1,0,
+                    reinterpret_cast<CUstream>(stream),args,nullptr)==CUDA_SUCCESS;
+            }else{
+                glu_reference<<<(p.rows+255)/256,256,0,stream>>>(a,b,ref,p.rows,activation);
+                ok=cudaPeekAtLastError()==cudaSuccess;
+            }
+        }
         ok=ok&&launch_group(got);
         unsigned diff=1;
         if(ok){native_cache::compare<<<(p.rows+255)/256,256,0,stream>>>(ref,got,nullptr,nullptr,p.rows,0,nullptr,bad);
             ok=cudaPeekAtLastError()==cudaSuccess&&cudaMemcpyAsync(&diff,bad,4,cudaMemcpyDeviceToHost,stream)==cudaSuccess;}
         const bool retired=cudaStreamSynchronize(stream)==cudaSuccess;
         (void)cudaFreeAsync(tmp,stream);
-        if(!ok||!retired||diff){e->glu_failed[activation-1]=1;return false;}
+        if(!ok||!retired||diff){
+            e->glu_failed[activation-1]=1;
+            std::fprintf(stderr,"rax_native_group_qualification=failed rows=%u cols=%u type=%u activation=%u math=%s\n",
+                p.rows,p.cols,p.type,activation,stock_math?"stock_glu":"precise");return false;
+        }
         ++exact;
         if(exact==2){
             native_cache::revision().fetch_add(1,std::memory_order_release);
-            std::fprintf(stderr,"rax_native_group_qualification=exact rows=%u cols=%u type=%u activation=%u\n",p.rows,p.cols,p.type,activation);
+            std::fprintf(stderr,"rax_native_group_qualification=exact rows=%u cols=%u type=%u activation=%u math=%s\n",p.rows,p.cols,p.type,activation,stock_math?"stock_glu":"precise");
         }
         // Preserve stock on the qualifying invocation.
         return false;
     }
     if(!launch_group(y))return false;
     if(++e->glu_launches==1||e->glu_launches%1024==0)
-        std::fprintf(stderr,"rax_native_group_dispatch=yes rows=%u cols=%u type=%u activation=%u launches=%llu\n",p.rows,p.cols,p.type,activation,static_cast<unsigned long long>(e->glu_launches));
+        std::fprintf(stderr,"rax_native_group_dispatch=yes rows=%u cols=%u type=%u activation=%u launches=%llu math=%s\n",p.rows,p.cols,p.type,activation,static_cast<unsigned long long>(e->glu_launches),stock_math?"stock_glu":"precise");
     return true;
 #else
-    (void)p;(void)gate;(void)up;(void)x;(void)y;(void)workspace;(void)bytes;(void)activation;(void)stream;
+    (void)p;(void)gate;(void)up;(void)x;(void)y;(void)workspace;(void)bytes;(void)activation;(void)stream;(void)stock_math;
     return false;
 #endif
 }

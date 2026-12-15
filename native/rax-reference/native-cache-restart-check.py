@@ -25,7 +25,8 @@ def run(exe, root, dense=False, glu=False):
     if glu:
         for kind in (8, 14):
             for activation in (1, 2):
-                assert re.search(r"rax_native_group_qualification=exact.*type="+str(kind)+r" activation="+str(activation)+r"\b", p.stdout)
+                for math in ("precise", "stock_glu"):
+                    assert re.search(r"rax_native_group_qualification=exact.*type="+str(kind)+r" activation="+str(activation)+r" math="+math+r"\b", p.stdout)
         assert "rax_native_group_dispatch=yes" in p.stdout
     elif dense:
         for kind in (6, 8, 12, 13, 14):
