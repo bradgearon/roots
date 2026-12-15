@@ -719,8 +719,11 @@ def main_prepare(a):
     require(meta.get("split.count",1)==1 and not re.search(r"-\d{5}-of-\d{5}\.gguf$",source.name,re.I),"split GGUF unsupported")
     fmt="gguf" if a.format=="auto" else a.format
     build=ROOT/"build/rct/Release"
-    engine=(a.engine or build/("roots-rct.exe" if fmt=="rct" else "roots-llama.exe")).resolve(strict=True)
-    probe=(a.probe or engine.with_name("rct-whole-probe.exe")).resolve(strict=True) if fmt=="rct" else None
+    engine=native_executable("roots-rct" if fmt=="rct" else "roots-llama",a.engine)
+    probe=None
+    if fmt=="rct":
+        sibling=engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else ""))
+        probe=native_executable("rct-whole-probe",a.probe or (sibling if sibling.is_file() else None))
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
     if fmt=="rct":
@@ -1013,7 +1016,7 @@ def run_resident(a):
     a.context=a.context or 512
     a.threads=a.threads or 20
     a.threads_batch=a.threads_batch or 24
-    a.exe=(a.host or ROOT/"build/rct/Release/roots-rax-host.exe").resolve(strict=True)
+    a.exe=native_executable("roots-rax-host",a.host)
     tokens=a.tokens or 128
     require(1<=tokens<=1024 and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
         1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
@@ -1223,6 +1226,14 @@ def self_test():
             previous=main([action,"fixture.gguf"])
             assert not previous.resident_compile and previous.format=="auto"
             assert main([action,"fixture.gguf","--resident-compile"]).resident_compile
+    # Compression is measured before choosing a GPU suffix.
+    unit=1024*MIB
+    fixture=(4*unit,0,{"blk.0.ffn_up.weight":([256,512],8,0),
+        "blk.1.ffn_up.weight":([256,512],8,2*unit)}, {})
+    selected=[(0,512,256,8,0,2*unit,1,"blk.0.ffn_up.weight"),
+        (1,512,256,8,2*unit,2*unit,1,"blk.1.ffn_up.weight")]
+    assert fit_encoded_placement(fixture,selected,[(0,unit//2,"a"),(1,unit//2,"b")],2*unit)==(256,0)
+    assert fit_encoded_placement(fixture,selected,[(0,unit,"a"),(1,unit,"b")],2*unit)==(2,1)
     with tempfile.TemporaryDirectory() as tmp:
         cache=Path(tmp);entry=cache/"entry";entry.mkdir()
         package=entry/"package";package.mkdir();(package/"package.rct").touch()

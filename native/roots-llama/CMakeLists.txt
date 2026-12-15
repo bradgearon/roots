@@ -472,6 +472,11 @@ if(WIN32)
   target_compile_definitions(roots-progress PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
   target_link_libraries(roots-progress PRIVATE Threads::Threads)
   install(TARGETS roots-progress RUNTIME DESTINATION bin)
+  add_executable(roots roots-progress.cpp)
+  target_compile_features(roots PRIVATE cxx_std_17)
+  target_compile_definitions(roots PRIVATE ROOTS_UNIFIED_CLI=1 NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+  target_link_libraries(roots PRIVATE Threads::Threads)
+  install(TARGETS roots RUNTIME DESTINATION bin)
 endif()
 
 # Opt-in RAX live decoder qualification. No changes to the ordinary host.
