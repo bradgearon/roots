@@ -40,12 +40,30 @@ set(rax_old [=[static bool ggml_cuda_compute_forward(ggml_backend_cuda_context &
     switch (dst->op) {]=])
 set(rax_new [=[#include "roots-rax-backend-hook.h"
 static thread_local roots_rax_backend_hook* roots_rax_current = nullptr;
+static thread_local roots_bridge_backend_hook* roots_bridge_current = nullptr;
+static thread_local bool roots_bridge_serial = false;
+extern "C" roots_bridge_backend_hook* roots_bridge_backend_set(roots_bridge_backend_hook* next) noexcept {
+    auto* old = roots_bridge_current;
+    roots_bridge_current = next;
+    roots_bridge_serial = false;
+    return old;
+}
 extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook* next) noexcept {
     auto* old = roots_rax_current;
     roots_rax_current = next;
     return old;
 }
+static bool roots_cuda_compute_forward_impl(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    auto* observer = roots_bridge_current;
+    const bool observe = observer && roots_bridge_serial &&
+        ctx.device == 0 && ctx.curr_stream_no == 0;
+    if (observe) observer->before(observer->user, ggml_backend_cuda_buffer_type(ctx.device), dst, ctx.stream());
+    const bool ok = roots_cuda_compute_forward_impl(ctx, dst);
+    if (observe) observer->after(observer->user, dst, ctx.stream(), ok);
+    return ok;
+}
+static bool roots_cuda_compute_forward_impl(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     if (roots_rax_current && ctx.device == 0 && ctx.curr_stream_no == 0 && (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_MUL_MAT_ID)) {
         const int rc = roots_rax_current->submit(roots_rax_current->user,
             ggml_backend_cuda_buffer_type(ctx.device), dst, ctx.stream());
@@ -67,7 +85,8 @@ string(REPLACE "${rax_old}" "${rax_new}" source "${source}")
 set(rax_node_old [=[                prev_i = i;
 
                 if (ggml_cuda_is_view_or_noop(node)) {]=])
-set(rax_node_new [=[                if (roots_rax_current && cuda_ctx->device == 0 && roots_rax_current->begin_node) {
+set(rax_node_new [=[                roots_bridge_serial = !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0;
+                if (roots_rax_current && cuda_ctx->device == 0 && roots_rax_current->begin_node) {
                     roots_rax_current->begin_node(roots_rax_current->user, node,
                         !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0,
                         i > 0 && i == prev_i + 1);
@@ -122,8 +141,9 @@ set(rax_graph_old [=[    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_ke
     if (graph->is_enabled()) {
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);]=])
 set(rax_graph_new [=[    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    const bool rax_direct = roots_rax_current && cuda_ctx->device == 0 &&
-        roots_rax_current->needs_direct && roots_rax_current->needs_direct(roots_rax_current->user);
+    const bool bridge_direct = roots_bridge_current && cuda_ctx->device == 0;
+    const bool rax_direct = bridge_direct || (roots_rax_current && cuda_ctx->device == 0 &&
+        roots_rax_current->needs_direct && roots_rax_current->needs_direct(roots_rax_current->user));
     if (rax_direct) {
         for (auto & item : cuda_ctx->cuda_graphs) item.second->warmup_complete = false;
     }

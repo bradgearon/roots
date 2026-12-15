@@ -22,3 +22,13 @@ struct roots_rax_backend_hook {
     void (*after_pair_shadow)(void*,ggml_tensor*,int,cudaStream_t) noexcept=nullptr;
 };
 extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*) noexcept;
+
+
+// Read-only observer of actual unfused CUDA node dispatch. Never claims
+// operations or changes scheduler window boundaries.
+struct roots_bridge_backend_hook {
+    void* user;
+    void (*before)(void*,ggml_backend_buffer_type_t,ggml_tensor*,cudaStream_t) noexcept;
+    void (*after)(void*,ggml_tensor*,cudaStream_t,bool) noexcept;
+};
+extern "C" roots_bridge_backend_hook* roots_bridge_backend_set(roots_bridge_backend_hook*) noexcept;
