@@ -144,6 +144,12 @@ def bundle_metadata(path):
         require(data.get("bundle_schema")==1 and data["config"]["format"]=="rct","RCT bundle format")
         return data
 
+def link_or_copy(source,destination):
+    # Completed immutable compiler artifacts can share their filesystem
+    # allocation. Cross-volume recovery still works by copying.
+    try:os.link(source,destination)
+    except OSError:shutil.copyfile(source,destination)
+
 def remember_bundle_package(cache,plan,package):
     # A locally compiled package already exists on disk. Keep its location
     # outside the publication directory so the first launch can reuse it
@@ -163,7 +169,26 @@ def publish_bundle(cache,name,plan):
     target=cache/(name+".rct")
     package=Path(plan["package"]).resolve(strict=True)
     require(sha(package/"package.rct")==plan["package_sha256"],"RCT package manifest identity")
-    entries=package_entries(package)
+    if target.exists():
+        previous=bundle_metadata(target)
+        require(previous["config"]["source"].get("sha256")==plan["config"]["source"].get("sha256"),
+            "model name already belongs to different source weights; choose --name")
+        if previous["package_sha256"]==plan["package_sha256"] and previous["config"]==plan["config"] and previous["args"]==plan["args"]:
+            remember_bundle_package(cache,plan,package)
+            return target
+    try:entries=package_entries(package)
+    except (OSError,ValueError):
+        # The successful compiler workspace may no longer contain RWM files.
+        # Reuse an existing bundle only for explicit republication, never
+        # reencode the model to change its name.
+        for existing in cache.glob("*.rct"):
+            try:
+                old=bundle_metadata(existing)
+                if old["package_sha256"]==plan["package_sha256"] and old["config"]==plan["config"] and old["args"]==plan["args"]:
+                    restored=json.loads(materialize_bundle(existing,cache).read_text(encoding="utf-8"))
+                    package=Path(restored["package"]);entries=package_entries(package);break
+            except (OSError,ValueError,KeyError,zipfile.BadZipFile):continue
+        else:raise
     chosen=[x for x in plan["candidates"] if x["label"]==plan["route"] and x["args"]==plan["args"] and x["package"]==plan["package"] and not x.get("benchmark_only")]
     require(len(chosen)==1,"RCT bundle selected route contract")
     # Only the selected executable route is needed. Absolute paths in
@@ -172,13 +197,6 @@ def publish_bundle(cache,name,plan):
         candidates=[dict(chosen[0],package="package")],bundle_entries=entries)
     payload=json.dumps(data,sort_keys=True,ensure_ascii=False).encode("utf-8")
     require(len(payload)<=4*MIB,"RCT bundle plan extent")
-    if target.exists():
-        previous=bundle_metadata(target)
-        require(previous["config"]["source"].get("sha256")==plan["config"]["source"].get("sha256"),
-            "model name already belongs to different source weights; choose --name")
-        if previous["package_sha256"]==data["package_sha256"] and previous["config"]==data["config"] and previous["args"]==data["args"]:
-            remember_bundle_package(cache,data,package)
-            return target
     fd,temp=tempfile.mkstemp(prefix="."+name+"-",suffix=".tmp",dir=cache);os.close(fd)
     try:
         # Store already-compressed data verbatim. ZIP64 supplies a directory
@@ -491,7 +509,7 @@ def restore_encoded(checkpoint,image,log,identity):
         src=checkpoint/"matrix.rwm";report=checkpoint/"encode.log"
         if src.stat().st_size!=record["bytes"] or sha(src)!=record["sha256"] or sha(report)!=record["log_sha256"]:
             return False
-        shutil.copyfile(src,image);shutil.copyfile(report,log)
+        link_or_copy(src,image);shutil.copyfile(report,log)
         return True
     except (OSError,ValueError,KeyError,TypeError):
         return False
@@ -500,16 +518,17 @@ def save_encoded(checkpoint,image,log,identity,digest):
     # Publish only after the native encoder and every required tile audit
     # succeed. An interrupted encoder cannot create a usable checkpoint.
     checkpoint.parent.mkdir(parents=True,exist_ok=True)
-    if checkpoint.exists():return
+    if checkpoint.exists():return False
     tmp=Path(tempfile.mkdtemp(prefix="matrix-",dir=checkpoint.parent))
     try:
-        shutil.copyfile(image,tmp/"matrix.rwm")
+        link_or_copy(image,tmp/"matrix.rwm")
         shutil.copyfile(log,tmp/"encode.log")
         atomic_json(tmp/"complete.json",dict(identity=identity,bytes=image.stat().st_size,
             sha256=digest,log_sha256=sha(tmp/"encode.log")))
-        try:tmp.rename(checkpoint)
+        try:tmp.rename(checkpoint);return True
         except OSError:
             if not checkpoint.exists():raise
+            return False
     finally:
         if tmp.exists():shutil.rmtree(tmp)
 
@@ -730,16 +749,21 @@ def encode_rct(a,entry,source,info,engine,probe):
     package=entry/"package";package.mkdir();weights=package/"weights";weights.mkdir()
     work=entry/"calibration";work.mkdir()
     cand=work/"candidates.txt";write_selection(cand,rows)
-    # Private, immutable local copy; no hard-link to a mutable original.
-    stage(2,"Snapshot","Create an independent immutable copy of the original weights")
-    snapshot_copy(source,package/"base.gguf",size)
-    require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
+    # Only an existing private compilation snapshot can be linked. Never
+    # hard-link the original user-supplied GGUF into a mutable workspace.
+    stage(2,"Snapshot","Reuse a completed private snapshot or copy original weights")
+    a.created_checkpoints=[]
     if a.reuse_encoded:
-        # Explicit local recovery, not automatic trust of an incomplete attempt.
-        prior=a.reuse_encoded.resolve(strict=True)
-        old=prior/"package"
+        prior=a.reuse_encoded.resolve(strict=True);old=prior/"package"
         require(not (old/"compact.zero-blocks").exists(),"reuse requires original unmodified snapshot")
-        require(sha(old/"base.gguf")==a.source_sha,"reuse source snapshot digest mismatch")
+        require((old/"base.gguf").stat().st_size==size,"reuse snapshot extent")
+        link_or_copy(old/"base.gguf",package/"base.gguf")
+    else:snapshot_copy(source,package/"base.gguf",size)
+    # The required RPK2 manifest pass below hashes the exact snapshot
+    # before publication. Compile-only does not repeat that full-file scan.
+    if a.qualification!="none":
+        require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
+    if a.reuse_encoded:
         stage(3,"Reuse encoded archives","Check source identity, exact tensor geometry and completed encoder records")
         # Recovery preserves original matrix IDs even when candidate order changed.
         original={row[-1]:row for row in rows}
@@ -765,8 +789,8 @@ def encode_rct(a,entry,source,info,engine,probe):
             require(0<n<=256*MIB,"reuse archive extent")
             if a.tile_verify=="gpu":
                 require(len(fields(report,"rct_gpu_tile_audit=yes"))==int(encoded[0]["tiles"]),"reuse GPU tile audit coverage incomplete")
-            shutil.copyfile(src,dst)
-            digest=sha(dst);require(digest==sha(src),"reuse archive changed during copy")
+            link_or_copy(src,dst)
+            digest=sha(dst)
             records.append((i,n,digest))
             shutil.copyfile(prior/f"encode-{i}.log",entry/f"encode-{i}.log")
             progress("units",j+1,len(selected),"Copying completed archives","matrices")
@@ -817,7 +841,7 @@ def encode_rct(a,entry,source,info,engine,probe):
             encoded=fields(report,"rct_whole_matrix_encoded=yes")
             require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and int(encoded[0]["stored_bytes"])==n,"encoded matrix completion report mismatch")
             digest=sha(image)
-            if not reused:save_encoded(checkpoint,image,log,identity,digest)
+            if not reused and save_encoded(checkpoint,image,log,identity,digest):a.created_checkpoints.append(checkpoint)
             result=(i,n,digest)
             progress("matrix_state",i,"complete")
             return result
@@ -1127,9 +1151,13 @@ def main_prepare(a):
                 if not a.keep_work:
                     shutil.rmtree(trial/"calibration",ignore_errors=True)
                     for log in trial.glob("*.log"):log.unlink(missing_ok=True)
-                    members=package_entries(package)
-                    for image in (package/"weights").glob("*.rwm"):
-                        if "weights/"+image.name not in members:image.unlink(missing_ok=True)
+                    # The container is now the authoritative matrix storage.
+                    # Native-offset launch retains only the base/manifest
+                    # adapter. Explicit legacy requalification can recover
+                    # the archives from the bundle if requested later.
+                    shutil.rmtree(package/"weights",ignore_errors=True)
+                    for checkpoint in a.created_checkpoints:
+                        shutil.rmtree(checkpoint,ignore_errors=True)
                 progress("complete","compiled (not benchmarked)")
                 print("roots_model_plan="+json.dumps({"path":str(published),"reused":False,"format":fmt,"qualified":False}),flush=True)
                 return 0
