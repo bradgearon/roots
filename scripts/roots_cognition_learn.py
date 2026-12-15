@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from roots_cognition_adapter import (np,need,fp32,text_features,fit,apply,route_labels,
     select_ids,target_records,route_recall,sse,ratio,feature_scale,combine,score,full_pairs,
     store_maps,read_maps,TEXT_DIM)
-from roots_cognition_library import (SCHEMA,read_json,check_program,extent,run,add_build_args,file_sha)
+from roots_cognition_library import (SCHEMA,read_json,check_program,extent,qualified_batch,add_build_args,file_sha)
 from roots_cognition_mixed import iter_run,candidates
 from roots_cognition_routed import validate_item
 from roots_cognition_routed_chain import view_contract
@@ -56,19 +56,8 @@ def runtime_env(root):
         ROOTS_RAX_NATIVE_CACHE="1",ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="1")
 
 def execute(host,root,g,raw,folder,env):
-    pkg=check_program(root,g)
-    stride=g["input_record_bytes"];out_stride=g["output_record_bytes"]
-    need(0<len(raw)<=CAP and len(raw)%stride==0 and len(raw)//stride<=4096 and
-        len(raw)//stride*out_stride<=CAP,"batch input extent")
-    folder.mkdir(parents=True);inp=folder/"input.bin";out=folder/"output.f32"
-    inp.write_bytes(raw)
-    fields,keys=run(host,g["mode"],pkg,inp,out,env,folder/"invoke.log")
-    count=len(raw)//stride
-    need(fields.get("cases")==str(count) and fields.get("output_mode")=="final" and
-        out.stat().st_size==count*out_stride and keys and int(fields.get("native_calls","0"))>0,
-        "native batch invocation did not qualify")
-    data=out.read_bytes()
-    return fp32(data).reshape(count,out_stride//4),data
+    data,receipt=qualified_batch(host,root,g,raw,folder,env)
+    return fp32(data).reshape(receipt["requested_records"],g["output_record_bytes"]//4),data
 
 def capture_run(a,api,host,model,cases,directory,mode,reuse=None):
     if reuse:

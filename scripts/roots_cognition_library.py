@@ -183,21 +183,21 @@ def invoke(argv,api):
     root=a.catalog.resolve(strict=True).parent;catalog=read_json(a.catalog)
     need(catalog["schema"]==SCHEMA,"unsupported executable library")
     programs=[x for x in catalog["programs"] if x["id"]==a.id];need(len(programs)==1,"unknown or ambiguous program")
-    g=programs[0];pkg=under(root,g["package"])
-    modes={"dense_mixed":"--invoke-mixed-final","routed_chain":"--invoke-routed-chain-final"}
-    need(g["mode"]==modes.get(g["kind"]) and pkg.stat().st_size==g["package_bytes"]
-        and file_sha(pkg)==g["package_sha256"],"program contract/package mismatch")
+    g=programs[0];check_program(root,g)
     inp=a.input.resolve(strict=True);dest=a.out.resolve()
     n=inp.stat().st_size;stride=g["input_record_bytes"]
-    need(stride>0 and n>0 and n%stride==0 and n//stride<=4096 and
+    need(stride>0 and 0<n<=CAP and n%stride==0 and n//stride<=4096 and
         n//stride*g["output_record_bytes"]<=CAP and not dest.exists(),"invocation extent or output already exists")
     host=a.host_exe.resolve(strict=True) if a.host_exe else api["build"](a)[0]
-    env=dict(os.environ,ROOTS_RAX_NATIVE_CACHE_DIR=str(root/"executables"),ROOTS_RAX_NATIVE_CACHE="1")
-    log=dest.with_name(dest.name+".log")
-    fields,_=run(host,g["mode"],pkg,inp,dest,env,log)
-    need(fields.get("cases")==str(n//stride) and fields.get("output_mode")=="final"
-         and dest.stat().st_size==n//stride*g["output_record_bytes"],"public invocation output extent")
-    print("rax_cognition_executable_invoked=yes id="+g["id"]+" cases="+str(n//stride),flush=True)
+    env=dict(os.environ,ROOTS_RAX_NATIVE_CACHE_DIR=str(root/"executables"),ROOTS_RAX_NATIVE_CACHE="1",
+        ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="1")
+    # Use a retained directory so a failed qualification has actionable
+    # logs. Never overwrite the caller's output or previous diagnostic run.
+    folder=P(tempfile.mkdtemp(prefix=dest.name+".native-",dir=dest.parent))/"batch"
+    data,receipt=qualified_batch(host,root,g,inp.read_bytes(),folder,env)
+    with dest.open("xb") as f:f.write(data)
+    print("rax_cognition_executable_invoked=yes id="+g["id"]+" cases="+str(n//stride)
+        +" native_calls="+str(receipt["native_calls"])+" log="+str(folder/"invoke.log"),flush=True)
     return 0
 
 
@@ -209,6 +209,56 @@ def check_program(root,g):
     need(sum(extent(x["shape"]) for x in g["inputs"])==g["input_record_bytes"] and
         extent(g["output"]["shape"])==g["output_record_bytes"],"program port extent")
     return pkg
+
+def qualified_batch(host,root,g,raw,folder,env,runner=None):
+    """Execute small batches after the native cache's two per-context checks.
+
+    A CUBIN disk hit is not a qualification hit. Never weaken the numerical
+    gate or return a static fallback as a successful native invocation.
+    Keep raw host files/logs and publish only the requested record outputs.
+    """
+    pkg=check_program(root,g)
+    stride=g["input_record_bytes"];out_stride=g["output_record_bytes"]
+    need(stride>0 and out_stride>0 and 0<len(raw)<=CAP and len(raw)%stride==0 and
+        len(raw)//stride<=4096 and len(raw)//stride*out_stride<=CAP,"batch input extent")
+    count=len(raw)//stride
+    # At least three executions of every projection shape in the same
+    # context, even when there is only a single requested activation.
+    warmup=2 if count<3 else 0
+    sent=count+warmup
+    need(sent<=4096 and sent*stride<=CAP and sent*out_stride<=CAP,"warm-up batch extent")
+    folder.mkdir(parents=True)
+    inp=folder/"input.bin";out=folder/"output.f32";log=folder/"invoke.log"
+    inp.write_bytes(raw)
+    native_in=inp;native_out=out
+    if warmup:
+        native_in=folder/"native-input.bin";native_out=folder/"native-output.f32"
+        native_in.write_bytes(raw[:stride]*warmup+raw)
+    runner=runner or run
+    fields,keys=runner(host,g["mode"],pkg,native_in,native_out,
+        dict(env,ROOTS_RAX_NATIVE_CACHE="1",ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="1"),log)
+    expected_keys=max(2 if g["kind"]=="routed_chain" else 1,len(g.get("native_keys",[])))
+    calls=int(fields.get("native_calls","0"))
+    need(fields.get("cases")==str(sent) and fields.get("output_mode")=="final" and
+        fields.get("model_loaded")=="no" and native_out.is_file() and
+        native_out.stat().st_size==sent*out_stride,
+        "native batch output extent mismatch; inspect "+str(log))
+    need(len(keys)>=expected_keys and calls>=expected_keys and
+        all(P(k).name==k and (P(env["ROOTS_RAX_NATIVE_CACHE_DIR"])/(k+".rax")).is_file() for k in keys),
+        f"native batch qualification incomplete: calls={calls}, keys={len(keys)}/{expected_keys}; inspect {log}")
+    data=native_out.read_bytes()
+    if warmup:
+        # Both shadow/reference calls must agree with the post-admission
+        # result. The warm-up records are not user predictions or examples.
+        answer=data[warmup*out_stride:]
+        need(all(data[j*out_stride:(j+1)*out_stride]==answer[:out_stride] for j in range(warmup)),
+            "native warm-up output differs from requested execution; inspect "+str(log))
+        out.write_bytes(answer)
+        data=answer
+    receipt=dict(requested_records=count,qualification_records=warmup,executed_records=sent,
+        native_calls=calls,native_keys=keys,model_loaded=False)
+    (folder/"batch-receipt.json").write_text(json.dumps(receipt,indent=2),encoding="utf-8")
+    return data,receipt
 
 def perturb_record(record,ports,delta):
     out=bytearray(record);offset=0;changed=False
@@ -281,5 +331,37 @@ def self_test():
     try:final_records(b"short",8,4,2)
     except ValueError:pass
     else:raise AssertionError("invalid oracle accepted")
+    with tempfile.TemporaryDirectory() as tmp:
+        root=P(tmp);pkg=root/"toy.raxchain";pkg.write_bytes(b"toy")
+        cache=root/"executables";cache.mkdir()
+        for k in ("gate","down"):(cache/(k+".rax")).write_bytes(b"stub")
+        g=dict(package=pkg.name,package_bytes=3,package_sha256=file_sha(pkg),
+            kind="routed_chain",mode="--invoke-routed-chain-final",input_record_bytes=8,
+            output_record_bytes=4,inputs=[dict(dtype="int32",shape=[1]),dict(dtype="float32",shape=[1])],
+            output=dict(shape=[1]),native_keys=["gate","down"])
+        env={"ROOTS_RAX_NATIVE_CACHE_DIR":str(cache)}
+        def runner(host,mode,pkg,inp,out,env,log):
+            raw=inp.read_bytes();n=len(raw)//8
+            need(n>=3 and env["ROOTS_RAX_NATIVE_CACHE_TEST_WAIT"]=="1","missing warm-up")
+            result=b"".join(struct.pack("<f",2*struct.unpack_from("<f",raw,i+4)[0]) for i in range(0,len(raw),8))
+            out.write_bytes(result);log.write_text("mock")
+            return dict(cases=str(n),output_mode="final",model_loaded="no",native_calls=str(2*(n-2))),["gate","down"]
+        for count in (1,2,3,8):
+            raw=b"".join(struct.pack("<if",1,float(i+1)) for i in range(count))
+            data,receipt=qualified_batch(None,root,g,raw,root/str(count),env,runner=runner)
+            assert data==struct.pack(f"<{count}f",*(2.*(i+1) for i in range(count)))
+            assert receipt["requested_records"]==count and receipt["qualification_records"]==(2 if count<3 else 0)
+        def mismatch(*args):
+            fields,keys=runner(*args)
+            out=args[4];data=out.read_bytes();out.write_bytes(b"\0\0\0\0"+data[4:])
+            return fields,keys
+        try:qualified_batch(None,root,g,struct.pack("<if",1,2.),root/"mismatch",env,runner=mismatch)
+        except ValueError as e:assert "warm-up output differs" in str(e)
+        else:raise AssertionError("accepted divergent qualification output")
+        def missing(*args):
+            fields,keys=runner(*args);fields["native_calls"]="0";return fields,[]
+        try:qualified_batch(None,root,g,struct.pack("<if",1,2.),root/"missing",env,runner=missing)
+        except ValueError as e:assert "qualification incomplete" in str(e)
+        else:raise AssertionError("accepted static fallback")
     print("roots_cognition_library_self_test=yes")
 if __name__=="__main__":self_test()
