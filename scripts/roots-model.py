@@ -128,7 +128,9 @@ def package_entries(package):
             require(0<=i<2048 and 0<n<=256*MIB and name not in entries,"RCT matrix extent")
             entries[name]=n
     compact=package/"compact.zero-blocks"
-    if compact.is_file():entries["compact.zero-blocks"]=compact.stat().st_size
+    if compact.is_file():
+        require(0<compact.stat().st_size<=8*MIB,"compact block table extent")
+        entries["compact.zero-blocks"]=compact.stat().st_size
     for name,n in entries.items():
         require((package/name).is_file() and (package/name).stat().st_size==n,"RCT package entry extent: "+name)
     return entries
@@ -240,6 +242,7 @@ def bundle_path(cache,name):
 
 def pack_model(a):
     cache=a.cache.expanduser().resolve()
+    require(not (a.model and a.plan),"choose model name or explicit legacy plan")
     existing=bundle_path(cache,a.model)
     if existing and (not a.name or existing.stem==bundle_name(a.name)):
         print(str(existing));return 0
@@ -1429,6 +1432,35 @@ def self_test():
         assert not restore_encoded(checkpoint,entry/"restored.rwm",entry/"restored.log",{"test":2})
         (checkpoint/"matrix.rwm").write_bytes(b"corrupt")
         assert not restore_encoded(checkpoint,entry/"restored.rwm",entry/"restored.log",identity)
+    # The published directory contains only a single stored model. Unused
+    # archives, compiler logs and local absolute package paths stay outside.
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp);cache=root/"models";package=root/"package";package.mkdir()
+        (package/"weights").mkdir()
+        (package/"base.gguf").write_bytes(b"base")
+        (package/"selection.txt").write_bytes(b"selected")
+        (package/"weights/0.rwm").write_bytes(b"compiled")
+        (package/"weights/1.rwm").write_bytes(b"unused")
+        (package/"calibration.log").write_text("not published",encoding="utf-8")
+        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 8 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
+        route=dict(label="mapped",args=["--startup-route","mapped"],package=str(package),qualification="full")
+        plan=dict(config=dict(format="rct",source=dict(path="fixture.gguf",sha256=sha(package/"base.gguf"))),
+            package=str(package),package_sha256=sha(package/"package.rct"),route="mapped",
+            args=route["args"],candidates=[route],quality=dict(selected_matrices=1))
+        with patch.dict(os.environ,ROOTS_MODEL_WORK=str(root/"work")):
+            bundle=publish_bundle(cache,"fixture",plan)
+            assert list(cache.iterdir())==[bundle] and bundle.name=="fixture.rct"
+            assert publish_bundle(cache,"fixture",plan)==bundle
+            with zipfile.ZipFile(bundle) as z:
+                assert set(z.namelist())=={"model.plan.json","package/base.gguf","package/selection.txt",
+                    "package/package.rct","package/weights/0.rwm"}
+                assert all(i.compress_type==zipfile.ZIP_STORED for i in z.infolist())
+            shutil.rmtree(package)
+            restored=resolve_model_plan(cache,"fixture")
+            native=json.loads(restored.read_text(encoding="utf-8"))
+            assert native["candidates"][0]["package"]==native["package"]
+            assert (Path(native["package"])/"weights/0.rwm").read_bytes()==b"compiled"
+            assert resolve_model_plan(cache,"fixture")==restored
     print("roots_model_plan_self_test=yes")
     return 0
 
