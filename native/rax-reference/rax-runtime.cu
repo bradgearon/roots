@@ -361,6 +361,26 @@ template<int T,bool SHARED=false,bool PAIRED=false> __device__ __forceinline__ f
         return scale16(p+208)*scaled_dot;
     }else return 0.0f;
 }
+// The stock Q8_0 MMVQ loop inlines d8_0*d8_1*dot into its
+// accumulator, with CUDA FMA contraction enabled. The exceptional-input
+// branch in ordered_partial can hide the final multiply from contraction.
+// Specify the rounded scale product and the single-rounded accumulation
+// explicitly; keep the original exceptional-input path and other formats.
+// This helper is also extracted into the shape-specialized NVRTC source.
+template<int T,bool SHARED=false,bool PAIRED=false> __device__ __forceinline__ float ordered_accumulate(
+        float acc,const std::uint8_t* p,unsigned part,const std::uint32_t* a,
+        const float2* ds,const float* x,const std::int16_t* sums){
+    if constexpr(T==8){
+        if(ds[0].x>=0.0f){
+            const unsigned j=2*part;
+            int dot=__dp4a(int(codes4<T>(p,0,j)),int(a[j]),0);
+            dot=__dp4a(int(codes4<T>(p,0,j+1)),int(a[j+1]),dot);
+            const float scale=__fmul_rn(scale16(p),ds[0].x);
+            return __fmaf_rn(scale,float(dot),acc);
+        }
+    }
+    return acc+ordered_partial<T,SHARED,PAIRED>(p,part,a,ds,x,sums);
+}
 template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_ordered(const std::uint8_t* w,const float* x,
         const std::uint32_t* q,const float2* ds,float* y,unsigned rows,unsigned blocks,const std::int16_t* sums,const std::uint32_t* memo_hit=nullptr){
     if(memo_hit&&*memo_hit)return;
@@ -372,7 +392,7 @@ template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_o
     float v=0;
     for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
         const auto* p=w+(std::size_t(row)*blocks+b)*S::stride;
-        v+=ordered_partial<T,SHARED,PAIRED>(p,part,q+std::size_t(b)*(S::n/4),
+        v=ordered_accumulate<T,SHARED,PAIRED>(v,p,part,q+std::size_t(b)*(S::n/4),
                                 ds+std::size_t(b)*(S::n/32),x+std::size_t(b)*S::n,
                                 SHARED?sums+std::size_t(b)*(S::n/8):nullptr);
     }
