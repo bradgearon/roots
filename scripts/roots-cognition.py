@@ -595,6 +595,9 @@ def main(argv=None):
     if args[:1]==["compose-bridges"]:
         from roots_cognition_mixed import main as mixed_main
         return mixed_main(args[1:],globals())
+    if args[:1]==["compose-routed"]:
+        from roots_cognition_routed import main as routed_main
+        return routed_main(args[1:],globals())
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))
