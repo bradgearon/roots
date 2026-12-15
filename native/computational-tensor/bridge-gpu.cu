@@ -974,9 +974,8 @@ __global__ void rwm_single_rows(const MatrixFastTile* plan,const float* table,
 // Alternative decode geometry: four independent rows per CTA, one warp
 // per row. Preserve the four original warp accumulators and reduction
 // order, eliminating the CTA-wide barriers and shared partial stores.
-__global__ void rwm_warp_rows(const MatrixFastTile* plan,const float* table,
-                             float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
-    if(memo_hit&&*memo_hit)return;
+__device__ __forceinline__ void rwm_warp_row(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles){
     const unsigned lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32;
     if(row>=rows)return;
     const unsigned first=(row/2048)*column_tiles,local=row%2048;
@@ -1010,6 +1009,18 @@ __global__ void rwm_warp_rows(const MatrixFastTile* plan,const float* table,
         if(!lane)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
     }
     if(!lane)out[row]=total;
+}
+__global__ void rwm_warp_rows(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
+    rwm_warp_row(plan,table,out,rows,column_tiles);
+}
+// Reuse the same exact per-warp reduction for the compressed group.
+// No dense GGUF reconstruction, no extra activation buffers.
+__global__ void rwm_group_warp_rows(GroupOutputs group,const float* table,std::size_t stride){
+    const auto t=group.items[blockIdx.z];
+    rwm_warp_row(t.plan,table+std::size_t(blockIdx.y)*stride,
+        t.output+std::size_t(blockIdx.y)*t.rows,t.rows,t.columns);
 }
 enum class MatrixMode{legacy,fused_graph,fused_direct};
 static MatrixMode rwm_mode(){
@@ -1333,6 +1344,7 @@ struct ResidentProjectionGroup::Impl {
     std::size_t stride=0,shared=0;
     std::uint64_t saved=0;
     int device=-1;
+    bool warp_rows=true;
 };
 ResidentProjectionGroup::ResidentProjectionGroup(const std::vector<ResidentMatrix*>& matrices,
         const std::vector<const MatrixProgram*>& programs){
@@ -1345,6 +1357,7 @@ ResidentProjectionGroup::ResidentProjectionGroup(const std::vector<ResidentMatri
             !m.batch_workspace->sealed||m.rows!=programs[i]->rows||m.cols!=programs[i]->cols)return;
         if(!i){g->workspace=m.batch_workspace;g->device=m.device;g->cols=m.cols;}
         if(m.batch_workspace!=g->workspace||m.device!=g->device||m.cols!=g->cols)return;
+        g->warp_rows&=m.warp_rows;
         g->matrices[i]=&m;g->max_rows=std::max(g->max_rows,m.rows);
         g->max_groups=std::max(g->max_groups,m.max_groups);
     }
@@ -1409,7 +1422,11 @@ bool ResidentProjectionGroup::matmul(const float* input,float* const* outputs,un
         }
         dim3 prep_grid((g.max_groups*48+255)/256,g.prepare_count,n);
         rwm_fast_lut<<<prep_grid,256,0,s>>>(g.preparations.p,input+std::size_t(j)*g.cols,table,g.cols,g.stride);
-        rwm_group_rows<<<dim3(g.max_rows,n,g.count),128,0,s>>>(bindings,table,g.stride);
+        // Honor the chosen compressed decode geometry in grouped windows
+        // as well as standalone matrices. Preserve the existing batch path.
+        if(n==1&&g.warp_rows)
+            rwm_group_warp_rows<<<dim3((g.max_rows+3)/4,n,g.count),128,0,s>>>(bindings,table,g.stride);
+        else rwm_group_rows<<<dim3(g.max_rows,n,g.count),128,0,s>>>(bindings,table,g.stride);
         ck(cudaGetLastError());g.workspace->release(s);
         ++rwm_direct_batches;rwm_direct_tokens+=std::uint64_t(n)*g.count;j+=n;
     }

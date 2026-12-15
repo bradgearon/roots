@@ -29,6 +29,18 @@ template<class Owner> class BasicRaxLive {
         double max_rel=0;
         std::uint64_t backend_seen=0,backend_submitted=0;
     };
+    struct RoutedRecord {
+        roots::rax2::runtime::RoutedPlan plan{};
+        Record audit{};
+    };
+    std::map<const void*,RoutedRecord> routed_records_;
+    bool routed_enabled_=false;
+    void* routed_work_=nullptr;
+    float* routed_shadow_=nullptr;
+    std::uint32_t* routed_status_=nullptr;
+    RoutedRecord* routed_pending_=nullptr;
+    static constexpr std::size_t routed_work_bytes_=512*1024,routed_shadow_bytes_=2*1024*1024;
+    std::uint64_t routed_audited_=0,routed_exact_=0,routed_submissions_=0;
     Owner& owner_;
     roots_live_graph_hook stock_;
     std::map<const void*,Record> records_;
@@ -41,7 +53,7 @@ template<class Owner> class BasicRaxLive {
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
     std::uint64_t jit_revision_=0;
     roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node,backend_claim_pair};
-    bool backend_reuse_=false,backend_pairs_=false;
+    bool backend_reuse_=false,backend_pairs_=false,backend_glu_=false;
     struct PreparedInput {
         const ggml_tensor* tensor=nullptr;
         const void* data=nullptr;
@@ -50,7 +62,7 @@ template<class Owner> class BasicRaxLive {
     };
     PreparedInput previous_prepared_{},current_prepared_{};
     const ggml_tensor* prepared_node_=nullptr;
-    std::uint64_t backend_prepared_reuses_=0,backend_pair_claims_=0;
+    std::uint64_t backend_prepared_reuses_=0,backend_pair_claims_=0,backend_glu_groups_=0;
     bool backend_shadow_=false;
     std::uint64_t backend_shadow_samples_=0,backend_shadow_exact_=0;
     roots_rax_backend_hook* previous_backend_=nullptr;
@@ -96,6 +108,51 @@ template<class Owner> class BasicRaxLive {
         return plan.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(plan.cols)*4&&
             ggml_nbytes(t)==std::size_t(plan.rows)*4&&plan.workspace_bytes<=work_bytes_;
     }
+    static bool routed_geometry(ggml_backend_buffer_type_t buft,const ggml_tensor* t,roots::rax2::runtime::RoutedPlan& p){
+        if(!buft||!t||t->op!=GGML_OP_MUL_MAT_ID)return false;
+        const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
+        if(!w||!x||!ids||roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
+           x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||ids->type!=GGML_TYPE_I32)return false;
+        if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&w->type!=GGML_TYPE_Q6_K&&
+           w->type!=GGML_TYPE_Q8_0&&w->type!=GGML_TYPE_Q5_0)return false;
+        for(unsigned i=3;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
+        if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
+           x->ne[0]!=w->ne[0]||x->ne[2]!=1||x->ne[3]!=1||
+           ids->ne[0]<=0||ids->ne[0]>w->ne[2]||ids->ne[1]!=1||ids->ne[2]!=1||ids->ne[3]!=1||
+           (x->ne[1]!=1&&x->ne[1]!=ids->ne[0])||
+           t->ne[0]!=w->ne[1]||t->ne[1]!=ids->ne[0]||t->ne[2]!=1||t->ne[3]!=1)return false;
+        auto owned=[&](const ggml_tensor* a){
+            if(!a->data||!ggml_is_contiguous(a)||reinterpret_cast<std::uintptr_t>(a->data)%4)return false;
+            const auto* owner=a;while(owner&&!owner->buffer)owner=owner->view_src;
+            if(!owner||!owner->buffer||ggml_backend_buffer_get_type(owner->buffer)!=buft)return false;
+            const auto base=reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(owner->buffer));
+            const auto ptr=reinterpret_cast<std::uintptr_t>(a->data);
+            const auto n=ggml_backend_buffer_get_size(owner->buffer);
+            return base&&ptr>=base&&ptr-base<=n&&ggml_nbytes(a)<=n-(ptr-base);
+        };
+        if(!owned(w)||!owned(x)||!owned(ids)||!owned(t))return false;
+        const auto route=(w->type==GGML_TYPE_Q4_K||w->type==GGML_TYPE_Q5_K)?Route::q8_1_shared:Route::q8_1_ordered;
+        if(!roots::rax2::runtime::prepare_routed(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),
+                unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),route))return false;
+        if(p.workspace_bytes>routed_work_bytes_||p.output_bytes>routed_shadow_bytes_||p.slots>1024||
+           ggml_nbytes(w)!=p.matrix.weight_bytes||ggml_nbytes(x)!=p.input_bytes||
+           ggml_nbytes(ids)!=p.id_bytes||ggml_nbytes(t)!=p.output_bytes)return false;
+        for(auto* a:{w,x,ids})if(overlaps(a->data,ggml_nbytes(a),t->data,p.output_bytes))return false;
+        return true;
+    }
+    bool routed_candidate(ggml_backend_t b,const ggml_tensor* t,roots::rax2::runtime::RoutedPlan& p)const{
+        if(!routed_enabled_||!auditing_)return false;
+        auto dev=ggml_backend_get_device(b);
+        if(!dev||std::string_view(ggml_backend_dev_name(dev))!="CUDA0"||
+           !routed_geometry(ggml_backend_dev_buffer_type(dev),t,p)||owner_.match(t)!=SIZE_MAX)return false;
+        const auto it=routed_records_.find(t->src[0]->data);
+        return it==routed_records_.end()||it->second.audit.audited<3;
+    }
+    void routed_launch(const roots::rax2::runtime::RoutedPlan& p,const ggml_tensor* t,float* output,cudaStream_t stream){
+        cuda_ok(roots::rax2::runtime::submit_routed(p,t->src[0]->data,p.matrix.weight_bytes,
+            static_cast<const float*>(t->src[1]->data),p.input_bytes,static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,
+            output,p.output_bytes,routed_status_,p.status_bytes,routed_work_,p.workspace_bytes,stream));
+    }
     static bool geometry(ggml_backend_t b,const ggml_tensor* t,Plan& plan,bool q6=false){
         auto dev=ggml_backend_get_device(b);
         return dev&&std::string_view(ggml_backend_dev_name(dev))=="CUDA0"&&geometry_owned(ggml_backend_dev_buffer_type(dev),t,plan,q6);
@@ -125,7 +182,7 @@ template<class Owner> class BasicRaxLive {
         s.current_prepared_={};
         s.prepared_node_=ordered?t:nullptr;
     }
-    static bool backend_claim_pair(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* a,ggml_tensor* b,ggml_tensor* glu,cudaStream_t stream)noexcept{
+    static int backend_claim_pair(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* a,ggml_tensor* b,ggml_tensor* glu,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
         if(!s.backend_pairs_||!s.backend_active_||s.auditing_||s.backend_shadow_||
            roots::rax2::cognition::active||!stream||(s.backend_stream_&&s.backend_stream_!=stream))return false;
@@ -151,7 +208,19 @@ template<class Owner> class BasicRaxLive {
                    overlaps(out->data,ggml_nbytes(out),b->src[0]->data,q.weight_bytes))return false;
             }
             if(overlaps(a->data,ggml_nbytes(a),b->data,ggml_nbytes(b)))return false;
-            ++s.backend_pair_claims_;return true;
+            if(s.backend_glu_&&p==q&&glu->type==GGML_TYPE_F32&&ggml_is_contiguous(glu)&&
+               glu->buffer&&ggml_backend_buffer_get_type(glu->buffer)==buft&&ggml_nbytes(glu)==std::size_t(p.rows)*4){
+                const auto op=ggml_get_glu_op(glu);
+                const unsigned activation=op==GGML_GLU_OP_SWIGLU?1u:op==GGML_GLU_OP_GEGLU?2u:0u;
+                if(activation&&roots::rax2::runtime::try_submit_glu_pair(p,glu->src[0]->src[0]->data,glu->src[1]->src[0]->data,
+                        static_cast<const float*>(x->data),static_cast<float*>(glu->data),s.work_,work_bytes_,activation,stream)){
+                    for(auto* t:{a,b}){auto& rec=s.records_.at(t->src[0]->data);++rec.backend_seen;++rec.backend_submitted;}
+                    s.launched_+=2;++s.backend_glu_groups_;s.backend_stream_=stream;
+                    s.previous_prepared_={};s.current_prepared_={};s.prepared_node_=nullptr;
+                    return 2;
+                }
+            }
+            ++s.backend_pair_claims_;return 1;
         }catch(...){return false;}
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
@@ -159,6 +228,19 @@ template<class Owner> class BasicRaxLive {
         try{
             Plan p{};
             if(!s.backend_active_||s.auditing_)return 0;
+            if(t&&t->op==GGML_OP_MUL_MAT_ID){
+                roots::rax2::runtime::RoutedPlan routed{};
+                if(!s.routed_enabled_||s.backend_shadow_||roots::rax2::cognition::active||!stream||
+                   (s.backend_stream_&&s.backend_stream_!=stream)||!routed_geometry(buft,t,routed)||s.owner_.match(t)!=SIZE_MAX)return 0;
+                auto it=s.routed_records_.find(t->src[0]->data);
+                if(it==s.routed_records_.end()||it->second.plan!=routed||it->second.audit.exact!=3||
+                   it->second.audit.name!=t->src[0]->name||!s.profile_accepts(it->second.audit)||
+                   !filter_accepts(s.backend_filter_,it->second.audit))return 0;
+                s.backend_stream_=stream;
+                s.routed_launch(routed,t,static_cast<float*>(t->data),stream);
+                ++it->second.audit.backend_seen;++it->second.audit.backend_submitted;
+                ++s.routed_submissions_;++s.launched_;return 1;
+            }
             if(!stream||!geometry_owned(buft,t,p,true)){++s.backend_geometry_rejected_;return 0;}
             auto it=s.records_.find(t->src[0]->data);
             if(it==s.records_.end()||it->second.plan!=p||!s.qualified(it->second)||it->second.name!=t->src[0]->name){
@@ -334,6 +416,8 @@ template<class Owner> class BasicRaxLive {
             auto stock_count=s.stock_.window(s.stock_.user,b,n,count);
             if(stock_count<=0||stock_count>count)return stock_count;
             for(int i=0;i<stock_count;++i){
+                roots::rax2::runtime::RoutedPlan rp{};
+                if(s.routed_candidate(b,n[i],rp))return i?i:1;
                 Plan p{};if(!s.candidate(b,n[i],p))continue;
                 if(i)return i;
                 if(s.auditing_||s.mode_!=3)return 1;
@@ -350,7 +434,18 @@ template<class Owner> class BasicRaxLive {
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
         try{
-            require(!s.pending_,"RAX live pending stock audit");
+            require(!s.pending_&&!s.routed_pending_,"RAX live pending stock audit");
+            roots::rax2::runtime::RoutedPlan rp{};
+            if(count==1&&s.routed_candidate(b,n[0],rp)){
+                auto* t=n[0];auto& rec=s.routed_records_[t->src[0]->data];
+                if(!rec.audit.audited){rec.plan=rp;rec.audit.plan=rp.matrix;rec.audit.name=t->src[0]->name;}
+                if(rec.plan!=rp||rec.audit.name!=t->src[0]->name)return 0;
+                auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
+                require(stream,"routed audit stream");
+                s.routed_launch(rp,t,s.routed_shadow_,stream);
+                s.pending_=t;s.routed_pending_=&rec;
+                return 0;
+            }
             Plan p{};
             if(!s.auditing_&&s.mode_==3&&count>0&&s.candidate(b,n[0],p)){
                 // Consecutive native nodes use the same backend stream.
@@ -392,7 +487,26 @@ template<class Owner> class BasicRaxLive {
     static bool after_stock(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
         try{
-            if(s.pending_){
+            if(s.routed_pending_){
+                require(count==1&&n[0]==s.pending_,"routed audit output identity");
+                ggml_backend_synchronize(b);
+                auto& rec=*s.routed_pending_;auto& r=rec.audit;
+                std::vector<float> a(rec.plan.output_bytes/4),v(a.size());
+                std::vector<std::uint32_t> status(rec.plan.slots);
+                ggml_backend_tensor_get(n[0],a.data(),0,rec.plan.output_bytes);
+                cuda_ok(cudaMemcpy(v.data(),s.routed_shadow_,rec.plan.output_bytes,cudaMemcpyDeviceToHost));
+                cuda_ok(cudaMemcpy(status.data(),s.routed_status_,rec.plan.status_bytes,cudaMemcpyDeviceToHost));
+                bool finite=true;double err=0,norm=0;
+                for(auto x:status)finite=finite&&x==0;
+                for(std::size_t i=0;i<a.size();++i){
+                    finite=finite&&std::isfinite(a[i])&&std::isfinite(v[i]);
+                    const double d=double(a[i])-v[i];err+=d*d;norm+=double(a[i])*a[i];
+                }
+                const bool exact=finite&&!std::memcmp(a.data(),v.data(),rec.plan.output_bytes);
+                ++r.audited;++s.routed_audited_;if(exact){++r.exact;++s.routed_exact_;}
+                r.max_rel=finite?std::max(r.max_rel,std::sqrt(err/std::max(norm,1e-30))):std::numeric_limits<double>::infinity();
+                s.pending_=nullptr;s.routed_pending_=nullptr;
+            }else if(s.pending_){
                 require(count==1&&n[0]==s.pending_&&s.pending_record_,"RAX audit output identity");
                 ggml_backend_synchronize(b);
                 auto& r=*s.pending_record_;
@@ -413,7 +527,7 @@ template<class Owner> class BasicRaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return false;}
     }
 public:
-    explicit BasicRaxLive(Owner& owner,unsigned mode=1,std::string filter="all"):owner_(owner),stock_(owner.hook),mode_(mode),backend_filter_(std::move(filter)){
+    explicit BasicRaxLive(Owner& owner,unsigned mode=1,std::string filter="all",bool routed=false):routed_enabled_(routed&&mode==4),owner_(owner),stock_(owner.hook),mode_(mode),backend_filter_(std::move(filter)){
         require(backend_filter_=="all"||backend_filter_=="attn"||backend_filter_=="ffn"||backend_filter_=="q4"||backend_filter_=="q5"||backend_filter_=="q6","RAX backend filter");
         require(mode==4||backend_filter_=="all","RAX filter requires backend mode 4");
         require(mode>=1&&mode<=4,"RAX live mode");
@@ -421,7 +535,13 @@ public:
         try{
             cuda_ok(cudaSetDevice(0));cuda_ok(cudaMalloc(&work_,work_bytes_));
             cuda_ok(cudaMalloc(reinterpret_cast<void**>(&shadow_),shadow_bytes_));
-        }catch(...){if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);throw;}
+            if(routed_enabled_){
+                cuda_ok(cudaMalloc(&routed_work_,routed_work_bytes_));
+                cuda_ok(cudaMalloc(reinterpret_cast<void**>(&routed_shadow_),routed_shadow_bytes_));
+                cuda_ok(cudaMalloc(reinterpret_cast<void**>(&routed_status_),1024*sizeof(std::uint32_t)));
+            }
+        }catch(...){if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
+            if(routed_work_)cudaFree(routed_work_);if(routed_shadow_)cudaFree(routed_shadow_);if(routed_status_)cudaFree(routed_status_);throw;}
         owner_.hook={this,check,window,prepare,dispatch,true,after_stock};
     }
     ~BasicRaxLive(){
@@ -429,10 +549,11 @@ public:
         owner_.hook=stock_;
         if(work_||shadow_){cudaSetDevice(0);cudaDeviceSynchronize();}
         if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
+        if(routed_work_)cudaFree(routed_work_);if(routed_shadow_)cudaFree(routed_shadow_);if(routed_status_)cudaFree(routed_status_);
     }
     BasicRaxLive(const BasicRaxLive&)=delete;BasicRaxLive& operator=(const BasicRaxLive&)=delete;
     void finish_audit(bool verbose=true){
-        require(auditing_&&!pending_&&audited_,"RAX live audit coverage");
+        require(auditing_&&!pending_&&(audited_||routed_audited_),"RAX live audit coverage");
         std::size_t accepted=0;double rel=0;
         for(const auto& pair:records_){
             const auto& r=pair.second;const bool pass=qualified(r);
@@ -445,6 +566,14 @@ public:
             <<" numerical_policy="<<(mode_==4?"relative_l2_and_token_parity":"bitwise")
             <<" relative_l2_limit="<<(mode_==4?backend_rel_limit_:0.0)
             <<" stock_authoritative=yes prefill_unchanged=yes\n";
+        if(routed_enabled_){
+            std::size_t accepted=0;
+            for(const auto& kv:routed_records_){const auto& r=kv.second.audit;accepted+=r.exact==3;
+                if(verbose)std::cerr<<"rax_routed_tensor_audit=yes tensor="<<r.name<<" samples="<<r.audited
+                    <<" exact="<<r.exact<<" relative_l2="<<r.max_rel<<std::endl;}
+            std::cerr<<"rax_routed_audit=yes matrices="<<routed_records_.size()<<" accepted="<<accepted
+                <<" comparisons="<<routed_audited_<<" exact="<<routed_exact_<<" stock_authoritative=yes"<<std::endl;
+        }
         std::cerr<<"rax_live_mode="<<mode_<<" grouped="<<(mode_==3?"yes":"no")
             <<" stock_control="<<(mode_==2?"yes":"no")<<"\n";
         auditing_=false;
@@ -458,6 +587,7 @@ public:
     std::size_t admission_count()const{
         std::size_t count=0;
         for(const auto& kv:records_)if(qualified(kv.second)&&filter_accepts(backend_filter_,kv.second)&&profile_accepts(kv.second))++count;
+        for(const auto& kv:routed_records_)if(kv.second.audit.exact==3&&filter_accepts(backend_filter_,kv.second.audit)&&profile_accepts(kv.second.audit))++count;
         return count;
     }
     void set_backend_shadow(bool enabled){
@@ -470,7 +600,9 @@ public:
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
         const char* reuse=std::getenv("ROOTS_RAX_FIXED_PREPARED_REUSE");
         const char* pairs=std::getenv("ROOTS_RAX_FIXED_NATIVE_PAIRS");
-        backend_pairs_=pairs&&std::string_view(pairs)=="1";
+        const char* glu=std::getenv("ROOTS_RAX_FIXED_FUSED_GLU");
+        backend_glu_=glu&&std::string_view(glu)=="1";
+        backend_pairs_=backend_glu_||(pairs&&std::string_view(pairs)=="1");
         backend_reuse_=backend_pairs_||(reuse&&std::string_view(reuse)=="1");
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
@@ -526,9 +658,12 @@ public:
     void reset_backend_stream(){backend_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
     std::uint64_t backend_prepared_reuses()const{return backend_prepared_reuses_;}
     std::uint64_t backend_pair_claims()const{return backend_pair_claims_;}
+    std::uint64_t backend_glu_groups()const{return backend_glu_groups_;}
+    std::uint64_t routed_submissions()const{return routed_submissions_;}
     std::size_t backend_used_matrices()const{
         std::size_t count=0;
         for(const auto& kv:records_)count+=kv.second.backend_submitted!=0;
+        for(const auto& kv:routed_records_)count+=kv.second.audit.backend_submitted!=0;
         return count;
     }
     void report_backend()const{
@@ -548,7 +683,7 @@ public:
                 <<" eligible_host_visits="<<r.backend_seen<<" host_submissions="<<r.backend_submitted
                 <<" route="<<(r.backend_submitted?"rax":r.backend_seen?"stock":"not_observed")<<"\n";
         }
-        require(submissions==launched_,"RAX backend coverage submission accounting");
+        require(submissions+routed_submissions_==launched_,"RAX backend coverage submission accounting");
         std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified_count
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes
             <<" attn_matrices="<<attn<<" ffn_matrices="<<ffn<<" q4_matrices="<<q4<<" q5_matrices="<<q5<<" q6_matrices="<<q6<<" q8_matrices="<<q8<<" q5_0_matrices="<<q5_0
@@ -556,7 +691,7 @@ public:
             <<" unqualified="<<backend_unqualified_<<" filtered="<<backend_filtered_
             <<" stream_rejected="<<backend_stream_rejected_<<" count_scope=host_only_excludes_graph_replay\n";
     }
-    bool has_audit()const{return audited_!=0;}
+    bool has_audit()const{return audited_!=0||routed_audited_!=0;}
     std::uint64_t launches()const{return launched_;}
     std::uint64_t fallbacks()const{return fallback_;}
     std::uint64_t prepared_reuses()const{return prepared_reuses_;}

@@ -77,6 +77,12 @@ cudaError_t submit_materialized(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
+// Experimental persisted homogeneous two-projection GLU program.
+// Returns false when no exact qualified group image is available;
+// caller retains the ordinary projection/GLU route. All buffers borrowed.
+bool try_submit_glu_pair(const Plan& plan,const void* gate,const void* up,
+    const float* input,float* output,void* scratch,std::size_t scratch_bytes,
+    unsigned activation,cudaStream_t stream) noexcept;
 // Exact single-vector memo for audited ordered/paired dense projections.
 // Owner must bind a stable tensor ID and retain a stream-exclusive view.
 cudaError_t submit_memo(const Plan& plan,const void* weights,std::size_t weight_bytes,
@@ -99,7 +105,8 @@ cudaError_t submit_prepared(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
-// Resident, single-token routed projection. Device IDs select expert
+// Resident, single-token routed projection. Ordered Q5_0/Q8_0/Q6_K and
+// ordered/shared/paired Q4_K/Q5_K use the same canonical executor. Device IDs select expert
 // matrices in routing order, not weight order. One input broadcasts
 // across all slots; otherwise input_vectors == slots. Output and status
 // have one row-vector and one uint32 per slot. Status 0=valid ID,

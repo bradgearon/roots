@@ -189,7 +189,8 @@ class RaxDecoder:
                     "gpu_layers", "cpu_layers", "gpu_weight_charge_bytes",
                     "gpu_free_bytes", "floor_bytes", "effective_cap_bytes", "dense_host_submissions")
             values = {k: int(record[k]) for k in keys}
-            for k in ("gpu_free_before_bytes", "gpu_free_after_load_bytes", "estimated_kv_bytes", "loader_gpu_layers"):
+            for k in ("gpu_free_before_bytes", "gpu_free_after_load_bytes", "estimated_kv_bytes", "loader_gpu_layers",
+                      "dense_prepared_reuses", "dense_pair_claims", "dense_glu_groups", "dense_used_matrices", "routed_host_submissions"):
                 if k in record:
                     values[k] = int(record[k])
             if (record.get("model_route") not in ("dense", "routed_resident") or
@@ -204,7 +205,7 @@ class RaxDecoder:
                 (record["status"] == "ready") != (values["gpu_free_bytes"] >= values["floor_bytes"] and
                                                       values["gpu_weight_charge_bytes"] <= values["effective_cap_bytes"])):
                 raise ValueError("invalid dense residency status")
-            if record.get("model_route") == "routed_resident" and record.get("routed_kernel") != "stock":
+            if record.get("model_route") == "routed_resident" and record.get("routed_kernel") not in ("stock", "qualified_resident"):
                 raise ValueError("invalid fixed routed kernel status")
             if self.capacity and (self.status_data.get("model_route") != record.get("model_route") or
                                   self.capacity != values["context_capacity"] or self.vocab != values["vocab"] or

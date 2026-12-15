@@ -611,14 +611,17 @@ template<int T> void routed_fixture(){
     std::vector<std::uint8_t> raw(std::size_t(rows)*blocks*S::stride*experts);
     for(auto& v:raw)v=std::uint8_t(rng());
     for(std::size_t i=0;i<raw.size();i+=S::stride){
-        raw[i]=0;raw[i+1]=0x34;raw[i+2]=0;raw[i+3]=0x30;
+        if constexpr(T==14){raw[i+208]=0;raw[i+209]=0x34;}
+        else{raw[i]=0;raw[i+1]=0x34;if constexpr(T==12||T==13){raw[i+2]=0;raw[i+3]=0x30;}}
     }
     Dev<std::uint8_t> weights(raw.size());weights.upload(raw);
     Dev<float> input(cols*slots),out(rows*slots),reference(rows);
     Dev<std::int32_t> ids(slots);
     Dev<std::uint32_t> status(slots);
     rt::Plan dense;
-    need(rt::prepare(dense,T,rows,cols,experts,rt::Route::q8_1_shared),"routed dense plan");
+    constexpr bool shared=T==12||T==13;
+    constexpr auto baseline=shared?rt::Route::q8_1_shared:rt::Route::q8_1_ordered;
+    need(rt::prepare(dense,T,rows,cols,experts,baseline),"routed dense plan");
     Dev<std::uint8_t> scratch(dense.workspace_bytes*slots),ref_scratch(dense.workspace_bytes);
     std::vector<std::unique_ptr<Dev<std::uint8_t>>> independent;
     std::vector<rt::ExpertRegion> regions(experts);
@@ -636,7 +639,9 @@ template<int T> void routed_fixture(){
     need(!rt::prepare_routed(rejected,T,rows,cols,experts,slots,2,rt::Route::q8_1_shared),"bad input vector count");
     need(!rt::prepare_routed(rejected,T,rows,cols,experts,experts+1,1,rt::Route::q8_1_shared),"too many routes");
     need(!rt::prepare_routed(rejected,8,rows,cols,experts,slots,1,rt::Route::q8_1_shared),"unsupported routed format");
-    for(auto route:{rt::Route::q8_1_shared,rt::Route::q8_1_paired})for(unsigned vectors:{1u,slots}){
+    const std::vector<rt::Route> routes=shared?std::vector<rt::Route>{rt::Route::q8_1_shared,rt::Route::q8_1_paired}:
+        std::vector<rt::Route>{rt::Route::q8_1_ordered};
+    for(auto route:routes)for(unsigned vectors:{1u,slots}){
         rt::RoutedPlan p;
         need(rt::prepare_routed(p,T,rows,cols,experts,slots,vectors,route),"routed plan");
         need(p.workspace_bytes==dense.workspace_bytes*vectors&&p.input_bytes==std::size_t(cols)*vectors*4&&
@@ -711,13 +716,58 @@ template<int T> void routed_fixture(){
         broken[0]={~std::uint64_t(3),dense.expert_bytes};
         table.upload(broken);ck(indirect(p,table_bytes));ck(cudaStreamSynchronize(stream.s));
         verify_missing();table.upload(regions);
-        std::cout<<"rax_indirect type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":"paired")
+        std::cout<<"rax_indirect type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":route==rt::Route::q8_1_paired?"paired":"ordered")
             <<" input_vectors="<<vectors<<" independent_allocations=yes bitwise_contiguous=yes missing_region_guard=yes"
             <<" table_extent_guard=yes projection_launches=1 preparation_launches=1\n";
-        std::cout<<"rax_routed type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":"paired")
+        std::cout<<"rax_routed type="<<T<<" route="<<(route==rt::Route::q8_1_shared?"shared":route==rt::Route::q8_1_paired?"paired":"ordered")
             <<" resident_experts="<<experts<<" selected_slots="<<slots<<" input_vectors="<<vectors
             <<" projection_launches=1 preparation_launches=1 workspace_bytes="<<p.workspace_bytes
             <<" device_ids=yes duplicate_slots=yes invalid_id_guard=yes bitwise_dense=yes\n";
+    }
+}
+static __global__ void test_glu_values(const float* a,const float* b,float* y,unsigned n,unsigned kind){
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n){const float x=a[i];y[i]=b[i]*(kind==1?x/(1.0f+expf(-x)):
+        0.5f*x*(1.0f+tanhf(0.79788456080286535587989211986876f*x*(1.0f+0.044715f*x*x))));}
+}
+template<int T> void glu_fixture(){
+    using S=QSpec<T>;
+    constexpr unsigned rows=129,cols=256,blocks=cols/S::n;
+    rt::Plan p{};
+    need(rt::prepare(p,T,rows,cols,1,rt::Route::q8_1_ordered),"GLU plan");
+    std::mt19937 rng(781+T);
+    auto weight=[&]{
+        std::vector<std::uint8_t> raw(p.weight_bytes);
+        for(auto& v:raw)v=std::uint8_t(rng());
+        for(std::size_t i=0;i<raw.size();i+=S::stride){
+            if constexpr(T==14){raw[i+208]=0;raw[i+209]=0x24;}
+            else{raw[i]=0;raw[i+1]=0x24;}
+        }
+        return raw;
+    };
+    Dev<std::uint8_t> gate(p.weight_bytes),up(p.weight_bytes),scratch(p.workspace_bytes);
+    gate.upload(weight());up.upload(weight());
+    Dev<float> x(cols),a(rows),b(rows),ref(rows),got(rows);
+    Stream stream;
+    for(unsigned kind:{1u,2u}){
+        unsigned successful=0;
+        for(unsigned k=0;k<6;++k){
+            std::vector<float> input(cols);
+            for(auto& v:input)v=float(int(rng()%101)-50)/100.0f;
+            x.upload(input);
+            ck(rt::submit(p,0,gate.p,gate.n,x.p,x.n*4,a.p,a.n*4,scratch.p,scratch.n,stream.s));
+            ck(rt::submit(p,0,up.p,up.n,x.p,x.n*4,b.p,b.n*4,scratch.p,scratch.n,stream.s));
+            test_glu_values<<<(rows+127)/128,128,0,stream.s>>>(a.p,b.p,ref.p,rows,kind);
+            ck(cudaPeekAtLastError());
+            const bool executed=rt::try_submit_glu_pair(p,gate.p,up.p,x.p,got.p,scratch.p,scratch.n,kind,stream.s);
+            ck(cudaStreamSynchronize(stream.s));
+            if(executed){
+                const auto expect=ref.read(),actual=got.read();
+                for(unsigned i=0;i<rows;++i)need(std::bit_cast<std::uint32_t>(expect[i])==std::bit_cast<std::uint32_t>(actual[i]),"persisted GLU exact output");
+                ++successful;
+            }
+        }
+        need(successful>=2,"GLU group executable never qualified and dispatched");
     }
 }
 void sample(const char* path,bool runtime_only){
@@ -744,8 +794,12 @@ int main(int argc,char**argv){
         if(argc==3&&std::string(argv[1])=="--quant-sample"){sample(argv[2],false);return 0;}
         if(argc==3&&std::string(argv[1])=="--runtime-sample"){sample(argv[2],true);return 0;}
         if(argc==2&&std::string(argv[1])=="--routed-self-test"){
-            routed_fixture<12>();routed_fixture<13>();
+            routed_fixture<12>();routed_fixture<13>();routed_fixture<6>();routed_fixture<8>();routed_fixture<14>();
             std::cout<<"rax_routed_validated=yes indirect_validated=yes production_enabled=no\n";return 0;
+        }
+        if(argc==2&&std::string(argv[1])=="--glu-cache-self-test"){
+            glu_fixture<8>();glu_fixture<14>();
+            std::cout<<"rax_glu_cache_validated=yes\n";return 0;
         }
         if(argc==2&&std::string(argv[1])=="--dense-cache-self-test"){
             runtime_fixture<6>();runtime_fixture<8>();runtime_fixture<12>();runtime_fixture<13>();runtime_fixture<14>();

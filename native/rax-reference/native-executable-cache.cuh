@@ -173,7 +173,9 @@ inline Cache& cache(){static Cache c;return c;}
 struct Live{
     Shape shape;CUcontext context{};unsigned long long context_id{};
     std::shared_ptr<Entry> entry;
-    CUmodule module{};CUfunction function{},fused_function{};
+    CUmodule module{};CUfunction function{},fused_function{},glu_function{};
+    unsigned glu_exact[2]{},glu_failed[2]{};
+    std::uint64_t glu_launches=0;
     bool qualified=false,rejected=false,fused=false,fused_rejected=false;
     unsigned exact_checks=0,fused_checks=0,fused_wins=0;
     double split_ms=0,fused_ms=0;
@@ -246,6 +248,8 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
             }
             if(fusion_enabled()&&(s.cols<=8192||(s.dense&&s.type==8))&&s.rows>=4)
                 (void)cuModuleGetFunction(&live->fused_function,live->module,"rax_native_fused");
+            if(s.dense&&(s.type==8||s.type==14))
+                (void)cuModuleGetFunction(&live->glu_function,live->module,"rax_native_glu");
         }
         return live;
     }catch(...){return nullptr;}
