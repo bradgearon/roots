@@ -6,6 +6,9 @@ interpreting the bridge archive. No independently cognitive program is admitted.
 """
 import argparse
 import collections
+import gzip
+import shutil
+import tempfile
 import json
 import os
 import pathlib
@@ -19,6 +22,45 @@ P=pathlib.Path
 
 def need(ok,msg):
     if not ok:raise RuntimeError(msg)
+
+
+# The old reports predate capture_options. These are the original bridge
+# driver's defaults, not inferred settings from the model or replay outputs.
+CAPTURE_DEFAULTS=dict(gpu_layers=256,context=512,threads=20,threads_batch=24,
+    selection="gpu@auto+elastic+workers",tokens=8,seed=20261216)
+
+
+def original_cases(report,model):
+    need(report.get("schema")=="roots.rax.cognition.bridge-report.v1","unsupported source bridge report")
+    recorded=pathlib.PureWindowsPath(report["model"]).name
+    need(recorded==model.name,"source bridge report model differs from selected GGUF")
+    cases=[row["case"] for row in report["cases"]]
+    need(1<=len(cases)<=16,"source bridge case count")
+    need(all(isinstance(c,dict) and isinstance(c.get("id"),str) and c["id"]
+        and isinstance(c.get("prompt"),str) and 0<len(c["prompt"])<=65536
+        and c.get("expected") in ("A","B") for c in cases),"invalid recorded bridge case")
+    need(len({c["id"] for c in cases})==len(cases),"duplicate recorded bridge case ID")
+    return cases
+
+
+def capture_options(report):
+    recorded=report.get("capture_options",{})
+    need(isinstance(recorded,dict),"invalid recorded capture settings")
+    return {k:recorded.get(k,v) for k,v in CAPTURE_DEFAULTS.items()}
+
+
+def archive_trace(root):
+    """Losslessly preserve all trace records and uncompressed journal offsets."""
+    source=root/"trace.jsonl"
+    if not source.is_file():return None
+    dest=root/"trace.jsonl.gz";tmp=root/"trace.jsonl.gz.tmp"
+    try:
+        with source.open("rb") as inp,gzip.open(tmp,"wb",compresslevel=3) as out:
+            shutil.copyfileobj(inp,out,1024*1024)
+        os.replace(tmp,dest)
+    finally:
+        if tmp.exists():tmp.unlink()
+    return dict(path=dest.name,bytes=dest.stat().st_size,uncompressed_bytes=source.stat().st_size)
 
 
 def compare(base,observed):
@@ -73,6 +115,7 @@ def main(argv,api):
     p.add_argument("model",type=P);p.add_argument("--out",type=P,required=True)
     p.add_argument("--skill",choices=api["SKILLS"],default="comparison")
     p.add_argument("--queries",type=int,default=4);p.add_argument("--seed",type=int,default=20261216)
+    p.add_argument("--cases-from",type=P,help="recapture exact questions from an earlier bridge-report.json")
     p.add_argument("--match",default="",help="optional tensor-name substring; empty captures all eligible ops")
     p.add_argument("--host-build",type=P,default=root_dir/"build/rax-live");p.add_argument("--host-exe",type=P)
     p.add_argument("--replay-build",type=P,default=root_dir/"build/rax-cognition-replay")
@@ -84,11 +127,21 @@ def main(argv,api):
     if not (1<=a.queries<=16 and 1<=a.tokens<=64 and 1<=a.gpu_layers<=256 and
             128<=a.context<=8192 and 1<=a.threads<=128 and 1<=a.threads_batch<=128):
         p.error("invalid bridge research bounds")
-    model=a.model.resolve(strict=True);root=a.out.resolve();root.mkdir(parents=True,exist_ok=True)
+    model=a.model.resolve(strict=True)
+    if a.cases_from:
+        original=json.loads(a.cases_from.read_text(encoding="utf-8"))
+        selected=original_cases(original,model)
+        a.skill=original.get("skill",a.skill);a.match=original.get("match",a.match)
+        need(a.skill in api["SKILLS"] and isinstance(a.match,str),"invalid source bridge skill or match")
+    else:
+        selected=api["cases"](a.skill,4,a.seed)[:a.queries]
+    root=a.out.resolve();root.mkdir(parents=True,exist_ok=True)
     need(not any(root.iterdir()),"use a fresh bridge run directory")
     folder=root/"archives";folder.mkdir()
     report=dict(schema="roots.rax.cognition.bridge-report.v1",model=str(model),stage="build",
         skill=a.skill,match=a.match,cases=[],admitted_cognitive_programs=0,
+        capture_options={k:getattr(a,k) for k in CAPTURE_DEFAULTS},
+        cases_from=str(a.cases_from.resolve()) if a.cases_from else None,
         limitations=["Only backed contiguous FP32 stock operations are captured.",
             "Independent replay uses the existing GGML CUDA backend, not a newly compiled RAX kernel.",
             "Captured scheduler windows can change normal model computation; exact baseline controls are required.",
@@ -98,6 +151,7 @@ def main(argv,api):
     persist();decoder=None;pending=[]
     try:
         host,_=api["build"](a)
+        report["host_exe"]=str(host)
         env=os.environ.copy()
         for key in ("ROOTS_RAX_OPERATION_MEMO_MIB","ROOTS_RAX_PROMPT_MEMO_MIB","ROOTS_RAX_PERSIST_DIR",
                     "ROOTS_RAX_PERSIST_ARCHIVE","ROOTS_RAX_NATIVE_CACHE_TEST_WAIT","ROOTS_RAX_FIXED_PROFILE"):
@@ -112,7 +166,7 @@ def main(argv,api):
         decoder=RaxDecoder(SimpleNamespace(exe=host,gguf=model,gpu_layers=a.gpu_layers,context=a.context,
             threads=a.threads,threads_batch=a.threads_batch,selection=a.selection),env=env)
         report.update(stage="capture",teacher_status=decoder.status_data);persist()
-        for case in api["cases"](a.skill,4,a.seed)[:a.queries]:
+        for case in selected:
             row=dict(case=case,qualified=False);report["cases"].append(row)
             try:
                 baseline=api["capture"](decoder,root,case,model,tokens=a.tokens)
@@ -134,6 +188,12 @@ def main(argv,api):
             print("rax_cognition_bridge_capture="+str(row.get("records",0))+" case="+case["id"]
                   +" baseline_exact="+str(row.get("normal_scan_parity",{}).get("exact",False)),flush=True)
         decoder.close();decoder=None
+        report["stage"]="archive_trace";persist()
+        try:
+            report["trace_archive"]=archive_trace(root)
+        except OSError as e:
+            # Keep the full original evidence if the extra compressed copy fails.
+            report["trace_archive_error"]=str(e)
         report["stage"]="standalone_replay";persist()
         for row,path,sites in pending:
             proc=subprocess.run([str(host),"--replay-bridges",str(path)],env=env,
@@ -173,6 +233,23 @@ def self_test():
     edge=links(parsed["records"],x["sites"])[0]
     assert edge["input_from_projection"]==["x"] and edge["output_to_projection"]=="x"
     assert not parse_replay(log,2)["complete"]
+    report=dict(schema="roots.rax.cognition.bridge-report.v1",model=r"R:\models\teacher.gguf",
+        cases=[dict(case=dict(id="one",prompt="Original prompt",expected="A"))])
+    assert original_cases(report,P("teacher.gguf"))[0]["prompt"]=="Original prompt"
+    assert capture_options(report)==CAPTURE_DEFAULTS
+    report["capture_options"]={"gpu_layers":30}
+    assert capture_options(report)["gpu_layers"]==30 and capture_options(report)["context"]==512
+    try:original_cases(report,P("different.gguf"))
+    except RuntimeError:pass
+    else:raise AssertionError("accepted different teacher")
+    with tempfile.TemporaryDirectory() as temp:
+        root=P(temp);raw=b'{"one":1}\n{"two":2}\n'
+        (root/"trace.jsonl").write_bytes(raw)
+        receipt=archive_trace(root)
+        assert receipt["uncompressed_bytes"]==len(raw)
+        with gzip.open(root/receipt["path"],"rb") as f:
+            f.seek(raw.index(b'{"two"'));assert f.readline()==b'{"two":2}\n'
+        assert (root/"trace.jsonl").read_bytes()==raw
     print("roots_cognition_bridge_driver_self_test=yes")
 
 

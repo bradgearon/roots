@@ -1,11 +1,14 @@
 """Compile observed dense FFN residual chains into a standalone mixed RAX graph.
 
-Uses existing bridge run, request journal and complete trace. The source GGUF
-is opened only for original quantized matrix bytes and norm weight identity.
-Neither the compiler nor the standalone graph needs a teacher process.
+Uses the existing bridge run, request journal and raw or compressed trace.
+With complete evidence, the source GGUF is opened only for original weights.
+If evidence is missing, a separate run can recapture the exact original
+questions. A standalone graph never needs a teacher process.
 """
 import argparse
 import collections
+import gzip
+import tempfile
 import hashlib
 import json
 import math
@@ -16,7 +19,7 @@ import struct
 import subprocess
 from dataclasses import dataclass
 
-from roots_cognition_bridges import compare, parse_replay
+from roots_cognition_bridges import compare, parse_replay, original_cases, capture_options
 
 P=pathlib.Path
 CAP=512*1024**2
@@ -81,8 +84,17 @@ def parse_archive(raw, rows):
     return records
 
 
+def trace_path(root,override=None):
+    if override is not None:
+        p=override.resolve(strict=True)
+        need(p.is_file(),"trace override must be a file")
+        return p
+    return next((p for p in (root/"trace.jsonl",root/"trace.jsonl.gz") if p.is_file()),None)
+
+
 def read_trace(path,entry,api,model):
-    with path.open("rb") as f:
+    opener=gzip.open if path.suffix.lower()==".gz" else open
+    with opener(path,"rb") as f:
         f.seek(entry["trace_offset"]);raw=f.readline()
     need(len(raw)==entry["trace_bytes"],"journal trace extent mismatch")
     t=json.loads(raw)
@@ -98,11 +110,11 @@ def read_trace(path,entry,api,model):
     return dict(sites=sites,vectors=vectors,answer=entry["answer"],logits=v["first_logits"],intervention=v)
 
 
-def load_run(root,model,api):
+def load_run(root,model,api,trace_override=None):
     report=json.loads((root/"bridge-report.json").read_text(encoding="utf-8"))
     need(report.get("schema")=="roots.rax.cognition.bridge-report.v1","unsupported bridge report")
-    trace=root/"trace.jsonl"
-    need(trace.is_file(),"full local trace.jsonl required; use original bridge run folder, not a report-only archive")
+    trace=trace_path(root,trace_override)
+    need(trace is not None,"raw or compressed projection trace required")
     entries={}
     with (root/"requests.jsonl").open(encoding="utf-8") as f:
         for line in f:
@@ -290,10 +302,22 @@ def qualify(folder,receipt,host,env):
     return receipt
 
 
+def recapture_args(a,source_report,destination,recorded):
+    args=[str(a.model.resolve(strict=True)),"--out",str(destination),"--cases-from",str(source_report)]
+    for k,v in capture_options(recorded).items():
+        args.extend(["--"+k.replace("_","-"),str(v)])
+    for k in ("host_build","host_exe","replay_build","llama_source","cuda_arch","cache_dir"):
+        v=getattr(a,k,None)
+        if v is not None:args.extend(["--"+k.replace("_","-"),str(v)])
+    return args
+
+
 def main(argv,api):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run",type=P,required=True);p.add_argument("--model",type=P,required=True)
     p.add_argument("--out",type=P,required=True);p.add_argument("--match",default="")
+    p.add_argument("--trace",type=P,help="relocated original trace.jsonl or trace.jsonl.gz")
+    p.add_argument("--no-recapture",action="store_true",help="fail rather than loading the teacher when evidence is missing")
     p.add_argument("--max-chains",type=int,default=2);p.add_argument("--host-exe",type=P)
     p.add_argument("--host-build",type=P,default=api["ROOT"]/"build/rax-live")
     p.add_argument("--replay-build",type=P,default=api["ROOT"]/"build/rax-cognition-replay")
@@ -307,7 +331,35 @@ def main(argv,api):
     def save():api["write_json"](out/"mixed-report.json",report)
     save()
     try:
-        good,bad=load_run(root,model,api)
+        source_report=root/"bridge-report.json"
+        recorded=json.loads(source_report.read_text(encoding="utf-8"))
+        original_cases(recorded,model)
+        trace=trace_path(root,a.trace)
+        missing=[]
+        if trace is None:missing.append("trace.jsonl or trace.jsonl.gz")
+        if not (root/"requests.jsonl").is_file():missing.append("requests.jsonl")
+        recovery_host=None
+        if missing:
+            need(not a.no_recapture,"missing source evidence: "+", ".join(missing))
+            from roots_cognition_bridges import main as bridge_main
+            destination=out/"recovered-bridges"
+            report.update(stage="recapture",recovery=dict(missing=missing,
+                original_report=str(source_report),run=str(destination),
+                settings=capture_options(recorded),
+                settings_source="recorded" if recorded.get("capture_options") else "original_bridge_defaults"))
+            save()
+            print("rax_cognition_bridge_recovery=yes missing="+",".join(missing)
+                +" original_run_preserved=yes",flush=True)
+            rc=bridge_main(recapture_args(a,source_report,destination,recorded),api)
+            report["recovery"]["exit_code"]=rc
+            recovered=json.loads((destination/"bridge-report.json").read_text(encoding="utf-8"))
+            recovery_host=P(recovered["host_exe"]).resolve(strict=True)
+            root=destination
+            trace=trace_path(root)
+            report.update(stage="inspect_recovered",effective_source_run=str(root));save()
+        else:
+            report["effective_source_run"]=str(root)
+        good,bad=load_run(root,model,api,trace)
         report.update(usable_cases=[x["id"] for x in good],rejected_cases=bad)
         need(len(good)>=2,"need at least two baseline-preserving bridge captures")
         sets=[candidates(x) for x in good]
@@ -317,7 +369,7 @@ def main(argv,api):
         selected=[k for k in keys if not a.match or any(a.match in b for b in k)][:a.max_chains]
         need(selected,"no stable matching mixed FFN chains")
         save()
-        host=a.host_exe.resolve(strict=True) if a.host_exe else api["build"](a)[0]
+        host=recovery_host or (a.host_exe.resolve(strict=True) if a.host_exe else api["build"](a)[0])
         cache=(a.cache_dir or out/"executables").resolve();cache.mkdir(parents=True,exist_ok=True)
         env=dict(os.environ,ROOTS_RAX_NATIVE_CACHE_DIR=str(cache),ROOTS_RAX_NATIVE_CACHE="1",
             ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="1")
@@ -367,6 +419,20 @@ def self_test():
     assert len(found)==1 and len(found[("a","b","c")]["nodes"])==7
     vectors["b"][0]=99.
     assert not candidates(item)
+    with tempfile.TemporaryDirectory() as temp:
+        folder=P(temp);raw=folder/"trace.jsonl";z=folder/"trace.jsonl.gz"
+        assert trace_path(folder) is None
+        raw.write_bytes(b'{"one":1}\n')
+        assert trace_path(folder)==raw
+        with gzip.open(z,"wb") as f:f.write(raw.read_bytes())
+        raw.unlink()
+        assert trace_path(folder)==z and trace_path(folder,z)==z.resolve()
+        from types import SimpleNamespace
+        model=folder/"teacher.gguf";model.touch()
+        settings=SimpleNamespace(model=model,host_build=folder/"build",host_exe=None)
+        args=recapture_args(settings,folder/"bridge-report.json",folder/"recovered",{"capture_options":{"gpu_layers":30}})
+        assert args[args.index("--gpu-layers")+1]=="30"
+        assert args[args.index("--cases-from")+1]==str(folder/"bridge-report.json")
     print("roots_cognition_mixed_planner_self_test=yes")
 
 
