@@ -521,7 +521,7 @@ cudaError_t launch_ordered_dense(const Plan& p,const std::uint8_t* w,const float
 #endif
     return result;
 }
-template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream,bool reuse,const std::uint32_t* memo_hit=nullptr){
+template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const float* x,float* y,std::uint8_t* scratch,cudaStream_t stream,bool reuse,const std::uint32_t* memo_hit=nullptr,bool materialize=false){
     using S=QSpec<T>;unsigned blocks=p.cols/S::n;
     const dim3 grid((p.rows+3)/4),threads(128);
     if(p.route==Route::fp32){
@@ -530,7 +530,7 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
 #if defined(ROOTS_RAX_NATIVE_CACHE)
         // A qualified fused executable prepares activations inside the CTA;
         // shared/prepared callers retain their existing scratch contract.
-        if(!reuse&&p.route!=Route::q8_1_compat&&p.cols<=8192&&p.rows>=4&&native_cache::fusion_enabled()){
+        if(!reuse&&!materialize&&p.route!=Route::q8_1_compat&&p.cols<=8192&&p.rows>=4&&native_cache::fusion_enabled()){
             const auto native=native_cache::dense_plan(p);
             auto* executable=native_cache::find(native,false,stream,true);
             if(executable&&native_cache::execute(*executable,native,w,nullptr,x,nullptr,y,nullptr,scratch,memo_hit,stream,true))
@@ -590,7 +590,7 @@ bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
 } // namespace
 static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
-                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse,const generic_memo::View* memo=nullptr,unsigned tensor=0) noexcept {
+                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse,const generic_memo::View* memo=nullptr,unsigned tensor=0,bool materialize=false) noexcept {
     if(reuse&&!shared_policy(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::q8_1_ordered||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
     Plan canonical;
     if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
@@ -613,14 +613,14 @@ static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights
     }
     cudaError_t result=cudaErrorInvalidValue;
     switch(p.type){
-        case 2:result=launch<2>(p,w,x,y,s,stream,reuse,gate);break;
-        case 3:result=launch<3>(p,w,x,y,s,stream,reuse,gate);break;
-        case 6:result=launch<6>(p,w,x,y,s,stream,reuse,gate);break;
-        case 7:result=launch<7>(p,w,x,y,s,stream,reuse,gate);break;
-        case 8:result=launch<8>(p,w,x,y,s,stream,reuse,gate);break;
-        case 12:result=launch<12>(p,w,x,y,s,stream,reuse,gate);break;
-        case 13:result=launch<13>(p,w,x,y,s,stream,reuse,gate);break;
-        case 14:result=launch<14>(p,w,x,y,s,stream,reuse,gate);break;
+        case 2:result=launch<2>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 3:result=launch<3>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 6:result=launch<6>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 7:result=launch<7>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 8:result=launch<8>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 12:result=launch<12>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 13:result=launch<13>(p,w,x,y,s,stream,reuse,gate,materialize);break;
+        case 14:result=launch<14>(p,w,x,y,s,stream,reuse,gate,materialize);break;
         default:return cudaErrorInvalidValue;
     }
     if(result==cudaSuccess&&memo)return generic_memo::save(*memo,tensor,2,x,p.cols,y,p.rows,stream);
@@ -652,6 +652,12 @@ cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     return submit_impl(p,expert,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,false);
+}
+cudaError_t submit_materialized(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
+                   const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
+                   void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
+    if(!p.workspace_bytes)return cudaErrorInvalidValue;
+    return submit_impl(p,expert,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,false,nullptr,0,true);
 }
 cudaError_t submit_memo(const Plan& p,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
