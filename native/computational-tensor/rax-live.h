@@ -10,7 +10,7 @@
 #include <string_view>
 
 namespace runnable {
-class RaxLive {
+template<class Owner> class BasicRaxLive {
     using Plan=roots::rax2::runtime::Plan;
     using Route=roots::rax2::runtime::Route;
     struct Record {
@@ -20,7 +20,7 @@ class RaxLive {
         double max_rel=0;
         std::uint64_t backend_seen=0,backend_submitted=0;
     };
-    Whole& owner_;
+    Owner& owner_;
     roots_live_graph_hook stock_;
     std::map<const void*,Record> records_;
     void* work_=nullptr;
@@ -87,7 +87,7 @@ class RaxLive {
         return false;
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
-        auto& s=*static_cast<RaxLive*>(u);
+        auto& s=*static_cast<BasicRaxLive*>(u);
         try{
             Plan p{};
             if(!s.backend_active_||s.auditing_)return 0;
@@ -135,10 +135,10 @@ class RaxLive {
             work_,plan.workspace_bytes,reinterpret_cast<cudaStream_t>(stream)));
     }
     static bool check(void* u,ggml_backend_t b,ggml_tensor* const* n,int count,ggml_tensor* const* in,int ni)noexcept{
-        auto& s=*static_cast<RaxLive*>(u);return s.stock_.check(s.stock_.user,b,n,count,in,ni);
+        auto& s=*static_cast<BasicRaxLive*>(u);return s.stock_.check(s.stock_.user,b,n,count,in,ni);
     }
     static int window(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
-        auto& s=*static_cast<RaxLive*>(u);
+        auto& s=*static_cast<BasicRaxLive*>(u);
         try{
             auto stock_count=s.stock_.window(s.stock_.user,b,n,count);
             if(stock_count<=0||stock_count>count)return stock_count;
@@ -154,10 +154,10 @@ class RaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return 0;}
     }
     static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
-        auto& s=*static_cast<RaxLive*>(u);return s.stock_.prepare(s.stock_.user,b,n,count);
+        auto& s=*static_cast<BasicRaxLive*>(u);return s.stock_.prepare(s.stock_.user,b,n,count);
     }
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
-        auto& s=*static_cast<RaxLive*>(u);
+        auto& s=*static_cast<BasicRaxLive*>(u);
         try{
             require(!s.pending_,"RAX live pending stock audit");
             Plan p{};
@@ -199,7 +199,7 @@ class RaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }
     static bool after_stock(void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
-        auto& s=*static_cast<RaxLive*>(u);
+        auto& s=*static_cast<BasicRaxLive*>(u);
         try{
             if(s.pending_){
                 require(count==1&&n[0]==s.pending_&&s.pending_record_,"RAX audit output identity");
@@ -222,7 +222,7 @@ class RaxLive {
         }catch(...){s.owner_.failure=std::current_exception();return false;}
     }
 public:
-    explicit RaxLive(Whole& owner,unsigned mode=1,std::string filter="all"):owner_(owner),stock_(owner.hook),mode_(mode),backend_filter_(std::move(filter)){
+    explicit BasicRaxLive(Owner& owner,unsigned mode=1,std::string filter="all"):owner_(owner),stock_(owner.hook),mode_(mode),backend_filter_(std::move(filter)){
         require(backend_filter_=="all"||backend_filter_=="attn"||backend_filter_=="ffn"||backend_filter_=="q4"||backend_filter_=="q5"||backend_filter_=="q6","RAX backend filter");
         require(mode==4||backend_filter_=="all","RAX filter requires backend mode 4");
         require(mode>=1&&mode<=4,"RAX live mode");
@@ -233,13 +233,13 @@ public:
         }catch(...){if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);throw;}
         owner_.hook={this,check,window,prepare,dispatch,true,after_stock};
     }
-    ~RaxLive(){
+    ~BasicRaxLive(){
         if(backend_active_)roots_rax_backend_set(previous_backend_);
         owner_.hook=stock_;
         if(work_||shadow_){cudaSetDevice(0);cudaDeviceSynchronize();}
         if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
     }
-    RaxLive(const RaxLive&)=delete;RaxLive& operator=(const RaxLive&)=delete;
+    BasicRaxLive(const BasicRaxLive&)=delete;BasicRaxLive& operator=(const BasicRaxLive&)=delete;
     void finish_audit(bool verbose=true){
         require(auditing_&&!pending_&&audited_,"RAX live audit coverage");
         std::size_t accepted=0;double rel=0;
@@ -345,4 +345,6 @@ public:
     std::uint64_t groups()const{return groups_;}
     std::uint64_t stock_windows()const{return stock_windows_;}
 };
+struct Whole;
+using RaxLive=BasicRaxLive<Whole>;
 }

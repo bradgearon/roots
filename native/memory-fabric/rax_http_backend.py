@@ -127,6 +127,11 @@ class RaxDecoder:
         return self._receive(prefix, timeout)
 
     def _status(self, record):
+        if record.get("model_route") == "dense":
+            return self._dense_status(record)
+        if self.status_data.get("model_route") == "dense":
+            self._abort()
+            raise RuntimeError("native model route changed")
         numeric = (
             "context_capacity", "vocab", "pool_bytes", "populated_bytes",
             "ram_packed_bytes", "source_read_bytes", "trial_source_bytes",
@@ -170,6 +175,35 @@ class RaxDecoder:
         except (KeyError, ValueError, OverflowError) as exc:
             self._abort()
             raise RuntimeError("invalid native residency status") from exc
+        self.capacity = values["context_capacity"]
+        self.vocab = values["vocab"]
+        self.status_data = dict(record, **values, backend="rax", total_slots=1)
+        return self.status_data.copy()
+
+    def _dense_status(self, record):
+        try:
+            keys = ("context_capacity", "vocab", "requests", "exact_startup_logits",
+                    "gpu_layers", "cpu_layers", "gpu_weight_charge_bytes",
+                    "gpu_free_bytes", "floor_bytes", "effective_cap_bytes", "dense_host_submissions")
+            values = {k: int(record[k]) for k in keys}
+            if (record.get("version") != "1" or record.get("status") not in ("ready", "pressure") or
+                any(v < 0 for v in values.values()) or
+                not 0 < values["context_capacity"] <= 131072 or not 0 < values["vocab"] < 1000000 or
+                not 0 < values["gpu_layers"] <= values["gpu_layers"] + values["cpu_layers"] <= 256 or
+                not values["gpu_weight_charge_bytes"] or not values["exact_startup_logits"] or
+                record.get("rax_admitted") not in ("yes", "no") or
+                record.get("elastic_pool") != "no" or
+                (record["rax_admitted"] == "yes" and not values["dense_host_submissions"]) or
+                (record["status"] == "ready") != (values["gpu_free_bytes"] >= values["floor_bytes"] and
+                                                      values["gpu_weight_charge_bytes"] <= values["effective_cap_bytes"])):
+                raise ValueError("invalid dense residency status")
+            if self.capacity and (self.status_data.get("model_route") != "dense" or
+                                  self.capacity != values["context_capacity"] or self.vocab != values["vocab"] or
+                                  any(self.status_data[k] != values[k] for k in ("gpu_layers", "cpu_layers"))):
+                raise ValueError("native dense model identity changed")
+        except (KeyError, ValueError, OverflowError) as exc:
+            self._abort()
+            raise RuntimeError("invalid native dense residency status") from exc
         self.capacity = values["context_capacity"]
         self.vocab = values["vocab"]
         self.status_data = dict(record, **values, backend="rax", total_slots=1)
