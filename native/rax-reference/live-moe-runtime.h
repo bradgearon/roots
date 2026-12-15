@@ -51,6 +51,8 @@ struct Catalog {
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
     bool elastic_workers=false;
+    bool dense=false;
+    std::vector<std::uint64_t> dense_layer_bytes;
     unsigned reference_layers=0,operation_memo_slots=0;
     std::uint64_t operation_memo_bytes=0;
     const Spec* find(const ggml_tensor* w)const{
@@ -69,7 +71,7 @@ static unsigned decimal(std::string_view v,unsigned lo,unsigned hi){
     }
     need(n>=lo,"page selection numeric bounds");return unsigned(n);
 }
-static Catalog inspect_catalog(const char* path,std::string_view text,unsigned gpu_layers=0){
+static Catalog inspect_catalog(const char* path,std::string_view text,unsigned gpu_layers=0,bool allow_dense=false){
     Catalog out;
     if(text.ends_with("+elastic+workers")||text.ends_with("+workers+elastic")){
         out.elastic_workers=true;out.elastic=true;out.ready_memo=true;out.adaptive_backfill=true;out.workers=true;out.mapped=true;out.warm_ram=true;out.async_promotions=true;
@@ -136,13 +138,46 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             if(ne&&gguf_get_tensor_type(meta.get(),index)==GGML_TYPE_Q4_K&&
                 ne[0]==2816&&ne[1]==1408&&ne[2]==128&&ne[3]==1)names.push_back(name);
         }
-        need(!names.empty()&&names.size()<=32,"GPU suffix has no supported bounded expert catalog");
+        if(names.empty()&&allow_dense){
+            // Empty *qualified* expert selection is not enough to classify a
+            // model as dense. Reject unqualified MoE instead of masking it.
+            const std::string expert_key=std::string(gguf_get_val_str(meta.get(),arch))+".expert_count";
+            const auto experts=gguf_find_key(meta.get(),expert_key.c_str());
+            bool routed=experts>=0&&(gguf_get_kv_type(meta.get(),experts)!=GGUF_TYPE_UINT32||
+                gguf_get_val_u32(meta.get(),experts)!=0);
+            for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
+                const std::string_view name=gguf_get_tensor_name(meta.get(),i);
+                if(name.find("_exps")!=std::string_view::npos||name.find("expert")!=std::string_view::npos||
+                   name.find("ffn_gate_inp")!=std::string_view::npos)routed=true;
+            }
+            if(!routed){
+                out.dense=true;out.dense_layer_bytes.resize(layers);
+                for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
+                    const std::string_view name=gguf_get_tensor_name(meta.get(),i);
+                    if(!name.starts_with("blk."))continue;
+                    const auto end=name.find('.',4);
+                    need(end!=std::string_view::npos,"dense block name");
+                    const auto l=decimal(name.substr(4,end-4),0,layers-1);
+                    const auto bytes=std::uint64_t(gguf_get_tensor_size(meta.get(),i));
+                    // Conservative per-tensor alignment for placement; actual
+                    // driver memory is checked again after context creation.
+                    constexpr std::uint64_t alignment=2ull*1024*1024;
+                    need(bytes&&bytes<=UINT64_MAX-alignment,"dense tensor extent");
+                    const auto charge=(bytes+alignment-1)/alignment*alignment;
+                    need(charge<=UINT64_MAX-out.dense_layer_bytes[l],"dense layer extent");
+                    out.dense_layer_bytes[l]+=charge;
+                }
+                for(auto bytes:out.dense_layer_bytes)need(bytes!=0,"dense empty block");
+            }
+        }
+        need(out.dense||(!names.empty()&&names.size()<=32),"GPU suffix has no supported bounded expert catalog");
         std::cout<<"rax_gpu_suffix_selection=yes requested_gpu_layers="<<gpu_layers
             <<" model_layers="<<layers<<" first_layer="<<first<<" selected_tensors="<<names.size()<<std::endl;
     }
     const auto split=gguf_find_key(meta.get(),"split.count");
     need(split<0||(gguf_get_kv_type(meta.get(),split)==GGUF_TYPE_UINT16&&gguf_get_val_u16(meta.get(),split)==1),
         "paging fixture requires single GGUF");
+    if(out.dense)return out;
     std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
     for(const auto& name:names){
         auto spec=inspect(meta.get(),out.file_bytes,name.c_str());

@@ -60,6 +60,39 @@ int main(int argc,char** argv)try{
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     auto mp=llama_model_default_params();mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
+    if(model.dense()){
+        need(!verify,"dense startup already audits stock logits and native token parity; MoE verify-completion is not applicable");
+        model.dense_status("rax_api_ready");
+        std::string line;
+        while(std::getline(std::cin,line)){
+            if(line=="quit")break;
+            if(line.size()>512*1024){error("request_extent");continue;}
+            if(line=="status"){model.dense_status("rax_api_status");continue;}
+            if(!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
+               !line.starts_with("chat ")&&!line.starts_with("formatted ")){error("unknown_command");continue;}
+            if(model.dense_pressure()){error("vram_pressure");continue;}
+            try{
+                std::istringstream in(line);std::string op;unsigned n=0;
+                if(!(in>>op>>n)||!n||n>1024)throw RequestError("prediction count");
+                std::vector<Token> tokens;
+                if(op=="tokens"){
+                    long long t=0;
+                    while(in>>t){
+                        if(t<0||t>=model.vocab_size()||tokens.size()>=model.context_capacity())throw RequestError("token extent");
+                        tokens.push_back(Token(t));
+                    }
+                    if(!in.eof())throw RequestError("invalid token");
+                }else{
+                    std::string h,extra;
+                    if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
+                    tokens=model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
+                }
+                reply(model.complete_dense(tokens,n));
+            }catch(const ChatTemplateError&){error("chat_template_unsupported");}
+            catch(const RequestError&){error("invalid_request");}
+        }
+        return 0;
+    }
     if(verify){
         const auto n=arg_uint(argv[8],1,64);
         auto input=model.tokenize_mode(argv[10],argv[9]);

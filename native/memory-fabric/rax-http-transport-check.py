@@ -52,6 +52,35 @@ for line in sys.stdin:
         self.assertIn("rax_api_pool_retiring=yes", out.getvalue())
         self.assertNotIn("content_hex=", out.getvalue())
 
+    def test_dense_same_api(self):
+        ready = ("rax_api_ready version=1 status=ready model_route=dense "
+                 "context_capacity=512 vocab=1000 requests=0 exact_startup_logits=1000 "
+                 "gpu_layers=26 cpu_layers=14 gpu_weight_charge_bytes=12000 "
+                 "gpu_free_bytes=1000 floor_bytes=500 effective_cap_bytes=20000 dense_host_submissions=30 "
+                 "rax_admitted=yes elastic_pool=no")
+        status = ready.replace("rax_api_ready", "rax_api_status")
+        code = f"""
+import sys
+print({ready!r})
+for line in sys.stdin:
+    if line.strip() == "status":
+        print({status!r})
+    elif line.startswith(("complete ", "chat ", "formatted ", "tokens ")):
+        print({RESULT!r})
+    else:
+        break
+"""
+        decoder = self.decoder(code)
+        try:
+            self.assertEqual(decoder.refresh()["model_route"], "dense")
+            self.assertEqual(decoder.status_data["backend"], "rax")
+            self.assertEqual(decoder.status_data["gpu_layers"], 26)
+            result = decoder.complete({"prompt": "x", "prompt_mode": "chat", "n_predict": 2})
+            self.assertEqual(result["content"], "ok")
+            self.assertNotIn("expert_slots", result["telemetry"])
+        finally:
+            decoder.close()
+
     def test_prompt_modes(self):
         code = f"""
 import sys

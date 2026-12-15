@@ -2,6 +2,7 @@
 #include "live-moe-runtime.h"
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
+#include "dense-model-owner.h"
 #include <optional>
 #include <sstream>
 #include <iomanip>
@@ -53,6 +54,11 @@ class ResidentModel {
     Catalog catalog_;
     std::shared_ptr<Source> source_;
     LoadedModel loaded_;
+    DenseProjectionOwner dense_owner_;
+    std::unique_ptr<DenseRax> dense_rax_;
+    bool dense_audit_=false;
+    unsigned dense_gpu_layers_=0;
+    std::uint64_t dense_gpu_charge_=0;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
@@ -121,7 +127,8 @@ class ResidentModel {
         return 0;
     }
     const float* decode(Hook& hook,Token token){
-        hook.decode(context_.get(),token);
+        if(catalog_.dense)dense_owner_.decode(context_.get(),token,dense_audit_);
+        else hook.decode(context_.get(),token);
         auto* result=llama_get_logits_ith(context_.get(),-1);
         need(result!=nullptr,"native logits missing");return result;
     }
@@ -245,12 +252,13 @@ class ResidentModel {
     }
 public:
     ResidentModel(const char* path,const char* selection,llama_model_params mp,unsigned capacity,unsigned threads,unsigned batch_threads):
-        catalog_(inspect_catalog(path,selection,unsigned(mp.n_gpu_layers))),source_(std::make_shared<Source>(path,catalog_.file_bytes)),
+        catalog_(inspect_catalog(path,selection,unsigned(mp.n_gpu_layers),true)),source_(catalog_.dense?nullptr:std::make_shared<Source>(path,catalog_.file_bytes)),
         threads_(threads),batch_threads_(batch_threads),requested_(catalog_.budget),
         limits_(policy::local_limits()),rule_(policy::rule_path()){
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
+        if(catalog_.dense){initialize_dense(path,mp,capacity);return;}
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -328,8 +336,9 @@ public:
     ResidentModel(const ResidentModel&)=delete;ResidentModel& operator=(const ResidentModel&)=delete;
     unsigned context_capacity()const noexcept{return capacity_;}
     unsigned vocab_size()const noexcept{return nv_;}
-    std::uint64_t expert_bytes()const noexcept{return catalog_.specs.front().expert_bytes;}
-    std::uint64_t source_bytes()const noexcept{return backing_->source_bytes();}
+    bool dense()const noexcept{return catalog_.dense;}
+    std::uint64_t expert_bytes()const noexcept{return catalog_.dense?0:catalog_.specs.front().expert_bytes;}
+    std::uint64_t source_bytes()const noexcept{return backing_?backing_->source_bytes():0;}
     std::uint64_t qualification_values()const noexcept{return qualification_values_;}
     std::vector<Token> tokenize(std::string_view prompt)const{
         if(prompt.empty()||prompt.size()>65536||prompt.find('\0')!=std::string_view::npos)
@@ -393,10 +402,10 @@ private:
     // the independent stock/mapped diagnostic. The observer receives
     // logits immediately after each actual decoded input token.
     using Observer=std::function<void(std::size_t,Token,const float*)>;
-    Completion generate(const Catalog& epoch,Executor& executor,const std::vector<Token>& input,unsigned n,
+    Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
                         const Observer& observe={},bool use_memo=false){
         validate(input,n);
-        reset();Hook hook(epoch,&executor);Completion out;out.prompt_tokens=unsigned(input.size());
+        reset();Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
         std::size_t position=0;
         const float* logits=nullptr;auto start=Clock::now();
         if(use_memo&&memo_qualified_){
@@ -432,6 +441,95 @@ private:
         out.decode_ms=elapsed(start);
         return out;
     }
+    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity){
+        // Dense weights are used every token: fit a fixed CUDA suffix
+        // within local memory policy, keep the other layers in CPU RAM.
+        // Do not pretend this is an elastic MoE promotion pool.
+        const auto limits=policy::runtime_limits(limits_,rule_);
+        const auto free=free_gpu();
+        const auto reserve=policy::add_saturated(limits.floor,1024*policy::mib);
+        const auto available=free>reserve?free-reserve:0;
+        const auto budget=std::min({std::uint64_t(available),limits.cap,requested_});
+        const auto count=unsigned(catalog_.dense_layer_bytes.size());
+        for(unsigned i=0;i<std::min(count,unsigned(mp.n_gpu_layers));++i){
+            const auto charge=catalog_.dense_layer_bytes[count-1-i];
+            if(charge>budget-dense_gpu_charge_)break;
+            dense_gpu_charge_+=charge;++dense_gpu_layers_;
+        }
+        need(dense_gpu_layers_>0,"dense placement cannot fit one GPU layer with VRAM headroom");
+        std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<mp.n_gpu_layers
+            <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<count-dense_gpu_layers_
+            <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" budget_bytes="<<budget
+            <<" elastic_expert_pool=no"<<std::endl;
+        mp.n_gpu_layers=int(dense_gpu_layers_);
+        mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;
+        mp.check_tensors=false;mp.use_extra_bufts=false;
+        const auto start=Clock::now();
+        loaded_.model.reset(llama_model_load_from_file(path,mp));
+        need(bool(loaded_.model),"dense model load failed");
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+        capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
+        nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
+        need(free_gpu()>=limits.floor,"dense fixed placement exceeds VRAM floor; lower GPU layers");
+        std::cout<<"rax_api_model_loaded=yes model_route=dense omitted_bytes=0 context_capacity="
+            <<capacity_<<" load_ms="<<elapsed(start)<<std::endl;
+        probe_chat_template();
+        // The same RAX executor used by RCT: audit against stock first,
+        // then use a fresh graph context and verify greedy token parity.
+        const auto input=tokenize("Explain binary search.");
+        const unsigned predictions=4;
+        Qualification ref;
+        const auto stock=generate(catalog_,nullptr,input,predictions,[&](std::size_t,Token t,const float* logits){
+            ref.inputs.push_back(t);ref.logits.emplace_back(logits,logits+nv_);
+        });
+        dense_rax_=std::make_unique<DenseRax>(dense_owner_,4,"all");
+        dense_audit_=true;
+        std::uint64_t exact=0;std::size_t positions=0;
+        const auto shadow=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
+            if(p<ref.inputs.size()&&t==ref.inputs[p]){
+                for(unsigned j=0;j<nv_;++j)
+                    exact+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
+            }
+            ++positions;
+        });
+        dense_audit_=false;
+        const bool shadow_parity=shadow.tokens==stock.tokens&&positions==ref.inputs.size();
+        qualification_values_=exact;
+        auto fresh_context=[&](){
+            llama_synchronize(context_.get());context_.reset();
+            if(dense_rax_)dense_rax_->reset_backend_stream();
+            context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+        };
+        auto fallback=[&](const char* why){
+            llama_synchronize(context_.get());context_.reset();dense_rax_.reset();
+            context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+            std::cout<<"rax_dense_admitted=no reason="<<why<<" route=stock_projection"<<std::endl;
+        };
+        if(!shadow_parity)fallback("shadow_token_parity");
+        else if(!dense_rax_->has_audit())fallback("no_eligible_projection");
+        else{
+            dense_rax_->finish_audit(false);fresh_context();dense_rax_->activate_backend();
+            const auto native=generate(catalog_,nullptr,input,predictions);
+            if(native.tokens!=stock.tokens)fallback("native_token_parity");
+            else if(!dense_rax_->launches())fallback("no_native_submission");
+            else std::cout<<"rax_dense_admitted=yes token_parity=yes host_submissions="<<dense_rax_->launches()<<std::endl;
+        }
+        // Exact shadow logits are diagnostic, not a stronger admission
+        // rule than the existing RCT relative-error/greedy parity policy.
+        // If none matched, establish exact stock repeatability separately.
+        if(!qualification_values_){
+            fallback("no_exact_shadow_logits");
+            std::size_t repeated=0;
+            const auto control=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
+                need(p<ref.inputs.size()&&t==ref.inputs[p],"dense stock repeat position");
+                for(unsigned j=0;j<nv_;++j)
+                    qualification_values_+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
+                ++repeated;
+            });
+            need(control.tokens==stock.tokens&&repeated==ref.inputs.size()&&qualification_values_>0,"dense stock repeat qualification");
+        }
+        reset();qualified_=true;
+    }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
                                const Observer& observe={}){
         validate(input,n);
@@ -442,7 +540,7 @@ private:
         const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         executor.begin_request();
-        auto out=generate(epoch,executor,input,n,observe,true);
+        auto out=generate(epoch,&executor,input,n,observe,true);
         const auto boundary=Clock::now();
         executor.finish_request();
         out.backfill_ms=elapsed(boundary);
@@ -473,6 +571,27 @@ private:
         return out;
     }
 public:
+    Completion complete_dense(const std::vector<Token>& input,unsigned n){
+        need(catalog_.dense&&qualified_,"dense model not ready");
+        auto result=generate(catalog_,nullptr,input,n);++completed_;return result;
+    }
+    bool dense_pressure()const{
+        const auto limits=policy::runtime_limits(limits_,rule_);
+        return free_gpu()<limits.floor||dense_gpu_charge_>limits.cap;
+    }
+    void dense_status(const char* prefix)const{
+        const auto limits=policy::runtime_limits(limits_,rule_);
+        const auto free=free_gpu();
+        std::cout<<prefix<<" version=1 status="<<(free>=limits.floor&&dense_gpu_charge_<=limits.cap?"ready":"pressure")
+            <<" model_route=dense context_capacity="<<capacity_<<" vocab="<<nv_
+            <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
+            <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
+            <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" gpu_free_bytes="<<free
+            <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
+            <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
+            <<" elastic_pool=no chat_template_supported="<<(chat_template_supported()?"yes":"no")
+            <<" chat_template_backend=pinned_jinja"<<std::endl;
+    }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
         auto out=generate_mapped(epoch,executor,input,n);
         ++completed_;
@@ -495,7 +614,7 @@ public:
         CompletionVerification result;
         backing_->with_pool(0,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes){
             StockKernelExecutor oracle(catalog_,context,spans);
-            result.reference=generate(catalog_,oracle,input,n,[&](std::size_t pos,Token token,const float* logits){
+            result.reference=generate(catalog_,&oracle,input,n,[&](std::size_t pos,Token token,const float* logits){
                 need(pos==ref.inputs.size(),"stock diagnostic position");
                 (void)top_finite(logits,nv_);
                 ref.inputs.push_back(token);ref.logits.emplace_back(logits,logits+nv_);
