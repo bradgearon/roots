@@ -7,7 +7,7 @@ param(
     [switch]$NoOnnx,
     [switch]$Vulkan,
     [switch]$Push,
-    [switch]$Usb,
+    [Alias('d')][switch]$Usb,
     [string]$DeviceSerial,
     [string]$Glslc,
     [string]$Model,
@@ -21,14 +21,20 @@ if ($Usb -and $DeviceSerial) { throw '-Usb and -DeviceSerial are mutually exclus
 if (($Usb -or $DeviceSerial) -and -not $Push) { throw '-Usb and -DeviceSerial require -Push.' }
 if ($Push) {
     $adb = Join-Path $Sdk 'platform-tools/adb.exe'
-    $selector = if ($Usb) { @('-d') } elseif ($DeviceSerial) { @('-s', $DeviceSerial) } else { @() }
-    $serial = & $adb @selector get-serialno
+    # Pass native flags literally; PowerShell can collapse a one-element
+    # array returned by an if expression into a scalar before splatting.
+    if ($Usb) {
+        $serial = & $adb -d get-serialno
+    } elseif ($DeviceSerial) {
+        $serial = & $adb -s $DeviceSerial get-serialno
+    } else {
+        $serial = & $adb get-serialno
+    }
     if ($LASTEXITCODE -ne 0 -or -not $serial -or $serial -is [array] -or $serial -eq 'unknown') {
         throw 'No unique ADB device selected. Connect and authorize the USB phone, or specify -DeviceSerial.'
     }
     $serial = $serial.Trim()
-    $adbTarget = @('-s', $serial)
-    $state = & $adb @adbTarget get-state
+    $state = & $adb -s $serial get-state
     if ($LASTEXITCODE -ne 0 -or $state -ne 'device') { throw "ADB device $serial is not online and authorized." }
     Write-Host "Roots Android deployment target: $serial"
 }
@@ -118,41 +124,41 @@ elseif (Test-Path (Join-Path $dist 'libonnxruntime.so')) { Remove-Item (Join-Pat
 Write-Host "Roots mobile native binaries: $dist"
 if ($Push) {
     $remote = '/data/local/tmp/roots-model-api'
-    & $adb @adbTarget shell mkdir -p $remote
+    & $adb -s $serial shell mkdir -p $remote
     if ($LASTEXITCODE -ne 0) { throw 'ADB directory creation failed.' }
     foreach ($file in Get-ChildItem $dist -File) {
-        & $adb @adbTarget push $file.FullName "$remote/"
+        & $adb -s $serial push $file.FullName "$remote/"
         if ($LASTEXITCODE -ne 0) { throw "ADB push failed: $($file.Name)" }
     }
-    & $adb @adbTarget shell "chmod 755 $remote/roots-mobile-api $remote/roots-mobile-packed-check $remote/roots-mobile-dma-check $remote/roots-runtime-cli"
+    & $adb -s $serial shell "chmod 755 $remote/roots-mobile-api $remote/roots-mobile-packed-check $remote/roots-mobile-dma-check $remote/roots-runtime-cli"
     if ($LASTEXITCODE -ne 0) { throw 'ADB chmod failed.' }
-    & $adb @adbTarget shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-packed-check"
+    & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-packed-check"
     if ($LASTEXITCODE -ne 0) { throw 'Android packed arithmetic qualification failed.' }
-    & $adb @adbTarget shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-dma-check"
+    & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-dma-check"
     if ($LASTEXITCODE -ne 0) { throw 'Android DMA/assembly qualification failed.' }
     if ($Vulkan) {
-        & $adb @adbTarget shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-dma-check vulkan"
+        & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-dma-check vulkan"
         if ($LASTEXITCODE -eq 77) { Write-Warning 'No coherent device-local Vulkan mapping was available.' }
         elseif ($LASTEXITCODE -ne 0) { throw 'Android Vulkan mapping qualification failed.' }
     }
     if (-not $NoGguf) {
-        & $adb @adbTarget shell "cd $remote && chmod 755 roots-mobile-gguf-check && LD_LIBRARY_PATH=. ./roots-mobile-gguf-check roots-test.gguf"
+        & $adb -s $serial shell "cd $remote && chmod 755 roots-mobile-gguf-check && LD_LIBRARY_PATH=. ./roots-mobile-gguf-check roots-test.gguf"
         if ($LASTEXITCODE -ne 0) { throw 'Android native GGUF qualification failed.' }
-        & $adb @adbTarget shell "cd $remote && chmod 755 roots-mobile-plamo-check && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check fixture roots-plamo-fixture.gguf"
+        & $adb -s $serial shell "cd $remote && chmod 755 roots-mobile-plamo-check && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check fixture roots-plamo-fixture.gguf"
         if ($LASTEXITCODE -ne 0) { throw 'Android native PLaMo graph qualification failed.' }
         if ($Vulkan) {
-            & $adb @adbTarget shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check fixture roots-plamo-vulkan-fixture.gguf vulkan"
+            & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check fixture roots-plamo-vulkan-fixture.gguf vulkan"
             if ($LASTEXITCODE -eq 77) { Write-Warning 'No Vulkan device available for graph qualification.' }
             elseif ($LASTEXITCODE -ne 0) { throw 'Android PLaMo Vulkan logit qualification failed.' }
         }
         if ($Model) {
             $modelPath = (Resolve-Path $Model).Path
-            & $adb @adbTarget push $modelPath "$remote/plamo-model.gguf"
+            & $adb -s $serial push $modelPath "$remote/plamo-model.gguf"
             if ($LASTEXITCODE -ne 0) { throw 'PLaMo model push failed.' }
-            & $adb @adbTarget shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check model plamo-model.gguf $ModelDevice"
+            & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check model plamo-model.gguf $ModelDevice"
             if ($LASTEXITCODE -ne 0) { throw 'Real PLaMo translation test failed.' }
         }
     }
-    & $adb @adbTarget shell "cd $remote && LD_LIBRARY_PATH=. ./roots-runtime-cli runtime mixed"
+    & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-runtime-cli runtime mixed"
     if ($LASTEXITCODE -ne 0) { throw 'Android Roots mixed-runtime qualification failed.' }
 }
