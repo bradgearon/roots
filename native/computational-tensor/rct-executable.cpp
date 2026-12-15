@@ -1722,7 +1722,7 @@ static Options options(int argc,char** argv){
         if(!o.ctx_explicit)o.ctx=1024;
         o.temperature=0;
     }
-    require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic","RCT selection supports gpu@auto+elastic+workers");
+    require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic"||o.selection=="gpu@auto+workers","RCT selection supports gpu@auto+elastic+workers");
     if(o.serve||o.native_wire){
         require(!(o.serve&&o.native_wire)&&o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");
         o.speed=true;

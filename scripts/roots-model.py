@@ -563,7 +563,7 @@ def service(a):
         engine=native_executable("roots-rct",a.host)
         cmd=[str(engine),"--plan",str(plan),"--serve","--port",str(a.port),*common]
         if a.context is not None:cmd.extend(["--ctx",str(a.context)])
-        if a.selection:cmd.extend(["--selection",a.selection])
+        if a.selection:cmd.extend(["--selection",a.selection,"--workers-auto","1"])
         compact=(Path(p["package"])/"compact.zero-blocks").is_file()
         if not compact:
             source=Path(p["config"]["source"]["path"])
@@ -1688,7 +1688,8 @@ def rct_launch(a,serve=False):
                 if flag in p["args"]:
                     k=p["args"].index(flag);flags+=p["args"][k:k+2]
     if workers:
-        require("--map" in flags,"RCT workers require existing RootsMap; pass --map PATH")
+        # Runtime page residency does not depend on striped disk ingress.
+        # A mapped GGUF base is a valid backing source for the same pager.
         require("--cuda-streaming" not in flags,"RCT workers need the non-streaming array route")
         flags+=["--workers-auto","1"]
     if a.rax!="plan" or workers:
@@ -1721,7 +1722,7 @@ def rct_launch(a,serve=False):
     env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full_audit else chosen.get("qualification","full"))
     normal_runtime_policy(env,a.full_audit or bool(a.benchmark))
     if workers:
-        print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner remote_mesh=no",file=sys.stderr,flush=True)
+        print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner storage="+("rootsmap" if "--map" in flags else "mapped")+" remote_mesh=no",file=sys.stderr,flush=True)
     return [str(v) for v in cmd],env
 
 def replay(a):
@@ -1811,7 +1812,7 @@ def self_test():
         package=folder/"archive";package.mkdir()
         plan=folder/"model.plan.json"
         plan.write_text(json.dumps(dict(config=dict(format="rct",engine=dict(path="roots-rct.exe"),
-            context=512,tokens=16,prompt=PROMPT),package=str(package),args=[],route="mapped",
+            context=512,tokens=16,prompt=PROMPT,source=dict(path=str(folder/"missing.gguf"))),package=str(package),args=[],route="mapped",
             candidates=[dict(label="mapped",qualification="quick")])),encoding="utf-8")
         req=argparse.Namespace(plan=plan,host=None,selection="gpu@auto+elastic+workers",
             map=mp,rax="all",verify_source=False,full_audit=False,gpu_layers=None,context=None,tokens=16,
@@ -1825,6 +1826,10 @@ def self_test():
             assert cmd[cmd.index("--rax-live")+1]=="4"
             assert "--gguf" not in cmd
         assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
+        req.map=None
+        with patch(__name__+".validate"):
+            mapped_cli,_=rct_launch(req)
+        assert "--map" not in mapped_cli and mapped_cli[mapped_cli.index("--workers-auto")+1]=="1"
     # Automatic storage discovery is advisory; explicit maps remain strict.
     with tempfile.TemporaryDirectory() as tmp:
         model=Path(tmp)/"fixture.gguf";model.touch()
