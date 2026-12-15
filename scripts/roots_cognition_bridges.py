@@ -27,7 +27,7 @@ def need(ok,msg):
 # The old reports predate capture_options. These are the original bridge
 # driver's defaults, not inferred settings from the model or replay outputs.
 CAPTURE_DEFAULTS=dict(gpu_layers=256,context=512,threads=20,threads_batch=24,
-    selection="gpu@auto+elastic+workers",tokens=8,seed=20261216,capture_mode="auto")
+    selection="gpu@auto+elastic+workers",tokens=8,seed=20261216,capture_mode="auto",routed_capture="off")
 
 
 def original_cases(report,model):
@@ -117,6 +117,8 @@ def main(argv,api):
     p.add_argument("--queries",type=int,default=4);p.add_argument("--seed",type=int,default=20261216)
     p.add_argument("--cases-from",type=P,help="recapture exact questions from an earlier bridge-report.json")
     p.add_argument("--match",default="",help="optional tensor-name substring; empty captures all eligible ops")
+    p.add_argument("--routed-capture",choices=("off","on"),default="off",
+        help="capture full routed operands, outputs, and expert IDs at actual dispatch")
     p.add_argument("--capture-mode",choices=("auto","native","split"),default="auto",
         help="auto preserves mapped MoE windows; dense retains the existing split capture")
     p.add_argument("--host-build",type=P,default=root_dir/"build/rax-live");p.add_argument("--host-exe",type=P)
@@ -162,6 +164,7 @@ def main(argv,api):
         env.update(ROOTS_RAX_COGNITION_TRACE=str(root/"trace.jsonl"),ROOTS_RAX_COGNITION_VALUES="1",
             ROOTS_RAX_COGNITION_INTERVENTION=str(root/"intervention.txt"),ROOTS_RAX_COGNITION_BRIDGE_DIR=str(folder),
             ROOTS_RAX_COGNITION_BRIDGE_MATCH=a.match,ROOTS_RAX_COGNITION_BRIDGE_MODE=a.capture_mode,
+            ROOTS_RAX_COGNITION_ROUTED_CAPTURE=a.routed_capture,
             ROOTS_RAX_NATIVE_CACHE_DIR=str(cache),ROOTS_RAX_NATIVE_CACHE="1")
         api["plan"](root/"intervention.txt","scan")
         sys.path.insert(0,str(root_dir/"native/memory-fabric"))
@@ -183,6 +186,9 @@ def main(argv,api):
                 path=folder/name
                 need(path.is_file() and path.stat().st_size==v["bridge_bytes"],"bridge archive extent mismatch")
                 row.update(archive=str(path.relative_to(root)),records=count,skips=v["bridge_budget_skips"],bytes=v["bridge_bytes"])
+                row["routed_boundary_count"]=len(v.get("routed_boundaries",[]))
+                row["routed_boundary_skips"]=v.get("routed_capture_skips",0)
+                row["routed_boundary_bytes"]=v.get("routed_capture_bytes",0)
                 pending.append((row,path,observed["sites"]))
             except (RuntimeError,ValueError,KeyError,OSError) as e:
                 row["reason"]=str(e)

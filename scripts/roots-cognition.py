@@ -427,8 +427,9 @@ def qualification(a,root,model,replay,fixture_path,env):
     return dict(package=str(dest.relative_to(root)),manifest=manifest,replay=fields,
         full_projection_replay_qualified=passed,callable_interface_qualified=invoked,
         native_artifacts_qualified=native,executables=artifacts,
-        interface=dict(input="float32[cols]",output="float32[slots,rows]",expert_ids="int32[slots]",
-            input_record="little-endian int32[slots] then float32[cols]; dense ID is 0",
+        interface=dict(input="float32[input_vectors,cols]",input_vectors=manifest.get("input_vectors",1),
+            output="float32[slots,rows]",expert_ids="int32[slots]",
+            input_record="little-endian int32[slots] then float32[input_vectors,cols]; dense ID is 0",
             invocation="rax-cognition-replay PACKAGE --invoke INPUT.bin OUTPUT.f32"),
         independently_solves_task=False)
 
