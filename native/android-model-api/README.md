@@ -57,10 +57,13 @@ Example with caller-owned registrations:
 
 The existing tiered and intent APIs can use the same TensorProvider.
 Vulkan supports F32/F16 and Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K
-projections. Automatic selection measures each eligible shape against the
-shared CPU runner and admits GPU only after numerical comparison and a
-latency win. Decisions are per-process; small and unsupported operations
-use the mapped CPU path. Other tensor assembly remains on CPU.
+projections. Automatic model selection first probes a real model projection using
+cached CPU RAM and Vulkan (single token and 32-token batch). The GPU
+endpoint must pass numerical parity and beat the CPU latency estimate
+by at least 15%. Eligible shapes on the selected GPU then qualify against
+the mapped CPU runner. Decisions are per-process; small and unsupported
+operations use the CPU path. Vulkan specializes packed formats and uses
+single-token or four-token tiles without expanding model weights.
 
 ## Service
 One resident PLaMo 3 model, projection or ONNX model per process. Local immutable model
@@ -118,7 +121,9 @@ Use --device cpu for the CPU baseline, auto for measured per-shape
 selection, and vulkan to prefer native Vulkan projections. Nonprojection
 operators and unsupported shapes execute on CPU; vulkan is not a claim
 that every operation runs on GPU. Budget is a cap, not a reservation.
-The service currently uses greedy nonstreaming, sequential prefill.
+The service uses greedy nonstreaming and layer-major prefill in bounded
+batches of up to 32 tokens. Causal KV updates remain ordered within each
+layer. The output head runs only for the last prompt token.
 
 ## Qualification boundary
 The standalone service has native generation and Vulkan projection
@@ -126,5 +131,5 @@ fixtures. The existing production Android overlay and its other model
 slots are not replaced by this target. Validate real 0.8B model output,
 device performance and memory before switching application traffic.
 Full RCT/RAX archive-level model orchestration, RCT Vulkan kernels,
-ONNX-to-Roots graph import and batched prefill remain separate tasks.
+ONNX-to-Roots graph import and fully GPU-resident fused graphs remain separate tasks.
 No real-device speedup is asserted from host fixture tests.
