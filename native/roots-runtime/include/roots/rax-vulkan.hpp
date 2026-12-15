@@ -128,14 +128,21 @@ public:
     }
 };
 class MixedRaxVulkanProvider final:public mixed::TensorProvider {
-    RaxVulkanExecutor executor_;MappedVulkanReference cpu_;std::string endpoint_;
+    RaxVulkanExecutor executor_;MappedVulkanReference mapped_;MixedRaxCpuProvider cpu_;std::string endpoint_;
     bool force_;
     uint64_t gpu_calls_=0,cpu_calls_=0,qualified_=0;
     struct Decision{bool gpu;double cpu_us,gpu_us;};
     std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,Decision> decisions_;
 public:
-    MixedRaxVulkanProvider(const VulkanDevice& device,std::string endpoint,bool force=false):
-        executor_(device),cpu_(device.device(),endpoint),endpoint_(std::move(endpoint)),force_(force){}
+    MixedRaxVulkanProvider(const VulkanDevice& device,std::string endpoint,bool force=false,unsigned workers=4):
+        executor_(device),mapped_(device.device(),endpoint),
+        cpu_(workers,mapped_,[d=device.device()](const mem::fabric::native_span& s)->void*{
+            if(auto* p=s.data->direct_host_destination(s.offset,s.length))return p;
+            auto off=s.offset;auto& backing=mem::backing_allocation(*s.data,off);
+            auto* v=dynamic_cast<mem::vulkan_allocation*>(&backing);
+            if(!v||v->device()!=d)return nullptr;
+            return s.data->mapped_write(s.offset,s.length);
+        }),endpoint_(std::move(endpoint)),force_(force){}
     uint64_t gpu_calls()const{return gpu_calls_;}uint64_t cpu_calls()const{return cpu_calls_;}
     uint64_t qualified_shapes()const{return qualified_;}
     bool supports(const mixed::Tensor& t,const std::vector<mixed::Binding>& b)const override{return cpu_.supports(t,b);}
@@ -165,7 +172,7 @@ public:
             if(!gpu())fallback();return;
         }
         // First actual shape qualification: compare the candidate to the
-        // existing reference on the same immutable weights/activation. No
+        // optimized CPU path on the same immutable weights/activation. No
         // replay after native submission errors. Keep only a small result.
         auto start=clock::now();fallback();auto end=clock::now();
         double cu=std::chrono::duration<double,std::micro>(end-start).count();
