@@ -54,6 +54,15 @@ cudaError_t submit(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
+// Guarantees materialized activation scratch on success, rather than
+// allowing a fused executable to bypass preparation. Use only for routes
+// with nonempty scratch. Lifetime proof for submit_prepared is unchanged.
+cudaError_t submit_materialized(const Plan& plan, unsigned expert,
+                   const void* weights, std::size_t weight_bytes,
+                   const float* input, std::size_t input_bytes,
+                   float* output, std::size_t output_bytes,
+                   void* workspace, std::size_t workspace_bytes,
+                   cudaStream_t stream) noexcept;
 // Exact single-vector memo for audited ordered/paired dense projections.
 // Owner must bind a stable tensor ID and retain a stream-exclusive view.
 cudaError_t submit_memo(const Plan& plan,const void* weights,std::size_t weight_bytes,

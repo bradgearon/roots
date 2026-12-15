@@ -223,7 +223,8 @@ template<class Owner> class BasicRaxLive {
     void launch(ggml_backend_t b,ggml_tensor* t,const Plan& plan,float* dest,bool prepared=false){
         auto stream=roots_cuda_backend_compute_stream(b);
         require(stream,"RAX live ordered CUDA stream");
-        auto submit=prepared?roots::rax2::runtime::submit_prepared:roots::rax2::runtime::submit;
+        auto submit=prepared?roots::rax2::runtime::submit_prepared:
+            mode_==3?roots::rax2::runtime::submit_materialized:roots::rax2::runtime::submit;
         cuda_ok(submit(plan,0,t->src[0]->data,plan.weight_bytes,
             static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),dest,ggml_nbytes(t),
             work_,plan.workspace_bytes,reinterpret_cast<cudaStream_t>(stream)));

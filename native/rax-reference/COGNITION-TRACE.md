@@ -85,3 +85,23 @@ compatible. All intervention modes require operation memo and persistence off.
 Use `tests/rax-cognition-input-swap.py` on an isolated local server to scan new
 paired questions, then test matched donor inputs and an exact self-swap control.
 These tests are causal interventions, not independently executable programs.
+
+## Standalone observed projection replay
+
+A roots.rax.cognition.replay-fixture.v1 JSON fixture specifies geometry, original
+model basename and tensor binding, exact observed expert IDs, complete FP32
+inputs and 16 output coordinates per expert slot. The fixture must be generated
+from actual observations, not guessed. Use tests/rax-cognition-package.py with
+--fixture, --model, and --out to extract only the union of original expert
+weight blocks from a local, single-file GGUF. The package contains original
+quantized bytes, not requantized weights. Its JSON sidecar records the weight
+hashes and recorded kernel identity. The binary contains no pointers or code.
+The standalone CUDA target rax-cognition-replay accepts the package and an
+optional full-output.f32 file. It reuses roots-rax-runtime with a sparse indirect
+expert table preserving original IDs, and requires bitwise agreement on all
+recorded samples. It reports actual native executable dispatch separately from
+static execution; output prefixes do not validate unobserved coordinates.
+No tokenizer or model owner is loaded. This is a replayable projection fragment,
+not an independent comparison program. Treat only locally generated packages
+as trusted research inputs. Keep source model/license and bindings with any
+retained package; no automatic promotion or publication into Willow.
