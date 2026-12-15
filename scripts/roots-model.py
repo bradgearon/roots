@@ -1185,6 +1185,19 @@ def treemap(a):
         verification="geometry_and_sample_match")),flush=True)
     return 0
 
+def check_encoder_capabilities(probe,tile_verify):
+    # The Python planner may have been updated without rebuilding its native
+    # companion. Check before hashing, copying or calibrating any weights.
+    if tile_verify!="none":return
+    result=subprocess.run([str(probe),"encoder-capabilities"],capture_output=True,text=True,timeout=15)
+    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout:
+        return
+    if os.name=="nt":
+        rebuild=f'cmake --build "{probe.parent.parent if probe.parent.name.lower() in ("release","debug","relwithdebinfo","minsizerel") else probe.parent}" --config Release --target rct-whole-probe --parallel'
+    else:
+        rebuild=f'cmake --build "{probe.parent}" --target rct-whole-probe --parallel'
+    raise ValueError(f"Native encoder is outdated or lacks compile-only verification policy: {probe}. Rebuild it with: {rebuild}")
+
 def main_prepare(a):
     stage(1,"Inventory","Inspect GGUF tensors, identify GPU capacity and prepare source identity")
     source=a.model.resolve(strict=True)
@@ -1198,6 +1211,7 @@ def main_prepare(a):
     if fmt=="rct":
         sibling=engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else ""))
         probe=native_executable("rct-whole-probe",a.probe or (sibling if sibling.is_file() else None))
+        check_encoder_capabilities(probe,a.tile_verify)
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
     if fmt=="rct":
@@ -1766,6 +1780,13 @@ def self_test():
         assert opt.map_problem(model,manifest) is None
         assert shard.read_bytes()==b"ABCDEFGH"
         assert next(folder.glob("*.backup-*")).read_bytes()==before
+    # Reject stale native encoders before doing any model compilation work.
+    with patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],0,"rct_encoder_capabilities=yes tile_verify=none,full,gpu\n","")):
+        check_encoder_capabilities(Path("rct-whole-probe"),"none")
+    with patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","unknown mode")):
+        try:check_encoder_capabilities(Path("rct-whole-probe"),"none")
+        except ValueError as ex:assert "rct-whole-probe --parallel" in str(ex)
+        else:raise AssertionError("stale encoder was accepted")
     # Exercise the actual CLI parser without opening a model or requiring CUDA.
     with patch(__name__+".main_prepare",side_effect=lambda args:args):
         resident=main(["compile","fixture.gguf"])
