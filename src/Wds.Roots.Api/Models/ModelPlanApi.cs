@@ -165,7 +165,7 @@ public static partial class ModelOptimizationApi
         CancellationToken cancellationToken = default) =>
         PrepareAsync(new ModelPlanRequest(model, cache, Format: "rct", Goal: "decode", Context: 2048,
             Tokens: 128, Matrices: 2048, Workers: workers, Coverage: "projections", Encoder: "cuda",
-            Qualification: "full", Name: name, ResidentCompile: true, ResidentMib: residentMib,
+            Qualification: "none", Name: name, ResidentCompile: true, ResidentMib: residentMib,
             MinColdTps: minColdTps, EncodeThreads: encodeThreads), cancellationToken);
 
     public static async Task<PreparedModelPlan> PrepareAsync(ModelPlanRequest request,
@@ -175,8 +175,8 @@ public static partial class ModelOptimizationApi
         string planner = FindPlanner(request.Planner);
         string source = Path.GetFullPath(request.Model), cache = Path.GetFullPath(request.Cache);
         if (!File.Exists(source)) throw new FileNotFoundException("GGUF model", source);
-        if (request.ResidentCompile && (request.Format!="rct" || request.GpuLayers.HasValue || request.Qualification!="full"))
-            throw new ArgumentException("Resident compilation requires RCT, automatic placement and full qualification.", nameof(request));
+        if (request.ResidentCompile && (request.Format!="rct" || request.GpuLayers.HasValue || request.Qualification is not ("none" or "full")))
+            throw new ArgumentException("Resident compilation requires RCT, automatic placement and either compile-only or full qualification.", nameof(request));
         if (request.Format is not ("auto" or "gguf" or "rct") ||
             request.Goal is not ("startup" or "decode" or "total") ||
             request.Context is < 512 or > 8192 || request.Tokens is < 16 or > 1024 ||
@@ -184,8 +184,8 @@ public static partial class ModelOptimizationApi
             request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
             request.Coverage is not ("ffn" or "projections") ||
             request.Encoder is not ("cpu" or "cuda") ||
-            (request.TileVerify is not null && request.TileVerify is not ("full" or "gpu")) ||
-            request.CpuShare is < 0 or > 50 || request.Qualification is not ("quick" or "full") ||
+            (request.TileVerify is not null && request.TileVerify is not ("none" or "full" or "gpu")) ||
+            request.CpuShare is < 0 or > 50 || request.Qualification is not ("none" or "quick" or "full") ||
             request.RaxPolicy is not ("auto" or "off" or "all" or "q6") ||
             request.StoragePolicy is not ("auto" or "array" or "mapped") ||
             string.IsNullOrWhiteSpace(request.Prompt))

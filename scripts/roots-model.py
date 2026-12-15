@@ -663,7 +663,17 @@ def encode_rct(a,entry,source,info,engine,probe):
         require(not (old/"compact.zero-blocks").exists(),"reuse requires original unmodified snapshot")
         require(sha(old/"base.gguf")==a.source_sha,"reuse source snapshot digest mismatch")
         stage(3,"Reuse encoded archives","Check source identity, exact tensor geometry and completed encoder records")
-        selected=read_selected(old/"selection.txt",rows)
+        # Recovery preserves original matrix IDs even when candidate order changed.
+        original={row[-1]:row for row in rows}
+        lines=(old/"selection.txt").read_text(encoding="ascii").splitlines()
+        require(lines and lines[0]==f"RWC1 {len(lines)-1}","invalid recovery selection")
+        selected=[];ids=set();names=set()
+        for line in lines[1:]:
+            *nums,name=line.split();row=(*map(int,nums),name)
+            require(len(row)==8 and 0<=row[0]<2048 and row[0] not in ids and name not in names and
+                name in original and row[1:6]==original[name][1:6] and row[6]==1,"recovery tensor geometry mismatch")
+            ids.add(row[0]);names.add(name);selected.append(row)
+        require(selected,"no completed matrices to recover")
         selection=package/"selection.txt";write_selection(selection,selected)
         records=[]
         for j,row in enumerate(selected):
@@ -793,7 +803,14 @@ def encode_rct(a,entry,source,info,engine,probe):
     if a.resident_compile:
         saving=sum(r[5] for r in selected)-sum(r[1] for r in records)
         print(f"rct_compile_memory_plan=yes logical_package_bytes={size-saving} gpu_budget_bytes={a.gpu_budget_bytes} cpu_overflow_allowed={a.rct_layers!=256}",flush=True)
-    ok,quality=qualify("quality")
+    if a.qualification=="none":
+        stage(5,"Quality validation","Skipped by compilation policy; benchmark separately")
+        ok=True
+        quality=dict(qualification="none",status="not_measured",teacher_tokens=0,
+            original_model_bytes=size,omitted_original_bytes=sum(r[5] for r in selected),
+            archive_bytes=sum(r[1] for r in records),host_overflow_allowed=a.rct_layers!=256)
+    else:
+        ok,quality=qualify("quality")
     if not ok and a.resident_compile:
         # Drop the least favorable measured calibration-risk/savings
         # candidates first, never below the requested memory target.
@@ -836,7 +853,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
     quality["tile_verify"]=a.tile_verify
-    quality["teacher_tokens"]=16 if a.qualification=="quick" else 96
+    quality["teacher_tokens"]=0 if a.qualification=="none" else 16 if a.qualification=="quick" else 96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
     block=MIB;hashes=[];whole=hashlib.sha256();done=0;last=0
     with (package/"base.gguf").open("rb") as f:
@@ -1010,6 +1027,34 @@ def main_prepare(a):
             if a.resident_compile:
                 config["rct_layers"]=a.rct_layers
                 os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
+            if a.qualification=="none":
+                # Select an executable policy, not a claimed measured winner.
+                if a.storage=="array":require(requested is not None,"array policy requires an existing RootsMap; create it separately")
+                flags=array_flags(requested) if requested and a.storage!="mapped" else ["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"]
+                workers=bool(requested and a.storage!="mapped" and a.rct_layers==256)
+                flags+=["--workers-auto","1" if workers else "0"]
+                if a.rax!="off":flags+=["--rax-live","4","--rax-backend-filter","q6" if a.rax=="q6" else "all"]
+                best=dict(label="compiled",args=flags,package=str(package),qualification="quick",
+                    qualification_status="not_measured")
+                result=dict(config=config,route=best["label"],package=best["package"],args=flags,
+                    package_sha256=sha(package/"package.rct"),candidates=[best],failed=[],
+                    placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,
+                        overflow="elastic workers" if workers else "system RAM / CPU execution",dynamic_dma_paging=workers),
+                    arithmetic="RCT hybrid",compression="RWM1 approximate selected projections",
+                    layer_order="native runtime",quality=quality,qualification_status="not_measured")
+                stage(10,"Publish","Publish compiled model; quality and throughput not measured")
+                require(opt.identity(source)=={k:v for k,v in source_id.items() if k!="sha256"},"source identity changed")
+                atomic_json(plan,result)
+                published=publish_bundle(cache,a.name,result)
+                if not a.keep_work:
+                    shutil.rmtree(trial/"calibration",ignore_errors=True)
+                    for log in trial.glob("*.log"):log.unlink(missing_ok=True)
+                    members=package_entries(package)
+                    for image in (package/"weights").glob("*.rwm"):
+                        if "weights/"+image.name not in members:image.unlink(missing_ok=True)
+                progress("complete","compiled (not benchmarked)")
+                print("roots_model_plan="+json.dumps({"path":str(published),"reused":False,"format":fmt,"qualified":False}),flush=True)
+                return 0
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
             common=["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
@@ -1428,7 +1473,10 @@ def self_test():
     with patch(__name__+".main_prepare",side_effect=lambda args:args):
         resident=main(["compile","fixture.gguf"])
         assert resident.resident_compile and resident.format=="rct"
-        assert (resident.matrices,resident.coverage,resident.encoder,resident.qualification,resident.goal)==(2048,"projections","cuda","full","decode")
+        assert (resident.matrices,resident.coverage,resident.encoder,resident.qualification,resident.goal)==(2048,"projections","cuda","none","decode")
+        assert resident.tile_verify=="none"
+        assert main(["compile","fixture.gguf","--qualification","full"]).tile_verify=="gpu"
+        assert main(["compile","fixture.gguf","--resume","attempt"]).reuse_encoded==Path("attempt")
         assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.16,25,2048,128,2)
         explicit=main(["compile","--model","fixture.gguf","--resident-compile","--context","4096","--tokens","256","--resident-mib","8192"])
         assert explicit.resident_compile and (explicit.context,explicit.tokens,explicit.resident_mib)==(4096,256,8192)
@@ -1552,15 +1600,16 @@ def main(argv=None):
     q.add_argument("--min-cold-tps",type=int,default=25)
     q.add_argument("--coverage",choices=("ffn","projections"))
     q.add_argument("--encoder",choices=("cpu","cuda"),help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
-    q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
+    q.add_argument("--tile-verify",choices=("none","full","gpu"),help="Optional per-tile execution audit; none skips duplicate arithmetic")
     q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
     q.add_argument("--storage",choices=("auto","array","mapped"),default="auto",help="Prefer qualified existing RootsMap, require array, or use mapped storage")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--encode-threads",type=int,help="CPU threads per matrix worker; auto divides CPU threads among workers")
     q.add_argument("--refine-passes",type=int,choices=(0,1,2),help="Optional row feedback sweeps; resident default 0, legacy default 2; decoder quality gate remains mandatory")
-    q.add_argument("--qualification",choices=("quick","full"),help="16-token sampled validation or 96-token full diagnostic suite")
-    q.add_argument("--reuse-encoded",type=Path,help="Reuse completed archives from an explicitly chosen local attempt; revalidate quality")
+    q.add_argument("--qualification",choices=("none","quick","full"),help="Compile only (default for resident), or explicit quality and route benchmarking")
+    q.add_argument("--keep-work",action="store_true",help="Retain successful compilation calibration and diagnostic logs")
+    q.add_argument("--reuse-encoded","--resume",type=Path,help="Recover completed encoded matrices from an existing attempt without reencoding")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
     b=sub.add_parser("requalify",help="Benchmark an existing RCT package without reencoding")
@@ -1627,16 +1676,15 @@ def main(argv=None):
     if a.resident_compile:
         require(a.format in (None,"rct"),"resident compilation requires RCT format")
         a.format="rct"
-        require(not a.reuse_encoded,"resident compilation requires adaptive reencoding")
-        require(a.qualification in (None,"full"),"resident compilation requires full decoder quality qualification")
+        require(a.qualification in (None,"none","full"),"resident benchmarking requires full qualification; compile-only uses none")
         require(a.layers is None,"resident compiler chooses reference and candidate placement separately")
         require(256<=a.resident_mib<=65536 and 0.01<=a.adaptive_error<=1 and 1<=a.min_cold_tps<=1000,"resident compilation policy")
     a.goal=a.goal or ("decode" if a.resident_compile else "total")
     a.matrices=a.matrices or (2048 if a.resident_compile else 20)
     a.coverage=a.coverage or ("projections" if a.resident_compile else "ffn")
     a.encoder=a.encoder or ("cuda" if a.resident_compile else "cpu")
-    a.qualification=a.qualification or ("full" if a.resident_compile else "quick")
-    a.tile_verify=a.tile_verify or ("gpu" if a.encoder=="cuda" else "full")
+    a.qualification=a.qualification or ("none" if a.resident_compile else "quick")
+    a.tile_verify=a.tile_verify or ("none" if a.qualification=="none" else "gpu" if a.encoder=="cuda" else "full")
     require(0<=a.cpu_share<=50,"CPU share must be 0..50")
     if a.encode_threads is None:a.encode_threads=min(32,max(1,(os.cpu_count() or 1)//max(1,a.workers)))
     require(1<=a.encode_threads<=128,"encoder CPU thread bounds")
@@ -1650,6 +1698,7 @@ def main(argv=None):
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
     require(not a.reuse_encoded or a.format=="rct","archive reuse requires RCT conversion")
+    require(a.qualification!="none" or a.format=="rct","compile-only policy requires RCT")
     return main_prepare(a)
 
 if __name__=="__main__":
