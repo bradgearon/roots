@@ -23,6 +23,7 @@ template<class Owner> class BasicRaxLive {
         Plan plan{};
         std::string name;
         unsigned audited=0,exact=0,memo_id=0;
+        unsigned live_samples=0;
         double max_rel=0;
         std::uint64_t backend_seen=0,backend_submitted=0;
     };
@@ -37,7 +38,9 @@ template<class Owner> class BasicRaxLive {
     bool auditing_=true;
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
     std::uint64_t jit_revision_=0;
-    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct};
+    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow};
+    bool backend_shadow_=false;
+    std::uint64_t backend_shadow_samples_=0,backend_shadow_exact_=0;
     roots_rax_backend_hook* previous_backend_=nullptr;
     cudaStream_t backend_stream_=nullptr;
     bool backend_active_=false;
@@ -101,7 +104,7 @@ template<class Owner> class BasicRaxLive {
         auto& s=*static_cast<BasicRaxLive*>(u);
         const auto revision=roots::rax2::runtime::native_cache_revision();
         const bool changed=revision!=s.jit_revision_;s.jit_revision_=revision;
-        return s.backend_active_&&(roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
+        return s.backend_active_&&(s.backend_shadow_||roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -117,6 +120,25 @@ template<class Owner> class BasicRaxLive {
             if(!filter_accepts(s.backend_filter_,record)||!s.profile_accepts(record)){++s.backend_filtered_;return 0;}
             if(s.backend_stream_&&s.backend_stream_!=stream){++s.backend_stream_rejected_;return 0;}
             if(s.owner_.match(t)!=SIZE_MAX){++s.backend_unqualified_;return 0;}
+            // A native kernel may still read activations after writing another
+            // output row (e.g. the fused path). Do not permit input/output alias.
+            if(overlaps(t->src[1]->data,ggml_nbytes(t->src[1]),t->data,ggml_nbytes(t))||
+               overlaps(t->src[0]->data,p.weight_bytes,t->data,ggml_nbytes(t))){
+                ++s.backend_geometry_rejected_;return 0;
+            }
+            if(s.backend_shadow_){
+                if(record.live_samples>=3)return 0;
+                cudaStreamCaptureStatus capture{};
+                if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)
+                    return 0;
+                require(!s.pending_,"RAX backend shadow pending");
+                s.backend_stream_=stream;
+                cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
+                    static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
+                    s.shadow_,ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
+                s.pending_=t;s.pending_record_=&record;
+                return 2;
+            }
             // No allocation, sync, host copies or activation caching inside capture.
             s.backend_stream_=stream;
             auto* trace=roots::rax2::cognition::active;
@@ -153,6 +175,38 @@ template<class Owner> class BasicRaxLive {
             }
             ++s.launched_;++record.backend_submitted;return 1;
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
+    }
+    static bool backend_after_shadow(void* u,ggml_tensor* t,cudaStream_t stream)noexcept{
+        auto& s=*static_cast<BasicRaxLive*>(u);
+        try{
+            require(s.backend_shadow_&&s.pending_==t&&s.pending_record_&&stream==s.backend_stream_,
+                "RAX backend shadow identity");
+            auto& r=*s.pending_record_;
+            std::vector<float> stock(r.plan.rows),native(r.plan.rows);
+            cuda_ok(cudaMemcpyAsync(stock.data(),t->data,stock.size()*4,cudaMemcpyDeviceToHost,stream));
+            cuda_ok(cudaMemcpyAsync(native.data(),s.shadow_,native.size()*4,cudaMemcpyDeviceToHost,stream));
+            cuda_ok(cudaStreamSynchronize(stream));
+            double err=0,norm=0,max_abs=0;
+            std::size_t changed=0,first=stock.size();bool finite=true;
+            for(std::size_t i=0;i<stock.size();++i){
+                const bool same=std::memcmp(&stock[i],&native[i],sizeof(float))==0;
+                if(!same){++changed;first=std::min(first,i);}
+                finite=finite&&std::isfinite(stock[i])&&std::isfinite(native[i]);
+                const double d=double(stock[i])-native[i];err+=d*d;norm+=double(stock[i])*stock[i];
+                max_abs=std::max(max_abs,std::abs(d));
+            }
+            const double rel=finite?std::sqrt(err/std::max(norm,1e-30)):std::numeric_limits<double>::infinity();
+            ++r.live_samples;++s.backend_shadow_samples_;
+            if(finite&&!changed)++s.backend_shadow_exact_;
+            std::cerr<<"rax_backend_shadow=yes tensor="<<r.name<<" node="<<t->name
+                <<" type="<<r.plan.type<<" rows="<<r.plan.rows<<" cols="<<r.plan.cols
+                <<" sample="<<r.live_samples<<" differing_values="<<changed<<" relative_l2="<<rel
+                <<" max_abs="<<max_abs;
+            if(first<stock.size())std::cerr<<" first_row="<<first<<" stock="<<stock[first]<<" native="<<native[first];
+            std::cerr<<" stock_authoritative=yes"<<std::endl;
+            s.pending_=nullptr;s.pending_record_=nullptr;
+            return true;
+        }catch(...){s.owner_.failure=std::current_exception();return false;}
     }
     bool candidate(ggml_backend_t b,const ggml_tensor* t,Plan& plan)const{
         if(!geometry(b,t,plan,mode_==4))return false;
@@ -309,6 +363,12 @@ public:
         for(const auto& kv:records_)if(qualified(kv.second)&&filter_accepts(backend_filter_,kv.second)&&profile_accepts(kv.second))++count;
         return count;
     }
+    void set_backend_shadow(bool enabled){
+        require(mode_==4&&!auditing_&&!pending_&&!backend_stream_,"RAX backend shadow requires fresh context");
+        backend_shadow_=enabled;
+    }
+    std::uint64_t backend_shadow_samples()const{return backend_shadow_samples_;}
+    std::uint64_t backend_shadow_exact()const{return backend_shadow_exact_;}
     void activate_backend(){
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
         previous_backend_=roots_rax_backend_set(&backend_hook_);

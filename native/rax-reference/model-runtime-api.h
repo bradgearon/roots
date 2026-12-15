@@ -596,6 +596,17 @@ private:
             namespace admission=roots::rax2::fixed_admission;
             dense_rax_->finish_audit(roots::rax2::cognition::Trace::path()!=nullptr);
             bool admitted=false,activated=false,saw_submission=false;
+            if(const char* diagnostic=std::getenv("ROOTS_RAX_FIXED_SHADOW");diagnostic&&std::string_view(diagnostic)=="1"){
+                fresh_context();
+                dense_rax_->set_admission_profile(admission::Profile::all);
+                dense_rax_->set_backend_shadow(true);dense_rax_->activate_backend();activated=true;
+                const auto control=generate(catalog_,nullptr,input,predictions);
+                const bool parity=control.tokens==stock.tokens&&control.stopped==stock.stopped;
+                std::cout<<"rax_backend_shadow_summary=yes samples="<<dense_rax_->backend_shadow_samples()
+                    <<" exact="<<dense_rax_->backend_shadow_exact()<<" stock_token_parity="<<(parity?"yes":"no")<<std::endl;
+                fresh_context();dense_rax_->set_backend_shadow(false);
+                need(parity,"RAX backend shadow changed stock generation");
+            }
             for(const auto profile:admission::profiles){
                 fresh_context(); // retire graphs and stream bindings before changing eligibility
                 dense_rax_->set_admission_profile(profile);
