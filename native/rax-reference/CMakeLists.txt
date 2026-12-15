@@ -66,6 +66,8 @@ if(ROOTS_RAX_CUDA)
   set_target_properties(roots-rax-runtime PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_include_directories(roots-rax-runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
   find_package(CUDAToolkit REQUIRED)
+  # The public runtime header is also consumed by host C++ translation units.
+  target_include_directories(roots-rax-runtime PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
   find_package(Threads REQUIRED)
   include(native-executable-cache.cmake)
   roots_rax_native_cache(roots-rax-runtime)
