@@ -127,9 +127,9 @@ class RaxDecoder:
         return self._receive(prefix, timeout)
 
     def _status(self, record):
-        if record.get("model_route") == "dense":
+        if record.get("model_route") in ("dense", "routed_resident"):
             return self._dense_status(record)
-        if self.status_data.get("model_route") == "dense":
+        if self.status_data.get("model_route") in ("dense", "routed_resident"):
             self._abort()
             raise RuntimeError("native model route changed")
         numeric = (
@@ -189,7 +189,8 @@ class RaxDecoder:
             for k in ("gpu_free_before_bytes", "gpu_free_after_load_bytes", "estimated_kv_bytes", "loader_gpu_layers"):
                 if k in record:
                     values[k] = int(record[k])
-            if (record.get("version") != "1" or record.get("status") not in ("ready", "pressure") or
+            if (record.get("model_route") not in ("dense", "routed_resident") or
+                record.get("version") != "1" or record.get("status") not in ("ready", "pressure") or
                 any(v < 0 for v in values.values()) or
                 not 0 < values["context_capacity"] <= 131072 or not 0 < values["vocab"] < 1000000 or
                 not 0 < values["gpu_layers"] <= values["gpu_layers"] + values["cpu_layers"] <= 256 or
@@ -200,7 +201,9 @@ class RaxDecoder:
                 (record["status"] == "ready") != (values["gpu_free_bytes"] >= values["floor_bytes"] and
                                                       values["gpu_weight_charge_bytes"] <= values["effective_cap_bytes"])):
                 raise ValueError("invalid dense residency status")
-            if self.capacity and (self.status_data.get("model_route") != "dense" or
+            if record.get("model_route") == "routed_resident" and record.get("routed_kernel") != "stock":
+                raise ValueError("invalid fixed routed kernel status")
+            if self.capacity and (self.status_data.get("model_route") != record.get("model_route") or
                                   self.capacity != values["context_capacity"] or self.vocab != values["vocab"] or
                                   any(self.status_data[k] != values[k] for k in ("gpu_layers", "cpu_layers"))):
                 raise ValueError("native dense model identity changed")

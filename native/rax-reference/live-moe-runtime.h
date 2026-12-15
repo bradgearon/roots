@@ -13,6 +13,7 @@
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include "../roots-llama/model-topology.h"
+#include "model-adapter.h"
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -53,6 +54,9 @@ struct Catalog {
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
     bool elastic_workers=false;
     bool dense=false;
+    bool routed_resident=false;
+    bool fixed_resident()const noexcept{return dense||routed_resident;}
+    const char* model_route()const noexcept{return routed_resident?"routed_resident":dense?"dense":"paged_routed";}
     std::vector<std::uint64_t> dense_layer_bytes;
     std::uint64_t dense_output_bytes=0,dense_kv_token_bytes=0;
     unsigned reference_layers=0,operation_memo_slots=0;
@@ -139,11 +143,18 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             if(ne&&gguf_get_tensor_type(meta.get(),index)==GGML_TYPE_Q4_K&&
                 ne[0]==2816&&ne[1]==1408&&ne[2]==128&&ne[3]==1)names.push_back(name);
         }
-        if(names.empty()&&allow_dense){
-            // Empty *qualified* expert selection is not enough to classify a
-            // model as dense. Reject unqualified MoE instead of masking it.
-            if(structure.topology==roots::model::Topology::dense_candidate){
-                out.dense=true;out.dense_layer_bytes.resize(layers);
+        namespace adapters=roots::rax2::model_adapter;
+        const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
+            structure.topology==roots::model::Topology::routed,names.size(),allow_dense);
+        if(adapters::fixed(route)){
+            // Keep all routed weights backed by the ordinary model owner.
+            // The RAX projection hook may replace independently qualified
+            // operations; unsupported routed operations retain stock execution.
+            out.dense=route==adapters::Route::fixed_dense;
+            out.routed_resident=route==adapters::Route::fixed_routed;
+            names.clear();
+            {
+                out.dense_layer_bytes.resize(layers);
                 need(bool(tensors),"dense GGUF tensor metadata");
                 const auto dev=ggml_backend_dev_by_name("CUDA0");
                 need(dev!=nullptr,"dense CUDA device");
@@ -199,14 +210,18 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 for(auto bytes:out.dense_layer_bytes)need(bytes!=0,"dense empty block");
             }
         }
-        need(out.dense||(!names.empty()&&names.size()<=32),"GPU suffix has no supported bounded expert catalog");
+        need(route!=adapters::Route::unsupported,"GPU suffix has no supported model adapter or bounded expert catalog");
+        std::cout<<"rax_model_adapter=yes architecture="<<structure.architecture
+            <<" model_route="<<out.model_route()
+            <<" expert_paging="<<(out.fixed_resident()?"no":"yes")
+            <<" routed_kernel="<<(out.routed_resident?"stock":out.dense?"none":"qualified")<<std::endl;
         std::cout<<"rax_gpu_suffix_selection=yes requested_gpu_layers="<<gpu_layers
             <<" model_layers="<<layers<<" first_layer="<<first<<" selected_tensors="<<names.size()<<std::endl;
     }
     const auto split=gguf_find_key(meta.get(),"split.count");
     need(split<0||(gguf_get_kv_type(meta.get(),split)==GGUF_TYPE_UINT16&&gguf_get_val_u16(meta.get(),split)==1),
         "paging fixture requires single GGUF");
-    if(out.dense)return out;
+    if(out.fixed_resident())return out;
     std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
     for(const auto& name:names){
         auto spec=inspect(meta.get(),out.file_bytes,name.c_str());

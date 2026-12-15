@@ -130,7 +130,7 @@ class ResidentModel {
         return 0;
     }
     const float* decode(Hook& hook,Token token){
-        if(catalog_.dense)dense_owner_.decode(context_.get(),token,dense_audit_);
+        if(catalog_.fixed_resident())dense_owner_.decode(context_.get(),token,dense_audit_);
         else hook.decode(context_.get(),token);
         auto* result=llama_get_logits_ith(context_.get(),-1);
         need(result!=nullptr,"native logits missing");return result;
@@ -255,13 +255,13 @@ class ResidentModel {
     }
 public:
     ResidentModel(const char* path,const char* selection,llama_model_params mp,unsigned capacity,unsigned threads,unsigned batch_threads):
-        catalog_(inspect_catalog(path,selection,unsigned(mp.n_gpu_layers),true)),source_(catalog_.dense?nullptr:std::make_shared<Source>(path,catalog_.file_bytes)),
+        catalog_(inspect_catalog(path,selection,unsigned(mp.n_gpu_layers),true)),source_(catalog_.fixed_resident()?nullptr:std::make_shared<Source>(path,catalog_.file_bytes)),
         threads_(threads),batch_threads_(batch_threads),requested_(catalog_.budget),
         limits_(policy::local_limits()),rule_(policy::rule_path()){
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
-        if(catalog_.dense){cognition_model_=std::filesystem::u8path(path).filename().string();initialize_dense(path,mp,capacity);return;}
+        if(catalog_.fixed_resident()){cognition_model_=std::filesystem::u8path(path).filename().string();initialize_dense(path,mp,capacity);return;}
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -340,7 +340,8 @@ public:
     unsigned context_capacity()const noexcept{return capacity_;}
     unsigned vocab_size()const noexcept{return nv_;}
     bool dense()const noexcept{return catalog_.dense;}
-    std::uint64_t expert_bytes()const noexcept{return catalog_.dense?0:catalog_.specs.front().expert_bytes;}
+    bool fixed_resident()const noexcept{return catalog_.fixed_resident();}
+    std::uint64_t expert_bytes()const noexcept{return catalog_.fixed_resident()?0:catalog_.specs.front().expert_bytes;}
     std::uint64_t source_bytes()const noexcept{return backing_?backing_->source_bytes():0;}
     std::uint64_t qualification_values()const noexcept{return qualification_values_;}
     std::vector<Token> tokenize(std::string_view prompt)const{
@@ -508,7 +509,7 @@ private:
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
         need(free_gpu()>=limits.floor,"dense fixed placement exceeds VRAM floor; lower GPU layers");
-        std::cout<<"rax_api_model_loaded=yes model_route=dense omitted_bytes=0 context_capacity="
+        std::cout<<"rax_api_model_loaded=yes model_route="<<catalog_.model_route()<<" omitted_bytes=0 context_capacity="
             <<capacity_<<" load_ms="<<elapsed(start)<<std::endl;
         probe_chat_template();
         // The same RAX executor used by RCT: audit against stock first,
@@ -609,7 +610,7 @@ private:
     }
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n){
-        need(catalog_.dense&&qualified_,"dense model not ready");
+        need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
         if(roots::rax2::cognition::Trace::path()){
             roots::rax2::cognition::Trace trace(input.size());
             const auto before=dense_rax_?dense_rax_->launches():0;
@@ -621,13 +622,13 @@ public:
     }
     bool dense_pressure()const{
         const auto limits=policy::runtime_limits(limits_,rule_);
-        return free_gpu()<limits.floor||dense_gpu_charge_>limits.cap;
+        return free_gpu()<limits.floor||dense_gpu_charge_>std::min(limits.cap,requested_);
     }
     void dense_status(const char* prefix)const{
         const auto limits=policy::runtime_limits(limits_,rule_);
         const auto free=free_gpu();
-        std::cout<<prefix<<" version=1 status="<<(free>=limits.floor&&dense_gpu_charge_<=limits.cap?"ready":"pressure")
-            <<" model_route=dense context_capacity="<<capacity_<<" vocab="<<nv_
+        std::cout<<prefix<<" version=1 status="<<(free>=limits.floor&&dense_gpu_charge_<=std::min(limits.cap,requested_)?"ready":"pressure")
+            <<" model_route="<<catalog_.model_route()<<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
             <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
             <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" gpu_free_bytes="<<free
@@ -636,7 +637,7 @@ public:
             <<" gpu_output=yes loader_gpu_layers="<<dense_gpu_layers_+1
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
-            <<" elastic_pool=no chat_template_supported="<<(chat_template_supported()?"yes":"no")
+            <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?"stock":"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
