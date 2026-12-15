@@ -476,6 +476,34 @@ def normal_runtime_policy(env,full_audit=False):
         env.setdefault("ROOTS_RCT_RUNTIME_AUDIT","0")
     return env
 
+def extract_quality_matrices(bundle,package,weights):
+    # The native quality probe still takes a directory of RWM files.
+    # Derive the exact inventory from selection.txt, not a ZIP name scan.
+    data=bundle_metadata(bundle);entries=data["bundle_entries"]
+    selection=(package/"selection.txt").read_text(encoding="ascii").splitlines()
+    require(selection and selection[0]==f"RWC1 {len(selection)-1}" and 1<=len(selection)-1<=2048,"quality selection inventory")
+    expected={}
+    for row in selection[1:]:
+        fields_=row.split()
+        require(len(fields_)==8 and fields_[0].isdigit(),"quality matrix selection record")
+        i=int(fields_[0])
+        require(0<=i<2048 and i not in expected,"quality matrix ID")
+        name=f"weights/{i}.rwm"
+        require(name in entries,"RCT bundle missing selected matrix: "+name)
+        expected[i]=entries[name]
+    require({f"weights/{i}.rwm" for i in expected}=={n for n in entries if n.startswith("weights/")},"quality matrix inventory mismatch")
+    with zipfile.ZipFile(bundle,"r") as archive:
+        names=[i.filename for i in archive.infolist()]
+        for i,size in expected.items():
+            name=f"package/weights/{i}.rwm"
+            require(names.count(name)==1,"RCT bundle missing or duplicate matrix: "+name)
+            info=archive.getinfo(name)
+            require(info.compress_type==zipfile.ZIP_STORED and info.file_size==size and 0<size<=256*MIB,"quality matrix extent: "+name)
+            dst=weights/f"{i}.rwm"
+            with archive.open(info) as src,dst.open("xb") as out:shutil.copyfileobj(src,out,8*MIB)
+            require(dst.stat().st_size==size,"incomplete quality matrix extraction: "+name)
+    return len(expected)
+
 def check_model(a):
     # Explicit diagnostic only: compare the original weights and actual
     # compressed execution, never reencode or rewrite the published model.
@@ -493,15 +521,13 @@ def check_model(a):
         ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(c.get("rct_layers") or 256),
         ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
     print("Checking original versus RCT model; no model recompilation.",flush=True)
-    with tempfile.TemporaryDirectory(prefix="quality-",dir=model_work_root(cache)) as tmp:
+    root=model_work_root(cache)/"quality";root.mkdir(parents=True,exist_ok=True)
+    log=root/(bundle.stem+"-"+str(time.time_ns())+".log")
+    with tempfile.TemporaryDirectory(prefix="quality-",dir=root) as tmp:
         weights=Path(tmp)/"weights";weights.mkdir()
-        with zipfile.ZipFile(bundle,"r") as archive:
-            for info in archive.infolist():
-                m=re.fullmatch(r"package/weights/([0-9]{1,4})\\.rwm",info.filename)
-                if not m:continue
-                with archive.open(info) as src,(weights/(m[1]+".rwm")).open("wb") as dst:
-                    shutil.copyfileobj(src,dst,8*MIB)
-        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],Path(tmp)/"quality.log",env=env)
+        count=extract_quality_matrices(bundle,package,weights)
+        print(f"Quality input: {count} packed matrices | Log: {log}",flush=True)
+        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],log,env=env)
         rows=fields(report,"rct_whole_validated=yes")
         require(len(rows)==1,"missing native quality report")
         q=rows[0];agreement=float(q["top1_agreement"]);kl=float(q["mean_kl"]);nll=float(q["teacher_nll_delta"])
@@ -1920,6 +1946,9 @@ def self_test():
             direct=resolve_model_plan(cache,"fixture",native_offsets=True)
             direct_data=json.loads(direct.read_text(encoding="utf-8"))
             index=json.loads(Path(direct_data["bundle_index"]).read_text(encoding="utf-8"))
+            quality_weights=root/"quality-fixture";quality_weights.mkdir()
+            assert extract_quality_matrices(bundle,Path(direct_data["package"]),quality_weights)==1
+            assert (quality_weights/"0.rwm").read_bytes()==b"compiled"+b"\0"*32
             assert len(index["matrices"])==1
             with bundle.open("rb") as raw:
                 raw.seek(index["matrices"][0]["offset"])
