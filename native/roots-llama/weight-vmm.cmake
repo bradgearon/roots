@@ -80,6 +80,34 @@ if(rax_node_found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA node ordering anchor changed")
 endif()
 string(REPLACE "${rax_node_old}" "${rax_node_new}" source "${source}")
+set(rax_loop_old [=[            for (int i = 0; i < cgraph->n_nodes; i++) {
+                ggml_tensor * node = cgraph->nodes[i];
+#ifdef USE_CUDA_GRAPH]=])
+set(rax_loop_new [=[            int roots_pair_last = -1;
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                ggml_tensor * node = cgraph->nodes[i];
+#ifdef USE_CUDA_GRAPH]=])
+string(FIND "${source}" "${rax_loop_old}" rax_loop_found)
+if(rax_loop_found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA graph node loop changed")
+endif()
+string(REPLACE "${rax_loop_old}" "${rax_loop_new}" source "${source}")
+set(rax_fuse_old [=[                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);]=])
+set(rax_fuse_new [=[                if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_pair &&
+                    cuda_ctx->device == 0 && cuda_ctx->curr_stream_no == 0 && !is_concurrent_event_active &&
+                    i + 2 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT &&
+                    cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i+2]->op == GGML_OP_GLU &&
+                    ggml_cuda_can_fuse(cgraph, i, {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU}, {}) &&
+                    roots_rax_current->claim_pair(roots_rax_current->user, ggml_backend_cuda_buffer_type(cuda_ctx->device),
+                        node, cgraph->nodes[i+1], cgraph->nodes[i+2], cuda_ctx->stream())) {
+                    roots_pair_last = i + 1;
+                }
+                int nodes_to_skip = i <= roots_pair_last ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);]=])
+string(FIND "${source}" "${rax_fuse_old}" rax_fuse_found)
+if(rax_fuse_found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA fusion dispatch changed")
+endif()
+string(REPLACE "${rax_fuse_old}" "${rax_fuse_new}" source "${source}")
 # Existing graph instances may contain the generic kernels. At a safe
 # graph boundary, reset warmup for every graph in this backend context.
 # The subsequent normal warmup recaptures qualified executable dispatch.

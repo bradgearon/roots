@@ -39,8 +39,8 @@ template<class Owner> class BasicRaxLive {
     bool auditing_=true;
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
     std::uint64_t jit_revision_=0;
-    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node};
-    bool backend_reuse_=false;
+    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node,backend_claim_pair};
+    bool backend_reuse_=false,backend_pairs_=false;
     struct PreparedInput {
         const ggml_tensor* tensor=nullptr;
         const void* data=nullptr;
@@ -49,7 +49,7 @@ template<class Owner> class BasicRaxLive {
     };
     PreparedInput previous_prepared_{},current_prepared_{};
     const ggml_tensor* prepared_node_=nullptr;
-    std::uint64_t backend_prepared_reuses_=0;
+    std::uint64_t backend_prepared_reuses_=0,backend_pair_claims_=0;
     bool backend_shadow_=false;
     std::uint64_t backend_shadow_samples_=0,backend_shadow_exact_=0;
     roots_rax_backend_hook* previous_backend_=nullptr;
@@ -123,6 +123,36 @@ template<class Owner> class BasicRaxLive {
         s.previous_prepared_=ordered&&adjacent?s.current_prepared_:PreparedInput{};
         s.current_prepared_={};
         s.prepared_node_=ordered?t:nullptr;
+    }
+    static bool backend_claim_pair(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* a,ggml_tensor* b,ggml_tensor* glu,cudaStream_t stream)noexcept{
+        auto& s=*static_cast<BasicRaxLive*>(u);
+        if(!s.backend_pairs_||!s.backend_active_||s.auditing_||s.backend_shadow_||
+           roots::rax2::cognition::active||!stream||(s.backend_stream_&&s.backend_stream_!=stream))return false;
+        try{
+            if(!a||!b||!glu||a->src[1]!=b->src[1]||
+               !(b->flags&GGML_TENSOR_FLAG_COMPUTE)||!(glu->flags&GGML_TENSOR_FLAG_COMPUTE)||
+               !((glu->src[0]==a&&glu->src[1]==b)||(glu->src[0]==b&&glu->src[1]==a)))return false;
+            Plan p{},q{};
+            if(!geometry_owned(buft,a,p,true)||!geometry_owned(buft,b,q,true)||
+               p.type!=GGML_TYPE_Q8_0||q.type!=p.type||q.route!=p.route||p.route!=Route::q8_1_ordered||
+               q.cols!=p.cols||q.rows!=p.rows)return false;
+            const auto eligible=[&](ggml_tensor* t,const Plan& plan){
+                auto it=s.records_.find(t->src[0]->data);
+                return it!=s.records_.end()&&it->second.plan==plan&&it->second.exact==3&&
+                    s.qualified(it->second)&&it->second.name==t->src[0]->name&&
+                    s.profile_accepts(it->second)&&filter_accepts(s.backend_filter_,it->second)&&
+                    s.owner_.match(t)==SIZE_MAX;
+            };
+            if(!eligible(a,p)||!eligible(b,q))return false;
+            const auto* x=a->src[1];
+            for(auto* out:{a,b}){
+                if(overlaps(out->data,ggml_nbytes(out),x->data,ggml_nbytes(x))||
+                   overlaps(out->data,ggml_nbytes(out),a->src[0]->data,p.weight_bytes)||
+                   overlaps(out->data,ggml_nbytes(out),b->src[0]->data,q.weight_bytes))return false;
+            }
+            if(overlaps(a->data,ggml_nbytes(a),b->data,ggml_nbytes(b)))return false;
+            ++s.backend_pair_claims_;return true;
+        }catch(...){return false;}
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -435,7 +465,9 @@ public:
     void activate_backend(){
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
         const char* reuse=std::getenv("ROOTS_RAX_FIXED_PREPARED_REUSE");
-        backend_reuse_=reuse&&std::string_view(reuse)=="1";
+        const char* pairs=std::getenv("ROOTS_RAX_FIXED_NATIVE_PAIRS");
+        backend_pairs_=pairs&&std::string_view(pairs)=="1";
+        backend_reuse_=backend_pairs_||(reuse&&std::string_view(reuse)=="1");
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
     }
@@ -489,6 +521,7 @@ public:
     // Caller has retired and destroyed the previous context/graphs.
     void reset_backend_stream(){backend_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
     std::uint64_t backend_prepared_reuses()const{return backend_prepared_reuses_;}
+    std::uint64_t backend_pair_claims()const{return backend_pair_claims_;}
     std::size_t backend_used_matrices()const{
         std::size_t count=0;
         for(const auto& kv:records_)count+=kv.second.backend_submitted!=0;
