@@ -139,7 +139,6 @@ def main():
     rax=a.backend in ("rax","rct")
     key=os.environ.get("ROOTS_RESIDENT_API_KEY","") if rax else ""
     if rax:
-        if not key:p.error("ROOTS_RESIDENT_API_KEY is required for RAX")
         if a.temperature!=0:p.error("RAX requires temperature 0")
         if a.backend=="rct":
             if not a.plan or a.gguf or a.tokenizer:p.error("RCT requires --plan and owns the packaged tokenizer; no raw --gguf")
@@ -158,7 +157,12 @@ def main():
         def setup(self):
             super().setup();self.connection.settimeout(15)
         def authorized(self):
-            if not rax:return True
+            host=self.headers.get("Host","")
+            origin=self.headers.get("Origin")
+            if host not in (f"localhost:{a.port}",f"127.0.0.1:{a.port}") or (origin is not None and origin!="http://"+host):
+                self.reply(403,{"error":"local clients only"})
+                return False
+            if not rax or not key:return True
             actual=self.headers.get("Authorization","").encode("utf-8")
             if hmac.compare_digest(actual,("Bearer "+key).encode("utf-8")):return True
             self.reply(401,{"error":"authentication required"})

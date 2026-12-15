@@ -1,0 +1,5 @@
+#!/bin/sh
+# Same local model command contract on POSIX; native backend must be installed.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "${ROOTS_PYTHON:-python3}" "$root/scripts/roots-model.py" "$@"

@@ -25,8 +25,6 @@ internal static class RaxModelApi
         string? model = Environment.GetEnvironmentVariable("ROOTS_RAX_MODEL");
         if (string.IsNullOrWhiteSpace(model)) return null;
         string key = Environment.GetEnvironmentVariable("ROOTS_RESIDENT_API_KEY") ?? "";
-        if (string.IsNullOrWhiteSpace(key))
-            throw new InvalidOperationException("Set ROOTS_RESIDENT_API_KEY before enabling the RAX model API.");
         model = Path.GetFullPath(model, root);
         string exe = Path.GetFullPath(Setting("ROOTS_RAX_HOST_EXE", "build/rax-live/Release/roots-rax-host.exe"), root);
         string adapter = Path.Combine(root, "native", "memory-fabric", "serve-gemma-native.py");
@@ -51,7 +49,7 @@ internal static class RaxModelApi
             await process.WaitUntilReadyAsync(async ct =>
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, endpoint + "/health");
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                if (!string.IsNullOrWhiteSpace(key)) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
                 try
                 {
                     using var response = await readiness.SendAsync(request, ct);

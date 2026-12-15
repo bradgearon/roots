@@ -14,7 +14,9 @@ public sealed record ModelPlanRequest(string Model, string Cache, string Format 
     int Context = 1024, int Tokens = 32, int Matrices = 20, int Workers = 2,
     string? Planner = null, string Python = "python",
     string Prompt = "Write a short C++ hello world.", int? GpuLayers = null, string Coverage = "ffn", bool BenchmarkQ6Rax = false,
-    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto", string StoragePolicy = "auto");
+    string Encoder = "cpu", string? TileVerify = null, int CpuShare = 10, string Qualification = "quick", string RaxPolicy = "auto", string StoragePolicy = "auto",
+    string? Name = null, bool ResidentCompile = false, int ResidentMib = 9216, int MinColdTps = 25,
+    double AdaptiveError = .16, int? EncodeThreads = null, int? RefinePasses = null);
 
 public sealed record PreparedModelPlan(string Python, string Planner, string Profile,
     string Format, bool Reused)
@@ -58,15 +60,13 @@ public sealed record PreparedModelPlan(string Python, string Planner, string Pro
             rax is not ("all" or "off" or "q6" or "plan") ||
             selection is not ("gpu@auto+workers" or "gpu@auto+elastic+workers"))
             throw new ArgumentException("Invalid retained RCT service policy.");
-        var script=Path.Combine(Path.GetDirectoryName(Planner)!,"Start-RaxModelApi.ps1");
-        if(!File.Exists(script))throw new FileNotFoundException("Roots RAX API launcher",script);
-        var start=new ProcessStartInfo("powershell.exe"){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(Planner)!};
-        foreach(var arg in new[]{"-NoProfile","-File",script,"-Plan",Profile,"-HostExe",Path.GetFullPath(host),
-            "-Selection",selection,"-Rax",rax,"-Port",port.ToString(CultureInfo.InvariantCulture),
-            "-ContextSize",context.ToString(CultureInfo.InvariantCulture),"-Threads",threads.ToString(CultureInfo.InvariantCulture),
-            "-ThreadsBatch",threadsBatch.ToString(CultureInfo.InvariantCulture),"-Python",Python})
+        var start=new ProcessStartInfo(Python){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(Planner)!};
+        foreach(var arg in new[]{Planner,"serve","--plan",Profile,"--host",Path.GetFullPath(host),
+            "--selection",selection=="gpu@auto+workers"?"gpu@auto+elastic+workers":selection,"--rax",rax,"--port",port.ToString(CultureInfo.InvariantCulture),
+            "--context",context.ToString(CultureInfo.InvariantCulture),"--threads",threads.ToString(CultureInfo.InvariantCulture),
+            "--threads-batch",threadsBatch.ToString(CultureInfo.InvariantCulture),"--auth","auto"})
             start.ArgumentList.Add(arg);
-        if(map is not null){start.ArgumentList.Add("-Map");start.ArgumentList.Add(Path.GetFullPath(map));}
+        if(map is not null){start.ArgumentList.Add("--map");start.ArgumentList.Add(Path.GetFullPath(map));}
         return start;
     }
 }
@@ -78,8 +78,35 @@ public sealed record RaxResidentModelRequest(string Model, string? Host = null,
     int Context = 512, int Threads = 20, int ThreadsBatch = 24,
     string? Planner = null, string Python = "python");
 
+public sealed record LocalModelServiceRequest(string Model, string? Cache = null, string? Host = null,
+    int Port = 18083, int? Context = null, int? Threads = null, int? ThreadsBatch = null,
+    bool Raw = false, bool RequireApiKey = false, string? Planner = null, string Python = "python");
+
 public static partial class ModelOptimizationApi
 {
+    // The same name resolver and service selection used by roots serve.
+    // No PowerShell dependency; native backend availability is platform-specific.
+    public static ProcessStartInfo CreateModelServiceStartInfo(LocalModelServiceRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Model) || request.Port is < 1024 or > 65535 ||
+            request.Threads is < 1 or > 128 || request.ThreadsBatch is < 1 or > 128)
+            throw new ArgumentException("Invalid local model service request.");
+        string planner = FindPlanner(request.Planner);
+        var start = new ProcessStartInfo(request.Python) { UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(planner)! };
+        void Add(string flag, string value) { start.ArgumentList.Add(flag); start.ArgumentList.Add(value); }
+        string N(int value) => value.ToString(CultureInfo.InvariantCulture);
+        start.ArgumentList.Add(planner); start.ArgumentList.Add("serve"); start.ArgumentList.Add(request.Model);
+        Add("--port", N(request.Port)); Add("--auth", request.RequireApiKey ? "key" : "none");
+        if (request.Raw) start.ArgumentList.Add("--raw");
+        if (request.Cache is not null) Add("--cache", Path.GetFullPath(request.Cache));
+        if (request.Host is not null) Add("--host", Path.GetFullPath(request.Host));
+        if (request.Context.HasValue) Add("--context", N(request.Context.Value));
+        if (request.Threads.HasValue) Add("--threads", N(request.Threads.Value));
+        if (request.ThreadsBatch.HasValue) Add("--threads-batch", N(request.ThreadsBatch.Value));
+        return start;
+    }
+
     public static ProcessStartInfo CreateRaxResidentStartInfo(RaxResidentModelRequest request,
         string? prompt = null, int tokens = 128, bool interactive = false,
         int? benchmark = null, string promptMode = "chat")
@@ -133,6 +160,14 @@ public static partial class ModelOptimizationApi
 
     /// <summary>Prepare a model from GGUF, optionally build a qualified RCT
     /// package, and persist the selected physical GPU and execution route.</summary>
+    public static Task<PreparedModelPlan> CompileAsync(string model, string cache, string name,
+        int residentMib = 9216, int minColdTps = 25, int workers = 2, int? encodeThreads = null,
+        CancellationToken cancellationToken = default) =>
+        PrepareAsync(new ModelPlanRequest(model, cache, Format: "rct", Goal: "decode", Context: 2048,
+            Tokens: 128, Matrices: 2048, Workers: workers, Coverage: "projections", Encoder: "cuda",
+            Qualification: "full", Name: name, ResidentCompile: true, ResidentMib: residentMib,
+            MinColdTps: minColdTps, EncodeThreads: encodeThreads), cancellationToken);
+
     public static async Task<PreparedModelPlan> PrepareAsync(ModelPlanRequest request,
         CancellationToken cancellationToken = default)
     {
@@ -140,10 +175,12 @@ public static partial class ModelOptimizationApi
         string planner = FindPlanner(request.Planner);
         string source = Path.GetFullPath(request.Model), cache = Path.GetFullPath(request.Cache);
         if (!File.Exists(source)) throw new FileNotFoundException("GGUF model", source);
+        if (request.ResidentCompile && (request.Format!="rct" || request.GpuLayers.HasValue || request.Qualification!="full"))
+            throw new ArgumentException("Resident compilation requires RCT, automatic placement and full qualification.", nameof(request));
         if (request.Format is not ("auto" or "gguf" or "rct") ||
             request.Goal is not ("startup" or "decode" or "total") ||
             request.Context is < 512 or > 8192 || request.Tokens is < 16 or > 1024 ||
-            request.Matrices is < 1 or > 217 || request.Workers is < 1 or > 6 ||
+            request.Matrices is < 1 or > 2048 || request.Workers is < 1 or > 6 ||
             request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
             request.Coverage is not ("ffn" or "projections") ||
             request.Encoder is not ("cpu" or "cuda") ||
@@ -162,7 +199,14 @@ public static partial class ModelOptimizationApi
         };
         void Add(string key, string value) { start.ArgumentList.Add(key);start.ArgumentList.Add(value); }
         string N(int n) => n.ToString(CultureInfo.InvariantCulture);
-        start.ArgumentList.Add(planner);start.ArgumentList.Add("prepare");
+        start.ArgumentList.Add(planner);start.ArgumentList.Add(request.ResidentCompile ? "compile" : "prepare");
+        if(request.Name is not null)Add("--name",request.Name);
+        if(request.ResidentCompile){
+            Add("--resident-mib",N(request.ResidentMib));Add("--min-cold-tps",N(request.MinColdTps));
+            Add("--adaptive-error",request.AdaptiveError.ToString(CultureInfo.InvariantCulture));
+        }
+        if(request.EncodeThreads.HasValue)Add("--encode-threads",N(request.EncodeThreads.Value));
+        if(request.RefinePasses.HasValue)Add("--refine-passes",N(request.RefinePasses.Value));
         Add("--model",source);Add("--cache",cache);Add("--format",request.Format);Add("--goal",request.Goal);
         Add("--context",N(request.Context));Add("--tokens",N(request.Tokens));
         Add("--matrices",N(request.Matrices));Add("--workers",N(request.Workers));Add("--prompt",request.Prompt);
