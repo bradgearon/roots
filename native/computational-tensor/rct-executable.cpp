@@ -161,7 +161,7 @@ struct StartupOptions {
         require(!workers||parallel,"RootsMap workers require parallel reads");
         require(direct==0||(direct==1&&route=="rootsmap"),"direct upload requires RootsMap");
         require(overlap_slots==0||(overlap_slots>=1&&overlap_slots<=4&&direct==1&&pipeline),"overlapped slots require direct RootsMap pipeline");
-        require(overlap_native==0||(overlap_native==1&&(route=="rootsmap"||route=="prefetch")),"native preparation overlap requires prefetch");
+        require(overlap_native==0||overlap_native==1,"native preparation overlap policy");
         require(!progressive_first_wave||overlap_slots==4,"progressive first wave requires mode 4");
         require(!compact_zero_blocks||(route=="rootsmap"&&overlap_slots==4),"compact zero blocks require direct RootsMap mode 4");
         require(!packed_map||compact_zero_blocks,"packed map requires compact zero blocks");
@@ -221,7 +221,7 @@ static StartupOptions resolve_startup(const fs::path& dir,StartupOptions o,bool 
     }
     require(o.route!="rootsmap"||!o.map.empty(),"RootsMap route requires --map or a prepared profile");
     if(o.direct<0)o.direct=0;
-    if(o.overlap_native<0)o.overlap_native=0;
+    if(o.overlap_native<0)o.overlap_native=o.route=="mapped"?1:0;
     if(o.overlap_slots<0)o.overlap_slots=0;
     if(!o.verify_workers)o.verify_workers=4;
     if(o.audit_workers<0)o.audit_workers=0;
@@ -1722,7 +1722,7 @@ static Options options(int argc,char** argv){
         if(!o.ctx_explicit)o.ctx=1024;
         o.temperature=0;
     }
-    require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic","RCT selection supports gpu@auto+elastic+workers");
+    require(o.selection=="gpu@auto+elastic+workers"||o.selection=="gpu@auto+workers+elastic"||o.selection=="gpu@auto+workers","RCT selection supports gpu@auto+elastic+workers");
     if(o.serve||o.native_wire){
         require(!(o.serve&&o.native_wire)&&o.prompt.empty()&&!o.interactive&&!o.smoke&&!o.speed_test&&!o.load_test&&!o.cuda_streaming,"server mode conflicts with console/test/streaming modes");
         o.speed=true;
@@ -1868,7 +1868,7 @@ struct Generator{
             Clock::time_point begin,end;
         };
         std::future<PreparedNative> native_work;
-        if(p.prepared_archives.valid()&&p.startup.overlap_native){
+        if(p.prepared_archives.valid()&&p.startup.overlap_native&&(!workers||p.startup.route!="mapped")){
             native_work=std::async(std::launch::async,[this]{
                 auto prepared=p.prepared_archives.get();auto t=Clock::now();
                 auto native=std::make_unique<Whole>(p.list,p.weights,&prepared);

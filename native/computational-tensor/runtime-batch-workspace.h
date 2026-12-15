@@ -4,10 +4,13 @@
 #include <memory>
 namespace roots::rct::assembly {
 struct BatchWorkspace;
+struct PackedBuildUpload;
 // Bound to one Whole construction on its host thread. Each fused-direct
 // matrix takes a strong reference. No construction context on decode threads.
 class BatchBuildScope {
     std::shared_ptr<BatchWorkspace> previous_,current_;
+    std::shared_ptr<PackedBuildUpload> previous_upload_;
+    bool previous_upload_enabled_=false;
 public:
     explicit BatchBuildScope(std::shared_ptr<BatchWorkspace>& owner);
     ~BatchBuildScope();

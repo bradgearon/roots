@@ -4,6 +4,7 @@
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
 #include "dense-placement.h"
+#include "cognition-trace.h"
 #include <optional>
 #include <sstream>
 #include <iomanip>
@@ -58,6 +59,7 @@ class ResidentModel {
     DenseProjectionOwner dense_owner_;
     std::unique_ptr<DenseRax> dense_rax_;
     bool dense_audit_=false;
+    std::string cognition_model_;
     unsigned dense_gpu_layers_=0;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
     Context context_{nullptr,llama_free};
@@ -259,7 +261,7 @@ public:
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
-        if(catalog_.dense){initialize_dense(path,mp,capacity);return;}
+        if(catalog_.dense){cognition_model_=std::filesystem::u8path(path).filename().string();initialize_dense(path,mp,capacity);return;}
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -417,6 +419,7 @@ private:
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
         auto feed=[&](Token token){
+            if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
             if(observe)observe(position,token,result);
             ++position;
@@ -607,6 +610,13 @@ private:
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n){
         need(catalog_.dense&&qualified_,"dense model not ready");
+        if(roots::rax2::cognition::Trace::path()){
+            roots::rax2::cognition::Trace trace(input.size());
+            const auto before=dense_rax_?dense_rax_->launches():0;
+            auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n);}();
+            trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_));
+            ++completed_;return result;
+        }
         auto result=generate(catalog_,nullptr,input,n);++completed_;return result;
     }
     bool dense_pressure()const{

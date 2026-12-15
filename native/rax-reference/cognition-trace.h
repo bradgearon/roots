@@ -1,0 +1,128 @@
+#pragma once
+// Opt-in observational RAX trace, not an execution or admission format.
+// No raw prompts, device pointers, or weights. Activation samples are opt-in.
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <locale>
+#include <string>
+#include <string_view>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+namespace roots::rax2::cognition {
+inline constexpr unsigned sample_count=16;
+using Sample=std::array<float,sample_count>;
+struct Event {
+    std::size_t position{};
+    std::uint64_t submit_us{};
+    unsigned type{},rows{},cols{},route{},input_slot{},output_slot{};
+    bool memo{},sampled{};
+    std::string binding,input,output,executable;
+    Sample x{},y{};
+};
+inline void json_string(std::ostream& out,std::string_view s){
+    static constexpr char digits[]="0123456789abcdef";
+    out<<'"';
+    for(unsigned char c:s){
+        if(c=='"'||c=='\\')out<<'\\'<<char(c);
+        else if(c<32||c>=127)out<<"\\u00"<<digits[c>>4]<<digits[c&15];
+        else out<<char(c);
+    }
+    out<<'"';
+}
+struct Trace {
+    using Clock=std::chrono::steady_clock;
+    std::vector<Event> events;
+    // Only per-step ordinal identities are written, never memory addresses.
+    std::unordered_map<const void*,unsigned> tensors;
+    std::size_t position{},prompt_tokens{},steps{},dropped{},sample_failures{};
+    bool values{};
+    Clock::time_point started=Clock::now();
+    static const char* path() noexcept {
+        const auto* p=std::getenv("ROOTS_RAX_COGNITION_TRACE");
+        return p&&*p?p:nullptr;
+    }
+    explicit Trace(std::size_t n):prompt_tokens(n){
+        const auto* p=std::getenv("ROOTS_RAX_COGNITION_VALUES");
+        values=p&&std::string_view(p)=="1";
+    }
+    void step(std::size_t pos) noexcept {position=pos;++steps;tensors.clear();}
+    unsigned tensor(const void* identity) noexcept {
+        if(!identity)return 0;
+        try{
+            const auto next=unsigned(tensors.size()+1);
+            return tensors.try_emplace(identity,next).first->second;
+        }catch(...){return 0;}
+    }
+    bool want_samples()const noexcept {
+        // Compare the same semantic boundary across variable length prompts.
+        // First two generated-input steps are also available for discovery.
+        return values&&prompt_tokens&&position>=prompt_tokens-1&&position-(prompt_tokens-1)<=2;
+    }
+    void add(unsigned type,unsigned rows,unsigned cols,unsigned route,
+             const char* binding,const char* input,const char* output,
+             const char* executable,bool memo,bool sampled,const Sample& x,const Sample& y,
+             unsigned input_slot=0,unsigned output_slot=0) noexcept {
+        if(want_samples()&&!sampled)++sample_failures;
+        if(events.size()>=65536){++dropped;return;}
+        try{
+            auto us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-started).count();
+            events.push_back({position,std::uint64_t(us),type,rows,cols,route,input_slot,output_slot,memo,sampled,
+                binding?binding:"",input?input:"",output?output:"",executable?executable:"",x,y});
+        }catch(...){++dropped;}
+    }
+    void write(std::string_view model,std::uint64_t submissions,bool admitted)const noexcept {
+        try{
+            const auto* raw=path();if(!raw)return;
+            const std::string_view filename(raw);
+            const auto p=std::filesystem::path(std::u8string(filename.begin(),filename.end()));
+            if(p.has_parent_path())std::filesystem::create_directories(p.parent_path());
+            std::ofstream out(p,std::ios::binary|std::ios::app);
+            if(!out)throw std::runtime_error("trace open");
+            out.imbue(std::locale::classic());out<<std::setprecision(9);
+            auto str=[&](std::string_view s){json_string(out,s);};
+            auto sample=[&](const Sample& a){
+                out<<'[';
+                for(unsigned i=0;i<a.size();++i){if(i)out<<',';out<<a[i];}
+                out<<']';
+            };
+            out<<"{\"schema\":\"roots.rax.cognition.v1\",\"model\":";
+            str(model);
+            out<<",\"request_epoch_ns\":"<<std::chrono::duration_cast<std::chrono::nanoseconds>(started.time_since_epoch()).count()
+               <<",\"prompt_tokens\":"<<prompt_tokens<<",\"steps\":"<<steps
+               <<",\"submissions\":"<<submissions<<",\"admitted\":"<<(admitted?"true":"false")
+               <<",\"dropped\":"<<dropped<<",\"sample_failures\":"<<sample_failures
+               <<",\"values_enabled\":"<<(values?"true":"false")<<",\"events\":[";
+            for(std::size_t i=0;i<events.size();++i){
+                const auto& e=events[i];if(i)out<<',';
+                out<<"{\"order\":"<<i<<",\"position\":"<<e.position<<",\"submit_us\":"<<e.submit_us
+                   <<",\"type\":"<<e.type<<",\"rows\":"<<e.rows<<",\"cols\":"<<e.cols<<",\"route\":"<<e.route
+                   <<",\"input_slot\":"<<e.input_slot<<",\"output_slot\":"<<e.output_slot
+                   <<",\"memo_enabled\":"<<(e.memo?"true":"false")<<",\"binding\":";
+                str(e.binding);out<<",\"input\":";str(e.input);out<<",\"output\":";str(e.output);
+                out<<",\"executable\":";str(e.executable);
+                if(e.sampled){out<<",\"x\":";sample(e.x);out<<",\"y\":";sample(e.y);}
+                out<<'}';
+            }
+            out<<"]}\n";out.flush();
+            if(!out)throw std::runtime_error("trace write");
+        }catch(...){std::fprintf(stderr,"rax_cognition_trace_error=yes\n");}
+    }
+};
+inline thread_local Trace* active=nullptr;
+struct Scope {
+    Trace* previous;
+    explicit Scope(Trace& trace)noexcept:previous(active){active=&trace;}
+    ~Scope(){active=previous;}
+    Scope(const Scope&)=delete;
+    Scope& operator=(const Scope&)=delete;
+};
+}

@@ -4,6 +4,7 @@
 // Dense RCT adapter: reuse the existing graph pager, owner residency
 // policy and immutable DMA publication. No raw-model substitution.
 #include "../roots-llama/live-paged-weights.h"
+#include "../roots-llama/model-topology.h"
 #include "../rax-reference/residency-policy.h"
 
 namespace runnable {
@@ -97,12 +98,11 @@ inline std::vector<std::string> dense_page_catalog(const fs::path& base,const ro
     const auto path=base.string();
     std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(gguf_init_from_file(path.c_str(),gguf_init_params{true,nullptr}),gguf_free);
     require(bool(meta),"RCT worker metadata");
-    const auto arch_id=gguf_find_key(meta.get(),"general.architecture");
-    require(arch_id>=0&&gguf_get_kv_type(meta.get(),arch_id)==GGUF_TYPE_STRING,"RCT worker architecture");
-    const std::string arch=gguf_get_val_str(meta.get(),arch_id);
-    require(arch=="llama"||arch=="mistral3"||arch=="qwen2"||arch=="gemma4","RCT worker dense architecture not qualified");
-    const auto experts=gguf_find_key(meta.get(),(arch+".expert_count").c_str());
-    require(experts<0||(gguf_get_kv_type(meta.get(),experts)==GGUF_TYPE_UINT32&&gguf_get_val_u32(meta.get(),experts)==0),"RCT worker requires dense model");
+    const auto structure=roots::model::describe(meta.get());
+    require(structure.topology==roots::model::Topology::dense_candidate,"RCT worker requires supported dense topology");
+    // Backend-specific restrictions remain until generic graph paging is qualified.
+    const auto& arch=structure.architecture;
+    require(arch=="llama"||arch=="mistral3"||arch=="qwen2"||arch=="gemma4","RCT worker backend not qualified");
     const std::regex projection(R"(^blk\.[0-9]+\.(ffn_(gate|up|down)|attn_(q|k|v|qkv|output))\.weight$)");
     std::vector<std::string> names;
     for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){

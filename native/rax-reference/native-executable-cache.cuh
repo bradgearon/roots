@@ -257,6 +257,7 @@ inline CUresult launch(Live& e,const RoutedPlan& p,const std::uint8_t* w,const E
     return cuLaunchKernel(fused?e.fused_function:e.function,fused?(p.matrix.rows+3)/4:p.matrix.rows,p.slots,1,128,1,1,0,
         reinterpret_cast<CUstream>(stream),args,nullptr);
 }
+inline thread_local const char* last_executable=nullptr;
 inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const ExpertRegion* table,
     const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
     const std::uint8_t* scratch,const std::uint32_t* memo,cudaStream_t stream,bool fused=false)noexcept{
@@ -265,6 +266,7 @@ inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
         if(fused){e.fused=false;e.fused_rejected=true;}else e.rejected=true;
         return false;
     }
+    last_executable=e.entry?e.entry->name.c_str():nullptr;
     if(++e.launches==1||e.launches%1024==0)
         std::fprintf(stderr,"rax_native_dispatch=yes rows=%u cols=%u launches=%llu fused=%s preparation_launches=%u route=%s type=%u\n",
             e.shape.rows,e.shape.cols,static_cast<unsigned long long>(e.launches),fused?"yes":"no",fused?0u:1u,e.shape.dense?"dense":"routed",e.shape.type);

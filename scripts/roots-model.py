@@ -476,6 +476,34 @@ def normal_runtime_policy(env,full_audit=False):
         env.setdefault("ROOTS_RCT_RUNTIME_AUDIT","0")
     return env
 
+def extract_quality_matrices(bundle,package,weights):
+    # The native quality probe still takes a directory of RWM files.
+    # Derive the exact inventory from selection.txt, not a ZIP name scan.
+    data=bundle_metadata(bundle);entries=data["bundle_entries"]
+    selection=(package/"selection.txt").read_text(encoding="ascii").splitlines()
+    require(selection and selection[0]==f"RWC1 {len(selection)-1}" and 1<=len(selection)-1<=2048,"quality selection inventory")
+    expected={}
+    for row in selection[1:]:
+        fields_=row.split()
+        require(len(fields_)==8 and fields_[0].isdigit(),"quality matrix selection record")
+        i=int(fields_[0])
+        require(0<=i<2048 and i not in expected,"quality matrix ID")
+        name=f"weights/{i}.rwm"
+        require(name in entries,"RCT bundle missing selected matrix: "+name)
+        expected[i]=entries[name]
+    require({f"weights/{i}.rwm" for i in expected}=={n for n in entries if n.startswith("weights/")},"quality matrix inventory mismatch")
+    with zipfile.ZipFile(bundle,"r") as archive:
+        names=[i.filename for i in archive.infolist()]
+        for i,size in expected.items():
+            name=f"package/weights/{i}.rwm"
+            require(names.count(name)==1,"RCT bundle missing or duplicate matrix: "+name)
+            info=archive.getinfo(name)
+            require(info.compress_type==zipfile.ZIP_STORED and info.file_size==size and 0<size<=256*MIB,"quality matrix extent: "+name)
+            dst=weights/f"{i}.rwm"
+            with archive.open(info) as src,dst.open("xb") as out:shutil.copyfileobj(src,out,8*MIB)
+            require(dst.stat().st_size==size,"incomplete quality matrix extraction: "+name)
+    return len(expected)
+
 def check_model(a):
     # Explicit diagnostic only: compare the original weights and actual
     # compressed execution, never reencode or rewrite the published model.
@@ -493,15 +521,13 @@ def check_model(a):
         ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(c.get("rct_layers") or 256),
         ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
     print("Checking original versus RCT model; no model recompilation.",flush=True)
-    with tempfile.TemporaryDirectory(prefix="quality-",dir=model_work_root(cache)) as tmp:
+    root=model_work_root(cache)/"quality";root.mkdir(parents=True,exist_ok=True)
+    log=root/(bundle.stem+"-"+str(time.time_ns())+".log")
+    with tempfile.TemporaryDirectory(prefix="quality-",dir=root) as tmp:
         weights=Path(tmp)/"weights";weights.mkdir()
-        with zipfile.ZipFile(bundle,"r") as archive:
-            for info in archive.infolist():
-                m=re.fullmatch(r"package/weights/([0-9]{1,4})\\.rwm",info.filename)
-                if not m:continue
-                with archive.open(info) as src,(weights/(m[1]+".rwm")).open("wb") as dst:
-                    shutil.copyfileobj(src,dst,8*MIB)
-        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],Path(tmp)/"quality.log",env=env)
+        count=extract_quality_matrices(bundle,package,weights)
+        print(f"Quality input: {count} packed matrices | Log: {log}",flush=True)
+        report=run([probe,"test",package/"base.gguf",package/"selection.txt",weights],log,env=env)
         rows=fields(report,"rct_whole_validated=yes")
         require(len(rows)==1,"missing native quality report")
         q=rows[0];agreement=float(q["top1_agreement"]);kl=float(q["mean_kl"]);nll=float(q["teacher_nll_delta"])
@@ -537,7 +563,7 @@ def service(a):
         engine=native_executable("roots-rct",a.host)
         cmd=[str(engine),"--plan",str(plan),"--serve","--port",str(a.port),*common]
         if a.context is not None:cmd.extend(["--ctx",str(a.context)])
-        if a.selection:cmd.extend(["--selection",a.selection])
+        if a.selection:cmd.extend(["--selection",a.selection,"--workers-auto","1"])
         compact=(Path(p["package"])/"compact.zero-blocks").is_file()
         if not compact:
             source=Path(p["config"]["source"]["path"])
@@ -1662,7 +1688,8 @@ def rct_launch(a,serve=False):
                 if flag in p["args"]:
                     k=p["args"].index(flag);flags+=p["args"][k:k+2]
     if workers:
-        require("--map" in flags,"RCT workers require existing RootsMap; pass --map PATH")
+        # Runtime page residency does not depend on striped disk ingress.
+        # A mapped GGUF base is a valid backing source for the same pager.
         require("--cuda-streaming" not in flags,"RCT workers need the non-streaming array route")
         flags+=["--workers-auto","1"]
     if a.rax!="plan" or workers:
@@ -1695,7 +1722,7 @@ def rct_launch(a,serve=False):
     env=dict(os.environ,ROOTS_RCT_QUALIFICATION="full" if a.full_audit else chosen.get("qualification","full"))
     normal_runtime_policy(env,a.full_audit or bool(a.benchmark))
     if workers:
-        print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner remote_mesh=no",file=sys.stderr,flush=True)
+        print("roots_rct_worker_route=experimental archive_input=yes policy=shared_rax_owner storage="+("rootsmap" if "--map" in flags else "mapped")+" remote_mesh=no",file=sys.stderr,flush=True)
     return [str(v) for v in cmd],env
 
 def replay(a):
@@ -1785,7 +1812,7 @@ def self_test():
         package=folder/"archive";package.mkdir()
         plan=folder/"model.plan.json"
         plan.write_text(json.dumps(dict(config=dict(format="rct",engine=dict(path="roots-rct.exe"),
-            context=512,tokens=16,prompt=PROMPT),package=str(package),args=[],route="mapped",
+            context=512,tokens=16,prompt=PROMPT,source=dict(path=str(folder/"missing.gguf"))),package=str(package),args=[],route="mapped",
             candidates=[dict(label="mapped",qualification="quick")])),encoding="utf-8")
         req=argparse.Namespace(plan=plan,host=None,selection="gpu@auto+elastic+workers",
             map=mp,rax="all",verify_source=False,full_audit=False,gpu_layers=None,context=None,tokens=16,
@@ -1799,6 +1826,10 @@ def self_test():
             assert cmd[cmd.index("--rax-live")+1]=="4"
             assert "--gguf" not in cmd
         assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
+        req.map=None
+        with patch(__name__+".validate"):
+            mapped_cli,_=rct_launch(req)
+        assert "--map" not in mapped_cli and mapped_cli[mapped_cli.index("--workers-auto")+1]=="1"
     # Automatic storage discovery is advisory; explicit maps remain strict.
     with tempfile.TemporaryDirectory() as tmp:
         model=Path(tmp)/"fixture.gguf";model.touch()
@@ -1900,11 +1931,11 @@ def self_test():
         root=Path(tmp);cache=root/"models";package=root/"package";package.mkdir()
         (package/"weights").mkdir()
         (package/"base.gguf").write_bytes(b"base")
-        (package/"selection.txt").write_bytes(b"selected")
+        (package/"selection.txt").write_text("RWC1 1\n0 1 256 14 0 210 1 blk.0.ffn_up.weight\n",encoding="ascii")
         (package/"weights/0.rwm").write_bytes(b"compiled"+b"\0"*32)
         (package/"weights/1.rwm").write_bytes(b"unused")
         (package/"calibration.log").write_text("not published",encoding="utf-8")
-        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 40 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
+        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" "+str((package/"selection.txt").stat().st_size)+" "+sha(package/"selection.txt")+" 1\n0 40 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
         route=dict(label="mapped",args=["--startup-route","mapped"],package=str(package),qualification="full")
         plan=dict(config=dict(format="rct",source=dict(path="fixture.gguf",sha256=sha(package/"base.gguf"))),
             package=str(package),package_sha256=sha(package/"package.rct"),route="mapped",
@@ -1920,6 +1951,9 @@ def self_test():
             direct=resolve_model_plan(cache,"fixture",native_offsets=True)
             direct_data=json.loads(direct.read_text(encoding="utf-8"))
             index=json.loads(Path(direct_data["bundle_index"]).read_text(encoding="utf-8"))
+            quality_weights=root/"quality-fixture";quality_weights.mkdir()
+            assert extract_quality_matrices(bundle,Path(direct_data["package"]),quality_weights)==1
+            assert (quality_weights/"0.rwm").read_bytes()==b"compiled"+b"\0"*32
             assert len(index["matrices"])==1
             with bundle.open("rb") as raw:
                 raw.seek(index["matrices"][0]["offset"])
