@@ -36,6 +36,14 @@ def phase(args, mode):
     env["ROOTS_RAX_FIXED_VERIFY_TOKENS"] = str(max(4, args.tokens))
     env["ROOTS_RAX_OPERATION_MEMO_MIB"] = "0"
     env["ROOTS_RAX_PROMPT_MEMO_MIB"] = "0"
+    if args.disable_stock_fusion:
+        env["GGML_CUDA_DISABLE_FUSION"] = "1"
+    if args.disable_cuda_graphs:
+        env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+    if args.disable_native_fusion:
+        env["ROOTS_RAX_NATIVE_FUSION"] = "0"
+    if args.disable_native_cache:
+        env["ROOTS_RAX_NATIVE_CACHE"] = "0"
     start = time.monotonic()
     decoder = RaxDecoder(args, env=env)
     try:
@@ -74,6 +82,10 @@ def main():
     p.add_argument("--prompt", default="Explain the nature of love in detail.")
     p.add_argument("--prompt-mode", choices=("raw", "chat", "formatted"), default="chat")
     p.add_argument("--order", choices=("stock-first", "rax-first"), default="stock-first")
+    p.add_argument("--disable-stock-fusion", action="store_true", help="Diagnostic: disable upstream CUDA fusion in both phases")
+    p.add_argument("--disable-cuda-graphs", action="store_true", help="Diagnostic: disable upstream CUDA Graph replay in both phases")
+    p.add_argument("--disable-native-fusion", action="store_true", help="Diagnostic: use split native executables")
+    p.add_argument("--disable-native-cache", action="store_true", help="Diagnostic: use RAX reference kernels without JIT executable cache")
     a = p.parse_args()
     if not (1 <= a.repeat <= 100 and 0 <= a.warmup <= 20 and 1 <= a.tokens <= 1024
             and 128 <= a.context <= 131072 and a.tokens < a.context
@@ -91,9 +103,19 @@ def main():
     parity = stock_repeat and all((row["tokens"], row["stop"]) == expected for row in auto)
     a_tps, s_tps = summarize(auto)["median_tps"], summarize(stock)["median_tps"]
     admitted = auto_status.get("rax_admitted") == "yes"
+    differences = []
+    for i, row in enumerate(auto):
+        actual = row["tokens"]
+        first = next((j for j, (a, b) in enumerate(zip(expected[0], actual)) if a != b), min(len(expected[0]), len(actual)))
+        if (actual, row["stop"]) != expected:
+            differences.append(dict(sample=i, first_difference=first,
+                stock_token=expected[0][first] if first < len(expected[0]) else None,
+                auto_token=actual[first] if first < len(actual) else None))
     print("rax_fixed_comparison=" + json.dumps(dict(
         model=str(a.gguf), rax_admitted=admitted, profile=auto_status["rax_profile"],
-        stock_repeat_parity=stock_repeat, token_parity=parity,
+        stock_repeat_parity=stock_repeat, token_parity=parity, differences=differences,
+        diagnostics=dict(stock_fusion_disabled=a.disable_stock_fusion, cuda_graphs_disabled=a.disable_cuda_graphs,
+                         native_fusion_disabled=a.disable_native_fusion, native_cache_disabled=a.disable_native_cache),
         stock_median_tps=s_tps, auto_median_tps=a_tps,
         speedup=(a_tps / s_tps if admitted and parity and s_tps > 0 else None),
         stock_gpu_layers=stock_status["gpu_layers"], auto_gpu_layers=auto_status["gpu_layers"],
