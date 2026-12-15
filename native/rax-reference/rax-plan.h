@@ -33,7 +33,7 @@ inline bool prepare_plan(Plan& out,std::uint32_t type,std::uint32_t rows,std::ui
         case 12:block=256;stride=144;break;case 13:block=256;stride=176;break;
         case 14:block=256;stride=210;gw=16;break;default:return false;
     }
-    if(!rows||rows>65536||!cols||cols>65536||cols%block||!experts||experts>1024||
+    if(!rows||rows>(experts==1?262144u:65536u)||!cols||cols>65536||cols%block||!experts||experts>1024||
        (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual&&!plan_q8_policy(route)))return false;
     if(plan_shared_policy(route)&&type!=12&&type!=13)return false;
     if(plan_q8_policy(route)){

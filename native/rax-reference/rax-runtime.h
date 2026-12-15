@@ -15,22 +15,7 @@ bool native_cache_needs_direct() noexcept;
 // Diagnostic: return and clear the last admitted executable on this host thread.
 // Borrowed key remains valid while the executable cache entry lives.
 const char* native_cache_take_executable() noexcept;
-enum class Route : std::uint32_t { fp32=0, digit8=1, digit8_residual=2, q8_1_compat=3, q8_1_ordered=4, q8_1_shared=5, q8_1_paired=6 };
-struct Plan {
-    std::uint32_t type{}, rows{}, cols{}, experts{};
-    Route route{};
-    std::uint32_t group_width{}, group_count{}, packed_words{};
-    std::size_t expert_bytes{}, weight_bytes{}, workspace_bytes{};
-    std::size_t high_offset{}, low_offset{}, scale_offset{};
-    bool operator==(const Plan& p) const noexcept {
-        return type==p.type&&rows==p.rows&&cols==p.cols&&experts==p.experts&&
-            route==p.route&&group_width==p.group_width&&group_count==p.group_count&&
-            packed_words==p.packed_words&&expert_bytes==p.expert_bytes&&
-            weight_bytes==p.weight_bytes&&workspace_bytes==p.workspace_bytes&&
-            high_offset==p.high_offset&&low_offset==p.low_offset&&scale_offset==p.scale_offset;
-    }
-    bool operator!=(const Plan& p) const noexcept {return !(*this==p);}
-};
+// Route and Plan are defined only in rax-plan.h.
 // Activation layout is independent of model architecture, weight type
 // and row count. These are the only ordered routes with reusable scratch.
 constexpr unsigned prepared_layout(Route route) noexcept {
