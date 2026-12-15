@@ -143,9 +143,12 @@ struct ResidentWeights{
     Shape s;bool wide;
     DeviceStream c,e,sc;
     Device<I8> d,rd;
-    explicit ResidentWeights(const Object& o,roots::memory::packed_dma_upload* dma=nullptr):s(o.shape),wide(o.scales.wide),
+    explicit ResidentWeights(const Object& o,bool defer_upload=false):s(o.shape),wide(o.scales.wide),
       c(o.codes),e(o.extra),sc(o.scales.stream){
         d.alloc(o.dict.size());rd.alloc(o.residual.size());
+        if(!defer_upload)upload(o);
+    }
+    void upload(const Object& o,roots::memory::packed_dma_upload* dma=nullptr){
         c.upload(o.codes,dma);e.upload(o.extra,dma);sc.upload(o.scales.stream,dma);
         d.upload(o.dict,dma);rd.upload(o.residual,dma);
     }
@@ -1092,11 +1095,17 @@ struct ResidentMatrix::Impl{
         if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
         std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
         ffn_require(m.weight_bytes<=budget&&m.scratch_bytes<=budget-m.weight_bytes&&m.weight_bytes<=free&&m.scratch_bytes<=free-m.weight_bytes,"RWM1 device budget");
-        {
-            // Packed selector/scale/residual/dictionary streams only. No
-            // dense weight reconstruction and no per-stream blocking copy.
+        if(std::getenv("ROOTS_RCT_ENCODER")){
+            // Encoder candidate scoring is short-lived and already performs
+            // its own staged transfers. Avoid allocating a DMA staging ring
+            // for every temporary dictionary candidate.
+            for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object)});
+        }else{
+            // Allocate the complete group before scheduling copies: cudaMalloc
+            // between DMA submissions could serialize the transfer stream.
+            for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,true)});
             roots::memory::packed_dma_upload dma(stream.p);
-            for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,&dma)});
+            for(std::size_t i=0;i<tiles.size();++i)tiles[i].w->upload(p.tiles[i].object,&dma);
             dma.finish();m.packed_dma_bytes=dma.bytes();m.packed_dma_calls=dma.calls();
         }
         if(ops&2){
