@@ -607,6 +607,9 @@ def main(argv=None):
     if args[:1]==["invoke-executable"]:
         from roots_cognition_library import invoke
         return invoke(args[1:],globals())
+    if args[:1]==["test-executable"]:
+        from roots_cognition_library import smoke
+        return smoke(args[1:],globals())
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))
