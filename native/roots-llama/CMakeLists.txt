@@ -258,7 +258,7 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
   string(REPLACE "${old}" "${new}" encoder_text "${encoder_text}")
   set(old [=[        auto y=execute_float(q,x.data());std::vector<double> xd(x.begin(),x.end());]=])
   set(new [=[        if(rct_encode_verify::enabled())rct_encode_verify::verify(q,x);
-        else {
+        else if(!rct_encode_verify::disabled()) {
         auto y=execute_float(q,x.data());std::vector<double> xd(x.begin(),x.end());]=])
   string(FIND "${encoder_text}" "${old}" pos)
   if(pos EQUAL -1)

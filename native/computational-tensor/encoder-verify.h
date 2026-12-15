@@ -60,10 +60,11 @@ inline double score(const Packed& q,const std::vector<float>& w,const std::vecto
     std::cout<<"rct_gpu_score=yes samples="<<count<<" rows="<<q.s.rows<<" elapsed_ms="<<ms(start)<<" dma_acquired=yes"<<std::endl;
     return std::sqrt(err/norm);
 }
+inline bool disabled(){const auto* mode=std::getenv("ROOTS_RCT_TILE_VERIFY");return mode&&std::string_view(mode)=="none";}
 inline bool enabled(){
     const char* mode=std::getenv("ROOTS_RCT_TILE_VERIFY");
     if(!mode)return false;
-    require(std::string_view(mode)=="full"||std::string_view(mode)=="gpu","RCT tile verification policy");
+    require(std::string_view(mode)=="none"||std::string_view(mode)=="full"||std::string_view(mode)=="gpu","RCT tile verification policy");
     return std::string_view(mode)=="gpu";
 }
 inline void verify(const Packed& q,const std::vector<float>& x){

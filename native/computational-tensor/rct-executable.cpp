@@ -969,6 +969,41 @@ static bool matching_startup_map(const fs::path& base,const fs::path& map){
         return true;
     }catch(const std::exception&){return false;}
 }
+// The CLI resolves ZIP64 stored-member offsets once. Native code treats
+// the index as untrusted input: bounds, non-overlap, matrix extent and
+// existing package manifest identity all remain enforced.
+struct BundleArchiveSource{
+    struct Range{std::uint64_t offset=0,bytes=0;};
+    std::shared_ptr<VerifiedMapping> mapping;
+    std::map<unsigned,Range> ranges;
+    explicit BundleArchiveSource(const fs::path& index){
+        require(fs::is_regular_file(index)&&fs::file_size(index)<=1024*1024,"RCT bundle index extent");
+        std::ifstream in(index,std::ios::binary);auto j=nlohmann::json::parse(in);
+        require(j.at("schema")==1,"RCT bundle index schema");
+        auto path=fs::u8path(j.at("bundle").get<std::string>());
+        auto n=j.at("bytes").get<std::uint64_t>();
+        require(path.is_absolute()&&n>0&&n<=128ull*1024*1024*1024,"RCT bundle extent");
+        const auto& entries=j.at("matrices");
+        require(entries.is_array()&&entries.size()>0&&entries.size()<=2048,"RCT bundle matrix index count");
+        std::vector<Range> sorted;
+        for(const auto& item:entries){
+            auto id=item.at("id").get<unsigned>();
+            Range r{item.at("offset").get<std::uint64_t>(),item.at("bytes").get<std::uint64_t>()};
+            require(id<2048&&r.bytes>=40&&r.bytes<=256ull*1024*1024&&r.offset<=n&&r.bytes<=n-r.offset&&
+                ranges.emplace(id,r).second,"RCT bundle matrix range");
+            sorted.push_back(r);
+        }
+        std::sort(sorted.begin(),sorted.end(),[](const Range& a,const Range& b){return a.offset<b.offset;});
+        for(std::size_t i=1;i<sorted.size();++i)require(sorted[i-1].offset+sorted[i-1].bytes<=sorted[i].offset,"RCT bundle overlapping matrix ranges");
+        mapping=std::make_shared<VerifiedMapping>(path,n);
+    }
+    ra::MatrixProgram load(unsigned id,std::uint64_t n,const std::string& hash)const{
+        auto it=ranges.find(id);require(it!=ranges.end()&&it->second.bytes==n,"RCT bundle matrix manifest extent");
+        const auto* data=mapping->data+it->second.offset;
+        require(hash_span(data,std::size_t(n))==hash,"RCT bundle matrix manifest identity");
+        return ra::load_matrix_view(data,std::size_t(n));
+    }
+};
 struct Package{
     fs::path dir,base,weights;
     std::string mode,manifest_identity;
@@ -978,7 +1013,7 @@ struct Package{
     StartupOptions startup;
     std::vector<Spec> list;
     std::uint64_t file_bytes=0,archive_bytes=0,omitted=0;
-    explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false,StartupOptions requested={}):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"),startup(resolve_startup(dir,std::move(requested),legacy_load)){
+    explicit Package(const fs::path& path,bool speed=false,bool legacy_load=false,StartupOptions requested={},const fs::path& bundle_index={}):dir(fs::absolute(path)),base(dir/"base.gguf"),weights(dir/"weights"),startup(resolve_startup(dir,std::move(requested),legacy_load)){
         auto start=Clock::now();
         require(!fs::exists(dir/"compact.zero-blocks")||startup.compact_zero_blocks,
             "compact package requires --compact-zero-blocks 1");
@@ -1000,6 +1035,7 @@ struct Package{
         std::uint64_t block_bytes=0,block_count=0;
         std::vector<std::string> block_hashes;
         const bool rpk2=magic=="RPK2";
+        require(bundle_index.empty()||(rpk2&&!legacy_load),"direct bundle requires native RPK2 loading");
         require(startup.verify_base||(!legacy_load&&rpk2),"fast startup requires RPK2 without legacy load");
         if(!startup.verify_base&&startup.route=="rootsmap"&&!startup.packed_map)
             require(matching_startup_map(base,startup.map),"RootsMap does not match RCT package base samples/geometry");
@@ -1016,6 +1052,19 @@ struct Package{
         manifest_identity=digest(dir/"package.rct");
         const auto verify_start=Clock::now();
         unsigned lanes=1;
+        if(!bundle_index.empty()){
+            auto source=std::make_shared<BundleArchiveSource>(bundle_index);
+            require(source->ranges.size()==count,"RCT bundle matrix inventory");
+            auto specs_copy=list;
+            prepared_archives=std::async(std::launch::async,[source,files,specs_copy]{
+                std::vector<ra::MatrixProgram> programs;programs.reserve(specs_copy.size());
+                for(std::size_t i=0;i<specs_copy.size();++i){
+                    const auto& f=files[i+1];programs.push_back(source->load(specs_copy[i].id,f.size,f.hash));
+                }
+                return programs;
+            });
+            std::cerr<<"rct_bundle_archive_source=yes matrices="<<count<<" packed_bytes="<<archive_bytes<<" mapped_offsets=yes extracted_matrix_files=0\n";
+        }
         if(!rpk2&&(startup.route=="prefetch"||startup.route=="rootsmap"))throw std::runtime_error("startup prefetch requires RPK2 block integrity");
         std::vector<unsigned char> zero_blocks;
         if(startup.compact_zero_blocks){
@@ -1040,7 +1089,7 @@ struct Package{
             // verification and uploads run. Lock each archive against writes
             // until the checksum and canonical decoder have both completed.
             if(startup.route=="prefetch"||startup.route=="rootsmap"){
-                prepared_archives=std::async(std::launch::async,[files]{
+                if(!prepared_archives.valid())prepared_archives=std::async(std::launch::async,[files]{
                     std::vector<ra::MatrixProgram> programs;programs.reserve(files.size()-1);
                     for(std::size_t i=1;i<files.size();++i){
                         const auto& f=files[i];VerifiedMapping lock(f.path,f.size);
@@ -1052,10 +1101,12 @@ struct Package{
                 ahead=std::make_unique<VerifiedAhead>(*verified_base,block_bytes,block_hashes,startup,std::move(zero_blocks));
                 lanes=startup.verify_workers+1;
             }else{
-                auto archives=std::async(std::launch::async,[&]{
+                std::future<void> archives;
+                if(!prepared_archives.valid())archives=std::async(std::launch::async,[&]{
                     for(std::size_t i=1;i<files.size();++i)check_digest(files[i].path,files[i].size,files[i].hash);
                 });
-                lanes=startup.verify_base?verify_blocks(*verified_base,block_bytes,block_hashes)+1:1;archives.get();
+                lanes=startup.verify_base?verify_blocks(*verified_base,block_bytes,block_hashes)+1:1;
+                if(archives.valid())archives.get();
             }
         }else if(speed){
             lanes=3;
@@ -1430,7 +1481,7 @@ static void bench_map(const fs::path& path,unsigned window_mib,unsigned depth,un
         <<" integrity_checked=no cuda_upload=no physical_device_counters=no\n";
 }
 struct Options{
-    fs::path package,optimized_profile;
+    fs::path package,optimized_profile,bundle_index;
     StartupOptions startup;
     unsigned threads=20,threads_batch=24;
     std::string prompt,selection="gpu@auto+elastic+workers";
@@ -1511,6 +1562,7 @@ static Options options(int argc,char** argv){
         std::vector<std::string> args{argv[0],"--package",package.u8string(),
             "--gpu-layers",std::to_string(c.value("rct_layers",256)),
             "--ctx",std::to_string(c.at("context").get<unsigned>())};
+        if(p.contains("bundle_index")){args.emplace_back("--bundle-index");args.push_back(p.at("bundle_index").get<std::string>());}
         const auto& flags=p.at("args");
         require(flags.is_array()&&flags.size()%2==0&&flags.size()<=128,"model plan flag extent");
         const std::set<std::string> allowed={"--startup-route","--startup-direct","--overlap-native",
@@ -1580,6 +1632,7 @@ static Options options(int argc,char** argv){
         std::string a=argv[i];
         auto val=[&](){require(i+1<argc,"missing option value");return argv[++i];};
         if(a=="--package")o.package=fs::u8path(val());
+        else if(a=="--bundle-index")o.bundle_index=fs::u8path(val());
         else if(a=="--serve")o.serve=true;
         else if(a=="--log-content")o.log_content=true;
         else if(a=="--port")o.port=number(val(),1024,65535);
@@ -1743,7 +1796,7 @@ struct Generator{
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
-    std::uint64_t logical_bytes=0,compression_source_bytes=0,compression_device_bytes=0,compression_scratch_bytes=0,compression_lut_tables=0,compression_lut_shared=0,compression_lut_saved_bytes=0;
+    std::uint64_t logical_bytes=0,compression_source_bytes=0,compression_device_bytes=0,compression_scratch_bytes=0,compression_lut_tables=0,compression_lut_shared=0,compression_lut_saved_bytes=0,compression_dma_bytes=0,compression_dma_calls=0;
     // The llama loader normally visits one allocation context at a time.
     // For elastic RCT, CPU backing and GPU destinations interleave in the
     // GGUF, so that traversal rereads/evicts the same RootsMap windows.
@@ -1895,6 +1948,7 @@ struct Generator{
         for(const auto& entry:native->entries){
             const auto m=entry.gpu->metrics();
             packed_bytes+=m.weight_bytes;native_scratch+=m.scratch_bytes;
+            compression_dma_bytes+=m.packed_dma_bytes;compression_dma_calls+=m.packed_dma_calls;
             compression_lut_tables+=m.lut_tables;compression_lut_shared+=m.lut_shared_tables;compression_lut_saved_bytes+=m.lut_saved_bytes;
         }
         // cudaMemGetInfo is device-wide; other clients may allocate or free
@@ -1916,6 +1970,7 @@ struct Generator{
             <<" original_weight_bytes="<<base_bytes<<" encoded_original_bytes="<<p.omitted
             <<" remaining_stock_bytes="<<base_bytes-p.omitted<<" archive_bytes="<<p.archive_bytes
             <<" device_packed_bytes="<<packed_bytes<<" native_scratch_bytes="<<native_scratch
+            <<" packed_dma_bytes="<<compression_dma_bytes<<" packed_dma_calls="<<compression_dma_calls
             <<" unique_lut_tables="<<compression_lut_tables<<" shared_lut_tables="<<compression_lut_shared<<" lut_saved_single_token_bytes="<<compression_lut_saved_bytes
             <<" logical_hybrid_bytes="<<logical_bytes<<" coverage_pct="<<coverage
             <<" total_savings_pct="<<savings
@@ -2274,6 +2329,7 @@ static int serve(Generator& run,Options o){
             {"compression_encoded_original_bytes",run.p.omitted},
             {"compression_remaining_stock_bytes",run.compression_source_bytes-run.p.omitted},
             {"compression_archive_bytes",run.p.archive_bytes},{"compression_device_packed_bytes",run.compression_device_bytes},
+            {"compression_packed_dma_bytes",run.compression_dma_bytes},{"compression_packed_dma_calls",run.compression_dma_calls},
             {"compression_native_scratch_bytes",run.compression_scratch_bytes},{"compression_logical_hybrid_bytes",run.logical_bytes},
             {"compression_unique_lut_tables",run.compression_lut_tables},{"compression_shared_lut_tables",run.compression_lut_shared},{"compression_lut_saved_single_token_bytes",run.compression_lut_saved_bytes},
             {"compression_coverage_pct",run.compression_source_bytes?100.0*double(run.p.omitted)/double(run.compression_source_bytes):0.0},
@@ -2633,7 +2689,7 @@ static void functional_test(Generator& run,Options o){
 }
 int main(int argc,char** argv)try{
     SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);
-    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-coverage-plan-v29\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--version"){std::cout<<"roots-rct runtime=RPK2-coverage-plan-v30-bundle-offsets\n";return 0;}
     if(argc==2&&std::string(argv[1])=="--progressive-check"){runnable::VerifiedAhead::progressive_check();return 0;}
     if(argc>1&&std::string(argv[1])=="prepare-compact"){
         if(argc!=4&&argc!=5)throw std::invalid_argument("prepare-compact requires source and new package directories, optional block MiB");
@@ -2695,7 +2751,7 @@ int main(int argc,char** argv)try{
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     if(o.serve)std::cout<<"Starting Roots native model API: http://127.0.0.1:"<<o.port<<" backend=rct context="<<o.ctx<<" (loading model)"<<std::endl;
     auto startup_start=Clock::now();
-    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup);runnable::Generator run(p,o.cuda_streaming,o.workers);
+    runnable::Package p(o.package,o.speed,o.legacy_load,o.startup,o.bundle_index);runnable::Generator run(p,o.cuda_streaming,o.workers);
     const double startup_ms=ms(startup_start);
     if(o.cuda_streaming){
         std::cerr<<"rct_exec_allocation_startup=yes startup_ms="<<startup_ms<<" logical_weight_bytes="<<run.logical_bytes

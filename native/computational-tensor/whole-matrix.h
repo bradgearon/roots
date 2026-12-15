@@ -39,11 +39,9 @@ inline std::size_t save_matrix(const MatrixProgram& p,const std::filesystem::pat
     f.write(reinterpret_cast<const char*>(b.b.data()),std::streamsize(b.b.size()));
     f.close();ffn_require(bool(f),"RWM1 write");return h.b.size()+b.b.size();
 }
-inline MatrixProgram load_matrix(const std::filesystem::path& path){
-    auto n=std::filesystem::file_size(path);
-    ffn_require(n>=40&&n<=ffn_wire::max_file,"RWM1 file extent");
-    std::vector<U8> b(static_cast<std::size_t>(n));std::ifstream f(path,std::ios::binary);
-    f.read(reinterpret_cast<char*>(b.data()),std::streamsize(b.size()));ffn_require(bool(f)&&f.peek()==std::char_traits<char>::eof(),"RWM1 read");
+inline MatrixProgram load_matrix_view(const U8* data,std::size_t n){
+    ffn_require(data&&n>=40&&n<=ffn_wire::max_file,"RWM1 file extent");
+    const ffn_wire::ByteView b{data,n};
     ffn_wire::Reader r{b};ffn_require(r.u32()==0x314d5752&&r.u32()==1,"RWM1 header");
     auto len=r.u64(),hash=r.u64();ffn_require(len==b.size()-r.pos&&hash==ffn_wire::hash(b,r.pos),"RWM1 checksum");
     MatrixProgram p;p.rows=r.u32();p.cols=r.u32();p.ops=r.u32();auto count=r.u32();
@@ -59,6 +57,14 @@ inline MatrixProgram load_matrix(const std::filesystem::path& path){
         p.tiles.push_back(std::move(t));
     }
     ffn_require(r.pos==b.size(),"RWM1 trailing bytes");validate_matrix(p);return p;
+}
+inline MatrixProgram load_matrix(const std::filesystem::path& path){
+    auto n=std::filesystem::file_size(path);
+    ffn_require(n>=40&&n<=ffn_wire::max_file,"RWM1 file extent");
+    std::vector<U8> b(static_cast<std::size_t>(n));std::ifstream f(path,std::ios::binary);
+    f.read(reinterpret_cast<char*>(b.data()),std::streamsize(b.size()));
+    ffn_require(bool(f)&&f.peek()==std::char_traits<char>::eof(),"RWM1 read");
+    return load_matrix_view(b.data(),b.size());
 }
 inline std::vector<double> matrix_project(const MatrixProgram& p,const std::vector<float>& x){
     ffn_require(x.size()==p.cols,"RWM1 reference input");
@@ -115,7 +121,7 @@ inline MatrixLutLayout compile_matrix_lut(const MatrixProgram& p){
 class ResidentMatrix {
     struct Impl;std::unique_ptr<Impl> p_;
 public:
-    struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0,lut_tables=0,lut_shared_tables=0,lut_saved_bytes=0;};
+    struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0,lut_tables=0,lut_shared_tables=0,lut_saved_bytes=0,packed_dma_bytes=0,packed_dma_calls=0;};
     explicit ResidentMatrix(const MatrixProgram& p,std::size_t budget);
     ~ResidentMatrix();
     ResidentMatrix(const ResidentMatrix&)=delete;ResidentMatrix& operator=(const ResidentMatrix&)=delete;

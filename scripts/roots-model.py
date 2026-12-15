@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import struct
 
 ROOT=Path(__file__).resolve().parents[1]
 MIB=1024**2
@@ -143,6 +144,12 @@ def bundle_metadata(path):
         require(data.get("bundle_schema")==1 and data["config"]["format"]=="rct","RCT bundle format")
         return data
 
+def link_or_copy(source,destination):
+    # Completed immutable compiler artifacts can share their filesystem
+    # allocation. Cross-volume recovery still works by copying.
+    try:os.link(source,destination)
+    except OSError:shutil.copyfile(source,destination)
+
 def remember_bundle_package(cache,plan,package):
     # A locally compiled package already exists on disk. Keep its location
     # outside the publication directory so the first launch can reuse it
@@ -162,7 +169,26 @@ def publish_bundle(cache,name,plan):
     target=cache/(name+".rct")
     package=Path(plan["package"]).resolve(strict=True)
     require(sha(package/"package.rct")==plan["package_sha256"],"RCT package manifest identity")
-    entries=package_entries(package)
+    if target.exists():
+        previous=bundle_metadata(target)
+        require(previous["config"]["source"].get("sha256")==plan["config"]["source"].get("sha256"),
+            "model name already belongs to different source weights; choose --name")
+        if previous["package_sha256"]==plan["package_sha256"] and previous["config"]==plan["config"] and previous["args"]==plan["args"]:
+            remember_bundle_package(cache,plan,package)
+            return target
+    try:entries=package_entries(package)
+    except (OSError,ValueError):
+        # The successful compiler workspace may no longer contain RWM files.
+        # Reuse an existing bundle only for explicit republication, never
+        # reencode the model to change its name.
+        for existing in cache.glob("*.rct"):
+            try:
+                old=bundle_metadata(existing)
+                if old["package_sha256"]==plan["package_sha256"] and old["config"]==plan["config"] and old["args"]==plan["args"]:
+                    restored=json.loads(materialize_bundle(existing,cache).read_text(encoding="utf-8"))
+                    package=Path(restored["package"]);entries=package_entries(package);break
+            except (OSError,ValueError,KeyError,zipfile.BadZipFile):continue
+        else:raise
     chosen=[x for x in plan["candidates"] if x["label"]==plan["route"] and x["args"]==plan["args"] and x["package"]==plan["package"] and not x.get("benchmark_only")]
     require(len(chosen)==1,"RCT bundle selected route contract")
     # Only the selected executable route is needed. Absolute paths in
@@ -171,13 +197,6 @@ def publish_bundle(cache,name,plan):
         candidates=[dict(chosen[0],package="package")],bundle_entries=entries)
     payload=json.dumps(data,sort_keys=True,ensure_ascii=False).encode("utf-8")
     require(len(payload)<=4*MIB,"RCT bundle plan extent")
-    if target.exists():
-        previous=bundle_metadata(target)
-        require(previous["config"]["source"].get("sha256")==plan["config"]["source"].get("sha256"),
-            "model name already belongs to different source weights; choose --name")
-        if previous["package_sha256"]==data["package_sha256"] and previous["config"]==data["config"] and previous["args"]==data["args"]:
-            remember_bundle_package(cache,data,package)
-            return target
     fd,temp=tempfile.mkstemp(prefix="."+name+"-",suffix=".tmp",dir=cache);os.close(fd)
     try:
         # Store already-compressed data verbatim. ZIP64 supplies a directory
@@ -264,6 +283,82 @@ def materialize_bundle(path,cache):
         require(result.is_file(),"RCT runtime package publication")
         return result
 
+def direct_bundle_plan(path,cache):
+    """Open packed RWM members by offsets. Only legacy GGUF/manifest
+    consumers still need ordinary files; never extract individual matrices."""
+    path=path.resolve(strict=True);data=bundle_metadata(path);entries=data["bundle_entries"]
+    stamp=path.stat();matrices=[];metadata=[]
+    required={"base.gguf","selection.txt","package.rct"}
+    require(isinstance(entries,dict) and required<=entries.keys() and 3<=len(entries)<=2052,"RCT direct member inventory")
+    with zipfile.ZipFile(path,"r") as archive,path.open("rb") as raw:
+        infos=archive.infolist()
+        expected={"model.plan.json",*("package/"+n for n in entries)}
+        require(len(infos)==len(expected) and {i.filename for i in infos}==expected,"RCT direct bundle directory")
+        for n,size in entries.items():
+            m=re.fullmatch(r"weights/([0-9]{1,4})\.rwm",n)
+            require((m or n in required or n=="compact.zero-blocks") and isinstance(size,int) and 0<size<=64*1024**3,"RCT direct member geometry")
+            i=archive.getinfo("package/"+n)
+            require(i.compress_type==zipfile.ZIP_STORED and not i.flag_bits&1 and i.file_size==i.compress_size==size,"RCT direct stored extent")
+            if not m:metadata.append(n);continue
+            require(int(m[1])<2048 and 40<=size<=256*MIB,"RCT direct matrix extent")
+            raw.seek(i.header_offset)
+            header=raw.read(30)
+            require(len(header)==30,"RCT local header extent")
+            sig,version,flags,codec,mt,md,crc,cs,us,nlen,elen=struct.unpack("<4s5H3I2H",header)
+            require(sig==b"PK\x03\x04" and codec==0 and not flags&1,"RCT local stored header")
+            require(raw.read(nlen)==i.filename.encode("utf-8"),"RCT local member name")
+            offset=i.header_offset+30+nlen+elen
+            require(offset<=stamp.st_size and size<=stamp.st_size-offset,"RCT direct file extent")
+            matrices.append(dict(id=int(m[1]),offset=offset,bytes=size))
+        require(matrices,"RCT direct bundle contains no matrices")
+        key=hashlib.sha256(json.dumps([str(path),stamp.st_size,stamp.st_mtime_ns,data["package_sha256"],
+            [(i.filename,i.CRC,i.file_size) for i in infos]],sort_keys=True).encode()).hexdigest()
+        work=model_work_root(cache)
+        root=work/"direct-runtime";root.mkdir(parents=True,exist_ok=True)
+        dest=root/key;result=dest/"model.plan.json"
+        def usable(package):
+            return (sha(package/"package.rct")==data["package_sha256"] and
+                all((package/n).is_file() and (package/n).stat().st_size==entries[n] for n in metadata))
+        if result.is_file():
+            old=json.loads(result.read_text(encoding="utf-8"))
+            if old.get("bundle_index")==str(dest/"bundle-index.json") and (dest/"bundle-index.json").is_file():
+                try:
+                    if usable(Path(old["package"])):return result
+                except (OSError,ValueError,KeyError):pass
+            # A removed local compilation workspace must not prevent reopen.
+            # Rebuild in a fresh sibling, then use its unique plan path.
+            dest=root/(key+"-"+str(time.time_ns()));result=dest/"model.plan.json"
+        local=None
+        receipt=work/"runtime-sources"/(data["package_sha256"]+".json")
+        if receipt.is_file():
+            try:
+                candidate=Path(json.loads(receipt.read_text(encoding="utf-8"))["package"]).resolve(strict=True)
+                if usable(candidate):local=candidate
+            except (OSError,ValueError,KeyError,TypeError):pass
+        temp=Path(tempfile.mkdtemp(prefix="open-",dir=root))
+        try:
+            if local is None:
+                # This is only the base GGUF and legacy metadata adapter.
+                # RWM archives remain in the mapped .rct container.
+                for n in metadata:
+                    out=temp/"package"/n;out.parent.mkdir(parents=True,exist_ok=True)
+                    with archive.open("package/"+n) as src,out.open("xb") as dst:shutil.copyfileobj(src,dst,8*MIB)
+                require(usable(temp/"package"),"RCT direct base/manifest identity")
+                local=dest/"package"
+            require(path.stat().st_size==stamp.st_size and path.stat().st_mtime_ns==stamp.st_mtime_ns,"RCT bundle changed during open")
+            index=dest/"bundle-index.json"
+            atomic_json(temp/"bundle-index.json",dict(schema=1,bundle=str(path),bytes=stamp.st_size,matrices=matrices))
+            restored=dict(data,package=str(local),bundle_index=str(index),
+                candidates=[dict(x,package=str(local)) for x in data["candidates"]])
+            atomic_json(temp/"model.plan.json",restored)
+            try:temp.rename(dest)
+            except OSError:
+                if not result.is_file():raise
+            print(f"roots_rct_direct_bundle=yes matrices={len(matrices)} extracted_matrix_files=0 base_adapter=yes",file=sys.stderr,flush=True)
+            return result
+        finally:
+            if temp.exists():shutil.rmtree(temp)
+
 def bundle_path(cache,name):
     if not name:return None
     explicit=Path(name).expanduser()
@@ -307,13 +402,14 @@ def published_plans(cache):
         except (ValueError,OSError,KeyError,TypeError):
             continue
 
-def resolve_model_plan(cache,name):
+def resolve_model_plan(cache,name,native_offsets=False):
     cache=cache.expanduser().resolve()
+    opener=direct_bundle_plan if native_offsets else materialize_bundle
     direct=bundle_path(cache,name)
-    if direct:return materialize_bundle(direct,cache)
+    if direct:return opener(direct,cache)
     if not name:
         bundles=sorted(cache.glob("*.rct"))
-        if len(bundles)==1:return materialize_bundle(bundles[0],cache)
+        if len(bundles)==1:return opener(bundles[0],cache)
         require(not bundles,"multiple compiled models found; specify a model name")
     if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name):
         alias=alias_file(cache,name)
@@ -391,8 +487,8 @@ def service(a):
     else:
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
-        plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model)
-        if plan.suffix.casefold()==".rct":plan=materialize_bundle(plan,a.cache)
+        plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model,native_offsets=True)
+        if plan.suffix.casefold()==".rct":plan=direct_bundle_plan(plan,a.cache)
         p=json.loads(plan.read_text(encoding="utf-8"))
         require(p["config"]["format"]=="rct","RCT plan required")
         engine=native_executable("roots-rct",a.host)
@@ -413,7 +509,7 @@ def restore_encoded(checkpoint,image,log,identity):
         src=checkpoint/"matrix.rwm";report=checkpoint/"encode.log"
         if src.stat().st_size!=record["bytes"] or sha(src)!=record["sha256"] or sha(report)!=record["log_sha256"]:
             return False
-        shutil.copyfile(src,image);shutil.copyfile(report,log)
+        link_or_copy(src,image);shutil.copyfile(report,log)
         return True
     except (OSError,ValueError,KeyError,TypeError):
         return False
@@ -422,16 +518,17 @@ def save_encoded(checkpoint,image,log,identity,digest):
     # Publish only after the native encoder and every required tile audit
     # succeed. An interrupted encoder cannot create a usable checkpoint.
     checkpoint.parent.mkdir(parents=True,exist_ok=True)
-    if checkpoint.exists():return
+    if checkpoint.exists():return False
     tmp=Path(tempfile.mkdtemp(prefix="matrix-",dir=checkpoint.parent))
     try:
-        shutil.copyfile(image,tmp/"matrix.rwm")
+        link_or_copy(image,tmp/"matrix.rwm")
         shutil.copyfile(log,tmp/"encode.log")
         atomic_json(tmp/"complete.json",dict(identity=identity,bytes=image.stat().st_size,
             sha256=digest,log_sha256=sha(tmp/"encode.log")))
-        try:tmp.rename(checkpoint)
+        try:tmp.rename(checkpoint);return True
         except OSError:
             if not checkpoint.exists():raise
+            return False
     finally:
         if tmp.exists():shutil.rmtree(tmp)
 
@@ -652,18 +749,33 @@ def encode_rct(a,entry,source,info,engine,probe):
     package=entry/"package";package.mkdir();weights=package/"weights";weights.mkdir()
     work=entry/"calibration";work.mkdir()
     cand=work/"candidates.txt";write_selection(cand,rows)
-    # Private, immutable local copy; no hard-link to a mutable original.
-    stage(2,"Snapshot","Create an independent immutable copy of the original weights")
-    snapshot_copy(source,package/"base.gguf",size)
-    require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
+    # Only an existing private compilation snapshot can be linked. Never
+    # hard-link the original user-supplied GGUF into a mutable workspace.
+    stage(2,"Snapshot","Reuse a completed private snapshot or copy original weights")
+    a.created_checkpoints=[]
     if a.reuse_encoded:
-        # Explicit local recovery, not automatic trust of an incomplete attempt.
-        prior=a.reuse_encoded.resolve(strict=True)
-        old=prior/"package"
+        prior=a.reuse_encoded.resolve(strict=True);old=prior/"package"
         require(not (old/"compact.zero-blocks").exists(),"reuse requires original unmodified snapshot")
-        require(sha(old/"base.gguf")==a.source_sha,"reuse source snapshot digest mismatch")
+        require((old/"base.gguf").stat().st_size==size,"reuse snapshot extent")
+        link_or_copy(old/"base.gguf",package/"base.gguf")
+    else:snapshot_copy(source,package/"base.gguf",size)
+    # The required RPK2 manifest pass below hashes the exact snapshot
+    # before publication. Compile-only does not repeat that full-file scan.
+    if a.qualification!="none":
+        require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
+    if a.reuse_encoded:
         stage(3,"Reuse encoded archives","Check source identity, exact tensor geometry and completed encoder records")
-        selected=read_selected(old/"selection.txt",rows)
+        # Recovery preserves original matrix IDs even when candidate order changed.
+        original={row[-1]:row for row in rows}
+        lines=(old/"selection.txt").read_text(encoding="ascii").splitlines()
+        require(lines and lines[0]==f"RWC1 {len(lines)-1}","invalid recovery selection")
+        selected=[];ids=set();names=set()
+        for line in lines[1:]:
+            *nums,name=line.split();row=(*map(int,nums),name)
+            require(len(row)==8 and 0<=row[0]<2048 and row[0] not in ids and name not in names and
+                name in original and row[1:6]==original[name][1:6] and row[6]==1,"recovery tensor geometry mismatch")
+            ids.add(row[0]);names.add(name);selected.append(row)
+        require(selected,"no completed matrices to recover")
         selection=package/"selection.txt";write_selection(selection,selected)
         records=[]
         for j,row in enumerate(selected):
@@ -677,8 +789,8 @@ def encode_rct(a,entry,source,info,engine,probe):
             require(0<n<=256*MIB,"reuse archive extent")
             if a.tile_verify=="gpu":
                 require(len(fields(report,"rct_gpu_tile_audit=yes"))==int(encoded[0]["tiles"]),"reuse GPU tile audit coverage incomplete")
-            shutil.copyfile(src,dst)
-            digest=sha(dst);require(digest==sha(src),"reuse archive changed during copy")
+            link_or_copy(src,dst)
+            digest=sha(dst)
             records.append((i,n,digest))
             shutil.copyfile(prior/f"encode-{i}.log",entry/f"encode-{i}.log")
             progress("units",j+1,len(selected),"Copying completed archives","matrices")
@@ -729,7 +841,7 @@ def encode_rct(a,entry,source,info,engine,probe):
             encoded=fields(report,"rct_whole_matrix_encoded=yes")
             require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and int(encoded[0]["stored_bytes"])==n,"encoded matrix completion report mismatch")
             digest=sha(image)
-            if not reused:save_encoded(checkpoint,image,log,identity,digest)
+            if not reused and save_encoded(checkpoint,image,log,identity,digest):a.created_checkpoints.append(checkpoint)
             result=(i,n,digest)
             progress("matrix_state",i,"complete")
             return result
@@ -768,7 +880,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     # Held-out teacher forcing checks the actual native decoder, not just
     # a matrix reconstruction score. This is approximate, not token parity
     # against the original model. Native package runs are checked separately.
-    stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
+    if a.qualification!="none":stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
     if a.resident_compile:env.update(ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(a.rct_layers),ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
     def qualify(label):
@@ -793,7 +905,14 @@ def encode_rct(a,entry,source,info,engine,probe):
     if a.resident_compile:
         saving=sum(r[5] for r in selected)-sum(r[1] for r in records)
         print(f"rct_compile_memory_plan=yes logical_package_bytes={size-saving} gpu_budget_bytes={a.gpu_budget_bytes} cpu_overflow_allowed={a.rct_layers!=256}",flush=True)
-    ok,quality=qualify("quality")
+    if a.qualification=="none":
+        stage(5,"Quality validation","Skipped by compilation policy; benchmark separately")
+        ok=True
+        quality=dict(qualification="none",status="not_measured",teacher_tokens=0,
+            original_model_bytes=size,omitted_original_bytes=sum(r[5] for r in selected),
+            archive_bytes=sum(r[1] for r in records),host_overflow_allowed=a.rct_layers!=256)
+    else:
+        ok,quality=qualify("quality")
     if not ok and a.resident_compile:
         # Drop the least favorable measured calibration-risk/savings
         # candidates first, never below the requested memory target.
@@ -836,7 +955,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
     quality["tile_verify"]=a.tile_verify
-    quality["teacher_tokens"]=16 if a.qualification=="quick" else 96
+    quality["teacher_tokens"]=0 if a.qualification=="none" else 16 if a.qualification=="quick" else 96
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
     block=MIB;hashes=[];whole=hashlib.sha256();done=0;last=0
     with (package/"base.gguf").open("rb") as f:
@@ -1010,6 +1129,38 @@ def main_prepare(a):
             if a.resident_compile:
                 config["rct_layers"]=a.rct_layers
                 os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
+            if a.qualification=="none":
+                # Select an executable policy, not a claimed measured winner.
+                if a.storage=="array":require(requested is not None,"array policy requires an existing RootsMap; create it separately")
+                flags=array_flags(requested) if requested and a.storage!="mapped" else ["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"]
+                workers=bool(requested and a.storage!="mapped" and a.rct_layers==256)
+                flags+=["--workers-auto","1" if workers else "0"]
+                if a.rax!="off":flags+=["--rax-live","4","--rax-backend-filter","q6" if a.rax=="q6" else "all"]
+                best=dict(label="compiled",args=flags,package=str(package),qualification="quick",
+                    qualification_status="not_measured")
+                result=dict(config=config,route=best["label"],package=best["package"],args=flags,
+                    package_sha256=sha(package/"package.rct"),candidates=[best],failed=[],
+                    placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,
+                        overflow="elastic workers" if workers else "system RAM / CPU execution",dynamic_dma_paging=workers),
+                    arithmetic="RCT hybrid",compression="RWM1 approximate selected projections",
+                    layer_order="native runtime",quality=quality,qualification_status="not_measured")
+                stage(10,"Publish","Publish compiled model; quality and throughput not measured")
+                require(opt.identity(source)=={k:v for k,v in source_id.items() if k!="sha256"},"source identity changed")
+                atomic_json(plan,result)
+                published=publish_bundle(cache,a.name,result)
+                if not a.keep_work:
+                    shutil.rmtree(trial/"calibration",ignore_errors=True)
+                    for log in trial.glob("*.log"):log.unlink(missing_ok=True)
+                    # The container is now the authoritative matrix storage.
+                    # Native-offset launch retains only the base/manifest
+                    # adapter. Explicit legacy requalification can recover
+                    # the archives from the bundle if requested later.
+                    shutil.rmtree(package/"weights",ignore_errors=True)
+                    for checkpoint in a.created_checkpoints:
+                        shutil.rmtree(checkpoint,ignore_errors=True)
+                progress("complete","compiled (not benchmarked)")
+                print("roots_model_plan="+json.dumps({"path":str(published),"reused":False,"format":fmt,"qualified":False}),flush=True)
+                return 0
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
             common=["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
@@ -1306,6 +1457,7 @@ def rct_launch(a,serve=False):
     ctx=a.context or c["context"];tokens=a.tokens or c["tokens"]
     require(512<=ctx<=8192 and 1<=tokens<=1024,"RCT context/token bounds")
     cmd=[str(engine),"--package",p["package"],"--speed","--ctx",ctx,"--tokens",tokens,*flags]
+    if p.get("bundle_index"):cmd+=["--bundle-index",p["bundle_index"]]
     for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
         if value is not None:
             require(1<=value<=128,"thread bounds");cmd += [flag,value]
@@ -1428,7 +1580,10 @@ def self_test():
     with patch(__name__+".main_prepare",side_effect=lambda args:args):
         resident=main(["compile","fixture.gguf"])
         assert resident.resident_compile and resident.format=="rct"
-        assert (resident.matrices,resident.coverage,resident.encoder,resident.qualification,resident.goal)==(2048,"projections","cuda","full","decode")
+        assert (resident.matrices,resident.coverage,resident.encoder,resident.qualification,resident.goal)==(2048,"projections","cuda","none","decode")
+        assert resident.tile_verify=="none"
+        assert main(["compile","fixture.gguf","--qualification","full"]).tile_verify=="gpu"
+        assert main(["compile","fixture.gguf","--resume","attempt"]).reuse_encoded==Path("attempt")
         assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.16,25,2048,128,2)
         explicit=main(["compile","--model","fixture.gguf","--resident-compile","--context","4096","--tokens","256","--resident-mib","8192"])
         assert explicit.resident_compile and (explicit.context,explicit.tokens,explicit.resident_mib)==(4096,256,8192)
@@ -1472,10 +1627,10 @@ def self_test():
         (package/"weights").mkdir()
         (package/"base.gguf").write_bytes(b"base")
         (package/"selection.txt").write_bytes(b"selected")
-        (package/"weights/0.rwm").write_bytes(b"compiled")
+        (package/"weights/0.rwm").write_bytes(b"compiled"+b"\0"*32)
         (package/"weights/1.rwm").write_bytes(b"unused")
         (package/"calibration.log").write_text("not published",encoding="utf-8")
-        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 8 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
+        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 40 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
         route=dict(label="mapped",args=["--startup-route","mapped"],package=str(package),qualification="full")
         plan=dict(config=dict(format="rct",source=dict(path="fixture.gguf",sha256=sha(package/"base.gguf"))),
             package=str(package),package_sha256=sha(package/"package.rct"),route="mapped",
@@ -1488,6 +1643,13 @@ def self_test():
                 assert set(z.namelist())=={"model.plan.json","package/base.gguf","package/selection.txt",
                     "package/package.rct","package/weights/0.rwm"}
                 assert all(i.compress_type==zipfile.ZIP_STORED for i in z.infolist())
+            direct=resolve_model_plan(cache,"fixture",native_offsets=True)
+            direct_data=json.loads(direct.read_text(encoding="utf-8"))
+            index=json.loads(Path(direct_data["bundle_index"]).read_text(encoding="utf-8"))
+            assert len(index["matrices"])==1
+            with bundle.open("rb") as raw:
+                raw.seek(index["matrices"][0]["offset"])
+                assert raw.read(index["matrices"][0]["bytes"])==b"compiled"+b"\0"*32
             local=resolve_model_plan(cache,"fixture")
             assert json.loads(local.read_text(encoding="utf-8"))["package"]==str(package.resolve())
             assert not any((root/"work/runtime").iterdir())
@@ -1495,7 +1657,10 @@ def self_test():
             restored=resolve_model_plan(cache,"fixture")
             native=json.loads(restored.read_text(encoding="utf-8"))
             assert native["candidates"][0]["package"]==native["package"]
-            assert (Path(native["package"])/"weights/0.rwm").read_bytes()==b"compiled"
+            assert (Path(native["package"])/"weights/0.rwm").read_bytes()==b"compiled"+b"\0"*32
+            direct=resolve_model_plan(cache,"fixture",native_offsets=True)
+            direct_data=json.loads(direct.read_text(encoding="utf-8"))
+            assert not (Path(direct_data["package"])/"weights").exists()
             assert resolve_model_plan(cache,"fixture")==restored
     print("roots_model_plan_self_test=yes")
     return 0
@@ -1552,15 +1717,16 @@ def main(argv=None):
     q.add_argument("--min-cold-tps",type=int,default=25)
     q.add_argument("--coverage",choices=("ffn","projections"))
     q.add_argument("--encoder",choices=("cpu","cuda"),help="CUDA accelerates dictionary assignment, scale fitting and candidate scoring")
-    q.add_argument("--tile-verify",choices=("full","gpu"),help="Full CPU parity or every-tile GPU execution with sampled CPU reference; defaults to gpu with CUDA encoder")
+    q.add_argument("--tile-verify",choices=("none","full","gpu"),help="Optional per-tile execution audit; none skips duplicate arithmetic")
     q.add_argument("--rax",choices=("off","auto","all","q6"),default="auto",help="Benchmark audited RAX backend against stock; choose measured winner")
     q.add_argument("--storage",choices=("auto","array","mapped"),default="auto",help="Prefer qualified existing RootsMap, require array, or use mapped storage")
     q.add_argument("--cpu-share",type=int,default=10,help="Percentage of independent assignment blocks assigned concurrently to CPU in CUDA mode (0..50)")
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--encode-threads",type=int,help="CPU threads per matrix worker; auto divides CPU threads among workers")
     q.add_argument("--refine-passes",type=int,choices=(0,1,2),help="Optional row feedback sweeps; resident default 0, legacy default 2; decoder quality gate remains mandatory")
-    q.add_argument("--qualification",choices=("quick","full"),help="16-token sampled validation or 96-token full diagnostic suite")
-    q.add_argument("--reuse-encoded",type=Path,help="Reuse completed archives from an explicitly chosen local attempt; revalidate quality")
+    q.add_argument("--qualification",choices=("none","quick","full"),help="Compile only (default for resident), or explicit quality and route benchmarking")
+    q.add_argument("--keep-work",action="store_true",help="Retain successful compilation calibration and diagnostic logs")
+    q.add_argument("--reuse-encoded","--resume",type=Path,help="Recover completed encoded matrices from an existing attempt without reencoding")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
     b=sub.add_parser("requalify",help="Benchmark an existing RCT package without reencoding")
@@ -1603,12 +1769,12 @@ def main(argv=None):
     if a.action=="serve":return service(a)
     if a.action=="run":
         if a.name:
-            a.plan=resolve_model_plan(a.cache,a.name)
+            a.plan=resolve_model_plan(a.cache,a.name,native_offsets=True)
             # A named plan remains usable after a runtime upgrade. Native
             # manifest and backend admission checks still run; no reencoding.
             if a.host is None:a.host=native_executable("roots-rct")
         if a.plan and a.plan.suffix.casefold()==".rct":
-            a.plan=materialize_bundle(a.plan,a.cache)
+            a.plan=direct_bundle_plan(a.plan,a.cache)
             if a.host is None:a.host=native_executable("roots-rct")
         return replay(a)
     if a.action=="requalify":
@@ -1627,16 +1793,15 @@ def main(argv=None):
     if a.resident_compile:
         require(a.format in (None,"rct"),"resident compilation requires RCT format")
         a.format="rct"
-        require(not a.reuse_encoded,"resident compilation requires adaptive reencoding")
-        require(a.qualification in (None,"full"),"resident compilation requires full decoder quality qualification")
+        require(a.qualification in (None,"none","full"),"resident benchmarking requires full qualification; compile-only uses none")
         require(a.layers is None,"resident compiler chooses reference and candidate placement separately")
         require(256<=a.resident_mib<=65536 and 0.01<=a.adaptive_error<=1 and 1<=a.min_cold_tps<=1000,"resident compilation policy")
     a.goal=a.goal or ("decode" if a.resident_compile else "total")
     a.matrices=a.matrices or (2048 if a.resident_compile else 20)
     a.coverage=a.coverage or ("projections" if a.resident_compile else "ffn")
     a.encoder=a.encoder or ("cuda" if a.resident_compile else "cpu")
-    a.qualification=a.qualification or ("full" if a.resident_compile else "quick")
-    a.tile_verify=a.tile_verify or ("gpu" if a.encoder=="cuda" else "full")
+    a.qualification=a.qualification or ("none" if a.resident_compile else "quick")
+    a.tile_verify=a.tile_verify or ("none" if a.qualification=="none" else "gpu" if a.encoder=="cuda" else "full")
     require(0<=a.cpu_share<=50,"CPU share must be 0..50")
     if a.encode_threads is None:a.encode_threads=min(32,max(1,(os.cpu_count() or 1)//max(1,a.workers)))
     require(1<=a.encode_threads<=128,"encoder CPU thread bounds")
@@ -1650,6 +1815,7 @@ def main(argv=None):
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
     require(not a.reuse_encoded or a.format=="rct","archive reuse requires RCT conversion")
+    require(a.qualification!="none" or a.format=="rct","compile-only policy requires RCT")
     return main_prepare(a)
 
 if __name__=="__main__":
