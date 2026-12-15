@@ -475,7 +475,12 @@ public:
                 }
             }
         }
-        if(swap)ck(cudaStreamSynchronize(stream)); // private input lifetime
+        if(swap){
+            trace->full_output.resize(p.output_bytes/sizeof(float));
+            ck(cudaMemcpyAsync(trace->full_output.data(),t->data,p.output_bytes,cudaMemcpyDeviceToHost,stream));
+            ck(cudaStreamSynchronize(stream));
+            for(float v:trace->full_output)need(std::isfinite(v),"nonfinite cognition swap output");
+        }
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
         // Deliberately no host synchronization, table update or

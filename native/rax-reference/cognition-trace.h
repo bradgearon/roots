@@ -66,7 +66,7 @@ struct Intervention {
         long long count=-1;
         if(!(in>>count))throw std::runtime_error("missing intervention extent");
         if(mode=="input"){
-            if(count<1||count>16384)throw std::runtime_error("invalid input-swap extent");
+            if(count<1||count>65536)throw std::runtime_error("invalid input-swap extent");
             p.input_swap=true;p.replacement.resize(std::size_t(count));
             for(float& x:p.replacement)
                 if(!(in>>x)||!std::isfinite(x))throw std::runtime_error("invalid input-swap value");
@@ -84,7 +84,7 @@ struct Intervention {
         std::ifstream in(std::filesystem::u8path(path),std::ios::binary);
         if(!in)throw std::runtime_error("cannot open cognition intervention plan");
         // Bound the local file before parsing.
-        constexpr std::size_t cap=512*1024;
+        constexpr std::size_t cap=2*1024*1024;
         std::vector<char> bytes(cap+1);
         in.read(bytes.data(),std::streamsize(bytes.size()));
         if(in.gcount()>std::streamsize(cap)||in.bad())throw std::runtime_error("cognition intervention extent");

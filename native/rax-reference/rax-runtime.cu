@@ -508,6 +508,12 @@ cudaError_t launch_ordered_dense(const Plan& p,const std::uint8_t* w,const float
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     const auto native=native_cache::dense_plan(p);
     auto* executable=native_cache::find(native,false,stream,true);
+    // Q8_0's alternate executable shares already prepared activations
+    // across four output rows. Never dispatch it before preparation.
+    if constexpr(T==8){
+        if(executable&&native_cache::execute(*executable,native,w,nullptr,x,nullptr,y,nullptr,scratch,memo_hit,stream,true))
+            return cudaSuccess;
+    }
     if(executable&&native_cache::execute(*executable,native,w,nullptr,x,nullptr,y,nullptr,scratch,memo_hit,stream))
         return cudaSuccess;
 #endif
@@ -530,7 +536,7 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
 #if defined(ROOTS_RAX_NATIVE_CACHE)
         // A qualified fused executable prepares activations inside the CTA;
         // shared/prepared callers retain their existing scratch contract.
-        if(!reuse&&!materialize&&p.route!=Route::q8_1_compat&&p.cols<=8192&&p.rows>=4&&native_cache::fusion_enabled()){
+        if(T!=8&&!reuse&&!materialize&&p.route!=Route::q8_1_compat&&p.cols<=8192&&p.rows>=4&&native_cache::fusion_enabled()){
             const auto native=native_cache::dense_plan(p);
             auto* executable=native_cache::find(native,false,stream,true);
             if(executable&&native_cache::execute(*executable,native,w,nullptr,x,nullptr,y,nullptr,scratch,memo_hit,stream,true))

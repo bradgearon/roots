@@ -715,6 +715,10 @@ public:
         auto result=[&]{
             if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n);
             roots::rax2::cognition::Trace trace(input.size());
+            try{trace.intervention=roots::rax2::cognition::Intervention::local();}
+            catch(const std::exception& e){throw RequestError(e.what());}
+            if(trace.intervention.enabled()&&!trace.intervention.scan&&!trace.intervention.input_swap)
+                throw RequestError("fixed-resident cognition supports scan and input plans");
             auto out=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n);}();
             trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_),dense_admission_reason_);
             return out;

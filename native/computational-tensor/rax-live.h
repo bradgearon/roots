@@ -143,15 +143,44 @@ template<class Owner> class BasicRaxLive {
             s.backend_stream_=stream;
             auto* trace=roots::rax2::cognition::active;
             if(trace)(void)roots::rax2::runtime::native_cache_take_executable();
-            const bool memo_enabled=record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
+            // Research plans touch only admitted projections, not stock fallbacks.
+            struct ResearchInput {
+                float* data=nullptr;
+                ~ResearchInput(){if(data)cudaFree(data);}
+            } replacement;
+            const float* projection_input=static_cast<const float*>(t->src[1]->data);
+            const bool boundary=trace&&trace->prompt_tokens&&trace->position==trace->prompt_tokens-1;
+            const bool scan=boundary&&trace->intervention.scan;
+            const bool swap=boundary&&trace->intervention.input_swap&&trace->intervention_target(record.name);
+            if(scan||swap){
+                cudaStreamCaptureStatus capture{};
+                cuda_ok(cudaStreamIsCapturing(stream,&capture));
+                require(capture==cudaStreamCaptureStatusNone,"cognition requires direct dispatch");
+                std::vector<float> original(p.cols);
+                cuda_ok(cudaMemcpyAsync(original.data(),projection_input,ggml_nbytes(t->src[1]),cudaMemcpyDeviceToHost,stream));
+                cuda_ok(cudaStreamSynchronize(stream));
+                for(float v:original)require(std::isfinite(v),"nonfinite cognition input");
+                ++trace->intervention_visits;
+                if(scan)trace->layer_inputs.push_back({record.name,std::move(original)});
+                else{
+                    require(trace->input_applied==0&&trace->intervention.replacement.size()==p.cols,
+                        "ambiguous or mismatched cognition input binding");
+                    trace->full_input=std::move(original);
+                    cuda_ok(cudaMalloc(reinterpret_cast<void**>(&replacement.data),ggml_nbytes(t->src[1])));
+                    cuda_ok(cudaMemcpyAsync(replacement.data,trace->intervention.replacement.data(),
+                        ggml_nbytes(t->src[1]),cudaMemcpyHostToDevice,stream));
+                    projection_input=replacement.data;++trace->input_applied;
+                }
+            }
+            const bool memo_enabled=!(trace&&trace->intervention.enabled())&&record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
                (!*s.memo_stream_||*s.memo_stream_==stream);
             if(memo_enabled){
                 *s.memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
-                    static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
+                    projection_input,ggml_nbytes(t->src[1]),
                     static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream,s.memo_,record.memo_id));
             }else cuda_ok(roots::rax2::runtime::submit(p,0,t->src[0]->data,p.weight_bytes,
-                static_cast<const float*>(t->src[1]->data),ggml_nbytes(t->src[1]),
+                projection_input,ggml_nbytes(t->src[1]),
                 static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream));
             if(trace){
                 // Copy the cache key before another native invocation. In
@@ -161,7 +190,7 @@ template<class Owner> class BasicRaxLive {
                 if(trace->want_samples()&&p.cols>=x.size()&&p.rows>=y.size()){
                     cudaStreamCaptureStatus status{};
                     if(cudaStreamIsCapturing(stream,&status)==cudaSuccess&&status==cudaStreamCaptureStatusNone){
-                        const auto a=cudaMemcpyAsync(x.data(),t->src[1]->data,sizeof(x),cudaMemcpyDeviceToHost,stream);
+                        const auto a=cudaMemcpyAsync(x.data(),projection_input,sizeof(x),cudaMemcpyDeviceToHost,stream);
                         const auto b=cudaMemcpyAsync(y.data(),t->data,sizeof(y),cudaMemcpyDeviceToHost,stream);
                         const auto c=cudaStreamSynchronize(stream);
                         sampled=a==cudaSuccess&&b==cudaSuccess&&c==cudaSuccess;
@@ -172,6 +201,12 @@ template<class Owner> class BasicRaxLive {
                 trace->add(p.type,p.rows,p.cols,unsigned(p.route),record.name.c_str(),
                     t->src[1]->name,t->name,executable,memo_enabled,sampled,x,y,
                     trace->tensor(t->src[1]),trace->tensor(t));
+            }
+            if(swap){
+                trace->full_output.resize(p.rows);
+                cuda_ok(cudaMemcpyAsync(trace->full_output.data(),t->data,ggml_nbytes(t),cudaMemcpyDeviceToHost,stream));
+                cuda_ok(cudaStreamSynchronize(stream));
+                for(float v:trace->full_output)require(std::isfinite(v),"nonfinite cognition output");
             }
             ++s.launched_;++record.backend_submitted;return 1;
         }catch(...){s.owner_.failure=std::current_exception();return -1;}
