@@ -12,6 +12,7 @@
 #include "persistent-memo.h"
 #include "cognition-trace.h"
 #include "cognition-topology.h"
+#include "cognition-bridge.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include "../roots-llama/model-topology.h"
@@ -461,6 +462,7 @@ class Hook{
     Executor* cache_;
     std::exception_ptr failure_;
     std::map<std::string,unsigned> seen_,executed_;
+    roots::rax2::cognition::bridges::Capture bridge_;
     static Hook& self(void* u){return *static_cast<Hook*>(u);}
     bool target(const ggml_tensor* w)const{return catalog_.find(w)!=nullptr;}
     bool node(const ggml_tensor* t)const{return t&&target(t->src[0]);}
@@ -518,10 +520,18 @@ class Hook{
             return true;
         }catch(...){h.failure_=std::current_exception();return false;}
     }
-    static int window(void* u,ggml_backend_t,ggml_tensor* const* nodes,int n)noexcept{
-        auto& h=self(u);for(int i=0;i<n;++i)if(h.node(nodes[i]))return i?i:1;return n;
+    static int window(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
+        auto& h=self(u);for(int i=0;i<n;++i)if(h.node(nodes[i])){n=i?i:1;break;}
+        return roots::rax2::cognition::bridges::limit(b,nodes,n);
     }
-    static bool prepare(void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return true;}
+    static bool prepare(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
+        auto& h=self(u);try{h.bridge_.before(b,nodes,n);return true;}
+        catch(...){h.failure_=std::current_exception();return false;}
+    }
+    static bool after_stock(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
+        auto& h=self(u);try{h.bridge_.after(b,nodes,n);return true;}
+        catch(...){h.failure_=std::current_exception();return false;}
+    }
     static int dispatch(void* u,ggml_backend_t b,ggml_tensor* const* nodes,int n)noexcept{
         auto& h=self(u);
         try{
@@ -533,7 +543,7 @@ class Hook{
             h.cache_->execute(*spec,b,nodes[0],p);return 1;
         }catch(...){h.failure_=std::current_exception();return -1;}
     }
-    roots_live_graph_hook hook_{this,check,window,prepare,dispatch,true,nullptr};
+    roots_live_graph_hook hook_{this,check,window,prepare,dispatch,true,after_stock};
 public:
     Hook(const Catalog& c,Executor* cache):catalog_(c),cache_(cache){}
     void decode(llama_context* ctx,Token token){

@@ -1,4 +1,5 @@
 #pragma once
+#include "cognition-bridge.h"
 // Reuse the RCT dense projection executor with an ordinary, fully backed
 // model owner. No omitted RCT weights and no MoE expert leases.
 namespace runnable {
@@ -17,9 +18,26 @@ struct DenseProjectionOwner {
         [](void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return true;},
         [](void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return 0;},
         true,nullptr};
+    roots::rax2::cognition::bridges::Capture bridge;
+    roots_live_graph_hook bridge_hook{
+        this,
+        [](void*,ggml_backend_t,ggml_tensor* const*,int,ggml_tensor* const*,int)noexcept{return true;},
+        [](void*,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+            return roots::rax2::cognition::bridges::limit(b,n,count);},
+        [](void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+            auto& owner=*static_cast<DenseProjectionOwner*>(u);
+            try{owner.bridge.before(b,n,count);return true;}
+            catch(...){owner.failure=std::current_exception();return false;}},
+        [](void*,ggml_backend_t,ggml_tensor* const*,int)noexcept{return 0;},
+        true,
+        [](void* u,ggml_backend_t b,ggml_tensor* const* n,int count)noexcept{
+            auto& owner=*static_cast<DenseProjectionOwner*>(u);
+            try{owner.bridge.after(b,n,count);return true;}
+            catch(...){owner.failure=std::current_exception();return false;}}};
     void decode(llama_context* ctx,Token token,bool audit){
         failure=nullptr;
-        auto prev=roots_live_graph_set(audit?&hook:nullptr);
+        auto prev=roots_live_graph_set(audit?&hook:
+            roots::rax2::cognition::bridges::capture_enabled()?&bridge_hook:nullptr);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
         const auto result=llama_decode(ctx,llama_batch_get_one(&token,1));
         llama_synchronize(ctx);
