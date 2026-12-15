@@ -194,6 +194,38 @@ def service(a):
         if a.rax!="plan":cmd.extend(["--rax-live","0" if a.rax=="off" else "4","--rax-backend-filter","all" if a.rax=="off" else a.rax])
     return subprocess.run(cmd,env=env,check=False).returncode
 
+def encoded_checkpoint(cache,key):
+    return cache/"encoded-v1"/key
+
+def restore_encoded(checkpoint,image,log,identity):
+    try:
+        record=json.loads((checkpoint/"complete.json").read_text(encoding="utf-8"))
+        if record["identity"]!=identity:return False
+        src=checkpoint/"matrix.rwm";report=checkpoint/"encode.log"
+        if src.stat().st_size!=record["bytes"] or sha(src)!=record["sha256"] or sha(report)!=record["log_sha256"]:
+            return False
+        shutil.copyfile(src,image);shutil.copyfile(report,log)
+        return True
+    except (OSError,ValueError,KeyError,TypeError):
+        return False
+
+def save_encoded(checkpoint,image,log,identity,digest):
+    # Publish only after the native encoder and every required tile audit
+    # succeed. An interrupted encoder cannot create a usable checkpoint.
+    checkpoint.parent.mkdir(parents=True,exist_ok=True)
+    if checkpoint.exists():return
+    tmp=Path(tempfile.mkdtemp(prefix="matrix-",dir=checkpoint.parent))
+    try:
+        shutil.copyfile(image,tmp/"matrix.rwm")
+        shutil.copyfile(log,tmp/"encode.log")
+        atomic_json(tmp/"complete.json",dict(identity=identity,bytes=image.stat().st_size,
+            sha256=digest,log_sha256=sha(tmp/"encode.log")))
+        try:tmp.rename(checkpoint)
+        except OSError:
+            if not checkpoint.exists():raise
+    finally:
+        if tmp.exists():shutil.rmtree(tmp)
+
 def native_failure(code,log):
     if code==0:return ""
     with log.open("rb") as f:
@@ -427,11 +459,25 @@ def encode_rct(a,entry,source,info,engine,probe):
         if a.resident_compile:encoder_env["ROOTS_RCT_ADAPTIVE_ERROR"]=str(a.adaptive_error)
         for row in selected:
             progress("matrix",row[0],row[-1],((row[1]+2047)//2048)*((row[2]+4095)//4096),"queued")
+        probe_digest=sha(probe)
         def encode(row):
-            i=row[0];image=weights/f"{i}.rwm"
+            i=row[0];image=weights/f"{i}.rwm";log=entry/f"encode-{i}.log"
+            # Exact source, encoder binary, selected geometry, calibration and
+            # arithmetic policy identify the encoded matrix, not server flags.
+            activation=work/f"{i}.rch"
+            identity=dict(source=a.source_sha,probe=probe_digest,row=list(row),activation=sha(activation),
+                encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,
+                refine_passes=a.refine_passes,adaptive_error=a.adaptive_error if a.resident_compile else None)
+            key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
+            checkpoint=encoded_checkpoint(a.cache.resolve(),key)
             progress("matrix_state",i,"encoding")
-            print(f"rct_encode_start=yes matrix={i} tensor={row[-1]}",flush=True)
-            report=run([probe,"encode",package/"base.gguf",selection,i,work,image],entry/f"encode-{i}.log",timeout=7200,env=encoder_env)
+            reused=restore_encoded(checkpoint,image,log,identity)
+            if reused:
+                print(f"rct_encode_reused=yes matrix={i} tensor={row[-1]}",flush=True)
+                report=log.read_text(encoding="utf-8",errors="replace")
+            else:
+                print(f"rct_encode_start=yes matrix={i} tensor={row[-1]}",flush=True)
+                report=run([probe,"encode",package/"base.gguf",selection,i,work,image],log,timeout=7200,env=encoder_env)
             if a.encoder=="cuda":
                 assignments=fields(report,"rct_gpu_assign=yes")
                 fallbacks=fields(report,"rct_gpu_assign_fallback=yes")
@@ -442,7 +488,11 @@ def encode_rct(a,entry,source,info,engine,probe):
                 require(len(encoded)==1 and len(audits)==int(encoded[0]["tiles"]),"GPU tile audit coverage incomplete")
             n=image.stat().st_size
             require(0<n<=256*MIB,"RCT archive exceeds runtime bound")
-            result=(i,n,sha(image))
+            encoded=fields(report,"rct_whole_matrix_encoded=yes")
+            require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and int(encoded[0]["stored_bytes"])==n,"encoded matrix completion report mismatch")
+            digest=sha(image)
+            if not reused:save_encoded(checkpoint,image,log,identity,digest)
+            result=(i,n,digest)
             progress("matrix_state",i,"complete")
             return result
         records_by_id={}
@@ -1129,6 +1179,24 @@ def self_test():
             previous=main([action,"fixture.gguf"])
             assert not previous.resident_compile and previous.format=="auto"
             assert main([action,"fixture.gguf","--resident-compile"]).resident_compile
+    with tempfile.TemporaryDirectory() as tmp:
+        cache=Path(tmp);entry=cache/"entry";entry.mkdir()
+        package=entry/"package";package.mkdir();(package/"package.rct").touch()
+        plan=entry/"model.plan.json"
+        atomic_json(plan,dict(config=dict(format="rct",source=dict(path="fixture.gguf")),package=str(package)))
+        register_plan(cache,"devstral",plan)
+        assert resolve_model_plan(cache,"devstral")==plan
+        assert resolve_model_plan(cache,"fixture")==plan
+        assert resolve_model_plan(cache,None)==plan
+        image=entry/"matrix.rwm";log=entry/"encode.log"
+        image.write_bytes(b"weights");log.write_text("complete",encoding="utf-8")
+        identity={"test":1};checkpoint=encoded_checkpoint(cache,"fixture")
+        save_encoded(checkpoint,image,log,identity,sha(image))
+        assert restore_encoded(checkpoint,entry/"restored.rwm",entry/"restored.log",identity)
+        assert (entry/"restored.rwm").read_bytes()==b"weights"
+        assert not restore_encoded(checkpoint,entry/"restored.rwm",entry/"restored.log",{"test":2})
+        (checkpoint/"matrix.rwm").write_bytes(b"corrupt")
+        assert not restore_encoded(checkpoint,entry/"restored.rwm",entry/"restored.log",identity)
     print("roots_model_plan_self_test=yes")
     return 0
 
@@ -1228,7 +1296,11 @@ def main(argv=None):
     if a.action=="models":return list_models(a)
     if a.action=="serve":return service(a)
     if a.action=="run":
-        if a.name:a.plan=resolve_model_plan(a.cache,a.name)
+        if a.name:
+            a.plan=resolve_model_plan(a.cache,a.name)
+            # A named plan remains usable after a runtime upgrade. Native
+            # manifest and backend admission checks still run; no reencoding.
+            if a.host is None:a.host=native_executable("roots-rct")
         return replay(a)
     if a.action=="requalify":return requalify(a)
     if a.action=="qualify-stream":return qualify_stream(a)
