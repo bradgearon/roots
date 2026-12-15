@@ -584,6 +584,9 @@ def main(argv=None):
     args=sys.argv[1:] if argv is None else argv
     if args[:1]==["invoke-group"]:
         return groups.invoke(args[1:])
+    if args[:1]==["consolidate"]:
+        from roots_cognition_consolidate import main as consolidate_main
+        return consolidate_main(args[1:])
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))
