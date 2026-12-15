@@ -1,6 +1,7 @@
 // Native process transport for the retained C++ model API.
 // No HTTP socket, remote file loading, or raw pointer RPC here.
 #include "model-runtime-api.h"
+#include "cognition-bridge-replay.h"
 
 namespace {
 using namespace rax_page;
@@ -51,6 +52,8 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
+        return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
     need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
     const auto layers=arg_uint(argv[2],1,256),capacity=arg_uint(argv[3],128,131072);

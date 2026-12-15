@@ -60,6 +60,12 @@ int main(int argc,char** argv)try{
         catch(const std::exception&){invalid=true;}
         need(invalid);
     }
+    std::istringstream bridge_plan("bridge");
+    auto bridge=Intervention::parse(bridge_plan);
+    need(bridge.enabled()&&bridge.scan&&bridge.bridges&&!bridge.input_swap);
+    Trace bridges(1);bridges.intervention=bridge;bridges.step(0);
+    bridges.bridge_file="fixture.rxb";bridges.bridge_records=1;bridges.bridge_bytes=128;
+    bridges.write("bridge_fixture",0,true);
     Trace layers(1);layers.intervention=scan;layers.step(0);
     layers.layer_inputs.push_back({"layer",{1,2,3}});
     layers.write("scan_fixture",0,true);

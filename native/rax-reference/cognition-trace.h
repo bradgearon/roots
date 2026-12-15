@@ -50,17 +50,17 @@ inline void json_string(std::ostream& out,std::string_view s){
 struct Intervention {
     std::string binding;
     unsigned expert{};
-    bool zero=false,scan=false,input_swap=false;
+    bool zero=false,scan=false,input_swap=false,bridges=false;
     std::vector<float> replacement;
     bool enabled()const noexcept{return scan||!binding.empty();}
-    const char* mode()const noexcept{return scan?"scan":input_swap?"input":zero?"zero":"observe";}
+    const char* mode()const noexcept{return bridges?"bridge":scan?"scan":input_swap?"input":zero?"zero":"observe";}
     static Intervention parse(std::istream& in){
         Intervention p;std::string mode,extra;
         in.imbue(std::locale::classic());
         if(!(in>>mode))throw std::runtime_error("empty cognition intervention plan");
-        if(mode=="scan"){
+        if(mode=="scan"||mode=="bridge"){
             if(in>>extra)throw std::runtime_error("invalid scan plan");
-            p.scan=true;return p;
+            p.scan=true;p.bridges=mode=="bridge";return p;
         }
         if(!(in>>p.binding)||p.binding.size()>255)
             throw std::runtime_error("invalid cognition binding");
@@ -120,6 +120,8 @@ struct Trace {
     std::vector<GraphNode> graph_nodes;
     std::unordered_set<unsigned> graph_seen;
     bool graph_truncated=false;
+    std::string bridge_file;
+    std::size_t bridge_records=0,bridge_bytes=0,bridge_budget_skips=0;
     bool intervention_target(std::string_view binding)const noexcept{
         return intervention.enabled()&&prompt_tokens&&position==prompt_tokens-1&&
             binding==intervention.binding;
@@ -221,7 +223,10 @@ struct Trace {
                     for(std::size_t j=0;j<v.size();++j){if(j)out<<',';out<<v[j];}
                     out<<"]}";
                 }
-                out<<"],\"graph_truncated\":"<<(graph_truncated?"true":"false")
+                out<<"],\"bridge_file\":";str(bridge_file);
+                out<<",\"bridge_records\":"<<bridge_records<<",\"bridge_bytes\":"<<bridge_bytes
+                   <<",\"bridge_budget_skips\":"<<bridge_budget_skips;
+                out<<",\"graph_truncated\":"<<(graph_truncated?"true":"false")
                    <<",\"graph_nodes\":[";
                 for(std::size_t i=0;i<graph_nodes.size();++i){
                     if(i)out<<',';const auto& n=graph_nodes[i];
