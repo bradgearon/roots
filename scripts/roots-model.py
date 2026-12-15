@@ -495,7 +495,23 @@ def service(a):
         cmd=[str(engine),"--plan",str(plan),"--serve","--port",str(a.port),*common]
         if a.context is not None:cmd.extend(["--ctx",str(a.context)])
         if a.selection:cmd.extend(["--selection",a.selection])
-        if a.map:cmd.extend(["--map",str(a.map.resolve(strict=True))])
+        compact=(Path(p["package"])/"compact.zero-blocks").is_file()
+        if not compact:
+            source=Path(p["config"]["source"]["path"])
+            if not source.is_file():source=Path(p["package"])/"base.gguf"
+            policy=a.map_policy
+            storage=p["config"].get("storage","auto")
+            selected=None
+            if policy!="mapped" and (a.map or storage!="mapped"):
+                selected=choose_storage_map(source,a.map,policy,engine)
+            if selected:
+                cmd.extend(array_flags(selected))
+            else:
+                # Override any stale map and saved route. Do not alter the
+                # published model or its original qualification metadata.
+                require(not a.map or policy!="mapped","--map conflicts with --map-policy mapped")
+                cmd.extend(["--startup-route","mapped"])
+        elif a.map:raise ValueError("Packed compact plans require their existing packed map; use an ordinary RCT bundle for repair")
         if a.rax!="plan":cmd.extend(["--rax-live","0" if a.rax=="off" else "4","--rax-backend-filter","all" if a.rax=="off" else a.rax])
     return subprocess.run(cmd,env=env,check=False).returncode
 
@@ -1047,19 +1063,107 @@ def compile_storage_map(model,explicit,storage,compile_only):
         return None
     return preferred_map(model)
 
+def adjacent_maps(model):
+    return list(dict.fromkeys([Path(str(model)+".tuned.rootsmap"),model.with_suffix(".rootsmap"),Path(str(model)+".rootsmap")]))
+
+def map_hint(model,manifest):
+    return f'roots.cmd rootsmap "{model}" --repair --map "{manifest}"'
+
+def old_map_channels(manifest):
+    # Original tuning weights are not stored in ROOTS_STRIPE_1.
+    # Recover the observed per-lane byte shares and original shard parents.
+    # Do not silently drop a missing drive or switch to unrelated disks.
+    with manifest.open(encoding="utf-8") as stream:
+        header=stream.readline().split()
+        require(len(header)==5 and header[0]=="ROOTS_STRIPE_1","invalid map header; specify --cache-channel for each desired drive")
+        lanes=int(header[3]);count=int(header[4])
+        require(1<=lanes<=16 and 1<=count<=1000000,"invalid map lane/stripe count")
+        paths=[]
+        for _ in range(lanes):
+            path=json.loads(stream.readline())
+            require(isinstance(path,str) and Path(path).is_absolute(),"invalid old shard path")
+            paths.append(Path(path))
+        totals=[0]*lanes
+        for _ in range(count):
+            logical,physical,n,lane=map(int,stream.readline().split())
+            require(0<=lane<lanes and n>0,"invalid old stripe")
+            totals[lane]+=n
+    # Use the parent of the private shard directory as the new cache root
+    # only if the parent is available. Preserve the original drive.
+    maximum=max(totals)
+    require(maximum>0 and all(totals),"empty old lane; specify --cache-channel")
+    roots=[path.parent.parent for path in paths]
+    require(len(set(roots))==lanes,"ambiguous original cache roots; specify --cache-channel")
+    return [(root,max(1,round(total/maximum*10000))) for root,total in zip(roots,totals)]
+
+def repair_rootsmap(model,manifest,engine,channels=None):
+    model=model.resolve(strict=True);manifest=manifest.absolute()
+    require(manifest.is_file(),"repair requires an existing manifest")
+    before=opt.identity(manifest,True)
+    source_before=opt.identity(model)
+    if channels is None:
+        try:channels=old_map_channels(manifest)
+        except (OSError,ValueError,TypeError) as ex:
+            raise ValueError(f"Cannot recover old array layout: {ex}. Supply --cache-channel PATH WEIGHT for each drive.") from ex
+    planned=opt.plan_cache_channels(model.stat().st_size,channels)
+    require(len(planned)==len(channels),"Not all requested array drives have space or are available; free space or supply explicit --cache-channel PATH WEIGHT. Old map unchanged.")
+    stamp=str(time.time_ns())
+    candidate=manifest.with_name(manifest.name+".repair-"+stamp+".rootsmap")
+    backup=manifest.with_name(manifest.name+".backup-"+stamp)
+    print("Rebuilding RootsMap on:",flush=True)
+    for directory,weight in planned:print(f"  {directory} (relative weight {weight})",flush=True)
+    print("Original manifest and shards remain intact until the replacement passes its storage check.",flush=True)
+    opt.prepare_map(engine,model,candidate,planned)
+    require(opt.identity(model)==source_before,"source changed during rebuild; old map unchanged")
+    require(opt.identity(manifest,True)==before,"old manifest changed during rebuild; refusing replacement")
+    require(opt.map_problem(model,candidate) is None,"replacement map invalid; old map unchanged")
+    shutil.copy2(manifest,backup)
+    os.replace(candidate,manifest)
+    print(f"RootsMap repaired: {manifest}\nPrevious manifest: {backup}\nPrevious shards retained; remove only when no runtime uses them.",flush=True)
+    return manifest
+
+def choose_storage_map(model,explicit,policy,engine,channels=None,create=False):
+    model=Path(model).resolve(strict=True)
+    candidates=[Path(explicit).absolute()] if explicit else adjacent_maps(model)
+    bad=[]
+    for manifest in candidates:
+        if not manifest.is_file():
+            if explicit:raise ValueError(f"RootsMap not found: {manifest}. Run roots.cmd rootsmap \"{model}\" to create one.")
+            continue
+        problem=opt.map_problem(model,manifest)
+        if problem is None:return manifest
+        bad.append((manifest,problem))
+        print(f"RootsMap needs attention: {manifest}\n  {problem}\n  Repair: {map_hint(model,manifest)}",file=sys.stderr,flush=True)
+    if bad:
+        manifest,problem=bad[0]
+        if policy=="repair":return repair_rootsmap(model,manifest,engine,channels)
+        if policy=="ask" and sys.stdin.isatty():
+            answer=input("Rebuild RootsMap using the original array drives? [y/N] ").strip().lower()
+            if answer in ("y","yes"):return repair_rootsmap(model,manifest,engine,channels)
+        if explicit or policy=="fail" or create:
+            raise ValueError(f"RootsMap not repaired. {map_hint(model,manifest)}")
+        print("Using mapped-file storage for this launch. Existing array was not modified.",file=sys.stderr,flush=True)
+    return None
+
 def treemap(a):
     model=a.model.resolve(strict=True)
     require(model.is_file() and model.suffix.lower()==".gguf","single GGUF required")
     require(not re.search(r"-\d{5}-of-\d{5}\.gguf$",model.name,re.I),"split GGUF unsupported")
     size,_,_,meta=gguf.catalog(model)
     require(meta.get("split.count",1)==1,"split GGUF unsupported")
-    existing=preferred_map(model,a.map)
-    reused=existing is not None
-    if not reused:
-        engine=(a.engine or ROOT/"build/rct/Release/roots-rct.exe").resolve(strict=True)
+    channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
+    target=Path(a.map).absolute() if a.map else next((p for p in adjacent_maps(model) if p.is_file()),None)
+    if a.check:
+        require(target is not None and target.is_file(),"No RootsMap exists; run roots.cmd rootsmap MODEL")
+        problem=opt.map_problem(model,target)
+        require(problem is None,f"{target}: {problem}. Repair: {map_hint(model,target)}")
+        print(f"RootsMap ready: {target}",flush=True);return 0
+    engine=native_executable("roots-rct",a.engine)
+    existing=choose_storage_map(model,a.map,"repair" if a.repair else "ask",engine,channels,create=True)
+    reused=existing is not None and not a.repair
+    if existing is None:
         output=(a.output or Path(str(model)+".rootsmap")).resolve()
         require(not output.exists(),"refusing to overwrite an existing map")
-        channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
         existing=opt.prepare_map(engine,model,output,channels)
     elif a.output and a.output.resolve()!=existing:
         raise ValueError("Matching map already exists; reuse it instead of duplicating shards: "+str(existing))
@@ -1730,6 +1834,7 @@ def main(argv=None):
     serve.add_argument("--cache",type=Path,default=model_cache())
     serve.add_argument("--host",type=Path)
     serve.add_argument("--map",type=Path)
+    serve.add_argument("--map-policy",choices=("ask","repair","mapped","fail"),default="ask",help="Repair incompatible RootsMap interactively or explicitly; mapped disables array discovery")
     serve.add_argument("--raw",action="store_true",help="Explicitly serve a raw GGUF through RAX")
     serve.add_argument("--port",type=int,default=18083)
     serve.add_argument("--context",type=int)
@@ -1806,6 +1911,9 @@ def main(argv=None):
     m=sub.add_parser("treemap",aliases=["rootsmap"],help="Reuse or create an independent weighted model storage array")
     m.add_argument("model",type=Path);m.add_argument("--map",type=Path)
     m.add_argument("--output",type=Path);m.add_argument("--engine",type=Path)
+    map_action=m.add_mutually_exclusive_group()
+    map_action.add_argument("--repair",action="store_true",help="Rebuild an incompatible map, preserving previous shards")
+    map_action.add_argument("--check",action="store_true",help="Explain map geometry/content mismatch without changing files")
     m.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
     a=p.parse_args(argv)
     if a.action=="self-test":return self_test()

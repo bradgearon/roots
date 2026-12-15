@@ -97,35 +97,39 @@ def find_maps(roots, limit=256):
                         return sorted(set(maps))
     return sorted(set(maps))
 
-def matching_map(model, candidate):
+def matching_map(model, candidate, diagnostic=None):
     """Validate complete map geometry, then compare deterministic samples.
     This is a discovery check, not a full cryptographic model comparison.
     """
+    def fail(reason):
+        if diagnostic is not None:diagnostic.append(reason)
+        return False
     model=Path(model)
     candidate=Path(candidate)
     size=model.stat().st_size
     if candidate.stat().st_size>128*1024*1024:
-        return False
+        return fail("manifest exceeds size limit")
     with candidate.open(encoding="utf-8") as f:
         header=f.readline().split()
         if len(header)!=5 or header[0]!="ROOTS_STRIPE_1":
-            return False
+            return fail("invalid or unsupported RootsMap header")
         logical,stripe,lanes,count=map(int,header[1:])
-        if logical!=size or not 0<stripe<=64*1024*1024 or not 1<=lanes<=16 or not 1<=count<=1000000:
-            return False
+        if logical!=size:return fail(f"model size changed: map={logical} bytes, source={size} bytes")
+        if not 0<stripe<=64*1024*1024 or not 1<=lanes<=16 or not 1<=count<=1000000:
+            return fail("invalid stripe geometry")
         if count!=(size+stripe-1)//stripe:
-            return False
+            return fail("stripe count does not cover source")
         paths=[]
         for _ in range(lanes):
             line=f.readline().strip()
             if not re.fullmatch(r'"(?:[^"\\]|\\["\\])*"',line):
                 return False
             path=Path(re.sub(r'\\(["\\])',r'\1',line[1:-1]))
-            if not path.is_absolute() or not path.is_file():
-                return False
+            if not path.is_absolute():return fail(f"nonabsolute shard path: {path}")
+            if not path.is_file():return fail(f"missing or inaccessible shard: {path}")
             paths.append(path)
         if len(set(paths))!=lanes:
-            return False
+            return fail("duplicate shard paths")
         sample_size=min(size,65536)
         offsets=sorted({(size-sample_size)*i//8 for i in range(9)})
         wanted={j for off in offsets for j in range(off//stripe,(off+sample_size-1)//stripe+1)}
@@ -135,16 +139,17 @@ def matching_map(model, candidate):
         for j in range(count):
             vals=f.readline().split()
             if len(vals)!=4:
-                return False
+                return fail(f"invalid stripe record {j}")
             logical_off,physical,n,lane=map(int,vals)
             if not 0<=lane<lanes or logical_off!=at or physical!=totals[lane] or n!=min(stripe,size-at) or n<=0:
-                return False
+                return fail(f"stripe geometry mismatch at record {j}")
             if j in wanted:
                 selected[j]=(physical,n,lane)
             totals[lane]+=n
             at+=n
-        if at!=size or f.read(1) or any(path.stat().st_size!=n for path,n in zip(paths,totals)):
-            return False
+        if at!=size or f.read(1):return fail("manifest coverage or trailing data mismatch")
+        for path,n in zip(paths,totals):
+            if path.stat().st_size!=n:return fail(f"shard length mismatch: {path}; expected {n}, got {path.stat().st_size}")
     from contextlib import ExitStack
     with ExitStack() as stack:
         original=stack.enter_context(model.open("rb"))
@@ -159,18 +164,25 @@ def matching_map(model, candidate):
                 shards[lane].seek(physical+rel)
                 data=shards[lane].read(take)
                 if len(data)!=take:
-                    return False
+                    return fail(f"short read from shard {paths[lane]} at {physical+rel}")
                 parts.append(data);pos+=take;left-=take
             if b"".join(parts)!=expected:
-                return False
+                return fail(f"source/shard content mismatch at logical byte {off}; rebuild from original GGUF")
     return True
+
+def map_problem(model,candidate):
+    reasons=[]
+    try:
+        if matching_map(model,candidate,reasons):return None
+        return reasons[0] if reasons else "invalid manifest or shard path"
+    except (OSError,ValueError,UnicodeError) as ex:return str(ex)
 
 def discover_map(model, roots, explicit=None, inventory=None):
     model=Path(model).resolve(strict=True)
     if explicit:
         candidate=Path(explicit).resolve(strict=True)
-        if not matching_map(model,candidate):
-            raise ValueError("Explicit RootsMap failed model geometry/sample verification")
+        problem=map_problem(model,candidate)
+        if problem:raise ValueError(f"RootsMap {candidate}: {problem}. Use roots rootsmap MODEL --repair --map PATH.")
         return candidate
     adjacent=model.with_suffix(".rootsmap")
     if adjacent.is_file() and matching_map(model,adjacent):

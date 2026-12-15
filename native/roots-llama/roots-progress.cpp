@@ -318,7 +318,7 @@ int unified(int argc,wchar_t** argv){
     if(argc<2||std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h"){
         std::cout<<"roots.exe compile MODEL.gguf [options] (adaptive resident RCT by default)\n"
             <<"  --legacy-compile selects the previous limited-matrix compiler\n"
-            <<"roots.exe treemap MODEL.gguf\n"
+            <<"roots.exe rootsmap MODEL.gguf [--check | --repair] [--map PATH]\n"
             <<"roots.exe model-cache [DIRECTORY]\n"
             <<"roots.exe models [--json]\n"
             <<"roots.exe pack [NAME] [--name NAME] (publish existing plan as one .rct file)\n"
