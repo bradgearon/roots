@@ -84,11 +84,21 @@ template<class Owner> class BasicRaxLive {
     enum class GeometryReason : unsigned { valid,stream,operation,omitted,weight_view,quant,shape,dtype,batch,stride,pointer,extra_source,name,ownership,plan,extent,alias,count };
     static constexpr const char* geometry_reason_names[]={"valid","stream","operation","omitted","weight_view","quant","shape","dtype","batch","stride","pointer","extra_source","name","ownership","plan","extent","alias"};
     std::array<std::uint64_t,unsigned(GeometryReason::count)> geometry_reasons_{},ffn_geometry_reasons_{};
+    // 0: nontrivial higher dimensions; 1..128: exact token count;
+    // 129: larger batches. Bounded telemetry, no allocation in the graph.
+    std::array<std::uint64_t,130> rejected_batch_sizes_{},rejected_ffn_batch_sizes_{};
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
     void rejected(const ggml_tensor* t,GeometryReason reason)noexcept{
         ++backend_geometry_rejected_;++geometry_reasons_[unsigned(reason)];
-        if(t&&t->src[0]&&std::string_view(t->src[0]->name).find(".ffn_")!=std::string_view::npos)
-            ++ffn_geometry_reasons_[unsigned(reason)];
+        const bool ffn=t&&t->src[0]&&std::string_view(t->src[0]->name).find(".ffn_")!=std::string_view::npos;
+        if(ffn)++ffn_geometry_reasons_[unsigned(reason)];
+        if(reason==GeometryReason::batch&&t&&t->src[1]){
+            const auto* x=t->src[1];
+            const auto n=x->ne[1];
+            const unsigned bucket=x->ne[2]!=1||x->ne[3]!=1||t->ne[2]!=1||t->ne[3]!=1||t->ne[1]!=n||n<=0
+                ?0u:n>128?129u:unsigned(n);
+            ++rejected_batch_sizes_[bucket];if(ffn)++rejected_ffn_batch_sizes_[bucket];
+        }
     }
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     // Different legal FP32 reduction orders can differ by a few ULPs.
@@ -762,6 +772,7 @@ public:
         launched_=routed_submissions_=backend_prepared_reuses_=backend_pair_claims_=backend_glu_groups_=0;
         backend_geometry_rejected_=backend_unqualified_=backend_filtered_=backend_stream_rejected_=0;
         geometry_reasons_.fill(0);ffn_geometry_reasons_.fill(0);
+        rejected_batch_sizes_.fill(0);rejected_ffn_batch_sizes_.fill(0);
     }
     std::uint64_t backend_prepared_reuses()const{return backend_prepared_reuses_;}
     std::uint64_t backend_pair_claims()const{return backend_pair_claims_;}
@@ -793,6 +804,15 @@ public:
         for(unsigned i=1;i<unsigned(GeometryReason::count);++i)if(geometry_reasons_[i])
             std::cerr<<"rax_geometry_rejection=yes reason="<<geometry_reason_names[i]
                 <<" host_visits="<<geometry_reasons_[i]<<" ffn_host_visits="<<ffn_geometry_reasons_[i]<<"\n";
+        for(unsigned i=0;i<rejected_batch_sizes_.size();++i)if(rejected_batch_sizes_[i])
+            std::cerr<<"rax_batch_fallback=yes tokens="<<(i==0?"higher_dimensions":i==129?"over_128":std::to_string(i))
+                <<" host_visits="<<rejected_batch_sizes_[i]<<" ffn_host_visits="<<rejected_ffn_batch_sizes_[i]
+                <<" route=stock count_scope=host_only\n";
+        std::cerr<<"rax_projection_groups=yes prepared_reuse_enabled="<<(backend_reuse_?"yes":"no")
+            <<" native_pairs_enabled="<<(backend_pairs_?"yes":"no")
+            <<" fused_glu_enabled="<<(backend_glu_?"yes":"no")
+            <<" prepared_reuses="<<backend_prepared_reuses_<<" pair_claims="<<backend_pair_claims_
+            <<" glu_groups="<<backend_glu_groups_<<" count_scope=host_only_excludes_graph_replay\n";
         require(submissions+routed_submissions_==launched_,"RAX backend coverage submission accounting");
         std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified_count
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes
