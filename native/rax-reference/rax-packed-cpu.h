@@ -78,6 +78,55 @@ inline void rax_packed_project(std::span<const uint8_t> raw,unsigned rows,unsign
 // explicit int8 oracle. Borrow existing Roots allocation spans; no weights,
 // activation quantization, extra model state or staging is introduced.
 namespace tensor=roots::memory::compute::tensor;
+#ifdef __aarch64__
+// Decode one packed block into vector registers only. The activation
+// and packed model bytes are borrowed from the existing fabric; no
+// temporary dense weight array or activation quantization.
+inline float32x4_t accumulate16(float32x4_t acc,int8x16_t codes,float scale,float bias,
+                                const unsigned char* x){
+    auto lo=vmovl_s8(vget_low_s8(codes)),hi=vmovl_s8(vget_high_s8(codes));
+    const int32x4_t lanes[4]{vmovl_s16(vget_low_s16(lo)),vmovl_s16(vget_high_s16(lo)),
+                             vmovl_s16(vget_low_s16(hi)),vmovl_s16(vget_high_s16(hi))};
+    for(unsigned j=0;j<4;++j){
+        float32x4_t a;std::memcpy(&a,x+j*16,16);
+        auto w=vsubq_f32(vmulq_n_f32(vcvtq_f32_s32(lanes[j]),scale),vdupq_n_f32(bias));
+        acc=vfmaq_f32(acc,a,w);
+    }
+    return acc;
+}
+template<tensor::dtype Type> inline float neon_row(const unsigned char* w,const unsigned char* x,unsigned cols){
+    float32x4_t acc=vdupq_n_f32(0);
+    if constexpr(Type==tensor::dtype::q4_0){
+        for(unsigned k=0;k<cols;k+=32,w+=18,x+=128){
+            auto q=vld1q_u8(w+2);const auto center=vdupq_n_s8(8);float d=tensor::read_f16(w,0);
+            auto lo=vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q,vdupq_n_u8(15))),center);
+            auto hi=vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q,4)),center);
+            acc=accumulate16(acc,lo,d,0,x);acc=accumulate16(acc,hi,d,0,x+64);
+        }
+    }else if constexpr(Type==tensor::dtype::q4_k){
+        for(unsigned k=0;k<cols;k+=256,w+=144,x+=1024){
+            float d=tensor::read_f16(w,0),dm=tensor::read_f16(w,1);auto* scales=w+4;
+            for(unsigned g=0;g<8;++g){
+                unsigned sc=g<4?scales[g]&63:(scales[g+4]&15)|((scales[g-4]>>6)<<4);
+                unsigned mn=g<4?scales[g+4]&63:(scales[g+4]>>4)|((scales[g]>>6)<<4);
+                auto* p=w+16+(g/2)*32;auto* a=x+g*128;
+                for(unsigned j=0;j<2;++j){
+                    auto q=vld1q_u8(p+16*j);
+                    q=g%2?vshrq_n_u8(q,4):vandq_u8(q,vdupq_n_u8(15));
+                    acc=accumulate16(acc,vreinterpretq_s8_u8(q),d*sc,dm*mn,a+64*j);
+                }
+            }
+        }
+    }else if constexpr(Type==tensor::dtype::q8_0){
+        for(unsigned k=0;k<cols;k+=32,w+=34,x+=128){
+            float d=tensor::read_f16(w,0);
+            acc=accumulate16(acc,vld1q_s8(reinterpret_cast<const int8_t*>(w+2)),d,0,x);
+            acc=accumulate16(acc,vld1q_s8(reinterpret_cast<const int8_t*>(w+18)),d,0,x+64);
+        }
+    }
+    return vaddvq_f32(acc);
+}
+#endif
 template<tensor::dtype Type> inline void project_rows_fp32(const runtime::Plan& p,
         const unsigned char* weights,const unsigned char* input,unsigned char* output,
         unsigned tokens,RowWorkers& workers){
@@ -87,6 +136,12 @@ template<tensor::dtype Type> inline void project_rows_fp32(const runtime::Plan& 
         workers.rows(p.rows,[&](unsigned first,unsigned last){
             for(unsigned row=first;row<last;++row){
                 float v=0;
+#ifdef __aarch64__
+                if constexpr(Type==tensor::dtype::q4_0||Type==tensor::dtype::q4_k||Type==tensor::dtype::q8_0){
+                    const auto f=tensor::format_of(Type);
+                    v=neon_row<Type>(weights+uint64_t(row)*(p.cols/f.values)*f.bytes,x,p.cols);
+                }else
+#endif
                 for(unsigned k=0;k<p.cols;++k)
                     v=std::fma(tensor::read_f32(x,k),tensor::read_quantized(Type,weights,uint64_t(row)*p.cols+k),v);
                 tensor::write_f32(y,row,v);
