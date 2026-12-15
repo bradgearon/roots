@@ -12,6 +12,7 @@
 #include "persistent-memo.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
+#include "../roots-llama/model-topology.h"
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -125,12 +126,9 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         // Match the pinned llama suffix placement: select all supported
         // gate/up expert tensors within the requested GPU layer suffix.
         // Actual CUDA graph ownership is still checked by Hook.
-        const auto arch=gguf_find_key(meta.get(),"general.architecture");
-        need(arch>=0&&gguf_get_kv_type(meta.get(),arch)==GGUF_TYPE_STRING,"GGUF architecture");
-        const std::string count_key=std::string(gguf_get_val_str(meta.get(),arch))+".block_count";
-        const auto key=gguf_find_key(meta.get(),count_key.c_str());
-        need(key>=0&&gguf_get_kv_type(meta.get(),key)==GGUF_TYPE_UINT32,"GGUF block count");
-        const auto layers=gguf_get_val_u32(meta.get(),key);
+        const auto structure=roots::model::describe(meta.get());
+        need(!structure.architecture.empty(),"GGUF architecture");
+        const auto layers=structure.blocks;
         need(layers&&layers<=256,"GGUF layer count");
         const auto first=layers-std::min(layers,gpu_layers);
         for(unsigned l=first;l<layers;++l){
@@ -144,16 +142,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         if(names.empty()&&allow_dense){
             // Empty *qualified* expert selection is not enough to classify a
             // model as dense. Reject unqualified MoE instead of masking it.
-            const std::string expert_key=std::string(gguf_get_val_str(meta.get(),arch))+".expert_count";
-            const auto experts=gguf_find_key(meta.get(),expert_key.c_str());
-            bool routed=experts>=0&&(gguf_get_kv_type(meta.get(),experts)!=GGUF_TYPE_UINT32||
-                gguf_get_val_u32(meta.get(),experts)!=0);
-            for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
-                const std::string_view name=gguf_get_tensor_name(meta.get(),i);
-                if(name.find("_exps")!=std::string_view::npos||name.find("expert")!=std::string_view::npos||
-                   name.find("ffn_gate_inp")!=std::string_view::npos)routed=true;
-            }
-            if(!routed){
+            if(structure.topology==roots::model::Topology::dense_candidate){
                 out.dense=true;out.dense_layer_bytes.resize(layers);
                 need(bool(tensors),"dense GGUF tensor metadata");
                 const auto dev=ggml_backend_dev_by_name("CUDA0");
@@ -193,7 +182,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 constexpr std::uint64_t group_margin=2ull*1024*1024;
                 for(auto& bytes:out.dense_layer_bytes){need(bytes!=0,"dense empty block");add_charge(bytes,group_margin);}
                 add_charge(out.dense_output_bytes,group_margin);
-                const std::string prefix=std::string(gguf_get_val_str(meta.get(),arch))+".";
+                const std::string prefix=structure.architecture+".";
                 auto u32=[&](const char* field,std::uint32_t fallback){
                     const auto k=gguf_find_key(meta.get(),(prefix+field).c_str());
                     return k>=0&&gguf_get_kv_type(meta.get(),k)==GGUF_TYPE_UINT32?gguf_get_val_u32(meta.get(),k):fallback;
