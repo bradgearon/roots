@@ -458,6 +458,10 @@ def list_models(a):
     return 0
 
 def native_executable(name,explicit=None):
+    if name=="roots-rax-host":
+        sys.path.insert(0,str(ROOT/"native/memory-fabric"))
+        from rax_host_build import resolve_rax_host
+        return resolve_rax_host(explicit)
     if explicit:return Path(explicit).resolve(strict=True)
     suffix=".exe" if os.name=="nt" else ""
     for directory in (ROOT/"build/rct/Release",ROOT/"build/rct",ROOT/"build/rax-live/Release",ROOT/"build/rax-live"):

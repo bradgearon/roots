@@ -21,10 +21,10 @@ if($rct -and $PSBoundParameters.ContainsKey('Model')){throw 'Choose -Plan for RC
 if(-not $rct -and [string]::IsNullOrWhiteSpace($Model)){throw 'Specify -Plan or -Model (or ROOTS_RAX_MODEL).'}
 if($rct -and $PSBoundParameters.ContainsKey('GpuLayers')){throw 'RCT worker mode owns logical GPU placement; omit -GpuLayers.'}
 if(-not $rct -and $Map){throw '-Map applies to RCT package ingress.'}
-if(-not $Selection){$Selection=if($rct){'gpu@auto+elastic+workers'}else{'26-29@auto+workers'}}
+if(-not $Selection){$Selection='gpu@auto+elastic+workers'}
 if(-not $HostExe){$HostExe=if($rct){Join-Path $PSScriptRoot '..\build\rct\Release\roots-rct.exe'}else{Join-Path $PSScriptRoot '..\build\rax-live\Release\roots-rax-host.exe'}}
 if($EnvironmentKey -and $RotateKey){throw '-RotateKey applies only to local DPAPI credentials.'}
-$exe=(Resolve-Path -LiteralPath $HostExe).Path
+$exe=if($rct){(Resolve-Path -LiteralPath $HostExe).Path}else{$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HostExe)}
 $gguf=$null
 if($rct){$Plan=(Resolve-Path -LiteralPath $Plan).Path;if($Map){$Map=(Resolve-Path -LiteralPath $Map).Path}}
 else{$gguf=(Resolve-Path -LiteralPath $Model).Path}
