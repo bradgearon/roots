@@ -35,7 +35,9 @@ def original_cases(report,model):
     recorded=pathlib.PureWindowsPath(report["model"]).name
     need(recorded==model.name,"source bridge report model differs from selected GGUF")
     cases=[row["case"] for row in report["cases"]]
-    need(1<=len(cases)<=16,"source bridge case count")
+    # Explicit paired training curricula may contain more than the ordinary
+    # four-query probe. Bound the journal and never implicitly generate extras.
+    need(1<=len(cases)<=128,"source bridge case count")
     need(all(isinstance(c,dict) and isinstance(c.get("id"),str) and c["id"]
         and isinstance(c.get("prompt"),str) and 0<len(c["prompt"])<=65536
         and c.get("expected") in ("A","B") for c in cases),"invalid recorded bridge case")

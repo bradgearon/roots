@@ -110,7 +110,7 @@ def read_trace(path,entry,api,model):
     return dict(sites=sites,vectors=vectors,answer=entry["answer"],logits=v["first_logits"],intervention=v)
 
 
-def load_run(root,model,api,trace_override=None):
+def iter_run(root,model,api,trace_override=None):
     report=json.loads((root/"bridge-report.json").read_text(encoding="utf-8"))
     need(report.get("schema")=="roots.rax.cognition.bridge-report.v1","unsupported bridge report")
     trace=trace_path(root,trace_override)
@@ -120,7 +120,6 @@ def load_run(root,model,api,trace_override=None):
         for line in f:
             e=json.loads(line);k=(e["case"]["id"],bool(e.get("bridge")))
             need(k not in entries,"ambiguous request journal");entries[k]=e
-    good=[];rejected=[]
     for row in report["cases"]:
         id=row["case"]["id"]
         try:
@@ -134,9 +133,16 @@ def load_run(root,model,api,trace_override=None):
             replay=parse_replay(log.read_text(encoding="utf-8"),v["bridge_records"])
             need(replay["exact"],"standalone bridge replay not exact")
             records=parse_archive(path.read_bytes(),replay["records"])
-            good.append(dict(id=id,observed=obs,records=records,parity=parity))
+            yield dict(id=id,case=row["case"],observed=obs,records=records,parity=parity),None
         except (OSError,ValueError,RuntimeError,KeyError) as e:
-            rejected.append(dict(id=id,reason=str(e)))
+            yield None,dict(id=id,reason=str(e))
+
+
+def load_run(root,model,api,trace_override=None):
+    good=[];rejected=[]
+    for item,error in iter_run(root,model,api,trace_override):
+        if error is not None:rejected.append(error)
+        else:good.append(item)
     return good,rejected
 
 

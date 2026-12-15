@@ -607,6 +607,18 @@ def main(argv=None):
     if args[:1]==["invoke-executable"]:
         from roots_cognition_library import invoke
         return invoke(args[1:],globals())
+    if args[:1]==["test-executable"]:
+        from roots_cognition_library import smoke
+        return smoke(args[1:],globals())
+    if args[:1]==["learn-cognition"]:
+        from roots_cognition_learn import learn
+        return learn(args[1:],globals())
+    if args[:1]==["adapt-activation"]:
+        from roots_cognition_learn import adapt
+        return adapt(args[1:],globals())
+    if args[:1]==["ask-cognition"]:
+        from roots_cognition_learn import ask
+        return ask(args[1:],globals())
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))

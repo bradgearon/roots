@@ -12,6 +12,8 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import struct
+import time
 
 from roots_cognition_routed_chain import file_sha, under
 
@@ -198,9 +200,84 @@ def invoke(argv,api):
     print("rax_cognition_executable_invoked=yes id="+g["id"]+" cases="+str(n//stride),flush=True)
     return 0
 
+
+def check_program(root,g):
+    pkg=under(root,g["package"])
+    modes={"dense_mixed":"--invoke-mixed-final","routed_chain":"--invoke-routed-chain-final"}
+    need(g["mode"]==modes.get(g["kind"]) and pkg.stat().st_size==g["package_bytes"]
+        and file_sha(pkg)==g["package_sha256"],"program contract/package mismatch")
+    need(sum(extent(x["shape"]) for x in g["inputs"])==g["input_record_bytes"] and
+        extent(g["output"]["shape"])==g["output_record_bytes"],"program port extent")
+    return pkg
+
+def perturb_record(record,ports,delta):
+    out=bytearray(record);offset=0;changed=False
+    for port in ports:
+        size=extent(port["shape"])
+        if port["dtype"]=="float32" and not changed:
+            values=struct.unpack_from(f"<{size//4}f",record,offset)
+            need(all(map(math.isfinite,values)),"nonfinite smoke input")
+            i=max(range(len(values)),key=lambda i:abs(values[i]))
+            rms=math.sqrt(sum(v*v for v in values)/len(values))
+            v=values[i]+delta*max(rms,abs(values[i]),0.01)
+            struct.pack_into("<f",out,offset+4*i,v)
+            changed=True
+        offset+=size
+    need(offset==len(record) and changed and bytes(out)!=record,"no changed FP32 input")
+    return bytes(out)
+
+def smoke(argv,api):
+    p=argparse.ArgumentParser(description="Test real execution, perturbation and deterministic repetition")
+    p.add_argument("--catalog",type=P,required=True);p.add_argument("--id",action="append")
+    p.add_argument("--out",type=P,required=True);p.add_argument("--delta",type=float,default=0.25)
+    add_build_args(p,api);a=p.parse_args(argv)
+    need(math.isfinite(a.delta) and 0<a.delta<=1,"delta must be in (0,1]")
+    root=a.catalog.resolve(strict=True).parent;data=read_json(a.catalog)
+    need(data["schema"]==SCHEMA,"unsupported executable library")
+    programs=[g for g in data["programs"] if not a.id or g["id"] in a.id]
+    need(programs and len(programs)<=32 and (not a.id or set(a.id)=={g["id"] for g in programs}),"no matching qualified programs")
+    out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);need(not any(out.iterdir()),"use fresh smoke directory")
+    host=a.host_exe.resolve(strict=True) if a.host_exe else api["build"](a)[0]
+    env=dict(os.environ,ROOTS_RAX_NATIVE_CACHE_DIR=str(root/"executables"),ROOTS_RAX_NATIVE_CACHE="1",
+        ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="1")
+    report=dict(schema="roots.rax.executable-smoke.v1",programs=[],model_loaded=False)
+    for i,g in enumerate(programs):
+        folder=out/f"{i:03d}";folder.mkdir();row=dict(id=g["id"],model=g["model"],passed=False)
+        try:
+            pkg=check_program(root,g)
+            q=P(g["qualification"].replace("\\","/"))
+            src=under(root,q/"inputs.bin");oracle=under(root,q/"final.f32")
+            with src.open("rb") as f:record=f.read(g["input_record_bytes"])
+            with oracle.open("rb") as f:expected=f.read(g["output_record_bytes"])
+            need(len(record)==g["input_record_bytes"] and len(expected)==g["output_record_bytes"],"short qualification record")
+            changed=perturb_record(record,g["inputs"],a.delta)
+            inp=folder/"inputs.bin";inp.write_bytes(record+changed+record+changed)
+            result=folder/"output.f32";start=time.perf_counter()
+            fields,keys=run(host,g["mode"],pkg,inp,result,env,folder/"invoke.log")
+            elapsed=time.perf_counter()-start
+            n=g["output_record_bytes"];raw=result.read_bytes()
+            need(fields.get("cases")=="4" and fields.get("output_mode")=="final" and len(raw)==4*n,"smoke output extent")
+            first,second,third,fourth=[raw[k*n:(k+1)*n] for k in range(4)]
+            v=struct.unpack(f"<{n//4}f",first);w=struct.unpack(f"<{n//4}f",second)
+            row.update(original_exact=first==expected,repeat_exact=first==third and second==fourth,
+                changed_coordinates=sum(first[j:j+4]!=second[j:j+4] for j in range(0,n,4)),
+                coordinates=n//4,max_abs_change=max(abs(x-y) for x,y in zip(v,w)),
+                original_preview=list(v[:8]),perturbed_preview=list(w[:8]),elapsed_seconds=elapsed,
+                native_calls=int(fields.get("native_calls","0")),native_keys=keys,
+                passed=first==expected and first==third and second==fourth and first!=second and
+                    bool(keys) and int(fields.get("native_calls","0"))>0)
+        except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError,struct.error) as exc:
+            row["reason"]=str(exc)
+        report["programs"].append(row);api["write_json"](out/"smoke-report.json",report)
+        print(json.dumps(row,allow_nan=False),flush=True)
+    return 0 if all(x["passed"] for x in report["programs"]) else 2
+
 def self_test():
     assert final_records(b"aaaabbbbccccdddd",8,4,2)==b"bbbbdddd"
     assert extent([8,2816])==90112
+    record=struct.pack("<2i3f",7,9,1.,2.,3.)
+    changed=perturb_record(record,[dict(dtype="int32",shape=[2]),dict(dtype="float32",shape=[3])],0.25)
+    assert changed[:8]==record[:8] and changed[8:]!=record[8:]
     try:final_records(b"short",8,4,2)
     except ValueError:pass
     else:raise AssertionError("invalid oracle accepted")
