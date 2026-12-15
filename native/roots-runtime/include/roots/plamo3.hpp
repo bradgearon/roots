@@ -1,0 +1,327 @@
+#pragma once
+// PLaMo-3 graph lowering into the existing Roots typed assembly.
+// Weights are resident registered ranges. Scratch and KV buffers are
+// reused, local attention has a mirrored bounded ring, and only the
+// current embedding row and logits cross the host boundary.
+#include "roots/plamo-tokenizer.hpp"
+#include "roots/projection.hpp"
+#include <chrono>
+#include <numbers>
+namespace roots::runtime {
+namespace plamo {
+namespace mem=roots::memory;
+inline void need(bool b,const std::string& m){if(!b)throw std::invalid_argument(m);}
+class Metadata {
+    const gguf_context* g_;
+public:
+    explicit Metadata(const GgufDirectory& d):g_(d.metadata()){}
+    int64_t key(const std::string& s)const{return gguf_find_key(g_,s.c_str());}
+    uint32_t u32(const std::string& s,uint32_t def=UINT32_MAX)const{
+        auto i=key(s);if(i<0){need(def!=UINT32_MAX,"missing metadata "+s);return def;}
+        need(gguf_get_kv_type(g_,i)==GGUF_TYPE_UINT32,"metadata integer "+s);return gguf_get_val_u32(g_,i);
+    }
+    float f32(const std::string& s,float def)const{
+        auto i=key(s);if(i<0)return def;
+        need(gguf_get_kv_type(g_,i)==GGUF_TYPE_FLOAT32,"metadata float "+s);
+        auto f=gguf_get_val_f32(g_,i);need(std::isfinite(f),"nonfinite metadata "+s);return f;
+    }
+    std::string str(const std::string& s,std::string def={})const{
+        auto i=key(s);if(i<0)return def;
+        need(gguf_get_kv_type(g_,i)==GGUF_TYPE_STRING,"metadata string "+s);return gguf_get_val_str(g_,i);
+    }
+    std::vector<uint32_t> layers(const std::string& s,unsigned n,uint32_t def=UINT32_MAX)const{
+        auto i=key(s);
+        if(i<0||gguf_get_kv_type(g_,i)!=GGUF_TYPE_ARRAY)return std::vector<uint32_t>(n,u32(s,def));
+        need(gguf_get_arr_type(g_,i)==GGUF_TYPE_UINT32&&gguf_get_arr_n(g_,i)==n,"per-layer metadata "+s);
+        auto* p=static_cast<const uint32_t*>(gguf_get_arr_data(g_,i));return {p,p+n};
+    }
+    std::vector<bool> windows(unsigned n,unsigned window)const{
+        std::vector<bool> flags(n,false);if(!window)return flags;
+        const std::string name="plamo3.attention.sliding_window_pattern";auto i=key(name);
+        if(i>=0&&gguf_get_kv_type(g_,i)==GGUF_TYPE_ARRAY){
+            need(gguf_get_arr_n(g_,i)==n,"SWA layer count");
+            if(gguf_get_arr_type(g_,i)==GGUF_TYPE_BOOL){
+                auto* p=static_cast<const bool*>(gguf_get_arr_data(g_,i));for(unsigned j=0;j<n;++j)flags[j]=p[j];
+            }else if(gguf_get_arr_type(g_,i)==GGUF_TYPE_UINT32){
+                auto* p=static_cast<const uint32_t*>(gguf_get_arr_data(g_,i));for(unsigned j=0;j<n;++j){need(p[j]<=1,"SWA flag");flags[j]=p[j]!=0;}
+            }else throw std::invalid_argument("SWA pattern array type");
+        }else{
+            auto period=u32(name,8);for(unsigned j=0;j<n;++j)flags[j]=period==0||(j+1)%period!=0;
+        }
+        return flags;
+    }
+};
+struct Config{
+    uint32_t dim,layers,head,context,window,orig;
+    float eps,base,local_base,factor,attn_factor,beta_fast,beta_slow;
+    std::string scaling;
+    std::vector<uint32_t> heads,kv,ff;
+    std::vector<bool> local;
+    Config(const GgufDirectory& model,unsigned requested){
+        need(model.architecture()=="plamo3","expected native plamo3 GGUF");
+        Metadata m(model);
+        dim=m.u32("plamo3.embedding_length");layers=m.u32("plamo3.block_count");
+        need(dim&&dim<=8192&&layers&&layers<=64,"PLaMo dimension/layer limit");
+        heads=m.layers("plamo3.attention.head_count",layers);
+        kv=m.layers("plamo3.attention.head_count_kv",layers,heads.front());
+        ff=m.layers("plamo3.feed_forward_length",layers);
+        need(heads.front()>0,"PLaMo head count");
+        head=m.u32("plamo3.attention.key_length",dim/heads.front());
+        need(head&&head<=256&&head%2==0&&m.u32("plamo3.attention.value_length",head)==head&&
+            m.u32("plamo3.attention.key_length_swa",head)==head&&m.u32("plamo3.attention.value_length_swa",head)==head&&
+            m.u32("plamo3.rope.dimension_count",head)==head&&m.u32("plamo3.rope.dimension_count_swa",head)==head,"PLaMo full-head RoPE geometry");
+        auto trained=m.u32("plamo3.context_length");
+        need(requested>=8&&requested<=8192&&requested<=trained,"PLaMo context limit (8..8192, model bounded)");context=requested;
+        window=m.u32("plamo3.attention.sliding_window",0);local=m.windows(layers,window);
+        eps=m.f32("plamo3.attention.layer_norm_rms_epsilon",1e-6f);
+        base=m.f32("plamo3.rope.freq_base",10000);local_base=m.f32("plamo3.rope.freq_base_swa",10000);
+        scaling=m.str("plamo3.rope.scaling.type","linear");
+        factor=m.f32("plamo3.rope.scaling.factor",1);if(scaling=="none")factor=1;
+        orig=m.u32("plamo3.rope.scaling.original_context_length",trained);
+        attn_factor=m.f32("plamo3.rope.scaling.attn_factor",1);
+        beta_fast=m.f32("plamo3.rope.scaling.yarn_beta_fast",32);beta_slow=m.f32("plamo3.rope.scaling.yarn_beta_slow",1);
+        need((scaling=="none"||scaling=="linear"||scaling=="yarn")&&eps>0&&base>1&&local_base>1&&factor>=1&&factor<=65536&&orig&&attn_factor>0&&beta_fast>beta_slow&&beta_slow>0,"PLaMo RoPE configuration");
+        need(m.f32("plamo3.rope.scaling.yarn_log_multiplier",0)==0,"unsupported PLaMo YaRN log multiplier");
+        for(unsigned i=0;i<layers;++i)need(heads[i]&&heads[i]<=64&&kv[i]&&kv[i]<=heads[i]&&heads[i]%kv[i]==0&&ff[i]&&ff[i]<=32768,"PLaMo per-layer dimensions");
+        // No approximate interpretation of extra transformed weights.
+        need(m.key("prism.hadamard.weight_blocks")<0,"transformed GGUF requires its native lowering");
+    }
+    std::vector<float> rope(unsigned position,bool sliding,unsigned repeat)const{
+        const float theta=sliding?local_base:base,scale=sliding?1.f:1.f/factor;
+        const float corr0=std::max(0.f,std::floor(float(head)*std::log(float(orig)/(beta_fast*2.f*std::numbers::pi_v<float>))/(2.f*std::log(theta))));
+        const float corr1=std::min(float(head-1),std::ceil(float(head)*std::log(float(orig)/(beta_slow*2.f*std::numbers::pi_v<float>))/(2.f*std::log(theta))));
+        const bool yarn=scaling=="yarn";
+        const float magnitude=attn_factor*(yarn?1.f+0.1f*std::log(1.f/scale):1.f);
+        std::vector<float> table(size_t(repeat)*head);
+        float angle=float(position),step=std::pow(theta,-2.f/float(head));
+        for(unsigned j=0;j<head/2;++j){
+            float mix=yarn?1.f-std::clamp((float(j)-corr0)/std::max(0.001f,corr1-corr0),0.f,1.f):0.f;
+            float t=angle*(scale*(1-mix)+mix),c=std::cos(t)*magnitude,s=std::sin(t)*magnitude;
+            for(unsigned i=0;i<repeat;++i){table[size_t(i)*head+2*j]=c;table[size_t(i)*head+2*j+1]=s;}
+            angle*=step;
+        }
+        return table;
+    }
+};
+struct Ref {isa::view v;mixed::Binding b;};
+inline Ref slice(Ref r,uint64_t byte_offset,isa::dtype type,uint64_t rows,uint64_t cols,bool vector=false){
+    need(rows&&cols&&rows<=isa::max_work/cols,"PLaMo view shape");
+    auto n=isa::storage_bytes(type,rows*cols);mem::check_range(r.v.address.bytes,byte_offset,n);
+    r.v={{r.b.object,r.v.address.offset+byte_offset,n},type,uint8_t(vector?1:2),vector?std::array<uint64_t,4>{cols,0,0,0}:std::array<uint64_t,4>{rows,cols,0,0}};
+    (void)r.v.elements();return r;
+}
+class Buffers{
+    mem::fabric& f_;std::string endpoint_;std::vector<mem::address> owned_;
+public:
+    uint64_t bytes=0;
+    Buffers(mem::fabric& f,std::string ep):f_(f),endpoint_(std::move(ep)){}
+    ~Buffers(){for(auto a:owned_)try{f_.release(a);}catch(...){}}
+    Ref make(isa::dtype type,uint64_t rows,uint64_t cols,bool writable=true,bool vector=false){
+        need(rows&&cols&&rows<=isa::max_work/cols,"PLaMo buffer geometry");
+        auto n=isa::storage_bytes(type,rows*cols),aligned=(n+3)/4*4;
+        auto a=f_.allocate(endpoint_,aligned);
+        try{owned_.push_back(a);}catch(...){f_.release(a);throw;}
+        bytes+=aligned;
+        mixed::Binding b{a.registration_id,a,n,writable};
+        return slice({{{b.object,0,n},type,2,{rows,cols,0,0}},b},0,type,rows,cols,vector);
+    }
+};
+class Stage{
+    mixed::Program p_;std::vector<mixed::Binding> b_;
+    uint16_t bind(isa::program& p,const Ref& r){
+        if(std::none_of(b_.begin(),b_.end(),[&](auto& x){return x.object==r.b.object;}))b_.push_back(r.b);
+        p.registers.push_back(r.v);return uint16_t(p.registers.size()-1);
+    }
+public:
+    void emit(isa::op op,const Ref& dst,const Ref& src,std::optional<Ref> weight={},float imm=0){
+        isa::program p;p.work_budget=isa::max_program_work;
+        auto d=bind(p,dst),a=bind(p,src),b=weight?bind(p,*weight):isa::none;
+        p.code.push_back({op,d,a,b,imm});p_.push_back(mixed::Tensor{std::move(p),true});
+    }
+    void project(const Ref& dst,const Ref& input,const Ref& weight){
+        auto t=weight.v.type;
+        emit(isa::is_quantized(t)?isa::op::matmul_quantized:t==isa::dtype::f16?isa::op::matmul_f16_weight:isa::op::matmul_f32_t,dst,input,weight);
+    }
+    void run(Runtime& rt,mem::fabric& f,mixed::TensorProvider& provider){
+        rt.execute_mixed(f,p_,b_,{},&provider);
+    }
+};
+class Model {
+    const GgufDirectory& dir_;
+    Config c_;
+    mem::fabric& owner_;mixed::TensorProvider& provider_;
+    Runtime runtime_;Buffers buffers_;
+    GgufDirectory::Tensor embedding_;
+    std::optional<Ref> embedding_resident_;
+    Ref output_,final_norm_;
+    struct Layer{Ref attn_norm,qkv,q_norm,k_norm,out,post_attn,ff_norm,up,down,post_ff,keys,values;uint32_t ring,stride;};
+    std::vector<Layer> layer_;
+    Ref hidden_,norm_,qkv_,attn_,projected_,up_,gate_,logits_,prob_,rope_global_,rope_local_;
+    unsigned position_=0,maxheads_=0,maxff_=0,maxqkv_=0;
+    uint64_t kv_bytes_=0;
+    static std::string name(unsigned i,std::string_view s){return "blk."+std::to_string(i)+"."+std::string(s);}
+    std::string norm_name(unsigned i,std::string_view s)const{
+        auto n=name(i,s);if(dir_.contains(n))return n;return n+".weight";
+    }
+    Ref weight(const std::string& name,uint64_t rows,uint64_t cols){
+        auto t=dir_.matrix(name);need(t.rows==rows&&t.cols==cols,"weight geometry "+name);
+        auto r=buffers_.make(t.type,rows,cols,false);dir_.load(owner_,r.b.base,name);return r;
+    }
+    Ref norm_weight(const std::string& name,uint32_t dim){
+        auto t=dir_.matrix(name);
+        need(t.rows==1&&t.cols==dim&&(t.type==isa::dtype::f32||t.type==isa::dtype::f16),"normalization weight "+name);
+        auto r=buffers_.make(isa::dtype::f32,1,dim,false,true);
+        if(t.type==isa::dtype::f32)dir_.load(owner_,r.b.base,name);
+        else{std::vector<unsigned char> raw(t.bytes);std::vector<float> x(dim);dir_.read(t,0,raw.data(),raw.size());for(unsigned j=0;j<dim;++j)x[j]=isa::read_f16(raw.data(),j);owner_.upload(r.b.base,x.data(),x.size()*4);}
+        return r;
+    }
+    static Ref f(Ref r,uint64_t rows,uint64_t cols,uint64_t offset=0){return slice(r,offset*4,isa::dtype::f32,rows,cols);}
+    void embedding(uint32_t token){
+        need(token<embedding_.rows,"token outside embedding");
+        auto bytes=isa::storage_bytes(embedding_.type,embedding_.cols);
+        std::vector<unsigned char> row(mem::host_size(bytes));std::vector<float> x(c_.dim);
+        if(embedding_resident_)owner_.download(mem::fabric::offset(embedding_resident_->b.base,uint64_t(token)*bytes),row.data(),row.size());
+        else dir_.read(embedding_,uint64_t(token)*bytes,row.data(),row.size());
+        for(unsigned j=0;j<c_.dim;++j)x[j]=embedding_.type==isa::dtype::f32?isa::read_f32(row.data(),j):
+            embedding_.type==isa::dtype::f16?isa::read_f16(row.data(),j):isa::read_quantized(embedding_.type,row.data(),j);
+        owner_.upload(hidden_.b.base,x.data(),x.size()*4);
+    }
+    void layer_step(unsigned i){
+        auto& l=layer_[i];const auto h=c_.head,nq=c_.heads[i],nk=c_.kv[i],ff=c_.ff[i],d=c_.dim;
+        const unsigned qw=nq*h,kw=nk*h;
+        auto q=f(qkv_,nq,h),k=f(qkv_,nk,h,qw),v=f(qkv_,nk,h,qw+kw);
+        auto norm=f(norm_,1,d),hidden=f(hidden_,1,d),out=f(projected_,1,d);
+        auto rope=c_.local[i]?rope_local_:rope_global_;
+        Stage s;
+        s.emit(isa::op::rmsnorm,norm,hidden,l.attn_norm,c_.eps);
+        s.project(f(qkv_,1,qw+2*kw),norm,l.qkv);
+        s.emit(isa::op::rmsnorm,q,q,l.q_norm,c_.eps);s.emit(isa::op::rmsnorm,k,k,l.k_norm,c_.eps);
+        s.emit(isa::op::rope_split,q,q,f(rope,nq,h));s.emit(isa::op::rope_split,k,k,f(rope,nk,h));
+        const unsigned slot=position_%l.ring,active=std::min(position_+1,l.ring),begin=(position_+1-active)%l.ring;
+        for(unsigned j=0;j<nk;++j){
+            uint64_t base=uint64_t(j)*l.stride,offset=(base+slot)*h;
+            auto ks=f(k,1,h,uint64_t(j)*h),vs=f(v,1,h,uint64_t(j)*h);
+            s.emit(isa::op::copy,f(l.keys,1,h,offset),ks);s.emit(isa::op::copy,f(l.values,1,h,offset),vs);
+            if(l.stride==2*l.ring){
+                s.emit(isa::op::copy,f(l.keys,1,h,offset+uint64_t(l.ring)*h),ks);
+                s.emit(isa::op::copy,f(l.values,1,h,offset+uint64_t(l.ring)*h),vs);
+            }
+        }
+        for(unsigned j=0;j<nq;++j){
+            uint64_t at=(uint64_t(j/(nq/nk))*l.stride+begin)*h;
+            auto keys=f(l.keys,active,h,at),values=f(l.values,active,h,at);
+            auto p=f(prob_,1,active),query=f(q,1,h,uint64_t(j)*h),target=f(attn_,1,h,uint64_t(j)*h);
+            // All GQA arithmetic uses the existing matrix, scale and
+            // softmax instructions; no new attention interpreter.
+            s.emit(isa::op::matmul_f32_t,p,query,keys);
+            s.emit(isa::op::scale,p,p,{},1.f/std::sqrt(float(h)));
+            s.emit(isa::op::softmax,p,p);
+            s.emit(isa::op::matmul_f32,target,p,values);
+        }
+        s.project(out,f(attn_,1,qw),l.out);
+        s.emit(isa::op::rmsnorm,out,out,l.post_attn,c_.eps);
+        s.emit(isa::op::add,hidden,hidden,out);
+        s.emit(isa::op::rmsnorm,norm,hidden,l.ff_norm,c_.eps);
+        s.project(f(up_,1,2*ff),norm,l.up);
+        auto gate=f(gate_,1,ff);
+        s.emit(isa::op::silu,gate,f(up_,1,ff));
+        s.emit(isa::op::mul,gate,gate,f(up_,1,ff,ff));
+        s.project(out,gate,l.down);
+        s.emit(isa::op::rmsnorm,out,out,l.post_ff,c_.eps);
+        s.emit(isa::op::add,hidden,hidden,out);
+        s.run(runtime_,owner_,provider_);
+    }
+public:
+    Model(const GgufDirectory& dir,mem::fabric& owner,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,size_t vocab):
+        dir_(dir),c_(dir,context),owner_(owner),provider_(provider),buffers_(owner,endpoint),embedding_(dir.matrix("token_embd.weight")){
+        const auto d=c_.dim,h=c_.head;
+        need(embedding_.cols==d&&embedding_.rows==vocab&&vocab<=262144,"PLaMo vocabulary/embedding geometry");
+        if(dir_.contains("output.weight"))output_=weight("output.weight",vocab,d);
+        else{embedding_resident_=weight("token_embd.weight",vocab,d);output_=*embedding_resident_;}
+        final_norm_=norm_weight("output_norm.weight",d);
+        for(unsigned i=0;i<c_.layers;++i){
+            auto nq=c_.heads[i],nk=c_.kv[i],ff=c_.ff[i],qw=nq*h,kw=nk*h;
+            maxheads_=std::max(maxheads_,nq);maxff_=std::max(maxff_,ff);maxqkv_=std::max(maxqkv_,qw+2*kw);
+            Layer l;
+            l.attn_norm=norm_weight(name(i,"attn_norm.weight"),d);
+            l.qkv=weight(name(i,"attn_qkv.weight"),qw+2*kw,d);
+            l.q_norm=norm_weight(name(i,"attn_q_norm.weight"),h);
+            l.k_norm=norm_weight(name(i,"attn_k_norm.weight"),h);
+            l.out=weight(name(i,"attn_output.weight"),d,qw);
+            l.post_attn=norm_weight(norm_name(i,"post_attention_norm"),d);
+            l.ff_norm=norm_weight(name(i,"ffn_norm.weight"),d);
+            l.up=weight(name(i,"ffn_up.weight"),2*ff,d);
+            l.down=weight(name(i,"ffn_down.weight"),d,ff);
+            l.post_ff=norm_weight(norm_name(i,"post_ffw_norm"),d);
+            l.ring=c_.local[i]?std::min(c_.window,c_.context):c_.context;
+            l.stride=l.ring<c_.context?2*l.ring:l.ring;
+            l.keys=buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h);
+            l.values=buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h);
+            kv_bytes_+=l.keys.b.extent+l.values.b.extent;layer_.push_back(std::move(l));
+        }
+        auto alloc=[&](uint64_t n){return buffers_.make(isa::dtype::f32,1,n);};
+        hidden_=alloc(d);norm_=alloc(d);projected_=alloc(d);qkv_=alloc(maxqkv_);attn_=alloc(maxheads_*h);
+        up_=alloc(2*maxff_);gate_=alloc(maxff_);logits_=alloc(vocab);prob_=alloc(c_.context);
+        rope_global_=alloc(maxheads_*h);rope_local_=alloc(maxheads_*h);
+    }
+    const Config& config()const{return c_;}
+    uint64_t resident_bytes()const{return buffers_.bytes;}uint64_t kv_bytes()const{return kv_bytes_;}
+    unsigned position()const{return position_;}
+    void reset(){position_=0;} // stale KV rows are never selected by the new sequence.
+    std::vector<float> step(uint32_t token,bool logits=true){
+        need(position_<c_.context,"PLaMo context exhausted");
+        embedding(token);
+        auto rg=c_.rope(position_,false,maxheads_),rl=c_.rope(position_,true,maxheads_);
+        owner_.upload(rope_global_.b.base,rg.data(),rg.size()*4);owner_.upload(rope_local_.b.base,rl.data(),rl.size()*4);
+        for(unsigned i=0;i<c_.layers;++i)layer_step(i);
+        ++position_;
+        if(!logits)return {};
+        Stage s;s.emit(isa::op::rmsnorm,norm_,hidden_,final_norm_,c_.eps);
+        const auto rows=embedding_.rows,cols=c_.dim;auto type=output_.v.type;
+        auto row_bytes=isa::storage_bytes(type,cols);
+        // Bounded output projection chunks keep the current RAX geometry
+        // and Vulkan descriptor range valid even with a >64k vocabulary.
+        for(uint64_t first=0;first<rows;first+=16384){
+            auto n=std::min<uint64_t>(16384,rows-first);
+            s.project(f(logits_,1,n,first),norm_,slice(output_,first*row_bytes,type,n,cols));
+        }
+        s.run(runtime_,owner_,provider_);
+        std::vector<float> result(rows);owner_.download(logits_.b.base,result.data(),result.size()*4);
+        for(auto x:result)need(std::isfinite(x),"PLaMo nonfinite logits");
+        return result;
+    }
+};
+struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0;unsigned decoded=0;bool stopped=false;};
+class Session {
+    GgufDirectory dir_;PlamoTokenizer tokenizer_;Model model_;
+public:
+    Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context):
+        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size()){}
+    Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
+    Completion complete(const std::string& prompt,unsigned limit){
+        Completion r;r.prompt_tokens=tokenizer_.encode(prompt,true,true);
+        need(limit&&limit<=1024&&!r.prompt_tokens.empty()&&r.prompt_tokens.size()<model_.config().context&&limit<=model_.config().context-r.prompt_tokens.size(),"completion context or token limit");
+        using clock=std::chrono::steady_clock;model_.reset();std::vector<float> logits;
+        auto start=clock::now();
+        for(size_t i=0;i<r.prompt_tokens.size();++i)logits=model_.step(r.prompt_tokens[i],i+1==r.prompt_tokens.size());
+        r.prefill_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        start=clock::now();
+        for(unsigned i=0;i<limit;++i){
+            auto next=uint32_t(std::max_element(logits.begin(),logits.end())-logits.begin());
+            if(tokenizer_.stop(next)){r.stopped=true;break;}
+            r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
+            if(i+1==limit)break;
+            logits=model_.step(next);++r.decoded;
+        }
+        r.decode_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();return r;
+    }
+};
+inline std::string translation_prompt(std::string_view text,std::string_view target,std::string_view source={}){
+    auto lang=[](std::string_view v){return v.size()>=2&&v.size()<=16&&std::all_of(v.begin(),v.end(),[](char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='-';});};
+    need(lang(target)&&(source.empty()||lang(source))&&text.find("<|plamo:")==std::string_view::npos,"translation language or embedded control marker");
+    std::string p="<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input";
+    if(!source.empty())p+="<|plamo:key|>lang<|plamo:val|>"+std::string(source);
+    p+="<|plamo:msg|>"+std::string(text)+"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>"+std::string(target)+"<|plamo:msg|>";return p;
+}
+}
+}
