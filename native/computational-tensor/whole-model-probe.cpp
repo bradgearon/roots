@@ -276,7 +276,9 @@ struct Whole{
     // descriptors by matrix identity, not by activation address or model name.
     std::map<std::vector<std::size_t>,std::unique_ptr<ra::ResidentProjectionGroup>> projection_groups;
     std::uint64_t grouped_windows=0,grouped_projections=0,grouped_saved_pairs=0,grouped_shared_tables=0;
-    bool group_enabled=[](){const auto* v=std::getenv("ROOTS_RCT_GROUPED");return !v||std::string_view(v)!="0";}();
+    // The measured default on independent dictionaries is faster without
+    // grouping. Keep the experimental route available for A/B comparisons.
+    bool group_enabled=[](){const auto* v=std::getenv("ROOTS_RCT_GROUPED");return v&&std::string_view(v)=="1";}();
     roots_live_graph_hook hook;
     explicit Whole(const std::vector<Spec>& list,const fs::path& dir):hook{this,check,window,prepare,dispatch,true}{
         std::size_t budget=12ull*1024*1024*1024;
@@ -475,13 +477,15 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
     auto candidate_after=free_gpu();
     require(state.allocations==list.size()&&state.skipped==list.size()&&state.omitted_bytes==omitted&&state.skipped_bytes==omitted,
         "whole omitted loader coverage");
-    // Safety contract: unbacked stock tensors cannot execute without the native hook.
-    {auto ctx=context(candidate.get(),nullptr);auto x=tokens(llama_model_get_vocab(candidate.get()),"Test.");
+    // Full qualification retains the deliberate unbacked-kernel failure
+    // test. Quick quality measures logits without executing a known-invalid graph.
+    if(!quick){auto ctx=context(candidate.get(),nullptr);auto x=tokens(llama_model_get_vocab(candidate.get()),"Test.");
         auto status=llama_decode(ctx.get(),llama_batch_get_one(x.data(),int(x.size())));llama_synchronize(ctx.get());
         require(status!=0,"whole omission must fail closed without hook");}
     std::shared_ptr<ra::BatchWorkspace> quality_workspace;
     auto holder=[&]{ra::BatchBuildScope scope(quality_workspace);return std::make_unique<Whole>(list,dir);}();
     auto& native=*holder;auto ready=free_gpu();
+    if(quick){native.audit=false;for(auto& e:native.entries)e.seen=e.s.ops;}
     auto warm_run=trial(candidate.get(),warm,&native,nullptr);
     (void)warm_run;
     for(auto& e:native.entries)require(e.seen==e.s.ops,"whole native audit coverage");
@@ -515,7 +519,7 @@ static void evaluate(const char* model,const std::vector<Spec>& list,const fs::p
         <<" stock_load_vram_delta="<<signed_delta(stock_before,stock_after)
         <<" omitted_model_vram_delta="<<signed_delta(candidate_before,candidate_after)
         <<" combined_model_vram_delta="<<signed_delta(candidate_before,ready)
-        <<" no_hook_rejection=yes quality_policy="<<(quick?"quick":"full")<<" projection_audit=full teacher_tokens="<<count<<" top1_agreement="<<agreement<<" mean_kl="<<mean_kl
+        <<" no_hook_rejection="<<(quick?"not_requested":"yes")<<" quality_policy="<<(quick?"quick":"full")<<" projection_audit="<<(quick?"not_requested":"full")<<" teacher_tokens="<<count<<" top1_agreement="<<agreement<<" mean_kl="<<mean_kl
         <<" teacher_nll_delta="<<delta<<" quality_qualified="<<(qualified?"yes":"no")
         <<" native_matmuls="<<native.matmuls-start_matmuls<<" native_lookups="<<native.lookups-start_lookups
         <<" graph_replays="<<replays-replay0<<" d2d_bytes="<<d2d-d2d0<<" audit_host_bytes="<<native.audit_bytes
