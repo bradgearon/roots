@@ -471,7 +471,7 @@ private:
         out.decode_ms=elapsed(start);
         return out;
     }
-    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=UINT_MAX){
+    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max()){
         // Dense weights are used every token: fit a fixed CUDA suffix
         // within local memory policy, keep the other layers in CPU RAM.
         // Do not pretend this is an elastic MoE promotion pool.
@@ -503,6 +503,17 @@ private:
             // b11960 counts the output as a layer. Omitting +1 left
             // one transformer block unexpectedly on the CPU.
             mp.n_gpu_layers=dense_gpu_layers_?int(dense_gpu_layers_+1):0;
+            // A CPU-only placement must not retain a GPU compute device.
+            static ggml_backend_dev_t cpu_devices[]={nullptr};
+            if(!dense_gpu_layers_)mp.devices=cpu_devices;
+            const auto cpu_file=catalog_.file_bytes>dense_gpu_charge_?catalog_.file_bytes-dense_gpu_charge_:0;
+            const auto cpu_blocks=count-dense_gpu_layers_;
+            const auto cpu_kv=cpu_blocks&&kv_per_block>UINT64_MAX/cpu_blocks?UINT64_MAX:kv_per_block*cpu_blocks;
+            const auto cpu_estimate=policy::add_saturated(cpu_file,cpu_kv);
+            const bool ram_tight=mem.ram_valid&&(cpu_estimate>mem.ram_available||cpu_estimate>mem.commit_available);
+            // File-backed spill remains possible even when RAM cannot hold
+            // all CPU weights at once. Don't force eager copies or page locks.
+            if(catalog_.auto_budget&&cpu_blocks&&ram_tight){mp.use_mmap=true;mp.use_mlock=false;}
             std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<requested_layers
                 <<" auto_fit="<<(catalog_.auto_budget?"yes":"no")<<" gpu_layers="<<dense_gpu_layers_
                 <<" cpu_layers="<<count-dense_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers
@@ -515,8 +526,9 @@ private:
                 <<" dxgi_local_budget_bytes="<<mem.local_budget<<" dxgi_local_usage_bytes="<<mem.local_usage
                 <<" ram_available_bytes="<<mem.ram_available<<" ram_commit_available_bytes="<<mem.commit_available
                 <<" ram_telemetry_valid="<<(mem.ram_valid?"yes":"no")
-                <<" estimated_cpu_file_bytes="<<(catalog_.file_bytes>dense_gpu_charge_?catalog_.file_bytes-dense_gpu_charge_:0)
-                <<" cpu_file_backed="<<(mp.use_mmap?"yes":"no")<<std::endl;
+                <<" estimated_cpu_file_bytes="<<cpu_file<<" estimated_cpu_kv_bytes="<<cpu_kv
+                <<" cpu_ram_pressure="<<(mem.ram_valid?(ram_tight?"yes":"no"):"unknown")
+                <<" cpu_mmap_requested="<<(mp.use_mmap?"yes":"no")<<std::endl;
             loaded_.model.reset(llama_model_load_from_file(path,mp));
             if(loaded_.model){
                 auto cp=llama_context_default_params();
@@ -548,7 +560,9 @@ private:
             <<std::endl;
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
-        need(!dense_pressure(),"dense fixed placement exceeds runtime memory budget");
+        // Automatic placement is checked again after warm qualification by
+        // the host, which can retire and shrink it if WDDM changes its budget.
+        if(!catalog_.auto_budget)need(!dense_pressure(),"dense fixed placement exceeds runtime memory budget");
         std::cout<<"rax_api_model_loaded=yes model_route="<<catalog_.model_route()<<" omitted_bytes=0 context_capacity="
             <<capacity_<<" load_ms="<<elapsed(start)<<std::endl;
         probe_chat_template();
