@@ -245,6 +245,36 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(candidate,w,validation)]=] [=[rct_encode_verify::score(candidate,w,validation)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(q,w,val)]=] [=[rct_encode_verify::score(q,w,val)]=] encoder_text "${encoder_text}")
   string(REPLACE [=[calibrated_error(trial.p,w,val)]=] [=[rct_encode_verify::score(trial.p,w,val)]=] encoder_text "${encoder_text}")
+  # Widen only tiles that miss the held-out error target. The serialized
+  # RWM tile carries its own dictionary width, so mixed widths share a model.
+  set(old [=[        auto q=std::move(variants[chosen]);]=])
+  set(new [=[        auto q=std::move(variants[chosen]);
+        if(const auto* width=std::getenv("ROOTS_RCT_DICTIONARY_BITS")){
+            const std::string_view policy(width);
+            require(policy=="5"||policy=="6"||policy=="8","RCT dictionary width");
+            const unsigned limit=unsigned(width[0]-'0');
+            if(limit>5&&target>0&&samples.size()>=16&&energy>0){
+                std::vector<std::vector<float>> held(samples.begin()+samples.size()*3/4,samples.end());
+                double error=rct_encode_verify::score(q,w,held);
+                for(unsigned bits:{6u,8u}){
+                    if(bits>limit||error<=target)break;
+                    auto wider=compress(w,{rows,cols,bits,0},-2);
+                    for(auto& candidate:wider){
+                        const auto score=rct_encode_verify::score(candidate,w,held);
+                        if(score<error){
+                            q=std::move(candidate);error=score;
+                            if(error<=target)break;
+                        }
+                    }
+                }
+                std::cout<<"rct_dictionary_precision=yes bits="<<q.s.bits<<" heldout_relative_l2="<<error<<" target="<<target<<std::endl;
+            }
+        }]=])
+  string(FIND "${encoder_text}" "${old}" pos)
+  if(pos EQUAL -1)
+    message(FATAL_ERROR "RCT adaptive dictionary anchor changed")
+  endif()
+  string(REPLACE "${old}" "${new}" encoder_text "${encoder_text}")
   # Enforce the encoder calibration budget per tile. A failed approximation
   # remains an ordinary original-weight projection, not a lossy archive.
   string(REPLACE [=[unsigned feedback_tiles=0;double proxy=0;std::uint64_t weights=0;]=]
@@ -288,7 +318,7 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
     if(mode=="encode"){]=] [=[    std::string mode=argv[1];
     if(mode=="encoder-capabilities"){
         require(argc==2,"encoder-capabilities args");
-        std::cout<<"rct_encoder_capabilities=yes tile_verify=none,full,gpu refine_passes=0,1,2 encode_threads=1 calibration_guard=1\n";
+        std::cout<<"rct_encoder_capabilities=yes tile_verify=none,full,gpu refine_passes=0,1,2 encode_threads=1 calibration_guard=1 dictionary_bits=5,6,8\n";
         return 0;
     }
     if(mode=="encoder-check"){

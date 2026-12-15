@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <map>
+#include <array>
 #include <string_view>
 
 // The generated RCT runtime currently defines its execution owner at global
@@ -72,7 +73,15 @@ template<class Owner> class BasicRaxLive {
     cudaStream_t* memo_stream_=nullptr;
     std::string backend_filter_="all";
     roots::rax2::fixed_admission::Profile admission_profile_=roots::rax2::fixed_admission::Profile::all;
+    enum class GeometryReason : unsigned { valid,stream,operation,omitted,weight_view,quant,shape,dtype,batch,stride,pointer,extra_source,name,ownership,plan,extent,alias,count };
+    static constexpr const char* geometry_reason_names[]={"valid","stream","operation","omitted","weight_view","quant","shape","dtype","batch","stride","pointer","extra_source","name","ownership","plan","extent","alias"};
+    std::array<std::uint64_t,unsigned(GeometryReason::count)> geometry_reasons_{},ffn_geometry_reasons_{};
     std::uint64_t backend_geometry_rejected_=0,backend_unqualified_=0,backend_filtered_=0,backend_stream_rejected_=0;
+    void rejected(const ggml_tensor* t,GeometryReason reason)noexcept{
+        ++backend_geometry_rejected_;++geometry_reasons_[unsigned(reason)];
+        if(t&&t->src[0]&&std::string_view(t->src[0]->name).find(".ffn_")!=std::string_view::npos)
+            ++ffn_geometry_reasons_[unsigned(reason)];
+    }
     std::uint64_t audited_=0,exact_=0,launched_=0,fallback_=0,prepared_reuses_=0,groups_=0,stock_windows_=0;
     // Different legal FP32 reduction orders can differ by a few ULPs.
     // Backend admission also requires request token parity before replay.
@@ -83,30 +92,34 @@ template<class Owner> class BasicRaxLive {
             (r.exact==3||(mode_==4&&r.max_rel<=backend_rel_limit_));
     }
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
-    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool extended=false){
-        if(!buft)return false;
-        if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return false;
+    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool extended=false,GeometryReason* reason=nullptr){
+        const auto fail=[&](GeometryReason r){if(reason)*reason=r;return false;};
+        if(!buft)return fail(GeometryReason::ownership);
+        if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return fail(GeometryReason::operation);
         const auto* w=t->src[0];const auto* x=t->src[1];
-        if(roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
-           (w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&
-            (!extended||(w->type!=GGML_TYPE_Q6_K&&w->type!=GGML_TYPE_Q8_0&&w->type!=GGML_TYPE_Q5_0)))||
-           w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>262144||
-           w->ne[2]!=1||w->ne[3]!=1||x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||
-           x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1]||
-           x->ne[1]!=1||x->ne[2]!=1||x->ne[3]!=1||t->ne[1]!=1||t->ne[2]!=1||t->ne[3]!=1||
-           !ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(t)||
-           !w->data||!x->data||!t->data||reinterpret_cast<std::uintptr_t>(w->data)%4)return false;
-        for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
+        if(roots_rct_omitted(w))return fail(GeometryReason::omitted);
+        if(w->view_src||w->op!=GGML_OP_NONE)return fail(GeometryReason::weight_view);
+        if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&
+            (!extended||(w->type!=GGML_TYPE_Q6_K&&w->type!=GGML_TYPE_Q8_0&&w->type!=GGML_TYPE_Q5_0)))return fail(GeometryReason::quant);
+        if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>262144||
+           w->ne[2]!=1||w->ne[3]!=1||x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1])return fail(GeometryReason::shape);
+        if(x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32)return fail(GeometryReason::dtype);
+        if(x->ne[1]!=1||x->ne[2]!=1||x->ne[3]!=1||t->ne[1]!=1||t->ne[2]!=1||t->ne[3]!=1)return fail(GeometryReason::batch);
+        if(!ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(t))return fail(GeometryReason::stride);
+        if(!w->data||!x->data||!t->data||reinterpret_cast<std::uintptr_t>(w->data)%4)return fail(GeometryReason::pointer);
+        for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return fail(GeometryReason::extra_source);
         const std::string_view name(w->name);
-        if(name!="output.weight"&&name!="token_embd.weight"&&(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight"))return false;
+        if(name!="output.weight"&&name!="token_embd.weight"&&(name.size()<12||name.substr(0,4)!="blk."||name.substr(name.size()-7)!=".weight"))return fail(GeometryReason::name);
         auto owned=[&](const ggml_tensor* a){
             while(a&&!a->buffer)a=a->view_src;
             return a&&a->buffer&&ggml_backend_buffer_get_type(a->buffer)==buft;
         };
-        if(!owned(w)||!owned(x)||!owned(t))return false;
-        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,(w->type==GGML_TYPE_Q4_K||w->type==GGML_TYPE_Q5_K)?Route::q8_1_paired:Route::q8_1_ordered))return false;
-        return plan.weight_bytes==ggml_nbytes(w)&&ggml_nbytes(x)==std::size_t(plan.cols)*4&&
-            ggml_nbytes(t)==std::size_t(plan.rows)*4&&plan.workspace_bytes<=work_bytes_;
+        if(!owned(w)||!owned(x)||!owned(t))return fail(GeometryReason::ownership);
+        if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,(w->type==GGML_TYPE_Q4_K||w->type==GGML_TYPE_Q5_K)?Route::q8_1_paired:Route::q8_1_ordered))return fail(GeometryReason::plan);
+        if(plan.weight_bytes!=ggml_nbytes(w)||ggml_nbytes(x)!=std::size_t(plan.cols)*4||
+            ggml_nbytes(t)!=std::size_t(plan.rows)*4||plan.workspace_bytes>work_bytes_)return fail(GeometryReason::extent);
+        if(reason)*reason=GeometryReason::valid;
+        return true;
     }
     static bool routed_geometry(ggml_backend_buffer_type_t buft,const ggml_tensor* t,roots::rax2::runtime::RoutedPlan& p){
         if(!buft||!t||t->op!=GGML_OP_MUL_MAT_ID)return false;
@@ -241,7 +254,8 @@ template<class Owner> class BasicRaxLive {
                 ++it->second.audit.backend_seen;++it->second.audit.backend_submitted;
                 ++s.routed_submissions_;++s.launched_;return 1;
             }
-            if(!stream||!geometry_owned(buft,t,p,true)){++s.backend_geometry_rejected_;return 0;}
+            GeometryReason reason=GeometryReason::stream;
+            if(!stream||!geometry_owned(buft,t,p,true,&reason)){s.rejected(t,reason);return 0;}
             auto it=s.records_.find(t->src[0]->data);
             if(it==s.records_.end()||it->second.plan!=p||!s.qualified(it->second)||it->second.name!=t->src[0]->name){
                 ++s.backend_unqualified_;return 0;
@@ -254,7 +268,7 @@ template<class Owner> class BasicRaxLive {
             // output row (e.g. the fused path). Do not permit input/output alias.
             if(overlaps(t->src[1]->data,ggml_nbytes(t->src[1]),t->data,ggml_nbytes(t))||
                overlaps(t->src[0]->data,p.weight_bytes,t->data,ggml_nbytes(t))){
-                ++s.backend_geometry_rejected_;return 0;
+                s.rejected(t,GeometryReason::alias);return 0;
             }
             if(s.backend_shadow_){
                 if(record.live_samples>=3)return 0;
@@ -683,6 +697,9 @@ public:
                 <<" eligible_host_visits="<<r.backend_seen<<" host_submissions="<<r.backend_submitted
                 <<" route="<<(r.backend_submitted?"rax":r.backend_seen?"stock":"not_observed")<<"\n";
         }
+        for(unsigned i=1;i<unsigned(GeometryReason::count);++i)if(geometry_reasons_[i])
+            std::cerr<<"rax_geometry_rejection=yes reason="<<geometry_reason_names[i]
+                <<" host_visits="<<geometry_reasons_[i]<<" ffn_host_visits="<<ffn_geometry_reasons_[i]<<"\n";
         require(submissions+routed_submissions_==launched_,"RAX backend coverage submission accounting");
         std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified_count
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes

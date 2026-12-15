@@ -956,7 +956,7 @@ def encode_rct(a,entry,source,info,engine,probe):
         selected=read_selected(work/"selected.txt",rows)
         selection=package/"selection.txt";write_selection(selection,selected)
         stage(4,"Tensor encoding",f"Encode RWM1 tiles using {a.encoder}; numerical verification={a.tile_verify}")
-        encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_ENCODE_THREADS=str(a.encode_threads),ROOTS_RCT_REFINE_PASSES=str(a.refine_passes))
+        encoder_env=dict(os.environ,ROOTS_RCT_ENCODER=a.encoder,ROOTS_RCT_TILE_VERIFY=a.tile_verify,ROOTS_RCT_CPU_SHARE=str(a.cpu_share),ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_ENCODE_THREADS=str(a.encode_threads),ROOTS_RCT_REFINE_PASSES=str(a.refine_passes),ROOTS_RCT_DICTIONARY_BITS=str(a.dictionary_bits))
         print(f"rct_encoder_parallel=yes workers={a.workers} cpu_threads_per_worker={a.encode_threads} refine_passes={a.refine_passes}",flush=True)
         if a.resident_compile:encoder_env["ROOTS_RCT_ADAPTIVE_ERROR"]=str(a.adaptive_error)
         for row in selected:
@@ -969,7 +969,7 @@ def encode_rct(a,entry,source,info,engine,probe):
             activation=work/f"{i}.rch"
             identity=dict(source=a.source_sha,probe=probe_digest,row=list(row),activation=sha(activation),
                 encoder=a.encoder,tile_verify=a.tile_verify,cpu_share=a.cpu_share,
-                refine_passes=a.refine_passes,adaptive_error=a.adaptive_error if a.resident_compile else None)
+                refine_passes=a.refine_passes,adaptive_error=a.adaptive_error if a.resident_compile else None,dictionary_bits=a.dictionary_bits)
             key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
             checkpoint=encoded_checkpoint(model_work_root(a.cache),key)
             progress("matrix_state",i,"encoding")
@@ -1060,6 +1060,13 @@ def encode_rct(a,entry,source,info,engine,probe):
         ok=q[0].get("quality_qualified")=="yes" and all(math.isfinite(v) for v in values.values()) and \
             values["top1_agreement"]>=a.min_agreement and values["mean_kl"]<=a.max_kl and values["teacher_nll_delta"]<=a.max_nll
         values.update(teacher_tokens=expected,qualification=policy,projection_audit=q[0]["projection_audit"])
+        stock_tps=float(q[0]["stock_decode_tps"]);packed_tps=float(q[0]["compressed_decode_tps"])
+        require(math.isfinite(stock_tps) and stock_tps>0 and math.isfinite(packed_tps) and packed_tps>0,"invalid decoder timing")
+        values.update(stock_decode_tps=stock_tps,compressed_decode_tps=packed_tps,
+            relative_decode_tps=packed_tps/stock_tps,
+            timing_scope="teacher_forced_probe_without_rax")
+        if a.min_relative_tps:ok=ok and values["relative_decode_tps"]>=a.min_relative_tps
+        print(f"rct_decoder_cost=yes stock_tps={stock_tps:.3f} packed_tps={packed_tps:.3f} relative={packed_tps/stock_tps:.4f} minimum={a.min_relative_tps} policy={policy} accepted={'yes' if ok else 'no'}",flush=True)
         if a.resident_compile:
             values.update({k:int(q[0][k]) for k in ("original_model_bytes","omitted_original_bytes","remaining_stock_logical_bytes","archive_bytes","packed_gpu_bytes","scratch_bytes","combined_logical_weight_bytes")})
             values["execution_representation_bytes"]=values["remaining_stock_logical_bytes"]+values["packed_gpu_bytes"]+values["scratch_bytes"]
@@ -1120,6 +1127,13 @@ def encode_rct(a,entry,source,info,engine,probe):
     require(ok,"RCT teacher-forced quality policy rejected; no package published")
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"qualified RCT subset does not save resident weight bytes")
     quality["selected_matrices"]=len(selected)
+    quality["selected_original_bytes"]=sum(row[5] for row in selected)
+    quality["selected_archive_bytes"]=sum(rec[1] for rec in records)
+    quality["logical_savings_pct"]=100*(quality["selected_original_bytes"]-quality["selected_archive_bytes"])/size
+    require(quality["logical_savings_pct"]>=a.min_savings_pct,f"Candidate saves only {quality['logical_savings_pct']:.2f}% of source bytes; minimum is {a.min_savings_pct:.2f}%. Existing model unchanged.")
+    quality["representation_plan"]=[dict(tensor=row[-1],representation="rwm_dictionary",original_bytes=row[5],archive_bytes=rec[1]) for row,rec in zip(selected,records)]
+    quality["remaining_representation"]="original_quantized_weights (RAX eligible where supported)"
+    quality["dictionary_bits_limit"]=a.dictionary_bits
     quality["encoder"]=a.encoder
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
@@ -1338,12 +1352,12 @@ def treemap(a):
         verification="geometry_and_sample_match")),flush=True)
     return 0
 
-def check_encoder_capabilities(probe,tile_verify,require_guard=False):
+def check_encoder_capabilities(probe,tile_verify,require_guard=False,dictionary_bits=5):
     # The Python planner may have been updated without rebuilding its native
     # companion. Check before hashing, copying or calibrating any weights.
-    if tile_verify!="none" and not require_guard:return
+    if tile_verify!="none" and not require_guard and dictionary_bits==5:return
     result=subprocess.run([str(probe),"encoder-capabilities"],capture_output=True,text=True,timeout=15)
-    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout and (not require_guard or "calibration_guard=1" in result.stdout):
+    if result.returncode==0 and "rct_encoder_capabilities=yes" in result.stdout and "tile_verify=none,full,gpu" in result.stdout and (not require_guard or "calibration_guard=1" in result.stdout) and (dictionary_bits==5 or "dictionary_bits=5,6,8" in result.stdout):
         return
     if os.name=="nt":
         rebuild=f'cmake --build "{probe.parent.parent if probe.parent.name.lower() in ("release","debug","relwithdebinfo","minsizerel") else probe.parent}" --config Release --target rct-whole-probe --parallel'
@@ -1364,7 +1378,7 @@ def main_prepare(a):
     if fmt=="rct":
         sibling=engine.with_name("rct-whole-probe"+(".exe" if os.name=="nt" else ""))
         probe=native_executable("rct-whole-probe",a.probe or (sibling if sibling.is_file() else None))
-        check_encoder_capabilities(probe,a.tile_verify,a.resident_compile and not a.reuse_encoded)
+        check_encoder_capabilities(probe,a.tile_verify,a.resident_compile and not a.reuse_encoded,a.dictionary_bits)
     cache=a.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
     gpu=select_gpu(a.device)
     if fmt=="rct":
@@ -1398,7 +1412,7 @@ def main_prepare(a):
         map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None,
-        resident_compile=a.resident_compile,resident_mib=a.resident_mib,gpu_budget_bytes=a.gpu_budget_bytes if a.resident_compile and fmt=="rct" else None,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps,quality_search=a.quality_search)
+        resident_compile=a.resident_compile,resident_mib=a.resident_mib,gpu_budget_bytes=a.gpu_budget_bytes if a.resident_compile and fmt=="rct" else None,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps,quality_search=a.quality_search,dictionary_bits=a.dictionary_bits,min_relative_tps=a.min_relative_tps,min_savings_pct=a.min_savings_pct)
     # JSON round trip normalizes tuples for stable comparison.
     config=json.loads(json.dumps(config))
     key=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()[:32]
@@ -1973,6 +1987,8 @@ def self_test():
         assert main(["compile","fixture.gguf","--resume","attempt"]).reuse_encoded==Path("attempt")
         recover=main(["compile","fixture.gguf","--resume","latest","--quality-search","--qualification","quick"])
         assert recover.reuse_encoded==Path("latest") and recover.quality_search
+        wider=main(["compile","fixture.gguf","--dictionary-bits","8","--qualification","quick","--min-relative-tps","1","--min-savings-pct","10"])
+        assert wider.dictionary_bits==8 and wider.min_relative_tps==1 and wider.min_savings_pct==10
         assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.05,25,2048,128,2)
         explicit=main(["compile","--model","fixture.gguf","--resident-compile","--context","4096","--tokens","256","--resident-mib","8192"])
         assert explicit.resident_compile and (explicit.context,explicit.tokens,explicit.resident_mib)==(4096,256,8192)
@@ -2129,6 +2145,9 @@ def main(argv=None):
     mode.add_argument("--legacy-compile",dest="resident_compile",action="store_false",help="Use the previous limited-matrix compiler instead of resident RCT")
     q.set_defaults(resident_compile=None)
     q.add_argument("--resident-mib",type=int,default=9216)
+    q.add_argument("--min-relative-tps",type=float,default=0,help="Minimum candidate/stock decoder throughput in quality probe (without RAX); 0 disables")
+    q.add_argument("--min-savings-pct",type=float,default=0,help="Minimum logical source-byte savings before publishing")
+    q.add_argument("--dictionary-bits",type=int,choices=(5,6,8),default=5,help="Maximum base dictionary width; retry inaccurate tiles at higher precision")
     q.add_argument("--adaptive-error",type=float,default=.05,help="Maximum measured held-out relative projection error per tile; matrices that miss it remain stock (resident compiler)")
     q.add_argument("--min-cold-tps",type=int,default=25)
     q.add_argument("--coverage",choices=("ffn","projections"))
@@ -2237,6 +2256,9 @@ def main(argv=None):
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
     require(not a.reuse_encoded or a.format=="rct","archive reuse requires RCT conversion")
     require(not a.quality_search or (a.resident_compile and a.qualification=="quick"),"quality search requires resident --qualification quick")
+    require(a.dictionary_bits==5 or (a.resident_compile and a.qualification in ("quick","full") and not a.reuse_encoded),"wider dictionaries require fresh resident compilation with decoder qualification")
+    require(math.isfinite(a.min_relative_tps) and 0<=a.min_relative_tps<=10 and math.isfinite(a.min_savings_pct) and 0<=a.min_savings_pct<100,"representation cost policy")
+    require(not a.min_relative_tps or a.qualification in ("quick","full"),"minimum relative throughput requires decoder qualification")
     require(a.qualification!="none" or a.format=="rct","compile-only policy requires RCT")
     return main_prepare(a)
 

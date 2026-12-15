@@ -74,6 +74,7 @@ inline std::size_t validate_ffn(const FfnProgram& p,std::size_t budget){
             ffn_require(i<p.tiles.size(),"RFF1 missing tile");
             const auto& t=p.tiles[i++];const auto s=t.object.shape;
             ffn_require(t.role==role&&t.row==r&&t.col==c&&s.rows==std::min(2048u,rows-r)&&s.cols==std::min(4096u,cols-c),"RFF1 canonical coverage");
+            ffn_require(s.bits==4||s.bits==5,"RFF1 legacy dictionary rate");
             validate_ffn_object(t.object);
             ffn_require(t.object.bytes()<=budget-bytes,"RFF1 weight budget");bytes+=t.object.bytes();
         }
