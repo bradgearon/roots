@@ -82,7 +82,16 @@ inline std::size_t validate_ffn(const FfnProgram& p,std::size_t budget){
 }
 namespace ffn_wire {
 inline constexpr std::size_t max_file=256*1024*1024;
-inline std::uint64_t hash(const std::vector<U8>& b,std::size_t start=0){
+// Non-owning byte view: the RWM decoder can read a mapped container
+// extent without first copying the whole serialized matrix.
+struct ByteView{
+    const U8* ptr=nullptr;std::size_t count=0;
+    ByteView(const std::vector<U8>& v):ptr(v.data()),count(v.size()){}
+    ByteView(const U8* p,std::size_t n):ptr(p),count(n){}
+    std::size_t size()const{return count;}
+    U8 operator[](std::size_t i)const{return ptr[i];}
+};
+inline std::uint64_t hash(ByteView b,std::size_t start=0){
     std::uint64_t h=14695981039346656037ull;
     for(std::size_t i=start;i<b.size();++i){h^=b[i];h*=1099511628211ull;}return h;
 }
@@ -102,7 +111,7 @@ struct Writer{
     }
 };
 struct Reader{
-    const std::vector<U8>& b;std::size_t pos=0;
+    ByteView b;std::size_t pos=0;
     void room(std::size_t n){ffn_require(pos<=b.size()&&n<=b.size()-pos,"RFF1 truncated payload");}
     word u32(){room(4);word v=0;for(unsigned i=0;i<4;++i)v|=word(b[pos++])<<(8*i);return v;}
     std::uint64_t u64(){auto a=u32();return std::uint64_t(a)|(std::uint64_t(u32())<<32);}

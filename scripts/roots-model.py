@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import struct
 
 ROOT=Path(__file__).resolve().parents[1]
 MIB=1024**2
@@ -264,6 +265,82 @@ def materialize_bundle(path,cache):
         require(result.is_file(),"RCT runtime package publication")
         return result
 
+def direct_bundle_plan(path,cache):
+    """Open packed RWM members by offsets. Only legacy GGUF/manifest
+    consumers still need ordinary files; never extract individual matrices."""
+    path=path.resolve(strict=True);data=bundle_metadata(path);entries=data["bundle_entries"]
+    stamp=path.stat();matrices=[];metadata=[]
+    required={"base.gguf","selection.txt","package.rct"}
+    require(isinstance(entries,dict) and required<=entries.keys() and 3<=len(entries)<=2052,"RCT direct member inventory")
+    with zipfile.ZipFile(path,"r") as archive,path.open("rb") as raw:
+        infos=archive.infolist()
+        expected={"model.plan.json",*("package/"+n for n in entries)}
+        require(len(infos)==len(expected) and {i.filename for i in infos}==expected,"RCT direct bundle directory")
+        for n,size in entries.items():
+            m=re.fullmatch(r"weights/([0-9]{1,4})\.rwm",n)
+            require((m or n in required or n=="compact.zero-blocks") and isinstance(size,int) and 0<size<=64*1024**3,"RCT direct member geometry")
+            i=archive.getinfo("package/"+n)
+            require(i.compress_type==zipfile.ZIP_STORED and not i.flag_bits&1 and i.file_size==i.compress_size==size,"RCT direct stored extent")
+            if not m:metadata.append(n);continue
+            require(int(m[1])<2048 and 40<=size<=256*MIB,"RCT direct matrix extent")
+            raw.seek(i.header_offset)
+            header=raw.read(30)
+            require(len(header)==30,"RCT local header extent")
+            sig,version,flags,codec,mt,md,crc,cs,us,nlen,elen=struct.unpack("<4s5H3I2H",header)
+            require(sig==b"PK\x03\x04" and codec==0 and not flags&1,"RCT local stored header")
+            require(raw.read(nlen)==i.filename.encode("utf-8"),"RCT local member name")
+            offset=i.header_offset+30+nlen+elen
+            require(offset<=stamp.st_size and size<=stamp.st_size-offset,"RCT direct file extent")
+            matrices.append(dict(id=int(m[1]),offset=offset,bytes=size))
+        require(matrices,"RCT direct bundle contains no matrices")
+        key=hashlib.sha256(json.dumps([str(path),stamp.st_size,stamp.st_mtime_ns,data["package_sha256"],
+            [(i.filename,i.CRC,i.file_size) for i in infos]],sort_keys=True).encode()).hexdigest()
+        work=model_work_root(cache)
+        root=work/"direct-runtime";root.mkdir(parents=True,exist_ok=True)
+        dest=root/key;result=dest/"model.plan.json"
+        def usable(package):
+            return (sha(package/"package.rct")==data["package_sha256"] and
+                all((package/n).is_file() and (package/n).stat().st_size==entries[n] for n in metadata))
+        if result.is_file():
+            old=json.loads(result.read_text(encoding="utf-8"))
+            if old.get("bundle_index")==str(dest/"bundle-index.json") and (dest/"bundle-index.json").is_file():
+                try:
+                    if usable(Path(old["package"])):return result
+                except (OSError,ValueError,KeyError):pass
+            # A removed local compilation workspace must not prevent reopen.
+            # Rebuild in a fresh sibling, then use its unique plan path.
+            dest=root/(key+"-"+str(time.time_ns()));result=dest/"model.plan.json"
+        local=None
+        receipt=work/"runtime-sources"/(data["package_sha256"]+".json")
+        if receipt.is_file():
+            try:
+                candidate=Path(json.loads(receipt.read_text(encoding="utf-8"))["package"]).resolve(strict=True)
+                if usable(candidate):local=candidate
+            except (OSError,ValueError,KeyError,TypeError):pass
+        temp=Path(tempfile.mkdtemp(prefix="open-",dir=root))
+        try:
+            if local is None:
+                # This is only the base GGUF and legacy metadata adapter.
+                # RWM archives remain in the mapped .rct container.
+                for n in metadata:
+                    out=temp/"package"/n;out.parent.mkdir(parents=True,exist_ok=True)
+                    with archive.open("package/"+n) as src,out.open("xb") as dst:shutil.copyfileobj(src,dst,8*MIB)
+                require(usable(temp/"package"),"RCT direct base/manifest identity")
+                local=dest/"package"
+            require(path.stat().st_size==stamp.st_size and path.stat().st_mtime_ns==stamp.st_mtime_ns,"RCT bundle changed during open")
+            index=dest/"bundle-index.json"
+            atomic_json(temp/"bundle-index.json",dict(schema=1,bundle=str(path),bytes=stamp.st_size,matrices=matrices))
+            restored=dict(data,package=str(local),bundle_index=str(index),
+                candidates=[dict(x,package=str(local)) for x in data["candidates"]])
+            atomic_json(temp/"model.plan.json",restored)
+            try:temp.rename(dest)
+            except OSError:
+                if not result.is_file():raise
+            print(f"roots_rct_direct_bundle=yes matrices={len(matrices)} extracted_matrix_files=0 base_adapter=yes",file=sys.stderr,flush=True)
+            return result
+        finally:
+            if temp.exists():shutil.rmtree(temp)
+
 def bundle_path(cache,name):
     if not name:return None
     explicit=Path(name).expanduser()
@@ -307,13 +384,14 @@ def published_plans(cache):
         except (ValueError,OSError,KeyError,TypeError):
             continue
 
-def resolve_model_plan(cache,name):
+def resolve_model_plan(cache,name,native_offsets=False):
     cache=cache.expanduser().resolve()
+    opener=direct_bundle_plan if native_offsets else materialize_bundle
     direct=bundle_path(cache,name)
-    if direct:return materialize_bundle(direct,cache)
+    if direct:return opener(direct,cache)
     if not name:
         bundles=sorted(cache.glob("*.rct"))
-        if len(bundles)==1:return materialize_bundle(bundles[0],cache)
+        if len(bundles)==1:return opener(bundles[0],cache)
         require(not bundles,"multiple compiled models found; specify a model name")
     if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name):
         alias=alias_file(cache,name)
@@ -391,8 +469,8 @@ def service(a):
     else:
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
-        plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model)
-        if plan.suffix.casefold()==".rct":plan=materialize_bundle(plan,a.cache)
+        plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model,native_offsets=True)
+        if plan.suffix.casefold()==".rct":plan=direct_bundle_plan(plan,a.cache)
         p=json.loads(plan.read_text(encoding="utf-8"))
         require(p["config"]["format"]=="rct","RCT plan required")
         engine=native_executable("roots-rct",a.host)
@@ -1351,6 +1429,7 @@ def rct_launch(a,serve=False):
     ctx=a.context or c["context"];tokens=a.tokens or c["tokens"]
     require(512<=ctx<=8192 and 1<=tokens<=1024,"RCT context/token bounds")
     cmd=[str(engine),"--package",p["package"],"--speed","--ctx",ctx,"--tokens",tokens,*flags]
+    if p.get("bundle_index"):cmd+=["--bundle-index",p["bundle_index"]]
     for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
         if value is not None:
             require(1<=value<=128,"thread bounds");cmd += [flag,value]
@@ -1652,12 +1731,12 @@ def main(argv=None):
     if a.action=="serve":return service(a)
     if a.action=="run":
         if a.name:
-            a.plan=resolve_model_plan(a.cache,a.name)
+            a.plan=resolve_model_plan(a.cache,a.name,native_offsets=True)
             # A named plan remains usable after a runtime upgrade. Native
             # manifest and backend admission checks still run; no reencoding.
             if a.host is None:a.host=native_executable("roots-rct")
         if a.plan and a.plan.suffix.casefold()==".rct":
-            a.plan=materialize_bundle(a.plan,a.cache)
+            a.plan=direct_bundle_plan(a.plan,a.cache)
             if a.host is None:a.host=native_executable("roots-rct")
         return replay(a)
     if a.action=="requalify":
