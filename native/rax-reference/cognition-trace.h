@@ -100,7 +100,7 @@ struct Trace {
         // the output was supplied by the memo, not the executable.
         if(hit)e.executable.clear();
     }
-    void write(std::string_view model,std::uint64_t submissions,bool admitted)const noexcept {
+    void write(std::string_view model,std::uint64_t submissions,bool admitted,std::string_view reason="unspecified")const noexcept {
         try{
             const auto* raw=path();if(!raw)return;
             const std::string_view filename(raw);
@@ -121,7 +121,9 @@ struct Trace {
             out<<",\"request_epoch_ns\":"<<std::chrono::duration_cast<std::chrono::nanoseconds>(started.time_since_epoch()).count()
                <<",\"prompt_tokens\":"<<prompt_tokens<<",\"steps\":"<<steps
                <<",\"submissions\":"<<submissions<<",\"admitted\":"<<(admitted?"true":"false")
-               <<",\"dropped\":"<<dropped<<",\"sample_failures\":"<<sample_failures
+               <<",\"admission_reason\":";
+            str(reason);
+            out<<",\"dropped\":"<<dropped<<",\"sample_failures\":"<<sample_failures
                <<",\"routing_failures\":"<<routing_failures
                <<",\"values_enabled\":"<<(values?"true":"false")<<",\"events\":[";
             for(std::size_t i=0;i<events.size();++i){

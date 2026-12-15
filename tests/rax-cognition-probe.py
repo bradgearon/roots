@@ -38,6 +38,9 @@ def query(url, prompt, count):
 def collect(args):
     rows = []
     trace = pathlib.Path(args.trace)
+    partial = pathlib.Path(args.out)/"queries-partial.jsonl"
+    partial.parent.mkdir(parents=True,exist_ok=True)
+    partial.write_text("",encoding="utf-8")
     for cycle in range(args.cycles):
         for label, split, prompt, expected in CASES:
             start = trace.stat().st_size if trace.exists() else 0
@@ -62,10 +65,15 @@ def collect(args):
                    "correct": answer.strip().rstrip(".").strip() == expected,
                    "trace": record}
             rows.append(row)
+            with partial.open("a",encoding="utf-8") as journal:
+                journal.write(json.dumps(row)+"\n")
             print("rax_cognition_query", cycle, label, split,
                   "events="+str(len(record["events"])),
                   "native="+str(sum(bool(e["executable"]) for e in record["events"])),
                   "answer="+repr(answer), flush=True)
+            if not record.get("admitted"):
+                print("rax_cognition_admission=no reason="+record.get("admission_reason","unknown; see server startup log"),flush=True)
+                return rows
     return rows
 
 def valid(t):
@@ -178,6 +186,8 @@ def analyze(rows, cache_dir=None):
     return {
         "schema":"roots.rax.cognition.analysis.v1","model":next(iter(models),None),
         "requests":len(rows),"valid_traces":len(good),
+        "observed_models":sorted({r["trace"]["model"] for r in rows}),
+        "admission_rejections":dict(collections.Counter(r["trace"].get("admission_reason","unknown") for r in rows if not r["trace"].get("admitted"))),
         "teacher_correct":sum(r["correct"] for r in rows),
         "distinct_boundary_schedules":len(schedules),
         "boundary_schedule_support":sorted(schedules.values(),reverse=True),

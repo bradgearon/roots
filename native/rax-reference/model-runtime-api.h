@@ -59,6 +59,7 @@ class ResidentModel {
     DenseProjectionOwner dense_owner_;
     std::unique_ptr<DenseRax> dense_rax_;
     bool dense_audit_=false;
+    std::string dense_admission_reason_="not_evaluated";
     std::string cognition_model_;
     unsigned dense_gpu_layers_=0;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
@@ -540,6 +541,7 @@ private:
             context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
         };
         auto fallback=[&](const char* why){
+            if(dense_admission_reason_=="not_evaluated"||dense_admission_reason_=="admitted")dense_admission_reason_=why;
             llama_synchronize(context_.get());context_.reset();dense_rax_.reset();
             context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
             std::cout<<"rax_dense_admitted=no reason="<<why<<" route=stock_projection"<<std::endl;
@@ -547,11 +549,14 @@ private:
         if(!shadow_parity)fallback("shadow_token_parity");
         else if(!dense_rax_->has_audit())fallback("no_eligible_projection");
         else{
-            dense_rax_->finish_audit(false);fresh_context();dense_rax_->activate_backend();
+            dense_rax_->finish_audit(roots::rax2::cognition::Trace::path()!=nullptr);fresh_context();dense_rax_->activate_backend();
             const auto native=generate(catalog_,nullptr,input,predictions);
             if(native.tokens!=stock.tokens)fallback("native_token_parity");
             else if(!dense_rax_->launches())fallback("no_native_submission");
-            else std::cout<<"rax_dense_admitted=yes token_parity=yes host_submissions="<<dense_rax_->launches()<<std::endl;
+            else{
+                dense_admission_reason_="admitted";
+                std::cout<<"rax_dense_admitted=yes token_parity=yes host_submissions="<<dense_rax_->launches()<<std::endl;
+            }
         }
         // Exact shadow logits are diagnostic, not a stronger admission
         // rule than the existing RCT relative-error/greedy parity policy.
@@ -617,7 +622,7 @@ public:
             roots::rax2::cognition::Trace trace(input.size());
             const auto before=dense_rax_?dense_rax_->launches():0;
             auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n);}();
-            trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_));
+            trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_),dense_admission_reason_);
             ++completed_;return result;
         }
         auto result=generate(catalog_,nullptr,input,n);++completed_;return result;
@@ -651,7 +656,7 @@ public:
             // Each mapped projection selects eight experts, independently
             // of how those experts are placed or whether memoization hit.
             const auto calls=(executor.selected_slots()-before)/8;
-            trace.write(cognition_model_,calls,qualified_);
+            trace.write(cognition_model_,calls,qualified_,qualified_?"mapped_exact_candidate":"not_qualified");
             return result;
         }();
         ++completed_;
