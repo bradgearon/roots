@@ -49,15 +49,34 @@ inline void json_string(std::ostream& out,std::string_view s){
 struct Intervention {
     std::string binding;
     unsigned expert{};
-    bool zero=false;
-    bool enabled()const noexcept{return !binding.empty();}
+    bool zero=false,scan=false,input_swap=false;
+    std::vector<float> replacement;
+    bool enabled()const noexcept{return scan||!binding.empty();}
+    const char* mode()const noexcept{return scan?"scan":input_swap?"input":zero?"zero":"observe";}
     static Intervention parse(std::istream& in){
-        Intervention p;std::string mode,extra;long long expert=-1;
-        if(!(in>>mode>>p.binding>>expert)|| (in>>extra) ||
-           (mode!="observe"&&mode!="zero") || p.binding.size()>255 ||
-           expert<0||expert>1023)
-            throw std::runtime_error("invalid cognition intervention plan");
-        p.expert=unsigned(expert);p.zero=mode=="zero";return p;
+        Intervention p;std::string mode,extra;
+        in.imbue(std::locale::classic());
+        if(!(in>>mode))throw std::runtime_error("empty cognition intervention plan");
+        if(mode=="scan"){
+            if(in>>extra)throw std::runtime_error("invalid scan plan");
+            p.scan=true;return p;
+        }
+        if(!(in>>p.binding)||p.binding.size()>255)
+            throw std::runtime_error("invalid cognition binding");
+        long long count=-1;
+        if(!(in>>count))throw std::runtime_error("missing intervention extent");
+        if(mode=="input"){
+            if(count<1||count>16384)throw std::runtime_error("invalid input-swap extent");
+            p.input_swap=true;p.replacement.resize(std::size_t(count));
+            for(float& x:p.replacement)
+                if(!(in>>x)||!std::isfinite(x))throw std::runtime_error("invalid input-swap value");
+        }else{
+            if((mode!="observe"&&mode!="zero")||count<0||count>1023)
+                throw std::runtime_error("invalid cognition intervention plan");
+            p.expert=unsigned(count);p.zero=mode=="zero";
+        }
+        if(in>>extra)throw std::runtime_error("trailing intervention data");
+        return p;
     }
     static Intervention local(){
         const auto* path=std::getenv("ROOTS_RAX_COGNITION_INTERVENTION");
@@ -65,9 +84,10 @@ struct Intervention {
         std::ifstream in(std::filesystem::u8path(path),std::ios::binary);
         if(!in)throw std::runtime_error("cannot open cognition intervention plan");
         // Bound the local file before parsing.
-        std::array<char,1025> bytes{};
-        in.read(bytes.data(),bytes.size());
-        if(in.gcount()>1024||in.bad())throw std::runtime_error("cognition intervention extent");
+        constexpr std::size_t cap=512*1024;
+        std::vector<char> bytes(cap+1);
+        in.read(bytes.data(),std::streamsize(bytes.size()));
+        if(in.gcount()>std::streamsize(cap)||in.bad())throw std::runtime_error("cognition intervention extent");
         std::istringstream text(std::string(bytes.data(),std::size_t(in.gcount())));
         return parse(text);
     }
@@ -82,10 +102,12 @@ struct Trace {
     bool values{};
     std::size_t routing_failures{};
     Intervention intervention;
-    unsigned intervention_visits{},intervention_zeroed{};
+    unsigned intervention_visits{},intervention_zeroed{},input_applied{};
     std::vector<unsigned> intervention_slots;
     std::vector<float> full_input,full_output;
     std::vector<LogitSample> first_logits;
+    struct LayerInput{std::string binding;std::vector<float> values;};
+    std::vector<LayerInput> layer_inputs;
     bool intervention_target(std::string_view binding)const noexcept{
         return intervention.enabled()&&prompt_tokens&&position==prompt_tokens-1&&
             binding==intervention.binding;
@@ -169,14 +191,24 @@ struct Trace {
                 out<<",\"intervention\":{\"binding\":";
                 str(intervention.binding);
                 out<<",\"expert\":"<<intervention.expert<<",\"mode\":";
-                str(intervention.zero?"zero":"observe");
+                str(intervention.mode());
                 out<<",\"visits\":"<<intervention_visits<<",\"zeroed_slots\":"<<intervention_zeroed
-                   <<",\"slots\":[";
+                   <<",\"input_applied\":"<<input_applied<<",\"slots\":[";
                 for(std::size_t i=0;i<intervention_slots.size();++i){if(i)out<<',';out<<intervention_slots[i];}
                 out<<"],\"full_input\":[";
                 for(std::size_t i=0;i<full_input.size();++i){if(i)out<<',';out<<full_input[i];}
                 out<<"],\"full_output_before_intervention\":[";
                 for(std::size_t i=0;i<full_output.size();++i){if(i)out<<',';out<<full_output[i];}
+                out<<"],\"replacement\":[";
+                for(std::size_t i=0;i<intervention.replacement.size();++i){if(i)out<<',';out<<intervention.replacement[i];}
+                out<<"],\"layer_inputs\":[";
+                for(std::size_t i=0;i<layer_inputs.size();++i){
+                    if(i)out<<',';out<<"{\"binding\":";str(layer_inputs[i].binding);
+                    out<<",\"values\":[";
+                    const auto& v=layer_inputs[i].values;
+                    for(std::size_t j=0;j<v.size();++j){if(j)out<<',';out<<v[j];}
+                    out<<"]}";
+                }
                 out<<"],\"first_logits\":[";
                 for(std::size_t i=0;i<first_logits.size();++i){
                     if(i)out<<',';const auto& v=first_logits[i];

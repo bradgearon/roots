@@ -753,10 +753,14 @@ public:
                 // persisted operation state. Ordinary requests unchanged.
                 if(catalog_.operation_memo_slots||persistent_)
                     throw RequestError("disable operation memo and persistent cache for cognition intervention");
-                const auto found=std::find_if(epoch.specs.begin(),epoch.specs.end(),[&](const auto& spec){
-                    return spec.name==trace.intervention.binding&&trace.intervention.expert<spec.experts;
-                });
-                if(found==epoch.specs.end())throw RequestError("intervention target not in mapped catalog");
+                if(!trace.intervention.scan){
+                    const auto found=std::find_if(epoch.specs.begin(),epoch.specs.end(),[&](const auto& spec){
+                        return spec.name==trace.intervention.binding&&
+                            (trace.intervention.input_swap?trace.intervention.replacement.size()==spec.cols:
+                                trace.intervention.expert<spec.experts);
+                    });
+                    if(found==epoch.specs.end())throw RequestError("intervention target or input extent not in mapped catalog");
+                }
             }
             const auto before=executor.selected_slots();
             auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n);}();

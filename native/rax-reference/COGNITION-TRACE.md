@@ -71,3 +71,17 @@ disabled. `tests/rax-cognition-intervention.py` controls the file between
 sequential requests and compares baseline, candidate and matched-control
 interventions. This is a causal perturbation experiment, not cognitive program
 admission. It does not extract the full downstream FFN or model graph.
+
+## Routed input scanning and causal substitution
+
+In the same local plan file, `scan` captures all mapped projection input vectors
+at the final prompt position, and the first answer-token logits. `input BINDING N
+VALUE...` supplies exactly N finite FP32 values to one mapped RAX projection at
+that position. It uses a private CUDA buffer, preserving the original router,
+other graph consumers, weight binding, and expert order. The trace records the
+original input, applied replacement and first logits. The diagnostic does not
+replace the entire layer or residual stream. Existing observe/zero modes remain
+compatible. All intervention modes require operation memo and persistence off.
+Use `tests/rax-cognition-input-swap.py` on an isolated local server to scan new
+paired questions, then test matched donor inputs and an exact self-swap control.
+These tests are causal interventions, not independently executable programs.
