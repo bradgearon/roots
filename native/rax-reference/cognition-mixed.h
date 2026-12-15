@@ -152,7 +152,7 @@ struct Node{
     }
 };
 inline int run(const std::filesystem::path& package,const std::filesystem::path& input,
-               const std::filesystem::path& destination){
+               const std::filesystem::path& destination,bool final_only=false){
     static_assert(std::endian::native==std::endian::little);
     static_assert(GGML_MAX_OP_PARAMS==64);
     require_mixed(std::filesystem::file_size(package)<=cap,"mixed package budget");
@@ -184,6 +184,7 @@ inline int run(const std::filesystem::path& package,const std::filesystem::path&
         prior.push_back(n->output);graph.push_back(std::move(n));
     }
     require_mixed(spec.peek()==std::char_traits<char>::eof()&&!spec.bad(),"mixed trailing package data");
+    if(final_only)out_bytes=extent(graph.back()->output.shape);
     const auto bytes=std::filesystem::file_size(input);
     require_mixed(in_bytes&&bytes&&bytes%in_bytes==0,"mixed input records");
     const auto cases=bytes/in_bytes;
@@ -196,13 +197,15 @@ inline int run(const std::filesystem::path& package,const std::filesystem::path&
         for(auto& p:roots)p->feed(in,stream);
         for(auto& n:graph)native+=n->execute(backend.get(),stream);
         cuda_mixed(cudaStreamSynchronize(stream));
-        for(auto& n:graph)n->write_output(out);
+        if(final_only)graph.back()->write_output(out);
+        else for(auto& n:graph)n->write_output(out);
     }
     out.flush();require_mixed(bool(out),"mixed output flush");
     std::cout<<"rax_cognition_mixed_invoke=yes cases="<<cases<<" nodes="<<nodes
         <<" projections="<<projections<<" bridges="<<nodes-projections<<" native_calls="<<native
         <<" input_bytes="<<in_bytes<<" output_bytes="<<out_bytes*cases
         <<" constant_bytes="<<constant_bytes<<" resident_bytes="<<cap-remaining
+        <<" output_mode="<<(final_only?"final":"audit")
         <<" model_loaded=no admitted_cognitive_programs=0"<<std::endl;
     return 0;
 }

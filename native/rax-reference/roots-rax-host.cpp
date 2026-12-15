@@ -58,9 +58,10 @@ int main(int argc,char** argv)try{
         return roots::rax2::cognition::routed_chain::run(std::filesystem::u8path(argv[2]),
             std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),
             std::string_view(argv[1])=="--invoke-routed-chain-final");
-    if(argc==5&&std::string_view(argv[1])=="--invoke-mixed")
+    if(argc==5&&(std::string_view(argv[1])=="--invoke-mixed"||std::string_view(argv[1])=="--invoke-mixed-final"))
         return roots::rax2::cognition::mixed::run(std::filesystem::u8path(argv[2]),
-            std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]));
+            std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),
+            std::string_view(argv[1])=="--invoke-mixed-final");
     if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
