@@ -862,16 +862,26 @@ def calibration_inventory(entry,selected,records,target):
     print(f"rct_calibration_report=yes candidates={len(report)} strict={len(accepted)} measurable_saving={len(ranked)} best_max_error={min(measured) if measured else 'unmeasured'} median_max_error={sorted(measured)[len(measured)//2] if measured else 'unmeasured'} report={entry/'calibration-report.json'}",flush=True)
     return accepted,[(row,rec) for _,row,rec in ranked]
 
+def recovery_inventory(entry):
+    package=entry/"package"
+    # A failed decoder subset search may have overwritten package selection;
+    # recover the original captured inventory if every archive still exists.
+    for path in (entry/"calibration"/"selected.txt",package/"selection.txt"):
+        try:
+            lines=path.read_text(encoding="ascii").splitlines()
+            if not lines or lines[0]!=f"RWC1 {len(lines)-1}" or len(lines)<2:continue
+            ids=[int(line.split()[0]) for line in lines[1:]]
+            if all((package/"weights"/f"{i}.rwm").is_file() and (entry/f"encode-{i}.log").is_file() for i in ids):return lines
+        except (OSError,ValueError,IndexError):continue
+    return []
+
 def find_resume_attempt(cache,source_size,source_sha):
     root=model_work_root(cache)
     for entry in sorted(root.glob("*/attempt-*"),key=lambda p:p.stat().st_mtime_ns,reverse=True):
         package=entry/"package";base=package/"base.gguf";selection=package/"selection.txt"
         try:
             if not base.is_file() or base.stat().st_size!=source_size or (package/"compact.zero-blocks").exists():continue
-            lines=selection.read_text(encoding="ascii").splitlines()
-            if not lines or lines[0]!=f"RWC1 {len(lines)-1}" or len(lines)<2:continue
-            ids=[int(line.split()[0]) for line in lines[1:]]
-            if not all((package/"weights"/f"{i}.rwm").is_file() and (entry/f"encode-{i}.log").is_file() for i in ids):continue
+            if (entry.parent/"preparing.lock").exists() or not recovery_inventory(entry):continue
             if sha(base)==source_sha:return entry
         except (OSError,ValueError,IndexError):continue
     raise ValueError("No complete recoverable encoding attempt matches the original GGUF")
@@ -909,8 +919,8 @@ def encode_rct(a,entry,source,info,engine,probe):
         stage(3,"Reuse encoded archives","Check source identity, exact tensor geometry and completed encoder records")
         # Recovery preserves original matrix IDs even when candidate order changed.
         original={row[-1]:row for row in rows}
-        lines=(old/"selection.txt").read_text(encoding="ascii").splitlines()
-        require(lines and lines[0]==f"RWC1 {len(lines)-1}","invalid recovery selection")
+        lines=recovery_inventory(prior)
+        require(lines and lines[0]==f"RWC1 {len(lines)-1}","invalid recovery selection or incomplete archives")
         selected=[];ids=set();names=set()
         for line in lines[1:]:
             *nums,name=line.split();row=(*map(int,nums),name)
@@ -1973,6 +1983,19 @@ def self_test():
             previous=main([action,"fixture.gguf"])
             assert not previous.resident_compile and previous.format=="auto"
             assert main([action,"fixture.gguf","--resident-compile"]).resident_compile
+    # Calibration screening reports why candidates failed and never
+    # silently treats an unmeasured archive as a quality-search candidate.
+    with tempfile.TemporaryDirectory() as tmp:
+        folder=Path(tmp)
+        rows=[(i,128,256,14,i*4096,100,1,f"blk.{i}.ffn_up.weight") for i in range(4)]
+        records=[(0,50,"a"),(1,50,"b"),(2,50,"c"),(3,101,"d")]
+        for i,error,measured in ((0,.02,1),(1,.12,1),(2,.01,0),(3,.01,1)):
+            (folder/f"encode-{i}.log").write_text(f"rct_whole_matrix_encoded=yes tiles=1 measured_tiles={measured} calibration_max={error} calibration_proxy={error}\n",encoding="utf-8")
+        accepted,ranked=calibration_inventory(folder,rows,records,.05)
+        assert [r[0][0] for r in accepted]==[0]
+        assert [r[0][0] for r in ranked]==[0,1]
+        report=json.loads((folder/"calibration-report.json").read_text(encoding="utf-8"))
+        assert [x["reason"] for x in report["matrices"]]==["accepted","error_budget","unmeasured","no_saving"]
     # Compression is measured before choosing a GPU suffix.
     unit=1024*MIB
     fixture=(4*unit,0,{"blk.0.ffn_up.weight":([256,512],8,0),
