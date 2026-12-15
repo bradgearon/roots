@@ -167,6 +167,11 @@ static std::vector<Packed> compress(const std::vector<float>& w,Shape shape,int 
         for(unsigned z=0;z<4;++z)v[z]-=dict[ids[g]*4+z];
         samples.push_back({v,float(std::clamp(s*s*1024/mean*energy(unsigned(g)),0.01,100.0))});
     }
+    // Sparse corrections benefit from concentrating on large residuals.
+    // Dense corrections must represent the entire residual distribution.
+    // Try both, with unchanged RWM1 layout and independent held-out scoring.
+    std::vector<I8> dense_residual;
+    if(fixed_quota==-2)dense_residual=train(samples,16,916+shape.bits);
     auto importance=[](const Sample& s){float v=0;for(float x:s.v)v+=x*x;return v*s.weight;};
     // Fit residuals to the most important half of sampled errors; zero code
     // means a correction can never increase the error at the fixed scale.
@@ -178,9 +183,11 @@ static std::vector<Packed> compress(const std::vector<float>& w,Shape shape,int 
     require(fixed_quota>=-2&&fixed_quota<=64,"fixed correction quota");
     const std::vector<unsigned> quotas=fixed_quota==-2?std::vector<unsigned>{2,8,16,64}:fixed_quota>=0?std::vector<unsigned>{unsigned(fixed_quota)}:shape.bits==4?
         std::vector<unsigned>{0,4,8,16,32,64}:std::vector<unsigned>{0,2,8,16,32,64};
-    for(unsigned n:quotas){
+    for(std::size_t variant=0;variant<quotas.size()+(dense_residual.empty()?0:1);++variant){
+        const bool joint=variant==quotas.size();
+        const unsigned n=joint?64:quotas[variant];
         auto sh=shape;sh.corrections=n;
-        Packed p{sh,dict,n?residual:std::vector<I8>(64),scales,
+        Packed p{sh,dict,joint?dense_residual:n?residual:std::vector<I8>(64),scales,
             std::vector<U8>(blocks*sh.base_bytes()),std::vector<U8>(blocks*sh.extra_bytes())};
         for(std::size_t b=0;b<blocks;++b)for(unsigned g=0;g<64;++g)
             putbits(p.codes.data()+b*sh.base_bytes(),g,sh.bits,ids[b*64+g]);
@@ -204,6 +211,30 @@ static std::vector<Packed> compress(const std::vector<float>& w,Shape shape,int 
             const unsigned n=p.s.corrections;
             if(!n)continue;
             std::array<U8,64> rid{};
+            if(!dense_residual.empty() && &p==&variants.back()){
+                // Alternating conditional assignment to both dictionaries.
+                // The base selector can change after adding the residual;
+                // greedy residual-only assignment unnecessarily fixes it.
+                std::array<U8,64> bid{};
+                auto* codes=p.codes.data()+b*p.s.base_bytes();
+                auto* extra=p.extra.data()+b*p.s.extra_bytes();
+                std::fill_n(codes,p.s.base_bytes(),U8(0));
+                for(unsigned g=0;g<64;++g){
+                    const auto h=metric(unsigned(b*64+g));
+                    const auto src=normalized(x+g*4,s);
+                    V v=src;
+                    for(unsigned z=0;z<4;++z)v[z]-=dict[ix[g]*4+z];
+                    auto r=nearest(v,p.residual,nullptr,h);
+                    v=src;for(unsigned z=0;z<4;++z)v[z]-=p.residual[r*4+z];
+                    const auto q=nearest(v,dict,nullptr,h);
+                    v=src;for(unsigned z=0;z<4;++z)v[z]-=dict[q*4+z];
+                    r=nearest(v,p.residual,nullptr,h);
+                    bid[g]=U8(q);rid[g]=U8(r);
+                    putbits(codes,g,p.s.bits,q);putbits(extra,g,4,r);
+                }
+                p.scales[b]=fit_scale(x,dict,p.residual,bid.data(),rid.data(),scales[b],b);
+                continue;
+            }
             for(unsigned j=0;j<n;++j)rid[ranked[j].pos]=U8(ranked[j].id);
             auto* out=p.extra.data()+b*p.s.extra_bytes();
             if(n==64){for(unsigned g=0;g<64;++g)putbits(out,g,4,rid[g]);}

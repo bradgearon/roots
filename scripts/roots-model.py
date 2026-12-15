@@ -835,6 +835,57 @@ def fit_encoded_placement(info,selected,records,budget):
     first=max(layers)-count+1
     return count+1,first
 
+def calibration_inventory(entry,selected,records,target):
+    """Separate measured approximation error from size and capture failures."""
+    accepted=[];ranked=[];report=[]
+    for row,rec in zip(selected,records):
+        receipt=fields((entry/f"encode-{row[0]}.log").read_text(encoding="utf-8",errors="replace"),"rct_whole_matrix_encoded=yes")
+        require(len(receipt)==1,"missing matrix calibration receipt")
+        q=receipt[0]
+        measured=int(q.get("measured_tiles",0));tiles=int(q["tiles"])
+        error=float(q.get("calibration_max","inf"));proxy=float(q.get("calibration_proxy","inf"))
+        valid=tiles>0 and measured==tiles and math.isfinite(error) and error>=0 and math.isfinite(proxy) and proxy>=0
+        saving=row[5]-rec[1]
+        strict=valid and saving>0 and error<=target
+        item=dict(id=row[0],tensor=row[-1],measured_tiles=measured,tiles=tiles,
+            max_error=error if math.isfinite(error) else None,mean_error=proxy if math.isfinite(proxy) else None,
+            original_bytes=row[5],archive_bytes=rec[1],saving_bytes=saving,accepted=strict,
+            reason="accepted" if strict else "unmeasured" if not valid else "no_saving" if saving<=0 else "error_budget")
+        report.append(item)
+        if strict:accepted.append((row,rec))
+        if valid and saving>0:
+            # Preserve useful compression while prioritizing low-error weights.
+            ranked.append((error*error*row[5]/saving,row,rec))
+    ranked.sort(key=lambda x:(x[0],x[1][-1]))
+    atomic_json(entry/"calibration-report.json",dict(target=target,matrices=report))
+    measured=[x["max_error"] for x in report if x["max_error"] is not None and x["measured_tiles"]==x["tiles"]]
+    print(f"rct_calibration_report=yes candidates={len(report)} strict={len(accepted)} measurable_saving={len(ranked)} best_max_error={min(measured) if measured else 'unmeasured'} median_max_error={sorted(measured)[len(measured)//2] if measured else 'unmeasured'} report={entry/'calibration-report.json'}",flush=True)
+    return accepted,[(row,rec) for _,row,rec in ranked]
+
+def recovery_inventory(entry):
+    package=entry/"package"
+    # A failed decoder subset search may have overwritten package selection;
+    # recover the original captured inventory if every archive still exists.
+    for path in (entry/"calibration"/"selected.txt",package/"selection.txt"):
+        try:
+            lines=path.read_text(encoding="ascii").splitlines()
+            if not lines or lines[0]!=f"RWC1 {len(lines)-1}" or len(lines)<2:continue
+            ids=[int(line.split()[0]) for line in lines[1:]]
+            if all((package/"weights"/f"{i}.rwm").is_file() and (entry/f"encode-{i}.log").is_file() for i in ids):return lines
+        except (OSError,ValueError,IndexError):continue
+    return []
+
+def find_resume_attempt(cache,source_size,source_sha):
+    root=model_work_root(cache)
+    for entry in sorted(root.glob("*/attempt-*"),key=lambda p:p.stat().st_mtime_ns,reverse=True):
+        package=entry/"package";base=package/"base.gguf";selection=package/"selection.txt"
+        try:
+            if not base.is_file() or base.stat().st_size!=source_size or (package/"compact.zero-blocks").exists():continue
+            if (entry.parent/"preparing.lock").exists() or not recovery_inventory(entry):continue
+            if sha(base)==source_sha:return entry
+        except (OSError,ValueError,IndexError):continue
+    raise ValueError("No complete recoverable encoding attempt matches the original GGUF")
+
 def encode_rct(a,entry,source,info,engine,probe):
     size,base,directory,meta=info
     require(size<=64*1024**3,"RCT package exceeds current runtime limit (64 GiB)")
@@ -862,14 +913,14 @@ def encode_rct(a,entry,source,info,engine,probe):
     else:snapshot_copy(source,package/"base.gguf",size)
     # The required RPK2 manifest pass below hashes the exact snapshot
     # before publication. Compile-only does not repeat that full-file scan.
-    if a.qualification!="none":
+    if a.qualification!="none" or a.reuse_encoded:
         require(tracked_hash(package/"base.gguf","Verify snapshot SHA-256")["sha256"]==a.source_sha,"source changed during snapshot")
     if a.reuse_encoded:
         stage(3,"Reuse encoded archives","Check source identity, exact tensor geometry and completed encoder records")
         # Recovery preserves original matrix IDs even when candidate order changed.
         original={row[-1]:row for row in rows}
-        lines=(old/"selection.txt").read_text(encoding="ascii").splitlines()
-        require(lines and lines[0]==f"RWC1 {len(lines)-1}","invalid recovery selection")
+        lines=recovery_inventory(prior)
+        require(lines and lines[0]==f"RWC1 {len(lines)-1}","invalid recovery selection or incomplete archives")
         selected=[];ids=set();names=set()
         for line in lines[1:]:
             *nums,name=line.split();row=(*map(int,nums),name)
@@ -943,13 +994,6 @@ def encode_rct(a,entry,source,info,engine,probe):
             require(len(encoded)==1 and int(encoded[0]["id"])==i and encoded[0]["tensor"]==row[-1] and int(encoded[0]["stored_bytes"])==n,"encoded matrix completion report mismatch")
             digest=sha(image)
             if not reused and save_encoded(checkpoint,image,log,identity,digest):a.created_checkpoints.append(checkpoint)
-            if a.resident_compile:
-                receipt=encoded[0]
-                require("calibration_target_met" in receipt and "calibration_max" in receipt,"missing encoder calibration guard; rebuild rct-whole-probe")
-                measured=int(receipt["measured_tiles"]);error=float(receipt["calibration_max"])
-                if receipt["calibration_target_met"]!="yes" or measured!=int(receipt["tiles"]) or not math.isfinite(error) or error>a.adaptive_error or n>=row[5]:
-                    print(f"rct_matrix_stock=yes tensor={row[-1]} calibration_max={error:.6g} target={a.adaptive_error} measured_tiles={measured} archive_bytes={n} original_bytes={row[5]}",flush=True)
-                    progress("matrix_state",i,"complete");return (i,0,"")
             result=(i,n,digest)
             progress("matrix_state",i,"complete")
             return result
@@ -976,12 +1020,21 @@ def encode_rct(a,entry,source,info,engine,probe):
                 for future in pending:future.cancel()
                 pool.shutdown(wait=False,cancel_futures=True)
                 raise
-        attempted=len(selected)
-        selected=[row for row in selected if records_by_id[row[0]][1]>0]
         records=[records_by_id[row[0]] for row in selected]
-        require(selected,"No matrix passed the requested calibration error budget; keep the original GGUF or explicitly choose a different error target. No new compiled model published.")
+    search_fallback=False
+    if a.resident_compile:
+        attempted=len(selected)
+        accepted,ranked=calibration_inventory(entry,selected,records,a.adaptive_error)
+        if not accepted and a.quality_search and ranked:
+            # Explicit opt-in: use calibration only to rank candidates.
+            # A full independent decoder gate is required before publication.
+            accepted=ranked[:min(32,max(1,len(ranked)//8))]
+            search_fallback=True
+            print(f"rct_quality_search=yes candidates={len(accepted)} strict_target={a.adaptive_error} full_decoder_required=yes",flush=True)
+        require(accepted,"No matrix passed the calibration/size budget. See "+str(entry/"calibration-report.json")+"; use --resume latest --quality-search --qualification quick to test a bounded subset without reencoding.")
+        selected=[row for row,_ in accepted];records=[rec for _,rec in accepted]
         write_selection(selection,selected)
-        print(f"rct_calibration_selection=yes attempted={attempted} compressed={len(selected)} stock={attempted-len(selected)} target={a.adaptive_error if a.resident_compile else None}",flush=True)
+        print(f"rct_calibration_selection=yes attempted={attempted} compressed={len(selected)} stock={attempted-len(selected)} target={a.adaptive_error} candidate_search={'yes' if search_fallback else 'no'}",flush=True)
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
     if a.resident_compile:
         a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
@@ -996,16 +1049,17 @@ def encode_rct(a,entry,source,info,engine,probe):
     if a.qualification!="none":stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
     if a.resident_compile:env.update(ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(a.rct_layers),ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
-    def qualify(label):
-        progress("units",0,4 if a.qualification=="quick" else 16,"Loading original model","prompts")
-        report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=env)
+    def qualify(label,policy=None):
+        policy=policy or a.qualification
+        progress("units",0,4 if policy=="quick" else 16,"Loading original model","prompts")
+        report=run([probe,"test",package/"base.gguf",selection,weights],entry/(label+".log"),env=dict(env,ROOTS_RCT_QUALIFICATION=policy))
         q=fields(report,"rct_whole_validated=yes")
-        expected=16 if a.qualification=="quick" else 96
-        require(len(q)==1 and int(q[0].get("teacher_tokens",0))==expected and q[0].get("quality_policy")==a.qualification,"missing or wrong RCT teacher-forced quality report; rebuild rct-whole-probe")
+        expected=16 if policy=="quick" else 96
+        require(len(q)==1 and int(q[0].get("teacher_tokens",0))==expected and q[0].get("quality_policy")==policy,"missing or wrong RCT teacher-forced quality report; rebuild rct-whole-probe")
         values={k:float(q[0][k]) for k in ("top1_agreement","mean_kl","teacher_nll_delta")}
         ok=q[0].get("quality_qualified")=="yes" and all(math.isfinite(v) for v in values.values()) and \
             values["top1_agreement"]>=a.min_agreement and values["mean_kl"]<=a.max_kl and values["teacher_nll_delta"]<=a.max_nll
-        values.update(teacher_tokens=expected,qualification=a.qualification,projection_audit=q[0]["projection_audit"])
+        values.update(teacher_tokens=expected,qualification=policy,projection_audit=q[0]["projection_audit"])
         if a.resident_compile:
             values.update({k:int(q[0][k]) for k in ("original_model_bytes","omitted_original_bytes","remaining_stock_logical_bytes","archive_bytes","packed_gpu_bytes","scratch_bytes","combined_logical_weight_bytes")})
             values["execution_representation_bytes"]=values["remaining_stock_logical_bytes"]+values["packed_gpu_bytes"]+values["scratch_bytes"]
@@ -1026,6 +1080,7 @@ def encode_rct(a,entry,source,info,engine,probe):
             archive_bytes=sum(r[1] for r in records),host_overflow_allowed=a.rct_layers!=256)
     else:
         ok,quality=qualify("quality")
+        if ok and search_fallback:ok,quality=qualify("quality-search-full","full")
     if not ok and a.resident_compile:
         # Drop the least favorable measured calibration-risk/savings
         # candidates first, never below the requested memory target.
@@ -1040,8 +1095,8 @@ def encode_rct(a,entry,source,info,engine,probe):
             return (err*err*row[5]/max(1,saved),row[-1])
         pairs.sort(key=risk)
         initial=len(pairs)
-        for fraction in (.90,.80,.70):
-            keep=max(1,int(initial*fraction))
+        counts=sorted({max(1,int(initial*f)) for f in ((.5,.25,.125,0) if search_fallback else (.90,.80,.70,.50,.25,0))}-{initial},reverse=True)
+        for keep in counts:
             subset=pairs[:keep]
             selected=[row for row,_ in subset];records=[rec for _,rec in subset]
             a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
@@ -1051,6 +1106,7 @@ def encode_rct(a,entry,source,info,engine,probe):
             env["ROOTS_RCT_CANDIDATE_GPU_LAYERS"]=str(a.rct_layers)
             write_selection(selection,selected)
             ok,quality=qualify(f"quality-resident-{keep}")
+            if ok and search_fallback:ok,quality=qualify(f"quality-search-full-{keep}","full")
             if ok:break
         require(ok,"no compressed subset meets decoder quality and measured GPU allocation targets")
     if not ok and len(selected)>1:
@@ -1068,9 +1124,9 @@ def encode_rct(a,entry,source,info,engine,probe):
     quality["cpu_share"]=a.cpu_share
     quality["refine_passes"]=a.refine_passes
     quality["calibration_error_budget"]=a.adaptive_error if a.resident_compile else None
-    quality["calibration_guard"]="active" if a.resident_compile and not a.reuse_encoded else "legacy_or_recovered"
+    quality["calibration_guard"]="decoder_qualified_search" if search_fallback else "active" if a.resident_compile else "legacy"
     quality["tile_verify"]=a.tile_verify
-    quality["teacher_tokens"]=0 if a.qualification=="none" else 16 if a.qualification=="quick" else 96
+    quality["teacher_tokens"]=int(quality.get("teacher_tokens",0))
     stage(6,"Integrity manifest","Hash every block and bind the compressed archives to the package")
     block=MIB;hashes=[];whole=hashlib.sha256();done=0;last=0
     with (package/"base.gguf").open("rb") as f:
@@ -1326,6 +1382,9 @@ def main_prepare(a):
             print(f"rct_compile_placement=yes requested_gpu_mib={a.resident_mib} effective_gpu_mib={a.gpu_budget_bytes//MIB} gpu_layers={a.rct_layers} cpu_overflow={a.rct_layers!=256}",flush=True)
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
     source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
+    if a.reuse_encoded==Path("latest"):
+        a.reuse_encoded=find_resume_attempt(cache,size,a.source_sha)
+        print(f"rct_resume=yes attempt={a.reuse_encoded}",flush=True)
     requested=compile_storage_map(source,a.map,a.storage,fmt=="rct" and (a.qualification=="none" or (a.resident_compile and a.qualification=="quick")))
     if requested:progress("detail","storage","Reusing "+str(requested))
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
@@ -1339,7 +1398,7 @@ def main_prepare(a):
         map=opt.map_identity(requested) if requested else None,storage=a.storage,
         channels=[(str(p.resolve()),w) for p,w in channels] if channels else None,
         layers=a.layers,rct_layers=a.rct_layers if fmt=="rct" else None,
-        resident_compile=a.resident_compile,resident_mib=a.resident_mib,gpu_budget_bytes=a.gpu_budget_bytes if a.resident_compile and fmt=="rct" else None,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps)
+        resident_compile=a.resident_compile,resident_mib=a.resident_mib,gpu_budget_bytes=a.gpu_budget_bytes if a.resident_compile and fmt=="rct" else None,adaptive_error=a.adaptive_error,min_cold_tps=a.min_cold_tps,quality_search=a.quality_search)
     # JSON round trip normalizes tuples for stable comparison.
     config=json.loads(json.dumps(config))
     key=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()[:32]
@@ -1403,7 +1462,7 @@ def main_prepare(a):
                     placement=dict(device="CUDA0",requested_gpu_layers=a.rct_layers,
                         overflow="elastic workers" if workers else "system RAM / CPU execution",dynamic_dma_paging=workers),
                     arithmetic="RCT hybrid",compression="RWM1 approximate selected projections",
-                    layer_order="native runtime",quality=quality,qualification_status="not_measured")
+                    layer_order="native runtime",quality=quality,qualification_status="decoder_checked" if quality_checked else "not_measured")
                 stage(10,"Publish","Publish quality-checked model; route throughput not qualified" if quality_checked else "Publish compiled model; quality and throughput not measured")
                 require(opt.identity(source)=={k:v for k,v in source_id.items() if k!="sha256"},"source identity changed")
                 atomic_json(plan,result)
@@ -1912,6 +1971,8 @@ def self_test():
         assert resident.tile_verify=="none"
         assert main(["compile","fixture.gguf","--qualification","full"]).tile_verify=="gpu"
         assert main(["compile","fixture.gguf","--resume","attempt"]).reuse_encoded==Path("attempt")
+        recover=main(["compile","fixture.gguf","--resume","latest","--quality-search","--qualification","quick"])
+        assert recover.reuse_encoded==Path("latest") and recover.quality_search
         assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.05,25,2048,128,2)
         explicit=main(["compile","--model","fixture.gguf","--resident-compile","--context","4096","--tokens","256","--resident-mib","8192"])
         assert explicit.resident_compile and (explicit.context,explicit.tokens,explicit.resident_mib)==(4096,256,8192)
@@ -1922,6 +1983,19 @@ def self_test():
             previous=main([action,"fixture.gguf"])
             assert not previous.resident_compile and previous.format=="auto"
             assert main([action,"fixture.gguf","--resident-compile"]).resident_compile
+    # Calibration screening reports why candidates failed and never
+    # silently treats an unmeasured archive as a quality-search candidate.
+    with tempfile.TemporaryDirectory() as tmp:
+        folder=Path(tmp)
+        rows=[(i,128,256,14,i*4096,100,1,f"blk.{i}.ffn_up.weight") for i in range(4)]
+        records=[(0,50,"a"),(1,50,"b"),(2,50,"c"),(3,101,"d")]
+        for i,error,measured in ((0,.02,1),(1,.12,1),(2,.01,0),(3,.01,1)):
+            (folder/f"encode-{i}.log").write_text(f"rct_whole_matrix_encoded=yes tiles=1 measured_tiles={measured} calibration_max={error} calibration_proxy={error}\n",encoding="utf-8")
+        accepted,ranked=calibration_inventory(folder,rows,records,.05)
+        assert [r[0][0] for r in accepted]==[0]
+        assert [r[0][0] for r in ranked]==[0,1]
+        report=json.loads((folder/"calibration-report.json").read_text(encoding="utf-8"))
+        assert [x["reason"] for x in report["matrices"]]==["accepted","error_budget","unmeasured","no_saving"]
     # Compression is measured before choosing a GPU suffix.
     unit=1024*MIB
     fixture=(4*unit,0,{"blk.0.ffn_up.weight":([256,512],8,0),
@@ -2068,7 +2142,8 @@ def main(argv=None):
     q.add_argument("--refine-passes",type=int,choices=(0,1,2),help="Optional row feedback sweeps; resident default 0, legacy default 2; decoder quality gate remains mandatory")
     q.add_argument("--qualification",choices=("none","quick","full"),help="Resident: none=compile only, quick=decoder quality only, full=quality and route benchmarking")
     q.add_argument("--keep-work",action="store_true",help="Retain successful compilation calibration and diagnostic logs")
-    q.add_argument("--reuse-encoded","--resume",type=Path,help="Recover completed encoded matrices from an existing attempt without reencoding")
+    q.add_argument("--reuse-encoded","--resume",type=Path,help="Recover completed matrices from an attempt path or latest matching attempt")
+    q.add_argument("--quality-search",action="store_true",help="If no matrix meets the local error budget, test a small ranked subset; require full original-decoder quality before publishing")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
     q.add_argument("--max-nll",type=float,default=.15)
     b=sub.add_parser("requalify",help="Benchmark an existing RCT package without reencoding")
@@ -2161,6 +2236,7 @@ def main(argv=None):
         and 0<=a.max_nll<=.55,"invalid model preparation policy")
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
     require(not a.reuse_encoded or a.format=="rct","archive reuse requires RCT conversion")
+    require(not a.quality_search or (a.resident_compile and a.qualification=="quick"),"quality search requires resident --qualification quick")
     require(a.qualification!="none" or a.format=="rct","compile-only policy requires RCT")
     return main_prepare(a)
 

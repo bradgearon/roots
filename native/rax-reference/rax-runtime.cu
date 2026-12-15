@@ -379,6 +379,30 @@ template<int T,bool SHARED=false,bool PAIRED=false> __device__ __forceinline__ f
             return __fmaf_rn(scale,float(dot),acc);
         }
     }
+    if constexpr(T==14){
+        // Match the two inner MMVQ Q6_K scale accumulations and the
+        // outer block FMA explicitly. Keep exceptional inputs on the
+        // original reference path rather than changing their semantics.
+        const unsigned g0=8*(part/8)+2*((part%8)/4)+(part%4)/2;
+        const unsigned j=2*(part%2);
+        if(ds[g0/2].x>=0.0f&&ds[(g0+4)/2].x>=0.0f){
+            float scaled=0.0f;
+            #pragma unroll
+            for(unsigned i=0;i<2;++i){
+                const unsigned g=g0+4*i;
+                int dot=0;
+                #pragma unroll
+                for(unsigned k=0;k<2;++k){
+                    const unsigned u=a[4*g+j+k];
+                    dot=__dp4a(int(codes4<T>(p,g,j+k)),int(u),dot);
+                    dot=__dp4a(int(0xe0e0e0e0u),int(u),dot);
+                }
+                int sc=int(p[192+g]);if(sc>=128)sc-=256;
+                scaled=__fmaf_rn(ds[g/2].x,float(sc*dot),scaled);
+            }
+            return __fmaf_rn(scale16(p+208),scaled,acc);
+        }
+    }
     return acc+ordered_partial<T,SHARED,PAIRED>(p,part,a,ds,x,sums);
 }
 template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_ordered(const std::uint8_t* w,const float* x,
@@ -597,7 +621,7 @@ bool overlaps(const void* a,std::size_t n,const void* b,std::size_t m){
 static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream,bool reuse,const generic_memo::View* memo=nullptr,unsigned tensor=0,bool materialize=false) noexcept {
-    if(reuse&&!shared_policy(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::q8_1_ordered||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
+    if(reuse&&!prepared_layout(p.route)&&!(p.type==8&&(p.route==Route::q8_1_compat||p.route==Route::digit8||p.route==Route::digit8_residual)))return cudaErrorInvalidValue;
     Plan canonical;
     if(!prepare(canonical,p.type,p.rows,p.cols,p.experts,p.route)||!(canonical==p)||expert>=p.experts||
        weight_bytes<p.weight_bytes||input_bytes<std::size_t(p.cols)*4||output_bytes<std::size_t(p.rows)*4||scratch_bytes<p.workspace_bytes)
