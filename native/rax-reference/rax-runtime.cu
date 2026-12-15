@@ -507,6 +507,16 @@ template<int T> cudaError_t launch(const Plan& p,const std::uint8_t* w,const flo
     if(p.route==Route::fp32){
         projection<T,0><<<grid,threads,0,stream>>>(w,x,nullptr,nullptr,nullptr,y,p.rows,blocks);
     }else if(q8_policy(p.route)){
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+        // A qualified fused executable prepares activations inside the CTA;
+        // shared/prepared callers retain their existing scratch contract.
+        if(!reuse&&p.route!=Route::q8_1_compat&&p.cols<=8192&&p.rows>=4&&native_cache::fusion_enabled()){
+            const auto native=native_cache::dense_plan(p);
+            auto* executable=native_cache::find(native,false,stream,true);
+            if(executable&&native_cache::execute(*executable,native,w,nullptr,x,nullptr,y,nullptr,scratch,memo_hit,stream,true))
+                return cudaSuccess;
+        }
+#endif
         auto* q=reinterpret_cast<std::uint32_t*>(scratch+p.high_offset);
         auto* ds=reinterpret_cast<float2*>(scratch+p.scale_offset);
         if(shared_policy(p.route)){

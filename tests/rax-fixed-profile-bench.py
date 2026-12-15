@@ -30,6 +30,10 @@ def phase(args, mode):
     # Pass the environment to the native child only; do not change user policy.
     env = dict(os.environ, ROOTS_RAX_FIXED_PROFILE=mode)
     env.pop("ROOTS_RAX_COGNITION_TRACE", None)
+    # Exercise the exact benchmark prompt and token budget before admitting a profile.
+    env["ROOTS_RAX_FIXED_VERIFY_PROMPT"] = args.prompt
+    env["ROOTS_RAX_FIXED_VERIFY_MODE"] = args.prompt_mode
+    env["ROOTS_RAX_FIXED_VERIFY_TOKENS"] = str(max(4, args.tokens))
     env["ROOTS_RAX_OPERATION_MEMO_MIB"] = "0"
     env["ROOTS_RAX_PROMPT_MEMO_MIB"] = "0"
     start = time.monotonic()

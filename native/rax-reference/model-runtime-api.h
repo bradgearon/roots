@@ -539,6 +539,17 @@ private:
             std::cout<<"rax_dense_admitted=no reason=explicit_stock_control route=stock_projection"<<std::endl;
             reset();qualified_=true;return;
         }
+        // The audit only needs three samples per projection. Separately
+        // qualify sustained generation without retaining full vocabulary logits.
+        const char* verify_prompt=std::getenv("ROOTS_RAX_FIXED_VERIFY_PROMPT");
+        const char* verify_mode=std::getenv("ROOTS_RAX_FIXED_VERIFY_MODE");
+        const auto long_input=verify_prompt?tokenize_mode(verify_prompt,verify_mode?verify_mode:"chat"):
+            tokenize("Explain the nature of love in detail.");
+        const char* verify_count=std::getenv("ROOTS_RAX_FIXED_VERIFY_TOKENS");
+        const unsigned requested_verify=verify_count?arg_uint(verify_count,4,1024):64;
+        need(long_input.size()<capacity_,"fixed verification prompt exceeds context");
+        const unsigned long_predictions=std::min(requested_verify,unsigned(capacity_-long_input.size()));
+        const auto long_stock=generate(catalog_,nullptr,long_input,long_predictions);
         dense_rax_=std::make_unique<DenseRax>(dense_owner_,4,"all");
         dense_audit_=true;
         std::uint64_t exact=0;std::size_t positions=0;
@@ -591,6 +602,19 @@ private:
                     <<" native_token="<<(first<native.tokens.size()?native.tokens[first]:-1);
                 std::cout<<std::endl;
                 if(!parity||!submissions)continue;
+                // Exercise real graph replay and late-created JIT shapes
+                // before admitting this profile. Keep exact greedy parity.
+                const auto sustained=generate(catalog_,nullptr,long_input,long_predictions);
+                const bool sustained_parity=sustained.tokens==long_stock.tokens&&sustained.stopped==long_stock.stopped;
+                std::size_t long_first=0;
+                while(long_first<sustained.tokens.size()&&long_first<long_stock.tokens.size()&&
+                      sustained.tokens[long_first]==long_stock.tokens[long_first])++long_first;
+                std::cout<<"rax_dense_sustained_trial=yes profile="<<admission::name(profile)
+                    <<" requested_tokens="<<long_predictions<<" token_parity="<<(sustained_parity?"yes":"no")
+                    <<" stock_decode_ms="<<long_stock.decode_ms<<" native_decode_ms="<<sustained.decode_ms;
+                if(!sustained_parity)std::cout<<" first_difference="<<long_first;
+                std::cout<<std::endl;
+                if(!sustained_parity)continue;
                 dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
                     <<" host_submissions="<<submissions<<std::endl;
