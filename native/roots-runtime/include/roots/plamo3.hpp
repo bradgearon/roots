@@ -277,7 +277,7 @@ public:
         ++position_;
         if(!logits)return {};
         Stage s;s.emit(isa::op::rmsnorm,norm_,hidden_,final_norm_,c_.eps);
-        const auto rows=embedding_.rows,cols=c_.dim;auto type=output_.v.type;
+        const uint64_t rows=embedding_.rows,cols=c_.dim;auto type=output_.v.type;
         auto row_bytes=isa::storage_bytes(type,cols);
         // Bounded output projection chunks keep the current RAX geometry
         // and Vulkan descriptor range valid even with a >64k vocabulary.
