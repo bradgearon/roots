@@ -513,7 +513,7 @@ private:
             const bool ram_tight=mem.ram_valid&&(cpu_estimate>mem.ram_available||cpu_estimate>mem.commit_available);
             // File-backed spill remains possible even when RAM cannot hold
             // all CPU weights at once. Don't force eager copies or page locks.
-            if(catalog_.auto_budget&&cpu_blocks&&ram_tight){mp.use_mmap=true;mp.use_mlock=false;}
+            if(catalog_.auto_budget&&cpu_blocks&&ram_tight){mp.load_mode=LLAMA_LOAD_MODE_MMAP;}
             std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<requested_layers
                 <<" auto_fit="<<(catalog_.auto_budget?"yes":"no")<<" gpu_layers="<<dense_gpu_layers_
                 <<" cpu_layers="<<count-dense_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers
@@ -528,7 +528,7 @@ private:
                 <<" ram_telemetry_valid="<<(mem.ram_valid?"yes":"no")
                 <<" estimated_cpu_file_bytes="<<cpu_file<<" estimated_cpu_kv_bytes="<<cpu_kv
                 <<" cpu_ram_pressure="<<(mem.ram_valid?(ram_tight?"yes":"no"):"unknown")
-                <<" cpu_mmap_requested="<<(mp.use_mmap?"yes":"no")<<std::endl;
+                <<" cpu_mmap_requested="<<(mp.load_mode==LLAMA_LOAD_MODE_MMAP?"yes":"no")<<std::endl;
             loaded_.model.reset(llama_model_load_from_file(path,mp));
             if(loaded_.model){
                 auto cp=llama_context_default_params();
