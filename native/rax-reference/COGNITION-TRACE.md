@@ -130,3 +130,14 @@ GPU run and a fresh output directory. A pinned existing host build is preferred;
 budget is 256 MiB per projection. The manifest reports full-coordinate replay
 qualification separately from held-out causal evidence. It is not an autonomous
 text-to-answer program, a complete extracted model graph, or a Willow admission.
+
+The standalone executable also accepts `PACKAGE --invoke INPUT.bin OUTPUT.f32`.
+Each little-endian input record consists of the original int32 expert IDs in
+slot order (dense: one ID equal to zero), followed by cols FP32 activations.
+It accepts multiple records, preserves original slot order, rejects unknown
+expert bindings and writes full FP32 output rows per slot. It does not require
+or receive expected outputs. The compiler separately verifies the invocation
+interface against one recorded full output after replay passes. This checks the
+interface, not novel-task generalization. Validation recognition scores use
+frozen discovery examples; the answer-specific contrast threshold is a
+predeclared descriptive heuristic, not proof of necessary or sufficient cognition.

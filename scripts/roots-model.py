@@ -2000,7 +2000,9 @@ def main(argv=None):
     if (sys.argv[1:] if argv is None else argv)[:1]==["cognition"]:
         import runpy
         args=sys.argv[1:] if argv is None else argv
-        return runpy.run_path(str(Path(__file__).resolve().with_name("roots-cognition.py")))["main"](args[1:])
+        try:return runpy.run_path(str(Path(__file__).resolve().with_name("roots-cognition.py")))["main"](args[1:])
+        except RuntimeError as e:
+            print("roots-cognition: "+str(e),file=sys.stderr);return 1
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="action",required=True)
     sub.add_parser("self-test")
     cache=sub.add_parser("model-cache",help="Get or configure the persistent local model cache directory")

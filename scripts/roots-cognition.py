@@ -57,7 +57,7 @@ def cases(skill, n, seed):
     result=[]
     for split in ("discovery","validation"):
         for i in range(n):
-            base=10 if split=="discovery" else 100
+            base=10 if split=="discovery" else 100*(n+1)
             lo=base+i*100+rng.randrange(1,40)
             hi=lo+rng.randrange(2,45)
             if skill=="comparison":
@@ -67,7 +67,7 @@ def cases(skill, n, seed):
                     lo,hi=lo/10,hi/10
                 a,b=(hi,lo) if i%2==0 else (lo,hi)
                 questions=("Which value is greater?","Which value is less?") if split=="discovery" else (
-                    ("Select the maximum.","Select the minimum.") if i%2==0 else
+                    ("Select the maximum.","Select the minimum.") if (i//2)%2==0 else
                     ("Choose the number farther right on the number line.","Choose the number farther left on the number line."))
                 prefix=f"A={a}; B={b}."
                 first="A" if a>b else "B"
@@ -214,6 +214,19 @@ def probe(cs, scans, binding, label):
     return dict(accuracy=sum(x>0 for x in diffs)/len(diffs),separation=statistics.mean(diffs))
 
 
+def frozen_probe(train,train_scans,test,test_scans,binding,label):
+    refs=[unit(s["vectors"][binding]) for s in train_scans]
+    diffs=[]
+    for c,s in zip(test,test_scans):
+        x=unit(s["vectors"][binding])
+        same=[similarity(x,y) for d,y in zip(train,refs) if d[label]==c[label]]
+        other=[similarity(x,y) for d,y in zip(train,refs) if d[label]!=c[label]]
+        require(same and other,"missing frozen discovery class")
+        diffs.append(statistics.mean(same)-statistics.mean(other))
+    return dict(accuracy=sum(x>0 for x in diffs)/len(diffs),separation=statistics.mean(diffs),
+                reference="discovery_only")
+
+
 def rank(cs, scans, budget):
     common=set.intersection(*(set(s["vectors"]) for s in scans))
     ranked=[]
@@ -277,8 +290,8 @@ def candidate(decoder,root,model,cs,scans,item,tokens,budget):
     b=item["binding"];g=tuple(item["geometry"])
     require(all(b in s["vectors"] and geometry(s["sites"][b])==g for s in scans),"held-out binding not stable")
     fixtures=[];effects=[]
-    item["validation_operation"]=probe(cs,scans,b,"op")
-    item["validation_answer"]=probe(cs,scans,b,"expected")
+    # Validation recognition was already measured against frozen discovery
+    # references. No fitting on the intervention recipients.
     for i,c in enumerate(cs):
         base=scans[i]
         # Every held-out recipient gets an original-input replay control.
@@ -307,7 +320,13 @@ def candidate(decoder,root,model,cs,scans,item,tokens,budget):
         type=typ,rows=rows,cols=cols,experts=experts,slots=slots,route=route,sample_width=rows,
         expert_ids=used,observed_executable_key=next((f["executable"] for f in fixtures if f["executable"]),""),
         cases=fixtures)
-    item.update(heldout_effect=paired_effect(effects),effects=effects,
+    effect=paired_effect(effects)
+    # Descriptive predeclared threshold, not a statistical or causal sufficiency claim.
+    causal=(effect["paired_queries"]>=4 and effect["positive_pairs"]>=math.ceil(.75*effect["paired_queries"])
+            and effect["answer_specific_mean"] is not None and effect["answer_specific_mean"]>=0.5)
+    item.update(heldout_effect=effect,effects=effects,
+        answer_specific_evidence="candidate" if causal else "not_demonstrated",
+        evidence_threshold=dict(min_paired_queries=4,min_positive_fraction=.75,min_mean_logit_contrast=.5),
         observed_direct_edges=sorted({tuple(edge) for s in scans for edge in s["edges"] if b in edge}),
         observed_experts=used,qualification="intervention_observed")
     return fixture
@@ -382,10 +401,26 @@ def qualification(a,root,model,replay,fixture_path,env):
             target.parent.mkdir(exist_ok=True)
             shutil.copyfile(source,target)
             artifacts.append(str(target.relative_to(root)))
-    native=passed and int(fields.get("native_calls","0"))>0 and len(artifacts)==len(keys)>0
+    # Exercise the callable interface separately from the embedded test loop.
+    # It receives only typed activations/IDs, not expected outputs.
+    invoked=False
+    if passed:
+        fixture=json.loads(fixture_path.read_text(encoding="utf-8"))
+        sample=fixture["cases"][-1]
+        incoming=dest.parent/"invoke-input.bin";outgoing=dest.parent/"invoke-output.f32"
+        incoming.write_bytes(struct.pack(f"<{len(sample['expert_ids'])}i",*sample["expert_ids"])+fp32(sample["input"]))
+        expected=fp32([v for slot in sample["expected_output_prefixes"] for v in slot])
+        call=subprocess.run([str(replay),str(dest),"--invoke",str(incoming),str(outgoing)],env=replay_env,
+            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",timeout=900)
+        (dest.parent/"invoke.log").write_text(call.stdout,encoding="utf-8")
+        invoked=call.returncode==0 and outgoing.is_file() and outgoing.read_bytes()==expected
+    native=passed and invoked and int(fields.get("native_calls","0"))>0 and len(artifacts)==len(keys)>0
     return dict(package=str(dest.relative_to(root)),manifest=manifest,replay=fields,
-        full_projection_replay_qualified=passed,native_artifacts_qualified=native,executables=artifacts,
-        interface=dict(input="float32[cols]",output="float32[slots,rows]",expert_ids="int32[slots]" if manifest["execution_kind"]=="routed" else None),
+        full_projection_replay_qualified=passed,callable_interface_qualified=invoked,
+        native_artifacts_qualified=native,executables=artifacts,
+        interface=dict(input="float32[cols]",output="float32[slots,rows]",expert_ids="int32[slots]",
+            input_record="little-endian int32[slots] then float32[cols]; dense ID is 0",
+            invocation="rax-cognition-replay PACKAGE --invoke INPUT.bin OUTPUT.f32"),
         independently_solves_task=False)
 
 
@@ -454,6 +489,10 @@ def run(a):
                 item.update(skill=skill,directory=str(folder.relative_to(root)))
                 report["fragments"].append(item)
                 try:
+                    b=item["binding"]
+                    require(all(b in s["vectors"] for s in test_s),"held-out binding missing")
+                    item["validation_operation"]=frozen_probe(train,train_s,test,test_s,b,"op")
+                    item["validation_answer"]=frozen_probe(train,train_s,test,test_s,b,"expected")
                     fixture=candidate(decoder,root,model,test,test_s,item,a.tokens,budget)
                     output=folder/"fixture.json";write_json(output,fixture)
                     pending.append((item,output))
@@ -506,6 +545,9 @@ def self_test():
         scans=[dict(vectors={"learned":[1.0 if c["op"]==0 else -1.0,0.0]},sites={}) for c in group]
         assert probe(group,scans,"learned","op")["accuracy"]==1
     assert equal([0.1], [struct.unpack("<f",struct.pack("<f",0.1))[0]])
+    cs=cases("comparison",4,17)
+    scans=[dict(vectors={"learned":[1.0 if c["op"]==0 else -1.0,0.0]}) for c in cs]
+    assert frozen_probe(cs[:8],scans[:8],cs[8:],scans[8:],"learned","op")["accuracy"]==1
     runpy.run_path(str(PACKAGE))["self_test"]()
     print("roots_cognition_self_test=yes")
     return 0
