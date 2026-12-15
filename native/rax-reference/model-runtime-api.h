@@ -3,6 +3,7 @@
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
+#include "dense-placement.h"
 #include <optional>
 #include <sstream>
 #include <iomanip>
@@ -58,7 +59,7 @@ class ResidentModel {
     std::unique_ptr<DenseRax> dense_rax_;
     bool dense_audit_=false;
     unsigned dense_gpu_layers_=0;
-    std::uint64_t dense_gpu_charge_=0;
+    std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
@@ -446,28 +447,61 @@ private:
         // within local memory policy, keep the other layers in CPU RAM.
         // Do not pretend this is an elastic MoE promotion pool.
         const auto limits=policy::runtime_limits(limits_,rule_);
-        const auto free=free_gpu();
-        const auto reserve=policy::add_saturated(limits.floor,1024*policy::mib);
-        const auto available=free>reserve?free-reserve:0;
-        const auto budget=std::min({std::uint64_t(available),limits.cap,requested_});
         const auto count=unsigned(catalog_.dense_layer_bytes.size());
-        for(unsigned i=0;i<std::min(count,unsigned(mp.n_gpu_layers));++i){
-            const auto charge=catalog_.dense_layer_bytes[count-1-i];
-            if(charge>budget-dense_gpu_charge_)break;
-            dense_gpu_charge_+=charge;++dense_gpu_layers_;
-        }
-        need(dense_gpu_layers_>0,"dense placement cannot fit one GPU layer with VRAM headroom");
-        std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<mp.n_gpu_layers
-            <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<count-dense_gpu_layers_
-            <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" budget_bytes="<<budget
-            <<" elastic_expert_pool=no"<<std::endl;
-        mp.n_gpu_layers=int(dense_gpu_layers_);
+        const auto requested_layers=unsigned(mp.n_gpu_layers);
+        // @auto is a placement request, not an upper limit on block count.
+        // Fixed @MiB selection still respects the explicit loader layer cap.
+        unsigned max_blocks=catalog_.auto_budget?count:std::min(count,requested_layers-1);
+        const auto weight_cap=std::min(limits.cap,requested_);
+        constexpr std::uint64_t workspace=256*policy::mib;
+        const auto padded_ctx=(std::uint64_t(capacity)+255)/256*256;
+        need(catalog_.dense_kv_token_bytes<=UINT64_MAX/padded_ctx,"dense KV budget overflow");
+        const auto kv_per_block=catalog_.dense_kv_token_bytes*padded_ctx;
+        dense_gpu_free_before_=free_gpu();
+        const auto start=Clock::now();
         mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;
         mp.check_tensors=false;mp.use_extra_bufts=false;
-        const auto start=Clock::now();
-        loaded_.model.reset(llama_model_load_from_file(path,mp));
-        need(bool(loaded_.model),"dense model load failed");
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+        // Use metadata-based sizing first. If WDDM or the actual graph/KV
+        // allocation is larger, retire the attempt and back off; no silent
+        // CPU-only load and no driver oversubscription.
+        for(;;){
+            const auto free=free_gpu();
+            const auto fit=roots::rax2::dense_placement::fit(catalog_.dense_layer_bytes,catalog_.dense_output_bytes,
+                kv_per_block,free,limits.floor,workspace,weight_cap,max_blocks);
+            need(fit.blocks>0,"dense placement cannot fit output and one GPU block with VRAM headroom");
+            dense_gpu_layers_=fit.blocks;dense_gpu_charge_=fit.weights;dense_kv_charge_=fit.kv;
+            // b11960 counts the output as a layer. Omitting +1 left
+            // one transformer block unexpectedly on the CPU.
+            mp.n_gpu_layers=int(dense_gpu_layers_+1);
+            std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<requested_layers
+                <<" auto_fit="<<(catalog_.auto_budget?"yes":"no")<<" gpu_layers="<<dense_gpu_layers_
+                <<" cpu_layers="<<count-dense_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers
+                <<" gpu_output=yes gpu_weight_charge_bytes="<<dense_gpu_charge_
+                <<" estimated_kv_bytes="<<dense_kv_charge_<<" budget_bytes="<<fit.available
+                <<" gpu_free_before_bytes="<<free<<" vram_floor_bytes="<<limits.floor
+                <<" workspace_reserve_bytes="<<workspace<<" elastic_expert_pool=no"<<std::endl;
+            loaded_.model.reset(llama_model_load_from_file(path,mp));
+            if(loaded_.model){
+                auto cp=llama_context_default_params();
+                cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+                cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
+                need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(loaded_.model.get())),"context exceeds model training context");
+                context_.reset(llama_init_from_model(loaded_.model.get(),cp));
+                if(context_&&llama_get_memory(context_.get())){
+                    dense_gpu_free_loaded_=free_gpu();
+                    if(dense_gpu_free_loaded_>=limits.floor)break;
+                }
+            }
+            need(catalog_.auto_budget&&dense_gpu_layers_>1,"dense model/context does not fit selected VRAM placement");
+            std::cout<<"rax_dense_placement_retry=yes previous_gpu_layers="<<dense_gpu_layers_
+                <<" reason=model_or_context_budget"<<std::endl;
+            context_.reset();loaded_.model.reset();
+            max_blocks=dense_gpu_layers_-1;
+        }
+        std::cout<<"rax_dense_fit_ready=yes gpu_layers="<<dense_gpu_layers_
+            <<" cpu_layers="<<count-dense_gpu_layers_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
+            <<" gpu_memory_delta_bytes="<<(dense_gpu_free_before_>dense_gpu_free_loaded_?dense_gpu_free_before_-dense_gpu_free_loaded_:0)
+            <<std::endl;
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
         need(free_gpu()>=limits.floor,"dense fixed placement exceeds VRAM floor; lower GPU layers");
@@ -587,6 +621,9 @@ public:
             <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
             <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
             <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" gpu_free_bytes="<<free
+            <<" gpu_free_before_bytes="<<dense_gpu_free_before_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
+            <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
+            <<" gpu_output=yes loader_gpu_layers="<<dense_gpu_layers_+1
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
             <<" elastic_pool=no chat_template_supported="<<(chat_template_supported()?"yes":"no")

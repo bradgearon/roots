@@ -186,6 +186,9 @@ class RaxDecoder:
                     "gpu_layers", "cpu_layers", "gpu_weight_charge_bytes",
                     "gpu_free_bytes", "floor_bytes", "effective_cap_bytes", "dense_host_submissions")
             values = {k: int(record[k]) for k in keys}
+            for k in ("gpu_free_before_bytes", "gpu_free_after_load_bytes", "estimated_kv_bytes", "loader_gpu_layers"):
+                if k in record:
+                    values[k] = int(record[k])
             if (record.get("version") != "1" or record.get("status") not in ("ready", "pressure") or
                 any(v < 0 for v in values.values()) or
                 not 0 < values["context_capacity"] <= 131072 or not 0 < values["vocab"] < 1000000 or

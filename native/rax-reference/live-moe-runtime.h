@@ -53,6 +53,7 @@ struct Catalog {
     bool elastic_workers=false;
     bool dense=false;
     std::vector<std::uint64_t> dense_layer_bytes;
+    std::uint64_t dense_output_bytes=0,dense_kv_token_bytes=0;
     unsigned reference_layers=0,operation_memo_slots=0;
     std::uint64_t operation_memo_bytes=0;
     const Spec* find(const ggml_tensor* w)const{
@@ -115,8 +116,10 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
     }
     out.file_bytes=std::filesystem::file_size(path);
+    ggml_context* raw_tensors=nullptr;
     std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
-        gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+        gguf_init_from_file(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
+    std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
     if(selector=="gpu"){
         // Match the pinned llama suffix placement: select all supported
@@ -152,21 +155,58 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             }
             if(!routed){
                 out.dense=true;out.dense_layer_bytes.resize(layers);
+                need(bool(tensors),"dense GGUF tensor metadata");
+                const auto dev=ggml_backend_dev_by_name("CUDA0");
+                need(dev!=nullptr,"dense CUDA device");
+                const auto buft=ggml_backend_dev_buffer_type(dev);
+                const auto alignment=std::uint64_t(ggml_backend_buft_get_alignment(buft));
+                need(alignment!=0,"dense backend alignment");
+                auto charge_of=[&](const char* name){
+                    const auto* t=ggml_get_tensor(tensors.get(),name);
+                    need(t!=nullptr,"dense tensor metadata");
+                    const auto bytes=std::uint64_t(ggml_backend_buft_get_alloc_size(buft,t));
+                    need(bytes&&bytes<=UINT64_MAX-alignment,"dense tensor extent");
+                    return (bytes+alignment-1)/alignment*alignment;
+                };
+                auto add_charge=[&](std::uint64_t& dst,std::uint64_t n){
+                    need(n<=UINT64_MAX-dst,"dense layer extent");dst+=n;
+                };
+                const bool tied=gguf_find_tensor(meta.get(),"output.weight")<0;
                 for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
-                    const std::string_view name=gguf_get_tensor_name(meta.get(),i);
-                    if(!name.starts_with("blk."))continue;
+                    const auto* raw_name=gguf_get_tensor_name(meta.get(),i);
+                    const std::string_view name=raw_name;
+                    if(!name.starts_with("blk.")){
+                        // The pinned loader puts output on CUDA with any
+                        // nonzero suffix. Account global tensors conservatively,
+                        // including a possible duplicated tied embedding.
+                        if(name!="token_embd.weight"||tied)add_charge(out.dense_output_bytes,charge_of(raw_name));
+                        continue;
+                    }
                     const auto end=name.find('.',4);
                     need(end!=std::string_view::npos,"dense block name");
                     const auto l=decimal(name.substr(4,end-4),0,layers-1);
-                    const auto bytes=std::uint64_t(gguf_get_tensor_size(meta.get(),i));
-                    // Conservative per-tensor alignment for placement; actual
-                    // driver memory is checked again after context creation.
-                    constexpr std::uint64_t alignment=2ull*1024*1024;
-                    need(bytes&&bytes<=UINT64_MAX-alignment,"dense tensor extent");
-                    const auto charge=(bytes+alignment-1)/alignment*alignment;
-                    need(charge<=UINT64_MAX-out.dense_layer_bytes[l],"dense layer extent");
-                    out.dense_layer_bytes[l]+=charge;
+                    add_charge(out.dense_layer_bytes[l],charge_of(raw_name));
                 }
+                // Buffer grouping uses backend tensor alignment. Reserve a
+                // small per-block VMM/buffer margin rather than rounding each
+                // tiny norm or bias to a separate 2 MiB allocation.
+                constexpr std::uint64_t group_margin=2ull*1024*1024;
+                for(auto& bytes:out.dense_layer_bytes){need(bytes!=0,"dense empty block");add_charge(bytes,group_margin);}
+                add_charge(out.dense_output_bytes,group_margin);
+                const std::string prefix=std::string(gguf_get_val_str(meta.get(),arch))+".";
+                auto u32=[&](const char* field,std::uint32_t fallback){
+                    const auto k=gguf_find_key(meta.get(),(prefix+field).c_str());
+                    return k>=0&&gguf_get_kv_type(meta.get(),k)==GGUF_TYPE_UINT32?gguf_get_val_u32(meta.get(),k):fallback;
+                };
+                const auto emb=std::max(1u,u32("embedding_length",8192));
+                const auto heads=std::max(1u,u32("attention.head_count",1));
+                const auto kv_heads=std::max(1u,u32("attention.head_count_kv",heads));
+                const auto key_dim=std::max(1u,u32("attention.key_length",emb/heads));
+                const auto value_dim=std::max(1u,u32("attention.value_length",emb/heads));
+                // Default context stores FP16 K and V. Pad the estimate for
+                // implementation alignment and mixed attention metadata.
+                need(kv_heads<=65536&&key_dim<=65536&&value_dim<=65536,"dense KV geometry");
+                out.dense_kv_token_bytes=2ull*kv_heads*(std::uint64_t(key_dim)+value_dim);
                 for(auto bytes:out.dense_layer_bytes)need(bytes!=0,"dense empty block");
             }
         }
