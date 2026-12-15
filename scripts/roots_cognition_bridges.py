@@ -154,8 +154,8 @@ def main(argv,api):
     def persist():api["write_json"](report_path,report)
     persist();decoder=None;pending=[]
     try:
-        host,_=api["build"](a)
-        report["host_exe"]=str(host)
+        host,replay=api["build"](a)
+        report["host_exe"]=str(host);report["replay_exe"]=str(replay)
         env=os.environ.copy()
         for key in ("ROOTS_RAX_OPERATION_MEMO_MIB","ROOTS_RAX_PROMPT_MEMO_MIB","ROOTS_RAX_PERSIST_DIR",
                     "ROOTS_RAX_PERSIST_ARCHIVE","ROOTS_RAX_NATIVE_CACHE_TEST_WAIT","ROOTS_RAX_FIXED_PROFILE"):

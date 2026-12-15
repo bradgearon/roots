@@ -115,11 +115,14 @@ struct Trace {
         std::string binding,origin;
         unsigned type{},rows{},cols{},experts{},slots{},input_vectors{},route{};
         unsigned input_slot{},output_slot{},weight_slot{},ids_slot{};
+        std::size_t observation_order{};
         std::vector<std::int32_t> ids;
         std::vector<float> input,output;
     };
     std::vector<RoutedBoundary> routed_boundaries;
-    std::size_t routed_capture_bytes=0,routed_capture_skips=0;
+    std::size_t routed_capture_bytes=0,routed_capture_skips=0,observation_count=0;
+    struct BridgeObservation{unsigned slot;std::size_t order;};
+    std::vector<BridgeObservation> bridge_observations;
     // Topology metadata at the scanned boundary only. No tensor bytes,
     // op-parameter pointers or weight contents are serialized here.
     struct GraphNode{
@@ -246,13 +249,19 @@ struct Trace {
                     out<<",\"type\":"<<r.type<<",\"rows\":"<<r.rows<<",\"cols\":"<<r.cols
                        <<",\"experts\":"<<r.experts<<",\"slots\":"<<r.slots<<",\"input_vectors\":"<<r.input_vectors
                        <<",\"route\":"<<r.route<<",\"input_slot\":"<<r.input_slot<<",\"output_slot\":"<<r.output_slot
-                       <<",\"weight_slot\":"<<r.weight_slot<<",\"ids_slot\":"<<r.ids_slot<<",\"expert_ids\":[";
+                       <<",\"weight_slot\":"<<r.weight_slot<<",\"ids_slot\":"<<r.ids_slot
+                       <<",\"observation_order\":"<<r.observation_order<<",\"expert_ids\":[";
                     for(std::size_t j=0;j<r.ids.size();++j){if(j)out<<',';out<<r.ids[j];}
                     out<<"],\"input\":[";
                     for(std::size_t j=0;j<r.input.size();++j){if(j)out<<',';out<<r.input[j];}
                     out<<"],\"output\":[";
                     for(std::size_t j=0;j<r.output.size();++j){if(j)out<<',';out<<r.output[j];}
                     out<<"]}";
+                }
+                out<<"],\"bridge_observations\":[";
+                for(std::size_t i=0;i<bridge_observations.size();++i){
+                    if(i)out<<',';const auto& o=bridge_observations[i];
+                    out<<"{\"slot\":"<<o.slot<<",\"order\":"<<o.order<<"}";
                 }
                 out<<"],\"bridge_file\":";str(bridge_file);
                 out<<",\"bridge_records\":"<<bridge_records<<",\"bridge_bytes\":"<<bridge_bytes

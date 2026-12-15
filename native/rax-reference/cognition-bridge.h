@@ -203,7 +203,8 @@ struct Capture {
         }
         std::ofstream out(folder/trace.bridge_file,std::ios::binary|std::ios::app);
         store(out,r);out.flush();bridge_require(bool(out),"bridge record flush");
-        trace.bridge_bytes+=bytes(r);++trace.bridge_records;r={};
+        trace.bridge_bytes+=bytes(r);++trace.bridge_records;
+        trace.bridge_observations.push_back({r.output.slot,trace.observation_count++});r={};
     }
     void before(ggml_backend_t b,ggml_tensor* const* nodes,int n){
         bridge_require(!pending,"unretired bridge observation");
@@ -299,6 +300,7 @@ struct RoutedCapture{
         for(auto v:record.output)bridge_require(std::isfinite(v),"nonfinite routed capture output");
         auto& trace=*active;
         trace.routed_capture_bytes+=4ull*(record.ids.size()+record.input.size()+record.output.size());
+        record.observation_order=trace.observation_count++;
         trace.routed_boundaries.push_back(std::move(record));record={};
     }
 };
