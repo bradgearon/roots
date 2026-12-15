@@ -76,6 +76,124 @@ def atomic_json(path,value):
     finally:
         Path(name).unlink(missing_ok=True)
 
+def model_cache():
+    if os.environ.get("ROOTS_MODEL_CACHE"):
+        return Path(os.environ["ROOTS_MODEL_CACHE"]).expanduser()
+    settings=Path.home()/".roots"/"model-settings.json"
+    if settings.is_file():
+        return Path(json.loads(settings.read_text(encoding="utf-8"))["cache"])
+    return ROOT/"build/model-cache"
+
+def cache_setting(a):
+    if a.directory is not None:
+        settings=Path.home()/".roots"/"model-settings.json"
+        settings.parent.mkdir(parents=True,exist_ok=True)
+        cache=a.directory.expanduser().resolve()
+        cache.mkdir(parents=True,exist_ok=True)
+        atomic_json(settings,{"cache":str(cache)})
+    print(str(model_cache()))
+    return 0
+
+def alias_file(cache,name):
+    require(bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name)),"model name must be 1..96 letters, digits, dots, underscores or hyphens")
+    return cache/"aliases"/(name.casefold()+".json")
+
+def register_plan(cache,name,plan):
+    if not name:return
+    path=alias_file(cache,name)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    atomic_json(path,{"name":name,"plan":str(plan.resolve().relative_to(cache.resolve()))})
+
+def published_plans(cache):
+    for path in sorted(cache.glob("*/model.plan.json")):
+        try:
+            p=json.loads(path.read_text(encoding="utf-8"))
+            c=p["config"]
+            if c["format"]!="rct" or not (Path(p["package"])/"package.rct").is_file():continue
+            yield path,p
+        except (ValueError,OSError,KeyError,TypeError):
+            continue
+
+def resolve_model_plan(cache,name):
+    cache=cache.expanduser().resolve()
+    if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name):
+        alias=alias_file(cache,name)
+        if alias.is_file():
+            p=(cache/json.loads(alias.read_text(encoding="utf-8"))["plan"]).resolve()
+            require(p.is_relative_to(cache) and p.is_file(),"registered model plan missing")
+            return p
+    rows=[]
+    for path,p in published_plans(cache):
+        source=Path(p["config"]["source"]["path"])
+        if not name or name.casefold() in (source.name.casefold(),source.stem.casefold()):
+            rows.append((path,p,source))
+    require(rows,"no published RCT model matches; use roots models or roots compile MODEL --name NAME")
+    require(len({str(source).casefold() for _,_,source in rows})==1,"multiple models found; specify an exact registered name")
+    return max(rows,key=lambda row:(bool(row[1].get("cold_qualification")),row[0].stat().st_mtime_ns))[0]
+
+def list_models(a):
+    cache=a.cache.expanduser().resolve()
+    aliases={}
+    for path in sorted((cache/"aliases").glob("*.json")):
+        try:
+            data=json.loads(path.read_text(encoding="utf-8"))
+            target=(cache/data["plan"]).resolve()
+            if target.is_relative_to(cache):aliases.setdefault(target,[]).append(data["name"])
+        except (OSError,ValueError,KeyError,TypeError):continue
+    rows=[]
+    for path,p in published_plans(cache):
+        c=p["config"]
+        rows.append(dict(name=Path(c["source"]["path"]).stem,aliases=aliases.get(path.resolve(),[]),
+            format="rct",resident_qualified=bool(p.get("cold_qualification")),selected_matrices=p.get("quality",{}).get("selected_matrices"),plan=str(path)))
+    if a.json:print(json.dumps(rows))
+    else:
+        for row in rows:
+            names=", ".join(row["aliases"]) or row["name"]
+            print(f"{names}  RCT  matrices={row['selected_matrices']}  resident_qualified={row['resident_qualified']}")
+        if not rows:print("No published RCT models. Use roots compile MODEL --name NAME.")
+    return 0
+
+def native_executable(name,explicit=None):
+    if explicit:return Path(explicit).resolve(strict=True)
+    suffix=".exe" if os.name=="nt" else ""
+    for directory in (ROOT/"build/rct/Release",ROOT/"build/rct",ROOT/"build/rax-live/Release",ROOT/"build/rax-live"):
+        candidate=directory/(name+suffix)
+        if candidate.is_file():return candidate.resolve()
+    value=shutil.which(name+suffix)
+    if value:return Path(value).resolve()
+    raise ValueError(f"{name} native backend not installed; specify --host or add it to PATH")
+
+def service(a):
+    require(1024<=a.port<=65535,"port bounds")
+    env=dict(os.environ)
+    if a.auth=="none":env.pop("ROOTS_RESIDENT_API_KEY",None)
+    elif a.auth=="key":require(bool(env.get("ROOTS_RESIDENT_API_KEY")),"set ROOTS_RESIDENT_API_KEY for --auth key")
+    common=[]
+    for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
+        if value is not None:
+            require(1<=value<=128,"thread bounds");common.extend([flag,str(value)])
+    if a.raw:
+        require(a.model and not a.plan and not a.map,"raw service requires a GGUF model path, no plan/map")
+        source=Path(a.model).resolve(strict=True)
+        require(source.suffix.lower()==".gguf","raw service requires GGUF")
+        engine=native_executable("roots-rax-host",a.host)
+        cmd=[sys.executable,str(ROOT/"native/memory-fabric/serve-gemma-native.py"),"--backend","rax",
+            "--exe",str(engine),"--gguf",str(source),"--port",str(a.port),"--selection",a.selection or "gpu@auto+elastic+workers",
+            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 512),*common]
+    else:
+        require(a.gpu_layers is None,"RCT plan owns placement")
+        require(not (a.model and a.plan),"choose model name or explicit plan")
+        plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model)
+        p=json.loads(plan.read_text(encoding="utf-8"))
+        require(p["config"]["format"]=="rct","RCT plan required")
+        engine=native_executable("roots-rct",a.host)
+        cmd=[str(engine),"--plan",str(plan),"--serve","--port",str(a.port),*common]
+        if a.context is not None:cmd.extend(["--ctx",str(a.context)])
+        if a.selection:cmd.extend(["--selection",a.selection])
+        if a.map:cmd.extend(["--map",str(a.map.resolve(strict=True))])
+        if a.rax!="plan":cmd.extend(["--rax-live","0" if a.rax=="off" else "4","--rax-backend-filter","all" if a.rax=="off" else a.rax])
+    return subprocess.run(cmd,env=env,check=False).returncode
+
 def native_failure(code,log):
     if code==0:return ""
     with log.open("rb") as f:
@@ -553,6 +671,7 @@ def main_prepare(a):
         validate(saved)
         stage(10,"Complete","Existing qualified model plan reused")
         progress("complete","reused")
+        register_plan(cache,a.name,plan)
         print("roots_model_plan="+json.dumps({"path":str(plan),"reused":True,"format":fmt}),flush=True)
         return 0
     # Exclusive writer. An interrupted candidate is not a published plan.
@@ -671,6 +790,7 @@ def main_prepare(a):
         stage(10,"Publish","Verify source identity again and atomically publish the qualified execution plan")
         require(tracked_hash(source,"Final source SHA-256")==source_id,"source changed during qualification")
         atomic_json(plan,result)
+        register_plan(cache,a.name,plan)
         progress("complete","qualified")
         print("roots_model_plan="+json.dumps({"path":str(plan),"reused":False,"format":fmt}),flush=True)
         return 0
@@ -1013,11 +1133,32 @@ def self_test():
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="action",required=True)
     sub.add_parser("self-test")
+    cache=sub.add_parser("model-cache",help="Get or configure the persistent local model cache directory")
+    cache.add_argument("directory",nargs="?",type=Path)
+    models=sub.add_parser("models",help="List published local RCT models")
+    models.add_argument("--cache",type=Path,default=model_cache())
+    models.add_argument("--json",action="store_true")
+    serve=sub.add_parser("serve",help="Serve a named compiled model without recompilation")
+    serve.add_argument("model",nargs="?")
+    serve.add_argument("--plan",type=Path)
+    serve.add_argument("--cache",type=Path,default=model_cache())
+    serve.add_argument("--host",type=Path)
+    serve.add_argument("--map",type=Path)
+    serve.add_argument("--raw",action="store_true",help="Explicitly serve a raw GGUF through RAX")
+    serve.add_argument("--port",type=int,default=18083)
+    serve.add_argument("--context",type=int)
+    serve.add_argument("--threads",type=int)
+    serve.add_argument("--threads-batch",type=int)
+    serve.add_argument("--gpu-layers",type=int)
+    serve.add_argument("--selection")
+    serve.add_argument("--rax",choices=("plan","all","q6","off"),default="plan")
+    serve.add_argument("--auth",choices=("none","key","auto"),default="none")
     q=sub.add_parser("prepare",aliases=["compile","optimize"],
         help="Compile defaults to resident adaptive RCT; prepare/optimize retain existing behavior",
         description="compile uses model-wide adaptive resident RCT by default; use --legacy-compile for the previous compiler.")
     q.add_argument("model_pos",nargs="?",type=Path,help="Source GGUF (or use --model)")
-    q.add_argument("--model",type=Path);q.add_argument("--cache",type=Path,default=Path(os.environ.get("ROOTS_MODEL_CACHE",str(ROOT/"build/model-cache"))))
+    q.add_argument("--model",type=Path);q.add_argument("--cache",type=Path,default=model_cache())
+    q.add_argument("--name",help="Register the successfully compiled model under this local name")
     q.add_argument("--engine",type=Path);q.add_argument("--probe",type=Path);q.add_argument("--map",type=Path)
     q.add_argument("--device",help="Physical GPU UUID; default greatest available VRAM")
     q.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
@@ -1053,6 +1194,8 @@ def main(argv=None):
     b.add_argument("--storage",choices=("auto","array","mapped"),default="auto")
     r=sub.add_parser("run")
     model_input=r.add_mutually_exclusive_group(required=True)
+    model_input.add_argument("--name",help="Registered compiled model name")
+    r.add_argument("--cache",type=Path,default=model_cache())
     model_input.add_argument("--plan",type=Path,help="Qualified RCT/GGUF plan")
     model_input.add_argument("--model",type=Path,help="Raw GGUF through the same resident RAX host as the server")
     r.add_argument("--prompt");r.add_argument("--tokens",type=int)
@@ -1077,12 +1220,18 @@ def main(argv=None):
     m.add_argument("--cache-channel",action="append",nargs=2,metavar=("PATH","WEIGHT"))
     a=p.parse_args(argv)
     if a.action=="self-test":return self_test()
-    if a.action=="run":return replay(a)
+    if a.action=="model-cache":return cache_setting(a)
+    if a.action=="models":return list_models(a)
+    if a.action=="serve":return service(a)
+    if a.action=="run":
+        if a.name:a.plan=resolve_model_plan(a.cache,a.name)
+        return replay(a)
     if a.action=="requalify":return requalify(a)
     if a.action=="qualify-stream":return qualify_stream(a)
     if a.action in ("treemap","rootsmap"):return treemap(a)
     require(bool(a.model)!=bool(a.model_pos),"specify exactly one GGUF path")
     a.model=a.model or a.model_pos
+    if a.name:alias_file(a.cache,a.name)
     # Both roots.exe and roots.cmd delegate to this planner. Resolve the
     # default here so direct Python calls and native launchers agree.
     if a.resident_compile is None:a.resident_compile=a.action=="compile"

@@ -78,8 +78,35 @@ public sealed record RaxResidentModelRequest(string Model, string? Host = null,
     int Context = 512, int Threads = 20, int ThreadsBatch = 24,
     string? Planner = null, string Python = "python");
 
+public sealed record LocalModelServiceRequest(string Model, string? Cache = null, string? Host = null,
+    int Port = 18083, int? Context = null, int? Threads = null, int? ThreadsBatch = null,
+    bool Raw = false, bool RequireApiKey = false, string? Planner = null, string Python = "python");
+
 public static partial class ModelOptimizationApi
 {
+    // The same name resolver and service selection used by roots serve.
+    // No PowerShell dependency; native backend availability is platform-specific.
+    public static ProcessStartInfo CreateModelServiceStartInfo(LocalModelServiceRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.Model) || request.Port is < 1024 or > 65535 ||
+            request.Threads is < 1 or > 128 || request.ThreadsBatch is < 1 or > 128)
+            throw new ArgumentException("Invalid local model service request.");
+        string planner = FindPlanner(request.Planner);
+        var start = new ProcessStartInfo(request.Python) { UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(planner)! };
+        void Add(string flag, string value) { start.ArgumentList.Add(flag); start.ArgumentList.Add(value); }
+        string N(int value) => value.ToString(CultureInfo.InvariantCulture);
+        start.ArgumentList.Add(planner); start.ArgumentList.Add("serve"); start.ArgumentList.Add(request.Model);
+        Add("--port", N(request.Port)); Add("--auth", request.RequireApiKey ? "key" : "none");
+        if (request.Raw) start.ArgumentList.Add("--raw");
+        if (request.Cache is not null) Add("--cache", Path.GetFullPath(request.Cache));
+        if (request.Host is not null) Add("--host", Path.GetFullPath(request.Host));
+        if (request.Context.HasValue) Add("--context", N(request.Context.Value));
+        if (request.Threads.HasValue) Add("--threads", N(request.Threads.Value));
+        if (request.ThreadsBatch.HasValue) Add("--threads-batch", N(request.ThreadsBatch.Value));
+        return start;
+    }
+
     public static ProcessStartInfo CreateRaxResidentStartInfo(RaxResidentModelRequest request,
         string? prompt = null, int tokens = 128, bool interactive = false,
         int? benchmark = null, string promptMode = "chat")
@@ -143,7 +170,7 @@ public static partial class ModelOptimizationApi
         if (request.Format is not ("auto" or "gguf" or "rct") ||
             request.Goal is not ("startup" or "decode" or "total") ||
             request.Context is < 512 or > 8192 || request.Tokens is < 16 or > 1024 ||
-            request.Matrices is < 1 or > 217 || request.Workers is < 1 or > 6 ||
+            request.Matrices is < 1 or > 2048 || request.Workers is < 1 or > 6 ||
             request.GpuLayers is < 1 or > 256 || (request.Format=="rct" && request.GpuLayers==1) ||
             request.Coverage is not ("ffn" or "projections") ||
             request.Encoder is not ("cpu" or "cuda") ||
