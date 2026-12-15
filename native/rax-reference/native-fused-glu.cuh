@@ -1,6 +1,26 @@
 // Persisted homogeneous gate/up/GLU executable. Both dot products use the
 // identical four-warp ordered reduction. The activation is a runtime
 // operand, so a single image handles both SwiGLU and GEGLU.
+// Keep the exact expression and operand order of the pinned ggml-cuda
+// unary.cuh helpers. The stock-math image is compiled separately so
+// the other native projection images retain their qualified options.
+__device__ __forceinline__ float rax_glu_value(float gate,float up,unsigned activation){
+#if RAX_GLU_STOCK_MATH
+    // The stock fused MMVQ adds the (zero when absent) bias to each sum.
+    gate+=0.0f;up+=0.0f;
+#endif
+    const float v=activation==1?gate/(1.0f+expf(-gate)):
+        0.5f*gate*(1.0f+tanhf(0.79788456080286535587989211986876f*gate*(1.0f+0.044715f*gate*gate)));
+    return up*v;
+}
+#if RAX_GLU_STOCK_MATH
+// Separate activation-only oracle in the same math mode. Its inputs
+// are produced by the previously qualified precise projection image.
+extern "C" __global__ void rax_native_glu_reference(const float* a,const float* b,float* y,unsigned activation){
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<RAX_ROWS)y[i]=rax_glu_value(a[i],b[i],activation);
+}
+#endif
 extern "C" __global__ void rax_native_glu(const rax_u8* gate,const rax_u8* up,
     const float* x,float* y,const rax_u8* scratch,unsigned activation){
     constexpr int T=RAX_TYPE;
@@ -27,9 +47,5 @@ extern "C" __global__ void rax_native_glu(const rax_u8* gate,const rax_u8* up,
     a+=ga[lane];a+=ga[lane+32];a+=ga[lane+64];
     b+=ub[lane];b+=ub[lane+32];b+=ub[lane+64];
     for(unsigned k=16;k;k>>=1){a+=__shfl_xor_sync(0xffffffffu,a,k);b+=__shfl_xor_sync(0xffffffffu,b,k);}
-    if(!lane){
-        const float v=activation==1?a/(1.0f+expf(-a)):
-            0.5f*a*(1.0f+tanhf(0.79788456080286535587989211986876f*a*(1.0f+0.044715f*a*a)));
-        y[row]=b*v;
-    }
+    if(!lane)y[row]=rax_glu_value(a,b,activation);
 }

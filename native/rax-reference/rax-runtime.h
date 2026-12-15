@@ -82,7 +82,7 @@ cudaError_t submit_materialized(const Plan& plan, unsigned expert,
 // caller retains the ordinary projection/GLU route. All buffers borrowed.
 bool try_submit_glu_pair(const Plan& plan,const void* gate,const void* up,
     const float* input,float* output,void* scratch,std::size_t scratch_bytes,
-    unsigned activation,cudaStream_t stream) noexcept;
+    unsigned activation,cudaStream_t stream,bool stock_math=false) noexcept;
 // Exact single-vector memo for audited ordered/paired dense projections.
 // Owner must bind a stable tensor ID and retain a stream-exclusive view.
 cudaError_t submit_memo(const Plan& plan,const void* weights,std::size_t weight_bytes,
