@@ -1,0 +1,57 @@
+#version 450
+// Roots RAX shared packed layout. FP32 input, no expanded weight buffer.
+// One workgroup per output row. Parallel block reads and reduction.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer W { uint w[]; };
+layout(set=0,binding=1,std430) readonly buffer X { float x[]; };
+layout(set=0,binding=2,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Params { uint type; uint rows; uint cols; uint row0; uint wb; uint xb; uint yb; } p;
+shared float accum[64];
+uint u8(uint at) { at+=p.wb;return (w[at>>2u]>>((at&3u)*8u))&255u; }
+float halfat(uint at) { return unpackHalf2x16(u8(at)|(u8(at+1u)<<8u)).x; }
+int signed8(uint v) {return int(v)-((v>=128u)?256:0);}
+float weight(uint row,uint k) {
+    uint type=p.type;
+    if(type==0u) {
+        uint at=p.wb+4u*(row*p.cols+k);
+        return uintBitsToFloat(w[at>>2u]);
+    }
+    if(type==1u)return halfat(2u*(row*p.cols+k));
+    if(type==2u||type==3u||type==6u||type==7u||type==8u){
+        bool five=type==6u||type==7u,affine=type==3u||type==7u;
+        uint stride=type==8u?34u:((five?22u:18u)+(affine?2u:0u));
+        uint b=(row*(p.cols/32u)+k/32u)*stride,i=k%32u;
+        float d=halfat(b);
+        if(type==8u)return d*float(signed8(u8(b+2u+i)));
+        uint prefix=affine?4u:2u,qs=prefix+(five?4u:0u);
+        uint q=(u8(b+qs+i%16u)>>((i/16u)*4u))&15u;
+        if(five)q|=((u8(b+prefix+i/8u)>>(i%8u))&1u)<<4u;
+        return affine?d*float(q)+halfat(b+2u):d*float(int(q)-(five?16:8));
+    }
+    uint stride=type==12u?144u:type==13u?176u:210u;
+    uint b=(row*(p.cols/256u)+k/256u)*stride,i=k%256u;
+    if(type==14u){
+        uint h=i/128u,g=(i%128u)/32u,l=i%32u;
+        uint lo=(u8(b+h*64u+(g%2u)*32u+l)>>((g/2u)*4u))&15u;
+        uint hi=(u8(b+128u+h*32u+l)>>(g*2u))&3u;
+        return halfat(b+208u)*float(signed8(u8(b+192u+i/16u)))*float(int(lo|(hi<<4u))-32);
+    }
+    uint g=i/32u;
+    uint sc=g<4u?u8(b+4u+g)&63u:(u8(b+8u+g)&15u)|((u8(b+g)>>6u)<<4u);
+    uint mn=g<4u?u8(b+8u+g)&63u:(u8(b+8u+g)>>4u)|((u8(b+4u+g)>>6u)<<4u);
+    uint q=(u8(b+(type==12u?16u:48u)+(i/64u)*32u+i%32u)>>((g%2u)*4u))&15u;
+    if(type==13u)q|=((u8(b+16u+i%32u)>>g)&1u)<<4u;
+    return halfat(b)*float(sc)*float(q)-halfat(b+2u)*float(mn);
+}
+void main(){
+    uint row=p.row0+gl_WorkGroupID.x,tok=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
+    float v=0.0;
+    for(uint k=lane;k<p.cols;k+=64u)
+        v=fma(x[p.xb+tok*p.cols+k],weight(row,k),v);
+    accum[lane]=v;barrier();
+    for(uint step=32u;step>0u;step>>=1u){
+        if(lane<step)accum[lane]+=accum[lane+step];
+        barrier();
+    }
+    if(lane==0u)y[p.yb+tok*p.rows+row]=accum[0];
+}
