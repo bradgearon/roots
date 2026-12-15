@@ -1,0 +1,148 @@
+#include <roots/plamo3.hpp>
+#include <roots/rax.hpp>
+#ifdef ROOTS_MOBILE_VULKAN
+#include <roots/rax-vulkan.hpp>
+#endif
+#include <iostream>
+#include <iomanip>
+#include <cstdio>
+#include <random>
+namespace rt=roots::runtime;namespace mem=roots::memory;
+static void check(bool b,const char* m){if(!b)throw std::runtime_error(m);}
+// Small complete architecture fixture: real GGUF metadata and tensor
+// layout, byte-fallback vocabulary, GQA with two KV heads, local+global
+// attention and tied output. Nonzero deterministic weights.
+static void fixture(const std::filesystem::path& path){
+    using Bytes=std::vector<uint8_t>;
+    Bytes meta,table,weights;unsigned kvs=0,tensors=0;
+    auto u=[](Bytes& b,uint64_t v,unsigned n){for(unsigned i=0;i<n;++i)b.push_back(uint8_t(v>>(8*i)));};
+    auto str=[&](Bytes& b,std::string_view s){u(b,s.size(),8);b.insert(b.end(),s.begin(),s.end());};
+    auto key=[&](std::string_view s,unsigned type){++kvs;str(meta,s);u(meta,type,4);};
+    auto integer=[&](std::string_view s,unsigned n){key(s,4);u(meta,n,4);};
+    auto scalar=[&](std::string_view s,float x){key(s,6);u(meta,std::bit_cast<uint32_t>(x),4);};
+    auto string=[&](std::string_view s,std::string_view v){key(s,8);str(meta,v);};
+    constexpr unsigned d=32,h=8,nq=4,nk=2,ff=32;
+    string("general.architecture","plamo3");integer("plamo3.embedding_length",d);integer("plamo3.block_count",2);
+    integer("plamo3.attention.head_count",nq);integer("plamo3.attention.head_count_kv",nk);integer("plamo3.feed_forward_length",ff);
+    integer("plamo3.attention.key_length",h);integer("plamo3.context_length",32);integer("plamo3.attention.sliding_window",2);
+    integer("plamo3.attention.sliding_window_pattern",2);scalar("plamo3.attention.layer_norm_rms_epsilon",1e-6f);
+    scalar("plamo3.rope.freq_base",10000);scalar("plamo3.rope.freq_base_swa",1000);
+    string("plamo3.rope.scaling.type","yarn");scalar("plamo3.rope.scaling.factor",2);integer("plamo3.rope.scaling.original_context_length",16);
+    std::vector<std::string> pieces{"<|plamo:unk|>","<|plamo:bos|>","<|plamo:eos|>","<|plamo:pad|>","<|plamo:tag|>","<|plamo:msg|>","<|plamo:key|>","<|plamo:val|>","hello","he","llo","日本","語","a","aaaa"," ","  "};
+    unsigned ordinary=pieces.size();
+    for(unsigned i=0;i<256;++i){char s[7];std::snprintf(s,sizeof(s),"<0x%02X>",i);pieces.emplace_back(s);}
+    const unsigned vocab=pieces.size();
+    string("tokenizer.ggml.model","plamo3");integer("tokenizer.ggml.bos_token_id",1);integer("tokenizer.ggml.eos_token_id",2);
+    key("tokenizer.ggml.tokens",9);u(meta,8,4);u(meta,vocab,8);for(auto& p:pieces)str(meta,p);
+    key("tokenizer.ggml.scores",9);u(meta,6,4);u(meta,vocab,8);for(unsigned i=0;i<vocab;++i)u(meta,std::bit_cast<uint32_t>(i==8?-1.f:-2.f),4);
+    key("tokenizer.ggml.token_type",9);u(meta,5,4);u(meta,vocab,8);for(unsigned i=0;i<vocab;++i)u(meta,i>=ordinary?6:i==0?2:i<8?3:1,4);
+    std::mt19937 rng(53);
+    auto tensor=[&](std::string_view name,unsigned rows,unsigned cols,unsigned type,bool norm=false){
+        ++tensors;weights.resize((weights.size()+31)/32*32);
+        str(table,name);u(table,rows==1?1:2,4);u(table,cols,8);if(rows!=1)u(table,rows,8);
+        u(table,type,4);u(table,weights.size(),8);
+        if(type==0){
+            for(unsigned j=0;j<rows*cols;++j){float x=norm?0.8f+float(j%5)*.1f:float(int(rng()%21)-10)*.025f;u(weights,std::bit_cast<uint32_t>(x),4);}
+        }else if(type==2){
+            check(cols%32==0,"fixture packed row");
+            for(unsigned j=0;j<rows*cols/32;++j){u(weights,0x2800,2);for(unsigned b=0;b<16;++b)weights.push_back(uint8_t(rng()));}
+        }else throw std::invalid_argument("fixture tensor type");
+    };
+    tensor("token_embd.weight",vocab,d,2);
+    tensor("output_norm.weight",1,d,0,true);
+    for(unsigned i=0;i<2;++i){
+        const auto b="blk."+std::to_string(i)+".";
+        tensor(b+"attn_norm.weight",1,d,0,true);tensor(b+"attn_qkv.weight",(nq+2*nk)*h,d,2);
+        tensor(b+"attn_q_norm.weight",1,h,0,true);tensor(b+"attn_k_norm.weight",1,h,0,true);
+        tensor(b+"attn_output.weight",d,nq*h,2);tensor(b+"post_attention_norm",1,d,0,true);
+        tensor(b+"ffn_norm.weight",1,d,0,true);tensor(b+"ffn_up.weight",2*ff,d,2);
+        tensor(b+"ffn_down.weight",d,ff,2);tensor(b+"post_ffw_norm",1,d,0,true);
+    }
+    Bytes data{'G','G','U','F'};u(data,3,4);u(data,tensors,8);u(data,kvs,8);
+    data.insert(data.end(),meta.begin(),meta.end());data.insert(data.end(),table.begin(),table.end());
+    data.resize((data.size()+31)/32*32);data.insert(data.end(),weights.begin(),weights.end());data.resize((data.size()+31)/32*32);
+    std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<char*>(data.data()),std::streamsize(data.size()));check(bool(out),"write fixture");
+}
+static std::vector<std::vector<float>> inspect(rt::plamo::Session& session){
+    auto& tok=session.tokenizer();
+    check(tok.encode("hello",false)==std::vector<uint32_t>{8},"unigram score/longest parity");
+    check(tok.encode("日本語",false)==std::vector<uint32_t>({11,12}),"UTF8 unigram parity");
+    check(tok.encode("aaaa  ",false)==std::vector<uint32_t>({14,16}),"repeated segmentation");
+    check(tok.encode("<|plamo:tag|>hello",true)==std::vector<uint32_t>({1,4,8}),"special control tokens");
+    check(tok.encode("🙂",false).size()==4,"UTF8 byte fallback");
+    auto ids=tok.encode("🙂",false);std::string round;for(auto id:ids)round+=tok.piece(id);check(round=="🙂","byte detokenization");
+    auto& model=session.model();std::vector<std::vector<float>> result;
+    for(unsigned t:{1,8,11,12,8,13})result.push_back(model.step(t));
+    check(model.position()==6&&model.config().local[0]&&!model.config().local[1],"mixed local/global graph");
+    model.reset();auto reset=model.step(1);check(reset==result.front(),"KV reset or stale cache");
+    auto completion=session.complete("hello",2);
+    check(completion.prompt_tokens==std::vector<uint32_t>({1,8})&&completion.tokens.size()<=2,"native completion loop");
+    return result;
+}
+static std::vector<std::vector<float>> cpu_fixture(const std::filesystem::path& path){
+    mem::fabric f;rt::dma::map_ram(f,"ram",32ull*1024*1024);rt::MixedRaxCpuProvider cpu(4);
+    rt::plamo::Session session(path,f,"ram",cpu,16);
+    auto result=inspect(session);check(cpu.rax_calls()>0,"PLaMo did not dispatch RAX");
+    for(auto& v:result)check(*std::max_element(v.begin(),v.end())>*std::min_element(v.begin(),v.end()),"degenerate logits");
+    std::cout<<"roots_plamo_fixture=yes native_graph=yes tokenizer=yes local_global_kv=yes cpu_rax_calls="<<cpu.rax_calls()<<"\n";return result;
+}
+#ifdef ROOTS_MOBILE_VULKAN
+static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
+    std::unique_ptr<rt::dma::VulkanDevice> d;
+    try{d=std::make_unique<rt::dma::VulkanDevice>();}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 77;}
+    mem::fabric f;d->map(f,"vk",32ull*1024*1024);rt::dma::MixedRaxVulkanProvider gpu(*d,"vk",true);
+    rt::plamo::Session s(path,f,"vk",gpu,16);auto actual=inspect(s);
+    check(actual.size()==ref.size()&&gpu.gpu_calls()>0,"GPU graph dispatch");
+    double peak=0;
+    for(size_t i=0;i<ref.size();++i)for(size_t j=0;j<ref[i].size();++j){
+        auto e=std::abs(ref[i][j]-actual[i][j]);peak=std::max(peak,double(e));
+        check(e<=0.003+0.003*std::abs(ref[i][j]),"PLaMo CPU/GPU logit parity");
+    }
+    std::cout<<"roots_plamo_vulkan_fixture=yes gpu_dispatches="<<gpu.gpu_calls()<<" peak_logit_error="<<peak<<"\n";
+    return 0;
+}
+#endif
+int main(int argc,char** argv)try{
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [cpu|auto|vulkan]");
+    std::string mode=argv[1];
+    if(mode=="fixture"&&(argc==3||argc==4)){
+        auto path=std::filesystem::path(argv[2]);fixture(path);
+        struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;std::filesystem::remove(p,ec);}} cleanup{path};
+        auto ref=cpu_fixture(path);
+        if(argc==4){
+#ifdef ROOTS_MOBILE_VULKAN
+            if(std::string(argv[3])=="vulkan")return gpu_fixture(path,ref);
+#endif
+            return 77;
+        }return 0;
+    }
+    if(mode=="model"&&(argc==3||argc==4)){
+        std::string device=argc==4?argv[3]:"cpu";
+        check(device=="cpu"||device=="auto"||device=="vulkan","unknown model device");
+#ifdef ROOTS_MOBILE_VULKAN
+        std::unique_ptr<rt::dma::VulkanDevice> vk;
+#endif
+        mem::fabric f;std::unique_ptr<rt::mixed::TensorProvider> provider;std::string endpoint="ram";
+        constexpr uint64_t budget=1536ull*1024*1024;
+#ifdef ROOTS_MOBILE_VULKAN
+        if(device!="cpu"){
+            try{vk=std::make_unique<rt::dma::VulkanDevice>();}catch(...){if(device=="vulkan")throw;}
+            if(vk){vk->map(f,"vk",std::min(budget,vk->heap_bytes()));provider=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*vk,"vk",device=="vulkan");endpoint="vk";}
+        }
+#else
+        check(device!="vulkan","Vulkan not built");
+#endif
+        if(!provider){rt::dma::map_ram(f,endpoint,budget);provider=std::make_unique<rt::MixedRaxCpuProvider>(4);}
+        rt::plamo::Session s(argv[2],f,endpoint,*provider,256);
+        std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
+        auto p=rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
+        auto r=s.complete(p,48);
+        std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<"\n";
+#ifdef ROOTS_MOBILE_VULKAN
+        if(auto* v=dynamic_cast<rt::dma::MixedRaxVulkanProvider*>(provider.get()))std::cout<<"gpu_dispatches="<<v->gpu_calls()<<" qualified_shapes="<<v->qualified_shapes()<<"\n";
+#endif
+        check(!r.text.empty(),"empty real-model translation");
+        return 0;
+    }
+    throw std::invalid_argument("invalid PLaMo test invocation");
+}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}

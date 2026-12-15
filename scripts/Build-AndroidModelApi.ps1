@@ -6,7 +6,10 @@ param(
     [switch]$NoGguf,
     [switch]$NoOnnx,
     [switch]$Vulkan,
-    [switch]$Push
+    [switch]$Push,
+    [string]$Glslc,
+    [string]$Model,
+    [ValidateSet('cpu','auto','vulkan')][string]$ModelDevice = 'auto'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -66,8 +69,10 @@ if (-not $NoGguf -and -not $GgmlDir) {
 $gguf = if ($NoGguf) {'OFF'} else {'ON'}
 $vk = if ($Vulkan) {'ON'} else {'OFF'}
 $extra = @("-DROOTS_MOBILE_GGUF=$gguf","-DROOTS_MOBILE_VULKAN=$vk","-DROOTS_MOBILE_GGML_DIR=$GgmlDir")
+if ($Glslc) { $extra += "-DROOTS_GLSLC=$Glslc" }
 $targets = @('roots-mobile-api','roots-mobile-packed-check','roots-mobile-dma-check','roots-runtime-cli')
-if (-not $NoGguf) { $targets += 'roots-mobile-gguf-check' }
+if (-not $NoGguf) { $targets += @('roots-mobile-gguf-check','roots-mobile-plamo-check') }
+if ($Model -and ($NoGguf -or -not $Push)) { throw '-Model requires -Push and GGUF enabled.' }
 $ortArg = if ($NoOnnx) { '-DROOTS_MOBILE_ORT_ROOT=' } else { "-DROOTS_MOBILE_ORT_ROOT=$OrtRoot" }
 & $cmake -S $source -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
     "-DCMAKE_TOOLCHAIN_FILE=$Ndk/build/cmake/android.toolchain.cmake" `
@@ -82,7 +87,10 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item (Join-Path $native 'roots-mobile-api') $dist -Force
 Copy-Item (Join-Path $native 'roots-mobile-packed-check') $dist -Force
 Copy-Item (Join-Path $native 'roots-mobile-dma-check') $dist -Force
-if (-not $NoGguf) { Copy-Item (Join-Path $native 'roots-mobile-gguf-check') $dist -Force }
+if (-not $NoGguf) {
+    Copy-Item (Join-Path $native 'roots-mobile-gguf-check') $dist -Force
+    Copy-Item (Join-Path $native 'roots-mobile-plamo-check') $dist -Force
+}
 elseif (Test-Path (Join-Path $dist 'roots-mobile-gguf-check')) { Remove-Item (Join-Path $dist 'roots-mobile-gguf-check') }
 Copy-Item (Join-Path $native 'roots-runtime/roots-runtime-cli') $dist -Force
 $std = Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so'
@@ -113,6 +121,20 @@ if ($Push) {
     if (-not $NoGguf) {
         & $adb shell "cd $remote && chmod 755 roots-mobile-gguf-check && LD_LIBRARY_PATH=. ./roots-mobile-gguf-check roots-test.gguf"
         if ($LASTEXITCODE -ne 0) { throw 'Android native GGUF qualification failed.' }
+        & $adb shell "cd $remote && chmod 755 roots-mobile-plamo-check && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check fixture roots-plamo-fixture.gguf"
+        if ($LASTEXITCODE -ne 0) { throw 'Android native PLaMo graph qualification failed.' }
+        if ($Vulkan) {
+            & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check fixture roots-plamo-vulkan-fixture.gguf vulkan"
+            if ($LASTEXITCODE -eq 77) { Write-Warning 'No Vulkan device available for graph qualification.' }
+            elseif ($LASTEXITCODE -ne 0) { throw 'Android PLaMo Vulkan logit qualification failed.' }
+        }
+        if ($Model) {
+            $modelPath = (Resolve-Path $Model).Path
+            & $adb push $modelPath "$remote/plamo-model.gguf"
+            if ($LASTEXITCODE -ne 0) { throw 'PLaMo model push failed.' }
+            & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check model plamo-model.gguf $ModelDevice"
+            if ($LASTEXITCODE -ne 0) { throw 'Real PLaMo translation test failed.' }
+        }
     }
     & $adb shell "cd $remote && LD_LIBRARY_PATH=. ./roots-runtime-cli runtime mixed"
     if ($LASTEXITCODE -ne 0) { throw 'Android Roots mixed-runtime qualification failed.' }

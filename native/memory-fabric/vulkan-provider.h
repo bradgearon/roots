@@ -60,6 +60,7 @@ public:
     bool copy_from(allocation& src,bytes so,bytes dst,bytes n) override {
         check_range(size_,dst,n);return copy_&&copy_(src,so,*this,dst,n);
     }
+    bytes size() const noexcept {return size_;}
     VkBuffer buffer() const noexcept {return buffer_;}
     VkDevice device() const noexcept {return device_;}
     void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return mapping_?static_cast<unsigned char*>(mapping_)+host_size(o):nullptr;}

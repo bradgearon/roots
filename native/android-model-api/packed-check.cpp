@@ -56,6 +56,36 @@ static void reference_check(){
         rax_packed_project(raw,rows,cols,q4k,x,y,rax_ws,workers);
         require(y==expected,"RAX native packed arithmetic parity");
     }
+    // Float activation SIMD must agree with the same existing GGML dtype
+    // oracle. Independent random rows, two activation vectors, all SIMD types.
+    namespace cpu=roots::rax2::cpu;
+    namespace rx=roots::rax2::runtime;
+    namespace t=roots::memory::compute::tensor;
+    for(unsigned type:{2u,8u,12u}){
+        const unsigned rows=193,cols=512,block=type==12?256:32,
+            stride=type==12?144:type==8?34:18,tokens=2;
+        rx::Plan p;require(rx::prepare_plan(p,type,rows,cols,1,rx::Route::fp32),"RAX FP32 plan");
+        std::vector<unsigned char> raw(p.weight_bytes);
+        for(auto& b:raw)b=uint8_t(rng());
+        for(unsigned i=0;i<rows*(cols/block);++i){
+            raw[i*stride]=0;raw[i*stride+1]=0x30;
+            if(type==12){raw[i*stride+2]=0;raw[i*stride+3]=0x2c;}
+        }
+        std::vector<float> x(tokens*cols),y(tokens*rows);
+        for(auto& v:x)v=float(int(rng()%201)-100)/100.f;
+        cpu::submit_fp32(p,raw,{reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
+            {reinterpret_cast<unsigned char*>(y.data()),y.size()*4},tokens,workers);
+        const auto dtype=t::ggml_dtype(type);
+        for(unsigned i=0;i<tokens;++i)for(unsigned r=0;r<rows;++r){
+            double expected=0,scale=0;
+            for(unsigned k=0;k<cols;++k){
+                double product=double(x[i*cols+k])*t::read_quantized(dtype,raw.data(),uint64_t(r)*cols+k);
+                expected+=product;scale+=std::abs(product);
+            }
+            require(std::isfinite(y[i*rows+r])&&std::abs(y[i*rows+r]-expected)<=0.0001+0.00001*scale,"RAX FP32 packed SIMD parity");
+        }
+    }
+    std::cout<<"rax_fp32_packed_parity=yes types=q4_0,q4_k,q8_0 tokens=2\n";
     std::cout<<"rax_q4k_q4_0_parity=yes kernel="<<RaxPackedMatrix::kernel()<<"\n";
     std::cout<<"rct_packed_parallel_parity=yes sha256_known_answer=yes scratch_bytes="<<scratch.scratch_bytes()<<"\n";
 }

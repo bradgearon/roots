@@ -1,0 +1,195 @@
+#pragma once
+// Native RAX Plan on existing Fabric Vulkan allocations. No GGML backend.
+// Exclusive queue ownership; all commands retire before the fabric lease ends.
+#include "roots/vulkan.hpp"
+#include "roots/rax.hpp"
+#include "roots-rax-projection-spv.h"
+#include <chrono>
+namespace roots::runtime::dma {
+class VulkanDevice {
+    VkInstance instance_=VK_NULL_HANDLE;VkDevice device_=VK_NULL_HANDLE;
+    VkPhysicalDevice physical_=VK_NULL_HANDLE;VkQueue queue_=VK_NULL_HANDLE;
+    uint32_t family_=0;uint64_t heap_=0;
+    void cleanup()noexcept{if(device_)vkDestroyDevice(device_,nullptr);if(instance_)vkDestroyInstance(instance_,nullptr);}
+public:
+    VulkanDevice(){
+        try{
+            VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_0;
+            VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
+            mem::vk_check(vkCreateInstance(&ci,nullptr,&instance_));
+            uint32_t n=0;mem::vk_check(vkEnumeratePhysicalDevices(instance_,&n,nullptr));
+            std::vector<VkPhysicalDevice> ds(n);if(n)mem::vk_check(vkEnumeratePhysicalDevices(instance_,&n,ds.data()));
+            for(auto p:ds){
+                VkPhysicalDeviceMemoryProperties mp{};vkGetPhysicalDeviceMemoryProperties(p,&mp);
+                constexpr auto flags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                uint64_t heap=0;for(uint32_t i=0;i<mp.memoryTypeCount;++i)if((mp.memoryTypes[i].propertyFlags&flags)==flags)
+                    heap=std::max<uint64_t>(heap,mp.memoryHeaps[mp.memoryTypes[i].heapIndex].size);
+                VkPhysicalDeviceProperties prop{};vkGetPhysicalDeviceProperties(p,&prop);
+                if(!heap||heap<=heap_||prop.limits.maxComputeWorkGroupInvocations<64||prop.limits.maxComputeWorkGroupSize[0]<64)continue;
+                uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&count,nullptr);
+                std::vector<VkQueueFamilyProperties> qs(count);vkGetPhysicalDeviceQueueFamilyProperties(p,&count,qs.data());
+                for(uint32_t j=0;j<count;++j)if(qs[j].queueCount&&(qs[j].queueFlags&VK_QUEUE_COMPUTE_BIT)){
+                    physical_=p;family_=j;heap_=heap;break;
+                }
+            }
+            if(!physical_)throw std::runtime_error("no coherent device-local compute Vulkan memory");
+            float priority=1;VkDeviceQueueCreateInfo q{};q.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;q.queueFamilyIndex=family_;q.queueCount=1;q.pQueuePriorities=&priority;
+            VkDeviceCreateInfo dc{};dc.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&q;
+            mem::vk_check(vkCreateDevice(physical_,&dc,nullptr,&device_));vkGetDeviceQueue(device_,family_,0,&queue_);
+        }catch(...){cleanup();throw;}
+    }
+    ~VulkanDevice(){cleanup();}
+    VulkanDevice(const VulkanDevice&)=delete;VulkanDevice& operator=(const VulkanDevice&)=delete;
+    auto physical()const{return physical_;}auto device()const{return device_;}auto queue()const{return queue_;}
+    uint32_t family()const{return family_;}uint64_t heap_bytes()const{return heap_;}
+    void map(mem::fabric& f,const std::string& endpoint,uint64_t budget)const{
+        if(budget>heap_)throw std::length_error("Vulkan budget exceeds reported heap");
+        map_vulkan(f,endpoint,physical_,device_,queue_,family_,budget);
+    }
+};
+class RaxVulkanExecutor {
+    VkDevice d_;VkQueue q_;VkPhysicalDeviceLimits limits_{};
+    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;VkPipeline pipeline_=VK_NULL_HANDLE;
+    VkDescriptorPool descriptors_=VK_NULL_HANDLE;VkDescriptorSet set_=VK_NULL_HANDLE;
+    VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
+    struct Push{uint32_t type,rows,cols,row0,wb,xb,yb;};
+    struct Native{VkDescriptorBufferInfo desc;uint32_t delta;};
+    void cleanup()noexcept{
+        if(fence_)vkDestroyFence(d_,fence_,nullptr);if(pool_)vkDestroyCommandPool(d_,pool_,nullptr);
+        if(pipeline_)vkDestroyPipeline(d_,pipeline_,nullptr);if(pl_)vkDestroyPipelineLayout(d_,pl_,nullptr);
+        if(descriptors_)vkDestroyDescriptorPool(d_,descriptors_,nullptr);if(layout_)vkDestroyDescriptorSetLayout(d_,layout_,nullptr);
+    }
+    std::optional<Native> resolve(const mem::fabric::native_span& s)const{
+        auto off=s.offset;auto& backing=mem::backing_allocation(*s.data,off);
+        auto* v=dynamic_cast<mem::vulkan_allocation*>(&backing);
+        if(!v||v->device()!=d_)return {};
+        auto align=std::max<VkDeviceSize>(4,limits_.minStorageBufferOffsetAlignment);
+        auto base=off/align*align,delta=off-base;
+        auto n=(delta+s.length+3)/4*4;
+        if(n>limits_.maxStorageBufferRange||n>UINT32_MAX||base>v->size()||n>v->size()-base)return {};
+        return Native{{v->buffer(),base,n},uint32_t(delta)};
+    }
+public:
+    RaxVulkanExecutor(const VulkanDevice& device):d_(device.device()),q_(device.queue()){
+        VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(device.physical(),&props);limits_=props.limits;
+        try{
+            VkDescriptorSetLayoutBinding bindings[3]{};
+            for(unsigned i=0;i<3;++i){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
+            VkDescriptorSetLayoutCreateInfo dl{};dl.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;dl.bindingCount=3;dl.pBindings=bindings;
+            mem::vk_check(vkCreateDescriptorSetLayout(d_,&dl,nullptr,&layout_));
+            VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Push)};
+            VkPipelineLayoutCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;pi.setLayoutCount=1;pi.pSetLayouts=&layout_;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&pr;
+            mem::vk_check(vkCreatePipelineLayout(d_,&pi,nullptr,&pl_));
+            VkShaderModuleCreateInfo sc{};sc.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;sc.codeSize=sizeof(roots_rax_projection_spv);sc.pCode=roots_rax_projection_spv;
+            VkShaderModule shader=VK_NULL_HANDLE;mem::vk_check(vkCreateShaderModule(d_,&sc,nullptr,&shader));
+            VkComputePipelineCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;pc.layout=pl_;
+            pc.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;pc.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;pc.stage.module=shader;pc.stage.pName="main";
+            auto status=vkCreateComputePipelines(d_,VK_NULL_HANDLE,1,&pc,nullptr,&pipeline_);vkDestroyShaderModule(d_,shader,nullptr);mem::vk_check(status);
+            VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dp{};dp.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&ps;
+            mem::vk_check(vkCreateDescriptorPool(d_,&dp,nullptr,&descriptors_));
+            VkDescriptorSetAllocateInfo da{};da.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;da.descriptorPool=descriptors_;da.descriptorSetCount=1;da.pSetLayouts=&layout_;
+            mem::vk_check(vkAllocateDescriptorSets(d_,&da,&set_));
+            VkCommandPoolCreateInfo cp{};cp.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;cp.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;cp.queueFamilyIndex=device.family();
+            mem::vk_check(vkCreateCommandPool(d_,&cp,nullptr,&pool_));
+            VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
+            mem::vk_check(vkAllocateCommandBuffers(d_,&ca,&cmd_));
+            VkFenceCreateInfo fc{};fc.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;mem::vk_check(vkCreateFence(d_,&fc,nullptr,&fence_));
+        }catch(...){cleanup();throw;}
+    }
+    ~RaxVulkanExecutor(){cleanup();}
+    RaxVulkanExecutor(const RaxVulkanExecutor&)=delete;
+    bool submit(uint32_t type,uint32_t rows,uint32_t cols,uint32_t tokens,const std::vector<mem::fabric::native_span>& spans){
+        namespace rx=roots::rax2::runtime;
+        rx::Plan plan{};
+        if(type>1&&!rx::prepare_plan(plan,type,rows,cols,1,rx::Route::fp32))return false;
+        const uint64_t weights=type<=1?uint64_t(rows)*cols*(type==0?4:2):plan.weight_bytes;
+        if(spans.size()!=3||!rows||!cols||!tokens||tokens>limits_.maxComputeWorkGroupCount[1]||
+           spans[0].length!=weights||spans[1].length!=uint64_t(tokens)*cols*4||spans[2].length!=uint64_t(tokens)*rows*4)return false;
+        auto w=resolve(spans[0]),x=resolve(spans[1]),y=resolve(spans[2]);if(!w||!x||!y||x->delta%4||y->delta%4)return false;
+        auto alias=[](const Native& a,const Native& b){return a.desc.buffer==b.desc.buffer&&a.desc.offset<b.desc.offset+b.desc.range&&b.desc.offset<a.desc.offset+a.desc.range;};
+        if(alias(*y,*w)||alias(*y,*x))return false;
+        VkDescriptorBufferInfo info[3]{w->desc,x->desc,y->desc};VkWriteDescriptorSet writes[3]{};
+        for(unsigned j=0;j<3;++j){writes[j].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[j].dstSet=set_;writes[j].dstBinding=j;writes[j].descriptorCount=1;writes[j].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[j].pBufferInfo=&info[j];}
+        vkUpdateDescriptorSets(d_,3,writes,0,nullptr);
+        mem::vk_check(vkResetFences(d_,1,&fence_));mem::vk_check(vkResetCommandBuffer(cmd_,0));
+        VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;mem::vk_check(vkBeginCommandBuffer(cmd_,&bi));
+        VkMemoryBarrier barrier{};barrier.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_MEMORY_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+        vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_);vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&set_,0,nullptr);
+        Push p{type,rows,cols,0,w->delta,x->delta/4,y->delta/4};
+        for(uint32_t row=0;row<rows;){p.row0=row;auto count=std::min(rows-row,limits_.maxComputeWorkGroupCount[0]);
+            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd_,count,tokens,1);row+=count;}
+        barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+        mem::vk_check(vkEndCommandBuffer(cmd_));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cmd_;
+        mem::vk_check(vkQueueSubmit(q_,1,&si,fence_));
+        auto status=vkWaitForFences(d_,1,&fence_,VK_TRUE,UINT64_MAX);if(status!=VK_SUCCESS){(void)vkDeviceWaitIdle(d_);mem::vk_check(status);}
+        return true;
+    }
+};
+class MixedRaxVulkanProvider final:public mixed::TensorProvider {
+    RaxVulkanExecutor executor_;MappedVulkanReference mapped_;MixedRaxCpuProvider cpu_;std::string endpoint_;
+    bool force_;
+    uint64_t gpu_calls_=0,cpu_calls_=0,qualified_=0;
+    struct Decision{bool gpu;double cpu_us,gpu_us;};
+    std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,Decision> decisions_;
+public:
+    MixedRaxVulkanProvider(const VulkanDevice& device,std::string endpoint,bool force=false,unsigned workers=4):
+        executor_(device),mapped_(device.device(),endpoint),
+        cpu_(workers,mapped_,[d=device.device()](const mem::fabric::native_span& s)->void*{
+            if(auto* p=s.data->direct_host_destination(s.offset,s.length))return p;
+            auto off=s.offset;auto& backing=mem::backing_allocation(*s.data,off);
+            auto* v=dynamic_cast<mem::vulkan_allocation*>(&backing);
+            if(!v||v->device()!=d)return nullptr;
+            return s.data->mapped_write(s.offset,s.length);
+        }),endpoint_(std::move(endpoint)),force_(force){}
+    uint64_t gpu_calls()const{return gpu_calls_;}uint64_t cpu_calls()const{return cpu_calls_;}
+    uint64_t qualified_shapes()const{return qualified_;}
+    bool supports(const mixed::Tensor& t,const std::vector<mixed::Binding>& b)const override{return cpu_.supports(t,b);}
+    void execute(mem::fabric& owner,const mixed::Tensor& t,const std::vector<mixed::Binding>& b)override{
+        if(!supports(t,b))throw std::invalid_argument("RAX Vulkan bindings");
+        auto fallback=[&]{cpu_.execute(owner,t,b);++cpu_calls_;};
+        if(t.program.code.size()!=1){fallback();return;}
+        auto i=t.program.code.front();const bool quant=isa::quantized_matmul(i.code);
+        if(!quant&&i.code!=isa::op::matmul_f32_t&&i.code!=isa::op::matmul_f16_weight){fallback();return;}
+        auto w=isa::reg(t.program,i.b),x=isa::reg(t.program,i.a),y=isa::reg(t.program,i.dst);
+        auto s=quant?isa::quant_geometry(t.program,i):isa::f32_geometry(t.program,i);
+        uint32_t type=UINT32_MAX;
+        for(uint32_t id:{0u,1u,2u,3u,6u,7u,8u,12u,13u,14u})if(isa::ggml_dtype(id)==w.type)type=id;
+        if(type==UINT32_MAX||s.m>256||(!force_&&uint64_t(s.m)*s.n*s.k<262144)){fallback();return;}
+        auto wa=mixed::locate(b,w.address),xa=mixed::locate(b,x.address),ya=mixed::locate(b,y.address);
+        if(wa.hardware_id!=endpoint_||xa.hardware_id!=endpoint_||ya.hardware_id!=endpoint_){fallback();return;}
+        if(!mixed::binding(b,y.address.object).writable)throw std::invalid_argument("RAX output read-only");
+        auto key=std::make_tuple(type,s.n,s.k,s.m);auto decision=decisions_.find(key);
+        if(!force_&&decision!=decisions_.end()&&!decision->second.gpu){fallback();return;}
+        using clock=std::chrono::steady_clock;
+        auto gpu=[&]{
+            bool ran=false;owner.with_allocations({{wa,w.address.bytes,false},{xa,x.address.bytes,false},{ya,y.address.bytes,true}},[&](const auto& spans){
+                ran=executor_.submit(type,s.n,s.k,s.m,spans);
+            });if(ran)++gpu_calls_;return ran;
+        };
+        if(force_||decision!=decisions_.end()){
+            if(!gpu())fallback();return;
+        }
+        // First actual shape qualification: compare the candidate to the
+        // optimized CPU path on the same immutable weights/activation. No
+        // replay after native submission errors. Keep only a small result.
+        auto start=clock::now();fallback();auto end=clock::now();
+        double cu=std::chrono::duration<double,std::micro>(end-start).count();
+        std::vector<float> ref(size_t(s.m)*s.n),candidate(ref.size());
+        owner.download(ya,ref.data(),ref.size()*4);
+        start=clock::now();if(!gpu()){decisions_.emplace(key,Decision{false,cu,0});return;}end=clock::now();
+        double gu=std::chrono::duration<double,std::micro>(end-start).count();
+        owner.download(ya,candidate.data(),candidate.size()*4);
+        double peak=0,error=0,energy=0,residual=0;bool valid=true;
+        for(size_t j=0;j<ref.size();++j){
+            if(!std::isfinite(ref[j])||!std::isfinite(candidate[j])){valid=false;break;}
+            double a=ref[j],delta=std::abs(a-candidate[j]);peak=std::max(peak,std::abs(a));error=std::max(error,delta);energy+=a*a;residual+=delta*delta;
+        }
+        valid=valid&&error<=0.0005+0.001*peak&&residual<=0.000001*energy+1e-8*ref.size();
+        if(valid)++qualified_;
+        bool use=valid&&gu<cu;decisions_.emplace(key,Decision{use,cu,gu});
+        if(!use)owner.upload(ya,ref.data(),ref.size()*4);
+    }
+};
+}
