@@ -24,10 +24,10 @@
 namespace roots::rax2::runtime::native_cache {
 namespace fs=std::filesystem;
 using Image=std::vector<char>;
-constexpr std::size_t image_limit=4*1024*1024, entry_limit=64;
+constexpr std::size_t image_limit=4*1024*1024, entry_limit=256;
 struct Shape {
     unsigned type,rows,cols,experts,slots,vectors,route,sm;
-    bool indirect;
+    bool indirect,dense;
     std::size_t expert_bytes,stride;
     bool operator==(const Shape&)const=default;
 };
@@ -35,7 +35,7 @@ inline std::string key(const Shape& s){
     return std::string(source_id)+"-sm"+std::to_string(s.sm)+"-"+
         std::to_string(s.type)+"-"+std::to_string(s.rows)+"-"+std::to_string(s.cols)+"-"+
         std::to_string(s.experts)+"-"+std::to_string(s.slots)+"-"+std::to_string(s.vectors)+"-"+
-        std::to_string(s.route)+"-"+std::to_string(s.indirect)+"-"+
+        std::to_string(s.route)+"-"+std::to_string(s.indirect)+"-"+std::to_string(s.dense)+"-"+
         std::to_string(s.expert_bytes)+"-"+std::to_string(s.stride);
 }
 inline bool enabled(){
@@ -100,6 +100,7 @@ inline bool save(const fs::path& path,std::string_view name,const Image& b){
     if(ec){fs::remove(tmp,ec);return false;}
     return true;
 }
+inline std::atomic<std::uint64_t>& revision(){static std::atomic<std::uint64_t> value{1};return value;}
 inline Image compile(const Shape& s){
     nvrtcProgram prog{};
     if(nvrtcCreateProgram(&prog,device_source,"rax-native.cu",0,nullptr,nullptr)!=NVRTC_SUCCESS)return {};
@@ -110,6 +111,7 @@ inline Image compile(const Shape& s){
     auto def=[&](const char* name,auto value){opts.push_back(std::string("-D")+name+"="+std::to_string(value));};
     def("RAX_TYPE",s.type);def("RAX_ROWS",s.rows);def("RAX_COLS",s.cols);
     def("RAX_EXPERTS",s.experts);def("RAX_VECTORS",s.vectors);def("RAX_INDIRECT",s.indirect);
+    def("RAX_DENSE",s.dense);def("RAX_SHARED",s.route==unsigned(Route::q8_1_shared)||s.route==unsigned(Route::q8_1_paired));
     def("RAX_PAIRED",s.route==unsigned(Route::q8_1_paired));def("RAX_EXPERT_BYTES",s.expert_bytes);
     def("RAX_SCRATCH_STRIDE",s.stride);
     std::vector<const char*> args;for(auto& v:opts)args.push_back(v.c_str());
@@ -149,9 +151,10 @@ class Cache{
                 if(!disk)b=compile(e->shape);
                 if(b.empty()){e->failed=true;continue;}
                 const bool persisted=disk||save(path,e->name,b);
-                std::fprintf(stderr,"rax_native_executable=%s sm=%u rows=%u cols=%u bytes=%zu persisted=%s\n",
-                    disk?"disk_hit":"compiled",e->shape.sm,e->shape.rows,e->shape.cols,b.size(),persisted?"yes":"no");
+                std::fprintf(stderr,"rax_native_executable=%s sm=%u rows=%u cols=%u bytes=%zu persisted=%s route=%s type=%u\n",
+                    disk?"disk_hit":"compiled",e->shape.sm,e->shape.rows,e->shape.cols,b.size(),persisted?"yes":"no",e->shape.dense?"dense":"routed",e->shape.type);
                 e->image.store(std::make_shared<const Image>(std::move(b)),std::memory_order_release);
+                revision().fetch_add(1,std::memory_order_release);
             }catch(...){e->failed=true;}
         }
     }
@@ -159,7 +162,7 @@ public:
     Cache():worker_([this]{work();}){}
     ~Cache(){{std::lock_guard lock(lock_);stop_=true;}cv_.notify_one();worker_.join();}
     std::shared_ptr<Entry> request(const Shape& s){
-        auto name=key(s);std::unique_lock lock(lock_,std::try_to_lock);if(!lock)return {};
+        auto name=key(s);std::unique_lock lock(lock_); // only catalog publication; never disk or compile under this lock
         if(auto it=entries_.find(name);it!=entries_.end())return it->second;
         if(entries_.size()>=entry_limit)return {};
         auto e=std::make_shared<Entry>(s);entries_.emplace(name,e);
@@ -175,17 +178,36 @@ struct Live{
     unsigned exact_checks=0,fused_checks=0,fused_wins=0;
     double split_ms=0,fused_ms=0;
     std::uint64_t launches=0;
+    std::chrono::steady_clock::time_point direct_until{};
     Live(Shape s,CUcontext c,unsigned long long id):shape(s),context(c),context_id(id){}
 };
 // Each dispatch thread binds its own modules to its current context.
 // Modules live for the owning CUDA context; never unload in-flight code.
-inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream)noexcept{
+struct Local{CUcontext ctx{};unsigned long long id{};unsigned sm=0;std::vector<std::unique_ptr<Live>> entries;};
+inline Local& local_state(){static thread_local Local local;return local;}
+inline bool needs_direct()noexcept{
+    if(!enabled())return false;
+    CUcontext ctx{};unsigned long long id=0;
+    if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx||cuCtxGetId(ctx,&id)!=CUDA_SUCCESS)return false;
+    auto& local=local_state();if(local.ctx!=ctx||local.id!=id)return false;
+    const auto now=std::chrono::steady_clock::now();
+    bool pending=false;
+    for(auto& e:local.entries){
+        if(!e->shape.dense||e->qualified||e->rejected||!e->entry||e->entry->failed||
+           !e->entry->image.load(std::memory_order_acquire))continue;
+        // Do not leave an unused or always-memoized shape in direct mode forever.
+        if(e->direct_until==std::chrono::steady_clock::time_point{})
+            e->direct_until=now+std::chrono::seconds(10);
+        pending|=now<e->direct_until;
+    }
+    return pending;
+}
+inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool dense=false)noexcept{
     if(!enabled())return nullptr;
     try{
         CUcontext ctx{};if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx)return nullptr;
         unsigned long long context_id=0;if(cuCtxGetId(ctx,&context_id)!=CUDA_SUCCESS)return nullptr;
-        struct Local{CUcontext ctx{};unsigned long long id{};unsigned sm=0;std::vector<std::unique_ptr<Live>> entries;};
-        static thread_local Local local;
+        auto& local=local_state();
         if(local.ctx!=ctx||local.id!=context_id){
             // Context replacement invalidates all bound code and pointers.
             local.entries.clear();local.ctx=nullptr;
@@ -196,7 +218,7 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream)noexcept
             local.ctx=ctx;local.id=context_id;local.sm=unsigned(major*10+minor);
         }
         const auto& m=p.matrix;
-        Shape s{m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,unsigned(m.route),local.sm,indirect,m.expert_bytes,m.workspace_bytes};
+        Shape s{m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,unsigned(m.route),local.sm,indirect,dense,m.expert_bytes,m.workspace_bytes};
         Live* live=nullptr;
         for(auto& e:local.entries)if(e->shape==s){live=e.get();break;}
         if(!live){
@@ -222,7 +244,7 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream)noexcept
                cuModuleGetFunction(&live->function,live->module,"rax_native_projection")!=CUDA_SUCCESS){
                 live->rejected=true;std::fprintf(stderr,"rax_native_load_failed sm=%u\n",s.sm);return nullptr;
             }
-            if(fusion_enabled()&&s.cols<=8192&&s.rows>=4)
+            if(!s.dense&&fusion_enabled()&&s.cols<=8192&&s.rows>=4)
                 (void)cuModuleGetFunction(&live->fused_function,live->module,"rax_native_fused");
         }
         return live;
@@ -244,8 +266,8 @@ inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
         return false;
     }
     if(++e.launches==1||e.launches%1024==0)
-        std::fprintf(stderr,"rax_native_dispatch=yes rows=%u cols=%u launches=%llu fused=%s preparation_launches=%u\n",
-            e.shape.rows,e.shape.cols,static_cast<unsigned long long>(e.launches),fused?"yes":"no",fused?0u:1u);
+        std::fprintf(stderr,"rax_native_dispatch=yes rows=%u cols=%u launches=%llu fused=%s preparation_launches=%u route=%s type=%u\n",
+            e.shape.rows,e.shape.cols,static_cast<unsigned long long>(e.launches),fused?"yes":"no",fused?0u:1u,e.shape.dense?"dense":"routed",e.shape.type);
     return true;
 }
 static __global__ void compare(const float* a,const float* b,const std::uint32_t* sa,
@@ -326,6 +348,41 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
         std::fprintf(stderr,"rax_native_fusion=%s rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f mean_split_projection_ms=%.6f mean_fused_ms=%.6f\n",
             e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms,
             e.fused_checks?e.split_ms/e.fused_checks:0.0,e.fused_checks?e.fused_ms/e.fused_checks:0.0);
+    }
+}
+// Dense projections have no expert IDs or status. Reuse the shape
+// cache, compiler, module loader and executable dispatch ABI.
+inline RoutedPlan dense_plan(const Plan& p){
+    RoutedPlan out{};out.matrix=p;out.matrix.experts=1;out.matrix.weight_bytes=p.expert_bytes;
+    out.slots=1;out.input_vectors=1;out.input_bytes=std::size_t(p.cols)*4;
+    out.output_bytes=std::size_t(p.rows)*4;out.workspace_bytes=p.workspace_bytes;return out;
+}
+inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
+    const float* x,float* y,const std::uint8_t* scratch,const std::uint32_t* memo,cudaStream_t stream)noexcept{
+    if(e.qualified||e.rejected||p.output_bytes>8*1024*1024)return;
+    cudaStreamCaptureStatus capture{};
+    if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return;
+    void* tmp=nullptr;
+    if(cudaMallocAsync(&tmp,p.output_bytes+sizeof(unsigned),stream)!=cudaSuccess){(void)cudaGetLastError();return;}
+    auto* yy=static_cast<float*>(tmp);
+    auto* bad=reinterpret_cast<unsigned*>(static_cast<char*>(tmp)+p.output_bytes);
+    unsigned result=3;
+    bool ok=cudaMemsetAsync(bad,0,sizeof(unsigned),stream)==cudaSuccess&&
+        launch(e,p,w,nullptr,x,nullptr,yy,nullptr,scratch,memo,stream)==CUDA_SUCCESS;
+    if(ok){
+        const auto n=p.output_bytes/sizeof(float);
+        compare<<<unsigned((n+255)/256),256,0,stream>>>(y,yy,nullptr,nullptr,n,0,memo,bad);
+        ok=cudaPeekAtLastError()==cudaSuccess&&cudaMemcpyAsync(&result,bad,sizeof(result),cudaMemcpyDeviceToHost,stream)==cudaSuccess;
+    }
+    const bool retired=cudaStreamSynchronize(stream)==cudaSuccess;
+    (void)cudaFreeAsync(tmp,stream);
+    if(!ok||!retired||(result&1)){
+        e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);return;
+    }
+    if(result!=0)return;
+    if(++e.exact_checks>=2){
+        e.qualified=true;revision().fetch_add(1,std::memory_order_release);
+        std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);
     }
 }
 } // namespace roots::rax2::runtime::native_cache

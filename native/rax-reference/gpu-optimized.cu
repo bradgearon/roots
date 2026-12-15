@@ -747,6 +747,10 @@ int main(int argc,char**argv){
             routed_fixture<12>();routed_fixture<13>();
             std::cout<<"rax_routed_validated=yes indirect_validated=yes production_enabled=no\n";return 0;
         }
+        if(argc==2&&std::string(argv[1])=="--dense-cache-self-test"){
+            runtime_fixture<6>();runtime_fixture<8>();runtime_fixture<12>();runtime_fixture<13>();runtime_fixture<14>();
+            std::cout<<"rax_dense_cache_validated=yes\n";return 0;
+        }
         if(argc==2&&std::string(argv[1])=="--runtime-self-test"){
             runtime_fixture<2>();runtime_fixture<3>();runtime_fixture<6>();runtime_fixture<7>();
             runtime_fixture<8>();runtime_fixture<12>();runtime_fixture<13>();runtime_fixture<14>();

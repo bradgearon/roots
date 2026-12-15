@@ -57,6 +57,25 @@ if(rax_found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA forward dispatch anchor changed")
 endif()
 string(REPLACE "${rax_old}" "${rax_new}" source "${source}")
+# Existing graph instances may contain the generic kernels. At a safe
+# graph boundary, reset warmup for every graph in this backend context.
+# The subsequent normal warmup recaptures qualified executable dispatch.
+set(rax_graph_old [=[    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    if (graph->is_enabled()) {
+        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);]=])
+set(rax_graph_new [=[    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    const bool rax_direct = roots_rax_current && cuda_ctx->device == 0 &&
+        roots_rax_current->needs_direct && roots_rax_current->needs_direct(roots_rax_current->user);
+    if (rax_direct) {
+        for (auto & item : cuda_ctx->cuda_graphs) item.second->warmup_complete = false;
+    }
+    if (!rax_direct && graph->is_enabled()) {
+        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);]=])
+string(FIND "${source}" "${rax_graph_old}" rax_graph_found)
+if(rax_graph_found EQUAL -1)
+  message(FATAL_ERROR "Pinned CUDA graph compute anchor changed")
+endif()
+string(REPLACE "${rax_graph_old}" "${rax_graph_new}" source "${source}")
 string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
 file(WRITE "${generated}.tmp" "${source}")

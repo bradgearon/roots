@@ -10,5 +10,7 @@
 struct roots_rax_backend_hook {
     void* user;
     int (*submit)(void*,ggml_backend_buffer_type_t,ggml_tensor*,cudaStream_t) noexcept;
+    // At a graph boundary, allow direct execution for new executable qualification.
+    bool (*needs_direct)(void*) noexcept=nullptr;
 };
 extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*) noexcept;

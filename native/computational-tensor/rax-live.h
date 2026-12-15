@@ -9,6 +9,10 @@
 #include <map>
 #include <string_view>
 
+// The generated RCT runtime currently defines its execution owner at global
+// scope. Forward-declare that actual type, not a second namespaced class.
+struct Whole;
+
 namespace runnable {
 template<class Owner> class BasicRaxLive {
     using Plan=roots::rax2::runtime::Plan;
@@ -30,7 +34,8 @@ template<class Owner> class BasicRaxLive {
     Record* pending_record_=nullptr;
     bool auditing_=true;
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
-    roots_rax_backend_hook backend_hook_{this,backend_submit};
+    std::uint64_t jit_revision_=0;
+    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct};
     roots_rax_backend_hook* previous_backend_=nullptr;
     cudaStream_t backend_stream_=nullptr;
     bool backend_active_=false;
@@ -85,6 +90,12 @@ template<class Owner> class BasicRaxLive {
         if(filter=="attn")return r.name.find(".attn_")!=std::string::npos;
         if(filter=="ffn")return r.name.find(".ffn_")!=std::string::npos;
         return false;
+    }
+    static bool backend_needs_direct(void* u)noexcept{
+        auto& s=*static_cast<BasicRaxLive*>(u);
+        const auto revision=roots::rax2::runtime::native_cache_revision();
+        const bool changed=revision!=s.jit_revision_;s.jit_revision_=revision;
+        return s.backend_active_&&(changed||roots::rax2::runtime::native_cache_needs_direct());
     }
     static int backend_submit(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* t,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -345,6 +356,7 @@ public:
     std::uint64_t groups()const{return groups_;}
     std::uint64_t stock_windows()const{return stock_windows_;}
 };
-struct Whole;
+// RCT workers and memoization must refer to the existing execution owner.
+using Whole=::Whole;
 using RaxLive=BasicRaxLive<Whole>;
 }
