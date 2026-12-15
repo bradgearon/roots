@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,8 +10,8 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 
 
-class HostBuildTest(unittest.TestCase):
-    def test_prefers_rax_live_and_builds_even_when_binary_exists(self):
+class HostLaunchTest(unittest.TestCase):
+    def test_prefers_prebuilt_rax_live_without_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             live, rct = host._build_dirs(root)
@@ -21,41 +22,52 @@ class HostBuildTest(unittest.TestCase):
                 (build / "CMakeCache.txt").touch()
             selected = host.resolve_rax_host(root=root)
             self.assertEqual(selected, host._candidates(live)[0])
-            with patch.object(host.shutil, "which", return_value="cmake"), patch.object(host.subprocess, "run") as run:
+            with patch.object(subprocess, "run") as run, patch.object(subprocess, "Popen") as popen:
                 self.assertEqual(host.prepare_rax_host(selected, root), selected)
-                run.assert_called_once_with(["cmake", "--build", str(live), "--config", "Release", "--target", "roots-rax-host", "--parallel"], check=True)
-
-    def test_failed_build_cannot_launch_stale_binary(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            live, _ = host._build_dirs(root)
-            exe = host._candidates(live)[0]
-            exe.parent.mkdir(parents=True)
-            exe.touch()
-            (live / "CMakeCache.txt").touch()
-            with patch.object(host.shutil, "which", return_value="cmake"), patch.object(host.subprocess, "run", side_effect=host.subprocess.CalledProcessError(1, "cmake")):
-                with self.assertRaises(host.subprocess.CalledProcessError):
-                    host.prepare_rax_host(exe, root)
-
-    def test_external_binary_not_rebuilt(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            exe = root / host._host_name()
-            exe.touch()
-            with patch.object(host.subprocess, "run") as run:
-                self.assertEqual(host.prepare_rax_host(exe, root), exe)
                 run.assert_not_called()
+                popen.assert_not_called()
 
-    def test_configured_first_build_preferred_to_old_rct(self):
+    def test_missing_configured_host_does_not_build_or_fall_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             live, rct = host._build_dirs(root)
             live.mkdir(parents=True)
-            (live / "CMakeCache.txt").write_text("CMAKE_CONFIGURATION_TYPES:STRING=Debug;Release\n")
+            (live / "CMakeCache.txt").touch()
             old = host._candidates(rct)[0]
             old.parent.mkdir(parents=True)
             old.touch()
-            self.assertEqual(host.resolve_rax_host(root=root), host._candidates(live)[0])
+            with patch.object(subprocess, "run") as run:
+                with self.assertRaisesRegex(FileNotFoundError, "Build separately"):
+                    host.resolve_rax_host(root=root)
+                run.assert_not_called()
+
+    def test_explicit_prebuilt_binary_requires_no_build_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / host._host_name()
+            exe.touch()
+            with patch.object(subprocess, "run") as run, patch.object(host.shutil, "which") as which:
+                self.assertEqual(host.prepare_rax_host(exe, root), exe)
+                run.assert_not_called()
+                which.assert_not_called()
+
+    def test_missing_explicit_host_fails_without_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live, _ = host._build_dirs(root)
+            with patch.object(subprocess, "run") as run:
+                with self.assertRaisesRegex(FileNotFoundError, "Build separately"):
+                    host.prepare_rax_host(host._candidates(live)[0], root)
+                run.assert_not_called()
+
+    def test_rct_host_available_when_no_primary_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, rct = host._build_dirs(root)
+            exe = host._candidates(rct)[0]
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            self.assertEqual(host.resolve_rax_host(root=root), exe)
 
 
 if __name__ == "__main__":
