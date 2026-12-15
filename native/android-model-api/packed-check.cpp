@@ -61,15 +61,16 @@ static void reference_check(){
     namespace cpu=roots::rax2::cpu;
     namespace rx=roots::rax2::runtime;
     namespace t=roots::memory::compute::tensor;
-    for(unsigned type:{2u,8u,12u}){
-        const unsigned rows=193,cols=512,block=type==12?256:32,
-            stride=type==12?144:type==8?34:18,tokens=2;
+    for(unsigned type:{2u,3u,8u,12u,13u,14u}){
+        const unsigned rows=193,cols=512,block=type>=12?256:32,
+            stride=type==14?210:type==13?176:type==12?144:type==8?34:type==3?20:18,tokens=5;
         rx::Plan p;require(rx::prepare_plan(p,type,rows,cols,1,rx::Route::fp32),"RAX FP32 plan");
         std::vector<unsigned char> raw(p.weight_bytes);
         for(auto& b:raw)b=uint8_t(rng());
         for(unsigned i=0;i<rows*(cols/block);++i){
-            raw[i*stride]=0;raw[i*stride+1]=0x30;
-            if(type==12){raw[i*stride+2]=0;raw[i*stride+3]=0x2c;}
+            unsigned at=i*stride+(type==14?208:0);
+            raw[at]=0;raw[at+1]=0x30;
+            if(type==12||type==13||type==3){raw[i*stride+2]=0;raw[i*stride+3]=0x2c;}
         }
         std::vector<float> x(tokens*cols),y(tokens*rows);
         for(auto& v:x)v=float(int(rng()%201)-100)/100.f;
@@ -85,7 +86,7 @@ static void reference_check(){
             require(std::isfinite(y[i*rows+r])&&std::abs(y[i*rows+r]-expected)<=0.0001+0.00001*scale,"RAX FP32 packed SIMD parity");
         }
     }
-    std::cout<<"rax_fp32_packed_parity=yes types=q4_0,q4_k,q8_0 tokens=2\n";
+    std::cout<<"rax_fp32_packed_parity=yes types=q4_0,q4_1,q4_k,q5_k,q6_k,q8_0 tokens=5\n";
     std::cout<<"rax_q4k_q4_0_parity=yes kernel="<<RaxPackedMatrix::kernel()<<"\n";
     std::cout<<"rct_packed_parallel_parity=yes sha256_known_answer=yes scratch_bytes="<<scratch.scratch_bytes()<<"\n";
 }
