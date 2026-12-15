@@ -1009,12 +1009,43 @@ def try_rax(engine,rows,failures,entry,prompt,context,tokens,goal,policy,qualifi
 def preferred_map(model, explicit=None):
     if explicit:
         return opt.discover_map(model, [model.parent], explicit)
-    # The tuned map produced by the Vulkan/array calibration is preferable
-    # to a generic adjacent map. Both must pass the existing discovery check.
-    tuned=Path(str(model)+".tuned.rootsmap")
-    if tuned.is_file():
-        return opt.discover_map(model,[model.parent],tuned)
-    return opt.discover_map(model,[model.parent])
+    # A discovered map is an optional storage cache, not a caller
+    # requirement. Prefer tuned/adjacent layouts but never stop compilation
+    # merely because an automatically discovered cache is stale.
+    model=Path(model)
+    candidates=[Path(str(model)+".tuned.rootsmap"),model.with_suffix(".rootsmap"),Path(str(model)+".rootsmap")]
+    visited=set()
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():continue
+            candidate=candidate.resolve()
+            if candidate in visited:continue
+            visited.add(candidate)
+            if opt.matching_map(model,candidate):return candidate
+            progress("detail","storage","Ignoring incompatible cached RootsMap: "+str(candidate))
+        except (OSError,ValueError,UnicodeError) as ex:
+            progress("detail","storage","Ignoring unavailable cached RootsMap: "+str(ex))
+    # Other layouts can coexist. In automatic mode choose the first
+    # compatible deterministic candidate rather than require an explicit path.
+    for candidate in opt.find_maps([model.parent]):
+        try:
+            candidate=candidate.resolve()
+            if candidate in visited:continue
+            visited.add(candidate)
+            if opt.matching_map(model,candidate):return candidate
+        except (OSError,ValueError,UnicodeError):continue
+    return None
+
+def compile_storage_map(model,explicit,storage,compile_only):
+    if explicit:
+        require(storage!="mapped","--map conflicts with --storage mapped")
+        return preferred_map(model,explicit)
+    if storage=="mapped":return None
+    if compile_only and storage=="auto":
+        # Encoding reads the original GGUF. Discovery belongs to serving,
+        # so avoid inspecting or hashing storage caches during compilation.
+        return None
+    return preferred_map(model)
 
 def treemap(a):
     model=a.model.resolve(strict=True)
@@ -1040,7 +1071,7 @@ def treemap(a):
     return 0
 
 def main_prepare(a):
-    stage(1,"Inventory","Inspect GGUF tensors, identify GPU capacity, hash source and discover RootsMap")
+    stage(1,"Inventory","Inspect GGUF tensors, identify GPU capacity and prepare source identity")
     source=a.model.resolve(strict=True)
     require(source.is_file() and source.suffix.lower()==".gguf","single GGUF required")
     info=gguf.catalog(source);size,base,directory,meta=info
@@ -1069,7 +1100,7 @@ def main_prepare(a):
             print(f"rct_compile_placement=yes requested_gpu_mib={a.resident_mib} effective_gpu_mib={a.gpu_budget_bytes//MIB} gpu_layers={a.rct_layers} cpu_overflow={a.rct_layers!=256}",flush=True)
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
     source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
-    requested=preferred_map(source,a.map)
+    requested=compile_storage_map(source,a.map,a.storage,fmt=="rct" and a.qualification=="none")
     if requested:progress("detail","storage","Reusing "+str(requested))
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
     # Keep source model, runtime and policy in the cache identity. An exact
@@ -1576,6 +1607,21 @@ def self_test():
             assert cmd[cmd.index("--rax-live")+1]=="4"
             assert "--gguf" not in cmd
         assert "--prompt" in cli and "--serve-native" in service and "--prompt" not in service
+    # Automatic storage discovery is advisory; explicit maps remain strict.
+    with tempfile.TemporaryDirectory() as tmp:
+        model=Path(tmp)/"fixture.gguf";model.touch()
+        tuned=Path(str(model)+".tuned.rootsmap");tuned.touch()
+        adjacent=model.with_suffix(".rootsmap");adjacent.touch()
+        with patch.object(opt,"matching_map",side_effect=lambda m,p:p==adjacent.resolve()):
+            assert preferred_map(model)==adjacent.resolve()
+        with patch.object(opt,"matching_map",return_value=False):
+            assert preferred_map(model) is None
+            try:preferred_map(model,tuned)
+            except ValueError:pass
+            else:raise AssertionError("explicit incompatible map was accepted")
+        with patch(__name__+".preferred_map",side_effect=AssertionError("unexpected map scan")):
+            assert compile_storage_map(model,None,"auto",True) is None
+            assert compile_storage_map(model,None,"mapped",False) is None
     # Exercise the actual CLI parser without opening a model or requiring CUDA.
     with patch(__name__+".main_prepare",side_effect=lambda args:args):
         resident=main(["compile","fixture.gguf"])
