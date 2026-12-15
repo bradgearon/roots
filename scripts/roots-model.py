@@ -143,6 +143,18 @@ def bundle_metadata(path):
         require(data.get("bundle_schema")==1 and data["config"]["format"]=="rct","RCT bundle format")
         return data
 
+def remember_bundle_package(cache,plan,package):
+    # A locally compiled package already exists on disk. Keep its location
+    # outside the publication directory so the first launch can reuse it
+    # without a second full model copy. The bundle is still independently
+    # recoverable if that workspace is removed.
+    directory=model_work_root(cache)/"runtime-sources"
+    try:
+        directory.mkdir(parents=True,exist_ok=True)
+        atomic_json(directory/(plan["package_sha256"]+".json"),{"package":str(package)})
+    except OSError as ex:
+        print("roots_model_source_cache_unavailable="+str(ex),file=sys.stderr,flush=True)
+
 def publish_bundle(cache,name,plan):
     cache=cache.expanduser().resolve();cache.mkdir(parents=True,exist_ok=True)
     source=plan["config"]["source"]["path"]
@@ -164,6 +176,7 @@ def publish_bundle(cache,name,plan):
         require(previous["config"]["source"].get("sha256")==plan["config"]["source"].get("sha256"),
             "model name already belongs to different source weights; choose --name")
         if previous["package_sha256"]==data["package_sha256"] and previous["config"]==data["config"] and previous["args"]==data["args"]:
+            remember_bundle_package(cache,data,package)
             return target
     fd,temp=tempfile.mkstemp(prefix="."+name+"-",suffix=".tmp",dir=cache);os.close(fd)
     try:
@@ -177,6 +190,7 @@ def publish_bundle(cache,name,plan):
         os.replace(temp,target)
     finally:
         Path(temp).unlink(missing_ok=True)
+    remember_bundle_package(cache,data,package)
     return target
 
 def materialize_bundle(path,cache):
@@ -200,7 +214,26 @@ def materialize_bundle(path,cache):
         stamp=path.stat()
         key=hashlib.sha256(json.dumps([str(path),stamp.st_size,stamp.st_mtime_ns,data["package_sha256"],
             [(i.filename,i.CRC,i.file_size) for i in infos]],sort_keys=True).encode()).hexdigest()
-        root=model_work_root(cache)/"runtime";root.mkdir(parents=True,exist_ok=True)
+        work=model_work_root(cache)
+        root=work/"runtime";root.mkdir(parents=True,exist_ok=True)
+        # Prefer the already compiled local package over copying it out of
+        # the container. Never use a missing/mismatched source workspace.
+        source_receipt=work/"runtime-sources"/(data["package_sha256"]+".json")
+        if source_receipt.is_file():
+            try:
+                source=Path(json.loads(source_receipt.read_text(encoding="utf-8"))["package"]).resolve(strict=True)
+                require(sha(source/"package.rct")==data["package_sha256"] and package_entries(source)==entries,
+                    "local package identity")
+                local=work/"runtime-plans";local.mkdir(parents=True,exist_ok=True)
+                plan=local/(key+".json");package=str(source)
+                restored=dict(data,package=package,candidates=[dict(x,package=package) for x in data["candidates"]])
+                if not plan.is_file():atomic_json(plan,restored)
+                else:
+                    prior=json.loads(plan.read_text(encoding="utf-8"))
+                    if prior!=restored:atomic_json(plan,restored)
+                return plan
+            except (ValueError,OSError,KeyError,TypeError):
+                pass
         destination=root/key;result=destination/"model.plan.json"
         if result.is_file():
             try:
@@ -1455,6 +1488,9 @@ def self_test():
                 assert set(z.namelist())=={"model.plan.json","package/base.gguf","package/selection.txt",
                     "package/package.rct","package/weights/0.rwm"}
                 assert all(i.compress_type==zipfile.ZIP_STORED for i in z.infolist())
+            local=resolve_model_plan(cache,"fixture")
+            assert json.loads(local.read_text(encoding="utf-8"))["package"]==str(package.resolve())
+            assert not any((root/"work/runtime").iterdir())
             shutil.rmtree(package)
             restored=resolve_model_plan(cache,"fixture")
             native=json.loads(restored.read_text(encoding="utf-8"))
