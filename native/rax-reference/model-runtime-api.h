@@ -261,7 +261,8 @@ public:
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
-        if(catalog_.fixed_resident()){cognition_model_=std::filesystem::u8path(path).filename().string();initialize_dense(path,mp,capacity);return;}
+        cognition_model_=std::filesystem::u8path(path).filename().string();
+        if(catalog_.fixed_resident()){initialize_dense(path,mp,capacity);return;}
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -578,7 +579,8 @@ private:
         const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         executor.begin_request();
-        auto out=generate(epoch,&executor,input,n,observe,true);
+        // Full query trace requires all prefill positions, not a restored KV prefix.
+        auto out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr);
         const auto boundary=Clock::now();
         executor.finish_request();
         out.backfill_ms=elapsed(boundary);
@@ -641,7 +643,17 @@ public:
             <<" chat_template_backend=pinned_jinja"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
-        auto out=generate_mapped(epoch,executor,input,n);
+        auto out=[&]{
+            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n);
+            roots::rax2::cognition::Trace trace(input.size());
+            const auto before=executor.selected_slots();
+            auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n);}();
+            // Each mapped projection selects eight experts, independently
+            // of how those experts are placed or whether memoization hit.
+            const auto calls=(executor.selected_slots()-before)/8;
+            trace.write(cognition_model_,calls,qualified_);
+            return result;
+        }();
         ++completed_;
         if(persistent_){
             try{

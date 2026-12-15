@@ -47,8 +47,10 @@ def collect(args):
             with trace.open("rb") as f:
                 f.seek(start)
                 lines = f.read().splitlines()
+            if not lines:
+                raise RuntimeError("HTTP completion succeeded but no trace was appended. Restart the rebuilt server with ROOTS_RAX_COGNITION_TRACE set in its environment; the old runner did not instrument mapped MoE completions.")
             if len(lines) != 1:
-                raise RuntimeError("expected one trace per successful query; use an isolated server and no concurrent clients")
+                raise RuntimeError(f"expected one trace per successful query, got {len(lines)}; use an isolated server and no concurrent clients")
             record = json.loads(lines[0])
             if record.get("schema") != "roots.rax.cognition.v1":
                 raise RuntimeError("unexpected trace schema")
@@ -68,8 +70,9 @@ def collect(args):
 
 def valid(t):
     events=t.get("events", [])
-    return (t.get("admitted") and not t.get("dropped") and
+    return (t.get("admitted") and not t.get("dropped") and not t.get("routing_failures") and
             t.get("submissions")==len(events) and bool(events) and
+            all(not e.get("route_slots") or (e.get("routing_ready") and len(e.get("expert_ids",[]))==e["route_slots"] and all(0<=i<e["experts"] for i in e["expert_ids"])) for e in events) and
             all(e["order"]==i and 0<=e["position"]<t["steps"] for i,e in enumerate(events)) and
             all(a["position"]<=b["position"] for a,b in zip(events,events[1:])))
 
@@ -87,7 +90,15 @@ def sampled(t):
         key=site(e)
         index=seen[key];seen[key]+=1
         if "x" in e and "y" in e:
-            out[key+(index,)]=e["x"]+e["y"]
+            # For routed calls, align samples by expert ID, not by rank.
+            # Retain duplicate occurrence indices, never equate different weights.
+            if e.get("route_slots") and "expert_y" in e:
+                counts=collections.Counter()
+                for expert,y in zip(e["expert_ids"],e["expert_y"]):
+                    occurrence=counts[expert];counts[expert]+=1
+                    out[key+(index,expert,occurrence)]=e["x"]+y
+            else:
+                out[key+(index,)]=e["x"]+e["y"]
     return out
 
 def cosine(a,b):
@@ -107,6 +118,10 @@ def analyze(rows, cache_dir=None):
     transitions=collections.Counter()
     edges=collections.Counter()
     step_schedules=collections.Counter()
+    routed_schedules=collections.Counter()
+    routed_patterns=collections.Counter()
+    routed_by_label=collections.defaultdict(collections.Counter)
+    route_transitions=collections.Counter()
     executables=collections.Counter()
     for r in good:
         t=r["trace"];ev=boundary(t)
@@ -128,6 +143,15 @@ def analyze(rows, cache_dir=None):
         for members in by_input.values():
             if len(members)>1:
                 groups[tuple(members)]+=1
+        routed=[e for e in ev if e.get("route_slots")]
+        route_signature=tuple((site(e),tuple(e["expert_ids"])) for e in routed)
+        if route_signature:
+            routed_schedules[route_signature]+=1
+            for key in route_signature:
+                routed_patterns[key]+=1
+                routed_by_label[r["label"]][key]+=1
+            for a,b in zip(route_signature,route_signature[1:]):
+                route_transitions[(a,b)]+=1
         for _,step in itertools.groupby(t["events"],key=lambda e:e["position"]):
             step_schedules[tuple(site(e) for e in step)]+=1
         executables.update(e["executable"] for e in t["events"] if e["executable"])
@@ -160,6 +184,14 @@ def analyze(rows, cache_dir=None):
         "distinct_token_schedules":len(step_schedules),
         "token_schedule_support":sorted(step_schedules.values(),reverse=True),
         "native_executables":artifacts,
+        "routed_invocations":sum(bool(e.get("route_slots")) for r in good for e in r["trace"]["events"]),
+        "routed_memo_hits":sum(bool(e.get("memo_hit")) for r in good for e in r["trace"]["events"]),
+        "distinct_boundary_routed_schedules":len(routed_schedules),
+        "boundary_routed_schedule_support":sorted(routed_schedules.values(),reverse=True),
+        "ordered_expert_group_candidates":[{"site":list(k[0]),"expert_ids":list(k[1]),"support":n,
+            "labels":{label:counts[k] for label,counts in routed_by_label.items() if counts[k]}} for k,n in routed_patterns.most_common(100)],
+        "routed_transition_candidates":[{"from":{"site":list(a[0]),"expert_ids":list(a[1])},
+            "to":{"site":list(b[0]),"expert_ids":list(b[1])},"support":n} for (a,b),n in route_transitions.most_common(100)],
         "static_or_unidentified_calls":sum(not e["executable"] for r in good for e in r["trace"]["events"]),
         "shared_tensor_group_candidates":[{"sites":[list(s) for s in k],"support":n} for k,n in groups.most_common(30)],
         "observed_tensor_edges":[{"from":list(a),"to":list(b),"support":n} for (a,b),n in edges.most_common(100)],
@@ -197,6 +229,18 @@ def self_test():
     assert analyze([chained])["observed_tensor_edges"][0]["support"]==1
     rows[0]["trace"]["dropped"]=1
     assert analyze(rows)["valid_traces"]==7
+    routed=row("a","train",1)
+    for e in routed["trace"]["events"]:
+        e.update(experts=128,route_slots=2,routing_ready=True,expert_ids=[7,3],
+                 expert_y=[[1]*16,[-1]*16],memo_hit=False)
+    assert valid(routed["trace"])
+    result=analyze([routed])
+    assert result["routed_invocations"]==2
+    assert result["distinct_boundary_routed_schedules"]==1
+    assert result["ordered_expert_group_candidates"][0]["expert_ids"]==[7,3]
+    assert len(sampled(routed["trace"]))==4
+    routed["trace"]["events"][0]["expert_ids"]=[7,128]
+    assert not valid(routed["trace"])
     print("rax_cognition_analyzer_self_test=yes")
 
 def main():

@@ -15,7 +15,13 @@ floats at the last prefill token and first two decode inputs. This is optional
 local research data; do not share traces with sensitive activations. The trace
 forces direct backend dispatch to observe calls rather than miss CUDA graph
 replays. Sampling adds synchronization; do not benchmark inference with it on.
-Only RAX-submitted projections are recorded, not the full transformer DAG.
+The mapped MoE executor also emits actual ordered expert IDs, using the existing
+validated per-token audit read. The executable key and the model-local expert
+IDs are different identities. Each route samples all eight expert outputs at
+the selected token boundaries; memo hits are labeled and not counted as native
+code executions. Trace mode bypasses prompt/KV memo reuse so every prompt token
+is observed. Only RAX-submitted projections are recorded, not the full
+transformer DAG.
 An empty executable key means a static or unidentified RAX route, not a
 persisted executable. Verify file existence in the actual cache directory.
 
@@ -45,6 +51,6 @@ independent cognitive programs. A later pass needs verified dependency edges,
 parameterized bindings, intervention/ablation and held-out execution parity
 before publishing any independently executable group into Whirlwind/Willow.
 
-The first implementation covers the retained dense runner only; RCT and routed
-MoE invocation tracing are separate extensions. The schema is model-neutral;
+This covers the retained fixed-resident and mapped routed MoE runners. RCT
+invocation tracing is a separate extension. The schema is model-neutral;
 raw tensor names and executable keys remain model/backend-specific bindings.

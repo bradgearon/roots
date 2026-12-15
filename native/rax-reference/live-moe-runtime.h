@@ -10,6 +10,7 @@
 #include "ready-rcp.h"
 #include "operation-memo-layout.h"
 #include "persistent-memo.h"
+#include "cognition-trace.h"
 #include "../memory-fabric/native-cuda-provider.h"
 #include "gguf.h"
 #include "../roots-llama/model-topology.h"

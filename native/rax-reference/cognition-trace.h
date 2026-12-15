@@ -27,6 +27,11 @@ struct Event {
     bool memo{},sampled{};
     std::string binding,input,output,executable;
     Sample x{},y{};
+    // Routed outputs preserve the order of expert slots, including duplicates.
+    unsigned experts{},route_slots{};
+    std::array<std::uint32_t,8> expert_ids{};
+    std::array<Sample,8> expert_y{};
+    bool expert_samples{},routing_ready{},memo_hit{};
 };
 inline void json_string(std::ostream& out,std::string_view s){
     static constexpr char digits[]="0123456789abcdef";
@@ -45,6 +50,7 @@ struct Trace {
     std::unordered_map<const void*,unsigned> tensors;
     std::size_t position{},prompt_tokens{},steps{},dropped{},sample_failures{};
     bool values{};
+    std::size_t routing_failures{};
     Clock::time_point started=Clock::now();
     static const char* path() noexcept {
         const auto* p=std::getenv("ROOTS_RAX_COGNITION_TRACE");
@@ -79,6 +85,21 @@ struct Trace {
                 binding?binding:"",input?input:"",output?output:"",executable?executable:"",x,y});
         }catch(...){++dropped;}
     }
+    // Called after the mapped executor retires and validates its existing
+    // per-token audit packet. No extra device transfer of expert IDs.
+    void finish_routed(std::size_t index,const std::uint32_t* ids,unsigned slots,bool hit)noexcept{
+        if(index>=events.size()||!ids||!slots||slots>8){++routing_failures;return;}
+        auto& e=events[index];
+        if(e.routing_ready||slots!=e.route_slots||!e.experts){++routing_failures;return;}
+        for(unsigned i=0;i<slots;++i){
+            if(ids[i]>=e.experts){++routing_failures;return;}
+            e.expert_ids[i]=ids[i];
+        }
+        e.routing_ready=true;e.memo_hit=hit;
+        // A memo hit can have launched a predicated native kernel, but
+        // the output was supplied by the memo, not the executable.
+        if(hit)e.executable.clear();
+    }
     void write(std::string_view model,std::uint64_t submissions,bool admitted)const noexcept {
         try{
             const auto* raw=path();if(!raw)return;
@@ -101,6 +122,7 @@ struct Trace {
                <<",\"prompt_tokens\":"<<prompt_tokens<<",\"steps\":"<<steps
                <<",\"submissions\":"<<submissions<<",\"admitted\":"<<(admitted?"true":"false")
                <<",\"dropped\":"<<dropped<<",\"sample_failures\":"<<sample_failures
+               <<",\"routing_failures\":"<<routing_failures
                <<",\"values_enabled\":"<<(values?"true":"false")<<",\"events\":[";
             for(std::size_t i=0;i<events.size();++i){
                 const auto& e=events[i];if(i)out<<',';
@@ -110,6 +132,18 @@ struct Trace {
                    <<",\"memo_enabled\":"<<(e.memo?"true":"false")<<",\"binding\":";
                 str(e.binding);out<<",\"input\":";str(e.input);out<<",\"output\":";str(e.output);
                 out<<",\"executable\":";str(e.executable);
+                if(e.route_slots){
+                    out<<",\"experts\":"<<e.experts<<",\"route_slots\":"<<e.route_slots
+                       <<",\"routing_ready\":"<<(e.routing_ready?"true":"false")
+                       <<",\"memo_hit\":"<<(e.memo_hit?"true":"false")<<",\"expert_ids\":[";
+                    if(e.routing_ready)for(unsigned j=0;j<e.route_slots;++j){if(j)out<<',';out<<e.expert_ids[j];}
+                    out<<']';
+                    if(e.expert_samples){
+                        out<<",\"expert_y\":[";
+                        for(unsigned j=0;j<e.route_slots;++j){if(j)out<<',';sample(e.expert_y[j]);}
+                        out<<']';
+                    }
+                }
                 if(e.sampled){out<<",\"x\":";sample(e.x);out<<",\"y\":";sample(e.y);}
                 out<<'}';
             }

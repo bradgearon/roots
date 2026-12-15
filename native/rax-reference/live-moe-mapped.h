@@ -16,6 +16,8 @@ class MappedExecutor final:public Executor {
     // also includes pending DMA and queued admissions. Never change
     // resident_ or active_table_ while a decoder token is executing.
     std::vector<unsigned char> resident_,seen_,requested_;
+    // Event ordinals remain valid across vector growth and never escape a token.
+    std::vector<std::size_t> cognition_events_;
     std::vector<std::uint64_t> demand_,heat_,request_demand_;
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
@@ -322,6 +324,7 @@ public:
         need(!active_,"previous mapped token not retired");
         service_promotions(true);
         active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
+        if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
         const auto begin=Clock::now();
@@ -349,6 +352,8 @@ public:
         // ordered stream. They never travel through the CPU here.
         auto* packet=audit_+i*packet_words;
         ck(cudaMemcpyAsync(packet+slots,t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
+        auto* trace=roots::rax2::cognition::active;
+        if(trace)(void)rt::native_cache_take_executable();
         if(operation_records_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
@@ -371,6 +376,39 @@ public:
             static_cast<const float*>(t->src[1]->data),p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
             packet,p.status_bytes,scratch_,moe_workspace_cap,stream));
+        }
+        if(trace){
+            // Native executable identity is captured immediately after the
+            // real RAX submission. Its actual memo status is known at retirement.
+            const auto* executable=rt::native_cache_take_executable();
+            roots::rax2::cognition::Sample x{},y{};
+            std::array<roots::rax2::cognition::Sample,slots> outputs{};
+            bool sampled=false;
+            if(trace->want_samples()&&p.matrix.cols>=x.size()&&p.matrix.rows>=y.size()){
+                // Explicit diagnostic mode only. Capture before any later
+                // graph node can reuse these activation buffers. Sample the
+                // leading coordinates of every expert output, in route order.
+                const auto a=cudaMemcpyAsync(x.data(),t->src[1]->data,sizeof(x),cudaMemcpyDeviceToHost,stream);
+                const auto b2=cudaMemcpy2DAsync(outputs.data(),sizeof(y),t->data,
+                    std::size_t(p.matrix.rows)*sizeof(float),sizeof(y),slots,cudaMemcpyDeviceToHost,stream);
+                const auto retired=cudaStreamSynchronize(stream);
+                ck(a);ck(b2);ck(retired);
+                sampled=true;
+                for(float v:x)sampled&=std::isfinite(v);
+                for(const auto& sample:outputs)for(float v:sample)sampled&=std::isfinite(v);
+                if(sampled)y=outputs[0];
+            }
+            const auto index=trace->events.size();
+            trace->add(p.matrix.type,p.matrix.rows,p.matrix.cols,unsigned(p.matrix.route),
+                spec.name.c_str(),t->src[1]->name,t->name,executable,operation_records_!=nullptr,
+                sampled,x,y,trace->tensor(t->src[1]),trace->tensor(t));
+            if(trace->events.size()>index){
+                cognition_events_[i]=index;
+                auto& event=trace->events[index];
+                event.experts=p.matrix.experts;event.route_slots=p.slots;
+                event.expert_samples=sampled;
+                if(sampled)event.expert_y=outputs;
+            }
         }
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
@@ -414,6 +452,8 @@ public:
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
+            if(auto* trace=roots::rax2::cognition::active)
+                trace->finish_routed(cognition_events_[i],packet+slots,slots,memo_hit);
             if(request_active_&&ready_)ready_->observe(i,packet+slots,slots);
         }
         stats.id_read_bytes+=catalog_.specs.size()*slots*sizeof(std::int32_t);
