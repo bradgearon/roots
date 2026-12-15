@@ -9,6 +9,7 @@ import queue
 import subprocess
 import threading
 import time
+from rax_host_build import prepare_rax_host
 
 
 def fields(line):
@@ -17,8 +18,10 @@ def fields(line):
 
 class RaxDecoder:
     def __init__(self, args, command=None, env=None):
-        cmd = command or [
-            str(args.exe.resolve()), str(args.gguf.resolve()),
+        # RCT supplies its own command; raw GGUF always uses the shared
+        # resident host preparation path before creating a model process.
+        cmd = command if command is not None else [
+            str(prepare_rax_host(args.exe)), str(args.gguf.resolve()),
             str(args.gpu_layers), str(args.context), str(args.threads),
             str(args.threads_batch), args.selection,
         ]
