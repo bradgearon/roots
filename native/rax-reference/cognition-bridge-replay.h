@@ -3,7 +3,9 @@
 // No model, tokenizer, original GGUF, or RAX admission override.
 #include "cognition-bridge.h"
 #include "ggml-alloc.h"
+#include "llama.h"
 #include <memory>
+#include <algorithm>
 #include <iostream>
 #include <cmath>
 #include <cstring>
@@ -52,7 +54,9 @@ inline int replay(const std::filesystem::path& path){
         }
         coordinates+=got.size();exact_coordinates+=same;exact_records+=same==got.size();
         std::cout<<"rax_cognition_bridge_case="<<records-1<<" slot="<<r.output.slot
-            <<" op="<<ggml_op_name(y->op)<<" exact="<<same<<"/"<<got.size()<<" max_abs="<<max_abs<<std::endl;
+            <<" op="<<ggml_op_name(y->op)<<" inputs=";
+        for(unsigned i=0;i<r.inputs.size();++i){if(i)std::cout<<',';std::cout<<r.inputs[i].slot;}
+        std::cout<<" exact="<<same<<"/"<<got.size()<<" max_abs="<<max_abs<<std::endl;
     }
     need(!in.bad()&&records,"empty or unreadable bridge archive");
     std::cout<<"rax_cognition_bridge_replay="<<(records==exact_records?"yes":"no")

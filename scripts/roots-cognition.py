@@ -156,9 +156,10 @@ def event_inventory(t):
     return {e["binding"]:e for e in boundary if counts[e["binding"]]==1}
 
 
-def capture(decoder, root, c, model, binding=None, replacement=None, tokens=8):
+def capture(decoder, root, c, model, binding=None, replacement=None, tokens=8, bridge=False):
     trace=root/"trace.jsonl"
-    text="scan" if binding is None else f"input {binding} {len(replacement)} "+" ".join(format(x,".9g") for x in replacement)
+    require(not bridge or binding is None,"bridge capture cannot substitute activations")
+    text=("bridge" if bridge else "scan") if binding is None else f"input {binding} {len(replacement)} "+" ".join(format(x,".9g") for x in replacement)
     plan(root/"intervention.txt",text)
     offset=trace.stat().st_size if trace.exists() else 0
     reply=decoder.complete(dict(prompt=c["prompt"],prompt_mode="chat",n_predict=tokens,temperature=0))
@@ -169,13 +170,13 @@ def capture(decoder, root, c, model, binding=None, replacement=None, tokens=8):
     t=json.loads(lines[0]);v=t.get("intervention",{})
     require(t["model"]==model.name,"trace model does not match owned source file")
     # Preserve exact labels even when a validation check subsequently fails.
-    journal(root/"requests.jsonl",dict(case=c,binding=binding,trace_offset=offset,
+    journal(root/"requests.jsonl",dict(case=c,binding=binding,bridge=bridge,trace_offset=offset,
         trace_bytes=len(lines[0])+1,answer=reply["content"],admission_reason=t.get("admission_reason")))
     sites=event_inventory(t)
     require(v.get("first_logits"),"missing first-token logits")
     vectors={}
     if binding is None:
-        require(v.get("mode")=="scan" and not v.get("input_applied"),"scan plan not observed")
+        require(v.get("mode")==("bridge" if bridge else "scan") and not v.get("input_applied"),"scan plan not observed")
         count=collections.Counter(x["binding"] for x in v["layer_inputs"])
         require(v["visits"]==len(v["layer_inputs"]),"scan coverage count")
         vectors={x["binding"]:x["values"] for x in v["layer_inputs"] if count[x["binding"]]==1 and x["binding"] in sites}
@@ -587,6 +588,9 @@ def main(argv=None):
     if args[:1]==["consolidate"]:
         from roots_cognition_consolidate import main as consolidate_main
         return consolidate_main(args[1:])
+    if args[:1]==["bridges"]:
+        from roots_cognition_bridges import main as bridge_main
+        return bridge_main(args[1:],globals())
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))
