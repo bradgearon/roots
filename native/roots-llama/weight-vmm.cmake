@@ -49,6 +49,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     if (roots_rax_current && ctx.device == 0 && ctx.curr_stream_no == 0 && dst->op == GGML_OP_MUL_MAT) {
         const int rc = roots_rax_current->submit(roots_rax_current->user,
             ggml_backend_cuda_buffer_type(ctx.device), dst, ctx.stream());
+        if (rc == 2) {
+            if (!roots_rax_current->after_shadow) return false;
+            ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+            return roots_rax_current->after_shadow(roots_rax_current->user, dst, ctx.stream());
+        }
         if (rc != 0) return rc > 0;
     }
     switch (dst->op) {]=])
