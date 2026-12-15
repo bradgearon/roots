@@ -42,30 +42,32 @@ static int vulkan(){
     mem::fabric owner;device->map(owner,"vk",1u<<20);
     rt::dma::MixedRaxVulkanProvider provider(*device,"vk",true);
     run(owner,"vk",provider,true);check(provider.gpu_calls()==1);
-    // Nontrivial Q4_K plus mixed half/quantized packed geometry.
-    for(auto type:{rt::isa::dtype::q4_k,rt::isa::dtype::q8_0,rt::isa::dtype::q6_k}){
-        constexpr unsigned rows=193,cols=256;
+    // Packed-word paths plus partial final token tile and scalar fallback.
+    for(auto type:{rt::isa::dtype::q4_0,rt::isa::dtype::q4_1,rt::isa::dtype::q4_k,
+                   rt::isa::dtype::q5_k,rt::isa::dtype::q8_0,rt::isa::dtype::q6_k}){
+        constexpr unsigned rows=193,cols=256,tokens=5;
         auto bytes=rt::isa::storage_bytes(type,rows*cols);
         std::vector<uint8_t> raw(bytes);auto fmt=rt::isa::format_of(type);
         for(size_t j=0;j<bytes;++j)raw[j]=uint8_t((j*37+11)%251);
         for(size_t j=0;j<bytes;j+=fmt.bytes){
             if(type==rt::isa::dtype::q6_k){raw[j+208]=0;raw[j+209]=0x24;}
-            else{raw[j]=0;raw[j+1]=0x24;if(type==rt::isa::dtype::q4_k){raw[j+2]=0;raw[j+3]=0x20;}}
+            else{raw[j]=0;raw[j+1]=0x24;
+                if(type==rt::isa::dtype::q4_k||type==rt::isa::dtype::q5_k||type==rt::isa::dtype::q4_1){raw[j+2]=0;raw[j+3]=0x20;}}
         }
-        std::vector<float> input(cols),expected(rows),actual(rows);
-        for(unsigned j=0;j<cols;++j)input[j]=float(int(j%17)-8)/8;
-        for(unsigned r=0;r<rows;++r)for(unsigned k=0;k<cols;++k)
-            expected[r]=std::fma(input[k],rt::isa::read_quantized(type,raw.data(),r*cols+k),expected[r]);
-        auto w=owner.allocate("vk",(bytes+3)/4*4),x=owner.allocate("vk",cols*4),y=owner.allocate("vk",rows*4);
+        std::vector<float> input(tokens*cols),expected(tokens*rows),actual(tokens*rows);
+        for(unsigned j=0;j<input.size();++j)input[j]=float(int((j*13+7)%17)-8)/8;
+        for(unsigned t=0;t<tokens;++t)for(unsigned r=0;r<rows;++r)for(unsigned k=0;k<cols;++k)
+            expected[t*rows+r]=std::fma(input[t*cols+k],rt::isa::read_quantized(type,raw.data(),r*cols+k),expected[t*rows+r]);
+        auto w=owner.allocate("vk",(bytes+3)/4*4),x=owner.allocate("vk",tokens*cols*4),y=owner.allocate("vk",tokens*rows*4);
         owner.upload(w,raw.data(),raw.size());owner.upload(x,input.data(),input.size()*4);
-        rt::Runtime runtime;rt::dma::run(runtime,owner,{rt::projection(rows,cols,type)},{
-            rt::dma::bind(1,x,cols*4,false),rt::dma::bind(2,w,bytes,false),rt::dma::bind(3,y,rows*4,true)},provider);
+        rt::Runtime runtime;rt::dma::run(runtime,owner,{rt::projection(rows,cols,type,tokens)},{
+            rt::dma::bind(1,x,tokens*cols*4,false),rt::dma::bind(2,w,bytes,false),rt::dma::bind(3,y,tokens*rows*4,true)},provider);
         owner.download(y,actual.data(),actual.size()*4);
-        for(unsigned r=0;r<rows;++r)check(std::isfinite(actual[r])&&std::abs(actual[r]-expected[r])<=0.001+0.001*std::abs(expected[r]));
+        for(size_t r=0;r<actual.size();++r)check(std::isfinite(actual[r])&&std::abs(actual[r]-expected[r])<=0.001+0.001*std::abs(expected[r]));
         for(auto a:{w,x,y})owner.release(a);
     }
-    check(provider.gpu_calls()==4);
-    std::cout<<"roots_rax_vulkan=yes gpu_compute=yes dispatches="<<provider.gpu_calls()<<" q4_0_q4k_q8_q6_parity=yes\n";
+    check(provider.gpu_calls()==7);
+    std::cout<<"roots_rax_vulkan=yes gpu_compute=yes dispatches="<<provider.gpu_calls()<<" q4_0_q4_1_q4k_q5k_q8_q6_batch5_parity=yes\n";
     return 0;
 }
 #endif
