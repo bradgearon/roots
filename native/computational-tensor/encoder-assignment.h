@@ -86,7 +86,8 @@ static bool rct_gpu_assign(const std::vector<float>& w,const std::vector<I8>& di
         auto join=Clock::now();if(cpu.valid())cpu_ms=cpu.get();join_ms=ms(join);
         // Deterministically sample across the complete tile. Check the
         // existing CPU instruction-selection and exact scale representation.
-        const auto count=std::min<std::size_t>(16,gpu_blocks);
+        const auto* audit=std::getenv("ROOTS_RCT_TILE_VERIFY");
+        const auto count=audit&&std::string_view(audit)=="none"?std::size_t(0):std::min<std::size_t>(16,gpu_blocks);
         for(std::size_t i=0;i<count;++i){
             auto b=count==1?0:i*(gpu_blocks-1)/(count-1);
             auto scale=original[b];std::array<U8,64> code{};
@@ -98,7 +99,7 @@ static bool rct_gpu_assign(const std::vector<float>& w,const std::vector<I8>& di
         std::cout<<"rct_gpu_assign=yes blocks="<<scales.size()<<" sampled_blocks="<<count
             <<" cpu_blocks="<<cpu_blocks<<" gpu_blocks="<<gpu_blocks<<" cpu_ms="<<cpu_ms<<" gpu_ms="<<gpu_ms
             <<" join_ms="<<join_ms<<" parallel="<<(cpu_blocks?"yes":"no")
-            <<" elapsed_ms="<<ms(start)<<" sampled_exact=yes"<<std::endl;
+            <<" elapsed_ms="<<ms(start)<<" sampled_exact="<<(count?"yes":"not_checked")<<std::endl;
         return true;
     }catch(const std::exception& e){
         // Original buffers have not been modified. Use the canonical

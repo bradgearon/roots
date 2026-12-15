@@ -121,7 +121,7 @@ inline MatrixLutLayout compile_matrix_lut(const MatrixProgram& p){
 class ResidentMatrix {
     struct Impl;std::unique_ptr<Impl> p_;
 public:
-    struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0,lut_tables=0,lut_shared_tables=0,lut_saved_bytes=0;};
+    struct Metrics{std::uint64_t weight_bytes=0,scratch_bytes=0,matmul_calls=0,lookup_calls=0,graph_replays=0,d2d_bytes=0,lut_tables=0,lut_shared_tables=0,lut_saved_bytes=0,packed_dma_bytes=0,packed_dma_calls=0;};
     explicit ResidentMatrix(const MatrixProgram& p,std::size_t budget);
     ~ResidentMatrix();
     ResidentMatrix(const ResidentMatrix&)=delete;ResidentMatrix& operator=(const ResidentMatrix&)=delete;

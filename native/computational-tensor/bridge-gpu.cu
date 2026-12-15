@@ -9,6 +9,7 @@
 #include "runtime-batch-workspace.h"
 #include <mutex>
 #include "../memory-fabric/native-cuda-provider.h"
+#include "../memory-fabric/packed-dma-upload.h"
 #include <chrono>
 #include <string>
 #include <cstdlib>
@@ -23,8 +24,10 @@ template<class T>struct Device {
     Device& operator=(const Device&)=delete;
     ~Device(){if(p)cudaFree(p);}
     void alloc(std::size_t n){if(n)ck(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));}
-    void upload(const std::vector<T>& h){
-        if(!h.empty())ck(cudaMemcpy(p,h.data(),h.size()*sizeof(T),cudaMemcpyHostToDevice));
+    void upload(const std::vector<T>& h,roots::memory::packed_dma_upload* dma=nullptr){
+        if(h.empty())return;
+        if(dma)dma->append(p,h.data(),h.size()*sizeof(T));
+        else ck(cudaMemcpy(p,h.data(),h.size()*sizeof(T),cudaMemcpyHostToDevice));
     }
 };
 struct Event{cudaEvent_t e{};Event(){ck(cudaEventCreate(&e));}~Event(){cudaEventDestroy(e);}
@@ -36,9 +39,9 @@ struct DeviceStream {
         data.alloc(s.compressed?s.packed.payload.size():s.raw.size());
         if(s.compressed){desc.alloc(s.packed.desc.size());offsets.alloc(s.packed.offset.size());}
     }
-    std::size_t upload(const Stream& s){
-        if(s.compressed){data.upload(s.packed.payload);desc.upload(s.packed.desc);offsets.upload(s.packed.offset);}
-        else data.upload(s.raw);
+    std::size_t upload(const Stream& s,roots::memory::packed_dma_upload* dma=nullptr){
+        if(s.compressed){data.upload(s.packed.payload,dma);desc.upload(s.packed.desc,dma);offsets.upload(s.packed.offset,dma);}
+        else data.upload(s.raw,dma);
         return s.bytes();
     }
     PageView view()const{return {data.p,desc.p,offsets.p};}
@@ -140,11 +143,11 @@ struct ResidentWeights{
     Shape s;bool wide;
     DeviceStream c,e,sc;
     Device<I8> d,rd;
-    explicit ResidentWeights(const Object& o):s(o.shape),wide(o.scales.wide),
+    explicit ResidentWeights(const Object& o,roots::memory::packed_dma_upload* dma=nullptr):s(o.shape),wide(o.scales.wide),
       c(o.codes),e(o.extra),sc(o.scales.stream){
         d.alloc(o.dict.size());rd.alloc(o.residual.size());
-        c.upload(o.codes);e.upload(o.extra);sc.upload(o.scales.stream);
-        d.upload(o.dict);rd.upload(o.residual);
+        c.upload(o.codes,dma);e.upload(o.extra,dma);sc.upload(o.scales.stream,dma);
+        d.upload(o.dict,dma);rd.upload(o.residual,dma);
     }
 };
 __global__ void float_lut(const I8* dict,const float* x,float* lut,unsigned groups,unsigned entries){
@@ -1089,7 +1092,13 @@ struct ResidentMatrix::Impl{
         if(ops&2)m.scratch_bytes+=p.tiles.size()*sizeof(GatherTile);
         std::size_t free=0,total=0;ck(cudaMemGetInfo(&free,&total));
         ffn_require(m.weight_bytes<=budget&&m.scratch_bytes<=budget-m.weight_bytes&&m.weight_bytes<=free&&m.scratch_bytes<=free-m.weight_bytes,"RWM1 device budget");
-        for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object)});
+        {
+            // Packed selector/scale/residual/dictionary streams only. No
+            // dense weight reconstruction and no per-stream blocking copy.
+            roots::memory::packed_dma_upload dma(stream.p);
+            for(auto& t:p.tiles)tiles.push_back({t.row,t.col,std::make_unique<ResidentWeights>(t.object,&dma)});
+            dma.finish();m.packed_dma_bytes=dma.bytes();m.packed_dma_calls=dma.calls();
+        }
         if(ops&2){
             std::vector<GatherTile> descriptors;
             for(auto& t:tiles){const auto& o=*t.w;auto s=o.s;

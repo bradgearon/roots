@@ -1796,7 +1796,7 @@ struct Generator{
     bool last_eog=false;
     double last_tps=0,last_wall_tps=0,last_prefill_ms=0,last_ttft_ms=0;
     unsigned last_decoded=0,last_prompt_tokens=0,last_generated=0,last_reused=0;
-    std::uint64_t logical_bytes=0,compression_source_bytes=0,compression_device_bytes=0,compression_scratch_bytes=0,compression_lut_tables=0,compression_lut_shared=0,compression_lut_saved_bytes=0;
+    std::uint64_t logical_bytes=0,compression_source_bytes=0,compression_device_bytes=0,compression_scratch_bytes=0,compression_lut_tables=0,compression_lut_shared=0,compression_lut_saved_bytes=0,compression_dma_bytes=0,compression_dma_calls=0;
     // The llama loader normally visits one allocation context at a time.
     // For elastic RCT, CPU backing and GPU destinations interleave in the
     // GGUF, so that traversal rereads/evicts the same RootsMap windows.
@@ -1948,6 +1948,7 @@ struct Generator{
         for(const auto& entry:native->entries){
             const auto m=entry.gpu->metrics();
             packed_bytes+=m.weight_bytes;native_scratch+=m.scratch_bytes;
+            compression_dma_bytes+=m.packed_dma_bytes;compression_dma_calls+=m.packed_dma_calls;
             compression_lut_tables+=m.lut_tables;compression_lut_shared+=m.lut_shared_tables;compression_lut_saved_bytes+=m.lut_saved_bytes;
         }
         // cudaMemGetInfo is device-wide; other clients may allocate or free
@@ -1969,6 +1970,7 @@ struct Generator{
             <<" original_weight_bytes="<<base_bytes<<" encoded_original_bytes="<<p.omitted
             <<" remaining_stock_bytes="<<base_bytes-p.omitted<<" archive_bytes="<<p.archive_bytes
             <<" device_packed_bytes="<<packed_bytes<<" native_scratch_bytes="<<native_scratch
+            <<" packed_dma_bytes="<<compression_dma_bytes<<" packed_dma_calls="<<compression_dma_calls
             <<" unique_lut_tables="<<compression_lut_tables<<" shared_lut_tables="<<compression_lut_shared<<" lut_saved_single_token_bytes="<<compression_lut_saved_bytes
             <<" logical_hybrid_bytes="<<logical_bytes<<" coverage_pct="<<coverage
             <<" total_savings_pct="<<savings
@@ -2327,6 +2329,7 @@ static int serve(Generator& run,Options o){
             {"compression_encoded_original_bytes",run.p.omitted},
             {"compression_remaining_stock_bytes",run.compression_source_bytes-run.p.omitted},
             {"compression_archive_bytes",run.p.archive_bytes},{"compression_device_packed_bytes",run.compression_device_bytes},
+            {"compression_packed_dma_bytes",run.compression_dma_bytes},{"compression_packed_dma_calls",run.compression_dma_calls},
             {"compression_native_scratch_bytes",run.compression_scratch_bytes},{"compression_logical_hybrid_bytes",run.logical_bytes},
             {"compression_unique_lut_tables",run.compression_lut_tables},{"compression_shared_lut_tables",run.compression_lut_shared},{"compression_lut_saved_single_token_bytes",run.compression_lut_saved_bytes},
             {"compression_coverage_pct",run.compression_source_bytes?100.0*double(run.p.omitted)/double(run.compression_source_bytes):0.0},

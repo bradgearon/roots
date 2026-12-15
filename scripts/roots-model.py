@@ -856,7 +856,7 @@ def encode_rct(a,entry,source,info,engine,probe):
     # Held-out teacher forcing checks the actual native decoder, not just
     # a matrix reconstruction score. This is approximate, not token parity
     # against the original model. Native package runs are checked separately.
-    stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
+    if a.qualification!="none":stage(5,"Quality validation","Compare original and compressed decoder logits on "+("16 representative tokens" if a.qualification=="quick" else "96 tokens plus free-running test"))
     env=dict(os.environ,ROOTS_RCT_MATRIX_MODE="fused-direct",ROOTS_RCT_QUALIFICATION=a.qualification)
     if a.resident_compile:env.update(ROOTS_RCT_CANDIDATE_GPU_LAYERS=str(a.rct_layers),ROOTS_RCT_SHARED_BATCH="1",ROOTS_RCT_BATCH_TOKENS="16")
     def qualify(label):
@@ -1599,10 +1599,10 @@ def self_test():
         (package/"weights").mkdir()
         (package/"base.gguf").write_bytes(b"base")
         (package/"selection.txt").write_bytes(b"selected")
-        (package/"weights/0.rwm").write_bytes(b"compiled")
+        (package/"weights/0.rwm").write_bytes(b"compiled"+b"\0"*32)
         (package/"weights/1.rwm").write_bytes(b"unused")
         (package/"calibration.log").write_text("not published",encoding="utf-8")
-        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 8 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
+        (package/"package.rct").write_text("RPK2 fused-direct 4 "+sha(package/"base.gguf")+" 8 "+sha(package/"selection.txt")+" 1\n0 40 "+sha(package/"weights/0.rwm")+"\n",encoding="ascii")
         route=dict(label="mapped",args=["--startup-route","mapped"],package=str(package),qualification="full")
         plan=dict(config=dict(format="rct",source=dict(path="fixture.gguf",sha256=sha(package/"base.gguf"))),
             package=str(package),package_sha256=sha(package/"package.rct"),route="mapped",
@@ -1615,6 +1615,13 @@ def self_test():
                 assert set(z.namelist())=={"model.plan.json","package/base.gguf","package/selection.txt",
                     "package/package.rct","package/weights/0.rwm"}
                 assert all(i.compress_type==zipfile.ZIP_STORED for i in z.infolist())
+            direct=resolve_model_plan(cache,"fixture",native_offsets=True)
+            direct_data=json.loads(direct.read_text(encoding="utf-8"))
+            index=json.loads(Path(direct_data["bundle_index"]).read_text(encoding="utf-8"))
+            assert len(index["matrices"])==1
+            with bundle.open("rb") as raw:
+                raw.seek(index["matrices"][0]["offset"])
+                assert raw.read(index["matrices"][0]["bytes"])==b"compiled"+b"\0"*32
             local=resolve_model_plan(cache,"fixture")
             assert json.loads(local.read_text(encoding="utf-8"))["package"]==str(package.resolve())
             assert not any((root/"work/runtime").iterdir())
@@ -1622,7 +1629,10 @@ def self_test():
             restored=resolve_model_plan(cache,"fixture")
             native=json.loads(restored.read_text(encoding="utf-8"))
             assert native["candidates"][0]["package"]==native["package"]
-            assert (Path(native["package"])/"weights/0.rwm").read_bytes()==b"compiled"
+            assert (Path(native["package"])/"weights/0.rwm").read_bytes()==b"compiled"+b"\0"*32
+            direct=resolve_model_plan(cache,"fixture",native_offsets=True)
+            direct_data=json.loads(direct.read_text(encoding="utf-8"))
+            assert not (Path(direct_data["package"])/"weights").exists()
             assert resolve_model_plan(cache,"fixture")==restored
     print("roots_model_plan_self_test=yes")
     return 0
