@@ -44,14 +44,9 @@ public:
             try{device_=std::make_unique<rt::dma::VulkanDevice>();}
             catch(const std::exception& e){if(selection=="vulkan")throw;std::cerr<<"roots_vulkan_unavailable="<<e.what()<<"\n";}
             if(device_){
-                if(budget>device_->heap_bytes()){
-                    if(selection=="vulkan")throw std::length_error("model budget exceeds Vulkan heap");
-                    device_.reset();
-                }else{
-                    device_->map(owner_,"vk",budget);
-                    provider_=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*device_,"vk",selection=="vulkan");
-                    endpoint="vk";route_=selection=="vulkan"?"roots-rax-vulkan":"roots-rax-vulkan-auto";
-                }
+                device_->map(owner_,"vk",std::min(budget,device_->heap_bytes()));
+                provider_=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*device_,"vk",selection=="vulkan",std::min(threads,16u));
+                endpoint="vk";route_=selection=="vulkan"?"roots-rax-vulkan":"roots-rax-vulkan-auto";
             }
 #else
             if(selection=="vulkan")throw std::runtime_error("Vulkan not built");
