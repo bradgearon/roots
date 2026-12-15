@@ -149,7 +149,7 @@ public:
         auto s=quant?isa::quant_geometry(t.program,i):isa::f32_geometry(t.program,i);
         uint32_t type=UINT32_MAX;
         for(uint32_t id:{0u,1u,2u,3u,6u,7u,8u,12u,13u,14u})if(isa::ggml_dtype(id)==w.type)type=id;
-        if(type==UINT32_MAX||s.m>256){fallback();return;}
+        if(type==UINT32_MAX||s.m>256||(!force_&&uint64_t(s.m)*s.n*s.k<262144)){fallback();return;}
         auto wa=mixed::locate(b,w.address),xa=mixed::locate(b,x.address),ya=mixed::locate(b,y.address);
         if(wa.hardware_id!=endpoint_||xa.hardware_id!=endpoint_||ya.hardware_id!=endpoint_){fallback();return;}
         if(!mixed::binding(b,y.address.object).writable)throw std::invalid_argument("RAX output read-only");
