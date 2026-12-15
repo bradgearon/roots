@@ -410,6 +410,41 @@ public:
                 if(sampled)event.expert_y=outputs;
             }
         }
+        // After the genuine projection and observational sampling, but
+        // before the consumer can see the result. Only the local trace
+        // plan enables this diagnostic. Original route IDs are unchanged.
+        if(trace&&trace->intervention_target(spec.name)){
+            ++trace->intervention_visits;
+            std::array<std::int32_t,slots> ids{};
+            ck(cudaMemcpyAsync(ids.data(),t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToHost,stream));
+            ck(cudaStreamSynchronize(stream));
+            for(unsigned j=0;j<slots;++j)
+                if(ids[j]>=0&&unsigned(ids[j])==trace->intervention.expert)
+                    trace->intervention_slots.push_back(j);
+            if(!trace->intervention_slots.empty()){
+                const auto cols=std::size_t(p.matrix.cols),rows=std::size_t(p.matrix.rows);
+                need(p.input_vectors==1&&p.output_bytes==rows*slots*sizeof(float),
+                     "intervention contiguous single-token layout");
+                trace->full_input.resize(cols);
+                trace->full_output.resize(rows*trace->intervention_slots.size());
+                ck(cudaMemcpyAsync(trace->full_input.data(),t->src[1]->data,cols*sizeof(float),cudaMemcpyDeviceToHost,stream));
+                for(std::size_t k=0;k<trace->intervention_slots.size();++k){
+                    const auto j=trace->intervention_slots[k];
+                    ck(cudaMemcpyAsync(trace->full_output.data()+k*rows,
+                       static_cast<float*>(t->data)+j*rows,rows*sizeof(float),cudaMemcpyDeviceToHost,stream));
+                }
+                ck(cudaStreamSynchronize(stream));
+                for(float v:trace->full_input)need(std::isfinite(v),"intervention input nonfinite");
+                for(float v:trace->full_output)need(std::isfinite(v),"intervention output nonfinite");
+                if(trace->intervention.zero){
+                    for(const auto j:trace->intervention_slots){
+                        ck(cudaMemsetAsync(static_cast<float*>(t->data)+j*rows,0,rows*sizeof(float),stream));
+                        ++trace->intervention_zeroed;
+                    }
+                    // Same ordered stream, before dependent graph windows.
+                }
+            }
+        }
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
         // Deliberately no host synchronization, table update or
