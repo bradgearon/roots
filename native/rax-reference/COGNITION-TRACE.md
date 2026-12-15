@@ -141,3 +141,7 @@ interface against one recorded full output after replay passes. This checks the
 interface, not novel-task generalization. Validation recognition scores use
 frozen discovery examples; the answer-specific contrast threshold is a
 predeclared descriptive heuristic, not proof of necessary or sufficient cognition.
+
+### Adaptive teacher curriculum
+
+The compiler no longer discards a skill after one incorrect answer. It keeps only complete correct opposing-operation pairs, balances the answer orientation, and replenishes a deficient stratum with bounded, simpler, independently labeled integer questions. All rejected queries stay in the journal and all attempts count toward reported teacher accuracy. Discovery and validation operand inventories are disjoint. The validation results are conditional on successful teacher answers, not an unconditional benchmark. `--max-extra-pairs` bounds retries per orientation per split; `--min-teacher-pairs` controls the minimum balanced sample (default two complete pairs, exploratory only). No failing example is relabeled or used as a successful teacher demonstration.

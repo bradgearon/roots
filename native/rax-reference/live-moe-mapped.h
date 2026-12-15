@@ -374,6 +374,7 @@ public:
             ++trace->intervention_visits;
             if(scan){
                 trace->layer_inputs.push_back({spec.name,std::move(original)});
+                roots::rax2::cognition::capture_topology(*trace,t);
             }else{
                 need(!operation_records_&&trace->intervention.replacement.size()==p.matrix.cols,
                      "input swap requires exact extent and no operation memo");

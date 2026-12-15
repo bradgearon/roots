@@ -21,6 +21,9 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
+from roots_cognition_curriculum import collect, operand_key
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 P = pathlib.Path
 FORMATS = {6:(32,22),8:(32,34),12:(256,144),13:(256,176),14:(256,210)}
@@ -71,6 +74,7 @@ def cases(skill, n, seed):
                     ("Choose the number farther right on the number line.","Choose the number farther left on the number line."))
                 prefix=f"A={a}; B={b}."
                 first="A" if a>b else "B"
+                key=operand_key(skill,(a,b))
             elif skill=="arithmetic":
                 x,y=hi,lo
                 a,b=(x+y,x-y) if i%2==0 else (x-y,x+y)
@@ -78,6 +82,7 @@ def cases(skill, n, seed):
                 questions=("Which equals x+y?","Which equals x-y?") if split=="discovery" else (
                     "Choose their sum.","Choose the result of subtracting y from x.")
                 first="A" if a==x+y else "B"
+                key=operand_key(skill,(x,y))
             elif skill=="parity":
                 even,odd=2*lo,2*hi+1
                 a,b=(even,odd) if i%2==0 else (odd,even)
@@ -85,12 +90,14 @@ def cases(skill, n, seed):
                 questions=("Which is even?","Which is odd?") if split=="discovery" else (
                     "Choose the number divisible by two without remainder.","Choose the number with remainder one when divided by two.")
                 first="A" if a%2==0 else "B"
+                key=operand_key(skill,(a,b))
             else:
                 raise ValueError("unsupported task generator")
             for op,q in enumerate(questions):
                 answer=first if op==0 else ("B" if first=="A" else "A")
                 result.append(dict(id=f"{skill}-{split}-{i}-{op}",skill=skill,split=split,pair=i,
-                    op=op,expected=answer,prompt=f"{prefix} {q} Answer A or B only."))
+                    op=op,expected=answer,operand_key=key,curriculum="original",
+                    prompt=f"{prefix} {q} Answer A or B only."))
     return result
 
 
@@ -468,18 +475,19 @@ def run(a):
         for skill in a.skills:
             info={};report["skills"][skill]=info;report["stage"]="discover:"+skill;write_json(path,report)
             all_cases=cases(skill,a.pairs,a.seed)
-            scans=[]
-            for c in all_cases:
+            def observe(c):
                 r=capture(decoder,root,c,model,tokens=a.tokens)
-                scans.append(r)
                 print(f"rax_cognition_scan id={c['id']} correct={correct(r,c)} bindings={len(r['vectors'])}",flush=True)
-            info["teacher_correct"]=sum(correct(r,c) for c,r in zip(all_cases,scans))
-            info["teacher_queries"]=len(all_cases)
-            if info["teacher_correct"]!=len(all_cases):
-                info["status"]="teacher_failed_ground_truth";write_json(path,report);continue
-            cut=a.pairs*2
-            train,train_s=all_cases[:cut],scans[:cut]
-            test,test_s=all_cases[cut:],scans[cut:]
+                return r
+            selected,teacher=collect(all_cases,observe,correct,a.pairs,a.max_extra_pairs,a.seed)
+            info["curriculum"]=teacher
+            info["teacher_correct"]=sum(t["correct"] for t in teacher.values())
+            info["teacher_queries"]=sum(t["queries"] for t in teacher.values())
+            train,train_s=selected["discovery"];test,test_s=selected["validation"]
+            info["retained_discovery_queries"]=len(train)
+            info["retained_validation_queries"]=len(test)
+            if min(len(train),len(test))<a.min_teacher_pairs*2:
+                info["status"]="insufficient_balanced_teacher_pairs";write_json(path,report);continue
             ranked=rank(train,train_s,budget)
             info["ranked_bindings"]=ranked;info["selected_bindings"]=[x["binding"] for x in ranked[:a.max_candidates]]
             info["status"]="testing";write_json(path,report)
@@ -548,6 +556,8 @@ def self_test():
     cs=cases("comparison",4,17)
     scans=[dict(vectors={"learned":[1.0 if c["op"]==0 else -1.0,0.0]}) for c in cs]
     assert frozen_probe(cs[:8],scans[:8],cs[8:],scans[8:],"learned","op")["accuracy"]==1
+    from roots_cognition_curriculum import self_test as curriculum_test
+    curriculum_test()
     runpy.run_path(str(PACKAGE))["self_test"]()
     print("roots_cognition_self_test=yes")
     return 0
@@ -558,6 +568,8 @@ def main(argv=None):
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))
     p.add_argument("--pairs",type=int,default=4,help="balanced operand pairs in each of discovery and validation")
+    p.add_argument("--max-extra-pairs",type=int,default=8,help="additional attempts per orientation per split")
+    p.add_argument("--min-teacher-pairs",type=int,default=2,help="minimum balanced complete pairs per split")
     p.add_argument("--max-candidates",type=int,default=2);p.add_argument("--max-weight-mib",type=int,default=256)
     p.add_argument("--seed",type=int,default=20261215)
     p.add_argument("--host-build",type=P,default=ROOT/"build/rax-live");p.add_argument("--host-exe",type=P)
@@ -572,7 +584,8 @@ def main(argv=None):
     if a.self_test:return self_test()
     a.skills=a.skills.split(",")
     if (not a.model or not a.out or not a.skills or set(a.skills)-set(SKILLS) or len(a.skills)!=len(set(a.skills))
-        or not 4<=a.pairs<=32 or a.pairs%2 or not 1<=a.max_candidates<=16
+        or not 4<=a.pairs<=32 or a.pairs%2 or not 0<=a.max_extra_pairs<=32
+        or not 2<=a.min_teacher_pairs<=a.pairs or a.min_teacher_pairs%2 or not 1<=a.max_candidates<=16
         or not 1<=a.max_weight_mib<=512 or not 1<=a.gpu_layers<=256 or not 128<=a.context<=8192
         or not 1<=a.tokens<=64 or not 1<=a.threads<=128 or not 1<=a.threads_batch<=128):
         p.error("invalid model or discovery bounds")
