@@ -270,6 +270,11 @@ static void encode(const char* model,]=] encoder_text "${encoder_text}")
         }]=] encoder_text "${encoder_text}")
   string(REPLACE [=[    std::string mode=argv[1];
     if(mode=="encode"){]=] [=[    std::string mode=argv[1];
+    if(mode=="encoder-capabilities"){
+        require(argc==2,"encoder-capabilities args");
+        std::cout<<"rct_encoder_capabilities=yes tile_verify=none,full,gpu refine_passes=0,1,2 encode_threads=1\n";
+        return 0;
+    }
     if(mode=="encoder-check"){
         require(argc==2,"encoder-check args");
         require(rct_cuda_encoder_enabled(),"set ROOTS_RCT_ENCODER=cuda for GPU qualification");
