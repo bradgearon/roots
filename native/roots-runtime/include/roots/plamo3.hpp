@@ -7,6 +7,7 @@
 #include "roots/projection.hpp"
 #include <chrono>
 #include <functional>
+#include <span>
 #include <numbers>
 namespace roots::runtime {
 namespace plamo {
@@ -159,6 +160,7 @@ class Model {
     std::vector<Layer> layer_;
     Ref hidden_,norm_,qkv_,attn_,projected_,up_,gate_,logits_,prob_,rope_global_,rope_local_;
     unsigned position_=0,maxheads_=0,maxff_=0,maxqkv_=0;
+    unsigned batch_=1;
     uint64_t kv_bytes_=0;
     static std::string name(unsigned i,std::string_view s){return "blk."+std::to_string(i)+"."+std::string(s);}
     std::string norm_name(unsigned i,std::string_view s)const{
@@ -177,7 +179,7 @@ class Model {
         return r;
     }
     static Ref f(Ref r,uint64_t rows,uint64_t cols,uint64_t offset=0){return slice(r,offset*4,isa::dtype::f32,rows,cols);}
-    void embedding(uint32_t token){
+    void embedding(uint32_t token,unsigned row_index){
         need(token<embedding_.rows,"token outside embedding");
         auto bytes=isa::storage_bytes(embedding_.type,embedding_.cols);
         std::vector<unsigned char> row(mem::host_size(bytes));std::vector<float> x(c_.dim);
@@ -185,52 +187,66 @@ class Model {
         else dir_.read(embedding_,uint64_t(token)*bytes,row.data(),row.size());
         for(unsigned j=0;j<c_.dim;++j)x[j]=embedding_.type==isa::dtype::f32?isa::read_f32(row.data(),j):
             embedding_.type==isa::dtype::f16?isa::read_f16(row.data(),j):isa::read_quantized(embedding_.type,row.data(),j);
-        owner_.upload(hidden_.b.base,x.data(),x.size()*4);
+        owner_.upload(mem::fabric::offset(hidden_.b.base,uint64_t(row_index)*c_.dim*4),x.data(),x.size()*4);
     }
-    void layer_step(unsigned i){
+    // Layer-major prefill: four weight projections for a whole token
+    // batch. Attention still visits each token in causal order, preserving
+    // the same per-layer ring and the same Roots assembly operations.
+    void layer_step(unsigned i,unsigned count){
         auto& l=layer_[i];const auto h=c_.head,nq=c_.heads[i],nk=c_.kv[i],ff=c_.ff[i],d=c_.dim;
-        const unsigned qw=nq*h,kw=nk*h;
-        auto q=f(qkv_,nq,h),k=f(qkv_,nk,h,qw),v=f(qkv_,nk,h,qw+kw);
-        auto norm=f(norm_,1,d),hidden=f(hidden_,1,d),out=f(projected_,1,d);
+        const unsigned qw=nq*h,kw=nk*h,qkvw=qw+2*kw;
+        auto norm=f(norm_,count,d),hidden=f(hidden_,count,d),out=f(projected_,count,d);
         auto rope=c_.local[i]?rope_local_:rope_global_;
-        Stage s;
-        s.emit(isa::op::rmsnorm,norm,hidden,l.attn_norm,c_.eps);
-        s.project(f(qkv_,1,qw+2*kw),norm,l.qkv);
-        s.emit(isa::op::rmsnorm,q,q,l.q_norm,c_.eps);s.emit(isa::op::rmsnorm,k,k,l.k_norm,c_.eps);
-        s.emit(isa::op::rope_split,q,q,f(rope,nq,h));s.emit(isa::op::rope_split,k,k,f(rope,nk,h));
-        const unsigned slot=position_%l.ring,active=std::min(position_+1,l.ring),begin=(position_+1-active)%l.ring;
-        for(unsigned j=0;j<nk;++j){
-            uint64_t base=uint64_t(j)*l.stride,offset=(base+slot)*h;
-            auto ks=f(k,1,h,uint64_t(j)*h),vs=f(v,1,h,uint64_t(j)*h);
-            s.emit(isa::op::copy,f(l.keys,1,h,offset),ks);s.emit(isa::op::copy,f(l.values,1,h,offset),vs);
-            if(l.stride==2*l.ring){
-                s.emit(isa::op::copy,f(l.keys,1,h,offset+uint64_t(l.ring)*h),ks);
-                s.emit(isa::op::copy,f(l.values,1,h,offset+uint64_t(l.ring)*h),vs);
+        Stage before;
+        before.emit(isa::op::rmsnorm,norm,hidden,l.attn_norm,c_.eps);
+        before.project(f(qkv_,count,qkvw),norm,l.qkv);
+        before.run(runtime_,owner_,provider_);
+        for(unsigned token=0;token<count;++token){
+            uint64_t qoffset=uint64_t(token)*qkvw,roffset=uint64_t(token)*maxheads_*h;
+            auto q=f(qkv_,nq,h,qoffset),k=f(qkv_,nk,h,qoffset+qw),v=f(qkv_,nk,h,qoffset+qw+kw);
+            Stage s;
+            s.emit(isa::op::rmsnorm,q,q,l.q_norm,c_.eps);s.emit(isa::op::rmsnorm,k,k,l.k_norm,c_.eps);
+            s.emit(isa::op::rope_split,q,q,f(rope,nq,h,roffset));s.emit(isa::op::rope_split,k,k,f(rope,nk,h,roffset));
+            const unsigned pos=position_+token;
+            const unsigned slot=pos%l.ring,active=std::min(pos+1,l.ring),begin=(pos+1-active)%l.ring;
+            for(unsigned j=0;j<nk;++j){
+                uint64_t base=uint64_t(j)*l.stride,offset=(base+slot)*h;
+                auto ks=f(k,1,h,uint64_t(j)*h),vs=f(v,1,h,uint64_t(j)*h);
+                s.emit(isa::op::copy,f(l.keys,1,h,offset),ks);s.emit(isa::op::copy,f(l.values,1,h,offset),vs);
+                if(l.stride==2*l.ring){
+                    s.emit(isa::op::copy,f(l.keys,1,h,offset+uint64_t(l.ring)*h),ks);
+                    s.emit(isa::op::copy,f(l.values,1,h,offset+uint64_t(l.ring)*h),vs);
+                }
             }
+            for(unsigned j=0;j<nq;++j){
+                uint64_t at=(uint64_t(j/(nq/nk))*l.stride+begin)*h;
+                auto keys=f(l.keys,active,h,at),values=f(l.values,active,h,at);
+                auto p=f(prob_,1,active),query=f(q,1,h,uint64_t(j)*h);
+                auto target=f(attn_,1,h,uint64_t(token)*qw+uint64_t(j)*h);
+                s.emit(isa::op::matmul_f32_t,p,query,keys);
+                s.emit(isa::op::scale,p,p,{},1.f/std::sqrt(float(h)));
+                s.emit(isa::op::softmax,p,p);
+                s.emit(isa::op::matmul_f32,target,p,values);
+            }
+            s.run(runtime_,owner_,provider_);
         }
-        for(unsigned j=0;j<nq;++j){
-            uint64_t at=(uint64_t(j/(nq/nk))*l.stride+begin)*h;
-            auto keys=f(l.keys,active,h,at),values=f(l.values,active,h,at);
-            auto p=f(prob_,1,active),query=f(q,1,h,uint64_t(j)*h),target=f(attn_,1,h,uint64_t(j)*h);
-            // All GQA arithmetic uses the existing matrix, scale and
-            // softmax instructions; no new attention interpreter.
-            s.emit(isa::op::matmul_f32_t,p,query,keys);
-            s.emit(isa::op::scale,p,p,{},1.f/std::sqrt(float(h)));
-            s.emit(isa::op::softmax,p,p);
-            s.emit(isa::op::matmul_f32,target,p,values);
+        Stage after;
+        after.project(out,f(attn_,count,qw),l.out);
+        after.emit(isa::op::rmsnorm,out,out,l.post_attn,c_.eps);
+        after.emit(isa::op::add,hidden,hidden,out);
+        after.emit(isa::op::rmsnorm,norm,hidden,l.ff_norm,c_.eps);
+        after.project(f(up_,count,2*ff),norm,l.up);
+        // The gate/up halves are contiguous within each token row.
+        for(unsigned token=0;token<count;++token){
+            uint64_t offset=uint64_t(token)*2*ff;
+            auto gate=f(gate_,1,ff,uint64_t(token)*ff);
+            after.emit(isa::op::silu,gate,f(up_,1,ff,offset));
+            after.emit(isa::op::mul,gate,gate,f(up_,1,ff,offset+ff));
         }
-        s.project(out,f(attn_,1,qw),l.out);
-        s.emit(isa::op::rmsnorm,out,out,l.post_attn,c_.eps);
-        s.emit(isa::op::add,hidden,hidden,out);
-        s.emit(isa::op::rmsnorm,norm,hidden,l.ff_norm,c_.eps);
-        s.project(f(up_,1,2*ff),norm,l.up);
-        auto gate=f(gate_,1,ff);
-        s.emit(isa::op::silu,gate,f(up_,1,ff));
-        s.emit(isa::op::mul,gate,gate,f(up_,1,ff,ff));
-        s.project(out,gate,l.down);
-        s.emit(isa::op::rmsnorm,out,out,l.post_ff,c_.eps);
-        s.emit(isa::op::add,hidden,hidden,out);
-        s.run(runtime_,owner_,provider_);
+        after.project(out,f(gate_,count,ff),l.down);
+        after.emit(isa::op::rmsnorm,out,out,l.post_ff,c_.eps);
+        after.emit(isa::op::add,hidden,hidden,out);
+        after.run(runtime_,owner_,provider_);
     }
 public:
     Model(const GgufDirectory& dir,mem::fabric& owner,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,size_t vocab):
@@ -260,35 +276,47 @@ public:
             l.values=buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h);
             kv_bytes_+=l.keys.b.extent+l.values.b.extent;layer_.push_back(std::move(l));
         }
+        batch_=std::min(32u,c_.context);
         auto alloc=[&](uint64_t n){return buffers_.make(isa::dtype::f32,1,n);};
-        hidden_=alloc(d);norm_=alloc(d);projected_=alloc(d);qkv_=alloc(maxqkv_);attn_=alloc(maxheads_*h);
-        up_=alloc(2*maxff_);gate_=alloc(maxff_);logits_=alloc(vocab);prob_=alloc(c_.context);
-        rope_global_=alloc(maxheads_*h);rope_local_=alloc(maxheads_*h);
+        auto batched=[&](uint64_t n){return alloc(uint64_t(batch_)*n);};
+        hidden_=batched(d);norm_=batched(d);projected_=batched(d);qkv_=batched(maxqkv_);attn_=batched(maxheads_*h);
+        up_=batched(2*maxff_);gate_=batched(maxff_);logits_=alloc(vocab);prob_=alloc(c_.context);
+        rope_global_=batched(maxheads_*h);rope_local_=batched(maxheads_*h);
     }
     const Config& config()const{return c_;}
     uint64_t resident_bytes()const{return buffers_.bytes;}uint64_t kv_bytes()const{return kv_bytes_;}
     unsigned position()const{return position_;}
     void reset(){position_=0;} // stale KV rows are never selected by the new sequence.
     using LayerProgress=std::function<void(unsigned,unsigned)>;
+    unsigned batch_capacity()const{return batch_;}
     std::vector<float> step(uint32_t token,bool logits=true,const LayerProgress& progress={}){
-        need(position_<c_.context,"PLaMo context exhausted");
-        embedding(token);
-        auto rg=c_.rope(position_,false,maxheads_),rl=c_.rope(position_,true,maxheads_);
-        owner_.upload(rope_global_.b.base,rg.data(),rg.size()*4);owner_.upload(rope_local_.b.base,rl.data(),rl.size()*4);
+        return advance(std::span<const uint32_t>(&token,1),logits,progress);
+    }
+    std::vector<float> advance(std::span<const uint32_t> tokens,bool logits=true,const LayerProgress& progress={}){
+        need(!tokens.empty()&&tokens.size()<=batch_&&tokens.size()<=c_.context-position_,"PLaMo context or batch exhausted");
+        auto count=unsigned(tokens.size());
+        for(unsigned i=0;i<count;++i){
+            embedding(tokens[i],i);
+            auto rg=c_.rope(position_+i,false,maxheads_),rl=c_.rope(position_+i,true,maxheads_);
+            auto offset=uint64_t(i)*maxheads_*c_.head*4;
+            owner_.upload(mem::fabric::offset(rope_global_.b.base,offset),rg.data(),rg.size()*4);
+            owner_.upload(mem::fabric::offset(rope_local_.b.base,offset),rl.data(),rl.size()*4);
+        }
         for(unsigned i=0;i<c_.layers;++i){
-            layer_step(i);
+            layer_step(i,count);
             if(progress)progress(i+1,c_.layers);
         }
-        ++position_;
+        position_+=count;
         if(!logits)return {};
-        Stage s;s.emit(isa::op::rmsnorm,norm_,hidden_,final_norm_,c_.eps);
+        auto last=f(hidden_,1,c_.dim,uint64_t(count-1)*c_.dim),norm=f(norm_,1,c_.dim);
+        Stage s;s.emit(isa::op::rmsnorm,norm,last,final_norm_,c_.eps);
         const uint64_t rows=embedding_.rows,cols=c_.dim;auto type=output_.v.type;
         auto row_bytes=isa::storage_bytes(type,cols);
         // Bounded output projection chunks keep the current RAX geometry
         // and Vulkan descriptor range valid even with a >64k vocabulary.
         for(uint64_t first=0;first<rows;first+=16384){
             auto n=std::min<uint64_t>(16384,rows-first);
-            s.project(f(logits_,1,n,first),norm_,slice(output_,first*row_bytes,type,n,cols));
+            s.project(f(logits_,1,n,first),norm,slice(output_,first*row_bytes,type,n,cols));
         }
         s.run(runtime_,owner_,provider_);
         std::vector<float> result(rows);owner_.download(logits_.b.base,result.data(),result.size()*4);
@@ -319,11 +347,12 @@ public:
         using clock=std::chrono::steady_clock;model_.reset();std::vector<float> logits;
         auto start=clock::now();
         notify("prefill",0,r.prompt_tokens.size());
-        for(size_t i=0;i<r.prompt_tokens.size();++i){
+        for(size_t i=0;i<r.prompt_tokens.size();){
+            auto n=std::min<size_t>(model_.batch_capacity(),r.prompt_tokens.size()-i);
             Model::LayerProgress layers;
             if(progress)layers=[&](unsigned done,unsigned total){notify("prefill",i,r.prompt_tokens.size(),done,total);};
-            logits=model_.step(r.prompt_tokens[i],i+1==r.prompt_tokens.size(),layers);
-            notify("prefill",i+1,r.prompt_tokens.size());
+            logits=model_.advance(std::span<const uint32_t>(r.prompt_tokens).subspan(i,n),i+n==r.prompt_tokens.size(),layers);
+            i+=n;notify("prefill",i,r.prompt_tokens.size());
         }
         r.prefill_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         start=clock::now();
