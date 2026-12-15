@@ -40,6 +40,7 @@ def phase(args, mode):
         env["ROOTS_RAX_FIXED_SHADOW"]="1"
     env["ROOTS_RAX_FIXED_PREPARED_REUSE"] = "1" if mode=="auto" and args.prepared_reuse else "0"
     env["ROOTS_RAX_FIXED_NATIVE_PAIRS"] = "1" if mode=="auto" and args.native_pairs else "0"
+    env["ROOTS_RAX_FIXED_FUSED_GLU"] = "1" if mode=="auto" and args.fused_glu else "0"
     if args.disable_stock_fusion:
         env["GGML_CUDA_DISABLE_FUSION"] = "1"
     if args.disable_cuda_graphs:
@@ -93,6 +94,7 @@ def main():
     p.add_argument("--shadow-projections", action="store_true", help="Compare real backend projection outputs before replacing them; startup diagnostics only")
     p.add_argument("--prepared-reuse", action="store_true", help="Share compatible prepared inputs across adjacent native nodes")
     p.add_argument("--native-pairs", action="store_true", help="Opt in to exact native projection pairs before stock GLU (implies prepared reuse)")
+    p.add_argument("--fused-glu", action="store_true", help="Qualify and run persistent native gate/up/GLU kernels (implies native pairs)")
     a = p.parse_args()
     if not (1 <= a.repeat <= 100 and 0 <= a.warmup <= 20 and 1 <= a.tokens <= 1024
             and 128 <= a.context <= 131072 and a.tokens < a.context

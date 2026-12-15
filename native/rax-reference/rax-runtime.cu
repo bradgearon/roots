@@ -686,6 +686,85 @@ cudaError_t submit(const Plan& p,unsigned expert,const void* weights,std::size_t
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     return submit_impl(p,expert,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,false);
 }
+// The reference activation is separate from the group executable.
+static __global__ void glu_reference(const float* a,const float* b,float* y,unsigned rows,unsigned activation){
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<rows){
+        const float x=a[i];
+        const float v=activation==1?x/(1.0f+expf(-x)):
+            0.5f*x*(1.0f+tanhf(0.79788456080286535587989211986876f*x*(1.0f+0.044715f*x*x)));
+        y[i]=b[i]*v;
+    }
+}
+bool try_submit_glu_pair(const Plan& p,const void* gate,const void* up,const float* x,float* y,
+        void* workspace,std::size_t bytes,unsigned activation,cudaStream_t stream) noexcept{
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    Plan canonical{};
+    if((p.type!=8&&p.type!=14)||p.experts!=1||p.route!=Route::q8_1_ordered||
+       activation<1||activation>2||!prepare(canonical,p.type,p.rows,p.cols,1,p.route)||canonical!=p||
+       bytes<p.workspace_bytes||!span_ok(gate,p.weight_bytes,4)||!span_ok(up,p.weight_bytes,4)||
+       !span_ok(x,std::size_t(p.cols)*4,4)||!span_ok(y,std::size_t(p.rows)*4,4)||
+       !span_ok(workspace,p.workspace_bytes,8))return false;
+    const std::size_t xn=std::size_t(p.cols)*4,yn=std::size_t(p.rows)*4,sn=p.workspace_bytes;
+    if(overlaps(y,yn,gate,p.weight_bytes)||overlaps(y,yn,up,p.weight_bytes)||overlaps(y,yn,x,xn)||
+       overlaps(workspace,sn,gate,p.weight_bytes)||overlaps(workspace,sn,up,p.weight_bytes)||
+       overlaps(workspace,sn,x,xn)||overlaps(workspace,sn,y,yn))return false;
+    const auto native=native_cache::dense_plan(p);
+    auto* e=native_cache::find(native,false,stream,true);
+    if(!e||!e->qualified||!e->glu_function||e->glu_failed[activation-1])return false;
+    auto& exact=e->glu_exact[activation-1];
+    cudaStreamCaptureStatus capture{};
+    if(exact<2&&(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone))return false;
+    auto* scratch=static_cast<std::uint8_t*>(workspace);
+    auto* q=reinterpret_cast<std::uint32_t*>(scratch+p.high_offset);
+    auto* ds=reinterpret_cast<float2*>(scratch+p.scale_offset);
+    prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,nullptr);
+    if(cudaPeekAtLastError()!=cudaSuccess)return false;
+    auto launch_group=[&](float* dest){
+        const auto* gw=static_cast<const std::uint8_t*>(gate);
+        const auto* uw=static_cast<const std::uint8_t*>(up);
+        const auto* sc=static_cast<const std::uint8_t*>(scratch);
+        void* args[]={&gw,&uw,&x,&dest,&sc,&activation};
+        return cuLaunchKernel(e->glu_function,p.rows,1,1,128,1,1,0,
+            reinterpret_cast<CUstream>(stream),args,nullptr)==CUDA_SUCCESS;
+    };
+    if(exact<2){
+        // Two independent samples; compare every float bit with separate
+        // ordered native projections plus the original activation formula.
+        void* tmp=nullptr;
+        if(cudaMallocAsync(&tmp,4*yn+sizeof(unsigned),stream)!=cudaSuccess){(void)cudaGetLastError();return false;}
+        auto* a=static_cast<float*>(tmp);auto* b=a+p.rows;auto* ref=b+p.rows;auto* got=ref+p.rows;
+        auto* bad=reinterpret_cast<unsigned*>(got+p.rows);
+        bool ok=cudaMemsetAsync(bad,0,4,stream)==cudaSuccess;
+        auto single=[&](const void* w,float* out){
+            return native_cache::launch(*e,native,static_cast<const std::uint8_t*>(w),nullptr,x,nullptr,out,nullptr,scratch,nullptr,stream,false)==CUDA_SUCCESS;
+        };
+        ok=ok&&single(gate,a)&&single(up,b);
+        if(ok){glu_reference<<<(p.rows+255)/256,256,0,stream>>>(a,b,ref,p.rows,activation);ok=cudaPeekAtLastError()==cudaSuccess;}
+        ok=ok&&launch_group(got);
+        unsigned diff=1;
+        if(ok){native_cache::compare<<<(p.rows+255)/256,256,0,stream>>>(ref,got,nullptr,nullptr,p.rows,0,nullptr,bad);
+            ok=cudaPeekAtLastError()==cudaSuccess&&cudaMemcpyAsync(&diff,bad,4,cudaMemcpyDeviceToHost,stream)==cudaSuccess;}
+        const bool retired=cudaStreamSynchronize(stream)==cudaSuccess;
+        (void)cudaFreeAsync(tmp,stream);
+        if(!ok||!retired||diff){e->glu_failed[activation-1]=1;return false;}
+        ++exact;
+        if(exact==2){
+            native_cache::revision().fetch_add(1,std::memory_order_release);
+            std::fprintf(stderr,"rax_native_group_qualification=exact rows=%u cols=%u type=%u activation=%u\n",p.rows,p.cols,p.type,activation);
+        }
+        // Preserve stock on the qualifying invocation.
+        return false;
+    }
+    if(!launch_group(y))return false;
+    if(++e->glu_launches==1||e->glu_launches%1024==0)
+        std::fprintf(stderr,"rax_native_group_dispatch=yes rows=%u cols=%u type=%u activation=%u launches=%llu\n",p.rows,p.cols,p.type,activation,static_cast<unsigned long long>(e->glu_launches));
+    return true;
+#else
+    (void)p;(void)gate;(void)up;(void)x;(void)y;(void)workspace;(void)bytes;(void)activation;(void)stream;
+    return false;
+#endif
+}
 cudaError_t submit_materialized(const Plan& p,unsigned expert,const void* weights,std::size_t weight_bytes,
                    const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {

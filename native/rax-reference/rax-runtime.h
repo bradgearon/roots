@@ -77,6 +77,12 @@ cudaError_t submit_materialized(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
+// Experimental persisted homogeneous two-projection GLU program.
+// Returns false when no exact qualified group image is available;
+// caller retains the ordinary projection/GLU route. All buffers borrowed.
+bool try_submit_glu_pair(const Plan& plan,const void* gate,const void* up,
+    const float* input,float* output,void* scratch,std::size_t scratch_bytes,
+    unsigned activation,cudaStream_t stream) noexcept;
 // Exact single-vector memo for audited ordered/paired dense projections.
 // Owner must bind a stable tensor ID and retain a stream-exclusive view.
 cudaError_t submit_memo(const Plan& plan,const void* weights,std::size_t weight_bytes,
