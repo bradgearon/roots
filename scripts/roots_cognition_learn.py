@@ -228,7 +228,7 @@ def learn(argv,api):
         mean=np.repeat(adapter["bias"][None,:],len(test_valid),axis=0)
         ids=select_ids(apply(router,Xtest),allowed,slots)
         prior=select_ids(np.repeat(R.mean(axis=0)[None,:],len(test_valid),axis=0),allowed,slots)
-        generated,_,=execute(host,root,target,target_records(pred,ids),out/"transfer-predicted",env)
+        generated,_=execute(host,root,target,target_records(pred,ids),out/"transfer-predicted",env)
         control,_=execute(host,root,target,target_records(mean,ids),out/"transfer-mean",env)
         random_control,_=execute(host,root,target,target_records(shuffle,ids),out/"transfer-shuffled",env)
         metrics=dict(heldout_records=len(test_valid),requested_heldout_records=len(test),
@@ -353,3 +353,26 @@ def ask(argv,api):
     result=dict(answer="A" if logit>=0 else "B",score=logit,qualified=m["qualified_bounded_text"],
         scope=m["scope"],model_loaded=False,source=source["id"],target=target["id"],expert_ids=ids[0].tolist())
     api["write_json"](out/"answer.json",result);print(json.dumps(result),flush=True);return 0
+
+def self_test():
+    from roots_cognition_adapter import self_test as adapter_test
+    adapter_test()
+    slots=2
+    a=np.asarray([[1.,2.,3.,4.]],dtype="<f4")
+    m=np.asarray([[5.,6.,7.,8.]],dtype="<f4")
+    s=np.asarray([[9.,10.,11.,12.]],dtype="<f4")
+    q=transfer_quality(a,m,s,[[9,5]],[[5,9]],
+        [np.asarray([3.,4.,1.,2.],dtype="<f4")],slots)
+    assert q["matched_slots"]==q["total_slots"]==2
+    assert q["relative_error_to_mean"]==q["relative_error_to_shuffled"]==0.
+    # The immutable serialized parameter contract round-trips without pickle.
+    x=np.asarray([[1.,2.],[3.,4.],[5.,6.]],dtype="<f4")
+    maps={name:fit(x,x[:,:1]) for name in ("encoder","adapter","router","readout")}
+    with tempfile.TemporaryDirectory() as tmp:
+        path=P(tmp)/"weights.npz";store_maps(path,maps,[1.,2.])
+        restored,scales=read_maps(path,{"map_dimensions":{k:[2,1] for k in maps}})
+        assert np.array_equal(apply(restored["adapter"],x),apply(maps["adapter"],x))
+        assert scales.tolist()==[1.,2.]
+    print("roots_cognition_learning_self_test=yes")
+
+if __name__=="__main__":self_test()
