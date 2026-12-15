@@ -20,7 +20,8 @@ inline void capture_topology(Trace& trace,const ggml_tensor* root) {
         Trace::GraphNode n;
         n.slot=id;n.op=unsigned(t->op);n.type=unsigned(t->type);n.name=t->name;
         const char* op=ggml_op_name(t->op);n.operation=op?op:"unknown";
-        for(unsigned j=0;j<4;++j)n.shape[j]=t->ne[j];
+        for(unsigned j=0;j<4;++j){n.shape[j]=t->ne[j];n.strides[j]=t->nb[j];}
+        n.view_source=trace.tensor(t->view_src);n.view_offset=t->view_offs;
         auto parent=[&](const ggml_tensor* p){
             if(!p||p==t)return;
             const auto k=trace.tensor(p);
@@ -28,7 +29,9 @@ inline void capture_topology(Trace& trace,const ggml_tensor* root) {
             n.parents.push_back(k);
             if(trace.graph_seen.find(k)==trace.graph_seen.end())pending.push_back(p);
         };
-        for(int j=0;j<GGML_MAX_SRC;++j)parent(t->src[j]);
+        for(int j=0;j<GGML_MAX_SRC;++j){
+            n.source_slots.push_back(trace.tensor(t->src[j]));parent(t->src[j]);
+        }
         // View ancestry may not appear as a normal source on every graph.
         if(t->view_src){
             bool found=false;

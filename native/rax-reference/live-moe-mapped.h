@@ -385,6 +385,11 @@ public:
                 ++trace->input_applied;
             }
         }
+        roots::rax2::cognition::bridges::RoutedCapture routed_capture;
+        if(roots::rax2::cognition::bridges::routed_enabled()){
+            need(!operation_records_&&!swap,"routed boundary capture requires unmodified actual execution");
+            routed_capture.begin(t,ggml_backend_dev_buffer_type(ggml_backend_get_device(b)),stream,true,unsigned(p.matrix.route));
+        }
         if(operation_records_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
@@ -441,6 +446,7 @@ public:
                 if(sampled)event.expert_y=outputs;
             }
         }
+        routed_capture.end(t,stream,true);
         // After the genuine projection and observational sampling, but
         // before the consumer can see the result. Only the local trace
         // plan enables this diagnostic. Original route IDs are unchanged.

@@ -42,9 +42,12 @@ int main(int argc,char** argv)try{
     std::ifstream in(source,std::ios::binary);need(bool(in),"open replay package");
     char magic[8];read(in,magic,8);
     const bool dense=std::string(magic,8)=="RAXCG002";
-    need(dense||std::string(magic,8)=="RAXCG001","replay magic");
+    const bool extended=std::string(magic,8)=="RAXCG003";
+    need(dense||extended||std::string(magic,8)=="RAXCG001","replay magic");
     std::array<std::uint32_t,9> h{};read(in,h.data(),h.size());
     const auto [type,rows,cols,experts,slots,route,width,count,cases]=h;
+    std::uint32_t vectors=1;if(extended)read(in,&vectors,1);
+    need(vectors==1||vectors==slots,"routed input vector count");
     need(rows&&rows<=(dense?262144u:65536u)&&cols&&cols<=65536&&
         experts&&experts<=1024&&slots&&slots<=32&&slots<=experts&&width&&width<=rows&&(width==16||width==rows)&&
         count&&count<=experts&&cases&&cases<=4096,"unsupported replay geometry");
@@ -54,11 +57,11 @@ int main(int argc,char** argv)try{
             rt::prepare(p.matrix,type,rows,cols,1,rt::Route(route)),"prepare recorded dense RAX route");
         p.slots=1;p.input_vectors=1;p.input_bytes=std::size_t(cols)*4;p.output_bytes=std::size_t(rows)*4;
         p.id_bytes=4;p.status_bytes=4;p.workspace_bytes=p.matrix.workspace_bytes;
-    }else need(rt::prepare_routed(p,type,rows,cols,experts,slots,1,rt::Route(route)),"prepare recorded routed RAX route");
+    }else need(rt::prepare_routed(p,type,rows,cols,experts,slots,vectors,rt::Route(route)),"prepare recorded routed RAX route");
     need(p.matrix.expert_bytes*std::uint64_t(count)<=512ull*1024*1024,"weight budget");
     const auto fixtures=std::uint64_t(cases)*(p.id_bytes+p.input_bytes+4ull*slots*width);
     need(fixtures<=512ull*1024*1024,"fixture budget");
-    const auto expected=44ull+count*(4ull+p.matrix.expert_bytes)+fixtures;
+    const auto expected=(extended?48ull:44ull)+count*(4ull+p.matrix.expert_bytes)+fixtures;
     need(expected==bytes,"replay file extent");
     ck(cudaSetDevice(0));
     std::vector<rt::ExpertRegion> regions(experts);
@@ -72,7 +75,7 @@ int main(int argc,char** argv)try{
         weights.push_back(std::move(dev));
     }
     Device<rt::ExpertRegion> table(experts);table.upload(regions);
-    Device<float> x(cols),y(std::size_t(rows)*slots);
+    Device<float> x(p.input_bytes/sizeof(float)),y(std::size_t(rows)*slots);
     Device<std::int32_t> ids(slots);Device<std::uint32_t> status(slots);
     Device<std::uint8_t> work(p.workspace_bytes);Stream stream;
     std::ifstream supplied;
@@ -92,7 +95,7 @@ int main(int argc,char** argv)try{
         need(!std::filesystem::exists(destination),"full-output destination exists");
         full.open(destination,std::ios::binary);need(bool(full),"open full output");
     }
-    std::vector<float> input(cols),oracle(std::size_t(width)*slots);
+    std::vector<float> input(p.input_bytes/sizeof(float)),oracle(std::size_t(width)*slots);
     std::vector<std::int32_t> selected(slots);
     std::size_t exact=0,total=0,native=0;
     float max_abs=0;
@@ -144,7 +147,7 @@ int main(int argc,char** argv)try{
         <<" weight_bytes="<<std::uint64_t(count)*p.matrix.expert_bytes
         <<" original_tensor_bytes="<<std::uint64_t(experts)*p.matrix.expert_bytes
         <<" full_output_oracle="<<(width==rows?"yes":"no")
-        <<" execution_kind="<<(dense?"dense":"routed")
+        <<" input_vectors="<<vectors<<" execution_kind="<<(dense?"dense":"routed")
         <<" model_loaded=no admitted_cognitive_programs=0"<<std::endl;
     return exact==total?0:1;
 }catch(const std::exception& e){std::cerr<<"rax_cognition_replay_error="<<e.what()<<std::endl;return 1;}
