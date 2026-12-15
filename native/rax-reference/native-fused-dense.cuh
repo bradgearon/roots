@@ -29,7 +29,7 @@ extern "C" __global__ void rax_native_fused(
         #pragma unroll
         for(unsigned j=0;j<tile;++j)if(first+j<rows){
             const auto* p=w+(rax_size(first+j)*blocks+b)*S::stride;
-            acc[j]+=ordered_partial<T,SHARED,PAIRED>(p,part,qb,db,xb,sb);
+            acc[j]=ordered_accumulate<T,SHARED,PAIRED>(acc[j],p,part,qb,db,xb,sb);
         }
     }
     if(tid>=32){
