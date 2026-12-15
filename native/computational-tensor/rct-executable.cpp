@@ -1522,7 +1522,7 @@ struct Options{
     bool cuda_streaming=false,workers=false,workers_explicit=false,native_wire=false;
     std::string rax_backend_filter="all";
     float temperature=0;
-    bool interactive=false,smoke=false,chat=true,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false,cold_qualify=false;
+    bool interactive=false,smoke=false,chat=false,help=false,speed=false,speed_test=false,load_test=false,legacy_load=false,cold_qualify=false;
     unsigned min_cold_tps=25;
 };
 static unsigned number(const char* s,unsigned lo,unsigned hi){
@@ -1677,8 +1677,9 @@ static Options options(int argc,char** argv){
             std::string v=val();std::size_t n=0;o.temperature=std::stof(v,&n);
             require(n==v.size()&&std::isfinite(o.temperature)&&o.temperature>=0&&o.temperature<=2,"invalid temperature");
         }
-        else if(a=="--chat")o.chat=true;
-        else if(a=="--raw")o.chat=false;
+        else if(a=="--chat"){o.chat=true;o.formatted=false;}
+        else if(a=="--raw"){o.chat=false;o.formatted=false;}
+        else if(a=="--formatted"){o.chat=false;o.formatted=true;}
         else if(a=="--interactive")o.interactive=true;
         else if(a=="--self-test")o.smoke=true;
         else if(a=="--speed")o.speed=true;
@@ -1773,14 +1774,14 @@ static Options options(int argc,char** argv){
 static void help(){
     std::cout<<"roots-rct.exe [--package directory] [--prompt text | --interactive] [--tokens N]\n"
         <<"              [--plan model.plan.json] [--serve --port N | --serve-native] [--selection gpu@auto+elastic+workers --workers-auto 0|1 --gpu-layers N]\n"
-        <<"              [--ctx N] [--temperature T] [--seed N] [--chat | --raw]\n"
+        <<"              [--ctx N] [--temperature T] [--seed N] [--raw | --chat | --formatted]\n"
         <<"              [--speed] [--speed-test] [--speed-repeat 1..20] [--cold-qualify --min-cold-tps N] [--load-test] [--legacy-load] [--self-test] [--help]\n"
         <<"Speed test: one warmup, N timed independent greedy requests, optional --prompt/--tokens/--ctx. --rax-live 0|1|2|3|4 (off|isolated RAX|isolated stock control|grouped RAX|CUDA backend RAX; mode 4 also admits normal requests).\n"
         <<"              [--rax-backend-filter all|attn|ffn|q4|q5|q6] (mode 4)\n"
         <<"              [--cuda-streaming 0|1] (experimental direct authenticated RootsMap first prompt)\n"
         <<"              [--version] [--progressive-check]\n"
         <<"Defaults: package next to executable, model chat template, greedy sampling, 512-token context, 128 generated tokens.\n"
-        <<"Interactive prompts are independent. --raw disables chat formatting.\n"
+        <<"Interactive prompts are independent. Raw is the default; --chat explicitly applies the model template.\n"
         <<"Startup: --startup-route auto|mapped|prefetch|rootsmap --map FILE --map-read-mib N --lookahead-mib N\n"
         <<"         --map-parallel 0|1 --map-workers 0|1 --map-pipeline 0|1 --map-queue-depth N --map-io-chunk-kib N\n"
         <<"         --map-readers 1|2 (mode 4, independent per-reader IOCP queues)\n"

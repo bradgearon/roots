@@ -148,6 +148,9 @@ class ResidentModel {
         return std::string(bytes.data(),std::size_t(n));
     }
     void probe_chat_template(){
+        // Raw CLI execution needs neither a Jinja render nor a synthetic chat
+        // prompt at startup. The HTTP chat service retains its capability probe.
+        if(const auto* skip=std::getenv("ROOTS_RAX_SKIP_CHAT_PROBE");skip&&std::string_view(skip)=="1")return;
         // Run once, before the API exposes status. Do not repeatedly
         // parse a Jinja program on every idle status poll. This sample
         // is not request content, so bounded error details are useful.
