@@ -399,12 +399,41 @@ def rct_trial(engine,package,extra,entry,label,prompt,context,tokens,qualificati
     require(all(math.isfinite(v) and v>0 for k,v in row.items() if k in ("startup_ms","decode_tps","prefill_ms","ttft_ms")),"bad RCT timings")
     return row
 
+def fit_encoded_placement(info,selected,records,budget):
+    # Select residency only after measuring the encoded sizes. Conservatively
+    # include global weights and an allowance for packed layout/workspaces.
+    size,base,directory,_=info
+    layers={}
+    global_bytes=base
+    ordered=sorted((offset,name) for name,(_,_,offset) in directory.items())
+    for i,(offset,name) in enumerate(ordered):
+        end=ordered[i+1][0] if i+1<len(ordered) else size-base
+        extent=end-offset
+        require(extent>=0,"model tensor offsets")
+        match=re.match(r"blk\.(\d+)\.",name)
+        if match:
+            layer=int(match[1]);layers[layer]=layers.get(layer,0)+extent
+        else:global_bytes+=extent
+    for row,record in zip(selected,records):
+        layer=int(re.match(r"blk\.(\d+)\.",row[-1])[1])
+        layers[layer]-=row[5]-record[1]
+    require(layers and all(v>=0 for v in layers.values()),"encoded placement geometry")
+    usable=max(0,budget-256*MIB)
+    if global_bytes+sum(layers.values())<=usable:return 256,0
+    running=global_bytes;count=0
+    for layer in sorted(layers,reverse=True):
+        if running+layers[layer]>usable:break
+        running+=layers[layer];count+=1
+    require(count>0,"compressed GPU suffix cannot fit budget")
+    first=max(layers)-count+1
+    return count+1,first
+
 def encode_rct(a,entry,source,info,engine,probe):
     size,base,directory,meta=info
     require(size<=64*1024**3,"RCT package exceeds current runtime limit (64 GiB)")
     layer_ids=sorted({int(m[1]) for name in directory if (m:=re.match(r"blk\.(\d+)\.",name))})
     require(layer_ids and layer_ids==list(range(len(layer_ids))),"unsupported model layer directory")
-    first_gpu=0 if a.resident_compile and a.rct_layers==256 else max(0,len(layer_ids)-(a.rct_layers-1))
+    first_gpu=0 if a.resident_compile else max(0,len(layer_ids)-(a.rct_layers-1))
     require(a.rct_layers>=2,"RCT requires at least one GPU repeating layer")
     print(f"rct_tier_plan=yes reference_gpu_layers={a.capture_layers} candidate_gpu_layers={a.rct_layers} first_encoded_layer={first_gpu} ordinary_overflow=system_ram",flush=True)
     require(meta.get("split.count",1)==1 and not any(v for k,v in meta.items() if k.endswith(".expert_count")),"RCT first version excludes split and MoE models")
@@ -520,6 +549,13 @@ def encode_rct(a,entry,source,info,engine,probe):
                 raise
         records=[records_by_id[row[0]] for row in selected]
     require(sum(r[1] for r in records)<sum(r[5] for r in selected),"RCT does not save resident weight bytes")
+    if a.resident_compile:
+        a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
+        pairs=[(row,rec) for row,rec in zip(selected,records) if int(re.match(r"blk\.(\d+)\.",row[-1])[1])>=first]
+        require(pairs,"no compressed matrices fit current native GPU route")
+        selected=[row for row,_ in pairs];records=[rec for _,rec in pairs]
+        write_selection(selection,selected)
+        print(f"rct_post_encode_placement=yes gpu_layers={a.rct_layers} first_resident_layer={first} selected_matrices={len(selected)} host_archive_execution=no",flush=True)
     # Held-out teacher forcing checks the actual native decoder, not just
     # a matrix reconstruction score. This is approximate, not token parity
     # against the original model. Native package runs are checked separately.
@@ -567,6 +603,11 @@ def encode_rct(a,entry,source,info,engine,probe):
             keep=max(1,int(initial*fraction))
             subset=pairs[:keep]
             selected=[row for row,_ in subset];records=[rec for _,rec in subset]
+            a.rct_layers,first=fit_encoded_placement(info,selected,records,a.gpu_budget_bytes)
+            subset=[(row,rec) for row,rec in zip(selected,records) if int(re.match(r"blk\.(\d+)\.",row[-1])[1])>=first]
+            if not subset:continue
+            selected=[row for row,_ in subset];records=[rec for _,rec in subset]
+            env["ROOTS_RCT_CANDIDATE_GPU_LAYERS"]=str(a.rct_layers)
             write_selection(selection,selected)
             ok,quality=qualify(f"quality-resident-{keep}")
             if ok:break
@@ -691,9 +732,8 @@ def main_prepare(a):
         a.rct_layers=a.capture_layers
         if a.resident_compile:
             a.gpu_budget_bytes=min(a.resident_mib*MIB,available)
-            # Fixed mixed placement keeps CPU weights intact. The current native
-            # archive hook only executes on CUDA, so only encode GPU-side layers.
-            # Use original weight sizes as a conservative placement estimate.
+            # This is only the reference capture placement. Candidate GPU
+            # placement is calculated from actual encoded bytes after encoding.
             a.rct_layers=256 if size<=a.gpu_budget_bytes else max(2,min(layer_count,int(layer_count*a.gpu_budget_bytes/size)))
             print(f"rct_compile_placement=yes requested_gpu_mib={a.resident_mib} effective_gpu_mib={a.gpu_budget_bytes//MIB} gpu_layers={a.rct_layers} cpu_overflow={a.rct_layers!=256}",flush=True)
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
@@ -719,7 +759,9 @@ def main_prepare(a):
     plan=entry/"model.plan.json"
     if plan.is_file():
         saved=json.loads(plan.read_text(encoding="utf-8"))
-        require(saved["config"]==config,"model plan identity mismatch")
+        saved_config=dict(saved["config"])
+        if a.resident_compile:saved_config["rct_layers"]=config["rct_layers"]
+        require(saved_config==config,"model plan identity mismatch")
         validate(saved)
         stage(10,"Complete","Existing qualified model plan reused")
         progress("complete","reused")
@@ -750,7 +792,9 @@ def main_prepare(a):
                 arithmetic="stock",compression="original quantization",layer_order="native runtime",quality="exact sampled token parity")
         else:
             package,quality=encode_rct(a,trial,source,info,engine,probe)
-            if a.resident_compile:os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
+            if a.resident_compile:
+                config["rct_layers"]=a.rct_layers
+                os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
             common=["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"] if a.resident_compile else []
