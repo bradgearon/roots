@@ -862,6 +862,65 @@ def calibration_inventory(entry,selected,records,target):
     print(f"rct_calibration_report=yes candidates={len(report)} strict={len(accepted)} measurable_saving={len(ranked)} best_max_error={min(measured) if measured else 'unmeasured'} median_max_error={sorted(measured)[len(measured)//2] if measured else 'unmeasured'} report={entry/'calibration-report.json'}",flush=True)
     return accepted,[(row,rec) for _,row,rec in ranked]
 
+def representation_portfolio(entry,strict,ranked,required_bytes):
+    """Bounded alternative subsets, not just shrinking one risk ordering.
+
+    LUT preparation work is an estimate, never a measured speed claim.
+    Each returned subset must independently pass native decoder checks.
+    """
+    items=json.loads((entry/"calibration-report.json").read_text(encoding="utf-8"))["matrices"]
+    meta={item["id"]:item for item in items}
+    pool=list(ranked)
+    strict_ids={row[0] for row,_ in strict}
+    def saving(pair):return pair[0][5]-pair[1][1]
+    def risk(pair,field):
+        row,rec=pair
+        return meta[row[0]][field]**2*row[5]/saving(pair)
+    lookup={}
+    for row,rec in pool:
+        receipt=fields((entry/f"encode-{row[0]}.log").read_text(encoding="utf-8",errors="replace"),"rct_whole_matrix_encoded=yes")[0]
+        widths=[int(receipt.get(f"bits{bits}_tiles",0)) for bits in (5,6,8)]
+        tiles=int(receipt["tiles"])
+        # Relative preparation table entries: 48, 80, 272.
+        # Missing legacy width receipts imply the old five-bit format.
+        lookup[row[0]]=sum(n*v for n,v in zip(widths,(48,80,272)))/tiles/48 if sum(widths)==tiles else 1.0
+    def cost(pair):
+        row,rec=pair
+        return lookup[row[0]]*row[5]/saving(pair)
+    def ordered(key):
+        return sorted(pool,key=lambda p:(key(p),p[0][0]))
+    plans=[];seen=set()
+    def add(label,pairs):
+        key=tuple(sorted(row[0] for row,_ in pairs))
+        if not key or key in seen or sum(map(saving,pairs))<required_bytes:return
+        seen.add(key);plans.append((label,list(pairs)))
+    def prefix(order,goal):
+        out=[];total=0
+        for p in order:
+            out.append(p);total+=saving(p)
+            if total>=goal:break
+        return out
+    # Include strict-only whenever feasible. If strict cannot meet capacity,
+    # allow other measured candidates, but keep full decoder qualification.
+    add("strict",strict)
+    if not pool:return plans
+    total=sum(map(saving,pool))
+    goal=required_bytes if required_bytes>0 else min(total,sum(sorted((saving(p) for p in pool),reverse=True)[:max(1,min(8,len(pool)//8))]))
+    goal=min(goal,total)
+    orders=[
+        ("max-error",ordered(lambda p:risk(p,"max_error"))),
+        ("mean-error",ordered(lambda p:risk(p,"mean_error"))),
+        ("lookup-cost",ordered(lambda p:cost(p)*(1+risk(p,"mean_error")))),
+        ("strict-first",ordered(lambda p:(p[0][0] not in strict_ids,risk(p,"mean_error")))),
+        ("balanced",ordered(lambda p:risk(p,"max_error")*max(1,lookup[p[0][0]]))),
+        ("saving-first",ordered(lambda p:-saving(p))),
+    ]
+    # Aim at the actual requested savings floor first; don't pay for
+    # unnecessary approximations. Then try a small margin for placement.
+    for label,order in orders:add(label,prefix(order,goal))
+    for label,order in orders[:3]:add(label+"-margin",prefix(order,min(total,goal*1.20)))
+    return plans[:8]
+
 def recovery_inventory(entry):
     package=entry/"package"
     # A failed decoder subset search may have overwritten package selection;
@@ -1042,24 +1101,17 @@ def encode_rct(a,entry,source,info,engine,probe):
         records=[records_by_id[row[0]] for row in selected]
     write_selection(entry/"encoded-selection.txt",selected)
     search_fallback=False
+    portfolio=[]
     if a.resident_compile:
         attempted=len(selected)
         accepted,ranked=calibration_inventory(entry,selected,records,a.adaptive_error)
-        if not accepted and a.quality_search and ranked:
-            # Explicit opt-in: use calibration only to rank candidates.
-            # A full independent decoder gate is required before publication.
-            count=min(32,max(1,len(ranked)//8))
-            if a.min_savings_pct:
-                required=size*a.min_savings_pct/100
-                total=0
-                for index,(row,rec) in enumerate(ranked,1):
-                    total+=row[5]-rec[1]
-                    if total>=required:
-                        count=max(count,index);break
-                else:raise ValueError(f"All measurable candidates together save only {100*total/size:.2f}%; minimum {a.min_savings_pct:.2f}%. See {entry / 'calibration-report.json'}")
-            accepted=ranked[:count]
+        if a.quality_search and ranked:
+            required=size*a.min_savings_pct/100
+            portfolio=representation_portfolio(entry,accepted,ranked,required)
+            require(portfolio,f"No measured matrix portfolio can meet {a.min_savings_pct:.2f}% savings; see {entry/'calibration-report.json'}")
+            label,accepted=portfolio.pop(0)
             search_fallback=True
-            print(f"rct_quality_search=yes candidates={len(accepted)} strict_target={a.adaptive_error} full_decoder_required=yes",flush=True)
+            print(f"rct_quality_search=yes strategy={label} candidates={len(accepted)} alternatives={len(portfolio)} strict_target={a.adaptive_error} full_decoder_required=yes",flush=True)
         require(accepted,"No matrix passed the calibration/size budget. See "+str(entry/"calibration-report.json")+"; use --resume latest --quality-search --qualification quick to test a bounded subset without reencoding.")
         selected=[row for row,_ in accepted];records=[rec for _,rec in accepted]
         write_selection(selection,selected)
@@ -1133,6 +1185,28 @@ def encode_rct(a,entry,source,info,engine,probe):
     else:
         ok,quality=qualify("quality")
         if ok and search_fallback:ok,quality=qualify("quality-search-full","full")
+    if not ok and a.resident_compile and search_fallback:
+        # Try different matrix mixes instead of repeatedly dropping the
+        # same tail. Keep the user's original quality/speed/savings gates.
+        tested={tuple(sorted(row[0] for row in selected))}
+        for label,pairs in portfolio:
+            subset_rows=[row for row,_ in pairs];subset_records=[rec for _,rec in pairs]
+            a.rct_layers,first=fit_encoded_placement(info,subset_rows,subset_records,a.gpu_budget_bytes)
+            subset=[(row,rec) for row,rec in pairs if int(re.match(r"blk\.(\d+)\.",row[-1])[1])>=first]
+            key=tuple(sorted(row[0] for row,_ in subset))
+            if not key or key in tested:continue
+            tested.add(key)
+            selected=[row for row,_ in subset];records=[rec for _,rec in subset]
+            env["ROOTS_RCT_CANDIDATE_GPU_LAYERS"]=str(a.rct_layers)
+            write_selection(selection,selected)
+            progress("detail","quality",f"Trying alternate representation mix: {label}")
+            ok,quality=qualify("quality-"+label)
+            if ok:ok,quality=qualify("quality-full-"+label,"full")
+            if ok:break
+        if not ok:
+            measured=[v for v in quality_attempts if v.get("measured")]
+            details="; ".join(f"{v['label']}: {v['logical_savings_pct']:.2f}% saved, {v['compressed_decode_tps']:.1f}/{v['stock_decode_tps']:.1f} t/s, rejected={','.join(v['rejected_by'])}" for v in measured[-3:])
+            raise ValueError(f"No alternate representation mix met all targets. {details or 'Minimum savings not attainable at this placement'}; report: {quality_report}; reuse: --resume {entry} --dictionary-bits {a.dictionary_bits}")
     if not ok and a.resident_compile:
         # Drop the least favorable measured calibration-risk/savings
         # candidates first, never below the requested memory target.
@@ -2068,6 +2142,11 @@ def self_test():
         assert [r[0][0] for r in ranked]==[0,1]
         report=json.loads((folder/"calibration-report.json").read_text(encoding="utf-8"))
         assert [x["reason"] for x in report["matrices"]]==["accepted","error_budget","unmeasured","no_saving"]
+        plans=representation_portfolio(folder,accepted,ranked,75)
+        assert plans and all(sum(row[5]-rec[1] for row,rec in pairs)>=75 for _,pairs in plans)
+        assert all({row[0] for row,_ in pairs}=={0,1} for _,pairs in plans)
+        assert not representation_portfolio(folder,accepted,ranked,101)
+        assert representation_portfolio(folder,accepted,ranked,50)[0][0]=="strict"
     # Compression is measured before choosing a GPU suffix.
     unit=1024*MIB
     fixture=(4*unit,0,{"blk.0.ffn_up.weight":([256,512],8,0),
