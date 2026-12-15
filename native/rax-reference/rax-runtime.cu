@@ -48,7 +48,7 @@ bool prepare_routed(RoutedPlan& out,std::uint32_t type,std::uint32_t rows,
         std::uint32_t cols,std::uint32_t experts,std::uint32_t slots,
         std::uint32_t input_vectors,Route route) noexcept {
     out={};Plan p;
-    if(!shared_policy(route)||!prepare(p,type,rows,cols,experts,route)||
+    if((!shared_policy(route)&&route!=Route::q8_1_ordered)||!prepare(p,type,rows,cols,experts,route)||
        !slots||slots>experts||(input_vectors!=1&&input_vectors!=slots))return false;
     // Existing matrix bounds (65536 dimensions, 1024 experts) make
     // each product fit uint64; check size_t before converting.
@@ -173,14 +173,14 @@ template<int T,int DIGITS> __global__ void projection(const std::uint8_t* w,cons
 template<bool ORDERED,bool SHARED=false,bool ROUTED=false> __global__ void prepare_q8_1(const float* x,unsigned cols,std::uint32_t* q,float2* ds,std::int16_t* sums,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
     if constexpr(ROUTED){
-        static_assert(SHARED);
+        static_assert(SHARED||ORDERED);
         // Per-vector slices: cols code bytes, cols/32 float2 metadata,
         // cols/32 * 4 int16 sums. K block geometry aligns each slice.
-        std::size_t slot=blockIdx.y, stride=std::size_t(cols)*3/2;
+        std::size_t slot=blockIdx.y, stride=std::size_t(cols)*(SHARED?6:5)/4;
         x+=slot*cols;
         q=reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uint8_t*>(q)+slot*stride);
         ds=reinterpret_cast<float2*>(reinterpret_cast<std::uint8_t*>(ds)+slot*stride);
-        sums=reinterpret_cast<std::int16_t*>(reinterpret_cast<std::uint8_t*>(sums)+slot*stride);
+        if constexpr(SHARED)sums=reinterpret_cast<std::int16_t*>(reinterpret_cast<std::uint8_t*>(sums)+slot*stride);
     }
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     float v=i<cols?x[i]:0.0f;
@@ -433,14 +433,14 @@ template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_o
 // One block per output row and routed slot. All threads in a block
 // observe the same immutable ID, including the invalid-ID branch.
 // Preserve the verified single-vector ordered reduction schedule.
-template<int T,bool PAIRED,bool INDIRECT> __global__ void projection_routed(
+template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection_routed(
         const std::uint8_t* weights,const ExpertRegion* table,const float* inputs,const std::int32_t* ids,
         float* outputs,std::uint32_t* status,const std::uint8_t* scratch,
         unsigned rows,unsigned cols,unsigned experts,unsigned input_vectors,
         std::size_t expert_bytes,std::size_t scratch_stride,const std::uint32_t* memo_hit){
     using S=QSpec<T>;
-    static_assert(T==12||T==13);
-    constexpr unsigned PARTS=16,STEP=8;
+    static_assert(T==6||T==8||T==12||T==13||T==14);
+    constexpr unsigned PARTS=T==6?2:T==8?4:16,STEP=128/PARTS;
     unsigned row=blockIdx.x,slot=blockIdx.y,tid=threadIdx.x,lane=tid%32,part=tid%PARTS;
     const int id=ids[slot];
     unsigned error=(id>=0&&unsigned(id)<experts)?0u:1u;
@@ -473,14 +473,14 @@ template<int T,bool PAIRED,bool INDIRECT> __global__ void projection_routed(
     const auto* s=scratch+std::size_t(input_slot)*scratch_stride;
     const auto* q=reinterpret_cast<const std::uint32_t*>(s);
     const auto* ds=reinterpret_cast<const float2*>(s+cols);
-    const auto* sums=reinterpret_cast<const std::int16_t*>(ds+cols/32);
+    const auto* sums=SHARED?reinterpret_cast<const std::int16_t*>(ds+cols/32):nullptr;
     const unsigned blocks=cols/S::n;
     float v=0;
     for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
         const auto* p=w+(std::size_t(row)*blocks+b)*S::stride;
-        v+=ordered_partial<T,true,PAIRED>(p,part,q+std::size_t(b)*(S::n/4),
+        v=ordered_accumulate<T,SHARED,PAIRED>(v,p,part,q+std::size_t(b)*(S::n/4),
                  ds+std::size_t(b)*(S::n/32),x+std::size_t(b)*S::n,
-                 sums+std::size_t(b)*(S::n/8));
+                 SHARED?sums+std::size_t(b)*(S::n/8):nullptr);
     }
     __shared__ float partials[96];
     if(tid>=32)partials[tid-32]=v;
@@ -507,7 +507,8 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     auto* ds=reinterpret_cast<float2*>(scratch+m.scale_offset);
     auto* sums=reinterpret_cast<std::int16_t*>(ds+m.cols/32);
     dim3 prep((m.cols+127)/128,p.input_vectors);
-    prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
+    if(shared_policy(m.route))prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
+    else prepare_q8_1<true,false,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,nullptr,memo_hit);
     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     dim3 grid(m.rows,p.slots);
 #if defined(ROOTS_RAX_NATIVE_CACHE)
@@ -515,9 +516,11 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
         return cudaSuccess;
 #endif
     if(m.route==Route::q8_1_paired)
-        projection_routed<T,true,INDIRECT><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
+        projection_routed<T,true,INDIRECT,true><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
             m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes,memo_hit);
-    else projection_routed<T,false,INDIRECT><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
+    else if(shared_policy(m.route))projection_routed<T,false,INDIRECT,true><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
+            m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes,memo_hit);
+    else projection_routed<T,false,INDIRECT,false><<<grid,128,0,stream>>>(w,table,x,ids,y,status,scratch,
             m.rows,m.cols,m.experts,p.input_vectors,m.expert_bytes,m.workspace_bytes,memo_hit);
     const auto result=cudaPeekAtLastError();
 #if defined(ROOTS_RAX_NATIVE_CACHE)
@@ -733,6 +736,9 @@ template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& 
     const auto* w=INDIRECT?nullptr:static_cast<const std::uint8_t*>(weights_or_table);
     const auto* table=INDIRECT?static_cast<const ExpertRegion*>(weights_or_table):nullptr;
     auto* s=static_cast<std::uint8_t*>(scratch);
+    if(m.type==6)return launch_routed<6,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
+    if(m.type==8)return launch_routed<8,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
+    if(m.type==14)return launch_routed<14,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
     if(m.type==12)return launch_routed<12,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
     if(m.type==13)return launch_routed<13,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
     return cudaErrorInvalidValue;

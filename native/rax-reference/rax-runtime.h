@@ -99,7 +99,8 @@ cudaError_t submit_prepared(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
-// Resident, single-token routed projection. Device IDs select expert
+// Resident, single-token routed projection. Ordered Q5_0/Q8_0/Q6_K and
+// ordered/shared/paired Q4_K/Q5_K use the same canonical executor. Device IDs select expert
 // matrices in routing order, not weight order. One input broadcasts
 // across all slots; otherwise input_vectors == slots. Output and status
 // have one row-vector and one uint32 per slot. Status 0=valid ID,
