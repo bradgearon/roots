@@ -6,7 +6,7 @@
 #include <roots/gguf.hpp>
 #include <roots/plamo3.hpp>
 #ifdef ROOTS_MOBILE_VULKAN
-#include <roots/rax-vulkan.hpp>
+#include <roots/plamo-device.hpp>
 #endif
 #endif
 #ifdef ROOTS_MOBILE_ONNX
@@ -43,6 +43,7 @@ public:
             // select CPU automatically; never retry failed model execution.
             try{device_=std::make_unique<rt::dma::VulkanDevice>();}
             catch(const std::exception& e){if(selection=="vulkan")throw;std::cerr<<"roots_vulkan_unavailable="<<e.what()<<"\n";}
+            if(device_&&selection=="auto"&&!rt::plamo::prefer_vulkan(path,*device_,budget,std::min(threads,16u)))device_.reset();
             if(device_){
                 device_->map(owner_,"vk",std::min(budget,device_->heap_bytes()));
                 provider_=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*device_,"vk",selection=="vulkan",std::min(threads,16u));
