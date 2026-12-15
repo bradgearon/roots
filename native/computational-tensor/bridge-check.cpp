@@ -6,6 +6,10 @@
 #include "expert-pipeline.h"
 #include "whole-matrix.h"
 #include "packed-matrix-image.h"
+#include "runtime-batch-workspace.h"
+#ifdef RCT_BRIDGE_GPU
+#include <cuda_runtime_api.h>
+#endif
 #include <chrono>
 namespace ra=roots::rct::assembly;
 static void qualify_bridge(const Packed& p,const char* label){
@@ -307,8 +311,74 @@ static void qualify_packed_matrix_image(){
     check(o.dict,t.dict);check(o.residual,t.residual);
     std::cout<<"rct_packed_matrix_image_validated=yes packed_bytes="<<image.bytes.size()<<" byte_parity=yes relocatable=yes\n";
 }
+#ifdef RCT_BRIDGE_GPU
+static void qualify_projection_groups(){
+    struct Env {
+        std::string key,prior;bool had=false;
+        static void set(const char* k,const char* v){
+#ifdef _WIN32
+            _putenv_s(k,v?v:"");
+#else
+            if(v)setenv(k,v,1);else unsetenv(k);
+#endif
+        }
+        Env(const char* k,const char* v):key(k){if(const auto* old=std::getenv(k)){prior=old;had=true;}set(k,v);}
+        ~Env(){set(key.c_str(),had?prior.c_str():nullptr);}
+    } mode("ROOTS_RCT_MATRIX_MODE","fused-direct"),shared("ROOTS_RCT_SHARED_BATCH","1"),
+      batch("ROOTS_RCT_BATCH_TOKENS","16"),audit("ROOTS_RCT_RUNTIME_AUDIT","0");
+    auto a=object(fixture(5,2)),b=object(fixture(5,8)),c=object(fixture(5,64));
+    c.dict[4]^=1;
+    ra::MatrixProgram q{128,512,1,{{0,0,a}}},k{128,512,1,{{0,0,b}}},v{128,512,1,{{0,0,c}}};
+    std::shared_ptr<ra::BatchWorkspace> workspace;
+    std::unique_ptr<ra::ResidentMatrix> qm,km,vm;
+    {
+        ra::BatchBuildScope scope(workspace);
+        qm=std::make_unique<ra::ResidentMatrix>(q,64ull*1024*1024);
+        km=std::make_unique<ra::ResidentMatrix>(k,64ull*1024*1024);
+        vm=std::make_unique<ra::ResidentMatrix>(v,64ull*1024*1024);
+    }
+    const auto ok=[](cudaError_t r){require(r==cudaSuccess,cudaGetErrorString(r));};
+    struct Buffers {
+        cudaStream_t stream=nullptr;
+        float* x=nullptr;std::array<float*,3> y{};
+        ~Buffers(){if(stream)cudaStreamSynchronize(stream);for(auto* p:y)if(p)cudaFree(p);if(x)cudaFree(x);if(stream)cudaStreamDestroy(stream);}
+    } buf;
+    ok(cudaStreamCreateWithFlags(&buf.stream,cudaStreamNonBlocking));
+    ok(cudaMalloc(reinterpret_cast<void**>(&buf.x),17*512*sizeof(float)));
+    for(auto& p:buf.y)ok(cudaMalloc(reinterpret_cast<void**>(&p),17*128*sizeof(float)));
+    std::vector<float> x(17*512);
+    for(unsigned i=0;i<x.size();++i)x[i]=float(int(i%131)-65)*0.0125f;
+    ok(cudaMemcpy(buf.x,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice));
+    std::array<ra::ResidentMatrix*,3> matrices{qm.get(),km.get(),vm.get()};
+    ra::ResidentProjectionGroup trio({qm.get(),km.get(),vm.get()},{&q,&k,&v});
+    ra::ResidentProjectionGroup pair({qm.get(),km.get()},{&q,&k});
+    require(trio.shared_tables()==1&&pair.shared_tables()==1,"resident group LUT reuse");
+    for(unsigned count:{2u,3u})for(unsigned tokens:{1u,7u,17u}){
+        std::vector<std::vector<float>> expected(count,std::vector<float>(tokens*128));
+        for(unsigned i=0;i<count;++i)matrices[i]->matmul(buf.x,buf.y[i],tokens,buf.stream);
+        ok(cudaStreamSynchronize(buf.stream));
+        for(unsigned i=0;i<count;++i)
+            ok(cudaMemcpy(expected[i].data(),buf.y[i],expected[i].size()*sizeof(float),cudaMemcpyDeviceToHost));
+        auto& group=count==2?pair:trio;
+        require(group.matmul(buf.x,buf.y.data(),tokens,buf.stream),"resident group admission");
+        ok(cudaStreamSynchronize(buf.stream));
+        for(unsigned i=0;i<count;++i){
+            std::vector<float> actual(tokens*128);
+            ok(cudaMemcpy(actual.data(),buf.y[i],actual.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            require(std::memcmp(actual.data(),expected[i].data(),actual.size()*sizeof(float))==0,"grouped packed output bit parity");
+        }
+    }
+    auto alias=buf.y;alias[1]=alias[0];
+    require(!trio.matmul(buf.x,alias.data(),1,buf.stream),"group overlapping output rejected");
+    require(trio.launch_pairs_saved()>0&&pair.launch_pairs_saved()>0,"group launch savings");
+    std::cout<<"rct_group_gpu_validated=yes pairs=yes triples=yes bitwise_parity=yes decode=yes prefill=yes alias_rejected=yes\n";
+}
+#endif
 int main(int argc,char**argv)try{
     qualify_lut_layout();qualify_packed_matrix_image();
+#ifdef RCT_BRIDGE_GPU
+    qualify_projection_groups();
+#endif
     std::cout<<std::setprecision(9);
     require(argc==2,"usage: rct-rcp-bridge --self-test | rvq.bin");
     if(std::string_view(argv[1])=="--self-test"){

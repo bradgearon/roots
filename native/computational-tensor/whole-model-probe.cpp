@@ -329,8 +329,14 @@ struct Whole{
             bool independent=true;
             for(int j=0;j<k;++j){
                 if(match(nodes[j])==i||overlap(nodes[j],t))independent=false;
-                for(auto* src:t->src)if(src==nodes[j]||(src&&overlap(src,nodes[j])))independent=false;
-                for(auto* src:nodes[j]->src)if(src==t||(src&&overlap(src,t)))independent=false;
+                // Omitted src[0] has no physical weight allocation: it is
+                // not read by the packed kernel. Check its dependency identity
+                // but never mistake its placeholder address for an activation.
+                for(unsigned s=0;s<GGML_MAX_SRC;++s){
+                    auto* a=t->src[s];auto* b=nodes[j]->src[s];
+                    if(a==nodes[j]||b==t)independent=false;
+                    if(s!=0&&((a&&overlap(a,nodes[j]))||(b&&overlap(b,t))))independent=false;
+                }
             }
             if(!independent)break;
         }

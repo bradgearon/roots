@@ -1365,9 +1365,20 @@ bool ResidentProjectionGroup::matmul(const float* input,float* const* outputs,un
         separate+=(tokens+m.batch_tokens-1)/m.batch_tokens;
     }
     if(launches>=separate)return false; // no launch-count regression
+    const auto overlap=[](const void* a,std::size_t an,const void* b,std::size_t bn){
+        const auto x=reinterpret_cast<std::uintptr_t>(a),y=reinterpret_cast<std::uintptr_t>(b);
+        return x<=y?y-x<an:x-y<bn;
+    };
+    const auto input_bytes=std::size_t(tokens)*g.cols*sizeof(float);
+    for(unsigned i=0;i<g.count;++i){
+        const auto size=std::size_t(tokens)*g.matrices[i]->rows*sizeof(float);
+        if(!outputs[i]||overlap(input,input_bytes,outputs[i],size))return false;
+        for(unsigned j=0;j<i;++j)
+            if(overlap(outputs[j],std::size_t(tokens)*g.matrices[j]->rows*sizeof(float),outputs[i],size))return false;
+    }
     ck(cudaSetDevice(g.device));
     g.matrices[0]->ptr(input);
-    for(unsigned i=0;i<g.count;++i){if(!outputs[i])return false;g.matrices[i]->ptr(outputs[i]);}
+    for(unsigned i=0;i<g.count;++i)g.matrices[i]->ptr(outputs[i]);
     auto s=reinterpret_cast<cudaStream_t>(stream);
     std::lock_guard<std::mutex> lock(g.workspace->mutex);
     for(unsigned j=0;j<tokens;){
