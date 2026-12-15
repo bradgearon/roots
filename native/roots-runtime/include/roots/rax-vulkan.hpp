@@ -49,15 +49,29 @@ public:
 };
 class RaxVulkanExecutor {
     VkDevice d_;VkQueue q_;VkPhysicalDeviceLimits limits_{};
-    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;VkPipeline pipeline_=VK_NULL_HANDLE;
+    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;std::map<uint32_t,VkPipeline> pipelines_;VkShaderModule shader_=VK_NULL_HANDLE;
     VkDescriptorPool descriptors_=VK_NULL_HANDLE;VkDescriptorSet set_=VK_NULL_HANDLE;
     VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
-    struct Push{uint32_t type,rows,cols,row0,wb,xb,yb;};
+    struct Push{uint32_t type,rows,cols,row0,wb,xb,yb,tokens;};
     struct Native{VkDescriptorBufferInfo desc;uint32_t delta;};
     void cleanup()noexcept{
         if(fence_)vkDestroyFence(d_,fence_,nullptr);if(pool_)vkDestroyCommandPool(d_,pool_,nullptr);
-        if(pipeline_)vkDestroyPipeline(d_,pipeline_,nullptr);if(pl_)vkDestroyPipelineLayout(d_,pl_,nullptr);
+        for(auto& [_,p]:pipelines_)vkDestroyPipeline(d_,p,nullptr);if(shader_)vkDestroyShaderModule(d_,shader_,nullptr);
+        if(pl_)vkDestroyPipelineLayout(d_,pl_,nullptr);
         if(descriptors_)vkDestroyDescriptorPool(d_,descriptors_,nullptr);if(layout_)vkDestroyDescriptorSetLayout(d_,layout_,nullptr);
+    }
+    VkPipeline pipeline(uint32_t type){
+        auto it=pipelines_.find(type);if(it!=pipelines_.end())return it->second;
+        VkSpecializationMapEntry entry{0,0,sizeof(uint32_t)};
+        VkSpecializationInfo spec{1,&entry,sizeof(type),&type};
+        VkComputePipelineCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;pc.layout=pl_;
+        pc.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;pc.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
+        pc.stage.module=shader_;pc.stage.pName="main";pc.stage.pSpecializationInfo=&spec;
+        VkPipeline result=VK_NULL_HANDLE;
+        auto status=vkCreateComputePipelines(d_,VK_NULL_HANDLE,1,&pc,nullptr,&result);
+        if(status!=VK_SUCCESS){if(result)vkDestroyPipeline(d_,result,nullptr);mem::vk_check(status);}
+        try{pipelines_.emplace(type,result);}catch(...){vkDestroyPipeline(d_,result,nullptr);throw;}
+        return result;
     }
     std::optional<Native> resolve(const mem::fabric::native_span& s)const{
         auto off=s.offset;auto& backing=mem::backing_allocation(*s.data,off);
@@ -81,10 +95,7 @@ public:
             VkPipelineLayoutCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;pi.setLayoutCount=1;pi.pSetLayouts=&layout_;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&pr;
             mem::vk_check(vkCreatePipelineLayout(d_,&pi,nullptr,&pl_));
             VkShaderModuleCreateInfo sc{};sc.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;sc.codeSize=sizeof(roots_rax_projection_spv);sc.pCode=roots_rax_projection_spv;
-            VkShaderModule shader=VK_NULL_HANDLE;mem::vk_check(vkCreateShaderModule(d_,&sc,nullptr,&shader));
-            VkComputePipelineCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;pc.layout=pl_;
-            pc.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;pc.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;pc.stage.module=shader;pc.stage.pName="main";
-            auto status=vkCreateComputePipelines(d_,VK_NULL_HANDLE,1,&pc,nullptr,&pipeline_);vkDestroyShaderModule(d_,shader,nullptr);mem::vk_check(status);
+            mem::vk_check(vkCreateShaderModule(d_,&sc,nullptr,&shader_));
             VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dp{};dp.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&ps;
             mem::vk_check(vkCreateDescriptorPool(d_,&dp,nullptr,&descriptors_));
             VkDescriptorSetAllocateInfo da{};da.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;da.descriptorPool=descriptors_;da.descriptorSetCount=1;da.pSetLayouts=&layout_;
@@ -103,22 +114,23 @@ public:
         rx::Plan plan{};
         if(type>1&&!rx::prepare_plan(plan,type,rows,cols,1,rx::Route::fp32))return false;
         const uint64_t weights=type<=1?uint64_t(rows)*cols*(type==0?4:2):plan.weight_bytes;
-        if(spans.size()!=3||!rows||!cols||!tokens||tokens>limits_.maxComputeWorkGroupCount[1]||
+        if(spans.size()!=3||!rows||!cols||!tokens||(tokens+3u)/4u>limits_.maxComputeWorkGroupCount[1]||
            spans[0].length!=weights||spans[1].length!=uint64_t(tokens)*cols*4||spans[2].length!=uint64_t(tokens)*rows*4)return false;
         auto w=resolve(spans[0]),x=resolve(spans[1]),y=resolve(spans[2]);if(!w||!x||!y||x->delta%4||y->delta%4)return false;
         auto alias=[](const Native& a,const Native& b){return a.desc.buffer==b.desc.buffer&&a.desc.offset<b.desc.offset+b.desc.range&&b.desc.offset<a.desc.offset+a.desc.range;};
         if(alias(*y,*w)||alias(*y,*x))return false;
         VkDescriptorBufferInfo info[3]{w->desc,x->desc,y->desc};VkWriteDescriptorSet writes[3]{};
         for(unsigned j=0;j<3;++j){writes[j].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[j].dstSet=set_;writes[j].dstBinding=j;writes[j].descriptorCount=1;writes[j].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[j].pBufferInfo=&info[j];}
+        auto selected=pipeline(type);
         vkUpdateDescriptorSets(d_,3,writes,0,nullptr);
         mem::vk_check(vkResetFences(d_,1,&fence_));mem::vk_check(vkResetCommandBuffer(cmd_,0));
         VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;mem::vk_check(vkBeginCommandBuffer(cmd_,&bi));
         VkMemoryBarrier barrier{};barrier.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_MEMORY_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
-        vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_);vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&set_,0,nullptr);
-        Push p{type,rows,cols,0,w->delta,x->delta/4,y->delta/4};
+        vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,selected);vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&set_,0,nullptr);
+        Push p{type,rows,cols,0,w->delta,x->delta/4,y->delta/4,tokens};
         for(uint32_t row=0;row<rows;){p.row0=row;auto count=std::min(rows-row,limits_.maxComputeWorkGroupCount[0]);
-            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd_,count,tokens,1);row+=count;}
+            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd_,count,(tokens+3u)/4u,1);row+=count;}
         barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         mem::vk_check(vkEndCommandBuffer(cmd_));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cmd_;
