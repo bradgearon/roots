@@ -866,7 +866,7 @@ def recovery_inventory(entry):
     package=entry/"package"
     # A failed decoder subset search may have overwritten package selection;
     # recover the original captured inventory if every archive still exists.
-    for path in (entry/"calibration"/"selected.txt",package/"selection.txt"):
+    for path in (entry/"encoded-selection.txt",entry/"calibration"/"selected.txt",package/"selection.txt"):
         try:
             lines=path.read_text(encoding="ascii").splitlines()
             if not lines or lines[0]!=f"RWC1 {len(lines)-1}" or len(lines)<2:continue
@@ -875,16 +875,34 @@ def recovery_inventory(entry):
         except (OSError,ValueError,IndexError):continue
     return []
 
-def find_resume_attempt(cache,source_size,source_sha):
+def recovery_width_matches(entry,lines,limit):
+    policy=entry/"compile-policy.json"
+    if policy.is_file():
+        return json.loads(policy.read_text(encoding="utf-8")).get("dictionary_bits")==limit
+    wider=False
+    for line in lines[1:]:
+        i=int(line.split()[0])
+        log=(entry/f"encode-{i}.log").read_text(encoding="utf-8",errors="replace")
+        receipt=fields(log,"rct_whole_matrix_encoded=yes")
+        if len(receipt)!=1:return False
+        for bits in (6,8):
+            if int(receipt[0].get(f"bits{bits}_tiles",0))>0:
+                if bits>limit:return False
+                wider=True
+        wider=wider or "rct_dictionary_precision=yes" in log
+    return wider if limit>5 else not wider
+
+def find_resume_attempt(cache,source_size,source_sha,dictionary_bits=5):
     root=model_work_root(cache)
     for entry in sorted(root.glob("*/attempt-*"),key=lambda p:p.stat().st_mtime_ns,reverse=True):
         package=entry/"package";base=package/"base.gguf";selection=package/"selection.txt"
         try:
             if not base.is_file() or base.stat().st_size!=source_size or (package/"compact.zero-blocks").exists():continue
-            if (entry.parent/"preparing.lock").exists() or not recovery_inventory(entry):continue
+            lines=recovery_inventory(entry)
+            if (entry.parent/"preparing.lock").exists() or not lines or not recovery_width_matches(entry,lines,dictionary_bits):continue
             if sha(base)==source_sha:return entry
         except (OSError,ValueError,IndexError):continue
-    raise ValueError("No complete recoverable encoding attempt matches the original GGUF")
+    raise ValueError(f"No complete recoverable encoding attempt matches the original GGUF and dictionary policy {dictionary_bits}; specify --resume PATH for a known attempt")
 
 def encode_rct(a,entry,source,info,engine,probe):
     size,base,directory,meta=info
@@ -928,6 +946,7 @@ def encode_rct(a,entry,source,info,engine,probe):
                 name in original and row[1:6]==original[name][1:6] and row[6]==1,"recovery tensor geometry mismatch")
             ids.add(row[0]);names.add(name);selected.append(row)
         require(selected,"no completed matrices to recover")
+        require(recovery_width_matches(prior,lines,a.dictionary_bits),"recovery dictionary policy mismatch; specify the original --dictionary-bits")
         selection=package/"selection.txt";write_selection(selection,selected)
         records=[]
         for j,row in enumerate(selected):
@@ -1021,6 +1040,7 @@ def encode_rct(a,entry,source,info,engine,probe):
                 pool.shutdown(wait=False,cancel_futures=True)
                 raise
         records=[records_by_id[row[0]] for row in selected]
+    write_selection(entry/"encoded-selection.txt",selected)
     search_fallback=False
     if a.resident_compile:
         attempted=len(selected)
@@ -1403,7 +1423,7 @@ def main_prepare(a):
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
     source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
     if a.reuse_encoded==Path("latest"):
-        a.reuse_encoded=find_resume_attempt(cache,size,a.source_sha)
+        a.reuse_encoded=find_resume_attempt(cache,size,a.source_sha,a.dictionary_bits)
         print(f"rct_resume=yes attempt={a.reuse_encoded}",flush=True)
     requested=compile_storage_map(source,a.map,a.storage,fmt=="rct" and (a.qualification=="none" or (a.resident_compile and a.qualification=="quick")))
     if requested:progress("detail","storage","Reusing "+str(requested))
@@ -1446,6 +1466,7 @@ def main_prepare(a):
         # their output or overwrite a previously qualified plan.
         trial=Path(tempfile.mkdtemp(prefix="attempt-",dir=entry))
         progress("detail","workspace",str(trial))
+        if fmt=="rct":atomic_json(trial/"compile-policy.json",dict(dictionary_bits=a.dictionary_bits,adaptive_error=a.adaptive_error,source_sha=a.source_sha))
         if fmt=="gguf":
             stage(2,"Route qualification","Benchmark supported original GGUF execution routes")
             layers=a.layers or layers_for(directory,size,gpu_free())
@@ -2262,7 +2283,7 @@ def main(argv=None):
     require(a.format!="rct" or a.layers is None or a.layers>=2,"RCT needs at least one repeating CUDA layer")
     require(not a.reuse_encoded or a.format=="rct","archive reuse requires RCT conversion")
     require(not a.quality_search or (a.resident_compile and a.qualification=="quick"),"quality search requires resident --qualification quick")
-    require(a.dictionary_bits==5 or (a.resident_compile and a.qualification in ("quick","full") and not a.reuse_encoded),"wider dictionaries require fresh resident compilation with decoder qualification")
+    require(a.dictionary_bits==5 or (a.resident_compile and a.qualification in ("quick","full")),"wider dictionaries require resident compilation with decoder qualification")
     require(math.isfinite(a.min_relative_tps) and 0<=a.min_relative_tps<=10 and math.isfinite(a.min_savings_pct) and 0<=a.min_savings_pct<100,"representation cost policy")
     require(not a.min_relative_tps or a.qualification in ("quick","full"),"minimum relative throughput requires decoder qualification")
     require(a.qualification!="none" or a.format=="rct","compile-only policy requires RCT")
