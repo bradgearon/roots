@@ -1319,7 +1319,7 @@ def main_prepare(a):
             print(f"rct_compile_placement=yes requested_gpu_mib={a.resident_mib} effective_gpu_mib={a.gpu_budget_bytes//MIB} gpu_layers={a.rct_layers} cpu_overflow={a.rct_layers!=256}",flush=True)
         os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.capture_layers)
     source_id=tracked_hash(source,"Hash original model");a.source_sha=source_id["sha256"]
-    requested=compile_storage_map(source,a.map,a.storage,fmt=="rct" and a.qualification=="none")
+    requested=compile_storage_map(source,a.map,a.storage,fmt=="rct" and (a.qualification=="none" or (a.resident_compile and a.qualification=="quick")))
     if requested:progress("detail","storage","Reusing "+str(requested))
     channels=[(Path(p),int(w)) for p,w in a.cache_channel] if a.cache_channel else None
     # Keep source model, runtime and policy in the cache identity. An exact
@@ -1379,7 +1379,10 @@ def main_prepare(a):
             if a.resident_compile:
                 config["rct_layers"]=a.rct_layers
                 os.environ["ROOTS_RCT_GPU_LAYERS"]=str(a.rct_layers)
-            if a.qualification=="none":
+            if a.qualification=="none" or (a.resident_compile and a.qualification=="quick"):
+                # Quick checks decoder quality only; do not run storage-array,
+                # full-route or cold-throughput benchmarks.
+                quality_checked=a.qualification=="quick"
                 # Select an executable policy, not a claimed measured winner.
                 if a.storage=="array":require(requested is not None,"array policy requires an existing RootsMap; create it separately")
                 flags=array_flags(requested) if requested and a.storage!="mapped" else ["--startup-route","mapped","--native-batch","16","--shared-batch-workspace","1"]
@@ -1394,7 +1397,7 @@ def main_prepare(a):
                         overflow="elastic workers" if workers else "system RAM / CPU execution",dynamic_dma_paging=workers),
                     arithmetic="RCT hybrid",compression="RWM1 approximate selected projections",
                     layer_order="native runtime",quality=quality,qualification_status="not_measured")
-                stage(10,"Publish","Publish compiled model; quality and throughput not measured")
+                stage(10,"Publish","Publish quality-checked model; route throughput not qualified" if quality_checked else "Publish compiled model; quality and throughput not measured")
                 require(opt.identity(source)=={k:v for k,v in source_id.items() if k!="sha256"},"source identity changed")
                 atomic_json(plan,result)
                 published=publish_bundle(cache,a.name,result)
@@ -1408,8 +1411,8 @@ def main_prepare(a):
                     shutil.rmtree(package/"weights",ignore_errors=True)
                     for checkpoint in a.created_checkpoints:
                         shutil.rmtree(checkpoint,ignore_errors=True)
-                progress("complete","compiled (not benchmarked)")
-                print("roots_model_plan="+json.dumps({"path":str(published),"reused":False,"format":fmt,"qualified":False}),flush=True)
+                progress("complete","quality checked (not route benchmarked)" if quality_checked else "compiled (not benchmarked)")
+                print("roots_model_plan="+json.dumps({"path":str(published),"reused":False,"format":fmt,"qualified":False,"quality_checked":quality_checked}),flush=True)
                 return 0
             stage(7,"Baseline execution","Benchmark authenticated mapped RCT generation and token parity")
             bench_tokens=min(a.tokens,16) if a.qualification=="quick" else a.tokens
@@ -1902,7 +1905,7 @@ def self_test():
         assert resident.tile_verify=="none"
         assert main(["compile","fixture.gguf","--qualification","full"]).tile_verify=="gpu"
         assert main(["compile","fixture.gguf","--resume","attempt"]).reuse_encoded==Path("attempt")
-        assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.16,25,2048,128,2)
+        assert (resident.resident_mib,resident.adaptive_error,resident.min_cold_tps,resident.context,resident.tokens,resident.workers)==(9216,.05,25,2048,128,2)
         explicit=main(["compile","--model","fixture.gguf","--resident-compile","--context","4096","--tokens","256","--resident-mib","8192"])
         assert explicit.resident_compile and (explicit.context,explicit.tokens,explicit.resident_mib)==(4096,256,8192)
         legacy=main(["compile","fixture.gguf","--legacy-compile","--matrices","4","--layers","12"])
@@ -2050,7 +2053,7 @@ def main(argv=None):
     q.add_argument("--workers",type=int,default=2)
     q.add_argument("--encode-threads",type=int,help="CPU threads per matrix worker; auto divides CPU threads among workers")
     q.add_argument("--refine-passes",type=int,choices=(0,1,2),help="Optional row feedback sweeps; resident default 0, legacy default 2; decoder quality gate remains mandatory")
-    q.add_argument("--qualification",choices=("none","quick","full"),help="Compile only (default for resident), or explicit quality and route benchmarking")
+    q.add_argument("--qualification",choices=("none","quick","full"),help="Resident: none=compile only, quick=decoder quality only, full=quality and route benchmarking")
     q.add_argument("--keep-work",action="store_true",help="Retain successful compilation calibration and diagnostic logs")
     q.add_argument("--reuse-encoded","--resume",type=Path,help="Recover completed encoded matrices from an existing attempt without reencoding")
     q.add_argument("--min-agreement",type=float,default=.90);q.add_argument("--max-kl",type=float,default=.10)
@@ -2123,7 +2126,7 @@ def main(argv=None):
     if a.resident_compile:
         require(a.format in (None,"rct"),"resident compilation requires RCT format")
         a.format="rct"
-        require(a.qualification in (None,"none","full"),"resident benchmarking requires full qualification; compile-only uses none")
+        require(a.qualification in (None,"none","quick","full"),"resident qualification policy")
         require(a.layers is None,"resident compiler chooses reference and candidate placement separately")
         require(256<=a.resident_mib<=65536 and 0.01<=a.adaptive_error<=1 and 1<=a.min_cold_tps<=1000,"resident compilation policy")
     a.goal=a.goal or ("decode" if a.resident_compile else "total")
@@ -2131,7 +2134,7 @@ def main(argv=None):
     a.coverage=a.coverage or ("projections" if a.resident_compile else "ffn")
     a.encoder=a.encoder or ("cuda" if a.resident_compile else "cpu")
     a.qualification=a.qualification or ("none" if a.resident_compile else "quick")
-    a.tile_verify=a.tile_verify or ("none" if a.qualification=="none" else "gpu" if a.encoder=="cuda" else "full")
+    a.tile_verify=a.tile_verify or ("none" if a.qualification=="none" or (a.resident_compile and a.qualification=="quick") else "gpu" if a.encoder=="cuda" else "full")
     require(0<=a.cpu_share<=50,"CPU share must be 0..50")
     if a.encode_threads is None:a.encode_threads=min(32,max(1,(os.cpu_count() or 1)//max(1,a.workers)))
     require(1<=a.encode_threads<=128,"encoder CPU thread bounds")

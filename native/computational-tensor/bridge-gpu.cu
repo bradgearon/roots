@@ -879,6 +879,15 @@ __device__ __forceinline__ unsigned rwm_aligned_bits(PageView p,unsigned start,u
     if(shift+B>32)v|=p.get(idx+1)<<(32-shift);
     return v&((1u<<B)-1);
 }
+// Sparse residual blocks are byte-aligned but not necessarily word-aligned.
+// Extract a 10-bit selector with at most two page lookups, rather than
+// separately decompressing two or three bytes from the same page word.
+__device__ __forceinline__ unsigned rwm_sparse_selector(PageView p,unsigned at,unsigned j){
+    const unsigned bit=at*8+j*10,shift=bit%32,idx=bit/32;
+    word v=p.get(idx)>>shift;
+    if(shift>22)v|=p.get(idx+1)<<(32-shift);
+    return v&1023u;
+}
 __global__ void rwm_fast_lut(const MatrixFastTile* plan,const float* x,float* table,unsigned cols,std::size_t table_stride){
     x+=std::size_t(blockIdx.z)*cols;table+=std::size_t(blockIdx.z)*table_stride;
     const auto t=plan[blockIdx.y];
@@ -911,7 +920,7 @@ __device__ __forceinline__ void rwm_row(const MatrixFastTile* plan,const float* 
                 v+=lut[g*48+32+u]+lut[(g+32)*48+32+w];
             }else{
                 for(unsigned j=lane;j<t.corrections;j+=32){
-                    unsigned id=t.extra.bits(b*t.extra_bytes,j,10);
+                    unsigned id=rwm_sparse_selector(t.extra,b*t.extra_bytes,j);
                     v+=lut[(b0*64+(id>>4))*48+32+(id&15)];
                 }
             }
@@ -921,9 +930,8 @@ __device__ __forceinline__ void rwm_row(const MatrixFastTile* plan,const float* 
         if(!lane)partial[warp]=sum;
         __syncthreads();
         if(!threadIdx.x)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
-        // Preserve legacy column-tile accumulation order, without a
-        // temporary output matrix or per-tile accumulation launch.
-        __syncthreads();
+        // No reuse of shared partials after the final column tile.
+        if(c+1<column_tiles)__syncthreads();
     }
     if(!threadIdx.x)out[row]=total;
 }
@@ -960,40 +968,48 @@ __global__ void rwm_single_lut(const MatrixFastTile* plan,const float* x,float* 
 __global__ void rwm_single_rows(const MatrixFastTile* plan,const float* table,
                              float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
-    unsigned row=blockIdx.x,lane=threadIdx.x%32,warp=threadIdx.x/32;
-    if(row>=rows)return;
-    unsigned first=(row/2048)*column_tiles,local=row%2048;
-    float total=0;
     __shared__ float partial[4];
+    rwm_row(plan,table,out,rows,column_tiles,partial);
+}
+// Alternative decode geometry: four independent rows per CTA, one warp
+// per row. Preserve the four original warp accumulators and reduction
+// order, eliminating the CTA-wide barriers and shared partial stores.
+__global__ void rwm_warp_rows(const MatrixFastTile* plan,const float* table,
+                             float* out,unsigned rows,unsigned column_tiles,const std::uint32_t* memo_hit){
+    if(memo_hit&&*memo_hit)return;
+    const unsigned lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32;
+    if(row>=rows)return;
+    const unsigned first=(row/2048)*column_tiles,local=row%2048;
+    float total=0;
     for(unsigned c=0;c<column_tiles;++c){
-        auto t=plan[first+c];const float* lut=table+t.lut_offset;
-        float sum=0;
-        for(unsigned b0=warp;b0<t.blocks;b0+=4){
-            unsigned b=local*t.blocks+b0,g=b0*64+lane;
-            unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
-            unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
-            float v=lut[g*48+a]+lut[(g+32)*48+h];
-            if(t.corrections==64){
-                unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
-                unsigned w=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
-                v+=lut[g*48+32+u]+lut[(g+32)*48+32+w];
-            }else{
-                for(unsigned j=lane;j<t.corrections;j+=32){
-                    unsigned id=t.extra.bits(b*t.extra_bytes,j,10);
-                    v+=lut[(b0*64+(id>>4))*48+32+(id&15)];
+        const auto t=plan[first+c];const float* lut=table+t.lut_offset;
+        float partial[4]={0,0,0,0};
+        for(unsigned b0=0;b0<t.blocks;b0+=4){
+#pragma unroll
+            for(unsigned w=0;w<4;++w){
+                if(b0+w>=t.blocks)continue;
+                const unsigned block=b0+w,b=local*t.blocks+block,g=block*64+lane;
+                const unsigned a=rwm_aligned_bits<5>(t.codes,b*10,lane);
+                const unsigned h=rwm_aligned_bits<5>(t.codes,b*10,lane+32);
+                float v=lut[g*48+a]+lut[(g+32)*48+h];
+                if(t.corrections==64){
+                    const unsigned u=rwm_aligned_bits<4>(t.extra,b*8,lane);
+                    const unsigned z=rwm_aligned_bits<4>(t.extra,b*8,lane+32);
+                    v+=lut[g*48+32+u]+lut[(g+32)*48+32+z];
+                }else{
+                    for(unsigned j=lane;j<t.corrections;j+=32){
+                        const unsigned id=rwm_sparse_selector(t.extra,b*t.extra_bytes,j);
+                        v+=lut[(block*64+(id>>4))*48+32+(id&15)];
+                    }
                 }
+                for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
+                if(!lane){const auto s=scale_at(t.scales,b,t.wide);
+                    partial[w]+=ldexpf(v*float(64+(s&127)),int(s>>7)-262);}
             }
-            for(unsigned step=16;step;step>>=1)v+=__shfl_down_sync(0xffffffff,v,step);
-            if(!lane){auto s=scale_at(t.scales,b,t.wide);sum+=ldexpf(v*float(64+(s&127)),int(s>>7)-262);}
         }
-        if(!lane)partial[warp]=sum;
-        __syncthreads();
-        if(!threadIdx.x)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
-        // Preserve legacy column-tile accumulation order, without a
-        // temporary output matrix or per-tile accumulation launch.
-        __syncthreads();
+        if(!lane)total+=(partial[0]+partial[1])+(partial[2]+partial[3]);
     }
-    if(!threadIdx.x)out[row]=total;
+    if(!lane)out[row]=total;
 }
 enum class MatrixMode{legacy,fused_graph,fused_direct};
 static MatrixMode rwm_mode(){
@@ -1082,6 +1098,7 @@ struct ResidentMatrix::Impl{
     unsigned rows,cols,ops;int device;Metrics m;
     MatrixMode mode=MatrixMode::legacy;
     unsigned column_tiles=0,max_groups=0,batch_tokens=1;
+    bool warp_rows=[](){const auto* v=std::getenv("ROOTS_RCT_WARP_ROWS");return v&&std::string_view(v)=="1";}();
     std::size_t table_stride=0;
     StreamOwner stream;
     // Destroy the non-owning tile views before releasing their single slab.
@@ -1219,7 +1236,8 @@ struct ResidentMatrix::Impl{
             if(tokens==1){
                 dim3 grid((max_groups*48+255)/256,prepare_count);
                 rwm_single_lut<<<grid,256,0,s>>>(fast_prepare.p,x,table,memo_hit);
-                rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
+                if(warp_rows)rwm_warp_rows<<<(rows+3)/4,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
+                else rwm_single_rows<<<rows,128,0,s>>>(fast_plan.p,table,y,rows,column_tiles,memo_hit);
                 return;
             }
             dim3 grid((max_groups*48+255)/256,prepare_count,tokens);
