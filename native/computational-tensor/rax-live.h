@@ -4,6 +4,7 @@
 // Audit against the actual stock kernel before replacing any projection.
 #include "../rax-reference/rax-runtime.h"
 #include "../rax-reference/cognition-trace.h"
+#include "../rax-reference/cognition-topology.h"
 #include "../rax-reference/fixed-admission.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
 #include <cstring>
@@ -208,7 +209,10 @@ template<class Owner> class BasicRaxLive {
                 cuda_ok(cudaStreamSynchronize(stream));
                 for(float v:original)require(std::isfinite(v),"nonfinite cognition input");
                 ++trace->intervention_visits;
-                if(scan)trace->layer_inputs.push_back({record.name,std::move(original)});
+                if(scan){
+                    trace->layer_inputs.push_back({record.name,std::move(original)});
+                    roots::rax2::cognition::capture_topology(*trace,t);
+                }
                 else{
                     require(trace->input_applied==0&&trace->intervention.replacement.size()==p.cols,
                         "ambiguous or mismatched cognition input binding");

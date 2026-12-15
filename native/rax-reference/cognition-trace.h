@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace roots::rax2::cognition {
@@ -108,6 +109,17 @@ struct Trace {
     std::vector<LogitSample> first_logits;
     struct LayerInput{std::string binding;std::vector<float> values;};
     std::vector<LayerInput> layer_inputs;
+    // Topology metadata at the scanned boundary only. No tensor bytes,
+    // op-parameter pointers or weight contents are serialized here.
+    struct GraphNode{
+        unsigned slot{},op{},type{};
+        std::string name,operation;
+        std::array<std::int64_t,4> shape{};
+        std::vector<unsigned> parents;
+    };
+    std::vector<GraphNode> graph_nodes;
+    std::unordered_set<unsigned> graph_seen;
+    bool graph_truncated=false;
     bool intervention_target(std::string_view binding)const noexcept{
         return intervention.enabled()&&prompt_tokens&&position==prompt_tokens-1&&
             binding==intervention.binding;
@@ -207,6 +219,18 @@ struct Trace {
                     out<<",\"values\":[";
                     const auto& v=layer_inputs[i].values;
                     for(std::size_t j=0;j<v.size();++j){if(j)out<<',';out<<v[j];}
+                    out<<"]}";
+                }
+                out<<"],\"graph_truncated\":"<<(graph_truncated?"true":"false")
+                   <<",\"graph_nodes\":[";
+                for(std::size_t i=0;i<graph_nodes.size();++i){
+                    if(i)out<<',';const auto& n=graph_nodes[i];
+                    out<<"{\"slot\":"<<n.slot<<",\"op\":"<<n.op<<",\"type\":"<<n.type
+                       <<",\"name\":";str(n.name);out<<",\"operation\":";str(n.operation);
+                    out<<",\"shape\":[";
+                    for(unsigned j=0;j<4;++j){if(j)out<<',';out<<n.shape[j];}
+                    out<<"],\"parents\":[";
+                    for(std::size_t j=0;j<n.parents.size();++j){if(j)out<<',';out<<n.parents[j];}
                     out<<"]}";
                 }
                 out<<"],\"first_logits\":[";
