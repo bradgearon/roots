@@ -6,6 +6,7 @@ parameters; the native executable packages are unchanged.
 """
 import hashlib
 import math
+import re
 import struct
 import zlib
 
@@ -15,6 +16,8 @@ except ImportError as e:
     raise RuntimeError("The cognition learning experiment requires NumPy: python -m pip install numpy") from e
 
 TEXT_DIM=2048
+TEXT_FEATURES=("bag-v1","position-v2")
+POSITION_DIM=TEXT_DIM*2+128
 RIDGE=0.01
 
 def need(ok,msg):
@@ -26,7 +29,7 @@ def fp32(raw):
     need(np.isfinite(a).all(),"nonfinite FP32 record")
     return a
 
-def text_features(prompts):
+def bag_features(prompts):
     # Stable signed character n-gram feature map. No arithmetic, numeric
     # comparison, option extraction, answer labels, or prompt lookup.
     out=np.zeros((len(prompts),TEXT_DIM),dtype=np.float32)
@@ -39,6 +42,53 @@ def text_features(prompts):
                 out[j,h%TEXT_DIM]+=1 if h&0x80000000 else -1
         norm=float(np.linalg.norm(out[j]))
         if norm:out[j]/=norm
+    return out
+
+def text_feature_dim(version):
+    need(version in TEXT_FEATURES,"unknown text feature version")
+    return TEXT_DIM if version=="bag-v1" else POSITION_DIM
+
+def text_features(prompts,version="bag-v1"):
+    dim=text_feature_dim(version)
+    bag=bag_features(prompts)
+    if version=="bag-v1":return bag
+    # Generic lexical positions and scalar number features. No comparison
+    # between operands, no pairwise arithmetic, no answer/operation parser.
+    out=np.zeros((len(prompts),dim),dtype="<f4")
+    out[:,:TEXT_DIM]=bag
+    token_re=r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|[^\W\d_]+|[^\s]"
+    number_re=r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+    for j,p in enumerate(prompts):
+        tokens=re.findall(token_re," ".join(p.lower().split()))
+        pos=out[j,TEXT_DIM:2*TEXT_DIM]
+        ni=0
+        for i,t in enumerate(tokens):
+            is_number=re.fullmatch(number_re,t) is not None
+            # Position-bound tokens and character chunks, plus local token
+            # bigrams. A generic number marker is included at its position.
+            marker="<number>" if is_number else t
+            items=[f"{i}:{marker}",f"{i}:raw:{t}"]
+            if i:
+                prev=tokens[i-1]
+                if re.fullmatch(number_re,prev):prev="<number>"
+                items.append(f"{i}:pair:{prev}:{marker}")
+            for n in (2,3):
+                items.extend(f"{i}:{k}:{t[k:k+n]}" for k in range(max(0,len(t)-n+1)))
+            for item in items:
+                h=zlib.crc32(item.encode("utf-8"))
+                pos[h%TEXT_DIM]+=1 if h&0x80000000 else -1
+            if is_number and ni<32:
+                v=float(t)
+                if math.isfinite(v):
+                    mag=min(math.log1p(abs(v))/16,1.0)
+                    sign=float(np.sign(v))
+                    # Each number is represented independently and in its
+                    # original order; comparisons are learned, not computed.
+                    out[j,2*TEXT_DIM+4*ni:2*TEXT_DIM+4*ni+4]=(
+                        1.,sign,mag,sign*mag)
+                    ni+=1
+        norm=float(np.linalg.norm(pos))
+        if norm:pos/=norm
     return out
 
 def fit(x,y,ridge=RIDGE):
@@ -152,6 +202,10 @@ def self_test():
     assert sse(test,y[32:])<0.03*sse(y[:32].mean(axis=0),y[32:])
     assert text_features(["test A","test A"]).shape==(2,TEXT_DIM)
     assert np.array_equal(text_features(["abc"]),text_features(["abc"]))
+    positioned=text_features(["A=-17; B=-9.","A=-9; B=-17."],"position-v2")
+    assert positioned.shape==(2,POSITION_DIM) and not np.array_equal(positioned[0],positioned[1])
+    assert positioned[0,2*TEXT_DIM+1]==-1 and positioned[0,2*TEXT_DIM+5]==-1
+    assert positioned[0,2*TEXT_DIM+2]>positioned[0,2*TEXT_DIM+6]
     r=select_ids([[0.1,0.7,0.7]],[1,5,9],2)
     assert r.tolist()==[[5,9]] and route_recall(r,[[5,8]])==0.5
     assert target_records([[2.,3.]],r)==struct.pack("<2i2f",5,9,2.,3.)
