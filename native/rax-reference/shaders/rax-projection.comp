@@ -8,6 +8,7 @@ layout(set=0,binding=1,std430) readonly buffer X { float x[]; };
 layout(set=0,binding=2,std430) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform Params { uint type; uint rows; uint cols; uint row0; uint wb; uint xb; uint yb; uint tokens; } p;
 layout(constant_id=0) const uint TYPE=2u;
+layout(constant_id=1) const uint TILE=4u;
 shared vec4 accum[64];
 uint u8(uint at) { at+=p.wb;return (w[at>>2u]>>((at&3u)*8u))&255u; }
 uint wordat(uint at) {
@@ -65,11 +66,11 @@ vec4 act4(uint token,uint col){
     return vec4(x[at],x[at+1u],x[at+2u],x[at+3u]);
 }
 void add4(inout vec4 a,uint token,uint col,vec4 v){
-    for(uint t=0u;t<4u;++t)if(token+t<p.tokens)
+    for(uint t=0u;t<TILE;++t)if(token+t<p.tokens)
         a[t]+=dot(act4(token+t,col),v);
 }
 void main(){
-    uint row=p.row0+gl_WorkGroupID.x,tok=gl_WorkGroupID.y*4u,lane=gl_LocalInvocationID.x;
+    uint row=p.row0+gl_WorkGroupID.x,tok=gl_WorkGroupID.y*TILE,lane=gl_LocalInvocationID.x;
     vec4 v=vec4(0.0);
     if(TYPE==2u||TYPE==3u){
         // Four bytes contain eight weights; each scale is decoded once.
@@ -110,7 +111,7 @@ void main(){
     }else{
         for(uint k=lane;k<p.cols;k+=64u){
             float a=weight(row,k);
-            for(uint t=0u;t<4u;++t)if(tok+t<p.tokens)
+            for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
                 v[t]=fma(x[p.xb+(tok+t)*p.cols+k],a,v[t]);
         }
     }
@@ -119,6 +120,6 @@ void main(){
         if(lane<step)accum[lane]+=accum[lane+step];
         barrier();
     }
-    if(lane==0u)for(uint t=0u;t<4u;++t)if(tok+t<p.tokens)
+    if(lane==0u)for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
         y[p.yb+(tok+t)*p.rows+row]=accum[0][t];
 }
