@@ -2170,6 +2170,9 @@ static void enable_general_memo(Generator& run,const Options& o){
 }
 static void qualify_general_memo(Generator& run,Options o){
     if(run.memo)return;
+    const auto* op=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+    const auto* kv=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
+    if(op&&kv&&!roots::rax2::policy::parse_memo_mib(op)&&!roots::rax2::policy::parse_memo_mib(kv))return;
     auto check=o;check.speed=true;check.limit=o.serve?3:8;check.temperature=0;
     const std::string prompt="Explain why light travels through a vacuum.";
     std::cerr<<"rct_memo_qualification_phase=reference tokens="<<check.limit<<std::endl;
@@ -2243,9 +2246,8 @@ public:
 };
 static int serve(Generator& run,Options o){
     const auto* env=std::getenv("ROOTS_RESIDENT_API_KEY");
-    require(env&&*env,"ROOTS_RESIDENT_API_KEY is required");
     std::cerr<<"rct_http_startup_phase=qualify_execution"<<std::endl;
-    const std::string auth="Bearer "+std::string(env);
+    const std::string auth=env&&*env?"Bearer "+std::string(env):std::string{};
     ModelOwnerQueue owner;bool healthy=true;
     // Qualify the existing route before attaching memo hooks. Keep
     // the first audited output independent of cache contents.
@@ -2315,6 +2317,7 @@ static int serve(Generator& run,Options o){
         if((req.has_header("Origin")&&origin!="http://"+host)||(host!="localhost:"+std::to_string(o.port)&&host!="127.0.0.1:"+std::to_string(o.port))){
             reply(res,403,{{"error","local clients only"}});return httplib::Server::HandlerResponse::Handled;
         }
+        if(auth.empty())return httplib::Server::HandlerResponse::Unhandled;
         const auto value=req.get_header_value("Authorization");
         unsigned diff=unsigned(value.size()!=auth.size());
         for(std::size_t i=0;i<auth.size();++i)diff|=unsigned(static_cast<unsigned char>(auth[i])^

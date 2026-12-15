@@ -50,8 +50,10 @@ try{
         if([string]::IsNullOrWhiteSpace($env:ROOTS_RESIDENT_API_KEY)){
             throw 'Set ROOTS_RESIDENT_API_KEY before using -EnvironmentKey.'
         }
+    }elseif($RotateKey){
+        $env:ROOTS_RESIDENT_API_KEY=& (Join-Path $PSScriptRoot 'Get-RaxModelApiKey.ps1') -Port $Port -Initialize -Rotate
     }else{
-        $env:ROOTS_RESIDENT_API_KEY=& (Join-Path $PSScriptRoot 'Get-RaxModelApiKey.ps1') -Port $Port -Initialize -Rotate:$RotateKey
+        Remove-Item Env:ROOTS_RESIDENT_API_KEY -ErrorAction SilentlyContinue
     }
     $common=@('--exe',$exe,'--selection',$Selection,'--context',$ContextSize,'--threads',$Threads,'--threads-batch',$ThreadsBatch,'--port',$Port)
     if($rct){
@@ -65,7 +67,7 @@ try{
         $env:ROOTS_RAX_MODEL=$gguf
         $launch=@('--backend','rax','--gguf',$gguf,'--gpu-layers',$GpuLayers)+$common
     }
-    Write-Host "Roots API port $Port; RCT package mode: $rct; credential mode: $(if($EnvironmentKey){'environment'}else{'local Windows user'})."
+    Write-Host "Roots API port $Port; RCT package mode: $rct; credential mode: $(if($EnvironmentKey){'environment'}elseif($RotateKey){'local Windows user'}else{'none (loopback only)'})."
     if($rct){& $exe @launch}else{& $Python $adapter @launch}
     if($LASTEXITCODE -ne 0){throw "RAX model API exited with code $LASTEXITCODE"}
 }finally{
