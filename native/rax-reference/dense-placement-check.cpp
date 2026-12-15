@@ -1,7 +1,16 @@
 #include "dense-placement.h"
+#include "model-adapter.h"
 #include <stdexcept>
 using roots::rax2::dense_placement::fit;
 static void check(bool ok){if(!ok)throw std::runtime_error("dense placement regression");}
+using roots::rax2::model_adapter::Route;
+using roots::rax2::model_adapter::select;
+static_assert(select(true,false,0,true)==Route::fixed_dense);
+static_assert(select(true,true,0,true)==Route::fixed_routed);
+static_assert(select(true,true,30,true)==Route::paged_routed);
+static_assert(select(true,true,33,true)==Route::fixed_routed);
+static_assert(select(true,true,0,false)==Route::unsupported);
+static_assert(select(false,true,0,true)==Route::unsupported);
 int main(){
     const std::vector<std::uint64_t> blocks{100,200,300,400,500};
     auto all=fit(blocks,100,10,2000,100,50,UINT64_MAX,5);

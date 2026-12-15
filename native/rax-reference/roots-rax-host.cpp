@@ -60,8 +60,8 @@ int main(int argc,char** argv)try{
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     auto mp=llama_model_default_params();mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
-    if(model.dense()){
-        need(!verify,"dense startup already audits stock logits and native token parity; MoE verify-completion is not applicable");
+    if(model.fixed_resident()){
+        need(!verify,"fixed resident startup already audits stock logits and native token parity; paged MoE verify-completion is not applicable");
         model.dense_status("rax_api_ready");
         std::string line;
         while(std::getline(std::cin,line)){
