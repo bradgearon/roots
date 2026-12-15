@@ -6,6 +6,7 @@
 #include "roots/plamo-tokenizer.hpp"
 #include "roots/projection.hpp"
 #include <chrono>
+#include <functional>
 #include <numbers>
 namespace roots::runtime {
 namespace plamo {
@@ -268,12 +269,16 @@ public:
     uint64_t resident_bytes()const{return buffers_.bytes;}uint64_t kv_bytes()const{return kv_bytes_;}
     unsigned position()const{return position_;}
     void reset(){position_=0;} // stale KV rows are never selected by the new sequence.
-    std::vector<float> step(uint32_t token,bool logits=true){
+    using LayerProgress=std::function<void(unsigned,unsigned)>;
+    std::vector<float> step(uint32_t token,bool logits=true,const LayerProgress& progress={}){
         need(position_<c_.context,"PLaMo context exhausted");
         embedding(token);
         auto rg=c_.rope(position_,false,maxheads_),rl=c_.rope(position_,true,maxheads_);
         owner_.upload(rope_global_.b.base,rg.data(),rg.size()*4);owner_.upload(rope_local_.b.base,rl.data(),rl.size()*4);
-        for(unsigned i=0;i<c_.layers;++i)layer_step(i);
+        for(unsigned i=0;i<c_.layers;++i){
+            layer_step(i);
+            if(progress)progress(i+1,c_.layers);
+        }
         ++position_;
         if(!logits)return {};
         Stage s;s.emit(isa::op::rmsnorm,norm_,hidden_,final_norm_,c_.eps);
@@ -292,28 +297,49 @@ public:
     }
 };
 struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0;unsigned decoded=0;bool stopped=false;};
+struct CompletionProgress {
+    const char* phase;
+    size_t completed,total;
+    unsigned layers_completed,layers_total;
+};
+using ProgressCallback=std::function<void(const CompletionProgress&)>;
 class Session {
     GgufDirectory dir_;PlamoTokenizer tokenizer_;Model model_;
 public:
     Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context):
         dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size()){}
     Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
-    Completion complete(const std::string& prompt,unsigned limit){
+    Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={}){
+        auto notify=[&](const char* phase,size_t done,size_t total,unsigned layer=0,unsigned layers=0){
+            if(progress)progress({phase,done,total,layer,layers});
+        };
+        notify("tokenizing",0,0);
         Completion r;r.prompt_tokens=tokenizer_.encode(prompt,true,true);
         need(limit&&limit<=1024&&!r.prompt_tokens.empty()&&r.prompt_tokens.size()<model_.config().context&&limit<=model_.config().context-r.prompt_tokens.size(),"completion context or token limit");
         using clock=std::chrono::steady_clock;model_.reset();std::vector<float> logits;
         auto start=clock::now();
-        for(size_t i=0;i<r.prompt_tokens.size();++i)logits=model_.step(r.prompt_tokens[i],i+1==r.prompt_tokens.size());
+        notify("prefill",0,r.prompt_tokens.size());
+        for(size_t i=0;i<r.prompt_tokens.size();++i){
+            Model::LayerProgress layers;
+            if(progress)layers=[&](unsigned done,unsigned total){notify("prefill",i,r.prompt_tokens.size(),done,total);};
+            logits=model_.step(r.prompt_tokens[i],i+1==r.prompt_tokens.size(),layers);
+            notify("prefill",i+1,r.prompt_tokens.size());
+        }
         r.prefill_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         start=clock::now();
+        notify("decode",0,limit);
         for(unsigned i=0;i<limit;++i){
             auto next=uint32_t(std::max_element(logits.begin(),logits.end())-logits.begin());
             if(tokenizer_.stop(next)){r.stopped=true;break;}
             r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
+            notify("decode",r.tokens.size(),limit);
             if(i+1==limit)break;
-            logits=model_.step(next);++r.decoded;
+            Model::LayerProgress layers;
+            if(progress)layers=[&](unsigned done,unsigned total){notify("decode",r.tokens.size(),limit,done,total);};
+            logits=model_.step(next,true,layers);++r.decoded;
         }
-        r.decode_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();return r;
+        r.decode_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        notify("complete",r.tokens.size(),limit);return r;
     }
 };
 inline std::string translation_prompt(std::string_view text,std::string_view target,std::string_view source={}){
