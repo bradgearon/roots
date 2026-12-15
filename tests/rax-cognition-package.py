@@ -13,17 +13,25 @@ MAGIC = b"RAXCG001"
 CATALOG = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] /
     "native" / "computational-tensor" / "spark-fixture.py"))["catalog"]
 
-def package(fixture, model, output):
+def package(fixture, model, output, allow_renamed_model=False):
     f = json.loads(fixture.read_text(encoding="utf-8"))
     if f.get("schema") != "roots.rax.cognition.replay-fixture.v1":
         raise ValueError("unknown replay fixture schema")
-    if f["model"] != model.name:
-        raise ValueError("source model basename differs from recorded model")
+    if f["model"] != model.name and not allow_renamed_model:
+        raise ValueError(f"recorded model {f['model']!r} differs from selected file {str(model)!r}; "
+                         "select the original GGUF, or use --allow-renamed-model only for the same original bytes")
     typ, rows, cols, experts, slots, route, width = (
         f[k] for k in ("type","rows","cols","experts","slots","route","sample_width"))
-    if typ not in (12,13) or route not in (5,6) or not (
-        16 <= rows <= 32768 and 256 <= cols <= 32768 and cols % 256 == 0
-        and 1 <= slots <= min(experts,32) and 1 <= experts <= 1024 and width == 16):
+    dense = f.get("execution_kind") == "dense"
+    formats = {6:(32,22),8:(32,34),12:(256,144),13:(256,176),14:(256,210)}
+    if typ not in formats:
+        raise ValueError("unsupported replay weight type")
+    block,stride = formats[typ]
+    if not (1 <= rows <= (262144 if dense else 65536) and block <= cols <= 65536
+            and cols % block == 0 and 1 <= slots <= min(experts,32)
+            and 1 <= experts <= 1024 and 1 <= width <= rows and width in (16,rows)
+            and ((dense and experts==slots==1 and route in ((5,6) if typ in (12,13) else (3,4)))
+                 or (not dense and typ in (12,13) and route in (5,6)))):
         raise ValueError("unsupported replay geometry")
     cases = f["cases"]
     if not 1 <= len(cases) <= 4096:
@@ -44,10 +52,12 @@ def package(fixture, model, output):
     if metadata.get("split.count",1)!=1:
         raise ValueError("requires a single-file GGUF")
     dims,weight_type,offset=entries[f["binding"]]
-    if dims not in ([cols,rows,experts],[cols,rows,experts,1]) or weight_type!=typ:
+    shapes=([cols,rows],[cols,rows,1],[cols,rows,1,1]) if dense else ([cols,rows,experts],[cols,rows,experts,1])
+    if dims not in shapes or weight_type!=typ:
         raise ValueError("source tensor geometry differs from trace")
-    one=rows*(cols//256)*(144 if typ==12 else 176)
-    if one*len(used)>512*1024**2 or base+offset+one*experts>size:
+    one=rows*(cols//block)*stride
+    if (one*len(used)>512*1024**2 or base+offset+one*experts>size
+            or len(cases)*(slots+cols+slots*width)*4>512*1024**2):
         raise ValueError("weight extent or replay budget")
     if output.exists() or output.with_suffix(output.suffix+".json").exists():
         raise ValueError("use a fresh output filename")
@@ -56,7 +66,7 @@ def package(fixture, model, output):
     hashes={}
     try:
         with model.open("rb") as source,temp.open("xb") as dst:
-            dst.write(MAGIC)
+            dst.write(b"RAXCG002" if dense else MAGIC)
             dst.write(struct.pack("<9I",typ,rows,cols,experts,slots,route,width,len(used),len(cases)))
             for i in used:
                 source.seek(base+offset+i*one)
@@ -73,7 +83,8 @@ def package(fixture, model, output):
         if temp.exists():temp.unlink()
     report=dict(schema="roots.rax.cognition.replay-package.v1",model=f["model"],binding=f["binding"],
                 fixture_sha256=hashlib.sha256(fixture.read_bytes()).hexdigest(),expert_sha256=hashes,
-                recorded_executable=f["observed_executable_key"],weight_bytes=one*len(used),
+                execution_kind="dense" if dense else "routed",full_output_oracle=width==rows,
+                source_file=str(model.resolve()),recorded_executable=f["observed_executable_key"],weight_bytes=one*len(used),
                 original_tensor_bytes=one*experts,cases=len(cases),sample_coordinates=len(cases)*slots*width,
                 admitted_cognitive_programs=0)
     output.with_suffix(output.suffix+".json").write_text(json.dumps(report,indent=2),encoding="utf-8")
@@ -104,9 +115,11 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--fixture",type=pathlib.Path);p.add_argument("--model",type=pathlib.Path)
     p.add_argument("--out",type=pathlib.Path);p.add_argument("--self-test",action="store_true")
+    p.add_argument("--allow-renamed-model",action="store_true",
+                   help="explicitly accept a renamed copy; exact replay remains mandatory")
     a=p.parse_args()
     if a.self_test:self_test();return
     if not all((a.fixture,a.model,a.out)):p.error("--fixture --model --out required")
-    print(json.dumps(package(a.fixture,a.model,a.out),indent=2))
+    print(json.dumps(package(a.fixture,a.model,a.out,a.allow_renamed_model),indent=2))
 
 if __name__=="__main__":main()

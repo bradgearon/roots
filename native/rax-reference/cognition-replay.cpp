@@ -35,16 +35,25 @@ int main(int argc,char** argv)try{
     const std::filesystem::path source(argv[1]);
     const auto bytes=std::filesystem::file_size(source);
     std::ifstream in(source,std::ios::binary);need(bool(in),"open replay package");
-    char magic[8];read(in,magic,8);need(std::string(magic,8)=="RAXCG001","replay magic");
+    char magic[8];read(in,magic,8);
+    const bool dense=std::string(magic,8)=="RAXCG002";
+    need(dense||std::string(magic,8)=="RAXCG001","replay magic");
     std::array<std::uint32_t,9> h{};read(in,h.data(),h.size());
     const auto [type,rows,cols,experts,slots,route,width,count,cases]=h;
-    need((type==12||type==13)&&(route==5||route==6)&&rows>=16&&rows<=32768&&cols>=256&&cols<=32768&&cols%256==0&&
-        experts&&experts<=1024&&slots&&slots<=32&&slots<=experts&&width==16&&count&&count<=experts&&cases&&cases<=4096,
-        "unsupported replay geometry");
+    need(rows&&rows<=(dense?262144u:65536u)&&cols&&cols<=65536&&
+        experts&&experts<=1024&&slots&&slots<=32&&slots<=experts&&width&&width<=rows&&(width==16||width==rows)&&
+        count&&count<=experts&&cases&&cases<=4096,"unsupported replay geometry");
     rt::RoutedPlan p{};
-    need(rt::prepare_routed(p,type,rows,cols,experts,slots,1,rt::Route(route)),"prepare recorded RAX route");
+    if(dense){
+        need(experts==1&&slots==1&&count==1&&route>=3&&route<=6&&
+            rt::prepare(p.matrix,type,rows,cols,1,rt::Route(route)),"prepare recorded dense RAX route");
+        p.slots=1;p.input_vectors=1;p.input_bytes=std::size_t(cols)*4;p.output_bytes=std::size_t(rows)*4;
+        p.id_bytes=4;p.status_bytes=4;p.workspace_bytes=p.matrix.workspace_bytes;
+    }else need(rt::prepare_routed(p,type,rows,cols,experts,slots,1,rt::Route(route)),"prepare recorded routed RAX route");
     need(p.matrix.expert_bytes*std::uint64_t(count)<=512ull*1024*1024,"weight budget");
-    const auto expected=44ull+count*(4ull+p.matrix.expert_bytes)+cases*(p.id_bytes+p.input_bytes+4ull*slots*width);
+    const auto fixtures=std::uint64_t(cases)*(p.id_bytes+p.input_bytes+4ull*slots*width);
+    need(fixtures<=512ull*1024*1024,"fixture budget");
+    const auto expected=44ull+count*(4ull+p.matrix.expert_bytes)+fixtures;
     need(expected==bytes,"replay file extent");
     ck(cudaSetDevice(0));
     std::vector<rt::ExpertRegion> regions(experts);
@@ -78,12 +87,14 @@ int main(int argc,char** argv)try{
         for(auto v:oracle)need(std::isfinite(v),"nonfinite oracle");
         x.upload(input);ids.upload(selected);
         (void)rt::native_cache_take_executable();
-        ck(rt::submit_routed_indirect(p,table.p,table.n*sizeof(rt::ExpertRegion),x.p,p.input_bytes,
+        if(dense)ck(rt::submit(p.matrix,0,weights.front()->p,p.matrix.weight_bytes,x.p,p.input_bytes,
+            y.p,p.output_bytes,work.p,p.workspace_bytes,stream.s));
+        else ck(rt::submit_routed_indirect(p,table.p,table.n*sizeof(rt::ExpertRegion),x.p,p.input_bytes,
             ids.p,p.id_bytes,y.p,p.output_bytes,status.p,p.status_bytes,work.p,p.workspace_bytes,stream.s));
         const auto* key=rt::native_cache_take_executable();
         const std::string executable=key?key:"";
         ck(cudaStreamSynchronize(stream.s));
-        for(auto s:status.download())need(s==0,"replay expert status");
+        if(!dense)for(auto s:status.download())need(s==0,"replay expert status");
         auto got=y.download();
         for(auto v:got)need(std::isfinite(v),"nonfinite replay output");
         unsigned matched=0;
@@ -105,6 +116,8 @@ int main(int argc,char** argv)try{
         <<" exact_samples="<<exact<<"/"<<total<<" max_abs="<<max_abs<<" native_calls="<<native
         <<" weight_bytes="<<std::uint64_t(count)*p.matrix.expert_bytes
         <<" original_tensor_bytes="<<std::uint64_t(experts)*p.matrix.expert_bytes
+        <<" full_output_oracle="<<(width==rows?"yes":"no")
+        <<" execution_kind="<<(dense?"dense":"routed")
         <<" model_loaded=no admitted_cognitive_programs=0"<<std::endl;
     return exact==total?0:1;
 }catch(const std::exception& e){std::cerr<<"rax_cognition_replay_error="<<e.what()<<std::endl;return 1;}
