@@ -60,6 +60,22 @@ int main()try{
     ok(cudaMemcpy(count,counters,16,cudaMemcpyDeviceToHost));need(count[0]==528&&count[1]==8);
     ok(cudaMemcpy(enabled,&on,4,cudaMemcpyHostToDevice));
     call(first,10,1,true);
+    // Adaptive retained directory: exact matches beyond the old 32-bit
+    // mask, and keep a frequently reused key when a full table evicts.
+    constexpr unsigned large_slots=128;
+    std::uint32_t *large_rec=nullptr,*large_dirty=nullptr,*large_dir=nullptr,*scores=nullptr;
+    ok(cudaMalloc(&large_rec,large_slots*stride*4));ok(cudaMalloc(&large_dirty,large_slots*4));
+    ok(cudaMalloc(&large_dir,large_slots*4));ok(cudaMalloc(&scores,large_slots*4));
+    ok(cudaMemset(large_rec,0,large_slots*stride*4));ok(cudaMemset(large_dirty,0,large_slots*4));
+    ok(cudaMemset(large_dir,0,large_slots*4));ok(cudaMemset(scores,0,large_slots*4));
+    generic_memo::View adaptive{large_rec,large_dirty,counters,state,large_slots,stride};
+    adaptive.enabled=enabled;adaptive.retain=true;adaptive.fingerprints=large_dir;adaptive.scores=scores;
+    for(unsigned k=1;k<=96;++k)call(adaptive,20,k,false);
+    for(unsigned k=1;k<=96;++k)call(adaptive,20,k,true);
+    for(unsigned k=97;k<=large_slots;++k)call(adaptive,20,k,false);
+    for(unsigned k=0;k<8;++k)call(adaptive,20,1,true);
+    call(adaptive,20,129,false);call(adaptive,20,1,true);
+    ok(cudaFree(scores));ok(cudaFree(large_dir));ok(cudaFree(large_dirty));ok(cudaFree(large_rec));
     ok(cudaFree(enabled));ok(cudaFree(directory));
     cudaFree(counters);cudaFree(y);cudaFree(x);cudaFree(state);cudaFree(dirty);cudaFree(rec);
     std::cout<<"rax_generic_memo_validated=yes exact_bits=yes tensor_op_identity=yes\n";return 0;
