@@ -56,6 +56,9 @@ public final class OverlayTranslationCoordinator {
     private final Map<String, Pending> pool = new LinkedHashMap<>();
     private final Set<String> visible = new HashSet<>();
     private final Set<String> executing = new HashSet<>();
+    // Latest provisional text per admitted request. Geometry may briefly
+    // be absent during a scroll; keep text, never keep stale coordinates.
+    private final Map<String, String> streamedPrefixes = new HashMap<>();
     private String poolTarget;
     private static final int MAX_PENDING = 256;
     private static final long RETAIN_MS = 120_000;
@@ -161,7 +164,7 @@ public final class OverlayTranslationCoordinator {
         boolean automatic = preferences.autoPreview();
         String target = preferences.targetLanguage();
         if(!target.equals(poolTarget)){
-            pool.clear();retryAfter.clear();poolTarget=target;
+            pool.clear();retryAfter.clear();streamedPrefixes.clear();poolTarget=target;
             manualCandidate=null;manualTarget=null;
             changeReactor.clear();
         }
@@ -191,8 +194,20 @@ public final class OverlayTranslationCoordinator {
         }
         if(!automatic)pool.clear();
         publishCached();
+        publishStreaming();
         publishActivity();
         pump();
+    }
+
+    private void publishStreaming(){
+        if(!active||!preferences.enabled()||!demand.trusted())return;
+        final String target=preferences.targetLanguage();
+        for(TextCandidate current:latestCandidates){
+            String k=key(current,target),prefix=streamedPrefixes.get(k);
+            if(prefix==null||!admission.contains(k)||cache.read(current.text,target)!=null)continue;
+            if(preferences.autoPreview()&&shouldTranslateAutomatically(current,target))renderer.showAutoPartial(current,prefix);
+            else if(manualCandidate!=null&&k.equals(key(manualCandidate,manualTarget)))renderer.updateDetailPartial(current,prefix);
+        }
     }
 
     // Completion supplies text, never geometry. In particular it must NOT
@@ -359,11 +374,17 @@ public final class OverlayTranslationCoordinator {
             @Override public void partial(String prefix){
                 if(prefix==null||prefix.trim().isEmpty()||delivered.get())return;
                 main.post(()->{
-                    if(destroyed||!active||delivered.get()||epoch!=consentEpoch||!preferences.enabled()||!target.equals(preferences.targetLanguage())||!submittedProfile.equals(profile()))return;
-                    TextCandidate current=match(latestCandidates,candidate.fingerprint);
-                    if(current==null)return;
-                    if(preferences.autoPreview()&&demand.trusted()&&shouldTranslateAutomatically(current,target))renderer.showAutoPartial(current,prefix);
-                    else if(manualCandidate!=null&&k.equals(key(manualCandidate,manualTarget)))renderer.updateDetailPartial(current,prefix);
+                    // Prefix and completion callbacks are posted in provider order.
+                    // The worker's delivered flag can already be true while a
+                    // previously posted prefix still awaits the UI looper.
+                    if(destroyed||!active||!admission.contains(k)||epoch!=consentEpoch||!preferences.enabled()||!target.equals(preferences.targetLanguage())||!submittedProfile.equals(profile()))return;
+                    streamedPrefixes.put(k,prefix);
+                    if(!demand.trusted())return;
+                    for(TextCandidate current:latestCandidates){
+                        if(!k.equals(key(current,target)))continue;
+                        if(preferences.autoPreview()&&shouldTranslateAutomatically(current,target))renderer.showAutoPartial(current,prefix);
+                        else if(manualCandidate!=null&&k.equals(key(manualCandidate,manualTarget)))renderer.updateDetailPartial(current,prefix);
+                    }
                 });
             }
             @Override public void completed(String translated,String error){
@@ -371,7 +392,10 @@ public final class OverlayTranslationCoordinator {
             final long elapsed=SystemClock.elapsedRealtime()-submittedAt;
             main.post(()->{
             executing.remove(k);
+            streamedPrefixes.remove(k);
             renderer.clearAutoPartial(candidate.fingerprint);
+            for(TextCandidate current:latestCandidates)
+                if(k.equals(key(current,target)))renderer.clearAutoPartial(current.fingerprint);
             publishActivity();
             // Always release the actual outstanding request, including on
             // scroll, mode changes and X exit. Duplicate callbacks are ignored.
@@ -442,10 +466,11 @@ public final class OverlayTranslationCoordinator {
         // Leaving X drops presentation and pending manual demand, but does
         // not pretend an already-submitted native job has finished.
         if(!preferences.enabled()){
-            ++consentEpoch; cache.clear(); retryAfter.clear();
+            ++consentEpoch; cache.clear(); retryAfter.clear();streamedPrefixes.clear();
         }
         manualCandidate=null;manualTarget=null;
         active = false;
+        streamedPrefixes.clear();
         emotions.clear();
         latestCandidates = Collections.emptyList();
         main.removeCallbacks(retryWake);
