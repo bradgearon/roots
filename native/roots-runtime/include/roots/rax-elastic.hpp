@@ -198,6 +198,7 @@ class Provider final:public mixed::TensorProvider {
     roots::rax2::operation_memo::HostMemo memo_;
     std::map<uint64_t,uint64_t> sealed_versions_;
     size_t memo_limit_=0;
+    bool memo_decode_only_=false;
     std::vector<unsigned char> cpu_output_;
 #ifdef ROOTS_MOBILE_VULKAN
     std::unique_ptr<dma::RaxVulkanExecutor> gpu_;
@@ -277,7 +278,7 @@ public:
         if(gy_bytes_)try{owner_.release(gy_);}catch(...){}
     }
 #endif
-    void enable_operation_memo(size_t bytes){memo_limit_=bytes;memo_.limit(bytes);}
+    void enable_operation_memo(size_t bytes,bool decode_only=false){memo_limit_=bytes;memo_decode_only_=decode_only;memo_.limit(bytes);}
     const roots::rax2::operation_memo::HostMemo& operation_memo()const{return memo_;}
     size_t restore_operation_memo(const std::vector<uint8_t>& profile,uint64_t tensors){return memo_.restore(profile,tensors);}
     std::vector<uint8_t> qualified_routes()const{
@@ -332,7 +333,7 @@ public:
         memo::Key key{};bool memoable=false,hit=false;
         // Lookup before allocating or growing GPU scratch. An exact
         // hit bypasses all transfers, kernel launches and weight reads.
-        if(memo_limit_&&!mixed::binding(b,w.address.object).writable){
+        if(memo_limit_&&(!memo_decode_only_||shape.m==1)&&!mixed::binding(b,w.address.object).writable){
             f.with_allocations(bindings,[&](const auto& spans){
                 auto* allocation=dynamic_cast<WeightAllocation*>(spans[0].data);
                 if(!allocation||allocation->row_bytes()!=row_bytes)return;
