@@ -4,6 +4,8 @@
 #include "roots/vulkan.hpp"
 #include "roots/rax.hpp"
 #include "roots-rax-projection-spv.h"
+#include "roots-rax-subgroup-spv.h"
+#include <cstdlib>
 #include <chrono>
 #include <iostream>
 namespace roots::runtime::dma {
@@ -12,6 +14,7 @@ class VulkanDevice {
     VkPhysicalDevice physical_=VK_NULL_HANDLE;VkQueue queue_=VK_NULL_HANDLE;
     uint32_t family_=0,heap_index_=0,api_version_=VK_API_VERSION_1_0;uint64_t heap_=0,range_=0;
     bool memory_budget_=false;
+    uint32_t subgroup_size_=0;
     void cleanup()noexcept{if(device_)vkDestroyDevice(device_,nullptr);if(instance_)vkDestroyInstance(instance_,nullptr);}
 public:
     VulkanDevice(){
@@ -42,6 +45,22 @@ public:
                 }
             }
             if(!physical_)throw std::runtime_error("no coherent device-local compute Vulkan memory");
+            VkPhysicalDeviceProperties physical_props{};vkGetPhysicalDeviceProperties(physical_,&physical_props);
+            api_version_=std::min(api_version_,physical_props.apiVersion);
+            if(api_version_>=VK_API_VERSION_1_1){
+                auto query=reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(vkGetInstanceProcAddr(instance_,"vkGetPhysicalDeviceProperties2"));
+                if(query){
+                    VkPhysicalDeviceSubgroupProperties sub{};sub.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+                    VkPhysicalDeviceProperties2 props{};props.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;props.pNext=&sub;
+                    query(physical_,&props);
+                    if(sub.subgroupSize&&sub.subgroupSize<=64&&64%sub.subgroupSize==0&&
+                       (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT)&&
+                       (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT)&&
+                       (sub.supportedOperations&VK_SUBGROUP_FEATURE_ARITHMETIC_BIT))subgroup_size_=sub.subgroupSize;
+                }
+            }
+            const auto* legacy=std::getenv("ROOTS_RAX_VK_SHARED_REDUCTION");
+            if(legacy&&std::string_view(legacy)=="1")subgroup_size_=0;
 #ifdef VK_EXT_memory_budget
             uint32_t ext_count=0;
             if(api_version_>=VK_API_VERSION_1_1&&vkEnumerateDeviceExtensionProperties(physical_,nullptr,&ext_count,nullptr)==VK_SUCCESS){
@@ -60,6 +79,7 @@ public:
     auto physical()const{return physical_;}auto device()const{return device_;}auto queue()const{return queue_;}
     uint32_t family()const{return family_;}uint64_t heap_bytes()const{return heap_;}
     uint64_t storage_range()const{return range_;}
+    uint32_t subgroup_size()const{return subgroup_size_;}
     uint64_t available_bytes()const{
 #ifdef VK_EXT_memory_budget
         if(memory_budget_){
@@ -90,6 +110,7 @@ public:
 };
 class RaxVulkanExecutor {
     VkDevice d_;VkQueue q_;VkPhysicalDeviceLimits limits_{};
+    uint32_t rows_per_group_=1;
     VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;std::map<std::pair<uint32_t,uint32_t>,VkPipeline> pipelines_;VkShaderModule shader_=VK_NULL_HANDLE;
     VkDescriptorPool descriptors_=VK_NULL_HANDLE;VkDescriptorSet set_=VK_NULL_HANDLE;
     VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
@@ -129,6 +150,7 @@ class RaxVulkanExecutor {
 public:
     RaxVulkanExecutor(const VulkanDevice& device):d_(device.device()),q_(device.queue()){
         VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(device.physical(),&props);limits_=props.limits;
+        if(device.subgroup_size())rows_per_group_=64/device.subgroup_size();
         try{
             VkDescriptorSetLayoutBinding bindings[3]{};
             for(unsigned i=0;i<3;++i){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
@@ -137,7 +159,8 @@ public:
             VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Push)};
             VkPipelineLayoutCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;pi.setLayoutCount=1;pi.pSetLayouts=&layout_;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&pr;
             mem::vk_check(vkCreatePipelineLayout(d_,&pi,nullptr,&pl_));
-            VkShaderModuleCreateInfo sc{};sc.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;sc.codeSize=sizeof(roots_rax_projection_spv);sc.pCode=roots_rax_projection_spv;
+            VkShaderModuleCreateInfo sc{};sc.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;sc.codeSize=device.subgroup_size()?sizeof(roots_rax_subgroup_spv):sizeof(roots_rax_projection_spv);
+            sc.pCode=device.subgroup_size()?roots_rax_subgroup_spv:roots_rax_projection_spv;
             mem::vk_check(vkCreateShaderModule(d_,&sc,nullptr,&shader_));
             VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dp{};dp.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&ps;
             mem::vk_check(vkCreateDescriptorPool(d_,&dp,nullptr,&descriptors_));
@@ -174,8 +197,12 @@ public:
         vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,selected);vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&set_,0,nullptr);
         Push p{type,rows,cols,0,w->delta,x->delta/4,y->delta/4,tokens};
-        for(uint32_t row=0;row<rows;){p.row0=row;auto count=std::min(rows-row,limits_.maxComputeWorkGroupCount[0]);
-            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd_,count,(tokens+tile-1u)/tile,1);row+=count;}
+        for(uint32_t row=0;row<rows;){
+            p.row0=row;
+            const auto count=uint32_t(std::min<uint64_t>(rows-row,uint64_t(limits_.maxComputeWorkGroupCount[0])*rows_per_group_));
+            vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);
+            vkCmdDispatch(cmd_,(count+rows_per_group_-1)/rows_per_group_,(tokens+tile-1u)/tile,1);row+=count;
+        }
         barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         mem::vk_check(vkEndCommandBuffer(cmd_));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cmd_;
