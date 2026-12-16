@@ -16,7 +16,9 @@ function(roots_rax_native_cache target)
   string(REGEX REPLACE "#pragma once\n|#include [^\n]*\n" "" packed "${packed}")
   string(FIND "${runtime}" "namespace {\n" begin)
   string(FIND "${runtime}" "template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection_routed(" projection)
-  string(FIND "${runtime}" "template<int T,bool INDIRECT> cudaError_t launch_routed" end)
+  # Standalone hierarchical kernels follow the ordinary routed kernel.
+  # Do not inject their declarations into the body of the NVRTC wrapper.
+  string(FIND "${runtime}" "// One cache bank for each active expert;" end)
   if(begin LESS 0 OR projection LESS begin OR end LESS projection)
     message(FATAL_ERROR "RAX native cache: reference kernel boundaries changed")
   endif()

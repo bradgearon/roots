@@ -2010,7 +2010,7 @@ def run_resident(a):
                 print(f" KV / RAX VMM  |  {status['kv_committed_bytes']/2**20:.1f} MiB physical  |  {status['kv_reserved_bytes']/2**20:.1f} MiB virtual  |  {status['kv_prepared_cells']} cells committed")
             if status.get("model_route")=="paged_routed":
                 memo_bytes=status.get("operation_memo_bytes",0)
-                restored=status.get("persistent_operation_records_restored",0)
+                restored=status.get("persistent_operation_records_restored",0)+status.get("persistent_operation_records_imported",0)
                 print(f" Operation memo  |  {'enabled' if memo_bytes else 'disabled'}  |  {memo_bytes/2**20:.1f} MiB RAM  |  {restored:,} restored records")
                 if memo_bytes and status.get("operation_memo_policy"):
                     print(f" Memo coverage  |  {status.get('operation_memo_slots_per_tensor',0):,} slots/projection"

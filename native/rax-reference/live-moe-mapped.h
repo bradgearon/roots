@@ -46,7 +46,7 @@ class MappedExecutor final:public Executor {
         if(bank.view.data)(void)cudaFree(bank.view.data);
         bank={};
     }
-    std::uint64_t memo_bypassed_nodes_=0;
+    std::uint64_t memo_bypassed_nodes_=0,imported_operations_=0;
     roots::rax2::backfill::TemporalRoutes temporal_;
     std::vector<std::uint64_t> normalized_heat_;
     unsigned worker_epoch_tokens_=0;
@@ -637,9 +637,11 @@ public:
         // while generation is in progress. Previously only request/exit
         // boundaries submitted these records, so an interrupted long
         // completion could preserve routing heat but lose exact records.
-        if(request_active_&&persistent_&&operation_host_&&++operation_checkpoint_tokens_>=32){
+        if(request_active_&&persistent_&&operation_host_&&
+            (++operation_checkpoint_tokens_>=32||dirty_records_.size()>=
+                std::max<std::size_t>(1,(8ull*1024*1024)/(operation_layer_bytes_/catalog_.operation_memo_slots)))){
             operation_checkpoint_tokens_=0;
-            try{persist_operations(false,8ull*1024*1024);}
+            try{persist_operations(false,32ull*1024*1024);}
             catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
         }
         // The route memo exists from the first observed token. Periodic
@@ -687,6 +689,30 @@ public:
     }
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
+    }
+    std::uint64_t imported_operations()const noexcept{return imported_operations_;}
+    void import_operations(roots::rax2::persist::IndexedArchive& old,unsigned old_slots){
+        need(!active_&&!request_active_&&operation_host_&&old_slots,"operation capacity import boundary");
+        const auto& p=catalog_.specs.front().ready_plan;
+        const auto nx=unsigned(p.input_bytes/4),ni=unsigned(p.id_bytes/4);
+        const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+        std::vector<std::uint32_t> record(stride/4);
+        const auto scanned=old.visit_operations([&](std::uint64_t index,const auto& data){
+            const auto layer=index/old_slots;
+            need(layer<catalog_.specs.size()&&data.size()==stride,"operation capacity import geometry");
+            std::memcpy(record.data(),data.data(),stride);
+            auto* dst=reinterpret_cast<std::uint32_t*>(operation_host_+layer*operation_layer_bytes_);
+            unsigned inserted=0;
+            if(roots::rax2::operation_memo::import_record(dst,catalog_.operation_memo_slots,
+                    stride/4,record.data(),nx,ni,inserted)){
+                ++imported_operations_;
+                dirty_records_.insert(layer*std::size_t(catalog_.operation_memo_slots)+inserted);
+            }
+            return true;
+        });
+        std::cout<<"rax_operation_capacity_import=yes source_slots="<<old_slots
+            <<" target_slots="<<catalog_.operation_memo_slots<<" compatible_records="<<scanned
+            <<" imported_records="<<imported_operations_<<" source_retained=yes"<<std::endl;
     }
     void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
         if(!persistent_||!operation_host_||active_)return;

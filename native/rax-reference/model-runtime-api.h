@@ -102,6 +102,9 @@ class ResidentModel {
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
     std::unique_ptr<roots::rax2::persist::Store> persistent_;
+    std::filesystem::path operation_import_archive_;
+    std::string operation_family_identity_;
+    unsigned operation_import_slots_=0;
     bool memo_qualified_=false;
     std::uint64_t memo_hits_=0,memo_reused_tokens_=0;
     const llama_vocab* vocab_=nullptr;
@@ -601,10 +604,43 @@ public:
                 // so it need not force a second full-model read on startup.
                 const auto hint_key=(!explicit_owner)?source_->routing_profile_identity():std::string{};
                 const bool hint_only=!records&&!memo_&&!hint_key.empty();
+                // A capacity family binds the exact same model bytes,
+                // numerical ABI, selected projections and execution settings.
+                // Capacity alone can change, so sibling archives may be
+                // rehashed without importing unqualified arithmetic.
+                const bool family=records&&!explicit_owner;
+                const auto family_key=family?make_key(0)+"|operation-capacity-family-v1|kv="+
+                    std::to_string(memo_?memo_->limit():0):key;
                 const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key,numerical_build):
-                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,key,numerical_build);
+                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,family_key,numerical_build);
+                auto cache_dir=dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{};
+                if(family){
+                    operation_family_identity_=id;
+                    const auto root=cache_dir;
+                    cache_dir/="slots-"+std::to_string(catalog_.operation_memo_slots);
+                    // Select the most recently written sibling of a
+                    // different capacity. The full archive header is
+                    // independently checked when actually importing.
+                    std::error_code ec;
+                    std::filesystem::file_time_type newest{};
+                    for(std::filesystem::directory_iterator it(root,ec),end;!ec&&it!=end;it.increment(ec)){
+                        const auto name=it->path().filename().string();
+                        if(!name.starts_with("slots-"))continue;
+                        unsigned old_slots=0;
+                        try{old_slots=decimal(std::string_view(name).substr(6),1,UINT32_MAX);}
+                        catch(const std::exception&){continue;}
+                        if(old_slots==catalog_.operation_memo_slots)continue;
+                        const auto candidate=it->path()/"model.rax";
+                        std::error_code probe;
+                        if(!std::filesystem::is_regular_file(candidate,probe)||probe)continue;
+                        const auto time=std::filesystem::last_write_time(candidate,probe);
+                        if(!probe&&(operation_import_archive_.empty()||time>newest)){
+                            newest=time;operation_import_archive_=candidate;operation_import_slots_=old_slots;
+                        }
+                    }
+                }
                 persistent_=std::make_unique<roots::rax2::persist::Store>(
-                    dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{},records,
+                    cache_dir,records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
@@ -2179,6 +2215,18 @@ public:
                 executor.clear_operations();
                 if(persistent_)try{
                     executor.restore_operations();
+                    if(!persistent_->op_restored()&&operation_import_slots_&&!operation_import_archive_.empty()){
+                        try{
+                            roots::rax2::persist::IndexedArchive old(operation_import_archive_,
+                                std::uint64_t(operation_import_slots_)*catalog_.specs.size(),
+                                catalog_.operation_memo_bytes/(std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size()),
+                                memo_?memo_->limit():0,ready_?ready_->profile_bytes():0,
+                                operation_family_identity_,catalog_.file_bytes);
+                            executor.import_operations(old,operation_import_slots_);
+                        }catch(const std::exception& e){
+                            std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
+                        }
+                    }
                     if(memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;
@@ -2267,6 +2315,7 @@ public:
             <<" persistent_cache="<<(persistent_?"yes":"no")
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
+            <<" persistent_operation_records_imported="<<executor.imported_operations()
             <<" persistent_operation_records_indexed="<<(persistent_?persistent_->operation_restore_report().indexed:0)
             <<" persistent_operation_records_rejected="<<(persistent_?persistent_->operation_restore_report().rejected:0)
             <<" persistent_operation_index_unreadable="<<(persistent_?persistent_->operation_restore_report().unreadable_index_words:0)

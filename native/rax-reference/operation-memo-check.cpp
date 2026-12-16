@@ -57,6 +57,19 @@ int main()try{
         for(unsigned i=0;i<4;++i)retained_victim(i,b,scores);
         need(scores[0]==0);
     }
+    {
+        std::vector<std::uint32_t> source(words),dest(32*words);
+        std::uint32_t x[nx]={4,7,11},ids[ni]={2,1};
+        source[0]=fingerprint(x,nx,ids,ni);
+        for(unsigned i=0;i<nx+ni;++i)source[1+i]=key_word(x,nx,ids,i);
+        for(unsigned i=0;i<ny;++i)source[1+nx+ni+i]=17+i;
+        unsigned at=0;need(import_record(dest.data(),32,words,source.data(),nx,ni,at));
+        std::uint32_t h=0;for(unsigned i=0;i<nx+ni;++i)h^=mix(key_word(x,nx,ids,i),i);
+        const auto b=bucket(h,32);
+        need(at>=b.first&&at-b.first<b.width&&std::equal(source.begin(),source.end(),dest.begin()+at*words));
+        need(!import_record(dest.data(),32,words,source.data(),nx,ni,at));
+        source[0]^=1;need(!import_record(dest.data(),32,words,source.data(),nx,ni,at));
+    }
     // Four independent keys in one bucket must coexist. A forced
     // fingerprint match must still reject an unequal exact key.
     {

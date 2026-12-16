@@ -10,10 +10,12 @@ foreach(lib IN LISTS libraries)
   file(SHA256 "${lib}" digest)
   string(APPEND inventory "|${digest}")
 endforeach()
-foreach(name live-moe-runtime.h live-runtime-common.h operation-memo-layout.h ready-rcp.h ready-rcp-reader.h prompt-memo.h)
+foreach(name live-runtime-common.h ready-rcp.h ready-rcp-reader.h prompt-memo.h rax-plan.h rax-runtime.h)
   file(SHA256 "${CORE}/${name}" digest)
   string(APPEND inventory "|${name}=${digest}")
 endforeach()
+# The compiled numerical archive includes operation-memo-layout.h.
+# The model key includes the actual selected tensor identities and geometry.
 # Include exact dispatch code, excluding worker scheduling and storage.
 file(READ "${CORE}/live-moe-mapped.h" mapped)
 string(FIND "${mapped}" "    void execute(const Spec&" first)

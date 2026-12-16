@@ -105,6 +105,31 @@ inline CapacityPlan context_capacity(std::uint64_t requested,std::uint64_t avail
     result.pressure_limited=result.slots<result.target_slots;
     return result;
 }
+// Rehash a checksum-verified operation when an otherwise identical
+// model/ABI changes capacity. Never overwrite a record already in the
+// destination table; the old archive is retained for other capacities.
+inline bool import_record(std::uint32_t* table,unsigned count,std::size_t stride,
+        const std::uint32_t* record,unsigned nx,unsigned ni,unsigned& inserted)noexcept{
+    if(!table||!record||!count||!nx||!ni||stride<=std::size_t(nx)+ni||!record[0])return false;
+    const auto* x=record+1;const auto* ids=x+nx;
+    if(record[0]!=fingerprint(x,nx,ids,ni))return false;
+    std::uint32_t hash=0;
+    for(unsigned j=0;j<nx+ni;++j)hash^=mix(key_word(x,nx,ids,j),j);
+    const auto b=bucket(hash,count);
+    unsigned free=count;
+    for(unsigned j=0;j<b.width;++j){
+        const auto at=b.first+j;auto* dst=table+std::size_t(at)*stride;
+        if(!dst[0]){if(free==count)free=at;continue;}
+        if(dst[0]!=record[0])continue;
+        bool equal=true;
+        for(unsigned k=0;k<nx+ni;++k)if(!equal_word(dst,x,nx,ids,k)){equal=false;break;}
+        if(equal)return false;
+    }
+    if(free==count)return false;
+    auto* dst=table+std::size_t(free)*stride;
+    for(std::size_t j=0;j<stride;++j)dst[j]=record[j];
+    inserted=free;return true;
+}
 inline bool use_exact_memo(bool allocated,bool request_active,bool qualification_enabled)noexcept{
     return allocated&&(request_active||qualification_enabled);
 }
