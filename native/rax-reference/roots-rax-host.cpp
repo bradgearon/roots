@@ -137,7 +137,8 @@ void reply(const Completion& c){
         <<" rax_kv_tma_bulk_tiles_total="<<c.kv_activity.bulk_tiles
         <<" rax_kv_tma_guarded_tiles_total="<<c.kv_activity.guarded_tiles
         <<" rax_kv_tma_mma_tiles_total="<<c.kv_activity.mma_tiles
-        <<" rax_kv_tma_masked_rows_total="<<c.kv_activity.masked_rows;
+        <<" rax_kv_tma_masked_rows_total="<<c.kv_activity.masked_rows
+        <<" rax_kv_tma_masked_bulk_tiles_total="<<c.kv_activity.masked_bulk_tiles;
     if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
         <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
         <<" kv_committed_bytes="<<c.kv_stats.committed_bytes

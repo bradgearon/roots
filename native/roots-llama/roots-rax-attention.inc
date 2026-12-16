@@ -11,6 +11,7 @@
 // The allocation owner lives later in the generated ggml CUDA source.
 // Its optional diagnostics pointer is stable for the graph's lifetime.
 static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor*);
+static roots::rax2::kv_mesh::tma::Residency roots_kv_tma_residency(const ggml_tensor*);
 static thread_local bool roots_attention_recursive=false;
 static thread_local roots_rax_attention_stats roots_attention_stats{};
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept {
@@ -91,7 +92,15 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const bool requested=roots_rax_attention_tma_requested();
     mesh::tma::Plan tma_plan{};
     const auto before=mesh::tma::map_stats();
-    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan,roots_rax_attention_tma_mma_requested());
+    // SM120 measurements favor MMA for F16 128/256, not 512. Auto is
+    // deliberately shape-specific and keeps other geometries scalar.
+    const bool mma=roots_rax_attention_tma_mma_requested()||
+        (roots_rax_attention_tma_mma_auto()&&(p.dk==128||p.dk==256)&&p.heads/p.key_heads>=2);
+    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan,mma);
+    if(use_tma&&roots_rax_attention_tma_residency_requested()){
+        tma_plan.key_residency=roots_kv_tma_residency(k);
+        tma_plan.value_residency=roots_kv_tma_residency(v);
+    }
     const auto after=mesh::tma::map_stats();
     roots_attention_stats.tma_map_hits+=after.hits-before.hits;
     roots_attention_stats.tma_map_encodes+=after.encodes-before.encodes;

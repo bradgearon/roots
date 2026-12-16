@@ -14,12 +14,22 @@
 #include <cstdio>
 
 namespace roots::rax2::kv_mesh::tma {
+// Physical access proof, independent of logical visibility. A zero extent
+// means unknown. A nonzero extent with no bitmap is a fully allocated
+// ordinary CUDA buffer. For VMM, a stable device bitmap is updated only
+// after mapping/initialization and outlives every captured graph.
+struct Residency {
+    const unsigned char* mapped=nullptr;
+    std::uintptr_t base=0;
+    std::size_t bytes=0,granularity=0;
+};
 struct Plan {
     CUtensorMap keys{},values{};
+    Residency key_residency{},value_residency{};
     int group=1,tile=0;
     bool key_head_first=false,value_head_first=false,mma=false;
 };
-struct Counters { unsigned long long bulk=0, guarded=0, mma=0, masked_rows=0; };
+struct Counters { unsigned long long bulk=0, guarded=0, mma=0, masked_rows=0, masked_bulk=0; };
 struct MapStats { std::uint64_t hits=0,encodes=0; };
 namespace detail {
 // The driver type's alignment has varied between toolkit releases and
@@ -155,22 +165,49 @@ __device__ __forceinline__ void mma_scores(const unsigned char* k,const __half* 
         if(row<Tile&&head<group)scores[head*Tile+row]=hi[i]+lo[i];
     }
 }
-// One thread supplies both native tiles. A masked hole may correspond to
-// uncommitted VMM space. Never bulk-copy a tile containing such a row.
-// For a guarded tile the consumer reads only visible rows directly.
+// Conservative physical span proof: for interleaved views this includes
+// the gaps between rows, which can reject a safe tile but cannot admit an
+// unmapped page. No host pointers or query-dependent residency snapshots.
+__device__ __forceinline__ bool covers(const Residency& r,const View& v,int head,int first,int tile,int row){
+    const auto ptr=reinterpret_cast<std::uintptr_t>(v.data);
+    if(!r.bytes||ptr<r.base||ptr-r.base>=r.bytes||head<0||first<0||tile<=0||row<=0)return false;
+    std::size_t off=ptr-r.base;
+    if(head&&v.head_stride>(r.bytes-off)/std::size_t(head))return false;
+    off+=std::size_t(head)*v.head_stride;
+    if(first&&v.token_stride>(r.bytes-off)/std::size_t(first))return false;
+    off+=std::size_t(first)*v.token_stride;
+    if(std::size_t(row)>r.bytes-off)return false;
+    if(tile>1&&v.token_stride>(r.bytes-off-std::size_t(row))/std::size_t(tile-1))return false;
+    const auto last=off+std::size_t(tile-1)*v.token_stride+std::size_t(row)-1;
+    if(!r.mapped)return !r.granularity;
+    if(!r.granularity)return false;
+    for(auto i=off/r.granularity;i<=last/r.granularity;++i)if(!r.mapped[i])return false;
+    return true;
+}
+// Unknown residency retains the prior conservative visibility rule.
+// Known physical residency permits masked rows, but never unmapped bytes.
+// Guarded tiles still consume only visible rows directly.
 template<int D,bool Quant,int Tile>
 __device__ __forceinline__ void supply(const Params& p,const void* km,const void* vm,
         bool khf,bool vhf,int head,int first,int end,unsigned char* k,unsigned char* v,
-        Barrier& ready,int& bulk,Counters* counters){
+        Barrier& ready,int& bulk,Counters* counters,const Residency& kr,const Residency& vr){
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
-    bool safe=end-first>=Tile;
+    const bool full=end-first>=Tile;
     const auto* mask=reinterpret_cast<const __half*>(p.mask);
-    if(safe&&mask){
+    int visible=full?Tile:0;
+    if(full&&mask){
+        visible=0;
         #pragma unroll
-        for(int t=0;t<Tile;++t)if(__half2float(mask[first+t])==-CUDART_INF_F){safe=false;break;}
+        for(int t=0;t<Tile;++t)visible+=__half2float(mask[first+t])!=-CUDART_INF_F;
     }
+    const bool kc_ok=!kr.bytes||covers(kr,p.k,head,first,Tile,Row);
+    const bool vc_ok=!vr.bytes||covers(vr,p.v,head,first,Tile,Row);
+    const bool safe=full&&visible>0&&kc_ok&&vc_ok&&(visible==Tile||(kr.bytes&&vr.bytes));
     bulk=int(safe);
-    if(counters)atomicAdd(safe?&counters->bulk:&counters->guarded,1ull);
+    if(counters){
+        atomicAdd(safe?&counters->bulk:&counters->guarded,1ull);
+        if(safe&&visible<Tile)atomicAdd(&counters->masked_bulk,1ull);
+    }
     if(safe){
         // Verify the actual device addresses, not just host alignof.
         // Report the failing operand before a hardware misalignment
@@ -197,7 +234,7 @@ __device__ __forceinline__ void supply(const Params& p,const void* km,const void
 
 template<int D,bool Quant,int Tile,bool Mma=false>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
-        bool khf,bool vhf,int group,float* partial,Counters* counters){
+        bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
@@ -264,8 +301,8 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }
     __syncthreads();
     if(threadIdx.x==0){
-        if(tiles>0)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin,end,keys[0],values[0],ready[0],bulk[0],counters);
-        if(tiles>1)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin+Tile,end,keys[1],values[1],ready[1],bulk[1],counters);
+        if(tiles>0)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin,end,keys[0],values[0],ready[0],bulk[0],counters,kr,vr);
+        if(tiles>1)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin+Tile,end,keys[1],values[1],ready[1],bulk[1],counters,kr,vr);
     }
     for(int t=0;t<tiles;++t){
         const int slot=t&1,phase=(t>>1)&1,first=begin+t*Tile;
@@ -293,7 +330,10 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                 if(lane<Tile){
                     const float dot=matrix_scores[slot][warp*Tile+lane];
                     const float bias=mask?__half2float(mask[first+lane]):0.0f;
-                    score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
+                    // Masked committed rows may contain arbitrary data,
+                    // including NaNs. Never combine their dot with -inf.
+                    if(bias!=-CUDART_INF_F)
+                        score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
                 }
             }else {
             #pragma unroll
@@ -345,7 +385,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
                 cuda::device::barrier_native_handle(retired[slot]),phase)){}
             supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,first+2*Tile,end,
-                keys[slot],values[slot],ready[slot],bulk[slot],counters);
+                keys[slot],values[slot],ready[slot],bulk[slot],counters,kr,vr);
         }
     }
     // One final CTA barrier ensures all slots/credits are retired before
@@ -375,7 +415,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }
 #else
     // Host admission never selects this image on a pre-SM90 device.
-    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;
+    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;
     asm volatile("trap;");
 #endif
 }
@@ -385,7 +425,7 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
     evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
-        plan.key_head_first,plan.value_head_first,plan.group,partial,counters);
+        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
     merge<D><<<p.heads,32,0,stream>>>(p,partial);

@@ -20,7 +20,12 @@ def fields(line):
 
 KV_COUNTERS=("kv_reserved_bytes","kv_committed_bytes","kv_prepared_cells","kv_growth_events","kv_buffers","kv_fallback_buffers")
 ATTENTION_COUNTERS=("rax_attention_host_submissions","rax_attention_fallback_nodes","rax_attention_submitted_pages",
-                    "rax_kv_mesh_nodes","rax_kv_mesh_segments")
+                    "rax_kv_mesh_nodes","rax_kv_mesh_segments",
+                    "rax_kv_tma_host_submissions","rax_kv_tma_fallback_nodes",
+                    "rax_kv_tma_map_hits","rax_kv_tma_map_encodes","rax_kv_tma_mma_host_submissions",
+                    "rax_kv_tma_trace_buffers","rax_kv_tma_bulk_tiles_total",
+                    "rax_kv_tma_guarded_tiles_total","rax_kv_tma_mma_tiles_total",
+                    "rax_kv_tma_masked_rows_total","rax_kv_tma_masked_bulk_tiles_total")
 
 def raw_rax_environment(args, inherited):
     """Match native run defaults; explicit zero budgets remain opt-outs."""
@@ -515,6 +520,10 @@ class RaxDecoder:
                 counters={k:int(data[k]) for k in ATTENTION_COUNTERS if k in data}
                 if (any(v<0 for v in counters.values()) or
                         counters.get("rax_kv_mesh_nodes",0)>counters.get("rax_attention_host_submissions",0) or
+                        counters.get("rax_kv_tma_host_submissions",0)>counters.get("rax_kv_mesh_nodes",0) or
+                        counters.get("rax_kv_tma_mma_host_submissions",0)>counters.get("rax_kv_tma_host_submissions",0) or
+                        counters.get("rax_kv_tma_masked_bulk_tiles_total",0)>counters.get("rax_kv_tma_bulk_tiles_total",0) or
+                        counters.get("rax_kv_tma_mma_tiles_total",0)>counters.get("rax_kv_tma_bulk_tiles_total",0) or
                         (policy!="mesh" and (counters.get("rax_kv_mesh_nodes",0) or counters.get("rax_kv_mesh_segments",0)))):
                     raise ValueError("invalid native attention accounting")
                 cache.update(counters,rax_attention_policy=policy)

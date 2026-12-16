@@ -12,7 +12,7 @@ struct roots_kv_vmm_stats {
     unsigned prepared_cells;
 };
 struct roots_kv_vmm_activity_stats {
-    std::uint64_t bulk_tiles=0,guarded_tiles=0,mma_tiles=0,masked_rows=0,enabled_buffers=0;
+    std::uint64_t bulk_tiles=0,guarded_tiles=0,mma_tiles=0,masked_rows=0,enabled_buffers=0,masked_bulk_tiles=0;
 };
 
 extern "C" {

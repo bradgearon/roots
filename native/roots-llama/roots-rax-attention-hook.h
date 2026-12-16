@@ -18,11 +18,22 @@ inline bool roots_rax_attention_tma_requested() noexcept {
 inline bool roots_rax_attention_tma_mma_requested() noexcept {
     const auto* s=std::getenv("ROOTS_RAX_MESH_TMA_MMA");return s&&std::strcmp(s,"1")==0;
 }
+inline bool roots_rax_attention_tma_mma_auto() noexcept {
+    const auto* s=std::getenv("ROOTS_RAX_MESH_TMA_MMA");return s&&std::strcmp(s,"auto")==0;
+}
+inline bool roots_rax_attention_tma_residency_requested() noexcept {
+    const auto* s=std::getenv("ROOTS_RAX_MESH_RESIDENCY");return !s||std::strcmp(s,"0")!=0;
+}
 inline bool roots_rax_attention_tma_trace_requested() noexcept {
     const auto* s=std::getenv("ROOTS_RAX_MESH_TRACE");return s&&std::strcmp(s,"1")==0;
 }
 inline const char* roots_rax_attention_mesh_identity() noexcept {
     if(!roots_rax_attention_tma_requested())return "mesh-v1";
+    if(roots_rax_attention_tma_residency_requested()){
+        if(roots_rax_attention_tma_mma_auto())return "mesh-tma-resident-auto-v2";
+        return roots_rax_attention_tma_mma_requested()?"mesh-tma-resident-mma-v2":"mesh-tma-resident-v2";
+    }
+    if(roots_rax_attention_tma_mma_auto())return "mesh-tma-auto-v2";
     return roots_rax_attention_tma_mma_requested()?"mesh-tma-mma-v1":"mesh-tma-v1";
 }
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept;

@@ -23,6 +23,7 @@ struct roots_kv_vmm_buffer {
     std::vector<tensor_range> tensors;
     std::vector<mapping> mappings;
     roots::rax2::kv_mesh::tma::Counters* attention_activity=nullptr;
+    unsigned char* device_residency=nullptr;
     roots_kv_vmm_buffer(roots_kv_vmm_owner* o,int d,CUdeviceptr a,size_t n,size_t g):
         owner(o),device(d),address(a),reserved(n),gran(g),mapped(n/g,0){}
 };
@@ -49,6 +50,20 @@ static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml
     auto* c=static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context);
     return c->roots_kv?c->roots_kv->attention_activity:nullptr;
 }
+static roots::rax2::kv_mesh::tma::Residency roots_kv_tma_residency(const ggml_tensor* t){
+    if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return {};
+    auto* c=static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context);
+    if(c->roots_kv){
+        const auto* b=c->roots_kv;
+        if(!b->device_residency)return {};
+        return {b->device_residency,std::uintptr_t(b->address),b->reserved,b->gran};
+    }
+    // Weight VMM is a separate owner; do not infer full residency from
+    // its virtual extent. Ordinary cudaMalloc buffers are fully backed.
+    if(c->roots_reserved)return {};
+    return {nullptr,reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(t->buffer)),
+        ggml_backend_buffer_get_size(t->buffer),0};
+}
 extern "C" roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv_vmm_owner* owner){
     roots_kv_vmm_activity_stats total{};
     if(!owner)return total;
@@ -58,7 +73,7 @@ extern "C" roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv
         CUDA_CHECK(cudaDeviceSynchronize()); // diagnostics at retirement only
         roots::rax2::kv_mesh::tma::Counters value{};
         CUDA_CHECK(cudaMemcpy(&value,b->attention_activity,sizeof(value),cudaMemcpyDeviceToHost));
-        total.bulk_tiles+=value.bulk;total.guarded_tiles+=value.guarded;
+        total.bulk_tiles+=value.bulk;total.guarded_tiles+=value.guarded;total.masked_bulk_tiles+=value.masked_bulk;
         total.mma_tiles+=value.mma;total.masked_rows+=value.masked_rows;++total.enabled_buffers;
     }
     if(previous>=0)ggml_cuda_set_device(previous);
@@ -69,6 +84,7 @@ static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
     ggml_cuda_set_device(b->device);
     CUDA_CHECK(cudaDeviceSynchronize());
     if(b->attention_activity)CUDA_CHECK(cudaFree(b->attention_activity));
+    if(b->device_residency)CUDA_CHECK(cudaFree(b->device_residency));
     for(const auto& m:b->mappings){
         CU_CHECK(cuMemUnmap(b->address+m.offset,m.bytes));
         b->owner->stats.committed_bytes-=m.bytes;
@@ -131,6 +147,13 @@ static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>
         b.mappings.push_back({offset,bytes});
         std::fill(b.mapped.begin()+first,b.mapped.begin()+i,1);
         b.owner->stats.committed_bytes+=bytes;
+    }
+    // Publish only after all new mappings are accessible and zeroed.
+    // Commitment is monotonic for this buffer; old captured graphs
+    // see the same pointer and new bitmap contents on their next replay.
+    if(b.device_residency){
+        CUDA_CHECK(cudaMemcpy(b.device_residency,b.mapped.data(),b.mapped.size(),cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }
     return true;
 }
@@ -208,6 +231,11 @@ static ggml_backend_buffer_t roots_kv_vmm_try_alloc(ggml_backend_buffer_type_t b
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&backing->attention_activity),
             sizeof(roots::rax2::kv_mesh::tma::Counters)));
         CUDA_CHECK(cudaMemset(backing->attention_activity,0,sizeof(roots::rax2::kv_mesh::tma::Counters)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    if(roots_rax_attention_tma_requested()&&roots_rax_attention_tma_residency_requested()){
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&backing->device_residency),backing->mapped.size()));
+        CUDA_CHECK(cudaMemset(backing->device_residency,0,backing->mapped.size()));
         CUDA_CHECK(cudaDeviceSynchronize());
     }
     c->roots_kv=backing;
