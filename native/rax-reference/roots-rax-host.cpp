@@ -142,7 +142,11 @@ void reply(const Completion& c){
     if(c.dense_worker_telemetry)std::cout<<" worker_dma_wait_ms="<<c.worker_dma_wait_ms
         <<" worker_direct_gpu_sources="<<c.worker_direct_gpu_sources<<" worker_direct_mapped_sources="<<c.worker_direct_mapped_sources;
     if(c.dense_memo_telemetry)std::cout<<" dense_memo_lookups="<<c.dense_memo_lookups<<" dense_memo_hits="<<c.dense_memo_hits
-        <<" dense_memo_bytes="<<c.dense_memo_bytes<<" dense_memo_used_bytes="<<c.dense_memo_used_bytes;
+        <<" dense_memo_bytes="<<c.dense_memo_bytes<<" dense_memo_used_bytes="<<c.dense_memo_used_bytes
+        <<" dense_memo_persistent="<<(c.dense_memo_persistent?"yes":"no")
+        <<" dense_memo_restored_records="<<c.dense_memo_restored_records
+        <<" dense_memo_queued_records="<<c.dense_memo_queued_records
+        <<" dense_memo_saved_records="<<c.dense_memo_saved_records;
     if(c.hybrid_calls)std::cout<<" hybrid_calls="<<c.hybrid_calls<<" hybrid_cpu_rows="<<c.hybrid_cpu_rows;
     if(c.sparse_cache_bytes)std::cout<<" sparse_cache_bytes="<<c.sparse_cache_bytes
         <<" sparse_changed_blocks="<<c.sparse_changed_blocks<<" sparse_reused_blocks="<<c.sparse_reused_blocks

@@ -345,15 +345,11 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" Memo coverage  |  "<<u64(status,"operation_memo_slots_per_tensor")<<" slots/projection  |  "<<get(status,"operation_memo_policy","legacy")<<'\n';
         std::cout<<" Routing memo  |  restored "<<get(status,"persistent_profile_restored","no")<<"  |  persistence "<<get(status,"persistent_routing_cache",get(status,"persistent_cache","no").c_str())<<'\n';
     }else{
-        std::cout<<" "<<get(status,"model_route","resident")<<"  |  RAX projections "<<get(status,"rax_admitted","unknown")
-            <<"  |  "<<get(status,"rax_admission_reason","unknown")<<'\n';
-        std::cout<<" Operation memo  |  "<<get(status,"dense_memo_enabled","not_reported")
-            <<"  |  "<<double(u64(status,"dense_memo_bytes"))/(1ull<<20)
-            <<(get(status,"dense_memo_layout")=="stock_q6_gpu"?" MiB GPU":" MiB RAM")
-            <<"  |  "<<get(status,"dense_memo_layout","none")<<'\n';
-        if(get(status,"stock_memo_admission_reason","not_requested")!="not_requested")
-            std::cout<<" Stock memo  |  "<<get(status,"stock_memo_admitted","no")
-                <<"  |  "<<get(status,"stock_memo_admission_reason")<<'\n';
+        std::cout<<" "<<get(status,"model_route","resident")<<"  |  RAX projections "<<get(status,"rax_admitted","unknown")<<'\n';
+        if(status.count("dense_memo_enabled"))std::cout<<" Dense memo  |  "<<get(status,"dense_memo_enabled","no")
+            <<"  |  "<<get(status,"dense_memo_storage","none")<<"  |  "<<double(u64(status,"dense_memo_bytes"))/(1ull<<20)<<" MiB"
+            <<"  |  "<<u64(status,"dense_memo_records_per_tensor")<<" slots/tensor"
+            <<"  |  "<<u64(status,"dense_memo_restored_records")<<" restored  |  persistence "<<get(status,"dense_memo_persistent","no")<<'\n';
     }
     if(get(status,"kv_owner")=="rax_vmm")std::cout<<" KV / RAX VMM  |  "<<double(u64(status,"kv_committed_bytes"))/(1ull<<20)
         <<" MiB physical  |  "<<double(u64(status,"kv_reserved_bytes"))/(1ull<<20)
@@ -392,18 +388,9 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<"  |  operation memo "<<u64(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits")
             <<"/"<<u64(result,result.count("operation_memo_lookups")?"operation_memo_lookups":"dense_memo_lookups")
             <<"  |  bypassed "<<u64(result,"operation_memo_bypassed_nodes")<<"  |  shared prep "<<u64(result,"routed_prepared_reuses")<<'\n';
-        if(result.count("rax_attention_policy")){
-            std::cout<<" RAX attention  |  "<<get(result,"rax_attention_policy")
-                <<"  |  "<<u64(result,"rax_attention_host_submissions")<<" host submissions"
-                <<"  |  "<<u64(result,"rax_attention_submitted_pages")<<" page/head submissions"
-                <<"  |  "<<u64(result,"rax_attention_fallback_nodes")<<" fallback nodes\n";
-            if(get(result,"rax_attention_policy")=="mesh")std::cout<<" KV mesh  |  "
-                <<u64(result,"rax_kv_mesh_nodes")<<" host submissions  |  "
-                <<u64(result,"rax_kv_mesh_segments")<<" segments\n";
-        }
-        if(get(result,"kv_owner")=="rax_vmm")std::cout<<" KV / RAX VMM  |  "
-            <<std::setprecision(1)<<double(u64(result,"kv_committed_bytes"))/(1ull<<20)<<" MiB physical"
-            <<"  |  "<<u64(result,"kv_prepared_cells")<<" cells  |  "<<u64(result,"live_chat_reused")<<" live prefix tokens\n";
+        if(result.count("dense_memo_persistent"))std::cout<<" Dense persistence  |  "<<get(result,"dense_memo_persistent")
+            <<"  |  "<<u64(result,"dense_memo_restored_records")<<" restored  |  "<<u64(result,"dense_memo_queued_records")
+            <<" queued  |  "<<u64(result,"dense_memo_saved_records")<<" written\n";
         if(result.count("operation_memo_stores"))std::cout<<" Memo retention  |  "<<u64(result,"operation_memo_stores")
             <<" stored  |  "<<u64(result,"operation_memo_admission_rejected")<<" cold misses not admitted"
             <<"  |  prefill hits "<<u64(result,"prefill_operation_hits")<<"/"<<u64(result,"prefill_operation_lookups")

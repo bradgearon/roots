@@ -204,3 +204,22 @@ every hit still compares every input word. Stock batched prefill remains
 separate. Performance mode restricts the active answer window and measures
 the actual cache against uncached execution even when the projection-only
 candidate already won.
+
+
+## In-kernel projection producer qualification
+
+A separately instantiated ProjectedTail source supplies an in-flight
+Q8_0 matrix-row projection and optional prequalified memo payload.
+Its supply warp produces the tail K/V tile while the scoring and
+integration warps consume previous tiles. The oracle deliberately leaves
+a different tail in resident memory and verifies consumption of the
+generated tile, including segmented and memo-backed cases.
+
+This is a qualification prototype, not an admitted Gemma graph rewrite.
+It does not publish the persistent KV tail or compute Gemma's Q/K RMSNorm,
+V RMSNorm, proportional/partial RoPE, shared K/V layer mapping, or actual
+Q6_K projection arithmetic. The pinned Gemma4 graph includes these
+dependencies between MUL_MAT and FLASH_ATTN_EXT. The production hook
+must prove complete subgraph coverage and numerical parity before
+removing any of those nodes. Do not route a raw projection directly
+to attention.

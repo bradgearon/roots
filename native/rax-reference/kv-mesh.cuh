@@ -22,6 +22,16 @@ struct View {
     std::size_t token_stride, head_stride;
     Format format;
 };
+// Experimental same-kernel tail producer. Matrix rows use the existing
+// quantized View ABI. Memo rows must be independently exact-qualified.
+// Production admission must also prove norm, RoPE and KV-write semantics.
+struct ProjectedTail {
+    const float* activation=nullptr;
+    View key_weights{},value_weights{};
+    const float* key_memo=nullptr;
+    const float* value_memo=nullptr;
+    int token=-1,cols=0;
+};
 struct Params {
     const char* query;
     const char* mask; // optional, contiguous fp16 mask for one query/sequence
@@ -62,6 +72,16 @@ static __device__ __forceinline__ float read_component(
         float(reinterpret_cast<const std::int8_t*>(block+sizeof(__half))[component%32]);
 }
 
+static __device__ __forceinline__ float projected_component(
+    const ProjectedTail& tail,const View& weights,const float* memo,
+    int head,int component,int dims,Format cache_format){
+    float result=0;
+    if(memo)result=memo[std::size_t(head)*dims+component];
+    else for(int i=0;i<tail.cols;++i)
+        result=fmaf(tail.activation[i],read_component(weights,head,component,i),result);
+    return cache_format==Format::f16?__half2float(__float2half_rn(result)):result;
+}
+
 // Merge a new one-token/page state into (max, mass, weighted numerator).
 // Its numerator is kept relative to its own max; corrections are emitted
 // while the pipeline is running. Zero mass is an identity (including an
@@ -74,8 +94,8 @@ static __device__ __forceinline__ void coefficients(
     b=new_l==0.0f?0.0f:expf(new_m-m);
 }
 
-template<int MaxD>
-static __global__ void pipeline(Params p,float* partial) {
+template<int MaxD,bool Projected=false,bool TileReduce=true>
+static __global__ void pipeline(Params p,float* partial,ProjectedTail tail) {
     const int h=int(blockIdx.x), segment=int(blockIdx.y);
     const int kh=h/(p.heads/p.key_heads),vh=h/(p.heads/p.value_heads);
     const char* mask=p.mask?p.mask+std::size_t(h%p.mask_heads)*p.mask_head_stride:nullptr;
@@ -139,6 +159,17 @@ static __global__ void pipeline(Params p,float* partial) {
                 if(lane==0)biases[slot][t]=bias;
                 // A masked/padded cell must not touch uncommitted VMM bytes.
                 if(bias==-CUDART_INF_F)continue;
+                if constexpr(Projected){
+                    if(token==tail.token){
+                        // Supply produces the next tile while scoring and
+                        // accumulation consume older slots in the same CTA.
+                        for(int d=lane;d<p.dk;d+=32)
+                            keys[slot][t][d]=projected_component(tail,tail.key_weights,tail.key_memo,kh,d,p.dk,p.k.format);
+                        for(int d=lane;d<p.dv;d+=32)
+                            values[slot][t][d]=projected_component(tail,tail.value_weights,tail.value_memo,vh,d,p.dv,p.v.format);
+                        continue;
+                    }
+                }
                 for(int d=lane;d<p.dk;d+=32)keys[slot][t][d]=read_component(p.k,kh,token,d);
                 for(int d=lane;d<p.dv;d+=32)values[slot][t][d]=read_component(p.v,vh,token,d);
             }
@@ -166,21 +197,62 @@ static __global__ void pipeline(Params p,float* partial) {
             }
         } else if(role==3&&clock>1&&clock-2<tiles) {
             const int slot=(clock-2)%slots;
-            #pragma unroll
-            for(int t=0;t<tile_tokens;++t) {
-                const float s=scores[slot][t];
-                if(s==-CUDART_INF_F)continue;
-                float next=0.0f,a=0.0f,b=0.0f;
-                if(lane==0)coefficients(m,l,s,1.0f,next,a,b);
-                next=__shfl_sync(0xffffffffu,next,0);
-                a=__shfl_sync(0xffffffffu,a,0);
-                b=__shfl_sync(0xffffffffu,b,0);
-                #pragma unroll
-                for(int j=0;j<MaxD/32;++j) {
-                    const int d=j*32+lane;
-                    if(d<p.dv)numerator[j]=fmaf(b,values[slot][t][d],a*numerator[j]);
+            if constexpr(TileReduce) {
+                // Each active score lane computes its exponential once.
+                // Merge the entire tile against the running maximum, rather
+                // than rescaling every numerator component for every token.
+                // All lanes in the integrate warp participate in shuffles.
+                const float score=lane<tile_tokens?scores[slot][lane]:-CUDART_INF_F;
+                if(__any_sync(0xffffffffu,score!=-CUDART_INF_F)){
+                    float tile_max=score;
+                    #pragma unroll
+                    for(int offset=tile_tokens/2;offset>0;offset>>=1)
+                        tile_max=fmaxf(tile_max,__shfl_xor_sync(0xffffffffu,tile_max,offset,tile_tokens));
+                    tile_max=__shfl_sync(0xffffffffu,tile_max,0);
+                    const float next=l==0.0f?tile_max:fmaxf(m,tile_max);
+                    // Masked lanes are identities, including when every
+                    // other active score is nonfinite. Never read their V.
+                    const float w=score==-CUDART_INF_F?0.0f:expf(score-next);
+                    float tile_mass=w;
+                    #pragma unroll
+                    for(int offset=tile_tokens/2;offset>0;offset>>=1)
+                        tile_mass+=__shfl_xor_sync(0xffffffffu,tile_mass,offset,tile_tokens);
+                    tile_mass=__shfl_sync(0xffffffffu,tile_mass,0);
+                    float a=0.0f;
+                    if(lane==0&&l!=0.0f)a=m==next?1.0f:expf(m-next);
+                    a=__shfl_sync(0xffffffffu,a,0);
+                    #pragma unroll
+                    for(int j=0;j<MaxD/32;++j)numerator[j]*=a;
+                    #pragma unroll
+                    for(int t=0;t<tile_tokens;++t){
+                        const float weight=__shfl_sync(0xffffffffu,w,t);
+                        if(weight!=0.0f){
+                            #pragma unroll
+                            for(int j=0;j<MaxD/32;++j){
+                                const int d=j*32+lane;
+                                if(d<p.dv)numerator[j]=fmaf(weight,values[slot][t][d],numerator[j]);
+                            }
+                        }
+                    }
+                    l=fmaf(a,l,tile_mass);m=next;
                 }
-                l=a*l+b;m=next;
+            } else {
+                #pragma unroll
+                for(int t=0;t<tile_tokens;++t) {
+                    const float s=scores[slot][t];
+                    if(s==-CUDART_INF_F)continue;
+                    float next=0.0f,a=0.0f,b=0.0f;
+                    if(lane==0)coefficients(m,l,s,1.0f,next,a,b);
+                    next=__shfl_sync(0xffffffffu,next,0);
+                    a=__shfl_sync(0xffffffffu,a,0);
+                    b=__shfl_sync(0xffffffffu,b,0);
+                    #pragma unroll
+                    for(int j=0;j<MaxD/32;++j) {
+                        const int d=j*32+lane;
+                        if(d<p.dv)numerator[j]=fmaf(b,values[slot][t][d],a*numerator[j]);
+                    }
+                    l=a*l+b;m=next;
+                }
             }
         }
         __syncthreads();
@@ -238,196 +310,53 @@ static __global__ void merge(Params p,const float* partial) {
         out[j*32+lane]=l==0.0f?CUDART_NAN_F:numerator[j]/l;
 }
 
-// Block-parallel alternative to the two-token pipeline. The three
-// services remain logically separate (payload -> scores -> integration),
-// but all warps participate rather than reserving a warp for each role.
-// A tile of 128 rows shares one max and mass reduction; no shared copy
-// of the complete K/V payload, no per-two-token barrier.
-constexpr int parallel_tile=128;
-template<bool Max> static __device__ __forceinline__ float parallel_reduce(float x,float* scratch) {
-    const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
-    for(int d=16;d;d>>=1){
-        const float y=__shfl_down_sync(0xffffffffu,x,d);
-        x=Max?fmaxf(x,y):x+y;
-    }
-    if(lane==0)scratch[warp]=x;
-    __syncthreads();
-    if(warp==0){
-        x=lane<block_threads/32?scratch[lane]:(Max?-CUDART_INF_F:0.f);
-        for(int d=16;d;d>>=1){
-            const float y=__shfl_down_sync(0xffffffffu,x,d);
-            x=Max?fmaxf(x,y):x+y;
-        }
-        if(lane==0)scratch[0]=x;
-    }
-    __syncthreads();
-    const float result=scratch[0];
-    __syncthreads();
-    return result;
-}
-
-template<int MaxD>
-static __global__ void parallel_pipeline(Params p,float* partial) {
-    const int h=int(blockIdx.x),segment=int(blockIdx.y),tid=int(threadIdx.x);
-    const int lane=tid&31,warp=tid>>5;
-    const int kh=h/(p.heads/p.key_heads),vh=h/(p.heads/p.value_heads);
-    const int begin=int(std::int64_t(p.tokens)*segment/p.segments);
-    const int end=int(std::int64_t(p.tokens)*(segment+1)/p.segments);
-    const auto* q=reinterpret_cast<const float*>(p.query+std::size_t(h)*p.query_head_stride);
-    const auto* mask=p.mask?reinterpret_cast<const __half*>(p.mask+std::size_t(h%p.mask_heads)*p.mask_head_stride):nullptr;
-    __shared__ float scores[parallel_tile],scratch[block_threads/32];
-    float query[MaxD/32],num[MaxD/block_threads];
-    #pragma unroll
-    for(int j=0;j<MaxD/32;++j){
-        const int d=j*32+lane;query[j]=d<p.dk?q[d]:0.f;
-    }
-    #pragma unroll
-    for(int j=0;j<MaxD/block_threads;++j)num[j]=0.f;
-    float m=-CUDART_INF_F,mass=0.f;
-    bool invalid=false;
-    for(int first=begin;first<end;){
-        const int count=min(parallel_tile,end-first);
-        for(int i=warp;i<count;i+=block_threads/32){
-            const float bias=mask?__half2float(mask[first+i]):0.f;
-            float score=-CUDART_INF_F;
-            // Masked padding must never dereference uncommitted VMM.
-            if(bias!=-CUDART_INF_F){
-                float dot=0.f;
-                #pragma unroll
-                for(int j=0;j<MaxD/32;++j){
-                    const int d=j*32+lane;
-                    if(d<p.dk)dot=fmaf(query[j],read_component(p.k,kh,first+i,d),dot);
-                }
-                for(int d=16;d;d>>=1)dot+=__shfl_down_sync(0xffffffffu,dot,d);
-                if(lane==0)score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
-            }
-            if(lane==0)scores[i]=score;
-        }
-        __syncthreads();
-        const float s=tid<count?scores[tid]:-CUDART_INF_F;
-        invalid=invalid||(__syncthreads_or(isnan(s)||s==CUDART_INF_F)!=0);
-        const float tile_m=parallel_reduce<true>(isnan(s)?-CUDART_INF_F:s,scratch);
-        const float w=!invalid&&tile_m!=-CUDART_INF_F&&s!=-CUDART_INF_F?expf(s-tile_m):0.f;
-        if(tid<count)scores[tid]=w;
-        const float tile_mass=parallel_reduce<false>(w,scratch);
-        if(tile_mass>0){
-            float next,a,b;coefficients(m,mass,tile_m,tile_mass,next,a,b);
-            #pragma unroll
-            for(int j=0;j<MaxD/block_threads;++j){
-                const int d=j*block_threads+tid;
-                if(d>=p.dv)continue;
-                float n=0.f;
-                for(int i=0;i<count;++i)if(scores[i]!=0)
-                    n=fmaf(scores[i],read_component(p.v,vh,first+i,d),n);
-                num[j]=fmaf(b,n,a*num[j]);
-            }
-            mass=fmaf(b,tile_mass,a*mass);m=next;
-        }
-        __syncthreads(); // retire scores before the next tile writes them
-        first+=count;
-    }
-    if(p.segments==1){
-        if(p.sinks){
-            const float sink=p.sinks[h];
-            if(isnan(sink)||sink==CUDART_INF_F)invalid=true;
-            else if(sink!=-CUDART_INF_F){
-                float next,a,b;coefficients(m,mass,sink,1.f,next,a,b);
-                #pragma unroll
-                for(int j=0;j<MaxD/block_threads;++j)num[j]*=a;
-                mass=fmaf(a,mass,b);m=next;
-            }
-        }
-        auto* out=reinterpret_cast<float*>(reinterpret_cast<char*>(p.output)+std::size_t(h)*p.output_head_stride);
-        #pragma unroll
-        for(int j=0;j<MaxD/block_threads;++j)if(j*block_threads+tid<p.dv)
-            out[j*block_threads+tid]=!invalid&&mass>0?num[j]/mass:CUDART_NAN_F;
-    }else{
-        float* state=partial+(std::size_t(h)*p.segments+segment)*(p.dv+2);
-        if(tid==0){state[0]=m;state[1]=invalid?CUDART_NAN_F:mass;}
-        #pragma unroll
-        for(int j=0;j<MaxD/block_threads;++j)if(j*block_threads+tid<p.dv)
-            state[2+j*block_threads+tid]=num[j];
-    }
-}
-
-// One block per head. Compute each segment's exponential factor once,
-// broadcast it to the lanes integrating the vector numerator. Sinks
-// contribute mass exactly once, including when every KV row is masked.
-template<int MaxD>
-static __global__ void parallel_merge(Params p,const float* partial) {
-    const int h=int(blockIdx.x),tid=int(threadIdx.x);
-    const auto* states=partial+std::size_t(h)*p.segments*(p.dv+2);
-    __shared__ float factors[parallel_tile],scratch[block_threads/32];
-    float local_m=-CUDART_INF_F,local_mass=0.f;
-    bool bad=false;
-    if(tid<p.segments){
-        const auto* s=states+std::size_t(tid)*(p.dv+2);
-        bad=!isfinite(s[1]);if(!bad&&s[1]>0)local_m=s[0];
-    }
-    const float sink=p.sinks?p.sinks[h]:-CUDART_INF_F;
-    bad=bad||isnan(sink)||sink==CUDART_INF_F;
-    if(tid==0)local_m=fmaxf(local_m,sink);
-    const bool invalid=__syncthreads_or(bad)!=0;
-    const float m=parallel_reduce<true>(local_m,scratch);
-    float factor=0.f;
-    if(tid<p.segments&&!invalid){
-        const auto* s=states+std::size_t(tid)*(p.dv+2);
-        if(s[1]>0){factor=expf(s[0]-m);local_mass=factor*s[1];}
-    }
-    factors[tid]=factor;
-    if(tid==0&&!invalid&&sink!=-CUDART_INF_F)local_mass+=expf(sink-m);
-    const float mass=parallel_reduce<false>(local_mass,scratch);
-    auto* out=reinterpret_cast<float*>(reinterpret_cast<char*>(p.output)+std::size_t(h)*p.output_head_stride);
-    #pragma unroll
-    for(int j=0;j<MaxD/block_threads;++j){
-        const int d=j*block_threads+tid;
-        if(d>=p.dv)continue;
-        float n=0.f;
-        if(!invalid&&mass>0){
-            for(int i=0;i<p.segments;++i)if(factors[i]!=0)
-                n=fmaf(factors[i],states[std::size_t(i)*(p.dv+2)+2+d],n);
-            out[d]=n/mass;
-        }else out[d]=CUDART_NAN_F;
-    }
-}
-template<int MaxD>
-inline cudaError_t launch_parallel_width(const Params& p,float* partial,cudaStream_t stream){
-    parallel_pipeline<MaxD><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial);
-    auto status=cudaGetLastError();
-    if(status!=cudaSuccess||p.segments==1)return status;
-    parallel_merge<MaxD><<<p.heads,block_threads,0,stream>>>(p,partial);
-    return cudaGetLastError();
-}
-inline cudaError_t launch_parallel(const Params& p,float* partial,cudaStream_t stream){
-    if(!p.query||!p.k.data||!p.v.data||!p.output||p.tokens<=0||
-        p.heads<=0||p.key_heads<=0||p.value_heads<=0||p.mask_heads<=0||
-        p.heads%p.key_heads||p.heads%p.value_heads||p.heads%p.mask_heads||
-        p.segments<=0||p.segments>parallel_tile||p.segments>p.tokens||
-        (p.segments>1&&!partial)||p.dk<=0||p.dv<=0||p.dk>512||p.dv>512)
-        return cudaErrorInvalidValue;
-    const int width=p.dk>p.dv?p.dk:p.dv;
-    if(width<=128)return launch_parallel_width<128>(p,partial,stream);
-    if(width<=256)return launch_parallel_width<256>(p,partial,stream);
-    return launch_parallel_width<512>(p,partial,stream);
-}
-
-template<int MaxD>
-inline cudaError_t launch_width(const Params& p,float* partial,cudaStream_t stream) {
-    pipeline<MaxD><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial);
+template<int MaxD,bool Projected=false,bool TileReduce=true>
+inline cudaError_t launch_width(const Params& p,float* partial,cudaStream_t stream,ProjectedTail tail={}) {
+    pipeline<MaxD,Projected,TileReduce><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial,tail);
     auto status=cudaGetLastError();
     if(status!=cudaSuccess||p.segments==1)return status;
     merge<MaxD><<<p.heads,32,0,stream>>>(p,partial);
     return cudaGetLastError();
 }
-inline cudaError_t launch(const Params& p,float* partial,cudaStream_t stream) {
-    if(!p.query||!p.k.data||!p.v.data||!p.output||p.tokens<=0||
+inline bool valid(const Params& p,const float* partial){
+    return !(!p.query||!p.k.data||!p.v.data||!p.output||p.tokens<=0||
         p.heads<=0||p.key_heads<=0||p.value_heads<=0||p.mask_heads<=0||
         p.heads%p.key_heads||p.heads%p.value_heads||p.heads%p.mask_heads||p.segments<=0||
         p.segments>p.tokens||(p.segments>1&&!partial)||p.dk<=0||p.dv<=0||
-        p.dk>512||p.dv>512)return cudaErrorInvalidValue;
+        p.dk>512||p.dv>512);
+}
+inline cudaError_t launch(const Params& p,float* partial,cudaStream_t stream) {
+    if(!valid(p,partial))return cudaErrorInvalidValue;
     const int width=p.dk>p.dv?p.dk:p.dv;
     if(width<=128)return launch_width<128>(p,partial,stream);
     if(width<=256)return launch_width<256>(p,partial,stream);
     return launch_width<512>(p,partial,stream);
+}
+// A/B qualification only: retain original token-serial accumulation.
+inline cudaError_t launch_legacy(const Params& p,float* partial,cudaStream_t stream) {
+    if(!valid(p,partial))return cudaErrorInvalidValue;
+    const int width=p.dk>p.dv?p.dk:p.dv;
+    if(width<=128)return launch_width<128,false,false>(p,partial,stream);
+    if(width<=256)return launch_width<256,false,false>(p,partial,stream);
+    return launch_width<512,false,false>(p,partial,stream);
+}
+// Test route only; production graph hook does not infer this descriptor.
+inline cudaError_t launch_projected(const Params& p,const ProjectedTail& tail,float* partial,cudaStream_t stream){
+    if(!valid(p,partial)||!tail.activation||tail.cols<=0||tail.token<0||tail.token>=p.tokens||
+       (!tail.key_memo&&!tail.key_weights.data)||(!tail.value_memo&&!tail.value_weights.data)||
+       p.k.format==Format::q8_0||p.v.format==Format::q8_0)return cudaErrorInvalidValue;
+    auto valid_weights=[&](const View& w,const float* memo,int dims){
+        if(memo)return true;
+        if(w.format==Format::q8_0&&tail.cols%32)return false;
+        const auto row=w.format==Format::q8_0?std::size_t(tail.cols/32)*q8_block_bytes:
+            std::size_t(tail.cols)*(w.format==Format::f32?4:2);
+        return w.token_stride>=row&&w.head_stride>=std::size_t(dims)*w.token_stride;
+    };
+    if(!valid_weights(tail.key_weights,tail.key_memo,p.dk)||!valid_weights(tail.value_weights,tail.value_memo,p.dv))
+        return cudaErrorInvalidValue;
+    const int width=p.dk>p.dv?p.dk:p.dv;
+    if(width<=128)return launch_width<128,true>(p,partial,stream,tail);
+    if(width<=256)return launch_width<256,true>(p,partial,stream,tail);
+    return launch_width<512,true>(p,partial,stream,tail);
 }
 } // namespace roots::rax2::kv_mesh
