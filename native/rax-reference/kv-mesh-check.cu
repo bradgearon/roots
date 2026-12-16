@@ -20,7 +20,7 @@ struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
 static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
-                bool padded=false,bool projected=false,bool memo_value=false){
+                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -134,6 +134,33 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     check(projected?mesh::launch_projected(p,tail,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
     check(cudaDeviceSynchronize());compare();
     if(projected)std::printf("rax_kv_mesh_live_projection_tile=validated memo_value=%d\n",int(memo_value));
+    if(timing){
+        // A/B on identical device operands and launch geometry. The timing
+        // includes split-state reduction, but excludes oracle/copy/creation.
+        // This is kernel-level timing, not end-to-end model throughput.
+        auto measure=[&](bool legacy){
+            auto launch=[&](){check(legacy?mesh::launch_legacy(p,scratch.p,nullptr):
+                mesh::launch(p,scratch.p,nullptr));};
+            launch();check(cudaDeviceSynchronize());compare();
+            for(int i=0;i<5;++i)launch();
+            check(cudaDeviceSynchronize());
+            cudaEvent_t start=nullptr,stop=nullptr;
+            check(cudaEventCreate(&start));check(cudaEventCreate(&stop));
+            check(cudaEventRecord(start));
+            constexpr int repetitions=40;
+            for(int i=0;i<repetitions;++i)launch();
+            check(cudaEventRecord(stop));check(cudaEventSynchronize(stop));
+            float elapsed=0;check(cudaEventElapsedTime(&elapsed,start,stop));
+            check(cudaEventDestroy(start));check(cudaEventDestroy(stop));
+            return elapsed*1000.0f/repetitions;
+        };
+        // Alternate ordering to reduce systematic warm-clock bias.
+        const float old1=measure(true),new1=measure(false);
+        const float new2=measure(false),old2=measure(true);
+        const float old_us=(old1+old2)*0.5f,new_us=(new1+new2)*0.5f;
+        std::printf("rax_kv_tile_ab dk=%d dv=%d tokens=%d segments=%d quant=%d legacy_us=%.3f tile_us=%.3f speedup=%.4f\n",
+            dk,dv,n,segments,int(quant),old_us,new_us,old_us/new_us);
+    }
     if(padded){
         // Capture addresses and launch geometry once. Change which cells are
         // visible without recapturing; both newly visible and retired cells
@@ -174,6 +201,10 @@ int main(){
         run(512,512,513,4,true,false,false,0,true);
         run(64,96,257,1,false,false,false,0,false,true,false);
         run(128,128,257,5,false,false,true,8,false,true,true);
+        run(128,128,128,1,false,false,false,0,false,false,false,true);
+        run(128,128,8192,16,false,false,false,0,false,false,false,true);
+        run(256,256,8192,16,true,false,true,12,false,false,false,true);
+        run(512,512,8192,16,false,false,false,0,false,false,false,true);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

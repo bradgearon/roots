@@ -94,7 +94,7 @@ static __device__ __forceinline__ void coefficients(
     b=new_l==0.0f?0.0f:expf(new_m-m);
 }
 
-template<int MaxD,bool Projected=false>
+template<int MaxD,bool Projected=false,bool TileReduce=true>
 static __global__ void pipeline(Params p,float* partial,ProjectedTail tail) {
     const int h=int(blockIdx.x), segment=int(blockIdx.y);
     const int kh=h/(p.heads/p.key_heads),vh=h/(p.heads/p.value_heads);
@@ -197,21 +197,62 @@ static __global__ void pipeline(Params p,float* partial,ProjectedTail tail) {
             }
         } else if(role==3&&clock>1&&clock-2<tiles) {
             const int slot=(clock-2)%slots;
-            #pragma unroll
-            for(int t=0;t<tile_tokens;++t) {
-                const float s=scores[slot][t];
-                if(s==-CUDART_INF_F)continue;
-                float next=0.0f,a=0.0f,b=0.0f;
-                if(lane==0)coefficients(m,l,s,1.0f,next,a,b);
-                next=__shfl_sync(0xffffffffu,next,0);
-                a=__shfl_sync(0xffffffffu,a,0);
-                b=__shfl_sync(0xffffffffu,b,0);
-                #pragma unroll
-                for(int j=0;j<MaxD/32;++j) {
-                    const int d=j*32+lane;
-                    if(d<p.dv)numerator[j]=fmaf(b,values[slot][t][d],a*numerator[j]);
+            if constexpr(TileReduce) {
+                // Each active score lane computes its exponential once.
+                // Merge the entire tile against the running maximum, rather
+                // than rescaling every numerator component for every token.
+                // All lanes in the integrate warp participate in shuffles.
+                const float score=lane<tile_tokens?scores[slot][lane]:-CUDART_INF_F;
+                if(__any_sync(0xffffffffu,score!=-CUDART_INF_F)){
+                    float tile_max=score;
+                    #pragma unroll
+                    for(int offset=tile_tokens/2;offset>0;offset>>=1)
+                        tile_max=fmaxf(tile_max,__shfl_xor_sync(0xffffffffu,tile_max,offset,tile_tokens));
+                    tile_max=__shfl_sync(0xffffffffu,tile_max,0);
+                    const float next=l==0.0f?tile_max:fmaxf(m,tile_max);
+                    // Masked lanes are identities, including when every
+                    // other active score is nonfinite. Never read their V.
+                    const float w=score==-CUDART_INF_F?0.0f:expf(score-next);
+                    float tile_mass=w;
+                    #pragma unroll
+                    for(int offset=tile_tokens/2;offset>0;offset>>=1)
+                        tile_mass+=__shfl_xor_sync(0xffffffffu,tile_mass,offset,tile_tokens);
+                    tile_mass=__shfl_sync(0xffffffffu,tile_mass,0);
+                    float a=0.0f;
+                    if(lane==0&&l!=0.0f)a=m==next?1.0f:expf(m-next);
+                    a=__shfl_sync(0xffffffffu,a,0);
+                    #pragma unroll
+                    for(int j=0;j<MaxD/32;++j)numerator[j]*=a;
+                    #pragma unroll
+                    for(int t=0;t<tile_tokens;++t){
+                        const float weight=__shfl_sync(0xffffffffu,w,t);
+                        if(weight!=0.0f){
+                            #pragma unroll
+                            for(int j=0;j<MaxD/32;++j){
+                                const int d=j*32+lane;
+                                if(d<p.dv)numerator[j]=fmaf(weight,values[slot][t][d],numerator[j]);
+                            }
+                        }
+                    }
+                    l=fmaf(a,l,tile_mass);m=next;
                 }
-                l=a*l+b;m=next;
+            } else {
+                #pragma unroll
+                for(int t=0;t<tile_tokens;++t) {
+                    const float s=scores[slot][t];
+                    if(s==-CUDART_INF_F)continue;
+                    float next=0.0f,a=0.0f,b=0.0f;
+                    if(lane==0)coefficients(m,l,s,1.0f,next,a,b);
+                    next=__shfl_sync(0xffffffffu,next,0);
+                    a=__shfl_sync(0xffffffffu,a,0);
+                    b=__shfl_sync(0xffffffffu,b,0);
+                    #pragma unroll
+                    for(int j=0;j<MaxD/32;++j) {
+                        const int d=j*32+lane;
+                        if(d<p.dv)numerator[j]=fmaf(b,values[slot][t][d],a*numerator[j]);
+                    }
+                    l=a*l+b;m=next;
+                }
             }
         }
         __syncthreads();
@@ -269,9 +310,9 @@ static __global__ void merge(Params p,const float* partial) {
         out[j*32+lane]=l==0.0f?CUDART_NAN_F:numerator[j]/l;
 }
 
-template<int MaxD,bool Projected=false>
+template<int MaxD,bool Projected=false,bool TileReduce=true>
 inline cudaError_t launch_width(const Params& p,float* partial,cudaStream_t stream,ProjectedTail tail={}) {
-    pipeline<MaxD,Projected><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial,tail);
+    pipeline<MaxD,Projected,TileReduce><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial,tail);
     auto status=cudaGetLastError();
     if(status!=cudaSuccess||p.segments==1)return status;
     merge<MaxD><<<p.heads,32,0,stream>>>(p,partial);
@@ -290,6 +331,14 @@ inline cudaError_t launch(const Params& p,float* partial,cudaStream_t stream) {
     if(width<=128)return launch_width<128>(p,partial,stream);
     if(width<=256)return launch_width<256>(p,partial,stream);
     return launch_width<512>(p,partial,stream);
+}
+// A/B qualification only: retain original token-serial accumulation.
+inline cudaError_t launch_legacy(const Params& p,float* partial,cudaStream_t stream) {
+    if(!valid(p,partial))return cudaErrorInvalidValue;
+    const int width=p.dk>p.dv?p.dk:p.dv;
+    if(width<=128)return launch_width<128,false,false>(p,partial,stream);
+    if(width<=256)return launch_width<256,false,false>(p,partial,stream);
+    return launch_width<512,false,false>(p,partial,stream);
 }
 // Test route only; production graph hook does not infer this descriptor.
 inline cudaError_t launch_projected(const Params& p,const ProjectedTail& tail,float* partial,cudaStream_t stream){

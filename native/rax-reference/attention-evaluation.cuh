@@ -70,8 +70,7 @@ static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
     const auto* k=offset(a.keys,std::size_t(h/(p.query_heads/p.key_heads))*p.key_head_stride);
     const auto* v=offset(a.values,std::size_t(h/(p.query_heads/p.value_heads))*p.value_head_stride);
     const auto* mask=offset(a.mask,std::size_t(h%p.mask_heads)*p.mask_head_stride);
-    __shared__ float scores[page_tokens],maximum,denominator;
-    __shared__ int invalid;
+    __shared__ float scores[page_tokens],warp_stats[threads/32];
     for(int i=warp;i<count;i+=threads/32){
         const float bias=__half2float(mask[first+i]);
         float s=-CUDART_INF_F;
@@ -89,20 +88,29 @@ static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
         if(lane==0)scores[i]=s;
     }
     __syncthreads();
-    if(tid==0){
-        maximum=-CUDART_INF_F;denominator=0;invalid=0;
-        for(int i=0;i<count;++i){
-            const float s=scores[i];
-            if(isnan(s)||s==CUDART_INF_F)invalid=1;
-            maximum=fmaxf(maximum,s);
-        }
-        for(int i=0;i<count;++i){
-            const float w=maximum==-CUDART_INF_F||scores[i]==-CUDART_INF_F?0:expf(scores[i]-maximum);
-            scores[i]=w;denominator+=w;
-        }
-        if(invalid)denominator=CUDART_NAN_F;
-    }
+    // One score per thread (page_tokens == threads). Parallel warp
+    // reductions replace the serial scan and 128 serial exponentials.
+    static_assert(page_tokens==threads,"one score per thread");
+    const float s=tid<count?scores[tid]:-CUDART_INF_F;
+    const int invalid=__syncthreads_or(isnan(s)||s==CUDART_INF_F);
+    float mx=s;
+    for(int d=16;d>0;d>>=1)mx=fmaxf(mx,__shfl_down_sync(0xffffffffu,mx,d));
+    if(lane==0)warp_stats[warp]=mx;
     __syncthreads();
+    float maximum=-CUDART_INF_F;
+    #pragma unroll
+    for(int i=0;i<threads/32;++i)maximum=fmaxf(maximum,warp_stats[i]);
+    // All threads must finish reading warp maxima before reusing scratch.
+    __syncthreads();
+    const float w=maximum==-CUDART_INF_F||s==-CUDART_INF_F?0.0f:expf(s-maximum);
+    if(tid<count)scores[tid]=w;
+    const float sum=warp_sum(w);
+    if(lane==0)warp_stats[warp]=sum;
+    __syncthreads();
+    float denominator=0.0f;
+    #pragma unroll
+    for(int i=0;i<threads/32;++i)denominator+=warp_stats[i];
+    if(invalid)denominator=CUDART_NAN_F;
     auto* state=states+(std::size_t(h)*p.pages()+page)*p.state_stride();
     if(tid==0){state[0]=maximum;state[1]=denominator;}
     for(int d=tid;d<p.value_dims;d+=threads){
