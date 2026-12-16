@@ -791,7 +791,7 @@ public:
         std::cout<<"rax_moe_ready_retirement=yes retired_gpu_copies="<<used_
             <<" ram_ready_bytes="<<ram_stored_bytes_
             <<" memo_groups="<<ready_->group_count()<<" cumulative_retired_experts="<<ready_->retired()
-            <<" gpu_to_ram_copy_bytes=0 packed_format=Q4_K"<<std::endl;
+            <<" gpu_to_ram_copy_bytes=0 packed_format="<<catalog_.packed_format()<<std::endl;
     }
     void report(){
         need(!active_&&!request_active_,"mapped report during request");

@@ -155,6 +155,8 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 const auto name=prefix+suffix;
                 const auto index=gguf_find_tensor(meta.get(),name.c_str());
                 if(!roots::rax2::routed_connector::accepts(meta.get(),index))continue;
+                // The optional RCP1 codec is a Q4_K codec, not a generic quantizer.
+                if(out.compact&&gguf_get_tensor_type(meta.get(),index)!=GGML_TYPE_Q4_K)continue;
                 const auto* ne=gguf_get_tensor_ne(meta.get(),index);
                 rt::RoutedPlan trial;
                 if(!rt::prepare_routed(trial,unsigned(gguf_get_tensor_type(meta.get(),index)),unsigned(ne[1]),unsigned(ne[0]),
@@ -259,6 +261,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
     for(const auto& name:names){
         auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
+        need(!out.compact||spec.type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");
         need(spec.file_bytes==out.file_bytes&&spec.expert_bytes<=out.budget/spec.ready_plan.slots&&spec.expert_bytes%4==0,"page source or routed group budget");
         if(!out.specs.empty()){
             const auto& first=out.specs.front();

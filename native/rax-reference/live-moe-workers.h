@@ -94,7 +94,7 @@ public:
             std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
                 <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"<<std::endl;
         }
-        if(catalog_.compact){prepare_compact();return;}
+        if(catalog_.compact){need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;}
         const auto one=catalog_.specs.front().expert_bytes;
         const auto start=Clock::now();
         std::vector<mem::fabric::native_binding> fill;
