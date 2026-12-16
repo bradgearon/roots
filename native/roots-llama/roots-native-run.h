@@ -348,7 +348,12 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" "<<get(status,"model_route","resident")<<"  |  RAX projections "<<get(status,"rax_admitted","unknown")
             <<"  |  "<<get(status,"rax_admission_reason","unknown")<<'\n';
         std::cout<<" Operation memo  |  "<<get(status,"dense_memo_enabled","not_reported")
-            <<"  |  "<<double(u64(status,"dense_memo_bytes"))/(1ull<<20)<<" MiB RAM\n";
+            <<"  |  "<<double(u64(status,"dense_memo_bytes"))/(1ull<<20)
+            <<(get(status,"dense_memo_layout")=="stock_q6_gpu"?" MiB GPU":" MiB RAM")
+            <<"  |  "<<get(status,"dense_memo_layout","none")<<'\n';
+        if(get(status,"stock_memo_admission_reason","not_requested")!="not_requested")
+            std::cout<<" Stock memo  |  "<<get(status,"stock_memo_admitted","no")
+                <<"  |  "<<get(status,"stock_memo_admission_reason")<<'\n';
     }
     if(get(status,"kv_owner")=="rax_vmm")std::cout<<" KV / RAX VMM  |  "<<double(u64(status,"kv_committed_bytes"))/(1ull<<20)
         <<" MiB physical  |  "<<double(u64(status,"kv_reserved_bytes"))/(1ull<<20)

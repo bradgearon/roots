@@ -194,3 +194,5 @@ set_source_files_properties("${original}" TARGET_DIRECTORY ggml-cuda PROPERTIES 
 target_sources(ggml-cuda PRIVATE "${generated}")
 target_include_directories(ggml-cuda PRIVATE "${ROOTS_LLAMA_SOURCE}/ggml/src/ggml-cuda" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(roots-llama PRIVATE ROOTS_LLAMA_WEIGHT_VMM=1)
+
+include("${CMAKE_CURRENT_LIST_DIR}/stock-memo.cmake")
