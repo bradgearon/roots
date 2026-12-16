@@ -191,6 +191,22 @@ static void sequence_cpu_fixture(const std::filesystem::path& path){
     m.advance_many(inputs);
     check((cpu.rax_calls()-start)*2==serial,"shared projection submissions");
     independent_sequence_fixture(session);
+    {
+        mem::fabric streaming_f;rt::dma::map_ram(streaming_f,"ram",32ull*1024*1024);
+        rt::MixedRaxCpuProvider streaming_cpu(4);
+        rt::plamo::Session streaming(path,streaming_f,"ram",streaming_cpu,64,16,{},false,2);
+        std::array<std::string,2> prompts{"hello","hello hello hello hello hello hello hello hello hello hello hello hello"};
+        const std::array<unsigned,2> limits{1,2};
+        const auto long_size=streaming.tokenizer().encode(prompts[1],true,true).size();
+        check(long_size>16,"progressive fixture long prompt");
+        auto serial=streaming.complete(prompts[1],limits[1]);
+        bool short_finished_before_long_prefill=false;
+        auto batch=streaming.complete_many(prompts,limits,{},[&](size_t lane,const rt::plamo::Completion&){
+            if(lane==0)short_finished_before_long_prefill=streaming.model().position(1)<long_size;
+        });
+        check(short_finished_before_long_prefill&&batch[1].tokens==serial.tokens,"progressive prefill/decode scheduling");
+        std::cout<<"roots_plamo_progressive_prefill=yes short_lane_before_long_prefill=yes"<<std::endl;
+    }
     std::cout<<"roots_plamo_shared_projection=yes serial_calls="<<serial<<" batch_calls="<<serial/2<<std::endl;
 }
 static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
