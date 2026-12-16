@@ -95,13 +95,16 @@ int main(int argc,char** argv)try{
     }
     Reference ref;if(!record)ref=Reference::load(reference_path,steps);
     const auto start=Clock::now();
+    std::cerr<<"rax_vk_stage stage=backend_init mode="<<mode<<" device="<<index<<" steps="<<steps<<" context="<<context<<std::endl;
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;
     need(index<unsigned(ggml_backend_vk_get_device_count()),"Vulkan device unavailable");
     const auto name="Vulkan"+std::to_string(index);
     ggml_backend_dev_t devices[]{ggml_backend_dev_by_name(name.c_str()),nullptr};need(bool(devices[0]),"Vulkan device registration");
+    std::cerr<<"rax_vk_stage stage=model_load device="<<name<<std::endl;
     auto mp=llama_model_default_params();mp.devices=devices;mp.n_gpu_layers=999;mp.main_gpu=0;mp.split_mode=LLAMA_SPLIT_MODE_NONE;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(argv[1],mp),llama_model_free);
     need(bool(model),"model load");const double load_ms=ms(start);
+    std::cerr<<"rax_vk_stage stage=model_loaded ms="<<load_ms<<std::endl;
     const auto* vocab=llama_model_get_vocab(model.get());const U32 nv=U32(llama_vocab_n_tokens(vocab));
     need(nv&&std::uint64_t(nv)*steps<=128ull*1024*1024,"logit fixture budget");
     std::string prompt;
@@ -132,6 +135,7 @@ int main(int argc,char** argv)try{
     auto cp=llama_context_default_params();cp.n_ctx=context;cp.n_batch=128;cp.n_ubatch=128;
     cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;cp.type_k=GGML_TYPE_F16;cp.type_v=GGML_TYPE_F16;
     // No eval callback. Reserve and submit the real dependent graph.
+    std::cerr<<"rax_vk_stage stage=context_init prompt_tokens="<<tokens.size()<<std::endl;
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
     need(bool(ctx),"context");const double ready_ms=ms(start);
     auto feed=[&](llama_token* t,unsigned count){
@@ -139,12 +143,14 @@ int main(int argc,char** argv)try{
         const auto rc=llama_decode(ctx.get(),llama_batch_get_one(t,int(count)));
         llama_synchronize(ctx.get());need(rc==0,"decode");return ms(begin);
     };
+    std::cerr<<"rax_vk_stage stage=prefill ready_ms="<<ready_ms<<std::endl;
     double prefill_ms=0;
     for(unsigned at=0;at<tokens.size();){
         const auto count=std::min(128u,unsigned(tokens.size()-at));
         prefill_ms+=feed(tokens.data()+at,count);at+=count;
     }
     const double first_logits_ms=ms(start);
+    std::cerr<<"rax_vk_stage stage=decode first_logits_ms="<<first_logits_ms<<std::endl;
     Error error;double decode_ms=0;std::vector<double> latencies;
     for(unsigned i=0;i<steps;++i){
         const float* logits=llama_get_logits_ith(ctx.get(),-1);need(logits!=nullptr,"logits unavailable");
@@ -160,7 +166,10 @@ int main(int argc,char** argv)try{
         const double dt=feed(&chosen,1);decode_ms+=dt;latencies.push_back(dt);
     }
     std::sort(latencies.begin(),latencies.end());
-    if(record)ref.save(reference_path);
+    if(record){
+        std::cerr<<"rax_vk_stage stage=save_reference logits="<<ref.logits.size()<<std::endl;
+        ref.save(reference_path);
+    }
     const double rel=std::sqrt(error.sq/std::max(error.norm,1e-30));
     const bool numerical=record||(!error.greedy_mismatch&&!error.nonfinite&&
         std::isfinite(error.max_step_l2)&&error.max_step_l2<=1e-3);
@@ -175,5 +184,8 @@ int main(int argc,char** argv)try{
         <<" logit_rel_l2="<<rel<<" max_step_l2="<<error.max_step_l2<<" max_abs="<<error.max_abs
         <<" nonfinite_mismatch="<<error.nonfinite<<" diagnostic_gate="<<(numerical?"pass":"fail")
         <<" teacher_forced="<<(record?"no":"yes")<<" production_admitted=no"<<std::endl;
-    ctx.reset();model.reset();return numerical?0:2;
+    std::cerr<<"rax_vk_stage stage=retire"<<std::endl;
+    ctx.reset();model.reset();
+    std::cerr<<"rax_vk_stage stage=complete"<<std::endl;
+    return numerical?0:2;
 }catch(const std::exception& e){std::cerr<<"roots-rax-vulkan-live: "<<e.what()<<std::endl;return 1;}
