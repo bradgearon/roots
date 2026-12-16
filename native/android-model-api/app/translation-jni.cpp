@@ -254,6 +254,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
             const auto& exec=resident->execution();
             const auto hits=exec.operation_memo().hits(),lookups=exec.operation_memo().lookups(),cpu=exec.cpu_rows(),gpu=exec.gpu_calls();
             const auto disk_hits=exec.operation_memo().disk_hits(),token_rows=exec.cpu_token_rows(),evictions=exec.operation_memo().evictions();
+            const auto writer_stalls=exec.operation_memo().disk_writer_stalls(),pending_hits=exec.operation_memo().disk_pending_hits(),i8mm=exec.i8mm_calls();
             const auto cpu_ms=exec.cpu_ms(),gpu_ms=exec.gpu_ms(),attention=resident->session().model().attention_ms();
             auto start=Clock::now();
             std::vector<size_t> sent(count),prefix_count(count);std::vector<Clock::time_point> last(count,start);
@@ -286,10 +287,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
             for(const auto& x:results){generated+=x.tokens.size();reused+=x.prefill_tokens_reused;prompt_count+=x.prompt_tokens.size();}
             const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
             used=true;
-            __android_log_print(ANDROID_LOG_INFO,tag,"screen_batch sequences=%zu backend=%s prompt_tokens=%zu reused=%zu computed_prefill_tokens=%zu generated_tokens=%zu elapsed_ms=%.3f aggregate_tokens_per_second=%.3f operation_hits=%llu/%llu operation_disk_hits=%llu operation_ram_evictions=%llu operation_disk_entries=%zu cpu_token_rows=%llu cpu_rows=%llu gpu_dispatches=%llu projection_cpu_ms=%.3f projection_gpu_ms=%.3f attention_ms=%.3f persistence_enqueue_ms=%.3f",
+            __android_log_print(ANDROID_LOG_INFO,tag,"screen_batch sequences=%zu backend=%s prompt_tokens=%zu reused=%zu computed_prefill_tokens=%zu generated_tokens=%zu elapsed_ms=%.3f aggregate_tokens_per_second=%.3f operation_hits=%llu/%llu operation_disk_hits=%llu operation_ram_evictions=%llu operation_disk_entries=%zu operation_writer_pending_bytes=%zu operation_writer_stalls=%llu operation_pending_hits=%llu i8mm_calls=%llu cpu_token_rows=%llu cpu_rows=%llu gpu_dispatches=%llu projection_cpu_ms=%.3f projection_gpu_ms=%.3f attention_ms=%.3f persistence_enqueue_ms=%.3f",
                 count,resident->route().c_str(),prompt_count,reused,prompt_count-reused,generated,elapsed,elapsed>0?1000*generated/elapsed:0,
                 (unsigned long long)(exec.operation_memo().hits()-hits),(unsigned long long)(exec.operation_memo().lookups()-lookups),
                 (unsigned long long)(exec.operation_memo().disk_hits()-disk_hits),(unsigned long long)(exec.operation_memo().evictions()-evictions),exec.operation_memo().disk_entries(),
+                exec.operation_memo().disk_pending_bytes(),(unsigned long long)(exec.operation_memo().disk_writer_stalls()-writer_stalls),(unsigned long long)(exec.operation_memo().disk_pending_hits()-pending_hits),(unsigned long long)(exec.i8mm_calls()-i8mm),
                 (unsigned long long)(exec.cpu_token_rows()-token_rows),(unsigned long long)(exec.cpu_rows()-cpu),(unsigned long long)(exec.gpu_calls()-gpu),exec.cpu_ms()-cpu_ms,
                 exec.gpu_ms()-gpu_ms,resident->session().model().attention_ms()-attention,results.front().persist_ms);
         }
