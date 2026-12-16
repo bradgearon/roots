@@ -413,7 +413,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N --sentences 1..10]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N --sentences 1..20 --sentence-offset 0..19]");
     std::string mode=argv[1];
     if(mode=="persist-fixture"&&argc>=4&&argc<=5){
         auto path=std::filesystem::absolute(argv[2]);
@@ -462,7 +462,7 @@ int main(int argc,char** argv)try{
         }return 0;
     }
     if(mode=="model"&&argc>=3){
-        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1,screen=0,sentences=0;uint64_t budget=0;bool app_profile=false;
+        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1,screen=0,sentences=0,sentence_offset=0;uint64_t budget=0;bool app_profile=false;
         int index=3;
         if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
         for(;index<argc;index+=2){
@@ -476,9 +476,12 @@ int main(int argc,char** argv)try{
             else if(option=="--repeat"){check(n>=1&&n<=20,"repeat bound");repeat=unsigned(n);}
             else if(option=="--app-profile"){check(n<=1,"app profile bound");app_profile=n==1;}
             else if(option=="--screen"){check(n>=2&&n<=4,"screen batch bound");screen=unsigned(n);}
-            else if(option=="--sentences"){check(n>=1&&n<=10,"sentence suite bound");sentences=unsigned(n);}
+            else if(option=="--sentences"){check(n>=1&&n<=20,"sentence suite bound");sentences=unsigned(n);}
+            else if(option=="--sentence-offset"){check(n<=19,"sentence suite offset bound");sentence_offset=unsigned(n);}
             else throw std::invalid_argument("unknown RAX option");
         }
+        check(!sentence_offset||sentences,"sentence offset requires sentence suite");
+        check(sentence_offset+sentences<=20,"sentence suite range exceeds corpus");
         rt::plamo::ResidentOptions options;
         if(app_profile){options.max_batch=512;options.memo_decode_only=true;options.sequence_lanes=4;options.prompt_memo_mib=64;}
         if(screen)options.sequence_lanes=screen;
@@ -490,7 +493,7 @@ int main(int argc,char** argv)try{
             // Fixed distinct inputs make retention across rounds and
             // process restarts measurable; do not assume pass 1 is cold.
             struct Sample{const char* source;const char* reference;};
-            const std::array<Sample,10> samples{{
+            const std::array<Sample,20> samples{{
                 {"窓を閉めてください。","Please close the window."},
                 {"駅前のパン屋は朝七時に開きます。","The bakery in front of the station opens at seven in the morning."},
                 {"昨日借りた本を図書館に返しました。","I returned the book I borrowed yesterday to the library."},
@@ -500,7 +503,17 @@ int main(int argc,char** argv)try{
                 {"新しい写真を送ってくれてありがとう。海がとてもきれいですね。","Thank you for sending the new photos. The sea is very beautiful."},
                 {"財布を家に忘れたことに気づいたので、駅から引き返しました。","I realized I had left my wallet at home, so I turned back from the station."},
                 {"雨が強くなる前に買い物を済ませて、夕食の準備を始めましょう。","Let's finish shopping before the rain gets heavier and start preparing dinner."},
-                {"明日の会議に参加できない場合は、今日中に資料を確認して意見をメールで送ってください。","If you cannot attend tomorrow's meeting, please review the materials today and email your comments."}
+                {"明日の会議に参加できない場合は、今日中に資料を確認して意見をメールで送ってください。","If you cannot attend tomorrow's meeting, please review the materials today and email your comments."},
+                {"鍵が見つかりません。","I can't find my keys."},
+                {"この靴は少し大きすぎます。","These shoes are a little too big."},
+                {"日曜日に友達と美術館へ行きます。","I'm going to the art museum with a friend on Sunday."},
+                {"冷蔵庫の中に牛乳が残っていますか？","Is there any milk left in the refrigerator?"},
+                {"帰り道に新しい喫茶店を見つけました。","I found a new café on my way home."},
+                {"山の頂上から見る夕焼けは、想像していたよりも美しかったです。","The sunset from the mountaintop was more beautiful than I had imagined."},
+                {"携帯電話の充電が切れそうなので、近くでコンセントを探しています。","My phone is about to run out of battery, so I'm looking for a nearby power outlet."},
+                {"弟が作ったスープは少し辛かったけれど、みんなでおいしくいただきました。","The soup my younger brother made was a little spicy, but we all enjoyed it."},
+                {"荷物が予定より早く届いたので、午後は安心して散歩に出かけられそうです。","The package arrived earlier than expected, so I should be able to go for a walk this afternoon without worrying."},
+                {"予約した部屋の暖房が壊れていたため、受付の方に別の部屋へ変更できるか尋ねました。","Because the heating in the room I booked was broken, I asked the receptionist whether I could change to another room."}
             }};
             using clock=std::chrono::steady_clock;
             const unsigned width=screen?std::min(screen,std::min(s.model().sequence_capacity(),s.model().batch_capacity())):1u;
@@ -508,7 +521,7 @@ int main(int argc,char** argv)try{
             std::vector<std::string> prompts;
             std::vector<unsigned> limits;
             for(unsigned i=0;i<sentences;++i){
-                prompts.push_back(rt::plamo::translation_prompt(samples[i].source,"en","ja"));
+                prompts.push_back(rt::plamo::translation_prompt(samples[sentence_offset+i].source,"en","ja"));
                 const auto count=s.tokenizer().encode(prompts.back(),true,true).size();
                 check(count<s.model().config().context,"sentence suite prompt context");
                 limits.push_back(unsigned(std::min<size_t>(512,s.model().config().context-count)));
@@ -516,7 +529,7 @@ int main(int argc,char** argv)try{
             std::vector<std::vector<uint32_t>> initial_tokens(sentences);
             std::vector<std::string> initial_text(sentences);
             std::cout<<"roots_rax_sentence_suite=yes sentences="<<sentences
-                     <<" passes="<<repeat<<" mode="<<(width==1?"serial":"batch")<<" width="<<width
+                     <<" sentence_offset="<<sentence_offset<<" passes="<<repeat<<" mode="<<(width==1?"serial":"batch")<<" width="<<width
                      <<" route="<<resident.route()<<" context="<<s.model().config().context
                      <<" app_profile="<<(app_profile?"yes":"no")<<std::endl;
             for(unsigned pass=1;pass<=repeat;++pass){
@@ -535,8 +548,8 @@ int main(int argc,char** argv)try{
                     const auto start=clock::now();
                     std::vector<double> completion_ms(count);
                     for(unsigned i=0;i<count;++i)
-                        std::cout<<"suite_input pass="<<pass<<" sentence="<<base+i+1
-                                 <<" source="<<std::quoted(samples[base+i].source)<<std::endl;
+                        std::cout<<"suite_input pass="<<pass<<" sentence="<<sentence_offset+base+i+1
+                                 <<" source="<<std::quoted(samples[sentence_offset+base+i].source)<<std::endl;
                     auto output=resident.complete_many(std::span<const std::string>(prompts).subspan(base,count),
                         std::span<const unsigned>(limits).subspan(base,count),{},
                         [&](size_t lane,const rt::plamo::Completion&){
@@ -554,7 +567,7 @@ int main(int argc,char** argv)try{
                         generated+=result.tokens.size();prompt_count+=result.prompt_tokens.size();reused+=result.prefill_tokens_reused;
                         group_generated+=result.tokens.size();group_prompt+=result.prompt_tokens.size();group_reused+=result.prefill_tokens_reused;
                         total_first+=result.first_token_ms;latencies.push_back(completion_ms[j]);
-                        std::cout<<"suite_sentence pass="<<pass<<" sentence="<<i+1
+                        std::cout<<"suite_sentence pass="<<pass<<" sentence="<<sentence_offset+i+1
                                  <<" prompt_tokens="<<result.prompt_tokens.size()
                                  <<" reused="<<result.prefill_tokens_reused
                                  <<" computed_prefill_tokens="<<result.prompt_tokens.size()-result.prefill_tokens_reused
@@ -565,11 +578,11 @@ int main(int argc,char** argv)try{
                                  <<" stopped="<<(result.stopped?"yes":"no")
                                  <<" replay_match="<<(pass==1?"baseline":same?"yes":"no")
                                  <<" translation="<<std::quoted(result.text)
-                                 <<" reference="<<std::quoted(samples[i].reference)<<std::endl;
+                                 <<" reference="<<std::quoted(samples[sentence_offset+i].reference)<<std::endl;
                     }
                     // Projection counters are shared by all lanes and must
                     // not be repeated/attributed to individual sequences.
-                    std::cout<<"suite_group pass="<<pass<<" first_sentence="<<base+1<<" sequences="<<count
+                    std::cout<<"suite_group pass="<<pass<<" first_sentence="<<sentence_offset+base+1<<" sequences="<<count
                              <<" elapsed_ms="<<elapsed<<" generated_tokens="<<group_generated
                              <<" computed_prefill_tokens="<<group_prompt-group_reused
                              <<" cpu_rows="<<execution.cpu_rows()-before_cpu
@@ -584,7 +597,7 @@ int main(int argc,char** argv)try{
                 std::sort(latencies.begin(),latencies.end());
                 const double median=(latencies[(latencies.size()-1)/2]+latencies[latencies.size()/2])/2;
                 std::cout<<"roots_rax_suite_summary=yes pass="<<pass<<" sentences="<<sentences
-                         <<" elapsed_ms="<<elapsed<<" sentences_per_second="<<(elapsed>0?1000*sentences/elapsed:0)
+                         <<" sentence_offset="<<sentence_offset<<" elapsed_ms="<<elapsed<<" sentences_per_second="<<(elapsed>0?1000*sentences/elapsed:0)
                          <<" aggregate_tps="<<(elapsed>0?1000*generated/elapsed:0)
                          <<" mean_first_token_ms="<<total_first/sentences<<" median_completion_ms="<<median
                          <<" generated_tokens="<<generated<<" prompt_tokens="<<prompt_count
