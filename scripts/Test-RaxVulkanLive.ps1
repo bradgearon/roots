@@ -63,7 +63,7 @@ function Invoke-Run([string]$name,[string]$mode){
     # operands so Start-Process preserves spaces when joining arguments.
     $arguments=@(('"{0}"' -f $Model),[string]$Device,[string]$Steps,[string]$Context,$mode,('"{0}"' -f $ref))
     try{
-        $process=Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -ErrorAction Stop
+        $process=Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -NoNewWindow -Wait -PassThru -ErrorAction Stop
         $rc=[int]$process.ExitCode
         $process.Dispose()
     }catch{
