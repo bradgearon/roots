@@ -1950,6 +1950,9 @@ def run_resident(a):
         decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
         startup=time.monotonic()-start
         log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
+        if not a.benchmark or not tokens:
+            require(decoder.status_data.get("token_streaming")=="yes" and decoder.status_data.get("automatic_prediction_budget")=="yes",
+                "resident RAX host is outdated; rebuild roots-rax-host for token streaming and automatic generation")
         # Never make a chat UI silently become a raw completion UI.
         if a.interactive and a.prompt_mode=="chat":
             require(decoder.status_data.get("chat_template_supported")=="yes",
