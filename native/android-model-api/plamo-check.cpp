@@ -3,6 +3,7 @@
 #include <iomanip>
 #include <cstdio>
 #include <random>
+#include <fstream>
 namespace rt=roots::runtime;namespace mem=roots::memory;
 static void check(bool b,const char* m){if(!b)throw std::runtime_error(m);}
 // Small complete architecture fixture: real GGUF metadata and tensor
@@ -263,9 +264,10 @@ static void operation_disk_fixture(const std::filesystem::path& source){
         om::HostMemo memo;memo.limit(4096);
         check(memo.open_disk(path,cap,false,route),"open operation disk");
         for(unsigned i=0;i<96;++i){set(i);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"save operation disk fixture");}
-        check(memo.evictions()>0&&memo.disk_entries()==96&&memo.bytes()<=4096,"operation RAM eviction");
-        set(0);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y&&memo.disk_hits()==1,"read through after eviction");
-        check(memo.commit_disk(route),"operation disk publication");
+        check(memo.evictions()>0&&memo.bytes()<=4096,"operation RAM eviction");
+        set(0);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y&&memo.disk_hits()==1,"read through queued or written record after eviction");
+        check(memo.drain_disk()&&memo.disk_entries()==96&&memo.disk_pending_bytes()==0,"asynchronous operation directory drained");
+        check(memo.commit_disk(route)&&memo.drain_disk(),"operation disk publication");
         // An uncommitted record must not be restored as durable.
         set(120);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"uncommitted operation");
     }
@@ -285,7 +287,7 @@ static void operation_disk_fixture(const std::filesystem::path& source){
 }
 #endif
 static void cpu_token_memo_fixture(const std::filesystem::path& path){
-    rt::plamo::ResidentOptions options;options.sequence_lanes=2;options.operation_disk_mib=0;
+    rt::plamo::ResidentOptions options;options.sequence_lanes=2;options.operation_disk_mib=0;options.memo_decode_only=true;
     rt::plamo::Resident resident(path,"cpu",32ull*1024*1024,2,64,std::cout,options);
     auto& model=resident.session().model();using Input=rt::plamo::Model::SequenceInput;
     const uint32_t a=8,b=11,c=13;
@@ -305,7 +307,16 @@ static void cpu_token_memo_fixture(const std::filesystem::path& path){
     const auto rows=exec.cpu_rows()-physical_rows;
     check(mixed[0]==seed[0]&&rows>0&&computed==rows,"CPU token memo computes only missing lane");
     model.reset(0);check(model.step(c)==mixed[1],"compacted miss logit bit parity");
-    std::cout<<"roots_rax_cpu_token_memo=yes reordered_batch_bypass=yes partial_miss_compaction=yes bit_parity=yes"<<std::endl;
+    // Mixed tile has three tokens but just two admitted decode lanes.
+    // Cache only the leading eligible decode row, including its logits.
+    model.reset(0);model.reset(1);
+    const uint32_t d=14;const std::array<uint32_t,2> prefill{15,16};
+    const std::array<Input,2> interleaved{{{0,{&d,1},true},{1,prefill,true}}};
+    const auto interleaved_result=model.advance_many(interleaved,{},1);
+    model.reset(0);const auto mixed_rows=exec.cpu_token_rows(),mixed_hits=exec.operation_memo().hits();
+    check(model.step(d)==interleaved_result[0]&&exec.cpu_token_rows()==mixed_rows&&
+          exec.operation_memo().hits()>mixed_hits,"mixed prefill decode row captured and reused on first replay");
+    std::cout<<"roots_rax_cpu_token_memo=yes reordered_batch_bypass=yes partial_miss_compaction=yes mixed_prefill_decode_capture=yes bit_parity=yes"<<std::endl;
 }
 static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
     namespace ep=roots::rax2::elastic;
@@ -413,7 +424,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N --sentences 1..20 --sentence-offset 0..19]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N --sentences N --sentence-offset N --sentence-file UTF8_TSV]");
     std::string mode=argv[1];
     if(mode=="persist-fixture"&&argc>=4&&argc<=5){
         auto path=std::filesystem::absolute(argv[2]);
@@ -463,11 +474,14 @@ int main(int argc,char** argv)try{
     }
     if(mode=="model"&&argc>=3){
         std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1,screen=0,sentences=0,sentence_offset=0;uint64_t budget=0;bool app_profile=false;
+        std::filesystem::path sentence_file;
         int index=3;
         if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
         for(;index<argc;index+=2){
             check(index+1<argc,"missing RAX option value");
-            std::string option=argv[index];size_t end=0;
+            std::string option=argv[index];
+            if(option=="--sentence-file"){sentence_file=argv[index+1];check(!sentence_file.empty(),"sentence file path");continue;}
+            size_t end=0;
             auto n=std::stoull(argv[index+1],&end);
             check(end==std::string_view(argv[index+1]).size(),"invalid RAX option");
             if(option=="--ctx"){check(n>=8&&n<=8192,"context bound");context=unsigned(n);}
@@ -476,12 +490,12 @@ int main(int argc,char** argv)try{
             else if(option=="--repeat"){check(n>=1&&n<=20,"repeat bound");repeat=unsigned(n);}
             else if(option=="--app-profile"){check(n<=1,"app profile bound");app_profile=n==1;}
             else if(option=="--screen"){check(n>=2&&n<=4,"screen batch bound");screen=unsigned(n);}
-            else if(option=="--sentences"){check(n>=1&&n<=20,"sentence suite bound");sentences=unsigned(n);}
-            else if(option=="--sentence-offset"){check(n<=19,"sentence suite offset bound");sentence_offset=unsigned(n);}
+            else if(option=="--sentences"){check(n>=1&&n<=256,"sentence suite bound");sentences=unsigned(n);}
+            else if(option=="--sentence-offset"){check(n<=255,"sentence suite offset bound");sentence_offset=unsigned(n);}
             else throw std::invalid_argument("unknown RAX option");
         }
-        check(!sentence_offset||sentences,"sentence offset requires sentence suite");
-        check(sentence_offset+sentences<=20,"sentence suite range exceeds corpus");
+        check((!sentence_offset&&sentence_file.empty())||sentences,"sentence offset/file requires --sentences");
+        check(sentence_offset+sentences<=(sentence_file.empty()?30u:256u),"sentence suite range exceeds corpus");
         rt::plamo::ResidentOptions options;
         if(app_profile){options.max_batch=512;options.memo_decode_only=true;options.sequence_lanes=4;options.prompt_memo_mib=64;}
         if(screen)options.sequence_lanes=screen;
@@ -492,8 +506,8 @@ int main(int argc,char** argv)try{
             // A whole-corpus pass, rather than repeating one cached input.
             // Fixed distinct inputs make retention across rounds and
             // process restarts measurable; do not assume pass 1 is cold.
-            struct Sample{const char* source;const char* reference;};
-            const std::array<Sample,20> samples{{
+            struct Sample{std::string source,reference;};
+            std::vector<Sample> samples{
                 {"窓を閉めてください。","Please close the window."},
                 {"駅前のパン屋は朝七時に開きます。","The bakery in front of the station opens at seven in the morning."},
                 {"昨日借りた本を図書館に返しました。","I returned the book I borrowed yesterday to the library."},
@@ -513,8 +527,43 @@ int main(int argc,char** argv)try{
                 {"携帯電話の充電が切れそうなので、近くでコンセントを探しています。","My phone is about to run out of battery, so I'm looking for a nearby power outlet."},
                 {"弟が作ったスープは少し辛かったけれど、みんなでおいしくいただきました。","The soup my younger brother made was a little spicy, but we all enjoyed it."},
                 {"荷物が予定より早く届いたので、午後は安心して散歩に出かけられそうです。","The package arrived earlier than expected, so I should be able to go for a walk this afternoon without worrying."},
-                {"予約した部屋の暖房が壊れていたため、受付の方に別の部屋へ変更できるか尋ねました。","Because the heating in the room I booked was broken, I asked the receptionist whether I could change to another room."}
-            }};
+                {"予約した部屋の暖房が壊れていたため、受付の方に別の部屋へ変更できるか尋ねました。","Because the heating in the room I booked was broken, I asked the receptionist whether I could change to another room."},
+                {"今日は早く起きました。","I woke up early today."},
+                {"傘を持っていくのを忘れました。","I forgot to bring an umbrella."},
+                {"この曲を聴くと元気になります。","Listening to this song cheers me up."},
+                {"週末は家でゆっくり過ごす予定です。","I plan to spend a relaxing weekend at home."},
+                {"久しぶりに友達から連絡が来ました。","I heard from a friend for the first time in a while."},
+                {"桜が咲き始めたので、カメラを持って公園へ行きました。","The cherry blossoms had started to bloom, so I took my camera to the park."},
+                {"電車が遅れているため、約束の時間に間に合わないかもしれません。","The train is delayed, so I might not make it to our appointment on time."},
+                {"最近は寝る前にスマートフォンを見ないように気をつけています。","Lately, I've been trying not to look at my smartphone before bed."},
+                {"説明書を読んでも使い方がよく分からなかったので、店員さんに聞いてみました。","Even after reading the instructions, I wasn't sure how to use it, so I asked a store clerk."},
+                {"せっかく遠くまで来たのだから、帰る前に地元で人気のある料理を食べてみたいです。","Since we've come all this way, I'd like to try some popular local food before going home."}
+            };
+            // Keep future corpus updates outside the executable so they
+            // don't invalidate the existing numerical cache identity.
+            // UTF-8, one source per line, optionally followed by a tab
+            // and a human reference translation. No reference is inferred.
+            if(!sentence_file.empty()){
+                check(std::filesystem::is_regular_file(sentence_file)&&
+                      std::filesystem::file_size(sentence_file)<=1024*1024,"sentence file size");
+                std::ifstream in(sentence_file,std::ios::binary);
+                check(bool(in),"open sentence file");
+                samples.clear();std::string line;bool first=true;
+                while(std::getline(in,line)){
+                    if(first&&line.starts_with("\xEF\xBB\xBF"))line.erase(0,3);
+                    first=false;
+                    if(!line.empty()&&line.back()=='\r')line.pop_back();
+                    if(line.empty())continue;
+                    const auto tab=line.find('\t');
+                    auto source=line.substr(0,tab);
+                    auto reference=tab==std::string::npos?std::string{}:line.substr(tab+1);
+                    check(!source.empty()&&source.size()<=16384&&reference.size()<=16384&&samples.size()<256,"sentence file row bound");
+                    check(std::none_of(samples.begin(),samples.end(),[&](const Sample& item){return item.source==source;}),"duplicate sentence file input");
+                    samples.push_back({std::move(source),std::move(reference)});
+                }
+                check(in.eof()&&!in.bad(),"read sentence file");
+            }
+            check(sentence_offset+sentences<=samples.size(),"sentence file range");
             using clock=std::chrono::steady_clock;
             const unsigned width=screen?std::min(screen,std::min(s.model().sequence_capacity(),s.model().batch_capacity())):1u;
             check(width>0,"sentence suite workspace");
@@ -529,7 +578,7 @@ int main(int argc,char** argv)try{
             std::vector<std::vector<uint32_t>> initial_tokens(sentences);
             std::vector<std::string> initial_text(sentences);
             std::cout<<"roots_rax_sentence_suite=yes sentences="<<sentences
-                     <<" sentence_offset="<<sentence_offset<<" passes="<<repeat<<" mode="<<(width==1?"serial":"batch")<<" width="<<width
+                     <<" sentence_offset="<<sentence_offset<<" corpus="<<(sentence_file.empty()?"builtin":"file")<<" passes="<<repeat<<" mode="<<(width==1?"serial":"batch")<<" width="<<width
                      <<" route="<<resident.route()<<" context="<<s.model().config().context
                      <<" app_profile="<<(app_profile?"yes":"no")<<std::endl;
             for(unsigned pass=1;pass<=repeat;++pass){
@@ -537,6 +586,7 @@ int main(int argc,char** argv)try{
                 const auto pass_cpu=execution.cpu_rows(),pass_gpu=execution.gpu_calls();
                 const auto pass_hits=execution.operation_memo().hits(),pass_lookups=execution.operation_memo().lookups();
                 const auto pass_disk=execution.operation_memo().disk_hits(),pass_evictions=execution.operation_memo().evictions(),pass_token_rows=execution.cpu_token_rows();
+                const auto pass_pending_hits=execution.operation_memo().disk_pending_hits(),pass_writer_stalls=execution.operation_memo().disk_writer_stalls(),pass_i8mm=execution.i8mm_calls();
                 size_t generated=0,prompt_count=0,reused=0,exact=0,match=0,stopped=0;
                 double total_first=0;
                 std::vector<double> latencies;
@@ -609,6 +659,10 @@ int main(int argc,char** argv)try{
                          <<" operation_ram_evictions="<<execution.operation_memo().evictions()-pass_evictions
                          <<" operation_disk_entries="<<execution.operation_memo().disk_entries()
                          <<" operation_disk_capacity="<<execution.operation_memo().disk_capacity()
+                         <<" operation_writer_pending_bytes="<<execution.operation_memo().disk_pending_bytes()
+                         <<" operation_writer_stalls="<<execution.operation_memo().disk_writer_stalls()-pass_writer_stalls
+                         <<" operation_pending_hits="<<execution.operation_memo().disk_pending_hits()-pass_pending_hits
+                         <<" i8mm_calls="<<execution.i8mm_calls()-pass_i8mm
                          <<" cpu_token_rows="<<execution.cpu_token_rows()-pass_token_rows
                          <<" cpu_rows="<<execution.cpu_rows()-pass_cpu<<" gpu_dispatches="<<execution.gpu_calls()-pass_gpu
                          <<" stopped="<<stopped<<"/"<<sentences<<" replay_match="<<match<<"/"<<sentences

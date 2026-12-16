@@ -62,7 +62,7 @@ static void reference_check(){
     namespace cpu=roots::rax2::cpu;
     namespace rx=roots::rax2::runtime;
     namespace t=roots::memory::compute::tensor;
-    unsigned residual_tests=0;
+    unsigned residual_tests=0,i8mm_tests=0;
     cpu::DigitWorkspace digits;
     for(unsigned type:{2u,3u,8u,12u,13u,14u}){
         const unsigned rows=193,cols=512,block=type>=12?256:32,
@@ -84,6 +84,14 @@ static void reference_check(){
             {reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
             {reinterpret_cast<unsigned char*>(fast.data()),fast.size()*4},tokens,digits,workers);
         if(accelerated)++residual_tests;
+        if(cpu::has_residual_i8mm()){
+            std::vector<float> mm(fast.size());
+            require(accelerated&&cpu::submit_residual(p,raw,
+                {reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
+                {reinterpret_cast<unsigned char*>(mm.data()),mm.size()*4},tokens,digits,workers,true),"I8MM projection dispatch");
+            require(std::memcmp(mm.data(),fast.data(),mm.size()*4)==0,"I8MM vs SDOT bit parity including odd output row");
+            ++i8mm_tests;
+        }
         // Independent token memoization and miss compaction are allowed
         // only because the same numerical route is bit-stable across tile
         // widths, including the four-token tile and its remainder.
@@ -121,6 +129,8 @@ static void reference_check(){
         }
     }
     require(!cpu::has_residual_dot()||residual_tests==6,"residual dot format coverage");
+    require(!cpu::has_residual_i8mm()||i8mm_tests==6,"I8MM format coverage");
+    std::cout<<"rax_residual_i8mm_supported="<<(cpu::has_residual_i8mm()?"yes":"no")<<" verified_formats="<<i8mm_tests<<"\n";
     std::cout<<"rax_residual_sdot_supported="<<(cpu::has_residual_dot()?"yes":"no")<<" verified_formats="<<residual_tests<<"\n";
     std::cout<<"rax_token_tile_bit_parity=yes independent_cpu_rows=yes\n";
     std::cout<<"rax_fp32_packed_parity=yes types=q4_0,q4_1,q4_k,q5_k,q6_k,q8_0 tokens=5\n";

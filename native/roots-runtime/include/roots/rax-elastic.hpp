@@ -199,6 +199,7 @@ class Provider final:public mixed::TensorProvider {
     std::map<uint64_t,uint64_t> sealed_versions_;
     size_t memo_limit_=0;
     unsigned memo_token_limit_=0; // zero permits any record fitting the cache
+    unsigned memo_hint_total_=0,memo_hint_decode_=0;
     std::vector<unsigned char> cpu_output_;
 #ifdef ROOTS_MOBILE_VULKAN
     std::unique_ptr<dma::RaxVulkanExecutor> gpu_;
@@ -268,13 +269,13 @@ class Provider final:public mixed::TensorProvider {
     // substitute a different reduction path for a GPU/split projection.
     void cpu_token_memo(const Segment& seg,isa::dtype dtype,uint32_t type,uint32_t cols,
                         uint32_t tokens,const unsigned char* input,unsigned char* output,
-                        uint32_t rows,roots::rax2::operation_memo::Key key,const rx::Plan& plan){
+                        uint32_t rows,roots::rax2::operation_memo::Key key,const rx::Plan& plan,unsigned cache_tokens){
         const size_t nx=size_t(cols)*4,ny=size_t(rows)*4;
         key[5]=1;
         auto set_route=[&](bool residual){key[2]=uint64_t(type)|(uint64_t(residual?2:1)<<32);};
         auto save_all=[&](bool residual){
             set_route(residual);
-            for(unsigned t=0;t<tokens;++t)memo_.save(key,input+t*nx,nx,output+t*ny,ny);
+            for(unsigned t=0;t<cache_tokens;++t)memo_.save(key,input+t*nx,nx,output+t*ny,ny);
         };
         auto selected=accelerated_?cpu_kernel_.qualified_route(plan,tokens):std::optional<bool>(false);
         if(!selected){
@@ -286,7 +287,7 @@ class Provider final:public mixed::TensorProvider {
         set_route(*selected);
         std::vector<unsigned> missing;missing.reserve(tokens);
         for(unsigned t=0;t<tokens;++t)
-            if(!memo_.find(key,input+t*nx,nx,output+t*ny,ny))missing.push_back(t);
+            if(t>=cache_tokens||!memo_.find(key,input+t*nx,nx,output+t*ny,ny))missing.push_back(t);
         if(missing.empty())return;
         if(missing.size()==tokens){
             save_all(cpu(seg,dtype,type,cols,tokens,input,output,rows));
@@ -311,7 +312,7 @@ class Provider final:public mixed::TensorProvider {
             cpu_rows_+=rows;cpu_token_rows_+=uint64_t(rows)*n;
             for(unsigned j=0;j<n;++j){
                 auto t=missing[j];std::memcpy(output+t*ny,out.data()+j*ny,ny);
-                memo_.save(key,input+t*nx,nx,output+t*ny,ny);
+                if(t<cache_tokens)memo_.save(key,input+t*nx,nx,output+t*ny,ny);
             }
         }
         cpu_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -334,14 +335,17 @@ public:
         if(gy_bytes_)try{owner_.release(gy_);}catch(...){}
     }
 #endif
+    void stable_cpu_routes(bool enabled){cpu_kernel_.stable_routes(enabled);}
+    void projection_memo_hint(unsigned total,unsigned decode){memo_hint_total_=total;memo_hint_decode_=decode;}
     void enable_operation_memo(size_t bytes,bool decode_only=false,unsigned decode_lanes=1){
         memo_limit_=bytes;memo_token_limit_=decode_only?std::max(1u,decode_lanes):0;memo_.limit(bytes);
     }
     const roots::rax2::operation_memo::HostMemo& operation_memo()const{return memo_;}
 #ifdef __linux__
-    bool open_operation_disk(const std::filesystem::path& path,uint64_t bytes,bool restore,uint64_t route_seal){return memo_.open_disk(path,bytes,restore,route_seal);}
+    bool open_operation_disk(const std::filesystem::path& path,uint64_t bytes,bool restore,uint64_t route_seal,size_t queue_bytes){return memo_.open_disk(path,bytes,restore,route_seal,queue_bytes);}
 #endif
     bool commit_operation_disk(uint64_t route_seal){return memo_.commit_disk(route_seal);}
+    bool drain_operation_disk(){return memo_.drain_disk();}
     size_t restore_operation_memo(const std::vector<uint8_t>& profile,uint64_t tensors){return memo_.restore(profile,tensors);}
     std::vector<uint8_t> qualified_routes()const{
         namespace rp=roots::rax2::route_profile;
@@ -365,6 +369,7 @@ public:
     void seal_weights(){sealed_versions_.clear();}
     uint64_t calls()const{return calls_;}
     uint64_t residual_calls()const{return cpu_kernel_.residual_calls();}
+    uint64_t i8mm_calls()const{return cpu_kernel_.i8mm_calls();}
     uint64_t qualified_cpu_shapes()const{return cpu_kernel_.qualified();}
     uint64_t cpu_rows()const{return cpu_rows_;}uint64_t cpu_token_rows()const{return cpu_token_rows_;}uint64_t gpu_rows()const{return gpu_rows_;}
     uint64_t gpu_calls()const{return gpu_calls_;}uint64_t overlap_calls()const{return overlap_calls_;}
@@ -395,7 +400,10 @@ public:
         memo::Key key{};bool memoable=false,hit=false,row_memo=false;rx::Plan row_plan;
         // Lookup before allocating or growing GPU scratch. An exact
         // hit bypasses all transfers, kernel launches and weight reads.
-        if(memo_limit_&&(!memo_token_limit_||shape.m<=memo_token_limit_)&&!mixed::binding(b,w.address.object).writable){
+        const unsigned cache_tokens=!memo_token_limit_?shape.m:
+            memo_hint_total_==shape.m?std::min<unsigned>(shape.m,memo_hint_decode_):
+            shape.m<=memo_token_limit_?shape.m:0;
+        if(memo_limit_&&cache_tokens&&!mixed::binding(b,w.address.object).writable){
             f.with_allocations(bindings,[&](const auto& spans){
                 auto* allocation=dynamic_cast<WeightAllocation*>(spans[0].data);
                 if(!allocation||allocation->row_bytes()!=row_bytes)return;
@@ -410,7 +418,7 @@ public:
                     spans[0].length==uint64_t(shape.n)*row_bytes&&
                     type!=UINT32_MAX&&rx::prepare_plan(row_plan,type,shape.n,shape.k,1,rx::Route::fp32)&&
                     memo_.eligible(row_key,size_t(shape.k)*4,size_t(shape.n)*4);
-                memoable=!row_memo&&memo_.eligible(key,x.address.bytes,y.address.bytes);
+                memoable=!row_memo&&cache_tokens==shape.m&&memo_.eligible(key,x.address.bytes,y.address.bytes);
                 if(memoable){
                     hit=memo_.find(key,ptr(spans[1]),x.address.bytes,ptr(spans[2]),y.address.bytes);
                     if(hit)spans[2].data->finish_mapped_write();
@@ -455,7 +463,7 @@ public:
             }
             auto* input=ptr(spans[1]);auto* output=ptr(spans[2]);
             if(row_memo&&gpu_parts.empty()&&cpu_parts.size()==1&&cpu_parts.front().first==0&&cpu_parts.front().rows==shape.n){
-                cpu_token_memo(cpu_parts.front(),w.type,type,shape.k,shape.m,input,output,shape.n,key,row_plan);
+                cpu_token_memo(cpu_parts.front(),w.type,type,shape.k,shape.m,input,output,shape.n,key,row_plan,cache_tokens);
                 spans[2].data->finish_mapped_write();return;
             }
             auto run_cpu=[&]{for(auto& p:cpu_parts)cpu(p,w.type,type,shape.k,shape.m,input,output,shape.n);};
