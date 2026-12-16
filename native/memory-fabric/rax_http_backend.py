@@ -319,6 +319,7 @@ class RaxDecoder:
                       "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes",
                       "prompt_memo_cap_bytes", "prompt_memo_bytes", "prompt_memo_hits", "prompt_memo_reused_tokens",
                       "dense_prefill_width", "dense_memo_bytes", "dense_memo_used_bytes", "dense_memo_records_per_tensor",
+                      "dense_memo_restored_records", "dense_memo_queued_records", "dense_memo_saved_records",
                       "dense_sparse_matrices", "dense_sparse_cache_bytes", "dense_hybrid_percent"):
                 if k in record:
                     values[k] = int(record[k])
@@ -541,7 +542,12 @@ class RaxDecoder:
                             cache[k] = int(data[k])
                     if "worker_dma_wait_ms" in data:
                         metrics["worker_dma_wait_ms"] = float(data["worker_dma_wait_ms"])
+                if "dense_memo_persistent" in data:
+                    if data["dense_memo_persistent"] not in ("yes","no"):
+                        raise ValueError("invalid dense persistence state")
+                    cache["dense_memo_persistent"]=data["dense_memo_persistent"]
                 for group in (("dense_memo_lookups", "dense_memo_hits", "dense_memo_bytes", "dense_memo_used_bytes"),
+                              ("dense_memo_restored_records", "dense_memo_queued_records", "dense_memo_saved_records"),
                               ("hybrid_calls", "hybrid_cpu_rows"),
                               ("sparse_cache_bytes", "sparse_changed_blocks", "sparse_reused_blocks", "sparse_exceptional_blocks",
                                "sparse_delta_words", "sparse_reused_words", "sparse_recomputed_words"),

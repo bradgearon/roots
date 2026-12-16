@@ -46,6 +46,8 @@ struct Completion {
     std::uint64_t sparse_changed_blocks=0,sparse_reused_blocks=0,sparse_exceptional_blocks=0,sparse_cache_bytes=0;
     std::uint64_t sparse_delta_words=0,sparse_reused_words=0,sparse_recomputed_words=0;
     std::uint64_t dense_memo_lookups=0,dense_memo_hits=0,dense_memo_bytes=0,dense_memo_used_bytes=0;
+    bool dense_memo_persistent=false;
+    std::uint64_t dense_memo_restored_records=0,dense_memo_queued_records=0,dense_memo_saved_records=0;
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
     std::uint64_t rax_host_submissions=0;
@@ -1993,7 +1995,7 @@ private:
                 const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
                 const auto* local=std::getenv("LOCALAPPDATA");
                 fs::path root=dir&&*dir?fs::u8path(dir):
-                    (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"rax-cache";
+                    (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"RaxModelCache"/"v1";
                 std::ostringstream key;
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
                 ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
@@ -2015,7 +2017,8 @@ private:
 #endif
                 Source full_model(path,catalog_.file_bytes);
                 const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),numerical_build);
-                dense_memo_->configure_partition_archive(root/"dense",id);
+                if(!dir||std::string_view(dir)!="0")dense_memo_->configure_partition_archive(root/"dense",id);
+                else std::cerr<<"rax_dense_memo_persistence=disabled reason=explicit_directory_opt_out"<<std::endl;
             }catch(const std::exception& e){
                 std::cerr<<"rax_dense_memo_persistence=unavailable reason="<<e.what()<<std::endl;
             }
@@ -2155,6 +2158,10 @@ public:
             result.dense_memo_telemetry=true;
             result.dense_memo_lookups=dense_memo_->lookups()-memo_lookups;result.dense_memo_hits=dense_memo_->hits()-memo_hits;
             result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
+            result.dense_memo_persistent=dense_memo_->partition_persistent();
+            result.dense_memo_restored_records=dense_memo_->partition_restored();
+            result.dense_memo_queued_records=dense_memo_->partition_queued();
+            result.dense_memo_saved_records=dense_memo_->partition_saved();
             // Do not abandon on tiny prompts. Retire after a substantial
             // real request if fewer than 0.1% of lookups hit.
             if(catalog_.dense&&!dense_memo_->tensor_local()&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
