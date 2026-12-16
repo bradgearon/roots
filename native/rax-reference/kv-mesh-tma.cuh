@@ -15,9 +15,9 @@ namespace roots::rax2::kv_mesh::tma {
 struct Plan {
     CUtensorMap keys{},values{};
     int group=1,tile=0;
-    bool key_head_first=false,value_head_first=false;
+    bool key_head_first=false,value_head_first=false,mma=false;
 };
-struct Counters { unsigned long long bulk=0, guarded=0; };
+struct Counters { unsigned long long bulk=0, guarded=0, mma=0, masked_rows=0; };
 struct MapStats { std::uint64_t hits=0,encodes=0; };
 namespace detail {
 struct MapKey {
@@ -97,6 +97,50 @@ template<int D,bool Quant> __device__ __forceinline__ float component(const unsi
             float(reinterpret_cast<const std::int8_t*>(b+2)[d%32]);
     }
 }
+// Native warp tensor scoring: A is a 16-token K tile, B is up to
+// eight Q columns (unused columns zero). Split F32 Q into two F16
+// components rather than silently discarding its low bits. Accumulate
+// the two products independently in F32. This is a distinct numerical
+// route and must pass model parity; the scalar route remains available.
+__device__ __forceinline__ void mma_pair(float (&c)[4],unsigned a0,unsigned a1,unsigned a2,unsigned a3,
+        unsigned b0,unsigned b1){
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3])
+        : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+}
+template<int D,int Tile>
+__device__ __forceinline__ void mma_scores(const unsigned char* k,const __half* qhi,const __half* qlo,
+        int group,int lane,float* scores){
+    const int g=lane>>2,c=2*(lane&3);
+    const auto* key=reinterpret_cast<const __half*>(k);
+    float hi[4]={},lo[4]={};
+    #pragma unroll 2
+    for(int d=0;d<D;d+=16){
+        const auto* ka=key+g*D+d+c;
+        const unsigned a0=*reinterpret_cast<const unsigned*>(ka);
+        const unsigned a2=*reinterpret_cast<const unsigned*>(ka+8);
+        unsigned a1=0,a3=0;
+        if constexpr(Tile==16){
+            a1=*reinterpret_cast<const unsigned*>(ka+8*D);
+            a3=*reinterpret_cast<const unsigned*>(ka+8*D+8);
+        }
+        unsigned b0=0,b1=0,b2=0,b3=0;
+        if(g<group){
+            const auto* h=qhi+g*D+d+c;
+            const auto* l=qlo+g*D+d+c;
+            b0=*reinterpret_cast<const unsigned*>(h);b1=*reinterpret_cast<const unsigned*>(h+8);
+            b2=*reinterpret_cast<const unsigned*>(l);b3=*reinterpret_cast<const unsigned*>(l+8);
+        }
+        mma_pair(hi,a0,a1,a2,a3,b0,b1);
+        mma_pair(lo,a0,a1,a2,a3,b2,b3);
+    }
+    #pragma unroll
+    for(int i=0;i<4;++i){
+        const int row=g+(i>=2?8:0),head=c+(i&1);
+        if(row<Tile&&head<group)scores[head*Tile+row]=hi[i]+lo[i];
+    }
+}
 // One thread supplies both native tiles. A masked hole may correspond to
 // uncommitted VMM space. Never bulk-copy a tile containing such a row.
 // For a guarded tile the consumer reads only visible rows directly.
@@ -125,7 +169,7 @@ __device__ __forceinline__ void supply(const Params& p,const CUtensorMap* km,con
 }
 #endif
 
-template<int D,bool Quant,int Tile>
+template<int D,bool Quant,int Tile,bool Mma=false>
 static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
         const __grid_constant__ CUtensorMap vm,bool khf,bool vhf,int group,float* partial,Counters* counters){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -133,19 +177,57 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
     __shared__ __align__(128) unsigned char keys[2][Tile*Row],values[2][Tile*Row];
     __shared__ Barrier ready[2];
-    __shared__ int bulk[2];
+    __shared__ int bulk[2],first_visible,last_visible;
+    __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
+    __shared__ float matrix_scores[Mma?4*Tile:1];
     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
     const int h0=int(blockIdx.x)*group,h=h0+warp;
     const bool active=warp<group;
     const int kh=h0/(p.heads/p.key_heads),seg=int(blockIdx.y);
-    const int begin=int(std::int64_t(p.tokens)*seg/p.segments);
-    const int end=int(std::int64_t(p.tokens)*(seg+1)/p.segments);
-    const int tiles=(end-begin)/Tile+((end-begin)%Tile!=0);
+    int begin=int(std::int64_t(p.tokens)*seg/p.segments);
+    int end=int(std::int64_t(p.tokens)*(seg+1)/p.segments);
     const auto* mask=reinterpret_cast<const __half*>(p.mask);
+    // Device visibility index: recompute at each graph replay. Padded
+    // context extent and SWA holes do not imply committed payload.
+    if(mask){
+        if(threadIdx.x==0){first_visible=end;last_visible=begin-1;}
+        __syncthreads();
+        int lo=end,hi=begin-1;
+        for(std::int64_t t=std::int64_t(begin)+threadIdx.x;t<end;t+=blockDim.x){
+            if(__half2float(mask[t])!=-CUDART_INF_F){lo=min(lo,int(t));hi=max(hi,int(t));}
+        }
+        for(int offset=16;offset>0;offset>>=1){
+            lo=min(lo,__shfl_down_sync(0xffffffffu,lo,offset));
+            hi=max(hi,__shfl_down_sync(0xffffffffu,hi,offset));
+        }
+        if(lane==0&&hi>=begin){atomicMin(&first_visible,lo);atomicMax(&last_visible,hi);}
+        __syncthreads();
+        const int original=end-begin;
+        begin=first_visible;end=max(begin,last_visible+1);
+        if(counters&&threadIdx.x==0&&original>end-begin)
+            atomicAdd(&counters->masked_rows,static_cast<unsigned long long>(original-(end-begin)));
+    }
+    const int tiles=(end-begin)/Tile+((end-begin)%Tile!=0);
     const auto* q=active?reinterpret_cast<const float*>(p.query+std::size_t(h)*p.query_head_stride):nullptr;
     float qr[D/32],o[D/32],m=-CUDART_INF_F,l=0;
     #pragma unroll
     for(int j=0;j<D/32;++j){qr[j]=active?q[j*32+lane]:0.0f;o[j]=0;}
+    bool matrix_ok=false;
+    if constexpr(Mma){
+        static_assert(!Quant,"first MMA route accepts F16 K/V only");
+        bool finite=true;
+        if(active){
+            #pragma unroll
+            for(int j=0;j<D/32;++j){
+                const float x=qr[j];
+                if(!isfinite(x)||fabsf(x)>65504.0f)finite=false;
+                const __half high=__float2half_rn(x);
+                qhi[warp*D+j*32+lane]=high;
+                qlo[warp*D+j*32+lane]=__float2half_rn(x-__half2float(high));
+            }
+        }
+        matrix_ok=__syncthreads_and(finite)!=0;
+    }
     if(threadIdx.x==0){
         init(&ready[0],1);init(&ready[1],1);
         ptx::fence_proxy_async(ptx::space_shared);
@@ -160,8 +242,23 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
         while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
                 cuda::device::barrier_native_handle(ready[slot]),phase)){}
         const bool cached=bulk[slot]!=0;
+        const bool use_mma=Mma&&matrix_ok&&cached;
+        if constexpr(Mma){
+            if(use_mma){
+                if(warp==0)mma_scores<D,Tile>(keys[slot],qhi,qlo,group,lane,matrix_scores);
+                if(counters&&threadIdx.x==0)atomicAdd(&counters->mma,1ull);
+                __syncthreads();
+            }
+        }
         if(active){
             float score=-CUDART_INF_F;
+            if(use_mma){
+                if(lane<Tile){
+                    const float dot=matrix_scores[warp*Tile+lane];
+                    const float bias=mask?__half2float(mask[first+lane]):0.0f;
+                    score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
+                }
+            }else {
             #pragma unroll
             for(int r=0;r<Tile;++r){
                 const int token=first+r;
@@ -176,6 +273,7 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
                 for(int offset=16;offset>0;offset>>=1)dot+=__shfl_down_sync(0xffffffffu,dot,offset);
                 dot=__shfl_sync(0xffffffffu,dot,0);
                 if(lane==r)score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
+            }
             }
             if(__any_sync(0xffffffffu,isnan(score)||score==CUDART_INF_F))l=CUDART_NAN_F;
             else if(__any_sync(0xffffffffu,score!=-CUDART_INF_F)&&!isnan(l)){
@@ -231,9 +329,9 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     asm volatile("trap;");
 #endif
 }
-template<int D,bool Quant,int Tile>
+template<int D,bool Quant,int Tile,bool Mma=false>
 inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters){
-    evaluate<D,Quant,Tile><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(p,plan.keys,plan.values,
+    evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(p,plan.keys,plan.values,
         plan.key_head_first,plan.value_head_first,plan.group,partial,counters);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
@@ -243,7 +341,7 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
 } // detail
 inline MapStats map_stats(){return detail::directory().stats;}
 // Plan is prepared before any kernel submission. No fallback after launch.
-inline bool prepare(const Params& p,Plan& plan){
+inline bool prepare(const Params& p,Plan& plan,bool mma=false){
     int device=-1;
     if(p.dk!=p.dv||p.dk<64||p.dk>512||(p.dk&(p.dk-1))||
         p.key_heads<=0||p.key_heads!=p.value_heads||p.heads<=0||p.heads%p.key_heads||
@@ -254,6 +352,7 @@ inline bool prepare(const Params& p,Plan& plan){
     const int row=quant?p.dk/32*q8_block_bytes:2*p.dk;
     if(row%16)return false;
     Plan next{};next.group=detail::group_size(p.heads/p.key_heads);next.tile=detail::tile_size(p.dk,quant);
+    next.mma=mma&&!quant;
     const auto key=[&](const View& v){return detail::MapKey{v.data,v.token_stride,v.head_stride,device,p.tokens,p.key_heads,row,next.tile};};
     if(!detail::encode(key(p.k),next.keys,next.key_head_first)||
        !detail::encode(key(p.v),next.values,next.value_head_first))return false;
@@ -267,6 +366,14 @@ inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaSt
         if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters);
     }
     if(p.k.format==Format::f16&&p.v.format==Format::f16){
+        if(plan.mma){
+            if(plan.tile==16){
+                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters);
+                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters);
+                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters);
+            }
+            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters);
+        }
         if(plan.tile==16){
             if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters);
             if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters);
