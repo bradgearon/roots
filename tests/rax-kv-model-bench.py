@@ -157,9 +157,7 @@ def phase(a, name, route, archive, prompts, baseline, trace=False):
             issues.append("GPU placement or prefill width changed during phase")
         if any(not s["parity"] for s in samples):
             issues.append("greedy output diverges from stock or repeat")
-        if ROUTES[route][0] == "mesh" and not any(
-                s["telemetry"].get("rax_kv_mesh_nodes", 0) for s in samples):
-            issues.append("no actual mesh host submissions during measured requests")
+        mesh_submissions = sum(s["telemetry"].get("rax_kv_mesh_nodes", 0) for s in samples)
         # A graph may already have been captured during startup. In the
         # trace process, only an increase during measured requests proves
         # execution; host-submission counters alone cannot establish this.
@@ -183,6 +181,7 @@ def phase(a, name, route, archive, prompts, baseline, trace=False):
             lookups = hits = warm_hits = 0
         result = dict(phase=name, route=route, trace=trace, startup_ms=startup_ms, status=status,
                       final_status=final_status, placement=start_place, issues=sorted(set(issues)),
+                      mesh_host_submissions=mesh_submissions,
                       restored_projection_records=restored, projection_lookups=lookups,
                       projection_hits=hits, warm_projection_hits=warm_hits,
                       trace_delta=trace_delta, samples=samples)
@@ -293,10 +292,27 @@ def main():
                 raise RuntimeError("stock baseline failed; no valid model comparison")
             if route == "rax-exact" and not a.skip_restart:
                 execute("rax-exact-restart", route, archive / route)
-        if not a.skip_trace and "tma-auto" in phases:
-            execute("tma-auto-trace", "tma-auto", archive / "tma-auto-trace", True)
-        if not a.skip_trace and "rax-exact" in phases:
-            execute("rax-exact-trace", "rax-exact", archive / "rax-exact", True)
+        if not a.skip_trace:
+            for route in ("tma-guarded", "tma-resident", "tma-auto", "rax-exact"):
+                if route in phases:
+                    # Keep trace out of the measured archive, except the exact
+                    # combined route where we want the restored operation memo.
+                    cache = archive / (route if route == "rax-exact" else route + "-trace")
+                    execute(route + "-trace", route, cache, True)
+        traces = {r["route"]: r for r in results if r.get("trace")}
+        for result in results:
+            if result.get("trace") or not result.get("samples"):
+                continue
+            route = result["route"]
+            proof_route = "tma-auto" if route == "rax-no-memo" else route
+            trace = traces.get(proof_route)
+            if ROUTES[route][1] == "1":
+                result["hardware_trace_verified"] = bool(trace and not trace["issues"] and
+                    (trace.get("trace_delta") or {}).get("rax_kv_tma_bulk_tiles_total", 0) > 0)
+                if not result["hardware_trace_verified"]:
+                    result["issues"].append("actual TMA hardware execution not independently verified")
+            elif route == "mesh" and not result.get("mesh_host_submissions"):
+                result["issues"].append("no observed mesh submission; captured replay not instrumented")
         stock = results[0]
         for label in prompts:
             control = summary(stock, label)

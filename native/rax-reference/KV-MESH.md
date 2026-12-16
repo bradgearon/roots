@@ -321,3 +321,63 @@ records. The portable sealed-page cache is a prerequisite for real
 persistent attention memo and Arc integration, not evidence of live
 memo hits.
 
+
+
+## Real GGUF performance matrix and residency proof (GDS)
+
+The SM120 hardware qualification passed twice at 8,192 tokens. Graph
+execution of contiguous F16 128 improved from 280.079 us to 89.181 us
+with TMA+MMA (3.14x); interleaved F16 256 from 428.205 us to 103.325 us
+(4.14x); F16 512 from 731.123 us to 196.715 us with scalar TMA (3.72x).
+These numbers compare with the previous mesh, not stock inference.
+
+The live VMM owner now allocates a small stable device bitmap of physical
+mapping granules. It publishes updated bits only after CUDA mapping and
+zero initialization. Both K and V byte spans must be proved resident
+before a tile containing masked rows may use TMA. Unknown residency
+retains the old full-visibility requirement. A masked MMA score is
+excluded before applying its bias even if the hidden payload is NaN.
+Tests include full resident masked K/V and a changed bitmap during
+captured replay; the bitmap unit fixture is not a sparse physical VMM
+allocation test. The actual model route uses the real VMM owner bitmap.
+
+`ROOTS_RAX_MESH_RESIDENCY=0` selects the earlier guarded TMA control.
+`ROOTS_RAX_MESH_TMA_MMA=auto` chooses MMA for F16 width 128/256 with
+at least two query heads per KV head; other shapes retain scalar TMA.
+New numerical routes have distinct persistent operation identities.
+`rax_kv_tma_masked_bulk_tiles_total` is cumulative actual device
+execution, not a host submission count.
+
+Run the actual model benchmark after building `roots-rax-host`:
+
+```powershell
+$model = @(Get-ChildItem -LiteralPath 'R:\models\llm' -File -Filter '*gemma*E4B*Q6_K.gguf')
+if ($model.Count -ne 1) { throw 'Specify the smaller Gemma GGUF explicitly' }
+python -u tests/rax-kv-model-bench.py --host build/rax-live/Release/roots-rax-host.exe --model $model[0].FullName --context 8192 --tokens 128 --repeat 2
+```
+
+This uses the actual GGUF through the native host, not generated random
+weights or synthetic CUDA operands. It measures stock, recursive,
+parallel mesh, guarded TMA, residency TMA, shape-selected MMA, automatic
+RAX projections without operation memo, and exact persistent GPU
+projection memo. Each phase runs in a separate process with equal
+requested placement, greedy decoding, prompts, and generation limits.
+The exact phase is repeated after process restart against its own
+isolated archive. Trace runs are separate from performance timing.
+Reports include short/long/novel requests, actual prompt token count,
+startup/prefill/decode/wall time, placement, exact token parity,
+persistent record restore, projection lookup/hit counts, and actual
+hardware counters. The script emits raw observations even for invalid
+or noncomparable phases and suppresses qualified speedup claims when
+outputs, placement, or required execution evidence differ.
+
+Output: `build/rax-kv-model-bench.json`. The default archive is temporary
+and removed at the end. Use `--archive-root build/benchmark-caches` to
+retain the isolated cache for inspection. Use `--short-only` for a
+quick run; use `--long-prompt-file` for a real document input. All
+inference is native C++; Python only controls processes and reports.
+Persistent projection memo is measured separately from the still
+unbound exact recursive attention memo and persistent Arc page journal.
+No full-model throughput claim is made from the synthetic CUDA
+microbenchmarks. 32/64-token tile tuning and canonical per-page
+generation publication remain to be qualified separately.
