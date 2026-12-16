@@ -175,8 +175,15 @@ def phase(a, name, route, archive, prompts, baseline, trace=False):
             lookups = sum(s["telemetry"].get("dense_memo_lookups", 0) for s in samples)
             hits = sum(s["telemetry"].get("dense_memo_hits", 0) for s in samples)
             warm_hits = sum(s["telemetry"].get("dense_memo_hits", 0) for s in samples if s["sample"] > 0)
-            if not lookups or not hits or (a.repeat > 1 and not warm_hits):
+            warm_lookups = sum(s["telemetry"].get("dense_memo_lookups", 0) for s in samples if s["sample"] > 0)
+            warm_hit_rate = warm_hits / warm_lookups if warm_lookups else 0.0
+            emit("rax_model_bench_memo_coverage", dict(phase=name, lookups=lookups, hits=hits,
+                 warm_lookups=warm_lookups, warm_hits=warm_hits, warm_hit_rate=warm_hit_rate,
+                 restored=restored, records_per_tensor=status.get("dense_memo_records_per_tensor")))
+            if not lookups or not hits or not warm_hits:
                 issues.append("no verified live projection memo reuse")
+            elif warm_hit_rate < 0.5:
+                issues.append("warm operation coverage below 50%; not a high-reuse benchmark")
         else:
             lookups = hits = warm_hits = 0
         result = dict(phase=name, route=route, trace=trace, startup_ms=startup_ms, status=status,
@@ -228,7 +235,9 @@ def main():
     p.add_argument("--phases", nargs="+", choices=DEFAULT_PHASES, default=list(DEFAULT_PHASES))
     p.add_argument("--skip-trace", action="store_true")
     p.add_argument("--skip-restart", action="store_true")
-    p.add_argument("--archive-root", type=Path, help="Keep isolated benchmark caches in a new subdirectory here")
+    archives = p.add_mutually_exclusive_group()
+    archives.add_argument("--archive-root", type=Path, help="Keep isolated benchmark caches in a new subdirectory here")
+    archives.add_argument("--reuse-archive", type=Path, help="Explicitly reuse one existing isolated benchmark archive (same model and numerical route)")
     p.add_argument("--output", type=Path, default=Path("build/rax-kv-model-bench.json"))
     a = p.parse_args()
     if not (128 <= a.context <= 131072 and 4 <= a.tokens < a.context and
@@ -240,6 +249,8 @@ def main():
     a.exe = a.host.resolve(strict=True)
     a.verbose = True
     phases = list(dict.fromkeys(["stock"] + a.phases))
+    if "rax-exact" in phases and a.repeat < 2:
+        p.error("rax-exact requires --repeat >= 2: a single cold request cannot measure same-session reuse")
     prompts = {"short": a.prompt}
     if not a.short_only:
         count = a.long_repeat if a.long_repeat is not None else min(160, max(1, (a.context-a.tokens-128)//64))
@@ -260,9 +271,15 @@ def main():
     # replaying the exact same token sequence.
     if "rax-exact" in phases:
         prompts["novel"] = "Explain how a flywheel stores mechanical energy and how it differs from a pendulum."
-    if a.archive_root:
-        a.archive_root.mkdir(parents=True, exist_ok=True)
-    archive = Path(tempfile.mkdtemp(prefix="roots-kv-model-bench-", dir=a.archive_root))
+    if a.reuse_archive:
+        archive = a.reuse_archive.resolve(strict=True)
+        if not archive.is_dir() or not archive.name.startswith("roots-kv-model-bench-"):
+            p.error("--reuse-archive must point to a previous isolated roots-kv-model-bench directory")
+    else:
+        if a.archive_root:
+            a.archive_root.mkdir(parents=True, exist_ok=True)
+        archive = Path(tempfile.mkdtemp(prefix="roots-kv-model-bench-", dir=a.archive_root)).resolve()
+    emit("rax_model_bench_archive", dict(path=str(archive), reused=bool(a.reuse_archive)))
     results, baseline = [], {}
     report = dict(model=str(a.gguf), model_bytes=a.gguf.stat().st_size, context=a.context,
                   tokens=a.tokens, requested_gpu_layers=a.gpu_layers, threads=a.threads,
@@ -339,7 +356,7 @@ def main():
         return 0 if report["qualified"] else 2
     finally:
         save()
-        if not a.archive_root:
+        if not a.archive_root and not a.reuse_archive:
             import shutil
             shutil.rmtree(archive, ignore_errors=True)
 
