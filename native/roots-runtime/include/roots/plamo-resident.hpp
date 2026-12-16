@@ -482,6 +482,7 @@ public:
         }
 #endif
         if(!provider_)provider_=std::make_unique<er::Provider>(owner_,workers_);
+        provider_->stable_cpu_routes(true);
         if(!pool_->gpu&&!probed_cpu_routes.empty()){
             auto qualified=roots::rax2::route_profile::encode(probed_cpu_routes,{});
             if(provider_->restore_qualified_routes(qualified.data(),qualified.size()))
@@ -494,6 +495,7 @@ public:
            <<" packed_bytes="<<profile.weights<<" workspace_bytes="<<ram_runtime+scratch+merge<<std::endl;
         session_=std::make_unique<Session>(path,owner_,"ram",*provider_,context,batch,
             [this](isa::dtype type,uint64_t cols){return placement_->endpoint(type,cols);},false,profile.lanes);
+        session_->model().projection_memo_hint([this](unsigned total,unsigned decode){provider_->projection_memo_hint(total,decode);});
         if(prompt_limit_)session_->enable_prompt_memo(mem::host_size(prompt_limit_));
         provider_->enable_operation_memo(mem::host_size(operation_limit_),options.memo_decode_only,profile.lanes);
         if(pool_->gpu_used&&pool_->ram_used)route_="roots-rax-elastic-cpu-vulkan";
