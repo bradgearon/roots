@@ -28,7 +28,14 @@ if(ROOTS_MOBILE_VULKAN)
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${rax_spv}" "-DOUTPUT=${rax_header}" -P "${rax_shader}/embed-spv.cmake"
     DEPENDS "${rax_shader}/rax-projection.comp" "${rax_shader}/embed-spv.cmake"
     VERBATIM)
-  add_custom_target(roots-rax-vulkan-shader DEPENDS "${rax_header}")
+  set(rax_sub_spv "${CMAKE_CURRENT_BINARY_DIR}/roots-rax-subgroup.spv")
+  set(rax_sub_header "${CMAKE_CURRENT_BINARY_DIR}/roots-rax-subgroup-spv.h")
+  add_custom_command(OUTPUT "${rax_sub_header}"
+    COMMAND "${ROOTS_GLSLC}" --target-env=vulkan1.1 -DROOTS_RAX_SUBGROUP=1 -O -fshader-stage=compute "${rax_shader}/rax-projection.comp" -o "${rax_sub_spv}"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${rax_sub_spv}" "-DOUTPUT=${rax_sub_header}" "-DSYMBOL=roots_rax_subgroup_spv" -P "${rax_shader}/embed-spv.cmake"
+    DEPENDS "${rax_shader}/rax-projection.comp" "${rax_shader}/embed-spv.cmake"
+    VERBATIM)
+  add_custom_target(roots-rax-vulkan-shader DEPENDS "${rax_header}" "${rax_sub_header}")
   add_library(roots-rax-vulkan INTERFACE)
   add_dependencies(roots-rax-vulkan roots-rax-vulkan-shader)
   target_include_directories(roots-rax-vulkan INTERFACE "${CMAKE_CURRENT_BINARY_DIR}")
