@@ -17,6 +17,7 @@
 #include "gguf.h"
 #include "../roots-llama/model-topology.h"
 #include "model-adapter.h"
+#include "connectors/routed-expert-connector.h"
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -38,11 +39,11 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
     s.type=unsigned(gguf_get_tensor_type(meta,i));
     // Only the exact geometry established by 3.2/3.3. A different
     // architecture or datatype requires separate qualification.
-    need(ne&&s.type==GGML_TYPE_Q4_K&&ne[0]==2816&&ne[1]==1408&&ne[2]==128&&ne[3]==1,
+    need(roots::rax2::routed_connector::accepts(meta,i),
         "selected tensor is not the qualified Q4_K gate/up geometry");
     s.cols=unsigned(ne[0]);s.rows=unsigned(ne[1]);s.experts=unsigned(ne[2]);
     rt::RoutedPlan p;
-    need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,8,1,rt::Route::q8_1_shared),"catalog plan");
+    need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,roots::rax2::routed_connector::active_experts,1,rt::Route::q8_1_shared),"catalog plan");
     s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;s.ready_plan=p;
     auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
     need(base<=s.file_bytes&&off<=s.file_bytes-base,"GGUF offset");
@@ -139,12 +140,9 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         need(layers&&layers<=256,"GGUF layer count");
         const auto first=layers-std::min(layers,gpu_layers);
         for(unsigned l=first;l<layers;++l){
-            const auto name="blk."+std::to_string(l)+".ffn_gate_up_exps.weight";
+            const auto name=roots::rax2::routed_connector::gate_up_name(l);
             const auto index=gguf_find_tensor(meta.get(),name.c_str());
-            if(index<0)continue;
-            const auto* ne=gguf_get_tensor_ne(meta.get(),index);
-            if(ne&&gguf_get_tensor_type(meta.get(),index)==GGML_TYPE_Q4_K&&
-                ne[0]==2816&&ne[1]==1408&&ne[2]==128&&ne[3]==1)names.push_back(name);
+            if(roots::rax2::routed_connector::accepts(meta.get(),index))names.push_back(name);
         }
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
@@ -215,7 +213,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         }
         need(route!=adapters::Route::unsupported,"GPU suffix has no supported model adapter or bounded expert catalog");
         std::cout<<"rax_model_adapter=yes architecture="<<structure.architecture
-            <<" model_route="<<out.model_route()
+            <<" model_route="<<out.model_route()<<" connector="<<adapters::connector_name(route)
             <<" expert_paging="<<(out.fixed_resident()?"no":"yes")
             <<" routed_kernel="<<(out.routed_resident?"stock":out.dense?"none":"qualified")<<std::endl;
         std::cout<<"rax_gpu_suffix_selection=yes requested_gpu_layers="<<gpu_layers
