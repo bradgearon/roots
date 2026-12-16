@@ -1,6 +1,7 @@
 // Native process transport for the retained C++ model API.
 // No HTTP socket, remote file loading, or raw pointer RPC here.
 #include "model-runtime-api.h"
+#include "model-cache-diagnostic.h"
 #include "cognition-bridge-replay.h"
 #include "cognition-mixed.h"
 #include "cognition-routed-chain.h"
@@ -156,6 +157,8 @@ void reply(const Completion& c){
 }
 int main(int argc,char** argv)try{
     if(argc==2&&std::string_view(argv[1])=="--verify-kv-vmm")return verify_kv_vmm();
+    if((argc==4||argc==5)&&std::string_view(argv[1])=="--verify-model-cache")
+        return rax_page::diagnostic::run(argv[2],arg_uint(argv[3],1,unsigned(INT32_MAX)),argc==5?argv[4]:nullptr);
     if(argc==5&&(std::string_view(argv[1])=="--invoke-routed-chain"||std::string_view(argv[1])=="--invoke-routed-chain-final"))
         return roots::rax2::cognition::routed_chain::run(std::filesystem::u8path(argv[2]),
             std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),
