@@ -14,6 +14,7 @@
 #include <sstream>
 #include <iomanip>
 #include <functional>
+#include <future>
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
 #include "rax-persistent-build-id.h"
 #endif
@@ -81,6 +82,7 @@ class ResidentModel {
     std::unique_ptr<DenseRax> dense_rax_;
     using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
     std::unique_ptr<DenseMemo> dense_memo_;
+    bool dense_memo_retire_pending_=false;
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
     std::string dense_profile_="stock";
@@ -350,16 +352,51 @@ public:
             }
         }
         auto start=Clock::now();loaded_=load_omitted(path,catalog_,mp);
+        const double model_load_ms=elapsed(start);
+        // Model metadata and non-expert tensors must exist before creating
+        // a llama context. The independent immutable expert RAM backing
+        // can now be populated concurrently with the guard and KV setup.
+        // Keep llama graph creation on the owning decode thread; the RAM
+        // worker uses its own scoped CUDA primary-context binding.
+        const auto* serial_setting=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
+        const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
+        const auto overlap_start=Clock::now();
+        using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
+        auto preload=[this,path]()->BackingResult{
+            const auto begin=Clock::now();
+            auto backing=std::make_unique<WorkerBacking>(catalog_,source_,path);
+            return {std::move(backing),elapsed(begin)};
+        };
+        // The future is scoped to this constructor: on any failure its
+        // destructor joins the worker before the model/catalog unwind.
+        std::future<BackingResult> pending;
+        if(parallel)pending=std::async(std::launch::async,preload);
+        const auto guard_start=Clock::now();
         guard_stock(loaded_.model.get());
+        const double guard_ms=elapsed(guard_start);
+        const auto context_start=Clock::now();
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+        const double context_ms=elapsed(context_start);
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
+        const double load_ms=elapsed(start);
+        const auto join_start=Clock::now();
+        auto prepared=parallel?pending.get():preload();
+        const double join_ms=elapsed(join_start);
+        backing_=std::move(prepared.first);
+        const double overlap_ms=elapsed(overlap_start);
+        // Emit complete records on the owner after the worker joins so
+        // concurrent diagnostic writes cannot corrupt protocol records.
         std::cout<<"rax_api_model_loaded=yes omitted_bytes="<<loaded_.omission.omitted_bytes
             <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
-            <<" context_capacity="<<capacity_<<" load_ms="<<elapsed(start)
+            <<" context_capacity="<<capacity_<<" load_ms="<<load_ms
             <<" packed_format=Q4_K"<<std::endl;
+        std::cout<<"rax_parallel_startup="<<(parallel?"yes":"no")
+            <<" model_load_ms="<<model_load_ms<<" guard_ms="<<guard_ms
+            <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second
+            <<" backing_join_ms="<<join_ms<<" overlapped_phase_ms="<<overlap_ms
+            <<" total_before_qualification_ms="<<elapsed(start)<<std::endl;
         probe_chat_template();
-        backing_=std::make_unique<WorkerBacking>(catalog_,source_,path);
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive);
@@ -598,7 +635,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();dense_memo_.reset();dense_rax_.reset();
+        context_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -732,8 +769,11 @@ private:
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
         const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
-        const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
-        if(!budget)return;
+        // Raw dense cold decode showed zero hits across long identical
+        // requests. Default to qualified whole-prefix KV reuse instead.
+        // Explicit opt-in remains available, with real-demand admission.
+        const auto budget=setting?policy::parse_memo_mib(setting):(catalog_.dense?0:256*policy::mib);
+        if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=prefer_exact_kv_prefix"<<std::endl;return;}
         const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
         if(sample.size()+4>capacity_)return;
         std::vector<Token> positions;std::vector<std::vector<float>> logits;
@@ -839,7 +879,13 @@ private:
         const auto overhead=policy::add_saturated(limits.floor,workspace);
         // WDDM allocation granularity and driver bookkeeping are not part
         // of the GGML graph estimator. Reserve a bounded additional margin.
-        const auto driver_margin=256*policy::mib;
+        // Metadata-only GGML buffers exclude CUDA/WDDM driver allocations.
+        // A real 28-layer SM120 load consumed ~969 MiB beyond predicted
+        // model/KV/graph bytes; reserve that class of overhead before IO.
+        // Configurable for hardware with a different driver footprint.
+        const auto* margin_setting=std::getenv("ROOTS_RAX_DENSE_DRIVER_MARGIN_MIB");
+        const auto driver_margin=margin_setting?policy::parse_memo_mib(margin_setting):
+            (mem_pre.local_valid?1152ull:256ull)*policy::mib;
         const auto reserve=policy::add_saturated(overhead,driver_margin);
         auto fits_estimate=[&](const BudgetEstimate& e){
             const auto used=policy::add_saturated(e.model,policy::add_saturated(e.kv,e.compute));
@@ -954,7 +1000,9 @@ private:
             const auto deficit=overhead>observed.available()?overhead-observed.available():driver_margin;
             context_.reset();loaded_.model.reset();
             auto reduced=dense_gpu_layers_;std::uint64_t reclaimed=0;
-            while(reduced&&reclaimed<policy::add_saturated(deficit,driver_margin)){
+            // Deficit already includes all observed driver overhead. Do
+            // not charge the full preflight allowance a second time.
+            while(reduced&&reclaimed<policy::add_saturated(deficit,128*policy::mib)){
                 reclaimed=policy::add_saturated(reclaimed,catalog_.dense_layer_bytes[count-reduced]);--reduced;
             }
             max_blocks=std::min(reduced,dense_gpu_layers_-1);dense_prefill_width_=1;
@@ -1285,6 +1333,11 @@ private:
                 // Do not consume VRAM beyond a small reserved scratch slice.
                 const auto* sparse_setting=std::getenv("ROOTS_RAX_SPARSE_CACHE_MIB");
                 const auto sparse_budget=sparse_setting?policy::parse_memo_mib(sparse_setting):32*policy::mib;
+                const auto sparse_reject_key=reject_key.empty()?std::string{}:reject_key+"|sparse-q6";
+                if(catalog_.dense&&!tested_sparse&&sparse_budget&&roots::rax2::dense_profile::rejected(sparse_reject_key)){
+                    tested_sparse=true;
+                    std::cout<<"rax_sparse_q6_qualification=disabled reason=cached_unprofitable_sparse_route"<<std::endl;
+                }
                 if(catalog_.dense&&!tested_sparse&&sparse_budget&&!dense_rax_->hybrid_percent()&&
                     !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
                     tested_sparse=true;
@@ -1315,7 +1368,10 @@ private:
                             <<" delta_words="<<counters.delta_words<<" reused_words="<<counters.reused_words
                             <<" recomputed_words="<<counters.recomputed_words
                             <<" control_decode_ms="<<control.decode_ms<<" sparse_decode_ms="<<candidate.decode_ms<<std::endl;
-                        if(!keep){fresh_context();dense_rax_->clear_sparse();}
+                        if(!keep){
+                            roots::rax2::dense_profile::remember(sparse_reject_key);
+                            fresh_context();dense_rax_->clear_sparse();
+                        }
                     }
                 }
                 // Exercise real graph replay and late-created JIT shapes
@@ -1428,6 +1484,13 @@ private:
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
+        if(dense_memo_&&dense_memo_retire_pending_){
+            // Graphs reference the cache allocations. Retire their owner
+            // before detaching and releasing mapped memory.
+            recreate_dense_context();dense_memo_.reset();dense_memo_retire_pending_=false;
+            live_chat_prefix_.clear();context_=make_dense_context(capacity_);
+            std::cout<<"rax_dense_operation_memo=disabled reason=no_real_request_reuse"<<std::endl;
+        }
         if(dense_memo_&&dense_memo_->growth_due()){
             recreate_dense_context();dense_memo_->grow();
             context_=make_dense_context(capacity_);
@@ -1472,6 +1535,10 @@ public:
             result.dense_memo_telemetry=true;
             result.dense_memo_lookups=dense_memo_->lookups()-memo_lookups;result.dense_memo_hits=dense_memo_->hits()-memo_hits;
             result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
+            // Do not abandon on tiny prompts. Retire after a substantial
+            // real request if fewer than 0.1% of lookups hit.
+            if(catalog_.dense&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
+                dense_memo_retire_pending_=true;
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
             const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
