@@ -1396,7 +1396,7 @@ private:
             // Builds without that inventory use the full executable hash.
             key<<"|dense-dispatch-abi=1";
             const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),build);
-            dense_memo_->enable_partition_persistence(dense_persist_directory_,id);
+            dense_memo_->configure_partition_archive(dense_persist_directory_,id);
         }catch(const std::exception& e){
             std::cerr<<"rax_dense_memo_persistence=no reason="<<e.what()<<std::endl;
         }
@@ -2146,7 +2146,6 @@ private:
             }
             dense_memo_->admit();
         }
-        enable_dense_persistence();
         if(!dense_rax_)qualify_stock_memo(path);
         reset();qualified_=true;
     }

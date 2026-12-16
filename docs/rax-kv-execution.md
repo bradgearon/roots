@@ -108,3 +108,15 @@ After the independent exact dense memo qualification, `ROOTS_RAX_DENSE_PERSIST=1
 - The persistent KV metadata reference is a separate bounded service, not an authority for live omission until native generation tracking and bounds qualification exist.
 
 Build the standalone targets `rax-attention-evaluation-check`, `rax-attention-evaluation-cuda`, `rax-kv-mesh-check`, `rax-kv-streaming-mesh-cuda`, and `rax-kv-index-archive-check`. The CPU and CUDA mesh fixtures compile once each. Run the cross-model live smoke with persistent and projection memos isolated, then qualify actual stock memo replay separately. These commits have not been CUDA-compiled or benchmarked in the remote editing environment.
+
+### Unified dense partition persistence (Windows / streaming mesh)
+
+The two branches had separately implemented per-tensor persistence. Use the streaming mesh `BasicGeneralMemo` implementation (GPU/mapped storage, bounded adaptive growth, scored admission, one validated restore, one asynchronous checkpoint owner). Both `configure_partition_archive` and the legacy `enable_partition_persistence` refer to the same archive and `partition_dir_`; legacy status accessors are aliases. Configure the optional archive before final admission, then discard qualification records and restore once. The compatibility route supports older hosts attaching at the retired startup boundary after admission. No archive files are removed or migrated by this merge repair; the existing model/ABI identity policy is preserved. Replacing the shared View declaration requires the matching generic CUDA memo kernel; all affected native targets must be rebuilt. The source merge is verified for duplicate state and interface compatibility, not yet CUDA-compiled.
+
+### Parallel mesh math candidate
+
+The original mesh partitions every two rows across producer, scorer and accumulator warps, paying a CTA barrier each clock. The alternative `kv_mesh::launch_parallel` shares the work among all warps: up to 128 rows per tile, direct packed K/V reads, one block maximum/mass reduction, one numerator integration and one set of segment rescaling factors. It preserves exact unpruned attention semantics, masked VMM safety, GQA, supported F16/F32/Q8_0 formats and sinks. It changes floating point order; the existing production policy is unchanged. The CUDA mesh oracle runs both candidates over the same fixtures. The parallel candidate is reserved for the math replay probe until measured qualification.
+
+## Vulkan-first isolated mathematical replay
+
+See [Vulkan real-model math replay](../native/rax-vulkan-math/README.md). The independent Vulkan-only target compares original packed model tensors, RMS reductions, and post-position Q/K/V from stock Vulkan execution with RAX subgroup compute shaders. Transfer queues provide device-local uploads with explicit queue synchronization. Cooperative matrix availability is reported separately; it is not a dependency or an implemented fast path. The CUDA experiments remain available as historical controls but are not used by this target. No decoder-wide speed or quality claim follows from isolated math results.

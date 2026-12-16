@@ -1,0 +1,43 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(set=0,binding=4,std430) readonly buffer Sinks {float sinks[];};
+layout(set=0,binding=5,std430) writeonly buffer O {float output_values[];};
+layout(set=0,binding=6,std430) readonly buffer Partial {float partial[];};
+layout(push_constant) uniform P {
+    uint dk;uint dv;uint tokens;uint heads;uint kh;uint vh;uint mh;uint segments;
+    uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;
+} p;
+shared float factors[128],maximum,den;
+float neginf(){return uintBitsToFloat(0xff800000u);}
+void main(){
+    uint h=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+    uint base=h*p.segments*(p.dv+2u);
+    // Segment count is bounded by 64, so each factor is computed once.
+    if(lane==0u){
+        maximum=p.has_sink!=0u?sinks[h]:neginf();
+        bool invalid=isnan(maximum)||maximum==uintBitsToFloat(0x7f800000u);
+        for(uint i=0u;i<p.segments;++i){
+            float l=partial[base+i*(p.dv+2u)+1u];
+            invalid=invalid||isnan(l)||isinf(l);
+            if(l>0.0)maximum=max(maximum,partial[base+i*(p.dv+2u)]);
+        }
+        den=invalid?uintBitsToFloat(0x7fc00000u):0.0;
+        if(!invalid&&p.has_sink!=0u&&sinks[h]!=neginf())den=exp(sinks[h]-maximum);
+    }
+    barrier();
+    if(lane<p.segments){
+        uint at=base+lane*(p.dv+2u);
+        factors[lane]=partial[at+1u]>0.0?exp(partial[at]-maximum):0.0;
+    }
+    barrier();
+    if(lane==0u)for(uint i=0u;i<p.segments;++i)den=fma(factors[i],partial[base+i*(p.dv+2u)+1u],den);
+    barrier();
+    for(uint d=lane;d<p.dv;d+=128u){
+        float n=0.0;
+        for(uint i=0u;i<p.segments;++i)if(factors[i]!=0.0)
+            n=fma(factors[i],partial[base+i*(p.dv+2u)+2u+d],n);
+        output_values[h*p.dv+d]=den>0.0?n/den:uintBitsToFloat(0x7fc00000u);
+    }
+}

@@ -1,0 +1,25 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer X {float x[];};
+layout(set=0,binding=1,std430) writeonly buffer Y {float y[];};
+layout(push_constant) uniform P {uint width;uint rows;float eps;} p;
+shared float reductions[128],scale;
+void main(){
+    uint row=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+    if(row>=p.rows)return;
+    uint base=row*p.width;
+    float s=0.0;
+    for(uint i=lane;i<p.width;i+=128u)s=fma(x[base+i],x[base+i],s);
+    s=subgroupAdd(s);
+    if(subgroupElect())reductions[gl_SubgroupID]=s;
+    barrier();
+    if(lane==0u){
+        float total=0.0;
+        for(uint i=0u;i<gl_NumSubgroups;++i)total+=reductions[i];
+        scale=inversesqrt(total/float(p.width)+p.eps);
+    }
+    barrier();
+    for(uint i=lane;i<p.width;i+=128u)y[base+i]=x[base+i]*scale;
+}

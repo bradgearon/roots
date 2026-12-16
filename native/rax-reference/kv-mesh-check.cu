@@ -68,6 +68,9 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     Device<float> scratch(mesh::scratch_floats(p));
     auto compare=[&](){
     std::vector<float> result(heads*dv);
+    for(bool parallel:{false,true}){
+    check(parallel?mesh::launch_parallel(p,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
+    check(cudaDeviceSynchronize());
     check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
     double worst=0;
     for(int h=0;h<heads;++h){
@@ -97,8 +100,9 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
             worst=std::max(worst,diff);
         }
     }
-    std::printf("kv_mesh_check dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
-        dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+    std::printf("kv_mesh_check evaluator=%s dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
+        parallel?"parallel":"pipeline",dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+    }
     };
     check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
     compare();
