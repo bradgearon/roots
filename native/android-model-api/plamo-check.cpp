@@ -176,7 +176,8 @@ int main(int argc,char** argv)try{
         std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" prefill_tps="<<(r.prefill_ms>0?1000*r.prompt_tokens.size()/r.prefill_ms:0)<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<"\n";
         std::cout<<"gpu_dispatches="<<execution.gpu_calls()<<" cpu_rows="<<execution.cpu_rows()
                  <<" gpu_rows="<<execution.gpu_rows()<<" overlap_calls="<<execution.overlap_calls()
-                 <<" cpu_ms="<<execution.cpu_ms()<<" gpu_ms="<<execution.gpu_ms()<<std::endl;
+                 <<" cpu_ms="<<execution.cpu_ms()<<" gpu_ms="<<execution.gpu_ms()
+                 <<" residual_calls="<<execution.residual_calls()<<" qualified_cpu_shapes="<<execution.qualified_cpu_shapes()<<std::endl;
         check(!r.text.empty(),"empty real-model translation");
         return 0;
     }
