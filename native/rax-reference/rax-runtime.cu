@@ -1,4 +1,5 @@
 #include "rax-runtime.h"
+#include "sparse-packed-delta.h"
 #include "ready-rcp-reader.h"
 #include "operation-memo-layout.h"
 #include "generic-operation-memo.cuh"
@@ -631,40 +632,43 @@ static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights
     if(result==cudaSuccess&&memo)return generic_memo::save(*memo,tensor,2,x,p.cols,y,p.rows,stream);
     return result;
 }
-// Compare quantized activation blocks on the GPU. A dirty block is
-// recomputed; an unchanged block reuses its original ordered dot operands.
-// Never apply y_old + W*delta in a different floating-point reduction order.
+// Exact sparsity in integer activation-code space. Maintain a compact
+// per-row/part dot dictionary. Reuse unchanged words even if their
+// floating-point activation scale changed; apply a signed integer delta
+// only to changed packed words. A wide delta is recomputed, not clipped.
+using roots::rax2::sparse_delta::Q6Partial;
 __global__ void q6_delta_mask(const std::uint32_t* q,const float2* ds,
-    std::uint32_t* old_q,float2* old_ds,unsigned char* valid,unsigned char* mask,
-    unsigned long long* counts,const std::uint32_t* memo_hit){
+    std::uint32_t* old_q,std::uint32_t* delta_q,unsigned char* modes,
+    unsigned char* valid,unsigned char* mask,unsigned long long* counts,
+    const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
-    const unsigned b=blockIdx.x,i=threadIdx.x;
-    const unsigned qi=b*64+i,di=b*8+i;
+    const unsigned b=blockIdx.x,i=threadIdx.x,qi=b*64+i;
     const bool was_valid=valid[b]!=0;
-    bool changed=!was_valid;
-    if(i<64){
-        const auto value=q[qi];
-        changed|=was_valid&&old_q[qi]!=value;
-        old_q[qi]=value;
-    }
-    bool exceptional=false;
-    if(i<8){
-        const auto value=ds[di];
-        exceptional=value.x<0.0f;
-        changed|=was_valid&&(__float_as_uint(old_ds[di].x)!=__float_as_uint(value.x)||
-            __float_as_uint(old_ds[di].y)!=__float_as_uint(value.y));
-        old_ds[di]=value;
-    }
-    const bool bad=__syncthreads_or(exceptional);
-    const bool dirty=__syncthreads_or(changed);
+    const auto value=q[qi];
+    const auto delta=was_valid?roots::rax2::sparse_delta::difference(old_q[qi],value):
+        roots::rax2::sparse_delta::Word{0,2};
+    old_q[qi]=value;delta_q[qi]=delta.packed;modes[qi]=static_cast<unsigned char>(delta.mode);
+    const bool bad=__syncthreads_or(i<8&&ds[b*8+i].x<0.0f);
+    const unsigned unchanged=__syncthreads_count(delta.mode==0);
+    const unsigned updates=__syncthreads_count(delta.mode==1);
     if(!i){
-        mask[b]=bad?2:dirty?1:0;valid[b]=!bad;
-        atomicAdd(counts+(bad?2:dirty?0:1),1ull);
+        mask[b]=bad?2:!was_valid?3:unchanged==64?0:1;valid[b]=!bad;
+        atomicAdd(counts+(bad?2:unchanged==64?1:0),1ull);
+        if(!bad){
+            atomicAdd(counts+3,static_cast<unsigned long long>(updates));
+            atomicAdd(counts+4,static_cast<unsigned long long>(unchanged));
+            atomicAdd(counts+5,static_cast<unsigned long long>(64-unchanged-updates));
+        }
     }
+}
+__device__ __forceinline__ int q6_word_dot(const std::uint8_t* p,unsigned g,unsigned j,unsigned a,int dot){
+    dot=__dp4a(int(codes4<14>(p,g,j)),int(a),dot);
+    return __dp4a(int(0xe0e0e0e0u),int(a),dot);
 }
 __global__ void projection_q6_delta(const std::uint8_t* w,const float* x,
     const std::uint32_t* q,const float2* ds,float* y,unsigned rows,unsigned blocks,
-    const unsigned char* mask,float2* partial_cache,const std::uint32_t* memo_hit){
+    const unsigned char* mask,const std::uint32_t* delta_q,const unsigned char* modes,
+    Q6Partial* partial_cache,const std::uint32_t* memo_hit){
     if(memo_hit&&*memo_hit)return;
     const unsigned row=blockIdx.x,tid=threadIdx.x,lane=tid%32,part=tid%16;
     if(row>=rows)return;
@@ -673,35 +677,41 @@ __global__ void projection_q6_delta(const std::uint8_t* w,const float* x,
         const auto index=(std::size_t(row)*blocks+b)*16+part;
         const auto* a=q+std::size_t(b)*64;
         const auto* d=ds+std::size_t(b)*8;
+        const auto* dw=delta_q+std::size_t(b)*64;
+        const auto* mode=modes+std::size_t(b)*64;
         const unsigned state=mask[b];
-        if(state==0){
-            const float2 saved=partial_cache[index];
-            v=__fmaf_rn(saved.x,saved.y,v);
-            continue;
-        }
         const auto* p=w+(std::size_t(row)*blocks+b)*QSpec<14>::stride;
         if(state==2){
             v=ordered_accumulate<14>(v,p,part,a,d,x+std::size_t(b)*256,nullptr);
             continue;
         }
-        // This is the same inner and outer FMA sequence as ordered_accumulate<14>.
+        Q6Partial saved{};
+        if(state!=3)saved=partial_cache[index];
+        else saved.scale=std::uint16_t(unsigned(p[208])|(unsigned(p[209])<<8));
         const unsigned g0=8*(part/8)+2*((part%8)/4)+(part%4)/2,j=2*(part%2);
         float scaled=0.0f;
         #pragma unroll
         for(unsigned i=0;i<2;++i){
-            const unsigned g=g0+4*i;
-            int dot=0;
-            #pragma unroll
-            for(unsigned k=0;k<2;++k){
-                const unsigned u=a[4*g+j+k];
-                dot=__dp4a(int(codes4<14>(p,g,j+k)),int(u),dot);
-                dot=__dp4a(int(0xe0e0e0e0u),int(u),dot);
+            const unsigned g=g0+4*i,k0=4*g+j;
+            int dot=saved.dots[i];
+            if(state==3||mode[k0]==2||mode[k0+1]==2){
+                dot=q6_word_dot(p,g,j,a[k0],0);
+                dot=q6_word_dot(p,g,j+1,a[k0+1],dot);
+                saved.dots[i]=static_cast<std::int16_t>(dot);
+            }else if(state==1){
+                if(mode[k0])dot=q6_word_dot(p,g,j,dw[k0],dot);
+                if(mode[k0+1])dot=q6_word_dot(p,g,j+1,dw[k0+1],dot);
+                saved.dots[i]=static_cast<std::int16_t>(dot);
             }
-            int sc=int(p[192+g]);if(sc>=128)sc-=256;
-            scaled=__fmaf_rn(d[g/2].x,float(sc*dot),scaled);
+            if(state==3){
+                int sc=int(p[192+g]);if(sc>=128)sc-=256;
+                saved.scales[i]=static_cast<std::int8_t>(sc);
+            }
+            scaled=__fmaf_rn(d[g/2].x,float(int(saved.scales[i])*dot),scaled);
         }
-        const float scale=scale16(p+208);
-        partial_cache[index]=make_float2(scale,scaled);
+        // Preserve the canonical outer block FMA and reduction schedule.
+        if(state!=0)partial_cache[index]=saved;
+        const float scale=__half2float(__ushort_as_half(saved.scale));
         v=__fmaf_rn(scale,scaled,v);
     }
     __shared__ float partials[96];
@@ -713,7 +723,7 @@ __global__ void projection_q6_delta(const std::uint8_t* w,const float* x,
     if(!lane)y[row]=v;
 }
 static std::size_t q6_delta_partial_offset(const Plan& p) noexcept{
-    return (sizeof(SparseQ6Stats)+p.workspace_bytes+2*(p.cols/256)+7)&~std::size_t(7);
+    return (sizeof(SparseQ6Stats)+2*std::size_t(p.cols)+p.cols/4+2*(p.cols/256)+7)&~std::size_t(7);
 }
 std::size_t sparse_q6_cache_bytes(const Plan& p) noexcept{
     Plan canonical{};
@@ -721,8 +731,8 @@ std::size_t sparse_q6_cache_bytes(const Plan& p) noexcept{
         !prepare(canonical,p.type,p.rows,p.cols,1,p.route)||canonical!=p)return 0;
     const auto offset=q6_delta_partial_offset(p);
     const auto count=std::uint64_t(p.rows)*(p.cols/256)*16;
-    if(count>(SIZE_MAX-offset)/sizeof(float2))return 0;
-    return offset+std::size_t(count)*sizeof(float2);
+    if(count>(SIZE_MAX-offset)/sizeof(Q6Partial))return 0;
+    return offset+std::size_t(count)*sizeof(Q6Partial);
 }
 cudaError_t submit_sparse_q6(const Plan& p,const void* weights,std::size_t weight_bytes,
     const float* x,std::size_t input_bytes,float* y,std::size_t output_bytes,
@@ -747,15 +757,16 @@ cudaError_t submit_sparse_q6(const Plan& p,const void* weights,std::size_t weigh
     auto* ds=reinterpret_cast<float2*>(scratch_base+p.scale_offset);
     auto* bytes=static_cast<std::uint8_t*>(cache);
     auto* previous=bytes+sizeof(SparseQ6Stats);
-    auto* old_q=reinterpret_cast<std::uint32_t*>(previous+p.high_offset);
-    auto* old_ds=reinterpret_cast<float2*>(previous+p.scale_offset);
-    auto* valid=previous+p.workspace_bytes;auto* mask=valid+p.cols/256;
-    auto* partial=reinterpret_cast<float2*>(bytes+q6_delta_partial_offset(p));
+    auto* old_q=reinterpret_cast<std::uint32_t*>(previous);
+    auto* delta_q=reinterpret_cast<std::uint32_t*>(previous+p.cols);
+    auto* modes=previous+2*std::size_t(p.cols);
+    auto* valid=modes+p.cols/4;auto* mask=valid+p.cols/256;
+    auto* partial=reinterpret_cast<Q6Partial*>(bytes+q6_delta_partial_offset(p));
     prepare_q8_1<true><<<(p.cols+127)/128,128,0,stream>>>(x,p.cols,q,ds,nullptr,gate);
     auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
-    q6_delta_mask<<<p.cols/256,64,0,stream>>>(q,ds,old_q,old_ds,valid,mask,reinterpret_cast<unsigned long long*>(cache),gate);
+    q6_delta_mask<<<p.cols/256,64,0,stream>>>(q,ds,old_q,delta_q,modes,valid,mask,reinterpret_cast<unsigned long long*>(cache),gate);
     err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
-    projection_q6_delta<<<p.rows,128,0,stream>>>(static_cast<const std::uint8_t*>(weights),x,q,ds,y,p.rows,p.cols/256,mask,partial,gate);
+    projection_q6_delta<<<p.rows,128,0,stream>>>(static_cast<const std::uint8_t*>(weights),x,q,ds,y,p.rows,p.cols/256,mask,delta_q,modes,partial,gate);
     err=cudaPeekAtLastError();
     if(err==cudaSuccess&&tensor)return generic_memo::save(memo,tensor,2,x,p.cols,y,p.rows,stream);
     return err;
