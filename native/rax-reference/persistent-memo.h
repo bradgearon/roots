@@ -523,6 +523,23 @@ public:
     // Bounded, read-only samples of a single projection. Use the same
     // archive header and payload checks as legacy numerical recovery.
     struct SampleReport {std::uint64_t indexed=0,valid=0,rejected=0;};
+    // Count index entries without reading any operation payload.
+    // Indexed does not imply checksum-valid or numerically qualified.
+    struct IndexReport {std::uint64_t indexed=0,readable=0;};
+    IndexReport inventory(std::uint64_t first,std::uint64_t count){
+        IndexReport out;
+        if(!*this||first>=available_)return out;
+        const auto end=first+std::min(count,available_-first);
+        std::array<std::uint64_t,4096> index{};
+        for(auto at=first;at<end;){
+            const auto n=std::min<std::uint64_t>(index.size(),end-at);
+            if(!read(h_[6]+at*8,index.data(),std::size_t(n)*8))break;
+            out.readable+=n;
+            for(std::uint64_t j=0;j<n;++j)out.indexed+=index[j]!=0;
+            at+=n;
+        }
+        return out;
+    }
     template<class F> SampleReport sample(std::uint64_t first,std::uint64_t count,unsigned limit,F&& visit){
         SampleReport report;
         if(!*this||first>=available_||!limit)return report;

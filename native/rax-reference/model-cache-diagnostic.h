@@ -135,16 +135,21 @@ inline void replay(const Spec& spec,const Source& source,unsigned slots,unsigned
     // read; preserve original expert IDs and full canonical row/column geometry.
     need(p.matrix.expert_bytes<=128ull*1024*1024/ni,"sample expert transfer exceeds 128 MiB");
     Device weights(std::size_t(p.matrix.expert_bytes)*ni);
+    Records mapped_weights(weights.bytes);
     std::vector<std::uint8_t> raw(std::size_t(p.matrix.expert_bytes));
-    std::vector<rt::ExpertRegion> regions(p.matrix.experts);
+    std::vector<rt::ExpertRegion> regions(p.matrix.experts),mapped_regions(p.matrix.experts);
     unsigned unique=0;
     for(unsigned j=0;j<ni;++j){
         const auto id=ids[j];
         if(regions[id].address)continue;
         source.read(spec.offset+std::uint64_t(id)*p.matrix.expert_bytes,raw.data(),raw.size());
-        auto* dest=weights.as<std::uint8_t>()+std::size_t(unique++)*raw.size();
+        const auto offset=std::size_t(unique++)*raw.size();
+        auto* dest=weights.as<std::uint8_t>()+offset;
         ck(cudaMemcpy(dest,raw.data(),raw.size(),cudaMemcpyHostToDevice));
+        std::memcpy(reinterpret_cast<std::uint8_t*>(mapped_weights.host)+offset,raw.data(),raw.size());
         regions[id]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dest)),raw.size()};
+        mapped_regions[id]={std::uint64_t(reinterpret_cast<std::uintptr_t>(
+            reinterpret_cast<std::uint8_t*>(mapped_weights.device)+offset)),raw.size()};
         totals.gguf_bytes+=raw.size();
     }
     Device table(regions.size()*sizeof(rt::ExpertRegion)),x(p.input_bytes),route(p.id_bytes),
@@ -155,12 +160,12 @@ inline void replay(const Spec& spec,const Source& source,unsigned slots,unsigned
         y.get(output.data());status.get(audit.data());
         need(std::all_of(audit.begin(),audit.end(),[](auto n){return n==0;}),"actual routed projection status");
     };
-    auto ordinary=[&]{
+    auto submit_ordinary=[&]{
         ck(rt::submit_routed_indirect(p,table.as<rt::ExpertRegion>(),table.bytes,x.as<float>(),x.bytes,
             route.as<std::int32_t>(),route.bytes,y.as<float>(),y.bytes,status.as<std::uint32_t>(),status.bytes,
             scratch.ptr,scratch.bytes,nullptr));
-        ck(cudaDeviceSynchronize());check();
     };
+    auto ordinary=[&]{submit_ordinary();ck(cudaDeviceSynchronize());check();};
     ordinary(); // warm CUDA before timing
     const auto t=Clock::now();ordinary();const auto uncached=elapsed(t);
     ++totals.compared;
@@ -174,14 +179,16 @@ inline void replay(const Spec& spec,const Source& source,unsigned slots,unsigned
     Records memo(std::size_t(slots)*stride);
     auto meta=std::make_unique<Device>(std::size_t(slots)*8);
     auto bind=[&]{return directory(memo,*meta,slots,stride);};
-    auto execute=[&](bool hit,rt::RoutedPartialMemo partial={}){
+    auto submit_memo=[&](rt::RoutedPartialMemo partial={}){
         rt::OperationMemoView view{memo.device,memo.bytes,slots,meta->as<std::uint32_t>(),1,
             meta->as<std::uint32_t>()+slots};
         ck(rt::submit_routed_indirect_memo(p,table.as<rt::ExpertRegion>(),table.bytes,
             x.as<float>(),x.bytes,route.as<std::int32_t>(),route.bytes,y.as<float>(),y.bytes,
             status.as<std::uint32_t>(),status.bytes,scratch.ptr,scratch.bytes,view,state.as<std::uint32_t>(),
             nullptr,0,nullptr,0,error.as<std::uint32_t>(),nullptr,partial));
-        ck(cudaDeviceSynchronize());check();
+    };
+    auto execute=[&](bool hit,rt::RoutedPartialMemo partial={}){
+        submit_memo(partial);ck(cudaDeviceSynchronize());check();
         std::uint32_t s[2]{},err=0;state.get(s);error.get(&err);
         need(!err&&s[0]==unsigned(hit)&&s[1]<slots,"actual operation memo lookup/admission state");
         need(std::equal(output.begin(),output.end(),expected),"actual operation memo bitwise parity");
@@ -205,6 +212,63 @@ inline void replay(const Spec& spec,const Source& source,unsigned slots,unsigned
     {ps::Store reader(temp,slots,stride,0,0);reader.restore_operations(memo.host);
         need(reader.op_restored()==1&&reader.operation_restore_report().rejected==0,"actual record restart");}
     need(bind()==1,"restart directory count");execute(true);++totals.restart_hits;
+    // Measure the same real activation and expert bytes across placement
+    // modes. Batched device events exclude per-call audit copies and
+    // allocator noise; wall time includes launch and retirement overhead.
+    struct Events{
+        cudaEvent_t begin=nullptr,end=nullptr;
+        Events(){ck(cudaEventCreate(&begin));try{ck(cudaEventCreate(&end));}
+            catch(...){(void)cudaEventDestroy(begin);throw;}}
+        ~Events(){(void)cudaEventDestroy(end);(void)cudaEventDestroy(begin);}
+    } events;
+    constexpr unsigned repeats=64;
+    auto measure=[&](auto&& submit){
+        std::array<double,3> gpu{},wall{};
+        for(unsigned trial=0;trial<gpu.size();++trial){
+            const auto t0=Clock::now();ck(cudaEventRecord(events.begin,nullptr));
+            for(unsigned i=0;i<repeats;++i)submit();
+            ck(cudaEventRecord(events.end,nullptr));ck(cudaEventSynchronize(events.end));
+            wall[trial]=elapsed(t0)*1000/repeats;
+            float ms=0;ck(cudaEventElapsedTime(&ms,events.begin,events.end));gpu[trial]=double(ms)*1000/repeats;
+        }
+        std::sort(gpu.begin(),gpu.end());std::sort(wall.begin(),wall.end());
+        return std::pair<double,double>{gpu[1],wall[1]};
+    };
+    auto mixed=regions;
+    unsigned mapped=0;
+    // Approximate 75% resident routes, preserving repeated expert IDs.
+    const unsigned target=std::max(1u,unique/4);
+    for(unsigned j=0;j<ni&&mapped<target;++j){
+        const auto id=ids[j];
+        if(mixed[id].address==mapped_regions[id].address)continue;
+        mixed[id]=mapped_regions[id];++mapped;
+    }
+    auto bench=[&](const char* placement,const auto& addresses){
+        table.put(addresses.data());
+        ordinary();need(std::equal(output.begin(),output.end(),expected),"placement baseline parity");
+        const auto base=measure(submit_ordinary);check();
+        need(std::equal(output.begin(),output.end(),expected),"batched ordinary parity");
+        execute(true);
+        const auto hit=measure([&]{submit_memo();});check();
+        std::uint32_t flags[2];state.get(flags);
+        need(flags[0]&&std::equal(output.begin(),output.end(),expected),"batched memo hit parity");
+        // Force cold admission of the original real key by resetting
+        // sidecars. The timing includes this explicit diagnostic reset.
+        const auto miss=measure([&]{
+            ck(cudaMemsetAsync(meta->ptr,0,meta->bytes,nullptr));submit_memo();
+        });check();state.get(flags);
+        need(!flags[0]&&flags[1]<slots&&std::equal(output.begin(),output.end(),expected),"batched cold memo parity");
+        need(bind()==1,"benchmark directory count");
+        execute(true);
+        std::cout<<"rax_actual_timing tensor="<<spec.name<<" slot="<<archive_slot<<" placement="<<placement
+            <<" repeats="<<repeats<<" trials=3"
+            <<" ordinary_gpu_us="<<base.first<<" hit_gpu_us="<<hit.first
+            <<" forced_cold_with_reset_gpu_us="<<miss.first
+            <<" ordinary_wall_us="<<base.second<<" hit_wall_us="<<hit.second
+            <<" forced_cold_with_reset_wall_us="<<miss.second<<std::endl;
+    };
+    bench("gpu",regions);bench("mixed",mixed);bench("mapped",mapped_regions);
+    table.put(regions.data());
     // Partial bank is optional and bounded for this diagnostic; no
     // replacement of production admission policy or integer arithmetic.
     const auto partial_bytes=rt::routed_partial_memo_bytes(p);
@@ -251,6 +315,18 @@ inline int run(const char* path,unsigned gpu_layers,const char* explicit_archive
     const auto temp=fs::temp_directory_path()/("rax-real-data-"+std::to_string(Clock::now().time_since_epoch().count()));
     struct Cleanup{fs::path path;~Cleanup(){std::error_code ec;fs::remove_all(path,ec);}} cleanup{temp};
     Counts totals;
+    std::uint64_t indexed=0,readable=0,min_layer=archive.slots,max_layer=0,empty_layers=0,full_layers=0;
+    for(std::size_t layer=0;layer<catalog.specs.size();++layer){
+        const auto inv=reader.inventory(layer*std::uint64_t(archive.slots),archive.slots);
+        indexed+=inv.indexed;readable+=inv.readable;
+        min_layer=std::min(min_layer,inv.indexed);max_layer=std::max(max_layer,inv.indexed);
+        empty_layers+=inv.indexed==0;full_layers+=inv.indexed==archive.slots;
+    }
+    const auto capacity=std::uint64_t(archive.slots)*catalog.specs.size();
+    std::cout<<"rax_actual_archive_inventory indexed_records="<<indexed<<" readable_index_words="<<readable
+        <<" capacity="<<capacity<<" min_per_projection="<<min_layer<<" max_per_projection="<<max_layer
+        <<" empty_projections="<<empty_layers<<" full_projections="<<full_layers
+        <<" payloads_validated=sample_only"<<std::endl;
     unsigned samples=0;
     for(auto layer:layers(catalog)){
         const auto report=reader.sample(layer*std::uint64_t(archive.slots),archive.slots,2,

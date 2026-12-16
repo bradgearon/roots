@@ -67,3 +67,12 @@ native executable compilation. Actual KV graph integration and live scheduling
 are not exercised by this range replay. Use the fast component gate for the
 remaining synthetic edge cases. Report the `rax_actual_*` lines, including
 archive path, counts, exact parity, bytes read and timing.
+
+The real-data diagnostic also counts occupied index entries across all projections
+without scanning their payloads. It measures ordinary, warm memo and forced cold
+admission using 64 repeated submissions, three trials, median CUDA-event and wall
+microseconds per projection. Placement modes use exactly the same real expert
+bytes in VRAM, roughly 75% VRAM / 25% mapped host, and all mapped host. Cold timing
+includes an explicit sidecar reset to force the same recorded key to miss; it is
+not a production admission-rate or token-throughput benchmark. All placements
+are checked against the original recorded result.

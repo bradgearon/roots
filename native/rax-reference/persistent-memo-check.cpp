@@ -60,6 +60,11 @@ int main()try{
     {
         persist::LegacyOperations old(dir/"model.rax",0,slots,stride);
         need(bool(old));std::uint64_t compared=0;
+        const auto inventory=old.inventory(0,slots);
+        need(inventory.indexed==2&&inventory.readable==slots);
+        const auto subset=old.inventory(1,slots);
+        need(subset.indexed==1&&subset.readable==slots-1);
+        need(old.inventory(slots,1).readable==0);
         need(old.visit([&](auto index,const auto& bytes){
             ++compared;return index==5&&std::equal(bytes.begin(),bytes.end(),two.begin());
         })==1&&compared==2);
