@@ -183,6 +183,17 @@ public:
         // immutable deduplication and per-shape validation have completed.
         for(auto& r:routes_){r->f.data.clear();r->plan.expected.clear();}
     }
+    std::string memo_route_identity()const{
+        std::string result="codec-dac";
+        for(const auto& r:routes_)result+="-"+std::to_string(r->plan.rows)+"-"+std::to_string(r->selected);
+        return result;
+    }
+    uint32_t memo_output_shape(uint32_t valid)const{
+        dac_require(exec_&&valid&&valid<=routes_[0]->plan.rows,"shared DAC memo frame extent");
+        auto* r=routes_[0].get();
+        for(const auto& candidate:routes_)if(candidate->plan.rows>=valid)r=candidate.get();
+        return r->plan.rows;
+    }
     uint32_t run(uint32_t valid,std::vector<float>& pcm){
         dac_require(exec_&&valid&&valid<=routes_[0]->plan.rows,"shared DAC frame extent");
         auto* r=routes_[0].get();
