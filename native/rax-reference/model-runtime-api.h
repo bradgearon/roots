@@ -34,6 +34,7 @@ struct Completion {
     std::uint64_t delta_pairs=0,delta_coordinates=0,delta_changed=0,delta_blocks=0,delta_changed_blocks=0,delta_exact_pairs=0,delta_sparse_pairs=0;
     double delta_relative_l2=0;
     std::uint64_t sparse_changed_blocks=0,sparse_reused_blocks=0,sparse_exceptional_blocks=0,sparse_cache_bytes=0;
+    std::uint64_t sparse_delta_words=0,sparse_reused_words=0,sparse_recomputed_words=0;
     std::uint64_t dense_memo_lookups=0,dense_memo_hits=0,dense_memo_bytes=0,dense_memo_used_bytes=0;
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
@@ -1157,12 +1158,14 @@ private:
                         const auto counters=dense_rax_->sparse_stats();
                         exact=exact&&positions==expected.size()&&candidate.tokens==control.tokens&&candidate.stopped==control.stopped;
                         const bool faster=admission::decode_wins(control.decode_ms,candidate.decode_ms,control.decoded_tokens,candidate.decoded_tokens);
-                        const bool keep=exact&&faster&&counters.reused;
+                        const bool keep=exact&&faster&&(counters.reused_words||counters.delta_words);
                         std::cout<<"rax_sparse_q6_qualification="<<(keep?"admitted":"disabled")
                             <<" full_logits="<<(exact?"exact":"mismatch")<<" matrices="<<matrices
                             <<" cache_bytes="<<dense_rax_->sparse_bytes()
                             <<" changed_blocks="<<counters.changed<<" reused_blocks="<<counters.reused
                             <<" exceptional_blocks="<<counters.exceptional
+                            <<" delta_words="<<counters.delta_words<<" reused_words="<<counters.reused_words
+                            <<" recomputed_words="<<counters.recomputed_words
                             <<" control_decode_ms="<<control.decode_ms<<" sparse_decode_ms="<<candidate.decode_ms<<std::endl;
                         if(!keep){fresh_context();dense_rax_->clear_sparse();}
                     }
@@ -1282,6 +1285,7 @@ public:
         }
         const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;
+        const auto sparse_before=dense_rax_?dense_rax_->sparse_stats():rt::SparseQ6Stats{};
         const auto hybrid_before=dense_rax_?dense_rax_->hybrid_calls():0,rows_before=dense_rax_?dense_rax_->hybrid_cpu_rows():0;
         roots::rax2::projection_delta::Tracker delta;
         const auto* delta_setting=std::getenv("ROOTS_RAX_ACTIVATION_DELTA");
@@ -1322,7 +1326,10 @@ public:
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
             const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
-            result.sparse_changed_blocks=d.changed;result.sparse_reused_blocks=d.reused;result.sparse_exceptional_blocks=d.exceptional;
+            result.sparse_changed_blocks=d.changed-sparse_before.changed;result.sparse_reused_blocks=d.reused-sparse_before.reused;
+            result.sparse_exceptional_blocks=d.exceptional-sparse_before.exceptional;
+            result.sparse_delta_words=d.delta_words-sparse_before.delta_words;result.sparse_reused_words=d.reused_words-sparse_before.reused_words;
+            result.sparse_recomputed_words=d.recomputed_words-sparse_before.recomputed_words;
         }
         ++completed_;return result;
     }
