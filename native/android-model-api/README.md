@@ -183,3 +183,31 @@ kernel. `ROOTS_RAX_VK_GEMM=0` selects the existing packed path for
 comparison. Q6_K projections use packed-word vector decoding.
 Dense PLaMo does not have routed experts; the MoE expert-ready group and
 RCP expert promotion caches are not used by this graph.
+
+### Roots Android app
+
+The normal APK build links `libroots_rax_translation.so` through
+`native/android-runtime/CMakeLists.txt`. Local PLaMo requests use the
+same resident owner as the standalone model API. The JNI bridge retains
+the existing verified model download, streaming prefix interface and
+bounded Java inference queue. Its default device selection is
+`gpu@auto+elastic+workers`, with existing CPU-only and explicit worker
+preferences respected. The independently cached legacy brain remains
+available for FunctionGemma and intelligence models without changing its
+JNI ABI. It is not used for local PLaMo translation.
+
+Archives use the app's `getNoBackupFilesDir()/rax-translation` directory
+rather than external model/download storage. The cache identity includes
+the embedded ELF build ID so changes to the native library invalidate
+incompatible numerical state even when Android loads it directly from
+an APK. The APK keeps its existing verified 0.8B translation model.
+Native RAX Vulkan is built by default independently of the legacy
+brain's Vulkan option; `-ProotsEnableRaxVulkan=false` builds CPU-only RAX.
+
+From the repository root, build with `build-android.cmd :app:assembleDebug`
+and install the resulting APK to the intended USB device with
+`adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk`.
+Use Roots' local translation test and inspect `adb -d logcat -s RootsRax`
+for the chosen route, disk cache restoration, reused prompt tokens,
+operation hits, and per-request execution counts. Initial app caches are
+separate from the standalone CLI's archive.
