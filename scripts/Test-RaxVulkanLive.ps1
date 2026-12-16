@@ -6,6 +6,7 @@ param(
     [ValidateRange(0,15)][int]$Device=0,
     [ValidateRange(2,256)][int]$Steps=64,
     [ValidateRange(256,32768)][int]$Context=2048,
+    [ValidateRange(0,8192)][int]$PrefixTokens=0,
     [ValidateRange(1,32)][int]$Jobs=8,
     [switch]$StreamLoader,
     [string]$RootsMap,
@@ -39,7 +40,7 @@ if(!(Test-Path -LiteralPath $exe)){throw 'Live benchmark executable not found'}
 $run=Join-Path $Build ('qualification-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $run -Force|Out-Null
 $ref=Join-Path $run 'stock.logits'
-$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT',
+$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS',
     'WDS_LLAMA_VULKAN_BAR','WDS_LLAMA_VULKAN_BAR_VERIFY','WDS_NVME_GPU_PUBLICATION','WDS_NVME_GPU_PUBLICATION_FAST','WDS_NVME_DEVICE_LOCAL','WDS_NVME_SHARED_STORAGE','WDS_NVME_EARLY_RANGE_ACQUIRE','WDS_NVME_LOAD_LAYER_ORDER','WDS_NVME_ROOTSMAP','WDS_NVME_GPU_PUBLICATION_CACHE')
 $old=@{};foreach($k in $keys){$old[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
 function Set-Mode([string]$p,[string]$s,[string]$m,[string]$segments){
@@ -53,16 +54,17 @@ function Invoke-Run([string]$name,[string]$mode){
     # Capture native stderr together with stdout without turning every
     # normal llama log line into a terminating PowerShell error.
     $previous=$ErrorActionPreference;$ErrorActionPreference='Continue'
-    try { & $exe $Model $Device $Steps $Context $mode $ref 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $path | Where-Object {$_ -match 'rax_vk_|roots graph pipe|WDS Vulkan NVMe gpu_publication'}; $rc=$LASTEXITCODE }
+    try { & $exe $Model $Device $Steps $Context $mode $ref 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $path | Where-Object {$_ -match 'rax_vk_|roots graph pipe|WDS Vulkan NVMe gpu_publication'} | ForEach-Object {Write-Host $_}; $rc=$LASTEXITCODE }
     finally {$ErrorActionPreference=$previous}
     if($rc -ne 0){Write-Warning "$name exited $rc; inspect $path"}
     return $rc
 }
 try{
     $env:ROOTS_VK_RAX_PROMPT=$Prompt;$env:ROOTS_VK_RAX_TRACE='1'
+    $env:ROOTS_VK_RAX_PREFIX_TOKENS=[string]$PrefixTokens
     # Isolate arithmetic first. For ingress compare keep the exact same
     # loader route in stock and RAX cases, with an explicit separate run.
-    foreach($k in $keys | Where-Object {$_ -like 'WDS_*'}){[Environment]::SetEnvironmentVariable($k,'0','Process')}
+    foreach($k in $keys | Where-Object {$_ -like 'WDS_*'}){[Environment]::SetEnvironmentVariable($k,$null,'Process')}
     Remove-Item Env:WDS_NVME_ROOTSMAP -ErrorAction SilentlyContinue
     Remove-Item Env:ROOTS_VK_RAX_INGRESS_PROMPT -ErrorAction SilentlyContinue
     Set-Mode '0' '0' '0' ''

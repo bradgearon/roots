@@ -114,6 +114,19 @@ int main(int argc,char** argv)try{
     std::vector<llama_token> tokens(prompt.size()+64);
     const int n=llama_tokenize(vocab,prompt.data(),int(prompt.size()),tokens.data(),int(tokens.size()),true,false);
     need(n>0&&unsigned(n)+steps+8<=context,"prompt and decode exceed context");tokens.resize(n);
+    if(const char* p=std::getenv("ROOTS_VK_RAX_PREFIX_TOKENS");p&&*p){
+        const auto target=number(p,0,8192);
+        if(target){
+            need(target+steps+8<=context,"requested prefix exceeds context");
+            const auto original=tokens;
+            need(original.size()>1,"cannot extend empty token pattern");
+            while(tokens.size()<target){
+                const size_t i=1+(tokens.size()-original.size())%(original.size()-1);
+                tokens.push_back(original[i]);
+            }
+            tokens.resize(target);
+        }
+    }
     if(record){ref.vocab=nv;ref.steps=steps;ref.prompt=tokens;ref.generated.reserve(steps);ref.logits.reserve(std::size_t(nv)*steps);}
     else need(ref.vocab==nv&&ref.prompt==tokens,"stock reference prompt/model geometry differs");
     auto cp=llama_context_default_params();cp.n_ctx=context;cp.n_batch=128;cp.n_ubatch=128;

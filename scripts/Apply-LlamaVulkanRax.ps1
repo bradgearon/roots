@@ -82,10 +82,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx,
         if(!roots_vk_live_scalar(ctx,compute_ctx,node))
             ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
 '@
-    $s=One $s '        ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);' @'
-        if(!roots_vk_live_projection(ctx,compute_ctx,node))
-            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
-'@
+    # Keep any existing BAR paired-Q6 fusion on the fallback branch.
+    $next=if($s.Contains("// ROOTS_Q6_PAIR_DISPATCH_V1")){"        if (ctx->num_additional_fused_ops == 1 &&"}else{"        ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);"}
+    $anchor="    case GGML_OP_MUL_MAT:`n"+$next
+    $replacement="    case GGML_OP_MUL_MAT:`n        if(roots_vk_live_projection(ctx,compute_ctx,node))break;`n"+$next
+    $s=One $s $anchor $replacement
     $s=One $s '        ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);' @'
         if(!roots_vk_live_mesh(ctx,compute_ctx,node))
             ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);
