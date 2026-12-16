@@ -72,13 +72,16 @@ public:
         std::cerr<<"roots_audio_rax_persistence="<<(failed_?"failed":"flushed")<<" saved_records="<<saved_.load()<<"\n";
     }
     template<class Visitor> void restore(const fs::path& path,unsigned words,Visitor&& visit){
+        bool more=true;
         auto load=[&](const fs::path& file,unsigned shard){
             persist::IndexedArchive archive(file,max_slots,std::size_t(words)*4,0,0,identity_);
             archive.visit_operations([&](std::uint64_t slot,const auto& record){
-                return visit(std::uint64_t(shard)*max_slots+slot,record);
+                more=visit(std::uint64_t(shard)*max_slots+slot,record);
+                return more;
             });
         };
         if(fs::exists(path))load(path,0);
+        if(!more)return;
         if(!fs::exists(path.parent_path()))return;
         const auto prefix=path.filename().string()+".part-";
         std::map<unsigned,fs::path> shards;
@@ -91,7 +94,7 @@ public:
             if(parsed.ec==std::errc{}&&parsed.ptr==end&&shard&&shard<=UINT32_MAX/max_slots)
                 shards.emplace(shard,entry.path());
         }
-        for(const auto& [shard,file]:shards)load(file,shard);
+        for(const auto& [shard,file]:shards){if(!more)break;load(file,shard);}
     }
     void submit(Batch batch){
         if(batch.slots.empty())return;

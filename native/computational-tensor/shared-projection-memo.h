@@ -586,9 +586,12 @@ public:
     void reserve_request(unsigned predictions){
         if(!admitted_||!partitioned_||!elastic_partitions_||!window_)return;
         const auto row_bytes=partition_bytes_/window_;
-        const auto demand=std::min<std::uint64_t>(partition_max,
-            std::uint64_t(max_partition_used_)+predictions);
-        const auto desired=std::max<std::uint64_t>(requested_window_,demand);
+        // A larger persisted window may be full even though only its
+        // bootstrap prefix is resident. Reserve for both the archive tail
+        // and the next request, rather than restoring a full table.
+        const auto occupied=std::max(max_partition_used_,requested_window_);
+        const auto desired=std::min<std::uint64_t>(partition_max,
+            std::uint64_t(occupied)+predictions);
         if(desired<=window_)return;
         const auto maximum=std::min<std::uint64_t>(partition_max,SIZE_MAX/row_bytes);
         std::size_t lo=window_,hi=std::size_t(std::min(desired,maximum));
