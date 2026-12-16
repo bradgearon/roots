@@ -246,6 +246,67 @@ static void sequence_cpu_fixture(const std::filesystem::path& path){
     }
     std::cout<<"roots_plamo_shared_projection=yes serial_calls="<<serial<<" batch_calls="<<serial/2<<std::endl;
 }
+#ifdef __linux__
+static void operation_disk_fixture(const std::filesystem::path& source){
+    namespace om=roots::rax2::operation_memo;
+    const auto path=source.string()+".operation-disk-fixture";
+    struct Cleanup{std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{path};
+    std::filesystem::remove(path);
+    constexpr uint64_t cap=32ull*1024*1024,route=12345;
+    const om::Key key{1,0,2,128,128,1};
+    std::array<unsigned char,512> x{},y{},out{};
+    auto set=[&](unsigned n){
+        std::fill(x.begin(),x.end(),uint8_t(n));
+        std::fill(y.begin(),y.end(),uint8_t(n^0x5a));
+    };
+    {
+        om::HostMemo memo;memo.limit(4096);
+        check(memo.open_disk(path,cap,false,route),"open operation disk");
+        for(unsigned i=0;i<96;++i){set(i);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"save operation disk fixture");}
+        check(memo.evictions()>0&&memo.disk_entries()==96&&memo.bytes()<=4096,"operation RAM eviction");
+        set(0);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y&&memo.disk_hits()==1,"read through after eviction");
+        check(memo.commit_disk(route),"operation disk publication");
+        // An uncommitted record must not be restored as durable.
+        set(120);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"uncommitted operation");
+    }
+    {
+        om::HostMemo memo;memo.limit(4096);check(memo.open_disk(path,cap,true,route),"restore operation disk");
+        check(memo.disk_entries()==96,"restore complete disk directory");
+        for(unsigned i=0;i<96;++i){set(i);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y,"whole-corpus disk replay");}
+        check(memo.disk_hits()==96,"real disk hit counters");
+        set(120);check(!memo.find(key,x.data(),x.size(),out.data(),out.size()),"reject unpublished tail");
+        set(0);x.back()^=1;check(!memo.find(key,x.data(),x.size(),out.data(),out.size()),"verify every activation byte");
+    }
+    {
+        om::HostMemo memo;memo.limit(4096);check(memo.open_disk(path,cap,true,route+1),"open incompatible numerical profile");
+        set(0);check(memo.disk_entries()==0&&!memo.find(key,x.data(),x.size(),out.data(),out.size()),"reject incompatible numerical profile");
+    }
+    std::cout<<"roots_rax_operation_disk_fixture=yes ram_eviction=yes full_corpus_replay=yes exact_bits=yes unpublished_tail_rejected=yes route_seal=yes"<<std::endl;
+}
+#endif
+static void cpu_token_memo_fixture(const std::filesystem::path& path){
+    rt::plamo::ResidentOptions options;options.sequence_lanes=2;options.operation_disk_mib=0;
+    rt::plamo::Resident resident(path,"cpu",32ull*1024*1024,2,64,std::cout,options);
+    auto& model=resident.session().model();using Input=rt::plamo::Model::SequenceInput;
+    const uint32_t a=8,b=11,c=13;
+    const std::array<Input,2> original{{{0,{&a,1},true},{1,{&b,1},true}}};
+    const auto seed=model.advance_many(original);
+    model.reset(0);model.reset(1);
+    const auto& exec=resident.execution();
+    const auto before=exec.cpu_rows(),hits=exec.operation_memo().hits();
+    const std::array<Input,2> swapped{{{1,{&b,1},true},{0,{&a,1},true}}};
+    const auto replay=model.advance_many(swapped);
+    check(replay[0]==seed[1]&&replay[1]==seed[0]&&exec.cpu_rows()==before&&exec.operation_memo().hits()>hits,"CPU token memo reordered batch bypass");
+    model.reset(0);model.reset(1);
+    const auto token_rows=exec.cpu_token_rows(),physical_rows=exec.cpu_rows();
+    const std::array<Input,2> partial{{{0,{&a,1},true},{1,{&c,1},true}}};
+    const auto mixed=model.advance_many(partial);
+    const auto computed=exec.cpu_token_rows()-token_rows;
+    const auto rows=exec.cpu_rows()-physical_rows;
+    check(mixed[0]==seed[0]&&rows>0&&computed==rows,"CPU token memo computes only missing lane");
+    model.reset(0);check(model.step(c)==mixed[1],"compacted miss logit bit parity");
+    std::cout<<"roots_rax_cpu_token_memo=yes reordered_batch_bypass=yes partial_miss_compaction=yes bit_parity=yes"<<std::endl;
+}
 static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
     namespace ep=roots::rax2::elastic;
     const auto selection=ep::parse("gpu@auto+elastic+workers");
@@ -386,6 +447,10 @@ int main(int argc,char** argv)try{
         elastic_cpu_fixture(path,ref);
         sequence_cpu_fixture(path);
         shared_prefix_fixture(path);
+        cpu_token_memo_fixture(path);
+#ifdef __linux__
+        operation_disk_fixture(path);
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
         if(argc==3)persistent_fixture(path);
 #endif
@@ -458,6 +523,7 @@ int main(int argc,char** argv)try{
                 const auto pass_start=clock::now();
                 const auto pass_cpu=execution.cpu_rows(),pass_gpu=execution.gpu_calls();
                 const auto pass_hits=execution.operation_memo().hits(),pass_lookups=execution.operation_memo().lookups();
+                const auto pass_disk=execution.operation_memo().disk_hits(),pass_evictions=execution.operation_memo().evictions(),pass_token_rows=execution.cpu_token_rows();
                 size_t generated=0,prompt_count=0,reused=0,exact=0,match=0,stopped=0;
                 double total_first=0;
                 std::vector<double> latencies;
@@ -465,6 +531,7 @@ int main(int argc,char** argv)try{
                     const unsigned count=std::min(width,sentences-base);
                     const auto before_cpu=execution.cpu_rows(),before_gpu=execution.gpu_calls();
                     const auto before_hits=execution.operation_memo().hits(),before_lookups=execution.operation_memo().lookups();
+                    const auto before_disk=execution.operation_memo().disk_hits(),before_tokens=execution.cpu_token_rows();
                     const auto start=clock::now();
                     std::vector<double> completion_ms(count);
                     for(unsigned i=0;i<count;++i)
@@ -509,6 +576,8 @@ int main(int argc,char** argv)try{
                              <<" gpu_dispatches="<<execution.gpu_calls()-before_gpu
                              <<" operation_hits="<<execution.operation_memo().hits()-before_hits
                              <<"/"<<execution.operation_memo().lookups()-before_lookups
+                             <<" operation_disk_hits="<<execution.operation_memo().disk_hits()-before_disk
+                             <<" cpu_token_rows="<<execution.cpu_token_rows()-before_tokens
                              <<" persistence_enqueue_ms="<<output.front().persist_ms<<std::endl;
                 }
                 const auto elapsed=std::chrono::duration<double,std::milli>(clock::now()-pass_start).count();
@@ -523,6 +592,11 @@ int main(int argc,char** argv)try{
                          <<" full_prefill_hits="<<exact<<"/"<<sentences
                          <<" operation_hits="<<execution.operation_memo().hits()-pass_hits
                          <<"/"<<execution.operation_memo().lookups()-pass_lookups
+                         <<" operation_disk_hits="<<execution.operation_memo().disk_hits()-pass_disk
+                         <<" operation_ram_evictions="<<execution.operation_memo().evictions()-pass_evictions
+                         <<" operation_disk_entries="<<execution.operation_memo().disk_entries()
+                         <<" operation_disk_capacity="<<execution.operation_memo().disk_capacity()
+                         <<" cpu_token_rows="<<execution.cpu_token_rows()-pass_token_rows
                          <<" cpu_rows="<<execution.cpu_rows()-pass_cpu<<" gpu_dispatches="<<execution.gpu_calls()-pass_gpu
                          <<" stopped="<<stopped<<"/"<<sentences<<" replay_match="<<match<<"/"<<sentences
                          <<" prompt_memo_bytes="<<s.prompt_memo_bytes()
