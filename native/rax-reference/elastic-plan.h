@@ -57,6 +57,7 @@ inline std::vector<Chunk> partition(uint64_t rows,uint64_t row_bytes,uint64_t ra
     if(rows-g>cpu_max)g=rows-cpu_max;
     if(g>gpu_max||g>rows)throw std::length_error("RAX packed weight memory budget");
     auto one=fitting_rows(row_bytes,gpu_range);
+    if(row_bytes%4&&one>1&&one%2)--one;
     if(g&&!one)throw std::length_error("RAX Vulkan row exceeds descriptor range");
     std::vector<Chunk> out;
     for(uint64_t at=0;at<g;){
