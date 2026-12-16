@@ -176,10 +176,10 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
     __shared__ __align__(128) unsigned char keys[2][Tile*Row],values[2][Tile*Row];
-    __shared__ Barrier ready[2];
+    __shared__ Barrier ready[2],retired[2],scored[2];
     __shared__ int bulk[2],first_visible,last_visible;
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
-    __shared__ float matrix_scores[Mma?4*Tile:1];
+    __shared__ float matrix_scores[2][Mma?4*Tile:1];
     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
     const int h0=int(blockIdx.x)*group,h=h0+warp;
     const bool active=warp<group;
@@ -230,6 +230,9 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     }
     if(threadIdx.x==0){
         init(&ready[0],1);init(&ready[1],1);
+        // Each of four warps contributes one arrival after its last read.
+        init(&retired[0],4);init(&retired[1],4);
+        if constexpr(Mma){init(&scored[0],1);init(&scored[1],1);}
         ptx::fence_proxy_async(ptx::space_shared);
     }
     __syncthreads();
@@ -244,17 +247,24 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
         const bool cached=bulk[slot]!=0;
         const bool use_mma=Mma&&matrix_ok&&cached;
         if constexpr(Mma){
-            if(use_mma){
-                if(warp==0)mma_scores<D,Tile>(keys[slot],qhi,qlo,group,lane,matrix_scores);
-                if(counters&&threadIdx.x==0)atomicAdd(&counters->mma,1ull);
-                __syncthreads();
+            // The scoring warp publishes only this slot. Other warps need
+            // not wait for an unrelated warp's completion on the next slot.
+            if(warp==0){
+                if(use_mma){
+                    mma_scores<D,Tile>(keys[slot],qhi,qlo,group,lane,matrix_scores[slot]);
+                    if(counters&&lane==0)atomicAdd(&counters->mma,1ull);
+                }
+                __syncwarp();
+                if(lane==0)(void)scored[slot].arrive();
             }
+            while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
+                cuda::device::barrier_native_handle(scored[slot]),phase)){}
         }
         if(active){
             float score=-CUDART_INF_F;
             if(use_mma){
                 if(lane<Tile){
-                    const float dot=matrix_scores[warp*Tile+lane];
+                    const float dot=matrix_scores[slot][warp*Tile+lane];
                     const float bias=mask?__half2float(mask[first+lane]):0.0f;
                     score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
                 }
@@ -299,13 +309,26 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
                 l=fmaf(a,l,mass);m=next;
             }
         }
-        // Consumers retire the slot before the producer reuses it. The
-        // other slot is already in flight: no CTA barrier on DMA readiness.
-        __syncthreads();
-        if(threadIdx.x==0&&t+2<tiles)supply<D,Quant,Tile>(p,&km,&vm,khf,vhf,kh,first+2*Tile,end,
-            keys[slot],values[slot],ready[slot],bulk[slot],counters);
+        // Warp retirement is independent of the other slot. The warp
+        // barrier orders every lane's final shared read before lane zero
+        // releases its credit. Only the producer waits for all four credits.
+        __syncwarp();
+        if(lane==0)(void)retired[slot].arrive();
+        if(threadIdx.x==0&&t+2<tiles){
+            while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
+                cuda::device::barrier_native_handle(retired[slot]),phase)){}
+            supply<D,Quant,Tile>(p,&km,&vm,khf,vhf,kh,first+2*Tile,end,
+                keys[slot],values[slot],ready[slot],bulk[slot],counters);
+        }
     }
-    if(threadIdx.x==0){ready[0].~Barrier();ready[1].~Barrier();}
+    // One final CTA barrier ensures all slots/credits are retired before
+    // invalidating the mbarriers. No block-wide barrier in the tile loop.
+    __syncthreads();
+    if(threadIdx.x==0){
+        ready[0].~Barrier();ready[1].~Barrier();
+        retired[0].~Barrier();retired[1].~Barrier();
+        if constexpr(Mma){scored[0].~Barrier();scored[1].~Barrier();}
+    }
     if(!active)return;
     if(p.segments>1){
         auto* state=partial+(std::size_t(h)*p.segments+seg)*(D+2);
