@@ -72,14 +72,14 @@ public:
 #endif
     }
 #ifdef __linux__
-    bool open_disk(const std::filesystem::path& path,uint64_t budget,bool restore)noexcept{
-        try{disk_=std::make_unique<DiskMemo>(path,budget,restore);return true;}
+    bool open_disk(const std::filesystem::path& path,uint64_t budget,bool restore,uint64_t route_seal)noexcept{
+        try{disk_=std::make_unique<DiskMemo>(path,budget,restore,route_seal);return true;}
         catch(...){disable_disk();return false;}
     }
 #endif
-    bool commit_disk()noexcept{
+    bool commit_disk(uint64_t route_seal)noexcept{
 #ifdef __linux__
-        if(disk_)try{disk_->commit();return true;}catch(...){disable_disk();}
+        if(disk_)try{disk_->commit(route_seal);return true;}catch(...){disable_disk();}
 #endif
         return false;
     }
