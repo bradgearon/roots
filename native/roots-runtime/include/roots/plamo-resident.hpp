@@ -88,9 +88,10 @@ struct MemoryProfile{
         return x+y;
     }
     uint64_t cpu_merge(unsigned batch,bool gpu)const{
-        // CPU candidate/reference output and two-digit activation workspace;
-        // the split path additionally needs a contiguous row-chunk result.
-        return std::max(max_rows*batch,vocab*lanes)*4*(gpu?2:1)+max_cols*batch*3;
+        // FP32 qualification output, optional I8MM bit comparison, and
+        // compacted miss input/output; split placement also needs its
+        // contiguous CPU output. All are lazy, but charge worst-case use.
+        return std::max(max_rows*batch,vocab*lanes)*4*(gpu?4:3)+max_cols*batch*7;
     }
     unsigned fit(unsigned context,uint64_t budget,bool gpu,uint64_t gpu_free,uint64_t range)const{
         // Reserve scratch and KV before assigning packed weights. Leave a
@@ -233,7 +234,7 @@ class Resident {
             const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");
             const char* shared=std::getenv("ROOTS_RAX_VK_SHARED_REDUCTION");
             config<<'|'<<(exact?exact:"auto")<<'|'<<(gemm?gemm:"auto")<<'|'<<(shared?shared:"auto")
-                  <<'|'<<roots::rax2::cpu::has_residual_dot();
+                  <<'|'<<roots::rax2::cpu::has_residual_dot()<<'|'<<roots::rax2::cpu::has_residual_i8mm();
             struct utsname u{};if(::uname(&u)==0)config<<'|'<<u.machine;
 #ifdef ROOTS_MOBILE_VULKAN
             if(device_){
@@ -483,6 +484,8 @@ public:
 #endif
         if(!provider_)provider_=std::make_unique<er::Provider>(owner_,workers_);
         provider_->stable_cpu_routes(true);
+        log<<"roots_rax_cpu_route_policy=stable_per_matrix_family i8mm_available="
+           <<(roots::rax2::cpu::has_residual_i8mm()?"yes":"no")<<std::endl;
         if(!pool_->gpu&&!probed_cpu_routes.empty()){
             auto qualified=roots::rax2::route_profile::encode(probed_cpu_routes,{});
             if(provider_->restore_qualified_routes(qualified.data(),qualified.size()))
