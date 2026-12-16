@@ -421,7 +421,7 @@ public:
         std::cout<<"rax_api_model_loaded=yes omitted_bytes="<<loaded_.omission.omitted_bytes
             <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
             <<" context_capacity="<<capacity_<<" load_ms="<<load_ms
-            <<" packed_format="<<catalog_.packed_format()<<""<<std::endl;
+            <<" packed_format="<<catalog_.packed_format()<<std::endl;
         std::cout<<"rax_parallel_startup="<<(parallel?"yes":"no")
             <<" model_load_ms="<<model_load_ms<<" guard_ms="<<guard_ms
             <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second

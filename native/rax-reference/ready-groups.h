@@ -32,11 +32,14 @@ class Groups {
     std::uint64_t lookups_=0,hits_=0,retired_=0;
     static std::uint64_t add(std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;}
     static bool has(const Mask& mask,std::size_t id){return (mask[id/64]>>(id%64))&1;}
+    static std::size_t checked_experts(std::size_t layers,std::size_t count,std::size_t active){
+        if(!layers||layers>256||!count||count>1024||!active||active>count)throw std::invalid_argument("ready group geometry");
+        return count;
+    }
 public:
     explicit Groups(std::size_t layers,bool predictive=false,std::size_t expert_count=128,std::size_t active_count=8):
-        experts(expert_count),slots(active_count),groups_(layers),heat_(layers*experts),current_(layers*experts),
+        experts(checked_experts(layers,expert_count,active_count)),slots(active_count),groups_(layers),heat_(layers*experts),current_(layers*experts),
         predictive_(predictive){
-        if(!layers||layers>256||!experts||experts>1024||!slots||slots>experts)throw std::invalid_argument("ready group geometry");
         // Avoid an unbounded quadratic predictor for large expert banks.
         if((layers-1)*experts*experts>16u*1024u*1024u)predictive_=false;
         for(auto& layer:groups_)layer.reserve(group_limit);

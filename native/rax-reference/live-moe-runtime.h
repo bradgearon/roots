@@ -113,8 +113,9 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     }
     need(!out.auto_budget||out.workers,"@auto requires +workers");
     std::vector<std::string> names;
-    if(selector=="gpu"){
+    if(selector=="gpu"||selector=="resident"){
         need(out.workers&&gpu_layers&&at!=std::string_view::npos,"gpu selector requires GPU placement and worker budget");
+        need(selector!="resident"||allow_dense,"resident selector requires the model API");
     }else if(selector.starts_with("blk.")){
         const auto dot=selector.find('.',4);
         need(dot!=std::string_view::npos&&roots::rax2::routed_connector::projection_name(selector),"select exact routed gate/up tensor");
@@ -134,7 +135,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         gguf_init_from_file(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
     std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
-    if(selector=="gpu"){
+    if(selector=="gpu"||selector=="resident"){
         // Match the pinned llama suffix placement: select all supported
         // gate/up expert tensors within the requested GPU layer suffix.
         // Actual CUDA graph ownership is still checked by Hook.
@@ -148,7 +149,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         // Preserve graph order (up before gate for separate projections).
         using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned>;
         std::map<Geometry,std::vector<Spec>> groups;
-        for(unsigned l=first;l<layers;++l){
+        for(unsigned l=first;selector=="gpu"&&l<layers;++l){
             const auto prefix="blk."+std::to_string(l);
             for(const auto* suffix:{".ffn_gate_up_exps.weight",".ffn_up_exps.weight",".ffn_gate_exps.weight"}){
                 const auto name=prefix+suffix;
