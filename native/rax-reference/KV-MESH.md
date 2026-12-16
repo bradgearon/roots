@@ -99,3 +99,108 @@ supported peer/transfer events rather than sharing raw pointers across
 address spaces. Keep persistence and migration out of the tile hot path.
 
 The fixed-resident Gemma path now uses the same real VMM owner as paged models. Rebuilding both `roots` and `roots-rax-host` is necessary to expose the new owner and attention readiness fields. The portable KV mesh/index checks remain separate from this CUDA kernel qualification target.
+
+
+## Second pass: mesh + projection memo cooperation
+
+Gemma E4B Q6_K measured 60 tokens/s across 969 output tokens with all 42
+layers on CUDA. Its 24-token projection trial was ~202 ms stock versus
+207 ms RAX, and the mapped-RAM warm memo trial was ~230 ms despite 1,218
+exact hits. It therefore ran stock projections with mesh attention.
+The 26B routed model did restore 4,722 records; on a repeated 328-token
+answer 2,908/10,470 lookups hit (27.8%), reaching 57.1 tokens/s.
+
+This increment:
+- Trim each CTA to the exact non-masked span with a GPU warp reduction,
+  computed on every graph replay. Keep internal masked holes and finite
+  biases intact. Never read masked/uncommitted payloads.
+- Increase tiles from 2 to 4 or 8 tokens for widths up to 256/128;
+  preserve the 3-stage pipeline, register accumulator and bounded scratch.
+- Put dense tensor-local memo records, dirty state and lookup counters
+  in VRAM when enough headroom remains. GPU directory and exact
+  activation checks are retained; counters/occupancy are read only at
+  retired boundaries. ROOTS_RAX_DENSE_MEMO_STORAGE=auto|gpu|mapped
+  selects automatic GPU admission, required GPU, or mapped-RAM control.
+- Use shuffle XOR reductions for generic memo fingerprints; retain exact
+  full input comparison, record ABI and output bits. No hash-only hits.
+- Allow near-neutral projection candidates (up to 10% slower uncached)
+  to attempt the real memo qualification, but keep the original strict
+  cold/warm throughput and exact-logit gates for actual admission.
+
+This is still a single-context sequential autoregressive decoder. The
+three attention movements consume graph-published projection outputs;
+the projection producer is not yet fused into the same live kernel.
+The new dense GPU memo is session-local, not a new persistence format.
+Changing numerical libraries may invalidate existing routed archives
+under the conservative numerical-build identity. Do not bypass it.
+
+Performance target (single sequence, actual generated tokens): 400 t/s
+for RAX projections and 500 t/s jointly. Measure cold and warm,
+fresh and growing context, identical prompt/continuation, output parity,
+KV reuse, physical bytes read, actual replay count and GPU timings.
+For a 256-bit, 15 GHz DDR effective clock interface the theoretical
+bandwidth is approximately 960 GB/s; 500 t/s permits at most 1.92 GB
+of external reads/token even before overhead. The logged ~4.06 GB
+model extent is not its measured active read volume. Novel dense
+activations generally have low exact reuse; hitting this target may
+require exact speculative verification, avoiding output-logit host
+transfers, fused quantized projections, or other measured weight-read
+reductions. No throughput gain is claimed before CUDA testing.
+
+Compare the same fixed model and prompts with:
+- ROOTS_RAX_FIXED_PROFILE=stock and --attention stock (baseline)
+- ROOTS_RAX_FIXED_PROFILE=stock and --attention mesh (mesh only)
+- ROOTS_RAX_FIXED_PROFILE=auto and --attention stock (RAX only, qualified)
+- ROOTS_RAX_FIXED_PROFILE=auto and --attention mesh (joint, qualified)
+
+For requalification use ROOTS_RAX_REQUALIFY=1. Test both mapped and GPU
+memo storage and repeat the same input and output horizon before novel
+prompts. The stock projection fallback remains intentional when the
+qualified path is slower; nonzero mesh submissions are not proof that
+the RAX projection route is admitted.
+
+
+## Persistent dense GPU operation cache
+
+The same exact tensor-local record ABI now has a persistent owner for
+qualified fixed-resident RAX models. Startup trials use an empty cache;
+only after all numerical checks and the final selected projection profile
+does the runtime restore checksum-verified records under a full model-byte,
+numerical-library, hardware and route identity. Records are restored
+directly into the selected GPU or mapped tier. Slot geometry remains
+bounded by the configured memory budget and existing retained window.
+GPU-local lookup/save carry the fingerprint in a third state word and
+avoid redundant hash reductions and system-scope fences on ordered
+device-only records. Mapped/RCT record behavior remains unchanged.
+
+Dirty records are snapshotted at retired request boundaries with a
+16 MiB/request transfer budget and a bounded nonblocking writer queue.
+On backpressure dirty records remain pending; shutdown drains the writer.
+Growth preserves pending dirty flags. No file access is inserted into
+a projection kernel or token decode. Archive compatibility remains
+conservative across numerical builds; incompatible records stay on disk,
+not silently imported. Actual novel-activation hit rate is not guaranteed.
+
+Default ROOTS_RAX_DENSE_MEMO_POLICY=performance retains the measured
+throughput requirement. For explicit full-logit-qualified diagnostic
+cache use set ROOTS_RAX_DENSE_MEMO_POLICY=exact and ROOTS_RAX_REQUALIFY=1.
+This can deliberately select a slower route to measure and populate the
+cache; it is not a speed claim. Never bypass full-logit equality or
+nonzero replay-hit validation.
+
+Readiness reports dense_memo_persistent, dense_memo_restored_records,
+dense_memo_queued_records and dense_memo_saved_records. A nonzero restored
+count on a fresh process is the persistence check. Live exact hits still
+depend on activation equality, and prefill can be independently batched.
+
+
+The retained dense window now grows by memory budget and observed reuse,
+rather than the old 32-slot cap. The existing archive's 4096-slot wire
+geometry is the upper bound per tensor; exact diagnostic mode attempts
+all eligible answer-producing operations, not only the first window.
+The scan-resistant admission policy favors previously reused records and
+ages priority at retired request boundaries. Hashes only select candidates:
+every hit still compares every input word. Stock batched prefill remains
+separate. Performance mode restricts the active answer window and measures
+the actual cache against uncached execution even when the projection-only
+candidate already won.

@@ -10,7 +10,9 @@
 
 namespace roots::rax2::kv_mesh {
 enum class Format : int { f16, f32, q8_0 };
-constexpr int tile_tokens=2;
+// Bound shared-memory usage to about 24 KiB per CTA, while increasing
+// pipeline granularity for common attention dimensions.
+template<int MaxD> constexpr int tile_width=MaxD<=128?8:MaxD<=256?4:2;
 constexpr int slots=3;
 constexpr int block_threads=128; // load, two scoring warps, integrate
 constexpr int q8_block_bytes=34; // ggml Q8_0: fp16 scale, 32 signed bytes
@@ -78,8 +80,32 @@ static __global__ void pipeline(Params p,float* partial) {
     const int kh=h/(p.heads/p.key_heads),vh=h/(p.heads/p.value_heads);
     const char* mask=p.mask?p.mask+std::size_t(h%p.mask_heads)*p.mask_head_stride:nullptr;
     const int lane=int(threadIdx.x)&31, role=int(threadIdx.x)>>5;
-    const int begin=int(std::int64_t(p.tokens)*segment/p.segments);
-    const int end=int(std::int64_t(p.tokens)*(segment+1)/p.segments);
+    constexpr int tile_tokens=tile_width<MaxD>;
+    int begin=int(std::int64_t(p.tokens)*segment/p.segments);
+    int end=int(std::int64_t(p.tokens)*(segment+1)/p.segments);
+    // Derive the exact visible span on-device on EVERY replay. GGML KV
+    // extents contain padding and SWA masks; they are not live-token counts.
+    // No host read or cached mask bound may become stale during graph replay.
+    __shared__ int first_visible,last_visible;
+    if(mask){
+        if(threadIdx.x==0){first_visible=end;last_visible=begin-1;}
+        __syncthreads();
+        int first=end,last=begin-1;
+        const auto* row=reinterpret_cast<const __half*>(mask);
+        for(std::int64_t i=std::int64_t(begin)+threadIdx.x;i<end;i+=block_threads){
+            if(__half2float(row[i])!=-CUDART_INF_F){
+                first=min(first,int(i));last=max(last,int(i));
+            }
+        }
+        for(int offset=16;offset>0;offset>>=1){
+            first=min(first,__shfl_down_sync(0xffffffffu,first,offset));
+            last=max(last,__shfl_down_sync(0xffffffffu,last,offset));
+        }
+        if(lane==0&&last>=begin){atomicMin(&first_visible,first);atomicMax(&last_visible,last);}
+        __syncthreads();
+        begin=first_visible;
+        end=max(begin,last_visible+1);
+    }
     const int tiles=(end-begin)/tile_tokens+((end-begin)%tile_tokens!=0);
 
     // Three independently owned slots. At clock t the producer writes t,
@@ -100,7 +126,7 @@ static __global__ void pipeline(Params p,float* partial) {
             reinterpret_cast<const float*>(p.query+std::size_t(h)*p.query_head_stride)[d]:0.0f;
     }
 
-    for(int clock=0;clock<tiles+2;++clock) {
+    for(int clock=0;clock<(tiles?tiles+2:0);++clock) {
         if(role==0 && clock<tiles) {
             const int slot=clock%slots;
             #pragma unroll
@@ -117,7 +143,9 @@ static __global__ void pipeline(Params p,float* partial) {
                 for(int d=lane;d<p.dv;d+=32)values[slot][t][d]=read_component(p.v,vh,token,d);
             }
         } else if((role==1||role==2)&&clock>0&&clock-1<tiles) {
-            const int slot=(clock-1)%slots,t=role-1;
+            const int slot=(clock-1)%slots;
+            #pragma unroll
+            for(int t=role-1;t<tile_tokens;t+=2){
             const float bias=biases[slot][t];
             float s=-CUDART_INF_F;
             if(bias!=-CUDART_INF_F) {
@@ -135,14 +163,18 @@ static __global__ void pipeline(Params p,float* partial) {
                 }
             }
             if(lane==0)scores[slot][t]=s;
+            }
         } else if(role==3&&clock>1&&clock-2<tiles) {
             const int slot=(clock-2)%slots;
             #pragma unroll
             for(int t=0;t<tile_tokens;++t) {
                 const float s=scores[slot][t];
                 if(s==-CUDART_INF_F)continue;
-                float next,a,b;
-                coefficients(m,l,s,1.0f,next,a,b);
+                float next=0.0f,a=0.0f,b=0.0f;
+                if(lane==0)coefficients(m,l,s,1.0f,next,a,b);
+                next=__shfl_sync(0xffffffffu,next,0);
+                a=__shfl_sync(0xffffffffu,a,0);
+                b=__shfl_sync(0xffffffffu,b,0);
                 #pragma unroll
                 for(int j=0;j<MaxD/32;++j) {
                     const int d=j*32+lane;

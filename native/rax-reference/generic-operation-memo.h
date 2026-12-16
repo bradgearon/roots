@@ -24,6 +24,10 @@ struct View {
     std::uint32_t* fingerprints=nullptr;
     // Optional device-local, decaying reuse scores for adaptive tensor tables.
     std::uint32_t* scores=nullptr;
+    // Device-only owner: state has three words; word 2 is the lookup hash.
+    // Ordered kernels publish to device memory, not a concurrent host reader.
+    bool device_local=false;
+    bool priority_retention=false;
     bool eligible(std::size_t nx,std::size_t ny)const noexcept{
         const auto n=extent(nx,ny);
         return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;

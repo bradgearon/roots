@@ -75,6 +75,26 @@ int main()try{
     for(unsigned k=97;k<=large_slots;++k)call(adaptive,20,k,false);
     for(unsigned k=0;k<8;++k)call(adaptive,20,1,true);
     call(adaptive,20,129,false);call(adaptive,20,1,true);
+    // Same exact key/output bits with device-only state and no system fences.
+    std::uint32_t* local_state=nullptr;ok(cudaMalloc(&local_state,12));
+    auto local=adaptive;local.state=local_state;local.device_local=true;
+    call(local,20,1,true);call(local,20,0xabcdef01u,false);call(local,20,0xabcdef01u,true);
+    // Priority retention: a large scan cannot turn hash matches into hits.
+    auto priority=local;priority.priority_retention=true;
+    ok(cudaMemset(large_rec,0,large_slots*stride*4));ok(cudaMemset(large_dir,0,large_slots*4));
+    ok(cudaMemset(scores,0,large_slots*4));
+    for(unsigned k=1;k<=large_slots;++k)call(priority,21,k,false);
+    call(priority,21,1,true);
+    for(unsigned k=large_slots+1;k<large_slots+300;++k)call(priority,21,k,false);
+    call(priority,21,1,true);
+    // The small fast path uses the same admission semantics.
+    auto small=priority;small.slots=8;
+    ok(cudaMemset(large_rec,0,8*stride*4));ok(cudaMemset(large_dir,0,8*4));ok(cudaMemset(scores,0,8*4));
+    for(unsigned k=1;k<=8;++k)call(small,22,k,false);
+    call(small,22,1,true);
+    for(unsigned k=9;k<100;++k)call(small,22,k,false);
+    call(small,22,1,true);
+    ok(cudaFree(local_state));
     ok(cudaFree(scores));ok(cudaFree(large_dir));ok(cudaFree(large_dirty));ok(cudaFree(large_rec));
     ok(cudaFree(enabled));ok(cudaFree(directory));
     cudaFree(counters);cudaFree(y);cudaFree(x);cudaFree(state);cudaFree(dirty);cudaFree(rec);

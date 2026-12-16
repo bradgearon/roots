@@ -5,6 +5,19 @@
 namespace roots::rax2::generic_memo {
 // All calls on a single ordered stream; no host round trip, allocation,
 // or synchronization. Fully checked exact keys, not hash-only hits.
+static __device__ __forceinline__ unsigned block_xor(unsigned h,unsigned* scratch){
+    const unsigned lane=threadIdx.x&31u,warp=threadIdx.x>>5;
+    for(unsigned d=16;d;d>>=1)h^=__shfl_down_sync(0xffffffffu,h,d);
+    if(!lane)scratch[warp]=h;
+    __syncthreads();
+    if(warp==0){
+        h=lane<8?scratch[lane]:0;
+        for(unsigned d=16;d;d>>=1)h^=__shfl_down_sync(0xffffffffu,h,d);
+        if(!lane)scratch[0]=h;
+    }
+    __syncthreads();
+    return scratch[0];
+}
 static __global__ void find_record(View v,unsigned tensor,unsigned op,
     const std::uint32_t* x,unsigned nx,std::uint32_t* y,unsigned ny){
     __shared__ unsigned hashes[256],first,width,mask,bad,selected,fp,empty;
@@ -12,11 +25,7 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
     if(v.enabled&&!*v.enabled){if(!tid){v.state[0]=0;v.state[1]=v.slots;}return;}
     unsigned h=0;
     for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
-    }
+    h=block_xor(h,hashes);
     if(!tid){
         h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
@@ -42,9 +51,18 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
         const auto hits=mask&~bad;
         selected=hits?first+unsigned(__ffs(int(hits))-1):
             empty<v.slots?empty:v.retain?v.slots:operation_memo::victim(hashes[0],{first,width});
+        if(v.priority_retention&&v.scores){
+            const auto priority=operation_memo::key_priority(fp);
+            if(hits)operation_memo::priority_reward(v.scores,selected,priority);
+            else{
+                if(empty==v.slots)selected=operation_memo::admission_slot(hashes[0],{first,width},v.scores,priority,v.slots);
+                if(selected<v.slots)v.scores[selected]=operation_memo::admitted_priority(priority);
+            }
+        }
         v.state[0]=hits!=0;v.state[1]=selected;
+        if(v.device_local)v.state[2]=fp;
         ++v.counters[0];if(hits)++v.counters[1];
-        __threadfence_system();
+        if(!v.device_local)__threadfence_system();
     }
     __syncthreads();
     if(mask&~bad){
@@ -61,11 +79,7 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
     if(v.enabled&&!*v.enabled){if(!tid){v.state[0]=0;v.state[1]=v.slots;}return;}
     unsigned h=0;
     for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
-    }
+    h=block_xor(h,hashes);
     if(!tid){
         h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
@@ -103,13 +117,23 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
     }
     __syncthreads();
     if(!tid){
-        if(hit)operation_memo::reward(v.scores,selected);
-        else if(empty<v.slots)selected=empty;
-        else selected=operation_memo::retained_victim(hashes[0],{0,v.slots},v.scores);
-        if(!hit&&v.scores)v.scores[selected]=1;
+        if(v.priority_retention&&v.scores){
+            const auto priority=operation_memo::key_priority(fp);
+            if(hit)operation_memo::priority_reward(v.scores,selected,priority);
+            else{
+                selected=empty<v.slots?empty:operation_memo::admission_slot(hashes[0],{0,v.slots},v.scores,priority,v.slots);
+                if(selected<v.slots)v.scores[selected]=operation_memo::admitted_priority(priority);
+            }
+        }else{
+            if(hit)operation_memo::reward(v.scores,selected);
+            else if(empty<v.slots)selected=empty;
+            else selected=operation_memo::retained_victim(hashes[0],{0,v.slots},v.scores);
+            if(!hit&&v.scores)v.scores[selected]=1;
+        }
         v.state[0]=hit;v.state[1]=selected;
+        if(v.device_local)v.state[2]=fp;
         ++v.counters[0];if(hit)++v.counters[1];
-        __threadfence_system();
+        if(!v.device_local)__threadfence_system();
     }
     __syncthreads();
     if(hit){
@@ -123,11 +147,10 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
     const unsigned tid=threadIdx.x,k=v.state[1];
     __shared__ unsigned hashes[256];
     unsigned h=0;
-    for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
+    if(v.device_local)h=v.state[2];
+    else{
+        for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
+        h=block_xor(h,hashes);
     }
     auto* r=v.records+std::size_t(k)*v.stride;
     if(!tid){r[0]=0;r[1]=tensor;r[2]=op;r[3]=nx;r[4]=ny;}
@@ -136,18 +159,22 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
     for(unsigned i=tid;i<ny;i+=256)r[header_words+nx+i]=y[i];
     // Padding never retains another tensor's older result.
     for(unsigned i=header_words+nx+ny+tid;i<v.stride;i+=256)r[i]=0;
-    __threadfence_system();__syncthreads();
+    if(!v.device_local)__threadfence_system();
+    __syncthreads();
     if(!tid){
-        h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
+        if(!v.device_local)h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
-        r[0]=h?h:1;__threadfence_system();v.dirty[k]=1;__threadfence_system();
+        r[0]=h?h:1;
+        if(!v.device_local)__threadfence_system();
+        v.dirty[k]=1;
+        if(!v.device_local)__threadfence_system();
         if(v.fingerprints)v.fingerprints[k]=h?h:1;
     }
 }
 inline cudaError_t lookup(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
                           float* y,unsigned ny,cudaStream_t stream){
     if(!v.eligible(nx,ny))return cudaErrorInvalidValue;
-    if(v.retain&&v.scores&&v.fingerprints)
+    if(v.retain&&v.scores&&v.fingerprints&&(!v.priority_retention||v.slots>32))
         find_adaptive_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
             reinterpret_cast<std::uint32_t*>(y),ny);
     else {

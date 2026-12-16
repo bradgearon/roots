@@ -19,7 +19,8 @@ template<class T> struct Device {
 struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
-static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap){
+static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
+                bool padded=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -45,7 +46,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         }
     };
     encode(k,kh,kq);encode(v,vh,vq);
-    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(n>1&&i%7==0)?
+    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(padded&&(i<n/3||i>=n/2))||(n>1&&i%7==0)?
         -INFINITY:float(i%5)*-0.125f);
     Device<float> dq(q.size()),ds(with_sink?sinks.size():0),out(heads*dv);
     Device<__half> dkh(quant?0:kh.size()),dvh(quant?0:vh.size()),dm(mask.size());
@@ -65,7 +66,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     p.dk=dk;p.dv=dv;p.tokens=n;p.heads=heads;p.key_heads=kv_heads;p.value_heads=kv_heads;p.mask_heads=1;
     p.segments=segments;p.scale=1.0f/std::sqrt(float(dk));p.softcap=softcap;
     Device<float> scratch(mesh::scratch_floats(p));
-    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
+    auto compare=[&](){
     std::vector<float> result(heads*dv);
     check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
     double worst=0;
@@ -98,6 +99,30 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     }
     std::printf("kv_mesh_check dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
         dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+    };
+    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
+    compare();
+    if(padded){
+        // Capture addresses and launch geometry once. Change which cells are
+        // visible without recapturing; both newly visible and retired cells
+        // must affect the output on replay.
+        cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+        check(mesh::launch(p,scratch.p,stream));
+        check(cudaStreamEndCapture(stream,&graph));
+        check(cudaGraphInstantiateWithFlags(&exec,graph,0));
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        for(int i=0;i<n;++i)mask[i]=__float2half_rn(i<n/2||i%11==0?
+            -INFINITY:float(i%3)*-0.25f);
+        dm.upload(mask);
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        for(auto& value:mask)value=__float2half_rn(-INFINITY);
+        dm.upload(mask);
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
+        std::puts("rax_kv_mesh_graph_replay=mask_changed_exact_span");
+    }
 }
 int main(){
     int devices=0;auto status=cudaGetDeviceCount(&devices);
@@ -111,6 +136,10 @@ int main(){
         run(512,512,259,4,true,false,true,8);
         run(128,64,257,5,false,true,false,0);
         run(128,64,257,5,false,true,true,0);
+        // Long padded/sliding extents with internal holes and empty segments.
+        run(128,128,2049,7,false,false,false,0,true);
+        run(256,256,2049,9,true,false,true,12,true);
+        run(512,512,513,4,true,false,false,0,true);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
