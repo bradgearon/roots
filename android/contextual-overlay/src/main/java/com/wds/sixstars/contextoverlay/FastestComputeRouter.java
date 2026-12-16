@@ -209,7 +209,7 @@ final class FastestComputeRouter implements TranslationProvider {
         return prefs.enabled()&&prefs.desktopTranslationEnabled()&&key.equals(OverlayTranslationKeyStore.read(app))&&
             (TranslationRoutePolicy.tunneled(base)?prefs.externalTranslationEnabled():base.equals(prefs.bridgeUrl()));
     }
-    private String localProfile(){return "local:"+(prefs.localVulkanEnabled()?"vulkan:":"cpu:")+prefs.localThreads();}
+    private String localProfile(){return "local:rax:"+(prefs.localVulkanEnabled()?"auto:":"cpu:")+prefs.localThreadSetting();}
     private static String bucket(String route,int chars){return route+":"+(chars<=40?0:chars<=160?1:chars<=400?2:3);}
     private synchronized void observe(String route,int chars,long ms){
         if(timings.size()>128)timings.clear();

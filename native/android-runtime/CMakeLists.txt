@@ -12,3 +12,6 @@ elseif(ROOTS_ENABLE_TREE)
     add_subdirectory("../tree-core" tree)
 endif()
 add_subdirectory("../expression" expression)
+# Independent from the legacy (possibly prebuilt) brain. Local PLaMo
+# translations now use the same resident native owner as the model API.
+add_subdirectory("../android-model-api/app" rax-translation)
