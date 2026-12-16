@@ -24,9 +24,26 @@ class ResidentMemo {
             return true;
         }
     };
+    struct MappedAllocation {
+        void* host=nullptr;void* device=nullptr;
+        ~MappedAllocation(){if(host)(void)cudaFreeHost(host);}
+        MappedAllocation()=default;MappedAllocation(const MappedAllocation&)=delete;
+        void swap(MappedAllocation& other)noexcept{std::swap(host,other.host);std::swap(device,other.device);}
+        bool allocate(std::size_t n){
+#ifdef _WIN32
+            MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+            if(GlobalMemoryStatusEx(&memory)&&memory.ullAvailPhys<n+512ull*1024*1024)return false;
+#endif
+            if(cudaHostAlloc(&host,n,cudaHostAllocMapped)!=cudaSuccess){(void)cudaGetLastError();return false;}
+            if(cudaHostGetDevicePointer(&device,host,0)!=cudaSuccess){
+                (void)cudaFreeHost(host);host=device=nullptr;(void)cudaGetLastError();return false;
+            }
+            std::memset(host,0,n);return true;
+        }
+    };
     using Key=std::tuple<std::uint64_t,std::uint64_t,std::uintptr_t,unsigned,unsigned,unsigned,unsigned>;
     struct Entry {
-        Allocation data;generic_memo::View view{};unsigned id=0;
+        MappedAllocation data;Allocation directory;generic_memo::View view{};unsigned id=0;
         fs::path path;bool grow=false;
     };
     std::map<Key,std::unique_ptr<Entry>> entries_;
@@ -41,12 +58,12 @@ class ResidentMemo {
     std::uint64_t restored_=0;
     static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
     static std::size_t bytes(unsigned slots,unsigned words){return std::size_t(slots)*(words+3)*4;}
-    generic_memo::View view(Allocation& data,unsigned slots,unsigned words)const{
-        auto* base=static_cast<std::uint32_t*>(data.ptr);
+    generic_memo::View view(MappedAllocation& data,Allocation& directory,unsigned slots,unsigned words)const{
+        auto* base=static_cast<std::uint32_t*>(data.device);
         auto* ctrl=static_cast<std::uint32_t*>(control_.ptr);
         generic_memo::View v{base,base+std::size_t(slots)*words,
                  reinterpret_cast<std::uint64_t*>(ctrl+4),ctrl,slots,words};
-        v.enabled=ctrl+2;v.retain=true;v.fingerprints=v.dirty+slots;v.scores=v.fingerprints+slots;
+        v.enabled=ctrl+2;v.retain=true;v.fingerprints=static_cast<std::uint32_t*>(directory.ptr);v.scores=v.fingerprints+slots;
         return v;
     }
     static bool valid_record(const std::uint32_t* r,unsigned words,unsigned nx,unsigned ny){
@@ -73,7 +90,7 @@ public:
         fs::create_directories(directory_);
         archive_=std::make_unique<ProjectionArchive>(std::move(identity));
         std::cerr<<"roots_audio_rax_persistence=enabled path="<<directory_.string()<<" initial_slots="<<slots
-                 <<" capacity_bytes="<<budget_<<"\n";
+                 <<" capacity_bytes="<<budget_<<" mapped_ram=yes\n";
     }
     ~ResidentMemo(){
         try{checkpoint(false);}catch(const std::exception& e){std::cerr<<"roots_audio_rax_persistence=failed reason="<<e.what()<<"\n";}
@@ -118,15 +135,15 @@ public:
             }
             return true;
         });
-        if(!e->data.allocate(bytes(slots,words))){allocation_failed_=true;return {};}
-        e->id=unsigned(entries_.size()+1);e->view=view(e->data,slots,words);
+        if(!e->data.allocate(std::size_t(slots)*(words+1)*4)||!e->directory.allocate(std::size_t(slots)*8)){allocation_failed_=true;return {};}
+        e->id=unsigned(entries_.size()+1);e->view=view(e->data,e->directory,slots,words);
         if(!records.empty()){
-            std::vector<std::uint32_t> table(std::size_t(slots)*words),fp(slots),scores(slots);
+            auto* table=static_cast<std::uint32_t*>(e->data.host);
+            std::vector<std::uint32_t> fp(slots),scores(slots);
             for(const auto& record:records){
-                std::copy(record.second.begin(),record.second.end(),table.begin()+std::size_t(record.first)*words);
+                std::copy(record.second.begin(),record.second.end(),table+std::size_t(record.first)*words);
                 fp[record.first]=record.second[0];scores[record.first]=1;
             }
-            ck(cudaMemcpy(e->view.records,table.data(),table.size()*4,cudaMemcpyHostToDevice));
             ck(cudaMemcpy(e->view.fingerprints,fp.data(),slots*4,cudaMemcpyHostToDevice));
             ck(cudaMemcpy(e->view.scores,scores.data(),slots*4,cudaMemcpyHostToDevice));
             restored_+=records.size();
@@ -141,22 +158,20 @@ public:
         bool due=false;
         for(auto& item:entries_){
             auto& e=*item.second;const auto v=e.view;
-            std::vector<std::uint32_t> directory(std::size_t(v.slots)*2);
-            ck(cudaMemcpy(directory.data(),v.dirty,directory.size()*4,cudaMemcpyDeviceToHost));
+            const auto* table=static_cast<const std::uint32_t*>(e.data.host);
+            auto* dirty=static_cast<std::uint32_t*>(e.data.host)+std::size_t(v.slots)*v.stride;
             ProjectionArchive::Batch batch;batch.path=e.path;batch.words=v.stride;
             unsigned occupied=0;
             for(unsigned i=0;i<v.slots;++i){
-                if(directory[v.slots+i])++occupied;
-                if(directory[i])batch.slots.push_back(i);
+                if(table[std::size_t(i)*v.stride])++occupied;
+                if(dirty[i])batch.slots.push_back(i);
             }
             if(batch.slots.empty())continue;
             const auto stride=std::size_t(v.stride)*4;
-            std::vector<std::uint32_t> table(std::size_t(v.slots)*v.stride);
-            ck(cudaMemcpy(table.data(),v.records,table.size()*4,cudaMemcpyDeviceToHost));
             batch.records.resize(batch.slots.size()*stride);
             for(std::size_t i=0;i<batch.slots.size();++i)
-                std::memcpy(batch.records.data()+i*stride,table.data()+std::size_t(batch.slots[i])*v.stride,stride);
-            archive_->submit(std::move(batch));ck(cudaMemset(v.dirty,0,v.slots*4));
+                std::memcpy(batch.records.data()+i*stride,table+std::size_t(batch.slots[i])*v.stride,stride);
+            archive_->submit(std::move(batch));std::memset(dirty,0,v.slots*4);
             const auto next=std::min(ProjectionArchive::max_slots,v.slots*2);
             if(allow_growth&&!allocation_failed_&&occupied>=v.slots-v.slots/4&&next>v.slots&&
                bytes(next-v.slots,v.stride)<=budget_-used_){e.grow=true;due=true;}
@@ -171,13 +186,13 @@ public:
             const auto next=std::min(ProjectionArchive::max_slots,old.slots*2);
             const auto extra=bytes(next-old.slots,old.stride);
             if(extra>budget_-used_)continue;
-            Allocation fresh;
-            if(!fresh.allocate(bytes(next,old.stride))){allocation_failed_=true;break;}
-            const auto v=view(fresh,next,old.stride);
-            ck(cudaMemcpy(v.records,old.records,std::size_t(old.slots)*old.stride*4,cudaMemcpyDeviceToDevice));
+            MappedAllocation fresh;Allocation directory;
+            if(!fresh.allocate(std::size_t(next)*(old.stride+1)*4)||!directory.allocate(std::size_t(next)*8)){allocation_failed_=true;break;}
+            const auto v=view(fresh,directory,next,old.stride);
+            std::memcpy(fresh.host,e.data.host,std::size_t(old.slots)*old.stride*4);
             ck(cudaMemcpy(v.fingerprints,old.fingerprints,old.slots*4,cudaMemcpyDeviceToDevice));
             ck(cudaMemcpy(v.scores,old.scores,old.slots*4,cudaMemcpyDeviceToDevice));
-            e.data.swap(fresh);e.view=v;used_+=extra;
+            e.data.swap(fresh);e.directory.swap(directory);e.view=v;used_+=extra;
         }
     }
     Stats stats()const{
