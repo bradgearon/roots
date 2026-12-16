@@ -14,6 +14,10 @@ param(
     [string]$RootsMap,
     [switch]$NoBuild,
     [switch]$StockOnly,
+    [switch]$AsyncDecode,
+    [switch]$TokenTrace,
+    [switch]$GpuProfile,
+    [string[]]$Cases,
     [string]$Prompt='Explain why a scientific experiment should compare its results with a control.'
 )
 $ErrorActionPreference='Stop'
@@ -45,7 +49,8 @@ $run=Join-Path $Build ('qualification-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HH
 New-Item -ItemType Directory -Path $run -Force|Out-Null
 $ref=Join-Path $run 'stock.logits'
 Write-Host "Qualification logs: $run"
-$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS','ROOTS_VK_RAX_MEMO_DIR',
+$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS','ROOTS_VK_RAX_MEMO_DIR','ROOTS_VK_RAX_ASYNC_DECODE','ROOTS_VK_RAX_TOKEN_TRACE',
+    'GGML_VK_SERIALIZE_SUBMISSIONS','GGML_VK_DISABLE_ASYNC','GGML_VK_PERF_LOGGER','GGML_VK_PERF_LOGGER_CONCURRENT',
     'WDS_LLAMA_VULKAN_BAR','WDS_LLAMA_VULKAN_BAR_VERIFY','WDS_NVME_GPU_PUBLICATION','WDS_NVME_GPU_PUBLICATION_FAST','WDS_NVME_DEVICE_LOCAL','WDS_NVME_SHARED_STORAGE','WDS_NVME_EARLY_RANGE_ACQUIRE','WDS_NVME_LOAD_LAYER_ORDER','WDS_NVME_ROOTSMAP','WDS_NVME_GPU_PUBLICATION_CACHE')
 $old=@{};foreach($k in $keys){$old[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
 function Set-Mode([string]$p,[string]$s,[string]$m,[string]$segments){
@@ -63,7 +68,7 @@ function Invoke-Run([string]$name,[string]$mode){
     # operands so Start-Process preserves spaces when joining arguments.
     $arguments=@(('"{0}"' -f $Model),[string]$Device,[string]$Steps,[string]$Context,$mode,('"{0}"' -f $ref))
     try{
-        $process=Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -ErrorAction Stop
+        $process=Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -NoNewWindow -Wait -PassThru -ErrorAction Stop
         $rc=[int]$process.ExitCode
         $process.Dispose()
     }catch{
@@ -76,6 +81,7 @@ function Invoke-Run([string]$name,[string]$mode){
     $summary=Get-Content -LiteralPath $stdout | Where-Object {$_ -match '^rax_vk_live mode='} | Select-Object -Last 1
     Get-Content -LiteralPath $stderr | Where-Object {$_ -match 'rax_vk_|roots graph pipe|WDS Vulkan NVMe gpu_publication|roots-rax-vulkan-live:|error|failed|assert'} | ForEach-Object {Write-Host $_}
     if($summary){Write-Host $summary}
+    Get-Content -LiteralPath $stdout | Where-Object {$_ -match '^rax_vk_(token_timing|async_decode) '} | ForEach-Object {Write-Host $_}
     if($rc -eq 0 -and !$summary){
         Write-Warning "$name exited successfully but did not emit a benchmark summary"
         $rc=1
@@ -98,6 +104,17 @@ function Invoke-Run([string]$name,[string]$mode){
 try{
     $env:ROOTS_VK_RAX_PROMPT=$Prompt;$env:ROOTS_VK_RAX_TRACE='1'
     $env:ROOTS_VK_RAX_PREFIX_TOKENS=[string]$PrefixTokens
+    $env:ROOTS_VK_RAX_ASYNC_DECODE=if($AsyncDecode){'1'}else{'0'}
+    $env:ROOTS_VK_RAX_TOKEN_TRACE=if($TokenTrace){'1'}else{'0'}
+    # These upstream switches use getenv presence, even if value is "0".
+    foreach($k in @('GGML_VK_SERIALIZE_SUBMISSIONS','GGML_VK_DISABLE_ASYNC','GGML_VK_PERF_LOGGER','GGML_VK_PERF_LOGGER_CONCURRENT')){
+        if($old[$k]){Write-Host "Qualification overrides $k=$($old[$k])"}
+        [Environment]::SetEnvironmentVariable($k,$null,'Process')
+    }
+    if($GpuProfile){
+        $env:GGML_VK_PERF_LOGGER='1';$env:GGML_VK_PERF_LOGGER_CONCURRENT='1'
+        Write-Host 'GPU profiling enabled; use non-profiled runs for throughput comparison.'
+    }
     # Isolate arithmetic first. For ingress compare keep the exact same
     # loader route in stock and RAX cases, with an explicit separate run.
     foreach($k in $keys | Where-Object {$_ -like 'WDS_*'}){[Environment]::SetEnvironmentVariable($k,$null,'Process')}
@@ -111,10 +128,13 @@ try{
         @{name='projection';p='1';s='0';m='0';segments=''},
         @{name='scalar';p='0';s='1';m='0';segments=''},
         @{name='mesh';p='0';s='0';m='1';segments=''},
+        @{name='mesh-8';p='0';s='0';m='1';segments='8'},
+        @{name='mesh-16';p='0';s='0';m='1';segments='16'},
         @{name='combined';p='1';s='1';m='1';segments=''},
         @{name='mesh512-32';p='0';s='0';m='2';segments='32'},
         @{name='mesh512-64';p='0';s='0';m='2';segments='64'}
     )){
+        if($Cases -and $case.name -notin $Cases){continue}
         Set-Mode $case.p $case.s $case.m $case.segments
         [void](Invoke-Run $case.name 'compare')
     }

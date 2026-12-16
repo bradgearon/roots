@@ -10,6 +10,9 @@ function Write-Changed([string]$path,[string]$value){
     if(!(Test-Path -LiteralPath $path) -or [IO.File]::ReadAllText($path) -ne $value){[IO.File]::WriteAllText($path,$value,$utf8)}
 }
 function One([string]$s,[string]$a,[string]$b){
+    $s=$s.Replace([string][char]13,'')
+    $a=$a.Replace([string][char]13,'')
+    $b=$b.Replace([string][char]13,'')
     if([regex]::Matches($s,[regex]::Escape($a)).Count -ne 1){throw "RAX Vulkan anchor mismatch: $a"}
     return $s.Replace($a,$b)
 }
@@ -173,5 +176,41 @@ Update (Join-Path $vk 'ggml-vulkan.cpp') 'ROOTS_RAX_MEMO_PIPELINES_V2' {
 '@
     $anchor="    // discard any unsubmitted command buffers`n    ctx->compute_ctx.reset();`n    // wait for any pending command buffers to finish`n    ggml_vk_synchronize(ctx);"
     One $s $anchor ($anchor+"`n    roots_vk_memo_retire(ctx);")
+}
+# V3: reserve independent mesh scratch before graph command recording.
+Update (Join-Path $vk 'ggml-vulkan-types.h') 'ROOTS_RAX_MESH_SCRATCH_V3' {
+    param($s)
+    One $s '    uint64_t roots_rax_memo_restored=0;' @'
+    uint64_t roots_rax_memo_restored=0;
+    // ROOTS_RAX_MESH_SCRATCH_V3
+    vk_buffer roots_rax_mesh_scratch;
+    bool roots_rax_mesh_scratch_attempted=false;
+    uint64_t roots_rax_mesh_scratch_uses=0,roots_rax_mesh_reuse_barriers=0,roots_rax_mesh_merge_barriers=0;
+    double roots_rax_mesh_prepare_us=0;
+'@
+}
+Update (Join-Path $vk 'ggml-vulkan.cpp') 'ROOTS_RAX_MESH_SCRATCH_V3' {
+    param($s)
+    $s=One $s @'
+static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+'@ @'
+static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    // ROOTS_RAX_MESH_SCRATCH_V3
+    roots_vk_prepare_mesh_scratch(ctx,cgraph);
+'@
+    One $s '    roots_vk_memo_retire(ctx);' @'
+    roots_vk_memo_retire(ctx);
+    if(ctx->roots_rax_mesh_scratch){
+        GGML_LOG_INFO("rax_vk_mesh_schedule scratch_uses=%llu reuse_barriers=%llu merge_barriers=%llu scratch_prepare_us=%.3f mid_graph_reallocations=0\n",
+            (unsigned long long)ctx->roots_rax_mesh_scratch_uses,
+            (unsigned long long)ctx->roots_rax_mesh_reuse_barriers,
+            (unsigned long long)ctx->roots_rax_mesh_merge_barriers,ctx->roots_rax_mesh_prepare_us);
+        ggml_vk_destroy_buffer(ctx->roots_rax_mesh_scratch);
+    }
+'@
 }
 Write-Host 'RAX Vulkan live graph installed; routes remain opt-in.'

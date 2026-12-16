@@ -2368,7 +2368,11 @@ public:
         std::cout<<prefix<<" version=1 status="<<(ready?"ready":"pressure")
             <<" rax_attention_policy="<<(roots_rax_attention_mesh_enabled()?"mesh":roots_rax_attention_enabled()?"recursive":"stock")
             <<" rax_kv_tma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()?"yes":"no")
-            <<" rax_kv_tma_mma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()&&roots_rax_attention_tma_mma_requested()?"yes":"no")
+            <<" rax_kv_tma_mma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()&&
+                (roots_rax_attention_tma_mma_requested()||roots_rax_attention_tma_mma_auto())?"yes":"no")
+            <<" rax_kv_tma_mma_mode="<<(roots_rax_attention_tma_mma_auto()?"auto":roots_rax_attention_tma_mma_requested()?"force":"off")
+            <<" rax_kv_tma_residency="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()&&
+                roots_rax_attention_tma_residency_requested()?"yes":"no")
             <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
             <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
@@ -2587,7 +2591,11 @@ public:
         std::cout<<prefix<<" version=1 status="<<(free>=next.floor?"ready":"pressure")
             <<" rax_attention_policy="<<(roots_rax_attention_mesh_enabled()?"mesh":roots_rax_attention_enabled()?"recursive":"stock")
             <<" rax_kv_tma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()?"yes":"no")
-            <<" rax_kv_tma_mma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()&&roots_rax_attention_tma_mma_requested()?"yes":"no")
+            <<" rax_kv_tma_mma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()&&
+                (roots_rax_attention_tma_mma_requested()||roots_rax_attention_tma_mma_auto())?"yes":"no")
+            <<" rax_kv_tma_mma_mode="<<(roots_rax_attention_tma_mma_auto()?"auto":roots_rax_attention_tma_mma_requested()?"force":"off")
+            <<" rax_kv_tma_residency="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()&&
+                roots_rax_attention_tma_residency_requested()?"yes":"no")
             <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
             <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events

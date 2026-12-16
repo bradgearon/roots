@@ -79,6 +79,75 @@ static bool roots_vk_live_scalar(ggml_backend_vk_context* ctx,vk_context& sub,gg
     ++ctx->roots_rax_scalar_nodes;
     return true;
 }
+// Four bounded device-local scratch slices, independent of stock split-K.
+// Allocate before recording a graph, not during an attention operation:
+// ggml_vk_preallocate_buffers(ctx,sub) submits and blocks the host.
+static constexpr size_t roots_vk_mesh_slot_bytes=2u*1024u*1024u;
+static constexpr uint32_t roots_vk_mesh_slots=4;
+static void roots_vk_prepare_mesh_scratch(ggml_backend_vk_context* ctx,const ggml_cgraph* graph){
+    static const int mode=roots_vk_math_mode("ROOTS_VK_RAX_MESH");
+    if(!mode||ctx->roots_rax_mesh_scratch_attempted||!roots_vk_live_device(ctx)||
+        !ctx->device->roots_rax_mesh||!ctx->device->roots_rax_merge)return;
+    const auto alignment=ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    if(!alignment||roots_vk_mesh_slot_bytes%alignment)return;
+    bool needed=false;
+    for(int i=0;i<graph->n_nodes&&!needed;++i){
+        const auto* n=graph->nodes[i];
+        if(!n||n->op!=GGML_OP_FLASH_ATTN_EXT||!(n->flags&GGML_TENSOR_FLAG_COMPUTE))continue;
+        const auto* q=n->src[0];const auto* k=n->src[1];const auto* v=n->src[2];
+        needed=q&&k&&v&&q->ne[1]==1&&q->ne[0]<=512&&v->ne[0]<=512&&
+            k->type==GGML_TYPE_F16&&v->type==GGML_TYPE_F16&&
+            (mode==2||(q->ne[0]<=256&&v->ne[0]<=256));
+    }
+    if(!needed)return;
+    ctx->roots_rax_mesh_scratch_attempted=true;
+    const auto start=std::chrono::steady_clock::now();
+    try{
+        auto scratch=ggml_vk_create_buffer_device(ctx->device,roots_vk_mesh_slots*roots_vk_mesh_slot_bytes);
+        if(scratch&&bool(scratch->memory_property_flags&vk::MemoryPropertyFlagBits::eDeviceLocal))
+            ctx->roots_rax_mesh_scratch=std::move(scratch);
+        else if(scratch)ggml_vk_destroy_buffer(scratch);
+    }catch(const std::exception& e){
+        GGML_LOG_WARN("rax_vk_mesh_scratch fallback=%s\n",e.what());
+    }
+    ctx->roots_rax_mesh_prepare_us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+    GGML_LOG_INFO("rax_vk_mesh_scratch resident=%d bytes=%llu prepare_us=%.3f mid_graph_waits=0\n",
+        int(bool(ctx->roots_rax_mesh_scratch)),
+        (unsigned long long)(ctx->roots_rax_mesh_scratch?ctx->roots_rax_mesh_scratch->size:0),
+        ctx->roots_rax_mesh_prepare_us);
+}
+static void roots_vk_mesh_barrier(vk_context& sub,const vk_subbuffer& range,
+        vk::AccessFlags src,vk::AccessFlags dst){
+    // Same compute queue; the only extra memory dependency is this
+    // scratch range. The ordinary graph still tracks real tensor hazards.
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask=src;
+    barrier.dstAccessMask=dst;
+    barrier.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer=range.buffer->buffer;
+    barrier.offset=range.offset;
+    barrier.size=range.size;
+    sub->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+        vk::PipelineStageFlagBits::eComputeShader,{}, {}, {barrier}, {});
+}
+static uint32_t roots_vk_mesh_segments(uint32_t tokens,uint32_t kh,uint32_t cores){
+    // Do not fan 256 padded rows out to 42 tiny CTAs. Keep 32-64 rows
+    // per segment; bound occupancy by the actual operand extent.
+    // The shader still examines exact mask bits, never guesses occupancy.
+    const uint32_t minimum=(tokens+63u)/64u;
+    const uint32_t occupancy=cores?std::max(1u,(cores+kh-1u)/kh):32u;
+    uint32_t target=std::min(occupancy,std::max(1u,(tokens+31u)/32u));
+    static const uint32_t override_count=[]{
+        if(const char* env=std::getenv("ROOTS_VK_RAX_MESH_SEGMENTS")){
+            char* end=nullptr;const auto count=std::strtoul(env,&end,10);
+            if(end!=env&&!*end&&count>=1&&count<=128)return uint32_t(count);
+        }
+        return 0u;
+    }();
+    if(override_count)target=override_count;
+    return std::min({tokens,128u,std::max(target,minimum)});
+}
 struct roots_vk_mesh_push {
     uint32_t dk,dv,tokens,heads,kh,vh,mh,segments,kfmt,vfmt,krow,vrow,has_sink;
     float scale,softcap;
@@ -114,13 +183,7 @@ static bool roots_vk_live_mesh(ggml_backend_vk_context* ctx,vk_context& sub,ggml
     // Sparse masks/index arrays need their own semantic contract.
     for(unsigned i=5;i<GGML_MAX_SRC;++i)if(dst->src[i])return false;
     uint32_t tokens=uint32_t(k->ne[1]),heads=uint32_t(q->ne[2]),kh=uint32_t(k->ne[2]);
-    const uint32_t cores=ctx->device->shader_core_count;
-    uint32_t target=cores?std::max(32u,std::min(128u,(cores+kh-1)/kh)):32u;
-    if(const char* env=std::getenv("ROOTS_VK_RAX_MESH_SEGMENTS")){
-        char* end=nullptr;const auto count=std::strtoul(env,&end,10);
-        if(end!=env&&!*end&&count>=1&&count<=128)target=uint32_t(count);
-    }
-    uint32_t segments=std::min({tokens,128u,std::max(target,(tokens+63)/64)});
+    const uint32_t segments=roots_vk_mesh_segments(tokens,kh,ctx->device->shader_core_count);
     if((tokens+segments-1)/segments>64||kh>ctx->device->properties.limits.maxComputeWorkGroupCount[0]||
         segments>ctx->device->properties.limits.maxComputeWorkGroupCount[1]||
         heads>ctx->device->properties.limits.maxComputeWorkGroupCount[0])return false;
@@ -128,27 +191,36 @@ static bool roots_vk_live_mesh(ggml_backend_vk_context* ctx,vk_context& sub,ggml
     auto& merge=ctx->device->roots_rax_merge;
     if(!pipe||!merge)return false;
     const size_t scratch=size_t(heads)*segments*(uint32_t(v->ne[0])+2)*4;
-    if(scratch>ctx->device->properties.limits.maxStorageBufferRange)return false;
-    if(ctx->prealloc_size_split_k<scratch){
-        ctx->prealloc_size_split_k=scratch;
-        ggml_vk_preallocate_buffers(ctx,sub);
+    if(!ctx->roots_rax_mesh_scratch||scratch>roots_vk_mesh_slot_bytes||
+        scratch>ctx->device->properties.limits.maxStorageBufferRange)return false;
+    // Each slot is fixed and aligned; only reuse needs a WAR/WAW barrier.
+    const auto seq=ctx->roots_rax_mesh_scratch_uses;
+    const auto offset=roots_vk_mesh_slot_bytes*(seq%roots_vk_mesh_slots);
+    vk_subbuffer partial{ctx->roots_rax_mesh_scratch,offset,scratch};
+    if(segments>1){
+        if(seq>=roots_vk_mesh_slots){
+            // Previous use may have had a larger descriptor range.
+            vk_subbuffer whole{ctx->roots_rax_mesh_scratch,offset,roots_vk_mesh_slot_bytes};
+            roots_vk_mesh_barrier(sub,whole,vk::AccessFlagBits::eShaderRead|vk::AccessFlagBits::eShaderWrite,
+                vk::AccessFlagBits::eShaderWrite);
+            ++ctx->roots_rax_mesh_reuse_barriers;
+        }
+        ++ctx->roots_rax_mesh_scratch_uses;
     }
-    if(ctx->prealloc_split_k_need_sync)ggml_vk_sync_buffers(ctx,sub);
     auto qb=ggml_vk_tensor_subbuffer(ctx,q,false),kb=ggml_vk_tensor_subbuffer(ctx,k,false),
          vb=ggml_vk_tensor_subbuffer(ctx,v,false),mb=ggml_vk_tensor_subbuffer(ctx,mask,false),
          sb=sinks?ggml_vk_tensor_subbuffer(ctx,sinks,false):qb,ob=ggml_vk_tensor_subbuffer(ctx,dst,false);
-    vk_subbuffer partial{ctx->prealloc_split_k,0,scratch};
     roots_vk_mesh_push pc{uint32_t(q->ne[0]),uint32_t(v->ne[0]),tokens,heads,kh,uint32_t(v->ne[2]),
         uint32_t(mask->ne[2]),segments,1,1,uint32_t(k->nb[1]),uint32_t(v->nb[1]),sinks?1u:0u,
         f[0],f[2],uint32_t(q->nb[2]/4),uint32_t(k->nb[2]/4),uint32_t(v->nb[2]/4),uint32_t(mask->nb[2]/2)};
     ggml_pipeline_request_descriptor_sets(ctx,pipe,1);
     ggml_vk_dispatch_pipeline(ctx,sub,pipe,{qb,kb,vb,mb,sb,ob,partial},pc,{kh,segments,1});
     if(segments>1){
-        ggml_vk_sync_buffers(ctx,sub);
+        roots_vk_mesh_barrier(sub,partial,vk::AccessFlagBits::eShaderWrite,vk::AccessFlagBits::eShaderRead);
+        ++ctx->roots_rax_mesh_merge_barriers;
         ggml_pipeline_request_descriptor_sets(ctx,merge,1);
         ggml_vk_dispatch_pipeline(ctx,sub,merge,{qb,kb,vb,mb,sb,ob,partial},pc,{heads,1,1});
     }
-    ctx->prealloc_split_k_need_sync=true;
     ++ctx->roots_rax_mesh_nodes;ctx->roots_rax_mesh_segments+=segments;
     return true;
 }

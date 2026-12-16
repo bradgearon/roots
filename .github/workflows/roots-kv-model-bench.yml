@@ -1,0 +1,73 @@
+name: Roots actual GGUF KV and RAX benchmark
+on:
+  push:
+    branches: [feature/windows-native-gds]
+    paths:
+      - '.github/workflows/roots-kv-model-bench.yml'
+      - 'tests/rax-kv-model-bench.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-llama-grasshoppah
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/windows-native-gds' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Confirm intended runner
+        run: |
+          if ($env:RUNNER_NAME -ine 'GRASSHOPPAH') { throw 'Wrong runner' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Qualify CUDA TMA, residency replay and persistent index service
+        run: |
+          $cmake = if (Test-Path 'C:\Program Files\CMake\bin\cmake.exe') { 'C:\Program Files\CMake\bin\cmake.exe' } else { 'cmake' }
+          $build = Join-Path $env:RUNNER_TEMP "roots-kv-model-ref-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          & $cmake -S native/rax-reference -B $build -G 'Visual Studio 17 2022' -A x64 -DROOTS_RAX_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $cmake --build $build --config Release --target rax-kv-streaming-mesh-cuda rax-kv-index-archive-check --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $build 'Release/rax-kv-streaming-mesh-cuda.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $build 'Release/rax-kv-index-archive-check.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build native runtime and benchmark actual smaller Gemma
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_GEMMA_E4B: ${{ vars.ROOTS_LLAMA_GEMMA_E4B }}
+        run: |
+          $source = $env:ROOTS_LLAMA_SOURCE
+          if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'include/llama.h'))) { throw 'Set ROOTS_LLAMA_SOURCE to the pinned checkout' }
+          $model = $env:ROOTS_LLAMA_GEMMA_E4B
+          if (-not $model) {
+            $models = @(Get-ChildItem -LiteralPath 'R:\models\llm' -File -Filter '*gemma*E4B*Q6_K.gguf' -ErrorAction SilentlyContinue)
+            if ($models.Count -eq 1) { $model = $models[0].FullName }
+          }
+          if (-not $model -or -not (Test-Path -LiteralPath $model -PathType Leaf)) { throw 'Actual Gemma E4B GGUF not found' }
+          $cmake = if (Test-Path 'C:\Program Files\CMake\bin\cmake.exe') { 'C:\Program Files\CMake\bin\cmake.exe' } else { 'cmake' }
+          $python = if (Test-Path 'C:\Python312\python.exe') { 'C:\Python312\python.exe' } else { 'python' }
+          $build = Join-Path $env:RUNNER_TEMP "roots-kv-model-live-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          & $cmake -S native/roots-llama -B $build -G 'Visual Studio 17 2022' -A x64 "-DROOTS_LLAMA_SOURCE=$source" -DROOTS_LLAMA_CUDA=ON -DROOTS_LLAMA_VMM=ON -DROOTS_LLAMA_LIVE_GRAPH=ON -DROOTS_LLAMA_RAX_PROBE=ON -DCMAKE_CUDA_ARCHITECTURES=120
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $cmake --build $build --config Release --target roots roots-rax-host --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -m py_compile tests/rax-kv-model-bench.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -u tests/rax-kv-model-bench.py --host (Join-Path $build 'Release/roots-rax-host.exe') --model $model --context 8192 --tokens 64 --long-repeat 32 --repeat 2 --output build/rax-kv-model-bench.json
+          exit $LASTEXITCODE
+      - name: Upload comparison report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: roots-kv-model-bench
+          path: build/rax-kv-model-bench.json
+          if-no-files-found: ignore
+          retention-days: 7
