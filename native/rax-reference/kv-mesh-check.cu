@@ -66,7 +66,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     p.dk=dk;p.dv=dv;p.tokens=n;p.heads=heads;p.key_heads=kv_heads;p.value_heads=kv_heads;p.mask_heads=1;
     p.segments=segments;p.scale=1.0f/std::sqrt(float(dk));p.softcap=softcap;
     Device<float> scratch(mesh::scratch_floats(p));
-    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
+    auto compare=[&](){
     std::vector<float> result(heads*dv);
     check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
     double worst=0;
@@ -99,6 +99,30 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     }
     std::printf("kv_mesh_check dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
         dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+    };
+    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
+    compare();
+    if(padded){
+        // Capture addresses and launch geometry once. Change which cells are
+        // visible without recapturing; both newly visible and retired cells
+        // must affect the output on replay.
+        cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+        check(mesh::launch(p,scratch.p,stream));
+        check(cudaStreamEndCapture(stream,&graph));
+        check(cudaGraphInstantiateWithFlags(&exec,graph,0));
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        for(int i=0;i<n;++i)mask[i]=__float2half_rn(i<n/2||i%11==0?
+            -INFINITY:float(i%3)*-0.25f);
+        dm.upload(mask);
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        for(auto& value:mask)value=__float2half_rn(-INFINITY);
+        dm.upload(mask);
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
+        std::puts("rax_kv_mesh_graph_replay=mask_changed_exact_span");
+    }
 }
 int main(){
     int devices=0;auto status=cudaGetDeviceCount(&devices);
