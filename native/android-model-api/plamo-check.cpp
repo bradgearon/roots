@@ -152,7 +152,7 @@ static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vec
 }
 #if defined(__linux__) && !defined(__ANDROID__)
 static void persistent_fixture(const std::filesystem::path& path){
-    auto dir=path;dir+=".cache-check";
+    auto dir=std::filesystem::absolute(path);dir+=".rax-cache";
     struct Cleanup{
         std::filesystem::path dir;
         std::map<std::string,std::optional<std::string>> prior;
@@ -166,7 +166,7 @@ static void persistent_fixture(const std::filesystem::path& path){
         }
     } cleanup{dir};
     std::filesystem::remove_all(dir);
-    cleanup.set("ROOTS_RAX_CPU_FP32","1");cleanup.set("ROOTS_RAX_PERSIST_DIR",dir.string());
+    cleanup.set("ROOTS_RAX_CPU_FP32","0");cleanup.set("ROOTS_RAX_PERSIST","1");cleanup.set("ROOTS_RAX_PERSIST_DIR","");
     cleanup.set("ROOTS_RAX_PROMPT_MEMO_MIB","4");cleanup.set("ROOTS_RAX_OPERATION_MEMO_MIB","4");
     std::vector<uint32_t> generated;std::vector<float> projection;
     {
@@ -183,7 +183,7 @@ static void persistent_fixture(const std::filesystem::path& path){
         check(r.session().model().step(1)==projection&&r.execution().cpu_rows()==rows&&
               r.execution().operation_memo().hits()>hits,"persistent projection memo");
     }
-    std::cout<<"roots_rax_persistent_fixture=yes kv_restore=yes operation_restore=yes"<<std::endl;
+    std::cout<<"roots_rax_persistent_fixture=yes default_enabled=yes adaptive_cpu=yes kv_restore=yes operation_restore=yes"<<std::endl;
 }
 #endif
 #ifdef ROOTS_MOBILE_VULKAN
@@ -227,9 +227,34 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 int main(int argc,char** argv)try{
     if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N]");
     std::string mode=argv[1];
+    if(mode=="persist-fixture"&&argc>=4&&argc<=5){
+        auto path=std::filesystem::absolute(argv[2]);
+        auto dir=path;dir+=".rax-cache";
+        const std::string action=argv[3],selection=argc==5?argv[4]:"cpu";
+        if(action=="cleanup"){
+            std::filesystem::remove_all(dir);std::filesystem::remove(path);return 0;
+        }
+        check(action=="seed"||action=="restore","persistent fixture action");
+        if(action=="seed"){std::filesystem::remove_all(dir);fixture(path);}
+        rt::plamo::Resident resident(path,selection,256ull*1024*1024,2,64,std::cout);
+        auto result=resident.complete("hello",2);
+        const auto hits=resident.execution().operation_memo().hits();
+        if(action=="seed")check(result.prefill_tokens_reused==0,"fresh process prompt");
+        else check(result.prefill_tokens_reused==result.prompt_tokens.size(),"persisted process prompt");
+        auto& model=resident.session().model();model.reset();
+        auto cpu=resident.execution().cpu_rows(),gpu=resident.execution().gpu_calls();
+        auto logits=model.step(1);
+        check(!logits.empty(),"persistent process logits");
+        if(action=="restore")check(resident.execution().cpu_rows()==cpu&&resident.execution().gpu_calls()==gpu&&
+                                  resident.execution().operation_memo().hits()>hits,"persisted process projection bypass");
+        std::cout<<"roots_rax_persistent_process="<<action<<" route="<<resident.route()
+                 <<" prefill_tokens_reused="<<result.prefill_tokens_reused
+                 <<" operation_hits="<<resident.execution().operation_memo().hits()<<std::endl;
+        return 0;
+    }
     if(mode=="fixture"&&(argc==3||argc==4)){
         auto path=std::filesystem::path(argv[2]);fixture(path);
-        struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;std::filesystem::remove(p,ec);}} cleanup{path};
+        struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;auto cache=p;cache+=".rax-cache";std::filesystem::remove_all(cache,ec);std::filesystem::remove(p,ec);}} cleanup{path};
         auto ref=cpu_fixture(path);
         elastic_cpu_fixture(path,ref);
 #if defined(__linux__) && !defined(__ANDROID__)

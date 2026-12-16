@@ -123,6 +123,12 @@ if(ROOTS_MOBILE_HTTP)
     endif()
     if(NOT ANDROID)
       add_test(NAME roots-mobile-plamo-graph COMMAND roots-mobile-plamo-check fixture "${CMAKE_CURRENT_BINARY_DIR}/roots-plamo-fixture.gguf")
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME roots-mobile-rax-persistent-process COMMAND ${CMAKE_COMMAND}
+          "-DEXECUTABLE=$<TARGET_FILE:roots-mobile-plamo-check>"
+          "-DMODEL=${CMAKE_CURRENT_BINARY_DIR}/roots-persist-fixture.gguf"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/persistent-check.cmake")
+      endif()
       if(ROOTS_MOBILE_VULKAN)
         add_test(NAME roots-mobile-plamo-vulkan COMMAND roots-mobile-plamo-check fixture "${CMAKE_CURRENT_BINARY_DIR}/roots-plamo-vulkan-fixture.gguf" vulkan)
         set_tests_properties(roots-mobile-plamo-vulkan PROPERTIES SKIP_RETURN_CODE 77)

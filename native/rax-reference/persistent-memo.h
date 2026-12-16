@@ -424,7 +424,7 @@ class Store {
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;
-    std::size_t queued_=0;
+    std::size_t queued_=0,queue_budget_=queue_limit;
     bool stopping_=false;
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0},
@@ -456,7 +456,12 @@ class Store {
                 index=job.index;bytes=job.data.size();
                 stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
                 if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
-                else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
+                else if(job.kind==Kind::kv){
+                    // Numerical route profile must be durable before a KV
+                    // checkpoint produced using that profile can be published.
+                    if(profile_saved_.load()!=profile_flushed_.load())flush();
+                    archive_->kv(job.index,job.data);++kv_saved_;
+                }
                 else{archive_->profile(job.data);++profile_saved_;}
                 dirty+=job.data.size();
                 bool idle=false;
@@ -474,10 +479,10 @@ class Store {
         }
     }
     bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
-        if(!n||n>queue_limit)return false;
+        if(!n||n>queue_budget_)return false;
         std::unique_lock lock(mutex_);
-        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_limit-queued_;});
-        if(failed_||stopping_||n>queue_limit-queued_)return false;
+        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_budget_-queued_;});
+        if(failed_||stopping_||n>queue_budget_-queued_)return false;
         Job job{kind,index,Bytes(n)};
         std::memcpy(job.data.data(),data,n);jobs_.push_back(std::move(job));queued_+=n;
         lock.unlock();cv_.notify_one();return true;
@@ -485,8 +490,9 @@ class Store {
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
           std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
-          const fs::path& explicit_archive={}):
-        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap){
+          const fs::path& explicit_archive={},std::size_t queue_budget=queue_limit):
+        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap),
+        queue_budget_(std::clamp<std::size_t>(queue_budget,32,queue_limit)){
         const std::uint16_t endian_probe=1;
         if(*reinterpret_cast<const std::uint8_t*>(&endian_probe)!=1)
             throw std::runtime_error("RAX archive v1 requires little endian");
@@ -518,8 +524,8 @@ public:
         return index<records_&&submit(Kind::operation,index,data,std::size_t(record_bytes_),wait);
     }
     bool kv(const std::vector<std::int32_t>& tokens,const std::uint8_t* data,std::size_t n,bool wait=false){
-        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_limit-16||
-            tokens.size()>(queue_limit-16-n)/4)return false;
+        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_budget_-16||
+            tokens.size()>(queue_budget_-16-n)/4)return false;
         const std::uint64_t count=tokens.size(),size=n;
         Bytes packed(16+tokens.size()*4+n);
         if(packed.size()+sizeof(IndexedArchive::Entry)>kv_cap_)return false;

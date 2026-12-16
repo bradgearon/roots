@@ -28,6 +28,8 @@ struct Pool {
     double fraction=0;
     bool spill=true;
     uint64_t allocations=0,spills=0;
+    // Exact ordered physical partition description (no live addresses).
+    std::vector<uint64_t> layout;
 };
 class WeightAllocation final:public mem::allocation {
 public:
@@ -86,6 +88,8 @@ public:
             catch(...){release();throw;}
         }
         ordinal_=++pool_->allocations;
+        pool_->layout.insert(pool_->layout.end(),{ordinal_,size_,row_,parts_.size()});
+        for(auto& p:parts_)pool_->layout.insert(pool_->layout.end(),{p.offset,p.bytes,p.gpu?1ull:0ull});
     }
     ~WeightAllocation()override{release();}
     WeightAllocation(const WeightAllocation&)=delete;
@@ -261,10 +265,10 @@ public:
     }
 #ifdef ROOTS_MOBILE_VULKAN
     Provider(mem::fabric& owner,unsigned workers,const dma::VulkanDevice& device,
-             std::string endpoint,uint64_t workspace,uint64_t range):
+             std::string endpoint,uint64_t workspace,uint64_t range,const std::filesystem::path& native_cache_dir={}):
         Provider(owner,workers){
         if(!workspace||!range)throw std::invalid_argument("RAX Vulkan workspace");
-        gpu_=std::make_unique<dma::RaxVulkanExecutor>(device);
+        gpu_=std::make_unique<dma::RaxVulkanExecutor>(device,native_cache_dir);
         gpu_worker_=std::make_unique<DispatchWorker>();
         gpu_endpoint_=std::move(endpoint);gpu_range_=range;gpu_workspace_=workspace;
     }
@@ -276,6 +280,25 @@ public:
     void enable_operation_memo(size_t bytes){memo_limit_=bytes;memo_.limit(bytes);}
     const roots::rax2::operation_memo::HostMemo& operation_memo()const{return memo_;}
     size_t restore_operation_memo(const std::vector<uint8_t>& profile,uint64_t tensors){return memo_.restore(profile,tensors);}
+    std::vector<uint8_t> qualified_routes()const{
+        namespace rp=roots::rax2::route_profile;
+#ifdef ROOTS_MOBILE_VULKAN
+        if(gpu_)return rp::encode(cpu_kernel_.routes(),gpu_->routes());
+#endif
+        return rp::encode(cpu_kernel_.routes(),{});
+    }
+    bool restore_qualified_routes(const uint8_t* data,size_t bytes){
+        namespace rp=roots::rax2::route_profile;
+        rp::Routes cpu,gpu;
+        if(!rp::decode(data,bytes,cpu,gpu)||(!accelerated_&&!cpu.empty()))return false;
+#ifdef ROOTS_MOBILE_VULKAN
+        if(gpu_){if(!gpu_->restore_routes(gpu))return false;}
+        else if(!gpu.empty())return false;
+#else
+        if(!gpu.empty())return false;
+#endif
+        return cpu_kernel_.restore_routes(cpu);
+    }
     void seal_weights(){sealed_versions_.clear();}
     uint64_t calls()const{return calls_;}
     uint64_t residual_calls()const{return cpu_kernel_.residual_calls();}

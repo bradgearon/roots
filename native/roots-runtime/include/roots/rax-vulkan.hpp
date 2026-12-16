@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <fstream>
 #include "../../../rax-reference/portable-sha256.h"
+#include "../../../rax-reference/route-profile.h"
 #include <chrono>
 #include <iostream>
 namespace roots::runtime::dma {
@@ -125,7 +126,7 @@ class RaxVulkanExecutor {
     VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
     struct Push{uint32_t type,rows,cols,row0,wb,xb,yb,tokens;};
     struct Native{VkDescriptorBufferInfo desc;uint32_t delta;};
-    void open_native_cache(const VulkanDevice& device,const VkPhysicalDeviceProperties& props){
+    void open_native_cache(const VulkanDevice& device,const VkPhysicalDeviceProperties& props,const std::filesystem::path& default_dir){
         constexpr size_t cap=16*1024*1024;
         std::vector<unsigned char> data;
         const char* enabled=std::getenv("ROOTS_RAX_NATIVE_CACHE");
@@ -134,6 +135,7 @@ class RaxVulkanExecutor {
                 std::filesystem::path dir;
                 if(const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE_DIR");p&&*p)dir=p;
                 else if(const auto* p=std::getenv("ROOTS_RAX_PERSIST_DIR");p&&*p)dir=std::filesystem::path(p)/"native";
+                else dir=default_dir;
                 if(!dir.empty()){
                     roots::mobile::Sha256 key;
                     key.add(roots_rax_projection_spv,sizeof(roots_rax_projection_spv));
@@ -223,11 +225,11 @@ class RaxVulkanExecutor {
         return Native{{v->buffer(),base,n},uint32_t(delta)};
     }
 public:
-    RaxVulkanExecutor(const VulkanDevice& device):d_(device.device()),q_(device.queue()){
+    RaxVulkanExecutor(const VulkanDevice& device,const std::filesystem::path& default_cache_dir={}):d_(device.device()),q_(device.queue()){
         VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(device.physical(),&props);limits_=props.limits;
         if(device.subgroup_size())rows_per_group_=64/device.subgroup_size();
         try{
-            open_native_cache(device,props);
+            open_native_cache(device,props,default_cache_dir);
             VkDescriptorSetLayoutBinding bindings[3]{};
             for(unsigned i=0;i<3;++i){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
             VkDescriptorSetLayoutCreateInfo dl{};dl.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;dl.bindingCount=3;dl.pBindings=bindings;
@@ -257,6 +259,14 @@ public:
     ~RaxVulkanExecutor(){save_native_cache();cleanup();}
     RaxVulkanExecutor(const RaxVulkanExecutor&)=delete;
     void prepare(uint32_t type,uint32_t tokens){(void)pipeline(type,tokens==1?1u:4u);}
+    const roots::rax2::route_profile::Routes& routes()const{return gemm_routes_;}
+    bool restore_routes(const roots::rax2::route_profile::Routes& routes){
+        for(auto& [k,fast]:routes){
+            auto [type,rows,cols,tokens]=k;
+            if(!roots::rax2::route_profile::valid(k)||(fast&&(!gemm_available_||(type!=2&&type!=3)||tokens<8||rows<64||cols<128)))return false;
+        }
+        gemm_routes_=routes;return true;
+    }
     uint64_t gemm_calls()const{return gemm_calls_;}
 private:
     bool dispatch(uint32_t type,uint32_t rows,uint32_t cols,uint32_t tokens,const std::vector<mem::fabric::native_span>& spans,bool gemm){
@@ -305,6 +315,7 @@ public:
         const auto key=std::make_tuple(type,rows,cols,tokens);
         auto it=gemm_routes_.find(key);
         if(it!=gemm_routes_.end())return dispatch(type,rows,cols,tokens,spans,it->second);
+        if(gemm_routes_.size()>=roots::rax2::route_profile::max_routes)return dispatch(type,rows,cols,tokens,spans,false);
         if(spans.size()!=3||spans[2].length!=uint64_t(rows)*tokens*4||
            spans[2].length>64ull*1024*1024)return dispatch(type,rows,cols,tokens,spans,false);
         using clock=std::chrono::steady_clock;

@@ -4,6 +4,7 @@
 // Based on the RAX Plan contract and GGML's block-wise integer dot strategy.
 // No expanded weight array or new model runtime.
 #include "rax-packed-cpu.h"
+#include "route-profile.h"
 #include <chrono>
 #include <map>
 #include <tuple>
@@ -169,6 +170,15 @@ class AdaptiveProjection {
     std::map<std::tuple<unsigned,unsigned,unsigned,unsigned>,bool> routes_;
     uint64_t residual_calls_=0,qualified_=0;
 public:
+    const route_profile::Routes& routes()const{return routes_;}
+    bool restore_routes(const route_profile::Routes& routes){
+        for(auto& [k,fast]:routes){
+            if(!route_profile::valid(k))return false;
+            auto [type,rows,cols,tokens]=k;
+            if(fast&&(!has_residual_dot()||(type!=2&&type!=3&&type!=8&&type!=12&&type!=13&&type!=14)))return false;
+        }
+        routes_=routes;return true;
+    }
     uint64_t residual_calls()const{return residual_calls_;}uint64_t qualified()const{return qualified_;}
     void run(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
              std::span<unsigned char> y,unsigned tokens,RowWorkers& workers){
@@ -180,6 +190,7 @@ public:
             if(it->second&&fast()){++residual_calls_;return;}
             exact();return;
         }
+        if(routes_.size()>=route_profile::max_routes){exact();return;}
         using clock=std::chrono::steady_clock;
         auto start=clock::now();exact();auto cpu=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         reference_.assign(y.begin(),y.end());start=clock::now();
