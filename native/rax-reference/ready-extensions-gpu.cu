@@ -97,6 +97,11 @@ int main()try{
     route={0,3};
     for(unsigned i=0;i<4;++i){x[0]=float(i+1)*0.125f;run(false);}
     for(unsigned i=0;i<4;++i){x[0]=float(i+1)*0.125f;run(true);}
+    Buffer<std::uint32_t> scores(4);ck(cudaMemset(scores.p,0,scores.bytes()));
+    view.reuse_scores=scores.p;
+    x[0]=0.125f;for(unsigned i=0;i<8;++i)run(true);
+    // A new key in the same bucket must not displace the proven hot key.
+    x[0]=1.5f;run(false);x[0]=0.125f;run(true);
     view={records.alias,record_bytes,1};
     // Hierarchical partial dots: raw immutable experts, reordered routes,
     // changed activation scales, sparse and wide signed-code changes.

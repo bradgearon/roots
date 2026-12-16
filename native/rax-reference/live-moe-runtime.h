@@ -84,6 +84,8 @@ struct Catalog {
             std::uint64_t(specs.size())*packet*sizeof(std::uint32_t));
         bytes=roots::rax2::policy::add_saturated(bytes,workspace_bytes());
         bytes=roots::rax2::policy::add_saturated(bytes,partial_memo_budget);
+        // Record-count sidecar (uint32 per exact memo slot).
+        bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(operation_memo_slots)*specs.size()*4);
         if(compact){
             bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(experts())*sizeof(rt::ExpertRegion));
             bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(active_experts())*specs.front().expert_bytes);
@@ -332,6 +334,7 @@ static std::string key(const Spec& s,unsigned id){return s.name+":"+std::to_stri
 // exact graph validation. Token boundaries are explicit retirement points.
 struct Executor {
     virtual ~Executor()=default;
+    virtual void memo_answer_boundary(){}
     virtual void begin_token(){}
     virtual void execute(const Spec&,ggml_backend_t,ggml_tensor*,const rt::RoutedPlan&)=0;
     virtual void finish_token(){}
