@@ -101,7 +101,7 @@ public final class OverlayTranslationCoordinator {
     }
     private String profile() {
         return (preferences.desktopTranslationEnabled()?"auto:":"")+
-                (preferences.localVulkanEnabled()?"vulkan:":"cpu:")+preferences.localThreads();
+                "rax:"+(preferences.localVulkanEnabled()?"auto:":"cpu:")+preferences.localThreadSetting();
     }
 
     // The provider owns submitted work until its callback, not until a post
