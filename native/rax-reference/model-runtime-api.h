@@ -656,6 +656,8 @@ private:
                     <<" selected_threads="<<threads_<<" stock_decode_ms="<<baseline.decode_ms<<" selected_decode_ms="<<best<<std::endl;
             }
         }
+        std::optional<Completion> dense_worker_reference;
+        std::vector<Token> dense_worker_sample;
         // Compare the shared elastic dense connector to the already
         // qualified CPU/GPU placement. Full dense pages are not sparse experts.
         // An explicit diagnostic force still requires greedy parity.
@@ -698,14 +700,16 @@ private:
                         const auto trial=generate(catalog_,nullptr,sample,16);
                         const bool parity=trial.tokens==baseline.tokens&&trial.stopped==baseline.stopped&&trial.decoded_tokens==baseline.decoded_tokens;
                         const bool faster=roots::rax2::fixed_admission::decode_wins(baseline.decode_ms,trial.decode_ms,baseline.decoded_tokens,trial.decoded_tokens);
-                        accepted=parity&&(faster||worker_setting=="force");
+                        accepted=parity;
+                        if(accepted){dense_worker_reference=baseline;dense_worker_sample=sample;}
                         std::cout<<"rax_dense_worker_trial=yes fixed_layers="<<fixed_layers<<" stock_decode_ms="<<baseline.decode_ms
                             <<" worker_decode_ms="<<trial.decode_ms<<" token_parity="<<(parity?"yes":"no")
-                            <<" admitted="<<(accepted?"yes":"no")<<" forced="<<(worker_setting=="force"?"yes":"no")<<std::endl;
+                            <<" stock_pager_faster="<<(faster?"yes":"no")<<" parity_candidate="<<(accepted?"yes":"no")
+                            <<" forced="<<(worker_setting=="force"?"yes":"no")<<std::endl;
                         if(accepted){
                             const auto* mapped=std::getenv("ROOTS_RAX_DENSE_MAPPED_DIRECT");
                             dense_worker_mapped_=mapped&&std::string_view(mapped)=="1";
-                            std::cout<<"rax_dense_worker_ready=yes catalog_bytes="<<dense_pager_->catalog_bytes()
+                            std::cout<<"rax_dense_worker_candidate=yes catalog_bytes="<<dense_pager_->catalog_bytes()
                                 <<" pool_bytes="<<dense_pager_->budget()<<" resident_bytes="<<dense_pager_->backing()
                                 <<" mapped_alias_bytes="<<dense_pager_->rct_mapped_alias_bytes()
                                 <<" logical_gpu_layers="<<count<<" dma_prefetch=yes next_use=yes"<<std::endl;
@@ -884,6 +888,24 @@ private:
             });
             need(control.tokens==stock.tokens&&repeated==ref.inputs.size()&&qualification_values_>0,"dense stock repeat qualification");
         }
+        if(dense_worker_reference){
+            bool keep=false;
+            try{
+                const auto trial=generate(catalog_,nullptr,dense_worker_sample,16);
+                const auto& baseline=*dense_worker_reference;
+                const bool parity=trial.tokens==baseline.tokens&&trial.stopped==baseline.stopped;
+                const bool faster=roots::rax2::fixed_admission::decode_wins(baseline.decode_ms,trial.decode_ms,baseline.decoded_tokens,trial.decoded_tokens);
+                keep=parity&&(faster||worker_setting=="force");
+                std::cout<<"rax_dense_worker_admission="<<(keep?"yes":"no")<<" fixed_decode_ms="<<baseline.decode_ms
+                    <<" worker_decode_ms="<<trial.decode_ms<<" token_parity="<<(parity?"yes":"no")
+                    <<" reason="<<(!parity?"token_parity":!faster&&worker_setting!="force"?"minimum_throughput":"qualified")<<std::endl;
+            }catch(const std::exception& e){std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;}
+            if(!keep){
+                retire_dense_model();vocab_=nullptr;nv_=0;qualification_values_=0;
+                dense_profile_="stock";dense_admission_reason_="not_evaluated";
+                initialize_dense(path,mp,capacity,ceiling,false);return;
+            }
+        }
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -964,7 +986,7 @@ public:
     // moving weights, requalify the new placement, never increase a cap.
     // A monotonically shrinking ceiling prevents WDDM pressure oscillation.
     bool dense_reconcile(const char* path,llama_model_params mp){
-        bool changed=false;
+        bool changed=false,worker_failed=false;
         if(dense_pager_){
             try{
                 const auto mem=roots::rax2::dense_memory::sample(free_gpu());
@@ -973,9 +995,10 @@ public:
                     dense_pager_->resize_rct_budget(cap);changed=true;
                 }
                 if(!dense_pressure())return changed;
-            }catch(const std::exception& e){std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;}
+            }catch(const std::exception& e){worker_failed=true;std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;}
         }
-        while(catalog_.auto_budget&&dense_pressure()&&dense_gpu_layers_){
+        while(catalog_.auto_budget&&(worker_failed||dense_pressure())&&dense_gpu_layers_){
+            worker_failed=false;
             const unsigned old=dense_gpu_layers_,ceiling=old-1;
             std::cout<<"rax_dense_replan=yes previous_gpu_layers="<<old
                 <<" max_gpu_layers="<<ceiling<<" reason=owner_memory_budget"<<std::endl;
