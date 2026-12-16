@@ -282,6 +282,10 @@ public:
         memo_limit_=bytes;memo_token_limit_=decode_only?std::max(1u,decode_lanes):0;memo_.limit(bytes);
     }
     const roots::rax2::operation_memo::HostMemo& operation_memo()const{return memo_;}
+#ifdef __linux__
+    bool open_operation_disk(const std::filesystem::path& path,uint64_t bytes,bool restore){return memo_.open_disk(path,bytes,restore);}
+#endif
+    bool commit_operation_disk(){return memo_.commit_disk();}
     size_t restore_operation_memo(const std::vector<uint8_t>& profile,uint64_t tensors){return memo_.restore(profile,tensors);}
     std::vector<uint8_t> qualified_routes()const{
         namespace rp=roots::rax2::route_profile;
