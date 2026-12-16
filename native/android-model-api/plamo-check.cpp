@@ -242,7 +242,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1]");
     std::string mode=argv[1];
     if(mode=="persist-fixture"&&argc>=4&&argc<=5){
         auto path=std::filesystem::absolute(argv[2]);
@@ -285,7 +285,7 @@ int main(int argc,char** argv)try{
         }return 0;
     }
     if(mode=="model"&&argc>=3){
-        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1;uint64_t budget=0;
+        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1;uint64_t budget=0;bool app_profile=false;
         int index=3;
         if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
         for(;index<argc;index+=2){
@@ -297,22 +297,28 @@ int main(int argc,char** argv)try{
             else if(option=="--threads"){check(n<=16,"worker bound");threads=unsigned(n);}
             else if(option=="--budget-mib"){check(n<=65536,"memory bound");budget=n*1024*1024;}
             else if(option=="--repeat"){check(n>=1&&n<=20,"repeat bound");repeat=unsigned(n);}
+            else if(option=="--app-profile"){check(n<=1,"app profile bound");app_profile=n==1;}
             else throw std::invalid_argument("unknown RAX option");
         }
-        rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout);
+        rt::plamo::ResidentOptions options;
+        if(app_profile){options.max_batch=512;options.memo_decode_only=true;}
+        rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout,options);
         auto& s=resident.session();auto& execution=resident.execution();
         std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
-        auto p=rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
+        auto p=app_profile?rt::plamo::translation_prompt("Bonjour à tous!","en","fr"):
+            rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
+        const unsigned output_limit=app_profile?std::min(512u,context>resident.session().tokenizer().encode(p,true,true).size()?context-unsigned(resident.session().tokenizer().encode(p,true,true).size()):0u):48u;
         using clock=std::chrono::steady_clock;
         std::string first_translation;
         for(unsigned run=1;run<=repeat;++run){
         const auto started=clock::now();auto last=started;
         std::string previous;size_t previous_count=0;
         std::cout<<"roots_plamo_test_started=yes selection="<<selection<<" route="<<resident.route()
-                 <<" batch_capacity="<<s.model().batch_capacity()<<" max_output_tokens=48"<<std::endl;
+                 <<" batch_capacity="<<s.model().batch_capacity()<<" max_output_tokens="<<output_limit<<std::endl;
         const auto gpu_before=execution.gpu_calls(),cpu_before=execution.cpu_rows(),lookups_before=execution.operation_memo().lookups(),hits_before=execution.operation_memo().hits();
         std::cout<<"roots_plamo_run="<<run<<"/"<<repeat<<std::endl;
-        auto r=resident.complete(p,48,[&](const rt::plamo::CompletionProgress& e){
+        const auto cpu_ms_before=execution.cpu_ms(),gpu_ms_before=execution.gpu_ms(),attn_ms_before=s.model().attention_ms();
+        auto r=resident.complete(p,output_limit,[&](const rt::plamo::CompletionProgress& e){
             const auto now=clock::now();
             const auto phase=std::string_view(e.phase);
             const bool changed=phase!=previous;
@@ -338,6 +344,9 @@ int main(int argc,char** argv)try{
                  <<" operation_hits="<<execution.operation_memo().hits()-hits_before
                  <<" operation_memo_bytes="<<execution.operation_memo().bytes()
                  <<" prompt_memo_bytes="<<s.prompt_memo_bytes()<<" prompt_hits="<<s.prompt_hits()<<std::endl;
+        std::cout<<"roots_plamo_profile=yes projection_cpu_ms="<<execution.cpu_ms()-cpu_ms_before
+                 <<" projection_gpu_ms="<<execution.gpu_ms()-gpu_ms_before<<" attention_ms="<<s.model().attention_ms()-attn_ms_before
+                 <<" persistence_enqueue_ms="<<r.persist_ms<<std::endl;
         check(!r.text.empty(),"empty real-model translation");
         if(run==1)first_translation=r.text;else check(first_translation==r.text,"cached translation changed");
         }
