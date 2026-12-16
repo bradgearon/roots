@@ -27,7 +27,7 @@ if(BUILD_TESTING)
     roots-runtime-check roots-mixed-check roots-intent-check roots-tiering-check
     rax-operation-memo-check rax-persistent-memo-check rax-hierarchical-memo-check
     rax-attention-evaluation-check rax-kv-mesh-check rax-kv-metadata-check
-    rax-attention-evaluation-cuda rax-kv-streaming-mesh-cuda)
+    rax-attention-evaluation-cuda rax-kv-streaming-mesh-cuda rax-kv-transfer-cuda)
 endif()
 # Explicit installation set. No probe binaries or source-tree shortcuts.
 install(TARGETS ${SDK_PROGRAMS} RUNTIME_DEPENDENCY_SET roots-sdk-deps

@@ -11,7 +11,12 @@
   summaries and Arc heat via the existing archive profile machinery, with a
   separate model identity, bounded bytes and an archive restart contract.
   It is not yet connected to the live GGML VMM page producer.
-- Physical cross-device DMA is not implemented inside the mesh.
+- An owner-leased CUDA local/peer transfer ticket and byte-roundtrip test
+  now exist in sdk/src/kv/kv-transfer.cuh. It waits for the producer event,
+  retains both regions through consumer retirement and refuses unsupported
+  peers or dynamic graph capture. It is not wired to the live mesh or proof
+  of physical peer bus traffic. Unsupported peer pairs still require the
+  existing Fabric staged route or stock fallback.
 
 ## Required implementation order
 

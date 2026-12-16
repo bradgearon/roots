@@ -31,6 +31,11 @@ class MetadataStore {
         if(n<header_bytes||n>persist::IndexedArchive::max_payload)throw std::invalid_argument("KV metadata budget");
         return n;
     }
+    static std::string checked_identity(const std::string& s){
+        if(s.size()!=64||!std::all_of(s.begin(),s.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');}))
+            throw std::invalid_argument("KV metadata identity required");
+        return s;
+    }
     static bool valid_key(const DurablePageKey& k){
         return std::any_of(k.begin(),k.end(),[](auto x){return x!=0;});
     }
@@ -94,8 +99,7 @@ public:
     // Dedicated profile within the existing indexed archive machinery.
     // identity is the full model/numerical identity (64 lowercase hex chars).
     MetadataStore(const std::filesystem::path& root,const std::string& identity,std::size_t cap):
-        cap_(capacity(cap)),archive_(root/"kv-metadata-v1",0,0,0,cap_,identity){
-        if(identity.empty())throw std::invalid_argument("KV metadata identity required");
+        cap_(capacity(cap)),archive_(root/"kv-metadata-v1"/checked_identity(identity),0,0,0,cap_,identity){
         restore(archive_.restore_profile(cap_));
     }
     bool remember(const DurablePageKey& key,const PageDescriptor& p,const index::Bounds& bounds,

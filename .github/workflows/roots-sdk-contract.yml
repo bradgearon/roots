@@ -1,0 +1,21 @@
+name: Roots SDK portable contracts
+on:
+  push:
+    branches: [feature/roots-sdk]
+    paths:
+      - 'sdk/**'
+      - 'native/rax-reference/**'
+      - '.github/workflows/roots-sdk-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cmake -S native/rax-reference -B build/sdk-contract -DCMAKE_BUILD_TYPE=Release -DROOTS_RAX_CUDA=OFF
+      - run: cmake --build build/sdk-contract --parallel 2 --target rax-kv-metadata-check rax-kv-mesh-check rax-attention-evaluation-check rax-persistent-memo-check rax-operation-memo-check
+      - run: ctest --test-dir build/sdk-contract --output-on-failure --no-tests=error -R '^(rax-kv-metadata-persistence|rax-kv-mesh-reference|rax-attention-evaluation|rax-persistent-memo|rax-operation-memo)$'

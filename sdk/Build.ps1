@@ -23,7 +23,7 @@ Invoke-Checked cmake @('--build', $Build, '--config', 'Release', '--target', 'ro
 if (-not $SkipTests) {
     Invoke-Checked cmake @('--build', $Build, '--config', 'Release', '--target', 'roots-sdk-checks', '--parallel', "$Parallel")
     Invoke-Checked ctest @('--test-dir', $Build, '-C', 'Release', '--output-on-failure', '--no-tests=error',
-        '-R', '^(roots-native-run-cli|roots-runtime-.*|roots-mixed-contract|roots-intent-contract|roots-tiering-contract|rax-operation-memo|rax-persistent-memo|rax-hierarchical-memo|rax-attention-evaluation|rax-kv-mesh-reference|rax-kv-metadata-persistence|rax-attention-evaluation-gpu|rax-kv-streaming-mesh-gpu)$')
+        '-R', '^(roots-native-run-cli|roots-runtime-.*|roots-mixed-contract|roots-intent-contract|roots-tiering-contract|rax-operation-memo|rax-persistent-memo|rax-hierarchical-memo|rax-attention-evaluation|rax-kv-mesh-reference|rax-kv-metadata-persistence|rax-attention-evaluation-gpu|rax-kv-streaming-mesh-gpu|rax-kv-transfer-gpu)$')
 }
 Invoke-Checked cmake @('--install', $Build, '--config', 'Release', '--component', 'Runtime', '--prefix', $Stage)
 foreach ($Name in @('roots.exe','roots-rax-host.exe','roots-rct.exe','roots-runtime-cli.exe')) {
