@@ -10,6 +10,8 @@
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
+#include "../roots-llama/roots-rax-attention-hook.h"
+#include <cstdlib>
 #include <optional>
 #include <sstream>
 #include <iomanip>
@@ -24,6 +26,12 @@ namespace policy=roots::rax2::policy;
 namespace dense_connector=roots::rax2::dense_connector;
 struct RequestError:std::runtime_error{using std::runtime_error::runtime_error;};
 struct ChatTemplateError:RequestError{using RequestError::RequestError;};
+inline bool recursive_attention_requested(){
+    const auto* setting=std::getenv("ROOTS_RAX_ATTENTION");
+    if(!setting||!*setting||std::string_view(setting)=="stock")return false;
+    if(std::string_view(setting)=="recursive")return true;
+    throw std::invalid_argument("ROOTS_RAX_ATTENTION must be stock or recursive");
+}
 struct Completion {
     std::vector<Token> tokens;
     std::string content;
@@ -46,6 +54,8 @@ struct Completion {
     bool ready_telemetry=false;
     std::uint64_t ready_group_lookups=0,ready_group_hits=0,ready_prefetch_bytes=0;
     unsigned prefill_tokens_reused=0,live_chat_reused=0;
+    bool attention_recursive=false;
+    roots_rax_attention_stats attention_stats{};
     bool kv_vmm=false;
     roots_kv_vmm_stats kv_stats{};
     bool prompt_memo_enabled=false;
@@ -77,6 +87,9 @@ struct Qualification {
     std::vector<std::vector<float>> logits;
 };
 class ResidentModel {
+    // Numerical route is fixed for the context and all captured graphs.
+    // The scope outlives the context, KV owner and projection bindings.
+    roots_rax_attention_scope attention_scope_{recursive_attention_requested()};
     Catalog catalog_;
     std::shared_ptr<Source> source_;
     LoadedModel loaded_;
@@ -637,6 +650,7 @@ public:
                     }
                     for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
                     key<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
+                    if(roots_rax_attention_enabled())key<<"|attention=recursive-v1";
                     return key.str();
                 };
                 const auto key=make_key(catalog_.operation_memo_slots);
@@ -939,6 +953,7 @@ private:
     Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
                         const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false,bool batch_prefill=false){
         validate(input,n);
+        const auto attention_before=roots_rax_attention_query();
         const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
         auto rendered_candidate=std::move(chat_render_candidate_);
         chat_render_candidate_.clear();
@@ -1075,6 +1090,11 @@ private:
                 live_chat_rendered_+=out.content;
             }
         }
+        const auto attention_after=roots_rax_attention_query();
+        out.attention_recursive=roots_rax_attention_enabled();
+        out.attention_stats={attention_after.submitted_nodes-attention_before.submitted_nodes,
+            attention_after.fallback_nodes-attention_before.fallback_nodes,
+            attention_after.submitted_pages-attention_before.submitted_pages};
         return out;
     }
     void retire_dense_model(){
@@ -1132,6 +1152,7 @@ private:
                     "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
                 const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
             }
+            if(roots_rax_attention_enabled())key<<"|attention=recursive-v1";
             return key.str();
         }catch(...){return {};}
     }
@@ -2111,6 +2132,7 @@ public:
         const bool ready=roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_charge(),
             std::min(limits.cap,requested_),mem.available(),limits.floor,dense_workspace_);
         std::cout<<prefix<<" version=1 status="<<(ready?"ready":"pressure")
+            <<" rax_attention_policy="<<(roots_rax_attention_enabled()?"recursive":"stock")
             <<" model_route="<<catalog_.model_route()<<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
             <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
@@ -2315,6 +2337,7 @@ public:
         const auto free=free_gpu();
         const auto kv=roots_kv_vmm_query(kv_owner_.get());
         std::cout<<prefix<<" version=1 status="<<(free>=next.floor?"ready":"pressure")
+            <<" rax_attention_policy="<<(roots_rax_attention_enabled()?"recursive":"stock")
             <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
             <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
