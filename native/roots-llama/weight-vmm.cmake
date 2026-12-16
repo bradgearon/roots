@@ -42,6 +42,7 @@ string(REPLACE "${marker}" "struct roots_weight_pool;\nstatic void roots_weight_
 set(rax_old [=[static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {]=])
 set(rax_new [=[#include "roots-rax-backend-hook.h"
+#include "roots-rax-attention.inc"
 static thread_local roots_rax_backend_hook* roots_rax_current = nullptr;
 static thread_local roots_bridge_backend_hook* roots_bridge_current = nullptr;
 static thread_local bool roots_bridge_serial = false;
@@ -67,6 +68,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     return ok;
 }
 static bool roots_cuda_compute_forward_impl(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    if (roots_rax_attention_enabled() && dst->op == GGML_OP_FLASH_ATTN_EXT) {
+        if (roots_rax_attention_submit(ctx, dst)) return true;
+    }
     if (roots_rax_current && ctx.device == 0 && ctx.curr_stream_no == 0 && (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_MUL_MAT_ID)) {
         const int rc = roots_rax_current->submit(roots_rax_current->user,
             ggml_backend_cuda_buffer_type(ctx.device), dst, ctx.stream());
