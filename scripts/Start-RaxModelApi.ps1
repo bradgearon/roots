@@ -5,7 +5,7 @@ param(
     [ValidateSet('all','off','q6','plan')][string]$Rax='all',
     [string]$Selection,
     [ValidateRange(1,256)][int]$GpuLayers=20,
-    [ValidateRange(128,131072)][int]$ContextSize=4096,
+    [ValidateRange(128,131072)][int]$ContextSize=2048,
     [ValidateRange(1,128)][int]$Threads=20,
     [ValidateRange(1,128)][int]$ThreadsBatch=24,
     [ValidateRange(1024,65535)][int]$Port=18083,
