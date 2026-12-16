@@ -648,7 +648,7 @@ public:
                     for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
                     key<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
                     if(roots_rax_attention_mesh_enabled())key<<"|attention=mesh-v1";
-                    else if(roots_rax_attention_enabled())key<<"|attention=recursive-v1";
+                    else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
                     return key.str();
                 };
                 const auto key=make_key(catalog_.operation_memo_slots);
@@ -1188,7 +1188,7 @@ private:
                 const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
             }
             if(roots_rax_attention_mesh_enabled())key<<"|attention=mesh-v1";
-                    else if(roots_rax_attention_enabled())key<<"|attention=recursive-v1";
+                    else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
             return key.str();
         }catch(...){return {};}
     }

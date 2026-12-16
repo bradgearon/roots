@@ -136,11 +136,13 @@ static int roots_rax_attention_submit(ggml_backend_cuda_context& ctx,ggml_tensor
     if(!p.valid())return fallback();
     // Scratch uses the same stream-local allocator and graph lifetime
     // discipline as stock flash attention. It contains partial states only.
-    ggml_cuda_pool_alloc<float> scratch(ctx.pool(),p.workspace_floats());
+    const auto scratch_count=p.workspace_floats();
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool());
+    if(scratch_count)scratch.alloc(scratch_count);
     attention::Operands a{static_cast<const float*>(q->data),static_cast<const __half*>(k->data),
         static_cast<const __half*>(v->data),static_cast<const __half*>(mask->data),
         static_cast<float*>(dst->data)};
-    CUDA_CHECK(attention::submit(p,a,scratch.get(),p.workspace_floats(),ctx.stream()));
+    CUDA_CHECK(attention::submit(p,a,scratch_count?scratch.get():nullptr,scratch_count,ctx.stream()));
     ++roots_attention_stats.submitted_nodes;
     roots_attention_stats.submitted_pages+=std::uint64_t(p.pages())*std::uint64_t(p.query_heads);
     return 1;

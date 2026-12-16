@@ -31,7 +31,7 @@ static void run(int count,int dk,int dv,float softcap,int mask_heads,bool all_ma
     p.value_head_stride=std::size_t(count)*p.value_token_stride;
     p.mask_head_stride=ms*sizeof(__half);
     require(p.valid(),"plan rejected");
-    Buffer<float> q(p.query_heads*qs),out(p.query_heads*dv),scratch(p.workspace_floats());
+    Buffer<float> q(p.query_heads*qs),out(p.query_heads*dv),scratch(std::max<std::size_t>(1,p.workspace_floats()));
     Buffer<__half> k(p.key_heads*count*ks),v(p.value_heads*count*vs),mask(mask_heads*ms);
     for(int i=0;i<p.query_heads*qs;++i)q.ptr[i]=std::sin(i*0.17f);
     for(int i=0;i<p.key_heads*count*ks;++i)k.ptr[i]=__float2half(std::cos(i*0.031f));
@@ -72,11 +72,11 @@ static void run(int count,int dk,int dv,float softcap,int mask_heads,bool all_ma
             }
         }
     };
-    check(a::submit(p,operands,scratch.ptr,p.workspace_floats(),stream.stream));validate();
+    check(a::submit(p,operands,p.workspace_floats()?scratch.ptr:nullptr,p.workspace_floats(),stream.stream));validate();
     // Capture/replay with the same addresses but changed query values.
     cudaGraph_t graph{};cudaGraphExec_t exec{};
     check(cudaStreamBeginCapture(stream.stream,cudaStreamCaptureModeThreadLocal));
-    check(a::submit(p,operands,scratch.ptr,p.workspace_floats(),stream.stream));
+    check(a::submit(p,operands,p.workspace_floats()?scratch.ptr:nullptr,p.workspace_floats(),stream.stream));
     check(cudaStreamEndCapture(stream.stream,&graph));
     check(cudaGraphInstantiate(&exec,graph,0));
     for(int i=0;i<p.query_heads*qs;++i)q.ptr[i]=-q.ptr[i]+0.125f;
@@ -91,6 +91,9 @@ int main()try{
         run(count,width,width/2+1,cap,mh);++cases;
     }
     run(257,64,64,0,1,true);++cases;
+    run(128,64,64,0,1,true);++cases;
+    run(129,1024,1024,4,2);++cases;
+    run(16513,33,65,0,1);++cases; // multiple reduction chunks
     std::cout<<"rax_recursive_attention_cuda=pass cases="<<cases<<" graph_replay=yes gqa=yes masked_pages=yes"<<std::endl;
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}

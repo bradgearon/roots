@@ -20,7 +20,7 @@ struct Plan {
     __host__ __device__ int pages() const noexcept {return tokens>0?1+(tokens-1)/int(page_tokens):0;}
     __host__ __device__ std::size_t state_stride() const noexcept {return std::size_t(value_dims)+2;}
     std::size_t workspace_floats() const noexcept {
-        if(tokens<=0||query_heads<=0||value_dims<=0)return 0;
+        if(tokens<=0||query_heads<=0||value_dims<=0||pages()==1)return 0;
         const auto count=std::size_t(pages())*std::size_t(query_heads);
         const auto width=state_stride();
         return count<=(std::numeric_limits<std::size_t>::max)()/sizeof(float)/width?count*width:0;
@@ -39,7 +39,7 @@ struct Plan {
            (key_heads>1&&key_head_stride<std::size_t(key_dims)*2)||
            (value_heads>1&&value_head_stride<std::size_t(value_dims)*2)||
            (mask_heads>1&&mask_head_stride<std::size_t(tokens)*2))return false;
-        return workspace_floats()!=0;
+        return pages()==1||workspace_floats()!=0;
     }
 };
 struct Operands {
@@ -59,9 +59,32 @@ __device__ inline float warp_sum(float x) {
     for(int d=16;d>0;d>>=1)x+=__shfl_down_sync(0xffffffffu,x,d);
     return x;
 }
-// One block per (query head, logical KV page). Four warps calculate
-// independent scores. The block emits an unnormalized (m,D,N) state.
-static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
+// Fixed 128-thread CTA. Each warp reduces locally; only four values
+// cross the shared-memory boundary. All callers participate uniformly.
+template<bool Maximum> __device__ float block_reduce(float x,float* partial){
+    const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)/32;
+    for(int d=16;d>0;d>>=1){
+        const float other=__shfl_down_sync(0xffffffffu,x,d);
+        x=Maximum?fmaxf(x,other):x+other;
+    }
+    if(lane==0)partial[warp]=x;
+    __syncthreads();
+    if(warp==0){
+        x=lane<threads/32?partial[lane]:(Maximum?-CUDART_INF_F:0.0f);
+        for(int d=16;d>0;d>>=1){
+            const float other=__shfl_down_sync(0xffffffffu,x,d);
+            x=Maximum?fmaxf(x,other):x+other;
+        }
+        if(lane==0)partial[0]=x;
+    }
+    __syncthreads();
+    const float result=partial[0];
+    __syncthreads();
+    return result;
+}
+// One block per (query head, logical KV page). Single-page attention
+// normalizes directly; no intermediate buffer or second kernel launch.
+template<bool Direct> static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
     const int h=int(blockIdx.y),page=int(blockIdx.x),tid=int(threadIdx.x);
     const int lane=tid%32,warp=tid/32;
     const int first=page*int(page_tokens);
@@ -70,8 +93,7 @@ static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
     const auto* k=offset(a.keys,std::size_t(h/(p.query_heads/p.key_heads))*p.key_head_stride);
     const auto* v=offset(a.values,std::size_t(h/(p.query_heads/p.value_heads))*p.value_head_stride);
     const auto* mask=offset(a.mask,std::size_t(h%p.mask_heads)*p.mask_head_stride);
-    __shared__ float scores[page_tokens],maximum,denominator;
-    __shared__ int invalid;
+    __shared__ float scores[page_tokens],partial[threads/32];
     for(int i=warp;i<count;i+=threads/32){
         const float bias=__half2float(mask[first+i]);
         float s=-CUDART_INF_F;
@@ -89,22 +111,17 @@ static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
         if(lane==0)scores[i]=s;
     }
     __syncthreads();
-    if(tid==0){
-        maximum=-CUDART_INF_F;denominator=0;invalid=0;
-        for(int i=0;i<count;++i){
-            const float s=scores[i];
-            if(isnan(s)||s==CUDART_INF_F)invalid=1;
-            maximum=fmaxf(maximum,s);
-        }
-        for(int i=0;i<count;++i){
-            const float w=maximum==-CUDART_INF_F||scores[i]==-CUDART_INF_F?0:expf(scores[i]-maximum);
-            scores[i]=w;denominator+=w;
-        }
-        if(invalid)denominator=CUDART_NAN_F;
+    const float s=tid<count?scores[tid]:-CUDART_INF_F;
+    const bool invalid=__syncthreads_or(isnan(s)||s==CUDART_INF_F)!=0;
+    const float maximum=block_reduce<true>(isnan(s)?-CUDART_INF_F:s,partial);
+    const float w=invalid||maximum==-CUDART_INF_F||s==-CUDART_INF_F?0.0f:expf(s-maximum);
+    if(tid<count)scores[tid]=w;
+    const float denominator=block_reduce<false>(w,partial);
+    float* state=nullptr;
+    if constexpr(!Direct){
+        state=states+(std::size_t(h)*p.pages()+page)*p.state_stride();
+        if(tid==0){state[0]=maximum;state[1]=invalid?CUDART_NAN_F:denominator;}
     }
-    __syncthreads();
-    auto* state=states+(std::size_t(h)*p.pages()+page)*p.state_stride();
-    if(tid==0){state[0]=maximum;state[1]=denominator;}
     for(int d=tid;d<p.value_dims;d+=threads){
         float n=0;
         if(invalid)n=CUDART_NAN_F;
@@ -116,7 +133,8 @@ static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
                 n=fmaf(w,__half2float(row[d]),n);
             }
         }
-        state[d+2]=n;
+        if constexpr(Direct)a.output[std::size_t(h)*p.value_dims+d]=!invalid&&denominator>0?n/denominator:CUDART_NAN_F;
+        else state[d+2]=n;
     }
 }
 // Merge any number of disjoint page states with a common maximum;
@@ -125,32 +143,45 @@ static __global__ void evaluate_pages(Plan p,Operands a,float* states) {
 static __global__ void reduce_pages(Plan p,const float* states,float* output) {
     const int h=int(blockIdx.x),tid=int(threadIdx.x);
     const auto* head=states+std::size_t(h)*p.pages()*p.state_stride();
-    __shared__ float maximum,denominator;
-    __shared__ int invalid;
-    if(tid==0){
-        maximum=-CUDART_INF_F;denominator=0;invalid=0;
-        for(int i=0;i<p.pages();++i){
-            const auto* s=head+std::size_t(i)*p.state_stride();
-            if(!isfinite(s[1]))invalid=1;
-            else if(s[1]>0)maximum=fmaxf(maximum,s[0]);
-        }
-        for(int i=0;i<p.pages();++i){
-            const auto* s=head+std::size_t(i)*p.state_stride();
-            if(s[1]>0)denominator+=expf(s[0]-maximum)*s[1];
-        }
+    __shared__ float partial[threads/32],factors[threads];
+    float local_max=-CUDART_INF_F;
+    bool bad=false;
+    for(int i=tid;i<p.pages();i+=threads){
+        const auto* s=head+std::size_t(i)*p.state_stride();
+        if(!isfinite(s[1]))bad=true;
+        else if(s[1]>0)local_max=fmaxf(local_max,s[0]);
     }
-    __syncthreads();
-    for(int d=tid;d<p.value_dims;d+=threads){
-        float n=0;
-        if(!invalid&&denominator>0){
-            for(int i=0;i<p.pages();++i){
-                const auto* s=head+std::size_t(i)*p.state_stride();
-                if(s[1]>0)n=fmaf(expf(s[0]-maximum),s[d+2],n);
+    const bool invalid=__syncthreads_or(bad)!=0;
+    const float maximum=block_reduce<true>(local_max,partial);
+    // Reuse each page's rescaling factor across all value dimensions.
+    // Bound shared scratch even for long histories.
+    float numerator[8]={};
+    float local_d=0;
+    for(int first=0;first<p.pages();first+=threads){
+        const int count=min(threads,p.pages()-first);
+        float factor=0;
+        if(tid<count&&!invalid){
+            const auto* s=head+std::size_t(first+tid)*p.state_stride();
+            if(s[1]>0){
+                factor=expf(s[0]-maximum);
+                local_d=fmaf(factor,s[1],local_d);
             }
-            n/=denominator;
-        }else n=CUDART_NAN_F;
-        output[std::size_t(h)*p.value_dims+d]=n;
+        }
+        factors[tid]=factor;
+        __syncthreads();
+        for(int d=tid,j=0;d<p.value_dims;d+=threads,++j){
+            float n=numerator[j];
+            for(int i=0;i<count;++i)if(factors[i]!=0){
+                const auto* s=head+std::size_t(first+i)*p.state_stride();
+                n=fmaf(factors[i],s[d+2],n);
+            }
+            numerator[j]=n;
+        }
+        __syncthreads();
     }
+    const float denominator=block_reduce<false>(local_d,partial);
+    for(int d=tid,j=0;d<p.value_dims;d+=threads,++j)
+        output[std::size_t(h)*p.value_dims+d]=!invalid&&denominator>0?numerator[j]/denominator:CUDART_NAN_F;
 }
 } // namespace detail
 
@@ -159,8 +190,12 @@ static __global__ void reduce_pages(Plan p,const float* states,float* output) {
 inline cudaError_t submit(const Plan& p,const Operands& a,float* scratch,
                           std::size_t scratch_floats,cudaStream_t stream) noexcept {
     if(!p.valid()||!a.query||!a.keys||!a.values||!a.mask||!a.output||
-       !scratch||scratch_floats<p.workspace_floats())return cudaErrorInvalidValue;
-    detail::evaluate_pages<<<dim3(unsigned(p.pages()),unsigned(p.query_heads)),detail::threads,0,stream>>>(p,a,scratch);
+       (p.pages()>1&&(!scratch||scratch_floats<p.workspace_floats())))return cudaErrorInvalidValue;
+    if(p.pages()==1){
+        detail::evaluate_pages<true><<<dim3(1,unsigned(p.query_heads)),detail::threads,0,stream>>>(p,a,nullptr);
+        return cudaGetLastError();
+    }
+    detail::evaluate_pages<false><<<dim3(unsigned(p.pages()),unsigned(p.query_heads)),detail::threads,0,stream>>>(p,a,scratch);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess)return rc;
     detail::reduce_pages<<<unsigned(p.query_heads),detail::threads,0,stream>>>(p,scratch,a.output);
