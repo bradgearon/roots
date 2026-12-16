@@ -81,6 +81,7 @@ class ResidentModel {
     std::unique_ptr<DenseRax> dense_rax_;
     using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
     std::unique_ptr<DenseMemo> dense_memo_;
+    bool dense_memo_retire_pending_=false;
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
     std::string dense_profile_="stock";
@@ -598,7 +599,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();dense_memo_.reset();dense_rax_.reset();
+        context_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -732,8 +733,11 @@ private:
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
         const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
-        const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
-        if(!budget)return;
+        // Raw dense cold decode showed zero hits across long identical
+        // requests. Default to qualified whole-prefix KV reuse instead.
+        // Explicit opt-in remains available, with real-demand admission.
+        const auto budget=setting?policy::parse_memo_mib(setting):0;
+        if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=prefer_exact_kv_prefix"<<std::endl;return;}
         const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
         if(sample.size()+4>capacity_)return;
         std::vector<Token> positions;std::vector<std::vector<float>> logits;
@@ -839,7 +843,13 @@ private:
         const auto overhead=policy::add_saturated(limits.floor,workspace);
         // WDDM allocation granularity and driver bookkeeping are not part
         // of the GGML graph estimator. Reserve a bounded additional margin.
-        const auto driver_margin=256*policy::mib;
+        // Metadata-only GGML buffers exclude CUDA/WDDM driver allocations.
+        // A real 28-layer SM120 load consumed ~969 MiB beyond predicted
+        // model/KV/graph bytes; reserve that class of overhead before IO.
+        // Configurable for hardware with a different driver footprint.
+        const auto* margin_setting=std::getenv("ROOTS_RAX_DENSE_DRIVER_MARGIN_MIB");
+        const auto driver_margin=margin_setting?policy::parse_memo_mib(margin_setting):
+            (mem_pre.local_valid?1152ull:256ull)*policy::mib;
         const auto reserve=policy::add_saturated(overhead,driver_margin);
         auto fits_estimate=[&](const BudgetEstimate& e){
             const auto used=policy::add_saturated(e.model,policy::add_saturated(e.kv,e.compute));
@@ -954,7 +964,9 @@ private:
             const auto deficit=overhead>observed.available()?overhead-observed.available():driver_margin;
             context_.reset();loaded_.model.reset();
             auto reduced=dense_gpu_layers_;std::uint64_t reclaimed=0;
-            while(reduced&&reclaimed<policy::add_saturated(deficit,driver_margin)){
+            // Deficit already includes all observed driver overhead. Do
+            // not charge the full preflight allowance a second time.
+            while(reduced&&reclaimed<policy::add_saturated(deficit,128*policy::mib)){
                 reclaimed=policy::add_saturated(reclaimed,catalog_.dense_layer_bytes[count-reduced]);--reduced;
             }
             max_blocks=std::min(reduced,dense_gpu_layers_-1);dense_prefill_width_=1;
@@ -1428,6 +1440,13 @@ private:
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
+        if(dense_memo_&&dense_memo_retire_pending_){
+            // Graphs reference the cache allocations. Retire their owner
+            // before detaching and releasing mapped memory.
+            recreate_dense_context();dense_memo_.reset();dense_memo_retire_pending_=false;
+            live_chat_prefix_.clear();context_=make_dense_context(capacity_);
+            std::cout<<"rax_dense_operation_memo=disabled reason=no_real_request_reuse"<<std::endl;
+        }
         if(dense_memo_&&dense_memo_->growth_due()){
             recreate_dense_context();dense_memo_->grow();
             context_=make_dense_context(capacity_);
@@ -1472,6 +1491,10 @@ public:
             result.dense_memo_telemetry=true;
             result.dense_memo_lookups=dense_memo_->lookups()-memo_lookups;result.dense_memo_hits=dense_memo_->hits()-memo_hits;
             result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
+            // Do not abandon on tiny prompts. Retire after a substantial
+            // real request if fewer than 0.1% of lookups hit.
+            if(result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
+                dense_memo_retire_pending_=true;
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
             const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
