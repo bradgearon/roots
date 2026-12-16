@@ -8,7 +8,7 @@ static void check(bool b,const char* m){if(!b)throw std::runtime_error(m);}
 // Small complete architecture fixture: real GGUF metadata and tensor
 // layout, byte-fallback vocabulary, GQA with two KV heads, local+global
 // attention and tied output. Nonzero deterministic weights.
-static void fixture(const std::filesystem::path& path){
+static void fixture(const std::filesystem::path& path,unsigned window=2){
     using Bytes=std::vector<uint8_t>;
     Bytes meta,table,weights;unsigned kvs=0,tensors=0;
     auto u=[](Bytes& b,uint64_t v,unsigned n){for(unsigned i=0;i<n;++i)b.push_back(uint8_t(v>>(8*i)));};
@@ -20,7 +20,7 @@ static void fixture(const std::filesystem::path& path){
     constexpr unsigned d=32,h=8,nq=4,nk=2,ff=32;
     string("general.architecture","plamo3");integer("plamo3.embedding_length",d);integer("plamo3.block_count",2);
     integer("plamo3.attention.head_count",nq);integer("plamo3.attention.head_count_kv",nk);integer("plamo3.feed_forward_length",ff);
-    integer("plamo3.attention.key_length",h);integer("plamo3.context_length",128);integer("plamo3.attention.sliding_window",2);
+    integer("plamo3.attention.key_length",h);integer("plamo3.context_length",128);integer("plamo3.attention.sliding_window",window);
     integer("plamo3.attention.sliding_window_pattern",2);scalar("plamo3.attention.layer_norm_rms_epsilon",1e-6f);
     scalar("plamo3.rope.freq_base",10000);scalar("plamo3.rope.freq_base_swa",1000);
     string("plamo3.rope.scaling.type","yarn");scalar("plamo3.rope.scaling.factor",2);integer("plamo3.rope.scaling.original_context_length",16);
@@ -90,6 +90,7 @@ static std::vector<std::vector<float>> inspect(rt::plamo::Session& session){
     std::vector<unsigned char> snapshot(model.checkpoint_bytes(6,false));
     check(model.save_checkpoint(6,snapshot.data(),snapshot.size())==snapshot.size(),"compact KV checkpoint");
     check(!model.checkpoint_possible(5),"overwritten local KV history");
+    check(!model.reusable_checkpoint(6,5),"cannot slice checkpoint after ring overwrite");
     auto expected=model.step(8);
     model.reset();model.step(12);
     std::vector<float> terminal;
@@ -178,6 +179,42 @@ static void independent_sequence_fixture(rt::plamo::Session& session){
         check(warm[i].prefill_tokens_reused==warm[i].prompt_tokens.size()&&warm[i].tokens==results[i].tokens,"batched prompt memo replay");
     }
     std::cout<<"roots_plamo_independent_sequences=yes local_ring=yes isolated_kv=yes stream_parity=yes prompt_memo=yes"<<std::endl;
+}
+static void shared_prefix_fixture(const std::filesystem::path& source){
+    auto path=source;path+=".prefix.gguf";
+    struct Cleanup{std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{path};
+    fixture(path,64);
+    mem::fabric f;rt::dma::map_ram(f,"ram",32ull*1024*1024);rt::MixedRaxCpuProvider cpu(4);
+    rt::plamo::Session session(path,f,"ram",cpu,64,32,{},false,4);
+    // Both prompts agree on seven tokens; the first snapshot is longer
+    // than their common prefix. No geometric checkpoint is at that boundary.
+    const std::array<std::string,2> prompts{"hello hello hello hello","hello hello hello 日本語"};
+    const std::array<unsigned,2> limits{1,1};
+    auto a=session.tokenizer().encode(prompts[0],true,true);
+    auto b=session.tokenizer().encode(prompts[1],true,true);
+    size_t common=0;while(common<std::min(a.size(),b.size())&&a[common]==b[common])++common;
+    check(common>=4&&common<a.size()&&common<b.size()&&common!=8,"subprefix fixture boundary");
+    const auto reference=session.complete(prompts[1],1);
+    session.enable_prompt_memo(4*1024*1024);
+    auto seed=session.complete(prompts[0],1);
+    auto partial=session.complete(prompts[1],1);
+    check(partial.prefill_tokens_reused==common&&partial.tokens==reference.tokens,"sliced retained checkpoint reuse");
+    const auto revision=session.checkpoint_revision();
+    auto exact=session.complete(prompts[1],1);
+    check(exact.prefill_tokens_reused==exact.prompt_tokens.size()&&session.checkpoint_revision()==revision,"exact checkpoint unchanged");
+    // Start with an empty memo, then let one lane populate it and the
+    // other consume a subprefix before making its own projections.
+    session.enable_prompt_memo(4*1024*1024);
+    auto batch=session.complete_many(prompts,limits);
+    check(batch[0].tokens==seed.tokens&&batch[1].tokens==reference.tokens,"shared prefix batch token parity");
+    check(batch[0].prefill_tokens_reused+batch[1].prefill_tokens_reused>=common,"reuse freshly computed same-batch prefix");
+    // Two identical inputs should require just one full prompt prefill.
+    session.enable_prompt_memo(4*1024*1024);
+    const std::array<std::string,2> same{prompts[0],prompts[0]};
+    auto twins=session.complete_many(same,limits);
+    check(twins[0].tokens==twins[1].tokens&&twins[0].prefill_tokens_reused+twins[1].prefill_tokens_reused==a.size(),
+          "identical batch prompt prefill deduplication");
+    std::cout<<"roots_plamo_shared_prefix=yes sliced_checkpoint=yes same_batch_reuse=yes duplicate_prefill_avoided=yes"<<std::endl;
 }
 static void sequence_cpu_fixture(const std::filesystem::path& path){
     mem::fabric f;rt::dma::map_ram(f,"ram",32ull*1024*1024);rt::MixedRaxCpuProvider cpu(4);
@@ -348,6 +385,7 @@ int main(int argc,char** argv)try{
         auto ref=cpu_fixture(path);
         elastic_cpu_fixture(path,ref);
         sequence_cpu_fixture(path);
+        shared_prefix_fixture(path);
 #if defined(__linux__) && !defined(__ANDROID__)
         if(argc==3)persistent_fixture(path);
 #endif
