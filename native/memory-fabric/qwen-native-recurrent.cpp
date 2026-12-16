@@ -300,7 +300,7 @@ int main(int argc,char** argv){
                 identity=rp::identity(model_source,size,"RAX_AUDIO_PROJECTION_V2|"+hash.finish());
             }
 #endif
-            require(!identity.empty(),"RAX audio model/plan/build identity required");
+            require(identity.size()==64&&std::all_of(identity.begin(),identity.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');}),"RAX audio model/plan/build identity required");
             int driver=0,runtime=0,device=0;cudaDeviceProp props{};
             require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
                     cudaGetDevice(&device)==cudaSuccess&&cudaGetDeviceProperties(&props,device)==cudaSuccess,
@@ -311,8 +311,10 @@ int main(int argc,char** argv){
             if(const char* root=std::getenv("ROOTS_RAX_PERSIST_DIR");root&&*root&&std::string_view(root)!="0")
                 directory=std::filesystem::u8path(root);
             directory/="audio-projection-v2";directory/=identity;
+            std::string uuid;constexpr char hex[]="0123456789abcdef";
+            for(unsigned char c:props.uuid.bytes){uuid+=hex[c>>4];uuid+=hex[c&15];}
             directory/=("cuda-"+std::to_string(driver)+"-"+std::to_string(runtime)+"-"+
-                         std::to_string(props.major)+"-"+std::to_string(props.minor));
+                         std::to_string(props.major)+"-"+std::to_string(props.minor)+"-"+uuid);
             unsigned initial=16;
             if(const char* value=std::getenv("ROOTS_RAX_OPERATION_MEMO_SLOTS")){
                 const std::string raw(value);size_t used=0;auto n=std::stoul(raw,&used);
