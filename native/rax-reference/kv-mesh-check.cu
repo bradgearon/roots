@@ -21,7 +21,7 @@ struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
 static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
-                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false,bool contiguous=false){
+                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false,bool contiguous=false,bool interleaved=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -47,6 +47,17 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         }
     };
     encode(k,kh,kq);encode(v,vh,vq);
+    // Actual GGML KV views may interleave heads within each token row.
+    // Keep the independent oracle head-major; reorder only device storage.
+    auto interleave=[&](auto& data,int row){
+        if(!interleaved)return;
+        auto src=data;
+        for(int h=0;h<kv_heads;++h)for(int t=0;t<n;++t)
+            std::copy_n(src.data()+(std::size_t(h)*n+t)*row,row,
+                data.data()+(std::size_t(t)*kv_heads+h)*row);
+    };
+    if(quant){interleave(kq,dk/32);interleave(vq,dv/32);}
+    else {interleave(kh,dk);interleave(vh,dv);}
     for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(padded&&(i<n/3||i>=n/2))||(!contiguous&&n>1&&i%7==0)?
         -INFINITY:float(i%5)*-0.125f);
     Device<float> dq(q.size()),ds(with_sink?sinks.size():0),out(heads*dv);
@@ -59,7 +70,8 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     p.mask=reinterpret_cast<const char*>(dm.p);p.sinks=ds.p;p.output=out.p;
     auto make_view=[&](const void* ptr,int d){
         const std::size_t row=quant?std::size_t(d/32)*sizeof(Q8):std::size_t(d)*sizeof(__half);
-        return mesh::View{static_cast<const char*>(ptr),row,row*n,quant?mesh::Format::q8_0:mesh::Format::f16};
+        return mesh::View{static_cast<const char*>(ptr),interleaved?row*kv_heads:row,
+            interleaved?row:row*n,quant?mesh::Format::q8_0:mesh::Format::f16};
     };
     p.k=make_view(quant?static_cast<const void*>(dkq.p):dkh.p,dk);
     p.v=make_view(quant?static_cast<const void*>(dvq.p):dvh.p,dv);
@@ -75,7 +87,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     Device<Q8> kw_device(projected?kw.size():0),vw_device(projected?vw.size():0);
     mesh::ProjectedTail tail{};
     if(projected){
-        if(quant||padded||all_mask||n<3)throw std::runtime_error("projected test geometry");
+        if(quant||padded||all_mask||interleaved||n<3)throw std::runtime_error("projected test geometry");
         for(int i=0;i<cols;++i)activation[i]=float((i%11)-5)/16.f;
         auto weights=[&](std::vector<Q8>& w,std::vector<float>& cache,int dims,float* memo){
             for(int h=0;h<kv_heads;++h)for(int d=0;d<dims;++d){
@@ -215,6 +227,37 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
                 std::printf("rax_kv_mma_ab dk=%d tokens=%d contiguous=%d tma_us=%.3f mma_us=%.3f speedup=%.4f\n",
                     dk,n,int(contiguous),s_us,m_us,s_us/m_us);
             }
+            if(contiguous){
+                auto graph_measure=[&](int route){
+                    cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
+                    check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+                    check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+                    check(route==1?mesh::launch(p,scratch.p,stream):
+                        tma::launch(p,route==2?tma_plan:mma_plan,scratch.p,stream));
+                    check(cudaStreamEndCapture(stream,&graph));
+                    check(cudaGraphInstantiateWithFlags(&exec,graph,0));
+                    check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-timing");
+                    for(int i=0;i<5;++i)check(cudaGraphLaunch(exec,stream));
+                    check(cudaStreamSynchronize(stream));
+                    cudaEvent_t start=nullptr,stop=nullptr;
+                    check(cudaEventCreate(&start));check(cudaEventCreate(&stop));check(cudaEventRecord(start,stream));
+                    constexpr int repetitions=40;
+                    for(int i=0;i<repetitions;++i)check(cudaGraphLaunch(exec,stream));
+                    check(cudaEventRecord(stop,stream));check(cudaEventSynchronize(stop));
+                    float elapsed=0;check(cudaEventElapsedTime(&elapsed,start,stop));
+                    check(cudaEventDestroy(start));check(cudaEventDestroy(stop));
+                    check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
+                    return elapsed*1000.f/repetitions;
+                };
+                const float tile_graph=graph_measure(1),tma_graph=graph_measure(2);
+                std::printf("rax_kv_tma_graph_ab dk=%d tokens=%d quant=%d interleaved=%d tile_us=%.3f tma_us=%.3f speedup=%.4f\n",
+                    dk,n,int(quant),int(interleaved),tile_graph,tma_graph,tile_graph/tma_graph);
+                if(mma_ready){
+                    const float mma_graph=graph_measure(3);
+                    std::printf("rax_kv_mma_graph_ab dk=%d tokens=%d interleaved=%d tma_us=%.3f mma_us=%.3f speedup=%.4f\n",
+                        dk,n,int(interleaved),tma_graph,mma_graph,tma_graph/mma_graph);
+                }
+            }
         }
     }
     if(padded){
@@ -265,6 +308,8 @@ int main(){
         run(128,128,8192,16,false,false,false,0,false,false,false,true,true);
         run(256,256,8192,16,true,false,true,12,false,false,false,true,true);
         run(512,512,8192,16,false,false,false,0,false,false,false,true,true);
+        run(256,256,8192,16,false,false,false,0,false,false,false,true,true,true);
+        run(256,256,8192,16,true,false,true,12,false,false,false,true,true,true);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
