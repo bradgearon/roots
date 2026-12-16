@@ -6,6 +6,7 @@
 #include "../computational-tensor/shared-projection-memo.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
+#include "dense-negative-profile.h"
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
@@ -619,6 +620,36 @@ private:
         need(bool(result)&&llama_get_memory(result.get()),"dense context allocation");
         return result;
     }
+    std::string rejected_dense_key(const char* path)const noexcept{
+        try{
+            if(dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
+                roots::rax2::cognition::bridges::capture_enabled())return {};
+            for(const auto* name:{"ROOTS_RAX_REQUALIFY","ROOTS_RAX_FIXED_SEARCH_PROFILES",
+                    "ROOTS_RAX_FIXED_SHADOW","ROOTS_RAX_FIXED_VERIFY_PROMPT","ROOTS_RAX_FIXED_VERIFY_TOKENS"})
+                if(const auto* v=std::getenv(name);v&&*v&&std::string_view(v)!="0")return {};
+            const auto file=std::filesystem::u8path(path);
+            const auto canonical=std::filesystem::weakly_canonical(file).u8string();
+            cudaDeviceProp gpu{};int driver=0;
+            if(cudaGetDeviceProperties(&gpu,0)!=cudaSuccess||cudaDriverGetVersion(&driver)!=cudaSuccess)return {};
+            std::ostringstream key;
+            key<<"dense-reject-v2|"<<__DATE__<<"|"<<__TIME__<<"|";
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+            key<<roots::rax2::persist::numerical_build_id<<"|";
+#endif
+            key.write(reinterpret_cast<const char*>(canonical.data()),canonical.size());
+            key<<"|"<<std::filesystem::file_size(file)<<"|"<<std::filesystem::last_write_time(file).time_since_epoch().count()
+                <<"|"<<driver<<"|"<<capacity_<<"|"<<dense_gpu_layers_<<"|"<<dense_prefill_width_
+                <<"|"<<threads_<<"|"<<batch_threads_<<"|"<<requested_;
+            key.write(reinterpret_cast<const char*>(&gpu.uuid),sizeof(gpu.uuid));
+            for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_NATIVE_PAIRS",
+                    "ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_SPARSE_CACHE_MIB","ROOTS_RAX_OPERATION_MEMO_MIB",
+                    "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
+                    "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
+                const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
+            }
+            return key.str();
+        }catch(...){return {};}
+    }
     void qualify_dense_prefill(){
         if(dense_prefill_width_<=1||dense_pager_||!catalog_.dense||
             roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled())return;
@@ -1026,14 +1057,16 @@ private:
         const char* requested_profile=std::getenv("ROOTS_RAX_FIXED_PROFILE");
         const std::string_view requested_mode=requested_profile?requested_profile:"auto";
         need(requested_mode=="auto"||requested_mode=="stock","ROOTS_RAX_FIXED_PROFILE must be auto or stock");
-        if(requested_mode=="stock"||!dense_gpu_layers_){
+        const auto reject_key=rejected_dense_key(path);
+        const bool known_slow=requested_mode=="auto"&&roots::rax2::dense_profile::rejected(reject_key);
+        if(requested_mode=="stock"||!dense_gpu_layers_||known_slow){
             const auto control=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
                 need(p<ref.inputs.size()&&t==ref.inputs[p],"stock control position");
                 for(unsigned j=0;j<nv_;++j)
                     qualification_values_+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
             });
             need(control.tokens==stock.tokens&&control.stopped==stock.stopped&&qualification_values_>0,"stock control repeat qualification");
-            dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":"cpu_memory_fallback";
+            dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":known_slow?"cached_minimum_throughput":"cpu_memory_fallback";
             std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route=stock_projection"<<std::endl;
             qualify_dense_prefill();reset();qualified_=true;return;
         }
@@ -1044,7 +1077,7 @@ private:
         const auto long_input=verify_prompt?tokenize_mode(verify_prompt,verify_mode?verify_mode:"chat"):
             tokenize("Explain the nature of love in detail.");
         const char* verify_count=std::getenv("ROOTS_RAX_FIXED_VERIFY_TOKENS");
-        const unsigned requested_verify=verify_count?arg_uint(verify_count,4,1024):64;
+        const unsigned requested_verify=verify_count?arg_uint(verify_count,4,1024):(catalog_.dense&&!dense_pager_?24u:64u);
         need(long_input.size()<capacity_,"fixed verification prompt exceeds context");
         const unsigned long_predictions=std::min(requested_verify,unsigned(capacity_-long_input.size()));
         const auto long_stock=generate(catalog_,nullptr,long_input,long_predictions);
@@ -1304,6 +1337,7 @@ private:
             }
         }
         // Memo hits must never replace hybrid arithmetic with a different route.
+        if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
         qualify_dense_prefill();reset();qualified_=true;
     }
