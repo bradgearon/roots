@@ -52,6 +52,64 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
         for(unsigned i=tid;i<ny;i+=256)y[i]=r[i];
     }
 }
+// Adaptive retained tables use the same record ABI and exact comparison,
+// but do not constrain a tensor to the legacy 32-bit candidate mask.
+static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
+    const std::uint32_t* x,unsigned nx,std::uint32_t* y,unsigned ny){
+    __shared__ unsigned hashes[256],fp,candidate,empty,begin,bad,selected,hit;
+    const unsigned tid=threadIdx.x;
+    if(v.enabled&&!*v.enabled){if(!tid){v.state[0]=0;v.state[1]=v.slots;}return;}
+    unsigned h=0;
+    for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
+    hashes[tid]=h;__syncthreads();
+    for(unsigned step=128;step;step>>=1){
+        if(tid<step)hashes[tid]^=hashes[tid+step];
+        __syncthreads();
+    }
+    if(!tid){
+        h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
+            operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
+        hashes[0]=h;fp=h?h:1;begin=0;empty=v.slots;selected=v.slots;hit=0;
+    }
+    __syncthreads();
+    for(;;){
+        if(!tid){candidate=v.slots;bad=0;}
+        __syncthreads();
+        unsigned local=v.slots,free=v.slots;
+        for(unsigned k=begin+tid;k<v.slots;k+=256){
+            const auto f=v.fingerprints[k];
+            if(!f&&k<free)free=k;
+            if(f!=fp)continue;
+            const auto* r=v.records+std::size_t(k)*v.stride;
+            if(r[0]==fp&&r[1]==tensor&&r[2]==op&&r[3]==nx&&r[4]==ny&&k<local)local=k;
+        }
+        if(local<v.slots)atomicMin(&candidate,local);
+        if(free<v.slots)atomicMin(&empty,free);
+        __syncthreads();
+        if(candidate==v.slots)break;
+        const auto* r=v.records+std::size_t(candidate)*v.stride+header_words;
+        for(unsigned i=tid;i<nx;i+=256)if(r[i]!=x[i]){atomicOr(&bad,1u);break;}
+        __syncthreads();
+        if(!bad){if(!tid){selected=candidate;hit=1;}break;}
+        if(!tid)begin=candidate+1;
+        __syncthreads();
+    }
+    __syncthreads();
+    if(!tid){
+        if(hit)operation_memo::reward(v.scores,selected);
+        else if(empty<v.slots)selected=empty;
+        else selected=operation_memo::retained_victim(hashes[0],{0,v.slots},v.scores);
+        if(!hit&&v.scores)v.scores[selected]=1;
+        v.state[0]=hit;v.state[1]=selected;
+        ++v.counters[0];if(hit)++v.counters[1];
+        __threadfence_system();
+    }
+    __syncthreads();
+    if(hit){
+        const auto* r=v.records+std::size_t(selected)*v.stride+header_words+nx;
+        for(unsigned i=tid;i<ny;i+=256)y[i]=r[i];
+    }
+}
 static __global__ void save_record(View v,unsigned tensor,unsigned op,
     const std::uint32_t* x,unsigned nx,const std::uint32_t* y,unsigned ny){
     if(v.state[0]||v.state[1]>=v.slots)return;
@@ -82,8 +140,14 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
 inline cudaError_t lookup(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
                           float* y,unsigned ny,cudaStream_t stream){
     if(!v.eligible(nx,ny))return cudaErrorInvalidValue;
-    find_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
-        reinterpret_cast<std::uint32_t*>(y),ny);
+    if(v.retain&&v.scores&&v.fingerprints)
+        find_adaptive_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
+            reinterpret_cast<std::uint32_t*>(y),ny);
+    else {
+        if(v.retain&&v.slots>32)return cudaErrorInvalidValue;
+        find_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
+            reinterpret_cast<std::uint32_t*>(y),ny);
+    }
     return cudaPeekAtLastError();
 }
 inline cudaError_t save(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
