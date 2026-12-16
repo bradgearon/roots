@@ -111,6 +111,10 @@ class ResidentModel {
     std::vector<Qualification> teachers_;
     // Actual decoded sequence in the existing resident context, not a second KV cache.
     std::vector<Token> live_chat_prefix_;
+    // Preserve the actual sampled token IDs separately from the decoded
+    // prefix (the final sampled token may not have been fed at a limit).
+    std::vector<Token> live_chat_all_tokens_;
+    std::string live_chat_rendered_,chat_render_candidate_;
     static unsigned top_finite(const float* logits,unsigned nv){
         need(logits&&nv,"native logits");
         unsigned best=0;
@@ -121,7 +125,7 @@ class ResidentModel {
         return best;
     }
     void reset(){
-        live_chat_prefix_.clear();
+        live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
         llama_synchronize(context_.get());
         auto memory=llama_get_memory(context_.get());
         llama_memory_clear(memory,false);
@@ -490,7 +494,36 @@ public:
         }
         return tokenize_formatted(rendered);
     }
-    std::vector<Token> tokenize_history(std::string_view json,unsigned requested)const{
+    std::vector<Token> tokenize_history(std::string_view json,unsigned requested){
+        chat_render_candidate_.clear();
+        auto history_tokens=[&](const std::string& rendered){
+            // For a proven identical rendered prefix and a real Gemma
+            // turn separator, tokenize only the new suffix. Never decode
+            // and re-tokenize already sampled BPE tokens; different valid
+            // segmentation of the same text would invalidate resident KV.
+            if(!catalog_.fixed_resident()&&!live_chat_rendered_.empty()&&
+                rendered.size()>live_chat_rendered_.size()&&
+                rendered.compare(0,live_chat_rendered_.size(),live_chat_rendered_)==0&&
+                !live_chat_all_tokens_.empty()){
+                const std::string_view suffix(rendered.data()+live_chat_rendered_.size(),
+                    rendered.size()-live_chat_rendered_.size());
+                if(suffix.starts_with("<turn|>")){
+                    std::vector<Token> tail(suffix.size()+64);
+                    const auto n=llama_tokenize(vocab_,suffix.data(),int(suffix.size()),
+                        tail.data(),int(tail.size()),false,true);
+                    char boundary[64]{};
+                    if(n>0&&std::size_t(n)<=tail.size()&&
+                        llama_token_to_piece(vocab_,tail.front(),boundary,sizeof(boundary),0,true)==7&&
+                        std::string_view(boundary,7)=="<turn|>"&&
+                        live_chat_all_tokens_.size()+std::size_t(n)<=capacity_){
+                        auto ids=live_chat_all_tokens_;
+                        ids.insert(ids.end(),tail.begin(),tail.begin()+n);
+                        return ids;
+                    }
+                }
+            }
+            return tokenize_formatted(rendered);
+        };
         if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
             throw RequestError("chat history extent");
         // Keep complete recent turns and reserve room for the next answer.
@@ -502,8 +535,10 @@ public:
             catch(const std::exception&){throw ChatTemplateError("embedded history render failed");}
             if(rendered.empty())break;
             try{
-                auto ids=tokenize_formatted(rendered);
-                if(ids.size()<capacity_&&reserve<=capacity_-ids.size())return ids;
+                auto ids=history_tokens(rendered);
+                if(ids.size()<capacity_&&reserve<=capacity_-ids.size()){
+                    chat_render_candidate_=std::move(rendered);return ids;
+                }
             }catch(const RequestError&){}
         }
         // If the latest prompt itself is large, do not impose the preferred
@@ -512,7 +547,9 @@ public:
             for(unsigned dropped=0;;++dropped){
                 auto rendered=roots::rax2::chat::render_history(loaded_.model.get(),std::string(json),dropped);
                 if(rendered.empty())break;
-                try{auto ids=tokenize_formatted(rendered);if(ids.size()<capacity_)return ids;}
+                try{auto ids=history_tokens(rendered);if(ids.size()<capacity_){
+                    chat_render_candidate_=std::move(rendered);return ids;
+                }}
                 catch(const RequestError&){}
             }
         }
@@ -545,16 +582,29 @@ private:
                         const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false,bool batch_prefill=false){
         validate(input,n);
         const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
+        auto rendered_candidate=std::move(chat_render_candidate_);
+        chat_render_candidate_.clear();
+        bool text_identity=live&&!catalog_.fixed_resident()&&!rendered_candidate.empty();
         std::size_t position=0;
         const float* logits=nullptr;auto start=Clock::now();
         // Only reuse an exact, fully decoded prefix. No partial SWA rollback,
         // context copying, or speculative use of stale KV on a template mismatch.
-        if(live&&!live_chat_prefix_.empty()&&live_chat_prefix_.size()<input.size()&&
-            std::equal(live_chat_prefix_.begin(),live_chat_prefix_.end(),input.begin())&&
-            llama_memory_seq_pos_max(llama_get_memory(context_.get()),0)==llama_pos(live_chat_prefix_.size()-1)){
-            position=live_chat_prefix_.size();
-        }else reset();
-        live_chat_prefix_.clear(); // publish new identity only on successful generation
+        if(live&&!live_chat_prefix_.empty()){
+            const auto cached=live_chat_prefix_.size();
+            const auto common=std::size_t(std::mismatch(live_chat_prefix_.begin(),live_chat_prefix_.end(),
+                input.begin(),input.end()).first-live_chat_prefix_.begin());
+            const auto maxpos=llama_memory_seq_pos_max(llama_get_memory(context_.get()),0);
+            if(common==cached&&cached<input.size()&&maxpos==llama_pos(cached-1))position=cached;
+            std::cout<<"rax_live_chat_kv="<<(position?"reused":"cold")
+                <<" cached_tokens="<<cached<<" matched_tokens="<<common
+                <<" input_tokens="<<input.size()<<" gpu_kv_position="<<maxpos
+                <<" prefill_tokens="<<input.size()-position
+                <<" reason="<<(position?"exact_prefix":common!=cached?"prefix_changed":
+                    cached>=input.size()?"no_new_tokens":"kv_position_changed")<<std::endl;
+        }
+        if(!position)reset();
+        live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
+        // Publish new identity only on successful generation.
         Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
         out.prefill_tokens_reused=unsigned(position);
         out.live_chat_reused=unsigned(position);
@@ -623,6 +673,7 @@ private:
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
+            if(text.empty())text_identity=false;
             if(sink&&!text.empty())sink(text);
             if(i+1<n){logits=feed(next);++out.decoded_tokens;}
         }
@@ -630,6 +681,12 @@ private:
         if(live){
             live_chat_prefix_=input;
             live_chat_prefix_.insert(live_chat_prefix_.end(),out.tokens.begin(),out.tokens.begin()+out.decoded_tokens);
+            if(text_identity){
+                live_chat_all_tokens_=input;
+                live_chat_all_tokens_.insert(live_chat_all_tokens_.end(),out.tokens.begin(),out.tokens.end());
+                live_chat_rendered_=std::move(rendered_candidate);
+                live_chat_rendered_+=out.content;
+            }
         }
         return out;
     }
