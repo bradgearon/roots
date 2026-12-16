@@ -6,6 +6,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <climits>
+#include <cstring>
+#include <string_view>
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
@@ -53,7 +56,7 @@ int run_plain(const std::vector<const wchar_t*>& args){
     // Inherit the parent's console or redirected standard streams.
     PROCESS_INFORMATION pi{};
     if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,0,nullptr,nullptr,&startup,&pi)){
-        std::cerr<<"Could not start Python planner: "<<GetLastError()<<"\n";return 1;
+        std::cerr<<"Could not start child executable: "<<GetLastError()<<"\n";return 1;
     }
     Handle process(pi.hProcess),thread(pi.hThread);
     if(WaitForSingleObject(process.h,INFINITE)!=WAIT_OBJECT_0)return 1;
@@ -300,7 +303,7 @@ fs::path module_path(){
 }
 fs::path find_root(fs::path p){
     for(;!p.empty();){
-        if(fs::is_regular_file(p/"scripts"/"roots-model.py"))return p;
+        if(fs::is_regular_file(p/"roots.cmd")&&fs::is_directory(p/"native"))return p;
         auto parent=p.parent_path();if(parent==p)break;p=std::move(parent);
     }
     return {};
@@ -313,6 +316,7 @@ int native_child(const fs::path& path,int argc,wchar_t** argv,int first){
     for(int i=first;i<argc;++i)args.push_back(argv[i]);
     args.push_back(nullptr);return run_plain(args);
 }
+#include "roots-native-run.h"
 int unified(int argc,wchar_t** argv){
     auto bin=module_path().parent_path(),root=find_root(bin);
     if(argc<2||std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h"){
@@ -325,15 +329,28 @@ int unified(int argc,wchar_t** argv){
             <<"roots.exe pack [NAME] [--name NAME] (publish existing plan as one .rct file)\n"
             <<"roots.exe serve [NAME] [--threads N] [--port N] [--auth none|key]\n"
             <<"roots.exe requalify --plan PLAN [--rax auto|all|q6|off]\n"
-            <<"roots.exe run --plan PLAN [--rax all|q6|off|plan] [--prompt TEXT | --interactive] [--benchmark N]\n"
+            <<"roots.exe run --model MODEL.gguf [--prompt TEXT | --interactive] [--benchmark N] (native C++)\n"
+            <<"roots.exe run --plan PLAN [--rax all|q6|off|plan] (legacy plan orchestration)\n"
             <<"roots.exe rct [native RCT engine options]\n"
             <<"roots.exe rax-host [native RAX host arguments]\n"
             <<"roots.exe runtime [native assembly and mixed runtime commands]\n"
             <<"roots.exe self-test | --self-test-argv | --self-test-render\n"
-            <<"Model compilation/plan management uses the existing Python planner; RCT and RAX execution are native.\n";
+            <<"Raw GGUF run is entirely C++; legacy compilation/plan management still uses the existing planner.\n";
         return 0;
     }
     auto action=std::wstring(argv[1]);
+    if(action==L"--native-run-fixture")return native_run::fixture(argc,argv);
+    if(action==L"--self-test-native-run")return native_run::self_test();
+    if(action==L"run"){
+        // Never send a raw GGUF run through the legacy Python planner.
+        bool legacy_plan=false,raw_model=false;
+        for(int i=2;i<argc;++i){
+            const std::wstring_view a=argv[i];
+            if(a==L"--model"||a.rfind(L"--model=",0)==0)raw_model=true;
+            if(a==L"--plan"||a.rfind(L"--plan=",0)==0||a==L"--name"||a.rfind(L"--name=",0)==0)legacy_plan=true;
+        }
+        if(raw_model||!legacy_plan)return native_run::run(argc,argv,bin,root);
+    }
     if(action==L"--self-test-render"||action==L"--self-test-argv")return run(argc,argv);
     if(action==L"rct")return native_child(bin/"roots-rct.exe",argc,argv,2);
     if(action==L"rax-host")return native_child(bin/"roots-rax-host.exe",argc,argv,2);

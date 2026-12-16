@@ -14,6 +14,7 @@ import json
 import importlib.util
 import os
 import pathlib
+import platform
 import re
 import struct
 import subprocess
@@ -33,6 +34,7 @@ audio_identity=importlib.util.module_from_spec(spec);spec.loader.exec_module(aud
 class Model:
     def __init__(self,path,fingerprints=None,cache=None):
         self.path=pathlib.Path(path)
+        self.fingerprints=fingerprints
         self.gg=None;self.metadata=None
         self.index={}
         target=None
@@ -178,6 +180,10 @@ class Recurrent:
         self.log=(work/(stack+".log")).open("wb")
         self.magic=b"RQT1";self.deferred=defer;self.name=stack;self.started=time.perf_counter()
         env=child_env(defer,storage_workers)
+        # The same content identity policy as the existing audio plan cache.
+        digest=model.fingerprints.digest if model.fingerprints is not None else file_digest
+        env["ROOTS_RAX_AUDIO_IDENTITY"]=hashlib.sha256(("RAX_AUDIO_PROJECTION_V2|"+digest(model.path)+"|"+
+            digest(plan)+"|"+digest(exe)).encode("ascii")).hexdigest()
         try:
             self.proc=subprocess.Popen([str(exe),str(model.path),str(plan)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=env)
         except BaseException:
@@ -222,11 +228,13 @@ class Recurrent:
         # Capability marker keeps existing worker binaries usable with this
         # controller. stdout is a private binary channel, not a log stream.
         if not hasattr(self,"operation_telemetry"):
-            self.operation_telemetry=b"qwen_operation_telemetry=v1" in pathlib.Path(self.log.name).read_bytes()
+            log=pathlib.Path(self.log.name).read_bytes()
+            self.operation_telemetry=2 if b"qwen_operation_telemetry=v2" in log else 1 if b"qwen_operation_telemetry=v1" in log else 0
         if not self.operation_telemetry: return None
         self.command(b"I")
         keys=("compiled","budget","bytes","tensors","lookups","hits","projections","memo_projections","fallbacks")
-        return dict(zip(keys,struct.unpack("<9Q",read_exact(self.proc.stdout,72))))
+        if self.operation_telemetry==2: keys+=("slots","restored","saved")
+        return dict(zip(keys,struct.unpack("<"+str(len(keys))+"Q",read_exact(self.proc.stdout,len(keys)*8))))
     def reset(self): self.command(b"R")
     def mark_prefix(self): self.command(b"M")
     def restore_prefix(self): self.command(b"B")
@@ -265,7 +273,7 @@ class Recurrent:
     def close(self):
         try:
             if self.proc.poll() is None:
-                self.proc.stdin.write(b"Q");self.proc.stdin.flush();self.proc.wait(timeout=5)
+                self.proc.stdin.write(b"Q");self.proc.stdin.flush();self.proc.wait(timeout=60)
         except (OSError,subprocess.TimeoutExpired):
             self.proc.kill();self.proc.wait()
         finally:
@@ -294,8 +302,8 @@ class BPE:
         return ids
 
 class Acoustic:
-    def __init__(self,exe,model,voice,work,capacity=512,native_predictor=False,defer=False,storage_workers=None):
-        self.model=model;self.voice=np.asarray(voice,dtype=np.float32).reshape(-1)
+    def __init__(self,exe,model,voice,work,capacity=512,native_predictor=False,defer=False,storage_workers=None,text_memo=None):
+        self.model=model;self.text_memo=text_memo;self.voice=np.asarray(voice,dtype=np.float32).reshape(-1)
         self.stack=contextlib.ExitStack()
         try:
             self.talker=self.stack.enter_context(Recurrent(exe,model,"talker",work,capacity,defer,storage_workers))
@@ -333,10 +341,13 @@ class Acoustic:
             self.pred.configure_predictor(tables)
             self.validate_predictor()
     def project(self,ids):
-        x=self.model.tensor("talker.text_embd.weight",ids)
-        h=x@self.text1.T+self.text1b
-        h=h/(1+np.exp(-np.clip(h,-80,80)))
-        return (h@self.text2.T+self.text2b).astype(np.float32)
+        def execute():
+            x=self.model.tensor("talker.text_embd.weight",ids)
+            h=x@self.text1.T+self.text1b
+            h=h/(1+np.exp(-np.clip(h,-80,80)))
+            return (h@self.text2.T+self.text2b).astype(np.float32)
+        if self.text_memo is None: return execute()
+        return self.text_memo.compute(np.asarray(ids,dtype="<u4"),(len(ids),self.text2.shape[0]),execute)
     def prompt(self,text,language):
         ids=self.bpe.encode(text)
         if not ids: raise ValueError("empty text")
@@ -448,13 +459,16 @@ class Acoustic:
 
 
 class CodecProcess:
-    def __init__(self,command,magic,input_count,output_count,log,defer=False,storage_workers=None,dac_profile=None):
+    def __init__(self,command,magic,input_count,output_count,log,defer=False,storage_workers=None,dac_profile=None,fingerprints=None):
         self.input_count=input_count;self.output_count=output_count
         self.log=log.open("wb")
         self.magic=magic;self.deferred=defer;self.name=log.stem;self.started=time.perf_counter()
         try:
             env=child_env(defer,storage_workers)
             env.pop("ROOTS_AUDIO_DAC_PROFILE",None)
+            digest=fingerprints.digest if fingerprints is not None else file_digest
+            parts=[digest(pathlib.Path(x)) if isinstance(x,pathlib.Path) and x.is_file() else str(x) for x in command]
+            env["ROOTS_RAX_AUDIO_IDENTITY"]=hashlib.sha256(json.dumps(["RAX_AUDIO_GRAPH_V1",parts],sort_keys=True).encode()).hexdigest()
             if dac_profile is not None: env["ROOTS_AUDIO_DAC_PROFILE"]=str(dac_profile.resolve())
             self.proc=subprocess.Popen([str(x) for x in command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=env)
         except BaseException:
@@ -466,6 +480,13 @@ class CodecProcess:
     startup_handshake=Recurrent.startup_handshake
     await_loaded=Recurrent.await_loaded
     await_ready=Recurrent.await_ready
+    def operation_snapshot(self):
+        if not hasattr(self,"operation_telemetry"):
+            self.operation_telemetry=b"qwen_host_operation_telemetry=v1" in pathlib.Path(self.log.name).read_bytes()
+        if not self.operation_telemetry: return None
+        self.proc.stdin.write(b"I");self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native codec operation telemetry")
+        return host_operation_stats(read_exact(self.proc.stdout,64))
     def run_shared(self,values,valid):
         if self.magic!=b"RQS1" or not 1<=valid<=self.input_count//16: raise ValueError("shared audio extent")
         x=np.asarray(values,dtype="<f4").reshape(self.input_count)
@@ -489,6 +510,63 @@ def file_digest(path):
     with pathlib.Path(path).open("rb") as stream:
         for chunk in iter(lambda:stream.read(8*1024*1024),b""): h.update(chunk)
     return h.hexdigest()
+
+def host_operation_stats(raw):
+    keys=("lookups","hits","bytes","slots","restored","saved","tensors","budget")
+    return dict(zip(keys,struct.unpack("<8Q",raw)),compiled=1,projections=0,memo_projections=0,fallbacks=0,route="exact_host_operation")
+
+class NativeTextOperationCache:
+    # Same native RAX operation record store as the codec/DAC adapter; only
+    # the existing CPU text projection callback differs.
+    def __init__(self,exe,model,work,budget):
+        digest=model.fingerprints.digest if model.fingerprints is not None else file_digest
+        config=getattr(np.__config__,"CONFIG",None)
+        if config is None:
+            config={k:v for k,v in vars(np.__config__).items() if k.endswith("_info")}
+        try:
+            features=np._core._multiarray_umath.__cpu_features__
+        except AttributeError:
+            features=getattr(np.core._multiarray_umath,"__cpu_features__",{})
+        identity=hashlib.sha256(json.dumps(["RAX_TEXT_PROJECTION_V1",digest(model.path),digest(pathlib.Path(__file__)),
+            digest(exe),np.__version__,config,features,platform.machine(),platform.processor(),
+            [os.environ.get(k) for k in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","MKL_CBWR")]],
+            sort_keys=True,default=str).encode()).hexdigest()
+        root=os.environ.get("ROOTS_RAX_PERSIST_DIR")
+        if not root or root=="0":
+            local=os.environ.get("LOCALAPPDATA")
+            root=pathlib.Path(local)/"Roots"/"RaxModelCache"/"v1" if local else work/"rax-operation-cache"
+        directory=pathlib.Path(root)/"audio-text-v1"/identity
+        self.log=(work/"text-operation.log").open("wb")
+        try:
+            self.proc=subprocess.Popen([str(exe),str(directory),identity,str(budget)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
+        except BaseException:
+            self.log.close();raise
+        try:
+            if read_exact(self.proc.stdout,4)!=b"ROM1": raise RuntimeError("native text cache readiness")
+        except BaseException:
+            self.close();raise
+    def compute(self,values,shape,execute):
+        x=np.asarray(values,dtype="<u4").reshape(-1);ny=int(np.prod(shape))
+        if not len(x) or not ny: return execute()
+        self.proc.stdin.write(b"L"+struct.pack("<II",len(x),ny)+x.tobytes());self.proc.stdin.flush()
+        reply=read_exact(self.proc.stdout,1)
+        if reply==b"H":
+            y=np.frombuffer(read_exact(self.proc.stdout,ny*4),dtype="<f4").copy().reshape(shape)
+            if not np.isfinite(y).all(): raise RuntimeError("invalid text projection cache result")
+            return y
+        if reply!=b"M": raise RuntimeError("native text cache lookup")
+        y=np.asarray(execute(),dtype="<f4").reshape(shape)
+        if not np.isfinite(y).all(): raise RuntimeError("invalid text projection")
+        self.proc.stdin.write(b"S"+y.tobytes());self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native text cache save")
+        return y
+    def operation_snapshot(self):
+        self.proc.stdin.write(b"I");self.proc.stdin.flush()
+        if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native text cache telemetry")
+        return host_operation_stats(read_exact(self.proc.stdout,64))
+    close=Recurrent.close
+    __enter__=Recurrent.__enter__
+    __exit__=Recurrent.__exit__
 
 def cached_codec_plans(codec,work,frames,fingerprints=None):
     import json
@@ -546,8 +624,14 @@ class TTS:
             load_start=time.perf_counter()
             def start_acoustic():
                 print("qwen_tts_startup_stage=acoustic",flush=True)
+                text_memo=None
+                memo_exe=build/"roots-rax-operation-cache.exe"
+                host_budget=int(os.environ.get("ROOTS_RAX_HOST_OPERATION_MEMO_MIB") or 64)
+                if host_budget<0: raise ValueError("host operation memo budget")
+                if os.environ.get("ROOTS_RAX_OPERATION_MEMO_MIB")!="0" and host_budget and memo_exe.is_file():
+                    text_memo=self.stack.enter_context(NativeTextOperationCache(memo_exe,model,work,host_budget))
                 return self.stack.enter_context(Acoustic(build/"roots-qwen-native-recurrent.exe",model,voice,work,
-                    native_predictor=native_predictor,defer=parallel_startup,storage_workers=workers))
+                    native_predictor=native_predictor,defer=parallel_startup,storage_workers=workers,text_memo=text_memo))
             def start_plans():
                 print("qwen_tts_startup_stage=codec_plans",flush=True)
                 return cached_codec_plans(codec,work,frames,fingerprints)
@@ -572,18 +656,18 @@ class TTS:
                     dac_profile=dp.parent/("shared-dac-route-"+key+".txt")
                 self.codec=self.stack.enter_context(CodecProcess(
                     [build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve-shared-dac",dp,*buckets],
-                    b"RQS1",frames*16,frames*1920,work/"codec-dac-shared.log",parallel_startup,workers,dac_profile))
+                    b"RQS1",frames*16,frames*1920,work/"codec-dac-shared.log",parallel_startup,workers,dac_profile,fingerprints))
                 stages=(self.acoustic.talker,self.acoustic.pred,self.codec)
                 print(f"qwen_shared_codec_dac=yes prefix_shapes={buckets+[frames]}",flush=True)
             else:
-                self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log",parallel_startup,workers))
+                self.codec=self.stack.enter_context(CodecProcess([build/"roots-qwen-native-stack-check.exe",codec,cp,"2","--serve"],b"RQC1",frames*16,frames*1024,work/"codec.log",parallel_startup,workers,fingerprints=fingerprints))
                 print("qwen_tts_startup_stage=dac_graph",flush=True)
                 dac_profile=None
                 if not recalibrate_dac:
                     digest=fingerprints.digest if fingerprints is not None else file_digest
                     key=hashlib.sha256((digest(dp)+digest(build/"roots-tensor-audio-cuda-check.exe")).encode()).hexdigest()
                     dac_profile=dp.parent/("dac-route-"+key+".txt")
-                self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers,dac_profile))
+                self.dac=self.stack.enter_context(CodecProcess([build/"roots-tensor-audio-cuda-check.exe","--dac-fixture",dp,"2","--serve"],b"RQD1",frames*1024,frames*1920,work/"dac.log",parallel_startup,workers,dac_profile,fingerprints))
                 stages=(self.acoustic.talker,self.acoustic.pred,self.codec,self.dac)
             if parallel_startup:
                 for stage in stages: stage.await_loaded()
@@ -740,28 +824,31 @@ def cached_voice(a,fingerprints=None):
 
 def operation_report(engine,previous=None):
     current={}
-    for name,worker in (("talker",engine.acoustic.talker),("code_pred",engine.acoustic.pred)):
-        stats=worker.operation_snapshot()
+    stages=[("talker",engine.acoustic.talker),("code_pred",engine.acoustic.pred),
+            ("text_projection",engine.acoustic.text_memo)]
+    if engine.shared_stream: stages.append(("codec_dac",engine.codec))
+    else: stages.extend((("codec",engine.codec),("dac",engine.dac)))
+    for name,worker in stages:
+        stats=worker.operation_snapshot() if worker is not None else None
         current[name]=stats
         if stats is None:
             if previous is None:
-                print(f"roots_audio_rax_cache stage={name} status=worker_rebuild_required log={worker.log.name}",flush=True)
+                status="disabled" if worker is None and (os.environ.get("ROOTS_RAX_OPERATION_MEMO_MIB")=="0" or os.environ.get("ROOTS_RAX_HOST_OPERATION_MEMO_MIB")=="0") else "worker_rebuild_required"
+                print(f"roots_audio_rax_cache stage={name} status={status}",flush=True)
             continue
         status=("not_compiled" if not stats["compiled"] else "disabled" if not stats["budget"] else
-                "no_eligible_tensors" if not stats["tensors"] else "active")
+                "no_eligible_tensors" if not stats["tensors"] and not stats.get("route") else "active")
         base=(previous or {}).get(name)
         delta={k:stats[k]-base[k] if base is not None else 0
                for k in ("lookups","hits","projections","memo_projections","fallbacks")}
         misses=delta["lookups"]-delta["hits"]
         rate=100*delta["hits"]/delta["lookups"] if delta["lookups"] else 0.
-        print(f"roots_audio_rax_cache stage={name} status={status} phase={'startup' if previous is None else 'request'} "
+        print(f"roots_audio_rax_cache stage={name} status={status} route={stats.get('route','exact_gpu_projection')} phase={'startup' if previous is None else 'request'} "
               f"budget_bytes={stats['budget']} bytes={stats['bytes']} tensors={stats['tensors']} "
               f"rax_projections={delta['projections']} memo_projections={delta['memo_projections']} "
               f"fallbacks={delta['fallbacks']} lookups={delta['lookups']} hits={delta['hits']} "
-              f"misses={misses} hit_pct={rate:.2f} total_lookups={stats['lookups']} total_hits={stats['hits']}",flush=True)
-    if previous is None:
-        for name in ("text_encoder","codec","dac"):
-            print(f"roots_audio_rax_cache stage={name} status=not_integrated",flush=True)
+              f"misses={misses} hit_pct={rate:.2f} total_lookups={stats['lookups']} total_hits={stats['hits']} "
+              f"slots={stats.get('slots',0)} restored_records={stats.get('restored',0)} saved_records={stats.get('saved',0)}",flush=True)
     return current
 
 def native_channel(engine,output,shared_pcm=None):

@@ -1,6 +1,9 @@
 #include "tensor-audio.h"
 #include "qwen-shared-dac.h"
 #include "tensor-cuda-executor.h"
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+#include "audio-host-operation-memo.h"
+#endif
 #include "tensor-ggml-lowering.h"
 #include "gguf-cuda-range-loader.h"
 #include <fstream>
@@ -274,20 +277,48 @@ int main(int argc,char** argv){
             std::vector<float> ids(rows*16),latent(rows*vocab);
             auto addr=[&](uint16_t reg){auto v=t::reg(p,reg);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
             if(shared)dac.qualify(exec,*ctx);
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+            a::audio_graph_memo operation;
+            std::vector<std::filesystem::path> identity_inputs{std::filesystem::u8path(argv[0]),model,std::filesystem::u8path(argv[2])};
+            if(shared)identity_inputs.push_back(std::filesystem::u8path(argv[5]));
+            operation.open(*ctx,std::filesystem::u8path(argv[2]),identity_inputs,
+                           shared?dac.memo_route_identity():"codec");
+            std::cerr<<"qwen_host_operation_telemetry=v1\n";
+#endif
             std::cout.write(shared?"RQS1":"RQC1",4).flush();
             std::vector<float> pcm;
             for(char command;std::cin.get(command)&&command!='Q';){
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+                if(command=='I'){operation.reply_stats();continue;}
+#endif
                 require(command=='S',"codec session command");
                 uint32_t valid=uint32_t(rows);
                 if(shared)require(bool(std::cin.read(reinterpret_cast<char*>(&valid),4))&&valid&&valid<=rows,"shared codec frame count");
                 require(bool(std::cin.read(reinterpret_cast<char*>(ids.data()),ids.size()*4)),"codec session input");
                 for(float id:ids)require(std::isfinite(id)&&id>=0&&id<2048&&std::floor(id)==id,"codec session code");
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+                // Exact inputs to these stateless graphs are already in host
+                // memory. A hit avoids the upload, graph launch and readback.
+                if(shared&&operation.lookup(ids,std::size_t(valid)*1920,pcm)){
+                    const auto shape=dac.memo_output_shape(valid);
+                    const std::array<double,2> timing{};
+                    std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(&shape),4);
+                    std::cout.write(reinterpret_cast<const char*>(timing.data()),sizeof(timing));
+                    std::cout.write(reinterpret_cast<const char*>(pcm.data()),pcm.size()*4).flush();continue;
+                }
+                if(!shared&&operation.lookup(ids,latent.size(),latent)){
+                    std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(latent.data()),latent.size()*4).flush();continue;
+                }
+#endif
                 auto start=std::chrono::steady_clock::now();
                 mem.upload(addr(live_codes),ids.data(),ids.size()*4);
                 t::cuda_stats stats{};require(exec.replay(mem,prepared,stats)&&!stats.payload_h2d&&!stats.payload_d2h,"codec graph replay");
                 if(shared){
                     const auto mid=std::chrono::steady_clock::now();
                     const uint32_t shape=dac.run(valid,pcm);
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+                    operation.save(ids,pcm);
+#endif
                     const std::array<double,2> timing{std::chrono::duration<double,std::milli>(mid-start).count(),
                         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-mid).count()};
                     std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(&shape),4);
@@ -297,6 +328,9 @@ int main(int argc,char** argv){
                 }
                 mem.download(addr(logits),latent.data(),latent.size()*4);
                 for(float v:latent)require(std::isfinite(v),"codec session nonfinite latent");
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+                operation.save(ids,latent);
+#endif
                 std::cout.put('K');std::cout.write(reinterpret_cast<char*>(latent.data()),latent.size()*4).flush();
             }
         }

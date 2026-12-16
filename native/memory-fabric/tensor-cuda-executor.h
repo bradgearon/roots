@@ -398,16 +398,27 @@ public:
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
     // One immutable model per memo-enabled executor. Call before first graph;
     // keep the same read-only weight bindings until executor retirement.
-    void configure_rax_operation_memo(std::size_t budget,unsigned slots=16){
+    void configure_rax_operation_memo(std::size_t budget,const std::filesystem::path& directory,const std::string& identity,unsigned slots=16){
         std::lock_guard<std::mutex> lock(mutex_);
         if(rax_memo_||!graph_cache_.empty())throw std::logic_error("configure RAX memo before graph creation");
         native_cuda_context::scope scope(*ctx_);
-        if(budget)rax_memo_=std::make_unique<roots::rax2::projection::ResidentMemo>(budget,slots);
+        if(budget)rax_memo_=std::make_unique<roots::rax2::projection::ResidentMemo>(budget,slots,directory,identity);
     }
     void enable_rax_operation_memo(bool on){
         std::lock_guard<std::mutex> lock(mutex_);
         native_cuda_context::scope scope(*ctx_);
         if(rax_memo_)rax_memo_->enable(on);
+    }
+    void checkpoint_rax_operation_memo(){
+        std::lock_guard<std::mutex> lock(mutex_);
+        native_cuda_context::scope scope(*ctx_);
+        if(!rax_memo_)return;
+        native_cuda_check(cuStreamSynchronize(stream_),"RAX memo request boundary");
+        if(rax_memo_->checkpoint()){
+            for(auto& g:graph_cache_)(void)cuGraphExecDestroy(g.second);
+            graph_cache_.clear();
+            rax_memo_->grow();
+        }
     }
     roots::rax2::projection::ResidentMemo::Stats rax_operation_memo_stats(){
         std::lock_guard<std::mutex> lock(mutex_);
@@ -537,7 +548,7 @@ public:
                 const auto* owner=by_id.at(w.address.object);
                 if(owner->writable)return pa::ResidentMemo::Bound{};
                 const pa::Binding binding{rp,0,reinterpret_cast<const void*>(ptr[op.b]),w.address.bytes,true};
-                return rax_memo_->bind(&f,owner->base.registration_id,owner->base.offset+w.address.offset,binding);
+                return rax_memo_->bind(&f,owner->base.registration_id,owner->base.offset+w.address.offset,binding,w.address.object,w.address.offset);
             };
             auto rax_check=[](cudaError_t status){if(status!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(status));};
             if(use_rax&&!rax_scratch_){
@@ -827,7 +838,7 @@ public:
                                 const auto& op=p.code[plan.passes[j+h].first];const auto& rp=rax_plans[j+h];
                                 const auto& memo=rax_memos[j+h];
                                 if(memo.id){
-                                    const pa::Binding binding{rp,memo.id,reinterpret_cast<const void*>(ptr[op.b]),
+                                    const pa::Binding binding{rp,1,reinterpret_cast<const void*>(ptr[op.b]),
                                         reg(p,op.b).address.bytes,true};
                                     const pa::Call call{reinterpret_cast<const float*>(ptr[op.a]),reg(p,op.a).address.bytes,
                                         reinterpret_cast<float*>(ptr[op.dst]),reg(p,op.dst).address.bytes,

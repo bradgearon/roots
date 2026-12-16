@@ -14,6 +14,9 @@
 #ifdef ROOTS_AUDIO_CUDA
 #include "tensor-cuda-executor.h"
 #include "gguf-cuda-range-loader.h"
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+#include "audio-host-operation-memo.h"
+#endif
 #endif
 namespace t=roots::memory::compute::tensor;
 namespace a=t::audio;
@@ -49,7 +52,7 @@ struct fixture{
     }
     struct output_check {uint16_t reg;const std::vector<float>* values;float abs,rel;};
 #ifdef ROOTS_AUDIO_CUDA
-    void serve_dac(uint16_t input,uint16_t output,const std::vector<output_check>& checks){
+    void serve_dac(uint16_t input,uint16_t output,const std::vector<output_check>& checks,const char* plan,const char* exe){
         using namespace roots::memory;
 #ifdef _WIN32
         _setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);
@@ -147,14 +150,31 @@ struct fixture{
         }
         std::cerr<<"qwen_dac_ready=yes resident_bytes="<<total<<" warm_ms="
             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+        a::audio_graph_memo operation;
+        const auto plan_path=std::filesystem::u8path(plan);
+        operation.open(*ctx,plan_path,{std::filesystem::u8path(exe),plan_path},selected?"dac-tiled":"dac-baseline");
+        std::cerr<<"qwen_host_operation_telemetry=v1\n";
+#endif
         std::cout.write("RQD1",4).flush();
         std::vector<float> latent(t::reg(p,input).elements()),pcm(t::reg(p,output).elements());
         for(char command;std::cin.get(command)&&command!='Q';){
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+            if(command=='I'){operation.reply_stats();continue;}
+#endif
             check(command=='S'&&bool(std::cin.read(reinterpret_cast<char*>(latent.data()),latent.size()*4)),"DAC session input");
             for(float x:latent)check(std::isfinite(x),"DAC session nonfinite input");
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+            if(operation.lookup(latent,pcm.size(),pcm)){
+                std::cout.put('K');std::cout.write(reinterpret_cast<char*>(pcm.data()),pcm.size()*4).flush();continue;
+            }
+#endif
             mem.upload(addr(input),latent.data(),latent.size()*4);launch(selected);
             mem.download(addr(output),pcm.data(),pcm.size()*4);
             for(float x:pcm)check(std::isfinite(x),"DAC session nonfinite output");
+#ifdef ROOTS_AUDIO_HOST_RAX_MEMO
+            operation.save(latent,pcm);
+#endif
             std::cout.put('K');std::cout.write(reinterpret_cast<char*>(pcm.data()),pcm.size()*4).flush();
         }
     }
@@ -790,7 +810,7 @@ static void real_fixture(const char* path,unsigned repeat,bool graph=false,bool 
 // Complete DAC waveform synthesis from a small deterministic latent input.
 // Time-major layout; dilated conv lowered as tap projections and accumulation
 // rather than creating thousands of per-frame slice operations.
-static void dac_fixture(const char* path,unsigned repeat,bool graph,bool serve=false){
+static void dac_fixture(const char* path,unsigned repeat,bool graph,bool serve=false,const char* exe=nullptr){
     fixture f;
     auto plan=a::build_dac_graph(f,path,serve);
     auto input=plan.input,x=plan.output;
@@ -800,7 +820,7 @@ static void dac_fixture(const char* path,unsigned repeat,bool graph,bool serve=f
     for(size_t i=0;i<taps.size();++i)checks.push_back({taps[i],&expected[i],.015f,.01f});
     if(serve){
 #ifdef ROOTS_AUDIO_CUDA
-        f.serve_dac(input,x,checks);return;
+        f.serve_dac(input,x,checks,path,exe);return;
 #else
         throw std::runtime_error("DAC session requires CUDA");
 #endif
@@ -960,7 +980,7 @@ int main(int argc,char** argv){
         if((argc==4||argc==5)&&std::string(argv[1])=="--dac-fixture"){
             auto repeat=std::stoul(argv[3]);check(repeat>=1&&repeat<=20,"DAC repeat must be 1..20");
             check(argc==4||std::string(argv[4])=="--serve","DAC session flag");
-            dac_fixture(argv[2],unsigned(repeat),true,argc==5);return 0;
+            dac_fixture(argv[2],unsigned(repeat),true,argc==5,argv[0]);return 0;
         }
         if(argc>=3&&std::string(argv[1])=="--fixture"){
             unsigned repeat=1,generate=0;bool graph=false,gpu_only=false;std::string checkpoint;
