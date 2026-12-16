@@ -44,6 +44,20 @@ ROOTS_MEMO_HD inline std::uint32_t fingerprint(const std::uint32_t* x,unsigned n
 ROOTS_MEMO_HD inline unsigned victim(std::uint32_t hash,Bucket b){
     return b.first+mix(hash,0x85ebca6bu)%b.width;
 }
+// Optional device-local reuse scores, independent of persisted record
+// geometry. On a full bucket, favor evicting the least reused record.
+// Decay on contention so old popularity cannot pin a bucket forever.
+ROOTS_MEMO_HD inline unsigned retained_victim(std::uint32_t hash,Bucket b,std::uint32_t* scores){
+    unsigned choice=victim(hash,b);
+    if(!scores)return choice;
+    for(unsigned i=b.first;i<b.first+b.width;++i)
+        if(scores[i]<scores[choice])choice=i;
+    for(unsigned i=b.first;i<b.first+b.width;++i)if(scores[i])--scores[i];
+    return choice;
+}
+ROOTS_MEMO_HD inline void reward(std::uint32_t* scores,unsigned i){
+    if(scores&&scores[i]<15)++scores[i];
+}
 inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std::size_t output_words){
     // Canonical plans are much smaller. Bound the calculation even
     // for an untrusted standalone caller; zero means invalid.
@@ -70,23 +84,29 @@ inline unsigned replay_window(unsigned records){
     const auto half=records/2;
     return half? (half<128?half:128):1;
 }
-// Request-local admission: retain the exact memo and its records, but
-// stop issuing GPU lookup/store kernels when the workload has no reuse.
-// Reset on every new request so an independent replay can still hit.
+// Bound lookup/store traffic by attempted tokens, not elapsed tokens.
+// A quiet stretch is not proof of no future reuse. Sample again after
+// a cooldown and at the prefill/decode boundary, retaining live records.
 class RequestProbe {
-    unsigned quiet_=0,used_=0;
+    unsigned quiet_=0,used_=0,cooldown_=0;
     bool full_=false;
 public:
-    static constexpr unsigned no_hit_tokens=4;
-    void reset(bool full=false)noexcept{quiet_=used_=0;full_=full;}
+    static constexpr unsigned no_hit_tokens=4,probe_interval=32;
+    void reset(bool full=false)noexcept{quiet_=used_=cooldown_=0;full_=full;}
     bool enabled(unsigned window)const noexcept{
-        return used_<window&&(full_||quiet_<no_hit_tokens);
+        return used_<window&&(full_||!cooldown_);
     }
     void observe(bool hit)noexcept{
         if(used_!=UINT32_MAX)++used_;
         if(hit)quiet_=0;
-        else if(quiet_!=UINT32_MAX)++quiet_;
+        else if(!full_&&++quiet_>=no_hit_tokens){
+            quiet_=0;cooldown_=probe_interval;
+        }
     }
+    void skipped()noexcept{if(cooldown_)--cooldown_;}
+    // Reopen the probe at the answer-producing token, without
+    // resetting the total request budget or evicting any records.
+    void answer_boundary()noexcept{quiet_=cooldown_=0;}
 };
 #undef ROOTS_MEMO_HD
 } // namespace roots::rax2::operation_memo

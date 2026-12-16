@@ -80,7 +80,7 @@ class MappedExecutor final:public Executor {
     rt::ExpertRegion* materialized_table_=nullptr;
     void* materialized_weights_=nullptr;
     std::size_t compact_entries_=0;
-    std::uint32_t* operation_records_=nullptr;
+    std::uint32_t* operation_records_=nullptr,*operation_scores_=nullptr;
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
@@ -156,6 +156,7 @@ class MappedExecutor final:public Executor {
         if(lane_)(void)cudaStreamDestroy(lane_);
         if(transfer_)(void)cudaStreamDestroy(transfer_);
         if(scratch_)(void)cudaFree(scratch_);
+        if(operation_scores_)(void)cudaFree(operation_scores_);
         if(audit_)(void)cudaFree(audit_);
         if(promotion_error_)(void)cudaFree(promotion_error_);
         if(host_promotion_error_)(void)cudaFreeHost(host_promotion_error_);
@@ -338,6 +339,15 @@ public:
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
                 need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots&&
                     operation_layer_bytes_*catalog_.specs.size()==r.length,"operation memo geometry");
+                const auto score_bytes=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*4;
+                const auto score_result=cudaMalloc(reinterpret_cast<void**>(&operation_scores_),score_bytes);
+                if(score_result==cudaErrorMemoryAllocation){
+                    (void)cudaGetLastError();operation_scores_=nullptr;
+                    std::cerr<<"rax_operation_retention=basic reason=score_allocation_failed\n";
+                }else{
+                    ck(score_result);ck(cudaMemset(operation_scores_,0,score_bytes));ck(cudaDeviceSynchronize());
+                    std::cout<<"rax_operation_retention=reuse_scored bytes="<<score_bytes<<std::endl;
+                }
             }
             if(compact_entries_){
                 ck(cudaMalloc(reinterpret_cast<void**>(&promotion_error_),4));
@@ -454,7 +464,8 @@ public:
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
-                operation_layer_bytes_,catalog_.operation_memo_slots};
+                operation_layer_bytes_,catalog_.operation_memo_slots,
+                operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
@@ -627,7 +638,7 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         if(request_active_&&operation_records_){
             if(token_operation_memo_)memo_probe_.observe(token_memo_hit);
-            else memo_bypassed_nodes_+=catalog_.specs.size();
+            else{memo_bypassed_nodes_+=catalog_.specs.size();memo_probe_.skipped();}
         }
         // The route memo exists from the first observed token. Periodic
         // small snapshots survive interruption without waiting for exit.
@@ -667,6 +678,10 @@ public:
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
+        if(operation_scores_){
+            ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*4));
+            ck(cudaDeviceSynchronize());
+        }
     }
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
@@ -957,6 +972,10 @@ public:
     std::uint64_t operation_lookups()const noexcept{return operation_lookups_;}
     std::uint64_t operation_hits()const noexcept{return operation_hits_;}
     std::uint64_t memo_bypassed_nodes()const noexcept{return memo_bypassed_nodes_;}
+    void memo_answer_boundary()override{
+        need(!active_&&request_active_,"operation memo answer boundary");
+        memo_probe_.answer_boundary();
+    }
     std::uint64_t prepared_reuses()const noexcept{return prepared_reuses_;}
     std::uint64_t partial_bytes()const noexcept{return partial_bytes_;}
     std::uint64_t partial_calls()const noexcept{return partial_calls_;}

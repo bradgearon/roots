@@ -1229,7 +1229,7 @@ cudaError_t submit_routed_indirect_compact(const RoutedPlan& p,const ExpertRegio
 namespace {
 __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t* ids,
         std::uint32_t* y,unsigned nx,unsigned ni,unsigned ny,
-        std::uint32_t* records,unsigned count,std::size_t stride,std::uint32_t* state){
+        std::uint32_t* records,unsigned count,std::size_t stride,std::uint32_t* state,std::uint32_t* scores){
     __shared__ std::uint32_t hashes[256],index,first,width,candidates,mismatch,empty;
     const unsigned tid=threadIdx.x,n=nx+ni;
     std::uint32_t h=0;
@@ -1262,8 +1262,10 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
     __syncthreads();
     if(!tid){
         const auto hits=candidates&~mismatch;
-        if(hits)index=first+unsigned(__ffs(int(hits))-1);
-        else index=empty<count?empty:operation_memo::victim(hashes[0],{first,width});
+        if(hits){
+            index=first+unsigned(__ffs(int(hits))-1);
+            operation_memo::reward(scores,index);
+        }else index=empty<count?empty:operation_memo::retained_victim(hashes[0],{first,width},scores);
         state[0]=hits!=0;state[1]=index;
     }
     __syncthreads();
@@ -1274,7 +1276,7 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
 }
 __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t* ids,
         const std::uint32_t* y,unsigned nx,unsigned ni,unsigned ny,const std::uint32_t* status,
-        const std::uint32_t* error,std::uint32_t* records,unsigned count,std::size_t stride,const std::uint32_t* state){
+        const std::uint32_t* error,std::uint32_t* records,unsigned count,std::size_t stride,const std::uint32_t* state,std::uint32_t* scores){
     if(state[0]||*error||state[1]>=count)return;
     __shared__ unsigned bad;
     const unsigned tid=threadIdx.x,n=nx+ni;
@@ -1282,7 +1284,7 @@ __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t*
     for(unsigned i=tid;i<ni;i+=256)if(status[i])atomicOr(&bad,1u);
     __syncthreads();if(bad)return;
     auto* rec=records+std::size_t(state[1])*stride;
-    if(!tid)rec[0]=0;
+    if(!tid){rec[0]=0;if(scores)scores[state[1]]=0;}
     __syncthreads();
     for(unsigned i=tid;i<n;i+=256)rec[1+i]=operation_memo::key_word(x,nx,ids,i);
     for(unsigned i=tid;i<ny;i+=256)rec[1+n+i]=y[i];
@@ -1317,8 +1319,9 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         {y,p.output_bytes,4},{status,p.status_bytes,4},{scratch,p.workspace_bytes,8},
         {memo.records,stride*4*memo.slots,4},{state,8,4},{error,4,4},
         {materialized,compact?std::size_t(m.experts)*sizeof(ExpertRegion):0,8},
-        {staged,compact?m.expert_bytes*p.slots:0,4}};
-    for(unsigned i=0;i<11;++i){
+        {staged,compact?m.expert_bytes*p.slots:0,4},
+        {memo.reuse_scores,memo.reuse_scores?std::size_t(memo.slots)*4:0,4}};
+    for(unsigned i=0;i<12;++i){
         if(!span_ok(spans[i].ptr,spans[i].bytes,spans[i].align))return cudaErrorInvalidValue;
         for(unsigned j=0;j<i;++j)if(i>=3&&overlaps(spans[i].ptr,spans[i].bytes,spans[j].ptr,spans[j].bytes))
             return cudaErrorInvalidValue;
@@ -1333,7 +1336,7 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
     const auto* ii=reinterpret_cast<const std::uint32_t*>(ids);
     auto* yy=reinterpret_cast<std::uint32_t*>(y);
     const unsigned nx=unsigned(p.input_bytes/4),ni=unsigned(p.id_bytes/4),ny=unsigned(p.output_bytes/4);
-    operation_memo_lookup<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,memo.records,memo.slots,stride,state);
+    operation_memo_lookup<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,memo.records,memo.slots,stride,state,memo.reuse_scores);
     err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     if(compact){
         expand_selected_ready<<<dim3(32,p.slots),256,0,stream>>>(table,materialized,ids,static_cast<std::uint32_t*>(staged),
@@ -1343,7 +1346,7 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
     err=submit_routed_impl<true>(p,compact?materialized:table,compact?materialized_table_bytes:table_bytes,
         x,input_bytes,ids,id_bytes,y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,state,nullptr,partial);
     if(err!=cudaSuccess)return err;
-    operation_memo_store<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,status,error,memo.records,memo.slots,stride,state);
+    operation_memo_store<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,status,error,memo.records,memo.slots,stride,state,memo.reuse_scores);
     return cudaPeekAtLastError();
 }
 } // namespace roots::rax2::runtime

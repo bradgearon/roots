@@ -27,6 +27,12 @@ int main()try{
         probe.reset();
         for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
         need(!probe.enabled(128));
+        for(unsigned i=0;i<RequestProbe::probe_interval;++i){
+            need(!probe.enabled(128));probe.skipped();
+        }
+        need(probe.enabled(128));probe.observe(true);
+        for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
+        need(!probe.enabled(128));probe.answer_boundary();need(probe.enabled(128));
         probe.reset();
         for(unsigned i=0;i<64;++i){need(probe.enabled(64));probe.observe(i%4==3);}
         need(!probe.enabled(64));
@@ -42,6 +48,17 @@ int main()try{
             need(b.width&&b.width<=4&&b.first<count&&b.width<=count-b.first);
             const auto v=victim(h,b);need(v>=b.first&&v-b.first<b.width);
         }
+    }
+    {
+        std::uint32_t scores[4]={0,0,0,0};
+        for(unsigned i=0;i<8;++i)reward(scores,0);
+        const Bucket b{0,4};
+        for(unsigned i=0;i<4;++i){
+            need(retained_victim(i,b,scores)!=0);
+            need(scores[0]==7-i);
+        }
+        for(unsigned i=0;i<4;++i)retained_victim(i,b,scores);
+        need(scores[0]==0);
     }
     // Four independent keys in one bucket must coexist. A forced
     // fingerprint match must still reject an unequal exact key.

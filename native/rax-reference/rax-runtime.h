@@ -191,6 +191,8 @@ struct OperationMemoView{
     std::uint32_t* records=nullptr;
     std::size_t bytes=0;
     unsigned slots=0;
+    // Optional zero-initialized per-slot device-local retention scores.
+    std::uint32_t* reuse_scores=nullptr;
 };
 cudaError_t submit_routed_indirect_memo(const RoutedPlan& plan,
     const ExpertRegion* table,std::size_t table_bytes,

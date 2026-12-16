@@ -19,10 +19,16 @@ def main():
     p.add_argument("--tokens", type=int, default=512)
     p.add_argument("--log", type=Path, default=ROOT / "build/rax-live-chat.log")
     p.add_argument("--min-tps", type=float, default=0)
+    p.add_argument("--memo-mib", type=int, default=256)
+    p.add_argument("--disk-disabled", action="store_true", help="Prove live replay without persistent records")
     p.add_argument("--max-next-first-ms", type=float, default=3000)
     a = p.parse_args()
     a.log.parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, ROOTS_RAX_KV_VMM="1", ROOTS_RAX_PROMPT_MEMO_MIB="0")
+    env = dict(os.environ, ROOTS_RAX_KV_VMM="1", ROOTS_RAX_PROMPT_MEMO_MIB="0",
+               ROOTS_RAX_OPERATION_MEMO_MIB=str(a.memo_mib))
+    if a.disk_disabled:
+        env.pop("ROOTS_RAX_PERSIST_ARCHIVE", None)
+        env["ROOTS_RAX_PERSIST_DIR"]="0"
     args = SimpleNamespace(exe=a.host, gguf=a.model, gpu_layers=30, context=a.context,
                            threads=20, threads_batch=24, selection="gpu@auto+elastic+workers")
     history, results = [], []
@@ -30,7 +36,10 @@ def main():
         decoder = RaxDecoder(args, env=env, diagnostic_stream=log)
         try:
             assert decoder.status_data.get("model_route") == "paged_routed", decoder.status_data
-            assert decoder.status_data.get("persistent_cache") == "yes", decoder.status_data
+            assert decoder.status_data.get("persistent_cache") == ("no" if a.disk_disabled else "yes"), decoder.status_data
+            if a.disk_disabled:
+                assert decoder.status_data.get("persistent_operation_records_restored",0)==0, decoder.status_data
+            assert decoder.status_data.get("operation_memo_bytes",0)>0, decoder.status_data
             for prompt in ("Write a C# class that collects a series of times.",
                            "Write a calendar class that uses the preceding class."):
                 history.append(dict(role="user", content=prompt))
@@ -57,7 +66,18 @@ def main():
             metrics = warm["telemetry"]
             assert metrics.get("operation_memo_lookups", 0) > 0, "operation memo not active"
             assert metrics.get("operation_memo_hits", 0) > 0, "no live operation memo replay hits"
-            print(json.dumps(dict(operation_memo_replay=metrics, same_process=True, token_parity=True)), flush=True)
+            print(json.dumps(dict(operation_memo_replay=metrics, same_process=True, token_parity=True,
+                                  disk_disabled=a.disk_disabled)), flush=True)
+            # Exercise unrelated work, then return to the original exact
+            # input. Verify actual operation hits, not saved-file existence.
+            decoder.complete(dict(prompt="Explain why the sky appears blue.", prompt_mode="chat",
+                                  n_predict=min(16,a.tokens), temperature=0))
+            again=decoder.complete(request)
+            retained=again["telemetry"]
+            assert cold["tokens"]==again["tokens"], "intervening request changed replay tokens"
+            assert retained.get("operation_memo_hits",0)>0, "live memo lost prior request after intervening work"
+            print(json.dumps(dict(operation_memo_retained=retained, same_process=True,
+                                  disk_disabled=a.disk_disabled, token_parity=True)),flush=True)
         finally:
             decoder.close()
     log_text = a.log.read_text(encoding="utf-8", errors="replace")
