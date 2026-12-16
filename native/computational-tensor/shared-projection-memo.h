@@ -171,15 +171,43 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         const auto count=std::size_t(std::min<std::uint64_t>(partition_max,budget/row_bytes));
         if(!count)return;
         partition_cap_=std::size_t(budget);
-        window_=unsigned(std::min<std::size_t>(count,std::max<std::size_t>(1,(64ull*1024*1024)/row_bytes)));
+        const auto* policy=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
+        const bool exact_mode=policy&&std::string_view(policy)=="exact";
+        // An explicit exact-cache budget is a requested working set, not
+        // just a ceiling. The old 64 MiB bootstrap retained seven tokens
+        // per projection on E4B, then grew only AFTER a 128-token request
+        // had already evicted its records. On every restart it also
+        // ignored all persisted slots beyond that same tiny window.
+        // Start exact mode at the budget-supported extent, constrained
+        // by actual headroom. Keep the small adaptive bootstrap for the
+        // default performance policy; never allocate past the budget.
+        const auto target=exact_mode?count:
+            std::min<std::size_t>(count,std::max<std::size_t>(1,(64ull*1024*1024)/row_bytes));
         const auto* setting=std::getenv("ROOTS_RAX_DENSE_MEMO_STORAGE");
         const std::string_view storage=setting?setting:"auto";
         if(storage!="auto"&&storage!="gpu"&&storage!="mapped")
             throw std::runtime_error("ROOTS_RAX_DENSE_MEMO_STORAGE must be auto, gpu or mapped");
-        const bool gpu_room=device_room(row_bytes*window_);
-        partition_gpu_=storage!="mapped"&&gpu_room;
+        auto fitting=[&](bool gpu){
+            std::size_t lo=0,hi=target;
+            while(lo<hi){
+                const auto mid=lo+(hi-lo+1)/2;
+                if(gpu?device_room(row_bytes*mid):room_to_grow(row_bytes*mid))lo=mid;
+                else hi=mid-1;
+            }
+            return lo;
+        };
+        const auto gpu_count=storage=="mapped"?std::size_t(0):
+            exact_mode?fitting(true):(device_room(row_bytes*target)?target:0);
+        partition_gpu_=gpu_count!=0;
         if(storage=="gpu"&&!partition_gpu_)throw std::runtime_error("insufficient GPU tensor memo headroom");
-        if(!partition_gpu_&&!room_to_grow(row_bytes*window_)){window_=0;return;}
+        const auto actual=partition_gpu_?gpu_count:
+            exact_mode?fitting(false):(room_to_grow(row_bytes*target)?target:0);
+        window_=unsigned(actual);
+        if(!window_)return;
+        std::cerr<<"rax_dense_memo_initial_plan=yes policy="<<(exact_mode?"exact":"performance")
+            <<" budget_records_per_tensor="<<count<<" target_records_per_tensor="<<target
+            <<" allocated_records_per_tensor="<<window_<<" bytes_per_full_tensor_row="<<row_bytes
+            <<" headroom_limited="<<(actual<target?"yes":"no")<<'\n';
         std::size_t words_at=0,slot_at=0;
         for(const auto& [name,words]:extents){
             if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
@@ -220,12 +248,13 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     void restore_partitions(){
         if(!partition_archive_||!partitioned_)return;
         std::vector<std::uint32_t> directory(slots_,0);
+        std::uint64_t outside_window=0;
         for(const auto& s:slices_){
             const auto bytes=std::size_t(s.words)*4;
             std::vector<std::uint32_t> data(std::size_t(s.slots)*s.words,0);
             try{
                 partition_archive_->restore(slice_path(s),s.words,[&](std::uint64_t slot,const auto& record){
-                    if(slot>=s.slots)return true; // keep larger archive entries on disk
+                    if(slot>=s.slots){++outside_window;return true;} // keep larger archive entries on disk
                     if(record.size()!=bytes)return true;
                     auto* dst=data.data()+std::size_t(slot)*s.words;
                     std::memcpy(dst,record.data(),bytes);
@@ -248,6 +277,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         if(cudaMemcpy(scores_,directory.data(),directory.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess)
             throw std::runtime_error("restore tensor memo retention");
         std::cerr<<"rax_dense_memo_restore=yes restored_records="<<partition_restored_
+            <<" outside_window_records="<<outside_window<<" records_per_tensor="<<window_
             <<" storage="<<(partition_gpu_?"gpu":"mapped_ram")<<'\n';
     }
     // Persistence failure must not disable qualified in-memory arithmetic.
