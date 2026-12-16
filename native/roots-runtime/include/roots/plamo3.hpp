@@ -437,6 +437,7 @@ public:
             std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={}):
         dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint)){}
     Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
+    void check_source()const{dir_.check_source();}
     void enable_prompt_memo(size_t bytes){
         prefixes_=std::make_unique<Memo>(bytes/3);
         complete_prompts_=std::make_unique<Memo>(bytes-bytes/3);
