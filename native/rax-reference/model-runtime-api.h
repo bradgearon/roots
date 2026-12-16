@@ -531,10 +531,8 @@ private:
     std::uint64_t dense_worker_budget(std::uint64_t free,std::uint64_t resident)const{
         const auto limits=policy::runtime_limits(limits_,rule_);
         const auto cap=std::min(limits.cap,requested_);
-        const auto total=policy::add_saturated(free,resident);
-        const auto reserve=policy::add_saturated(limits.floor,dense_workspace_);
-        const auto pages=total>reserve?total-reserve:0;
-        return std::min(pages,cap>dense_worker_core_charge_?cap-dense_worker_core_charge_:0);
+        return roots::rax2::dense_placement::worker_pool_budget(free,resident,dense_worker_core_charge_,
+            cap,limits.floor,dense_workspace_);
     }
     void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
         // Dense weights are used every token: fit a fixed CUDA suffix
@@ -1037,7 +1035,7 @@ public:
             <<" gpu_weight_charge_bytes="<<dense_charge()<<" gpu_free_bytes="<<free
             <<" gpu_free_before_bytes="<<dense_gpu_free_before_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
             <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
-            <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_gpu_layers_?dense_gpu_layers_+1:0)
+            <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_pager_?256:dense_gpu_layers_?dense_gpu_layers_+1:0)
             <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_
             <<" dense_runtime_reserve_bytes="<<dense_workspace_
