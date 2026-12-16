@@ -56,6 +56,13 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
+        <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
+        <<" kv_committed_bytes="<<c.kv_stats.committed_bytes
+        <<" kv_prepared_cells="<<c.kv_stats.prepared_cells
+        <<" kv_growth_events="<<c.kv_stats.growth_events
+        <<" kv_buffers="<<c.kv_stats.buffers
+        <<" kv_fallback_buffers="<<c.kv_stats.fallback_buffers;
     if(c.prefill_batches)std::cout<<" prefill_batch_tokens="<<c.prefill_batch_tokens<<" prefill_batches="<<c.prefill_batches;
     if(c.dense_worker_telemetry)std::cout<<" worker_dma_bytes="<<c.worker_dma_bytes
         <<" worker_prefetch_bytes="<<c.worker_prefetch_bytes<<" worker_evictions="<<c.worker_evictions
