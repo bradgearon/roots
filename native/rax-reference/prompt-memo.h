@@ -14,15 +14,17 @@ class Memo {
     std::vector<std::int32_t> prefix_;
     std::vector<std::uint8_t> state_;
     bool valid_=false;
+    std::uint64_t revision_=0;
 public:
     explicit Memo(std::size_t limit):limit_(limit){}
     std::size_t limit()const noexcept{return limit_;}
+    std::uint64_t revision()const noexcept{return revision_;}
     std::size_t bytes()const noexcept{return valid_?state_.size()+prefix_.size()*sizeof(std::int32_t):0;}
     std::size_t allocated_bytes()const noexcept{return state_.capacity()+prefix_.capacity()*sizeof(std::int32_t);}
     const std::vector<std::int32_t>& prefix()const noexcept{return prefix_;}
     std::size_t prefix_size()const noexcept{return valid_?prefix_.size():0;}
     void clear()noexcept{
-        valid_=false;
+        valid_=false;revision_=0;
         std::vector<std::int32_t>().swap(prefix_);
         std::vector<std::uint8_t>().swap(state_);
     }
@@ -46,9 +48,9 @@ public:
     std::uint8_t* write_data()noexcept{return state_.data();}
     const std::uint8_t* data()const noexcept{return state_.data();}
     std::size_t state_size()const noexcept{return state_.size();}
-    bool commit(std::size_t actual)noexcept{
+    bool commit(std::size_t actual,std::uint64_t revision=0)noexcept{
         if(prefix_.empty()||!actual||actual!=state_.size()){clear();return false;}
-        valid_=true;return true;
+        valid_=true;revision_=revision;return true;
     }
 };
 // Bounded in-process LRU of independent full sequence snapshots.
@@ -110,9 +112,9 @@ public:
     std::uint8_t* write_data()noexcept{return pending_?selected_->write_data():nullptr;}
     const std::uint8_t* data()const noexcept{return selected_?selected_->data():nullptr;}
     std::size_t state_size()const noexcept{return selected_?selected_->state_size():0;}
-    bool commit(std::size_t actual)noexcept{
+    bool commit(std::size_t actual,std::uint64_t revision=0)noexcept{
         if(!pending_||!selected_)return false;
-        if(!selected_->commit(actual)){abandon();return false;}
+        if(!selected_->commit(actual,revision)){abandon();return false;}
         pending_=false;return true;
     }
 };
