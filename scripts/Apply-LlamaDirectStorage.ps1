@@ -205,5 +205,8 @@ endif()
 '@
 }
 $a=$a.Replace('wds-directstorage-cuda-v1','wds-directstorage-cuda-v2')
+if (!$a.Contains('wds-gds-probe-v1')) {
+    $a=Replace-Once $a 'wds-directstorage-cuda-v2: native CUDA weight loading with WDS_LLAMA_DIRECTSTORAGE=1\n' 'wds-directstorage-cuda-v2: native CUDA weight loading with WDS_LLAMA_DIRECTSTORAGE=1\nwds-gds-probe-v1: read-only CUDA driver and NVMe probe with WDS_LLAMA_GDS_PROBE=1 (not a storage DMA backend)\n'
+}
 [IO.File]::WriteAllText($arg,$a,$utf8)
 [IO.File]::WriteAllText($common,$cc,$utf8)

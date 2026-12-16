@@ -1,0 +1,37 @@
+# Roots Fabric assembly v0.1: allocation sizes in MiB.
+alloc x 64
+fill x 0
+repeat x 5000 mad:3:7
+sum x 69233527144579072
+check x 4126639792
+# A second dispatch exercises warm module reuse.
+exec x add:1
+check x 4126639793
+free x
+
+# Exact slice execution; preserve both neighboring ranges.
+alloc slice 1
+fill slice 7
+exec.range slice 4 8 add:5
+sum.range slice 4 8 24
+check.range slice 0 4 7
+check.range slice 4 8 12
+check.range slice 12 1048564 7
+free slice
+
+# FP16 packed words: A=1, B=2, FP32 result=128.
+alloc a 1
+alloc b 1
+alloc c 1
+fill a 0x3c003c00
+fill b 0x40004000
+fill c 0
+gemm a b c 512 512 64 scalar
+check c 0x43000000
+gemm a b c 512 512 64 auto
+check c 0x43000000
+gemm a b c 512 512 64 auto
+check c 0x43000000
+free a
+free b
+free c

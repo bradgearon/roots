@@ -1,0 +1,70 @@
+name: Roots Memory Package
+on:
+  push:
+    branches: [feature/dma-managed-heap]
+    paths: ['src/Roots.Memory/**', 'tests/Roots.MemoryChecks/**', 'native/dotnet-memory/**', 'native/memory-fabric/**', 'memory-mesh/**', '.github/workflows/dotnet-memory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  managed:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet run --project tests/Roots.MemoryChecks -c Release
+      - run: dotnet pack src/Roots.Memory -c Release -o artifacts/nuget
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-memory-managed-${{ matrix.os }}
+          path: artifacts/nuget/*.nupkg
+          if-no-files-found: error
+  native-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - run: cmake -S native/dotnet-memory -B build/dotnet-memory -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/dotnet-memory
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet pack src/Roots.Memory -c Release -o artifacts/linux-native -p:RootsNativeRid=linux-x64 -p:RootsNativeLibrary="$PWD/build/dotnet-memory/libroots_memory_native.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-memory-linux-native
+          path: artifacts/linux-native/*.nupkg
+          if-no-files-found: error
+  windows-storage:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: cmake -S native/dotnet-memory -B build/dotnet-storage -DROOTS_DOTNET_VULKAN=OFF
+      - run: cmake --build build/dotnet-storage --config Release
+      - shell: pwsh
+        run: |
+          $env:PATH = "$(Resolve-Path build/dotnet-storage/Release);$env:PATH"
+          dotnet run --project tests/Roots.MemoryChecks -c Release -- --storage
+      - shell: pwsh
+        run: dotnet pack src/Roots.Memory -c Release -o artifacts/windows-storage -p:RootsStorageLibrary="$(Resolve-Path build/dotnet-storage/Release/roots_memory_storage.dll)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-memory-windows-storage
+          path: artifacts/windows-storage/*.nupkg
+          if-no-files-found: error
+  fabric-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+      - run: cmake -S native/memory-fabric -B build/memory-fabric -DROOTS_MEMORY_FABRIC_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/memory-fabric
+      - run: ctest --test-dir build/memory-fabric --output-on-failure

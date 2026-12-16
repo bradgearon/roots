@@ -1,0 +1,141 @@
+#pragma once
+// Stable read-only backing for the standalone RFX fixture.
+// On Windows retain one file handle with read-only sharing; do not
+// re-open a pathname for each range. This is buffered file IO, not DMA.
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <algorithm>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace roots::rax2::fixture {
+class Source {
+    using bytes=std::uint64_t;
+    std::filesystem::path path_;
+    bytes length_;
+    mutable std::mutex mutex_;
+#ifdef _WIN32
+    HANDLE file_=INVALID_HANDLE_VALUE;
+    FILETIME stamp_{};
+    static void wincheck(BOOL ok,const char* action){
+        if(!ok)throw std::system_error(static_cast<int>(GetLastError()),std::system_category(),action);
+    }
+    BY_HANDLE_FILE_INFORMATION info()const{
+        BY_HANDLE_FILE_INFORMATION i{};
+        wincheck(GetFileInformationByHandle(file_,&i),"query open GGUF handle");
+        return i;
+    }
+    static bytes size(const BY_HANDLE_FILE_INFORMATION& i){
+        return (bytes(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
+    }
+#else
+    mutable std::ifstream file_;
+    std::filesystem::file_time_type stamp_{};
+#endif
+    void require_size(bytes actual,const char* action)const{
+        if(actual!=length_)throw std::runtime_error(std::string(action)+
+            ": expected_bytes="+std::to_string(length_)+" actual_bytes="+std::to_string(actual)+
+            "; use the original GGUF matching the RFX fixture");
+    }
+    void check_unlocked()const{
+#ifdef _WIN32
+        auto i=info();require_size(size(i),"open GGUF size changed during fixture");
+        if(CompareFileTime(&i.ftLastWriteTime,&stamp_)!=0)
+            throw std::runtime_error("open GGUF last-write timestamp changed during fixture; stop other writers before retry");
+#else
+        require_size(std::filesystem::file_size(path_),"GGUF size changed during fixture");
+        if(std::filesystem::last_write_time(path_)!=stamp_)
+            throw std::runtime_error("GGUF last-write timestamp changed during fixture; stop other writers before retry");
+#endif
+    }
+public:
+    explicit Source(std::filesystem::path path,bytes expected):path_(std::filesystem::absolute(path)),length_(expected){
+        if(!length_)throw std::invalid_argument("empty model extent");
+#ifdef _WIN32
+        // Deny new ordinary write/delete opens for the full fixture lifetime.
+        // A conflicting existing writer is reported as an OS sharing error,
+        // not mistaken for a numerical or CUDA failure.
+        file_=CreateFileW(path_.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
+        if(file_==INVALID_HANDLE_VALUE)
+            throw std::system_error(static_cast<int>(GetLastError()),std::system_category(),
+                "open read-only GGUF (write/delete sharing denied)");
+        try{
+            auto i=info();require_size(size(i),"RFX/model size mismatch");
+            stamp_=i.ftLastWriteTime;
+        }catch(...){CloseHandle(file_);file_=INVALID_HANDLE_VALUE;throw;}
+#else
+        file_.open(path_,std::ios::binary);
+        if(!file_)throw std::runtime_error("open read-only GGUF failed");
+        require_size(std::filesystem::file_size(path_),"RFX/model size mismatch");
+        stamp_=std::filesystem::last_write_time(path_);
+        check_unlocked();
+#endif
+    }
+    ~Source(){
+#ifdef _WIN32
+        if(file_!=INVALID_HANDLE_VALUE)CloseHandle(file_);
+#endif
+    }
+    Source(const Source&)=delete;Source& operator=(const Source&)=delete;
+    void check()const{std::lock_guard<std::mutex> lock(mutex_);check_unlocked();}
+#ifdef _WIN32
+    // This cheap identity is suitable ONLY for non-authoritative routing
+    // heat. Exact numeric/KV caches must retain the full content hash.
+    std::string routing_profile_identity()const{
+        std::lock_guard<std::mutex> lock(mutex_);check_unlocked();
+        const auto i=info();
+        if(!(i.nFileIndexHigh||i.nFileIndexLow))return {};
+        return std::to_string(i.dwVolumeSerialNumber)+":"+std::to_string(i.nFileIndexHigh)+":"+
+            std::to_string(i.nFileIndexLow)+":"+std::to_string(length_)+":"+
+            std::to_string(i.ftCreationTime.dwHighDateTime)+":"+std::to_string(i.ftCreationTime.dwLowDateTime)+":"+
+            std::to_string(i.ftLastWriteTime.dwHighDateTime)+":"+std::to_string(i.ftLastWriteTime.dwLowDateTime);
+    }
+#endif
+    void read(bytes off,void* dst,bytes n)const{
+        if(off>length_||n>length_-off||n>SIZE_MAX||(n&&!dst))
+            throw std::out_of_range("fixture GGUF read extent");
+        std::lock_guard<std::mutex> lock(mutex_);
+        check_unlocked();
+        if(!n)return;
+        constexpr bytes chunk=8ull*1024*1024;
+        auto* out=static_cast<char*>(dst);
+#ifdef _WIN32
+        if(off>bytes((std::numeric_limits<LONGLONG>::max)()))throw std::out_of_range("fixture GGUF seek");
+        LARGE_INTEGER pos{};pos.QuadPart=static_cast<LONGLONG>(off);
+        wincheck(SetFilePointerEx(file_,pos,nullptr,FILE_BEGIN),"seek open GGUF");
+        for(bytes at=0;at<n;){
+            DWORD want=static_cast<DWORD>(std::min(chunk,n-at)),got=0;
+            wincheck(ReadFile(file_,out+static_cast<std::size_t>(at),want,&got,nullptr),"read open GGUF");
+            if(!got||got>want)throw std::runtime_error("short GGUF range read");
+            at+=got;
+        }
+#else
+        if(off>bytes((std::numeric_limits<std::streamoff>::max)()))throw std::out_of_range("fixture GGUF seek");
+        file_.clear();file_.seekg(static_cast<std::streamoff>(off));
+        if(!file_)throw std::runtime_error("seek open GGUF");
+        for(bytes at=0;at<n;){
+            auto want=std::min(chunk,n-at);
+            if(!file_.read(out+static_cast<std::size_t>(at),static_cast<std::streamsize>(want)))
+                throw std::runtime_error("short GGUF range read");
+            at+=want;
+        }
+#endif
+        check_unlocked();
+    }
+};
+} // namespace roots::rax2::fixture

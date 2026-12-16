@@ -51,3 +51,17 @@ ModelResidencyManager.Quarantine(directPlan);
 Check(ModelResidencyManager.IsQuarantined("test"),"native load rejection survives manager lifetime");
 
 Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-directstorage-cuda-v1") is {NativeDirectStorage:false,LegacyNativeDirectStorage:true},"old experimental binary not admitted");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v1") is {NativeVulkanBar:true,NativeDirectStorage:false},"native Vulkan build marker is separate from CUDA");
+Check(!ModelEngineCapabilities.Parse("--load-mode MODE").NativeVulkanBar,"stock Vulkan binary does not advertise BAR adapter");
+Check(info.Environment["WDS_LLAMA_VULKAN_BAR"]=="0","mapped retry disables Vulkan BAR");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v2") is {NativeVulkanBar:true,PortableVulkanStorage:true,NativeDirectStorage:false},"portable Vulkan v2 marker");
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v1") is {NativeVulkanBar:true,PortableVulkanStorage:false},"legacy Vulkan marker");
+Check(ModelResidencyManager.ChoosePortableVulkan(true,true,true,false,1),"small NVMe model eligible");
+Check(!ModelResidencyManager.ChoosePortableVulkan(false,true,true,false,128*MiB),"unconfirmed NVMe excluded");
+Check(!ModelResidencyManager.ChoosePortableVulkan(true,true,false,false,128*MiB),"explicit opt-in required");
+Check(!ModelResidencyManager.ChoosePortableVulkan(true,true,true,true,128*MiB),"quarantine preserved");
+
+Check(ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v2 wds-vulkan-bar-fast-v3") is {NativeVulkanBar:true,PortableVulkanStorage:true,VulkanFastV3:true},"new fast storage capability");
+Check(!ModelEngineCapabilities.Parse("--load-mode MODE wds-vulkan-bar-v2").VulkanFastV3,"old v2 does not imply fast storage support");

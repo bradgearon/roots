@@ -1,0 +1,58 @@
+name: Roots llama GPU worker
+on:
+  push:
+    branches: [feature/windows-native-gds]
+    paths:
+      - '.github/workflows/roots-llama-gpu-worker.yml'
+      - 'tests/roots-llama-gpu-worker.py'
+      - 'native/roots-llama/**'
+      - 'native/memory-fabric/rootsmap-reader.h'
+      - 'native/memory-fabric/rootsmap-reader-check.cpp'
+      - 'scripts/roots-optimize.py'
+      - 'scripts/roots-model-ranges.py'
+      - 'native/memory-fabric/transfer-compression/compression-assembly.h'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Qualification set
+        type: choice
+        options: [quick, full]
+        default: quick
+permissions:
+  contents: read
+concurrency:
+  group: roots-llama-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/windows-native-gds' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Confirm intended runner
+        run: if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and qualify live residency and FFN
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_SPARK: ${{ vars.ROOTS_LLAMA_SPARK }}
+          ROOTS_LLAMA_GEMMA: ${{ vars.ROOTS_LLAMA_GEMMA }}
+          ROOTS_LLAMA_DEEPSEEK: ${{ vars.ROOTS_LLAMA_DEEPSEEK }}
+          ROOTS_LLAMA_GEMMA_MAP: ${{ vars.ROOTS_LLAMA_GEMMA_MAP }}
+          ROOTS_LLAMA_DEEPSEEK_MAP: ${{ vars.ROOTS_LLAMA_DEEPSEEK_MAP }}
+          ROOTS_LLAMA_SUITE: ${{ inputs.suite || 'quick' }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if exist "C:\Python312\python.exe" (
+            set "ROOTS_PYTHON=C:\Python312\python.exe"
+          ) else (
+            set "ROOTS_PYTHON=python"
+          )
+          "%ROOTS_PYTHON%" -u tests/roots-llama-gpu-worker.py
+          exit /b %errorlevel%

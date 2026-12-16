@@ -1,0 +1,13 @@
+# Persistent, non-contiguous scalar observations; duplicate return and failure contract.
+param x 1
+graph.begin
+exec.range x 4 4 add:1
+reduce.range x 0 4 first
+reduce.range x 4 4 second
+reg.add total first second
+graph.submit
+free x
+reg.check first 1
+return total
+return first
+return total

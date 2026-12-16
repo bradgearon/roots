@@ -1,0 +1,184 @@
+#include "persistent-memo.h"
+#include "operation-memo-layout.h"
+#include "prompt-memo.h"
+#include "ready-groups.h"
+#include <chrono>
+#include <iostream>
+#include <source_location>
+using namespace roots::rax2;
+static void need(bool ok,const std::source_location& at=std::source_location::current()){
+    if(!ok)throw std::runtime_error(std::string(at.file_name())+":"+std::to_string(at.line())+": cache regression");
+}
+int main()try{
+    namespace fs=std::filesystem;
+    const auto dir=fs::temp_directory_path()/("rax-persistence-check-"+std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup{fs::path path;~Cleanup(){std::error_code e;fs::remove_all(path,e);}}cleanup{dir};
+    constexpr std::size_t stride=64,slots=8;
+    std::array<std::uint8_t,stride> one{},two{},three{};
+    one.fill(17);two.fill(29);three.fill(43);
+    const std::vector<std::int32_t> tokens{1,2,3},tokens2{7,8,9};
+    const std::vector<std::uint8_t> kv{42,33,19,11},kv2{1,3,5,7,9};
+    ready::Groups learner(2,true);
+    std::uint32_t from[]={0,1,2,3,4,5,6,7},to[]={40,41,42,43,44,45,46,47};
+    learner.begin();
+    for(unsigned t=0;t<12;++t){learner.observe(0,from,8);learner.observe(1,to,8);}
+    learner.finish();
+    {
+        persist::Store writer(dir,slots,stride,1024,learner.profile_bytes());
+        need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
+        need(writer.operation(0,three.data())); // latest version wins
+        need(writer.kv(tokens,kv.data(),kv.size())&&writer.kv(tokens2,kv2.data(),kv2.size()));
+        need(writer.profile(learner.profile()));
+    } // flush and close before reopening
+    {
+        persist::Store reader(dir,slots,stride,1024,learner.profile_bytes());
+        std::array<std::uint8_t,slots*stride> restored{};
+        reader.restore_operations(restored.data());
+        need(reader.op_restored()==2);
+        need(reader.operation_restore_report().indexed==2&&reader.operation_restore_report().rejected==0);
+        need(std::equal(three.begin(),three.end(),restored.begin()));
+        need(std::equal(two.begin(),two.end(),restored.begin()+5*stride));
+        need(restored[stride]==0);
+        prompt::MultiMemo memo(1024);
+        reader.restore_kv(32,128,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+            if(!memo.prepare(input,count,n))return false;
+            std::memcpy(memo.write_data(),data,n);return memo.commit(n);
+        });
+        need(reader.kv_restored()==2&&memo.entry_count()==2);
+        need(memo.match({1,2,3,4})==3&&memo.state_size()==kv.size()&&memo.data()[0]==42);
+        need(memo.match({7,8,9,10})==3&&memo.state_size()==kv2.size()&&memo.data()[0]==1);
+        ready::Groups restored_profile(2,true);
+        need(restored_profile.restore_profile(reader.restore_profile(restored_profile.profile_bytes())));
+        need(restored_profile.heat()==learner.heat());
+        restored_profile.begin();restored_profile.observe(0,from,8);restored_profile.observe(1,to,8);
+        need(restored_profile.predict()[128+40]>0&&restored_profile.predict()[128+39]==0);
+        restored_profile.finish();
+    }
+    // A legacy archive is only a read-only candidate stream. Geometry
+    // mismatch is rejected; the caller decides numerical admission.
+    {
+        persist::LegacyOperations old(dir/"model.rax",0,slots,stride);
+        need(bool(old));std::uint64_t compared=0;
+        const auto inventory=old.inventory(0,slots);
+        need(inventory.indexed==2&&inventory.readable==slots);
+        const auto subset=old.inventory(1,slots);
+        need(subset.indexed==1&&subset.readable==slots-1);
+        need(old.inventory(slots,1).readable==0);
+        need(old.visit([&](auto index,const auto& bytes){
+            ++compared;return index==5&&std::equal(bytes.begin(),bytes.end(),two.begin());
+        })==1&&compared==2);
+        persist::LegacyOperations wrong(dir/"model.rax",1,slots,stride);need(!wrong);
+    }
+    // Simulate a torn write: corrupt payload while preserving header.
+    {
+        std::fstream f(dir/"model.rax",std::ios::binary|std::ios::in|std::ios::out);
+        persist::IndexedArchive::Header header{};
+        f.read(reinterpret_cast<char*>(header.data()),sizeof(header));
+        need(bool(f)&&header[0]==persist::IndexedArchive::magic);
+        f.seekp(std::streamoff(header[7]+4));char bad=0;f.write(&bad,1);need(bool(f));
+    }
+    {
+        persist::Store reader(dir,slots,stride,1024,learner.profile_bytes());
+        std::array<std::uint8_t,slots*stride> restored{};
+        reader.restore_operations(restored.data());
+        need(reader.op_restored()==1&&restored[0]==0&&restored[5*stride]==29);
+        need(reader.operation_restore_report().indexed==2&&reader.operation_restore_report().rejected==1);
+    }
+    // Exercise variable-length bank rollover and bounded disk extent.
+    {
+        auto path=dir/"rollover.rax";
+        {
+            persist::IndexedArchive a(path,0,0,256,32,std::string(64,'a'),1234);
+            for(unsigned i=1;i<=20;++i)a.kv(i,persist::Bytes(48,std::uint8_t(i)));
+            a.profile(persist::Bytes(12,9));a.profile(persist::Bytes(12,10));a.flush();
+            need(a.size()<=a.bound()&&a.kv_entries()==2);
+        }
+        {
+            persist::IndexedArchive a(path,0,0,256,32,std::string(64,'a'),1234);
+            std::vector<unsigned> values;
+            a.visit_kv([&](const auto& x){values.push_back(x[0]);});
+            need(values==std::vector<unsigned>({19,20}));
+            need(a.restore_profile(32)==persist::Bytes(12,10));
+        }
+        bool rejected=false;
+        try{persist::IndexedArchive wrong(path,0,0,256,32,std::string(64,'b'),1234);}
+        catch(const std::runtime_error&){rejected=true;}
+        need(rejected);
+    }
+    // Fresh sparse archive has no index allocation, which is normal.
+    {
+        const auto path=dir/"empty.rax";
+        persist::IndexedArchive fresh(path,693888,64,0,0);
+        persist::IndexedArchive::RestoreReport report{};
+        need(fresh.visit_operations([](auto,const auto&){return true;},&report)==0);
+        need(report.indexed==0&&report.rejected==0&&report.unreadable_index_words==0);
+    }
+    fs::remove(dir/"empty.rax");
+    // Legacy hint import uses no exact records and checks source size,
+    // geometry, payload checksum and nonempty routing heat.
+    {
+        const auto legacy=dir/"legacy"/"model.rax";
+        fs::create_directories(legacy.parent_path());
+        {
+            persist::IndexedArchive a(legacy,8,64,0,learner.profile_bytes(),std::string(64,'c'),12345);
+            a.profile(learner.profile());a.flush();
+        }
+        need(persist::legacy_routing_profile(legacy,12345,learner.profile_bytes())==learner.profile());
+        need(persist::legacy_routing_profile(legacy,12346,learner.profile_bytes()).empty());
+        auto old=persist::recover_legacy_routing(dir,12345,learner.profile_bytes());
+        need(old.path==legacy&&old.data==learner.profile());
+        // Reopen independent profile archive with no operation geometry.
+        auto routing=dir/"routing-v2"/"profile";
+        {
+            persist::Store w(routing,0,0,0,learner.profile_bytes(),std::string(64,'d'),12345);
+            need(w.profile(old.data,true));
+        }
+        {
+            persist::Store r(routing,0,0,0,learner.profile_bytes(),std::string(64,'d'),12345);
+            need(r.restore_profile(learner.profile_bytes())==learner.profile());
+        }
+    }
+    // Persist actual operation ABI records, not just arbitrary bytes.
+    {
+        namespace om=roots::rax2::operation_memo;
+        constexpr unsigned nx=8,ni=2,ny=4,count=7;
+        const auto words=om::record_words(nx,ni,ny),bytes=words*4;
+        std::vector<std::uint32_t> record(words),live(count*words),restored(count*words);
+        const std::uint32_t x[nx]={0x80000000u,1,2,3,4,5,6,7},ids[ni]={2,1};
+        record[0]=om::fingerprint(x,nx,ids,ni);
+        for(unsigned i=0;i<nx+ni;++i)record[i+1]=om::key_word(x,nx,ids,i);
+        for(unsigned i=0;i<ny;++i)record[1+nx+ni+i]=0x3f800000u+i;
+        unsigned at=count;
+        need(om::import_record(live.data(),count,words,record.data(),nx,ni,at));
+        const auto cache=dir/"exact";
+        {
+            persist::Store w(cache,count,bytes,0,0);
+            need(w.operation(at,live.data()+at*words,true));
+            live[at*words+1]=0; // queued snapshot must remain immutable
+        }
+        {
+            persist::Store r(cache,count,bytes,0,0);
+            r.restore_operations(restored.data());
+            need(r.op_restored()==1&&r.operation_restore_report().rejected==0);
+            need(std::equal(record.begin(),record.end(),restored.begin()+at*words));
+        }
+        std::vector<std::uint32_t> metadata(count*2,0xffffffffu);
+        om::restore_metadata(reinterpret_cast<const std::uint8_t*>(restored.data()),count,bytes,metadata.data());
+        for(unsigned i=0;i<count;++i){
+            need(metadata[count+i]==(i==at?record[0]:0));
+            need(metadata[i]==(i==at?om::key_priority(record[0]):0));
+        }
+        std::vector<std::uint32_t> resized(13*words);
+        unsigned dest=13;
+        need(om::import_record(resized.data(),13,words,restored.data()+at*words,nx,ni,dest));
+        need(std::equal(record.begin(),record.end(),resized.begin()+dest*words));
+        need(!om::import_record(resized.data(),13,words,record.data(),nx,ni,dest));
+        std::cout<<"rax_exact_archive=validated immutable_snapshot=yes directory_restore=yes capacity_import=yes\n";
+    }
+    std::size_t files=0;
+    for(const auto& entry:fs::directory_iterator(dir))if(entry.is_regular_file())++files;
+    need(files==2); // model.rax plus independent rollover test archive; no sidecars
+    std::cout<<"rax_persistent_memo_validated=yes restart=yes exact_bytes=yes torn_record_rejected=yes profile=yes\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

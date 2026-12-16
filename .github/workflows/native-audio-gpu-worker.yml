@@ -1,0 +1,74 @@
+name: Native Audio GPU Worker
+on:
+  push:
+    branches: [feature/windows-native-gds]
+    paths:
+      - '.github/workflows/native-audio-gpu-worker.yml'
+      - 'native/memory-fabric/tensor-audio*'
+      - 'native/memory-fabric/tensor-assembly.h'
+      - 'native/memory-fabric/tensor-cuda*'
+      - 'native/memory-fabric/tensor-token-ptx.h'
+      - 'native/memory-fabric/tensor-attention-ptx.h'
+      - 'tests/prepare-audio-native-fixture.py'
+      - 'tests/audio-native-chain-smoke.py'
+      - 'tests/native-audio-gpu-worker.py'
+      - 'tests/native-audio-range-projections.py'
+      - 'tests/prepare-qwen-native-*.py'
+      - 'native/memory-fabric/qwen-native-stack-check.cpp'
+      - 'native/memory-fabric/qwen-native-recurrent.cpp'
+      - 'tests/qwen-native-session.py'
+      - 'tests/roots_audio_server.py'
+      - 'tests/roots-audio-*.py'
+      - 'tests/prepare-audio-storage.py'
+      - 'tests/audio-cache-identity*.py'
+      - 'native/memory-fabric/audio-model-ranges.py'
+      - 'native/memory-fabric/rootsmap-reader.h'
+      - 'native/memory-fabric/gguf-cuda-range-loader.h'
+      - 'native/memory-fabric/audio-stripe-ingress-check.cpp'
+      - 'native/memory-fabric/striped-*'
+      - 'tests/qwen-native-recurrent-parity.py'
+      - 'native/memory-fabric/whisper-checkpoint-ranges.h'
+      - 'native/memory-fabric/audio-range-projection-check.cpp'
+      - 'native/memory-fabric/CMakeLists.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-native-audio-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    # Never run fork/PR code on the personal GPU machine. Owner branch only.
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/windows-native-gds' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Confirm intended runner
+        run: |
+          if /I not "%RUNNER_NAME%"=="GRASSHOPPAH" exit /b 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build and qualify native audio
+        env:
+          ROOTS_AUDIO_FIXTURE: ${{ vars.ROOTS_AUDIO_FIXTURE }}
+          ROOTS_AUDIO_MODEL_DIR: ${{ vars.ROOTS_AUDIO_MODEL_DIR }}
+          ROOTS_AUDIO_STRIPE_DIRS: ${{ vars.ROOTS_AUDIO_STRIPE_DIRS }}
+          ROOTS_AUDIO_STORAGE_THREADS: ${{ vars.ROOTS_AUDIO_STORAGE_THREADS }}
+          ROOTS_AUDIO_ROOTSMAP_DIR: ${{ vars.ROOTS_AUDIO_ROOTSMAP_DIR }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if exist "C:\Python312\python.exe" (
+            set "ROOTS_PYTHON=C:\Python312\python.exe"
+          ) else (
+            set "ROOTS_PYTHON=python"
+          )
+          "%ROOTS_PYTHON%" -m venv "%RUNNER_TEMP%\roots-audio-venv" || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -m pip --disable-pip-version-check install --only-binary=:all: numpy==2.2.6 gguf==0.17.1 regex==2024.11.6 aiohttp==3.12.15 || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -u tests/roots-audio-server-check.py || exit /b 1
+          "%RUNNER_TEMP%\roots-audio-venv\Scripts\python.exe" -u tests/native-audio-gpu-worker.py
+          exit /b %errorlevel%

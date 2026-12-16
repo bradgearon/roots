@@ -1,0 +1,4 @@
+# Compiler must reject mutation through a borrowed name.
+acquire x shared_data
+exec x add:1
+release x

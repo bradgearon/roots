@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "id": "devstral-24b-q6k-5080",
+  "upstream": "b11960",
+  "qualification": {
+    "scope": "Devstral Small 2 24B Q6_K, RTX 5080, original GGUF and tuned RootsMap, 31 requested GPU layers, 2048 context; greedy 27-token prompt",
+    "report": "roots-devstral-startup-pair-8e8ythgq",
+    "control": "deferred-tail",
+    "qualified_pairs": 3,
+    "best_early_token_ms": 2167.9208999848925,
+    "best_http_token_ms": 2394.720599986613,
+    "best_storage_gbps": 11.427739984682733,
+    "best_generation_tps": 8.74891566469489,
+    "median_early_token_ms": 2175.4391999857035,
+    "median_http_token_ms": 2421.5316999761853,
+    "median_generation_tps": 8.73863381787734,
+    "note": "Records are separate runs. Private early token is not standard HTTP TTFT. Resident server mode below has not been benchmarked with this exact profile."
+  },
+  "storage": {
+    "depth": 32,
+    "chunk_kib": 65536,
+    "inflight_mib": 2048,
+    "host_copy_workers": 4,
+    "gpu_reserved_slots": 24,
+    "reserve_rank_lookahead": 4,
+    "schedule": "adaptive",
+    "load_order": "layer-fine"
+  },
+  "llama": {
+    "gpu_layers": 31,
+    "device": "Vulkan0",
+    "context": 2048,
+    "batch": 256,
+    "ubatch": 128,
+    "threads": 20,
+    "threads_batch": 24
+  },
+  "startup": {
+    "prepare_ingress": true,
+    "plan_cache": true,
+    "ingress_logits": false
+  },
+  "benchmark": {
+    "args": [
+      "--early-range-acquire",
+      "--early-async-acquire",
+      "--early-prefix-compact",
+      "--early-first-logits-reuse",
+      "--early-kv-resident",
+      "--early-gpu-worker",
+      "--early-token-delivery",
+      "--early-defer-activation",
+      "--mistral3-reserve-fast",
+      "--gpu-timestamps",
+      "--inference-timestamps",
+      "--tokens",
+      "96"
+    ]
+  },
+  "resident": {
+    "note": "General HTTP mode intentionally disables request-specific early graphs and private token delivery. Keep actual model loaded until process exit. No promise of selective retained weight caching or identical startup latency."
+  }
+}

@@ -1,0 +1,27 @@
+# Four independent allocations, two submission scopes.
+alloc.segmented x 16 256
+alloc.segmented y 16 256
+alloc.segmented z 16 256
+alloc.segmented a 16 256
+batch.begin
+fill x 7
+fill y 7
+fill z 0
+fill a 4
+batch.submit
+batch.begin
+exec x add:5
+exec y mul:3
+fill z 11
+sum a 16777216
+check a 4
+# These reads depend on preceding writes. Compiler creates a new dispatch.
+sum x 50331648
+sum y 88080384
+check z 11
+check x 12
+batch.submit
+free x
+free y
+free z
+free a

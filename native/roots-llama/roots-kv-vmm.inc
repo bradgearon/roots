@@ -1,0 +1,185 @@
+// Included after the stock CUDA buffer interface and Roots weight VMM.
+// A logical GGML KV buffer has a stable virtual address. Only pages
+// covering admitted cache rows acquire physical VRAM. No tensor layout
+// changes, host staging or model-weight allocations use this owner.
+#include "roots-kv-vmm.h"
+#include <algorithm>
+#include <limits>
+#include <vector>
+
+struct roots_kv_vmm_buffer;
+struct roots_kv_vmm_owner {
+    std::vector<roots_kv_vmm_buffer*> buffers;
+    roots_kv_vmm_stats stats{};
+};
+struct roots_kv_vmm_buffer {
+    struct tensor_range {size_t offset,row,cells;};
+    struct mapping {size_t offset,bytes;};
+    roots_kv_vmm_owner* owner;
+    int device;
+    CUdeviceptr address;
+    size_t reserved,gran;
+    std::vector<unsigned char> mapped;
+    std::vector<tensor_range> tensors;
+    std::vector<mapping> mappings;
+    roots_kv_vmm_buffer(roots_kv_vmm_owner* o,int d,CUdeviceptr a,size_t n,size_t g):
+        owner(o),device(d),address(a),reserved(n),gran(g),mapped(n/g,0){}
+};
+static thread_local roots_kv_vmm_owner* roots_kv_current=nullptr;
+static thread_local bool roots_kv_allocating=false;
+
+extern "C" roots_kv_vmm_owner* roots_kv_vmm_create(){return new(std::nothrow) roots_kv_vmm_owner{};}
+extern "C" void roots_kv_vmm_destroy(roots_kv_vmm_owner* o){
+    if(!o)return;
+    if(!o->buffers.empty())std::abort(); // tensors must retire first
+    delete o;
+}
+extern "C" roots_kv_vmm_owner* roots_kv_vmm_set_owner(roots_kv_vmm_owner* o){
+    auto* old=roots_kv_current;roots_kv_current=o;return old;
+}
+extern "C" bool roots_kv_vmm_set_allocating(bool enabled){
+    const bool old=roots_kv_allocating;roots_kv_allocating=enabled;return old;
+}
+extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
+    return o?o->stats:roots_kv_vmm_stats{};
+}
+static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
+    if(!b)return;
+    ggml_cuda_set_device(b->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for(const auto& m:b->mappings){
+        CU_CHECK(cuMemUnmap(b->address+m.offset,m.bytes));
+        b->owner->stats.committed_bytes-=m.bytes;
+    }
+    CU_CHECK(cuMemAddressFree(b->address,b->reserved));
+    auto& list=b->owner->buffers;
+    list.erase(std::remove(list.begin(),list.end(),b),list.end());
+    b->owner->stats.reserved_bytes-=b->reserved;
+    --b->owner->stats.buffers;
+    delete b;
+}
+static bool roots_kv_vmm_register(roots_kv_vmm_buffer* b,const ggml_tensor* t){
+    if(!b||t->view_src)return true;
+    // Only contiguous non-transposed K/V with one stream are opted in.
+    const auto ptr=reinterpret_cast<CUdeviceptr>(t->data);
+    if(t->ne[1]<=0||t->ne[2]!=1||t->ne[3]!=1||ggml_is_quantized(t->type)||
+        ptr<b->address||ptr-b->address>b->reserved||!t->nb[1]||
+        size_t(t->ne[1])>(b->reserved-size_t(ptr-b->address))/t->nb[1]||
+        !ggml_is_contiguous(t))return false;
+    try{
+        b->tensors.push_back({size_t(ptr-b->address),t->nb[1],size_t(t->ne[1])});
+    }catch(...){return false;}
+    return true;
+}
+static std::vector<unsigned char> roots_kv_wanted(const roots_kv_vmm_buffer& b,unsigned cells){
+    auto wanted=b.mapped;
+    for(const auto& t:b.tensors){
+        const size_t count=std::min<size_t>(cells,t.cells);
+        if(!count)continue;
+        const size_t first=t.offset/b.gran;
+        const size_t last=(t.offset+t.row*count-1)/b.gran;
+        std::fill(wanted.begin()+first,wanted.begin()+last+1,1);
+    }
+    return wanted;
+}
+static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>& wanted){
+    ggml_cuda_set_device(b.device);
+    auto prop=roots_weight_prop(b.device);
+    CUmemAccessDesc access{};access.location=prop.location;access.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    for(size_t i=0;i<wanted.size();){
+        if(!wanted[i]||b.mapped[i]){++i;continue;}
+        const size_t first=i;
+        while(i<wanted.size()&&wanted[i]&&!b.mapped[i])++i;
+        const size_t offset=first*b.gran,bytes=(i-first)*b.gran;
+        // Allocate bookkeeping first; a failure cannot orphan a mapping.
+        try{b.mappings.reserve(b.mappings.size()+1);}catch(...){return false;}
+        CUmemGenericAllocationHandle handle{};
+        if(cuMemCreate(&handle,bytes,&prop,0)!=CUDA_SUCCESS)return false;
+        const auto status=cuMemMap(b.address+offset,bytes,0,handle,0);
+        CU_CHECK(cuMemRelease(handle));
+        if(status!=CUDA_SUCCESS)return false;
+        if(cuMemSetAccess(b.address+offset,bytes,&access,1)!=CUDA_SUCCESS){
+            CU_CHECK(cuMemUnmap(b.address+offset,bytes));return false;
+        }
+        // Masked padding must be zero, including newly committed pages.
+        if(cuMemsetD8(b.address+offset,0,bytes)!=CUDA_SUCCESS||
+            cuStreamSynchronize(nullptr)!=CUDA_SUCCESS){
+            std::abort(); // do not release memory while work is unretired
+        }
+        b.mappings.push_back({offset,bytes});
+        std::fill(b.mapped.begin()+first,b.mapped.begin()+i,1);
+        b.owner->stats.committed_bytes+=bytes;
+    }
+    return true;
+}
+extern "C" size_t roots_kv_vmm_required(roots_kv_vmm_owner* o,unsigned cells){
+    if(!o||cells<=o->stats.prepared_cells)return 0;
+    size_t required=0;
+    try{
+        for(const auto* b:o->buffers){
+            const auto wanted=roots_kv_wanted(*b,cells);
+            for(size_t i=0;i<wanted.size();++i)
+                if(wanted[i]&&!b->mapped[i]){
+                    if(required>SIZE_MAX-b->gran)return SIZE_MAX;
+                    required+=b->gran;
+                }
+        }
+    }catch(...){return SIZE_MAX;}
+    return required;
+}
+extern "C" bool roots_kv_vmm_commit(roots_kv_vmm_owner* o,unsigned cells){
+    if(!o||cells<=o->stats.prepared_cells)return true;
+    const auto before=o->stats.committed_bytes;
+    try{
+        for(auto* b:o->buffers)if(!roots_kv_map(*b,roots_kv_wanted(*b,cells)))return false;
+    }catch(...){return false;}
+    o->stats.prepared_cells=cells;
+    if(o->stats.committed_bytes!=before)++o->stats.growth_events;
+    return true;
+}
+extern "C" bool roots_kv_vmm_prepare_tensor(const ggml_tensor* t,unsigned cells){
+    if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return true;
+    auto* c=static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context);
+    return !c->roots_kv||roots_kv_vmm_commit(c->roots_kv->owner,cells);
+}
+static bool roots_kv_vmm_clear(roots_kv_vmm_buffer* b,uint8_t value){
+    if(!b)return false;
+    // A nonzero full-buffer clear requires all physical pages. The KV
+    // constructor and reset only use zero; uncommitted pages are zero-on-map.
+    if(value){
+        std::vector<unsigned char> all(b->mapped.size(),1);
+        if(!roots_kv_map(*b,all))std::abort();
+    }
+    ggml_cuda_set_device(b->device);
+    for(const auto& m:b->mappings)CU_CHECK(cuMemsetD8(b->address+m.offset,value,m.bytes));
+    if(!b->mappings.empty())CU_CHECK(cuStreamSynchronize(nullptr));
+    return true;
+}
+static ggml_backend_buffer_t roots_kv_vmm_try_alloc(ggml_backend_buffer_type_t buft,size_t bytes){
+    if(!roots_kv_current||!roots_kv_allocating)return nullptr;
+    auto* o=roots_kv_current;
+    auto* b=static_cast<ggml_backend_cuda_buffer_type_context*>(buft->context);
+    ggml_cuda_set_device(b->device);
+    const auto reserved=roots_cuda_weight_vmm_size(buft,bytes);
+    size_t gran=0;auto prop=roots_weight_prop(b->device);
+    CUdeviceptr addr=0;
+    if(!reserved||cuMemGetAllocationGranularity(&gran,&prop,CU_MEM_ALLOC_GRANULARITY_MINIMUM)!=CUDA_SUCCESS||
+        !gran||cuMemAddressReserve(&addr,reserved,0,0,0)!=CUDA_SUCCESS){
+        ++o->stats.fallback_buffers;return nullptr;
+    }
+    roots_kv_vmm_buffer* backing=nullptr;
+    ggml_backend_cuda_buffer_context* c=nullptr;
+    try{
+        backing=new roots_kv_vmm_buffer(o,b->device,addr,reserved,gran);
+        c=new ggml_backend_cuda_buffer_context(b->device,reinterpret_cast<void*>(addr));
+        o->buffers.push_back(backing);
+    }catch(...){
+        // c has not acquired the reservation; do not call cudaFree on it.
+        if(c){c->dev_ptr=nullptr;delete c;}
+        delete backing;CU_CHECK(cuMemAddressFree(addr,reserved));
+        ++o->stats.fallback_buffers;return nullptr;
+    }
+    c->roots_kv=backing;
+    o->stats.reserved_bytes+=reserved;++o->stats.buffers;
+    return ggml_backend_buffer_init(buft,ggml_backend_cuda_buffer_interface,c,bytes);
+}

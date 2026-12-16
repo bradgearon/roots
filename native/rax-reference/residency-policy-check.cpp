@@ -1,0 +1,83 @@
+#include "residency-policy.h"
+#include <iostream>
+using namespace roots::rax2::policy;
+static void need(bool ok){if(!ok)throw std::runtime_error("policy regression");}
+int main()try{
+    constexpr std::uint64_t one=2230272,total=30ull*128*one;
+    auto p=plan(10ull*1024*mib,total,one,unlimited,{unlimited,1500*mib});
+    need(p.pool==std::min<std::uint64_t>(total,(10ull*1024-1500)*mib)/one*one);
+    auto capped=plan(10ull*1024*mib,total,one,8192*mib,{4096*mib,1500*mib});
+    need(capped.pool==4096*mib/one*one);
+    need(plan(100*mib,total,one,unlimited,{unlimited,1500*mib}).pool==0);
+    need(plan(UINT64_MAX,total,one,unlimited,{0,0}).pool==0);
+    need(plan(UINT64_MAX,total,one,unlimited,{unlimited,0}).pool==total);
+    need(restrict({4096*mib,1500*mib},{8192*mib,2048*mib}).cap==4096*mib);
+    need(restrict({4096*mib,1500*mib},{8192*mib,2048*mib}).floor==2048*mib);
+    need(parse_mib("auto",true)==unlimited&&parse_mib("0",false)==0);
+    need(parse_memo_mib("4096")==4096*mib&&parse_memo_mib("131072")==131072*mib);
+    need(parse_memo_mib("0")==0);
+    for(const auto* bad:{"-1","auto","18446744073709551615",""}){
+        bool rejected=false;try{(void)parse_memo_mib(bad);}catch(const std::invalid_argument&){rejected=true;}need(rejected);
+    }
+    bool invalid=false;try{(void)parse_mib("-1",false);}catch(const std::invalid_argument&){invalid=true;}need(invalid);
+    std::uint64_t cases=0;
+    for(std::uint64_t free=0;free<16384;free+=73)
+        for(std::uint64_t cap=0;cap<8192;cap+=113)
+            for(std::uint64_t floor:{0ull,256ull,1500ull,4096ull}){
+                const auto r=plan(free*mib,total,one,cap*mib,{unlimited,floor*mib},64*mib);
+                need(r.pool%one==0&&r.pool<=total&&r.pool<=cap*mib&&r.pool<=r.available);
+                const auto bound=std::min(r.cap,r.available);
+                need(bound-r.pool<one);
+                ++cases;
+            }
+    // Replay the observed 4 GB -> smaller -> 4 GB feedback loop.
+    // A larger post-release sample cannot override the smaller target.
+    constexpr std::uint64_t catalog=14ull*128*one;
+    auto round=[&](std::uint64_t n){return n/one*one;};
+    Plan fresh{catalog,catalog,catalog,1500*mib};
+    PoolResize resize;
+    auto low=round(2422075392ull);
+    Plan pressure{low,low,catalog,1500*mib};
+    auto target=resize.decide(catalog,pressure,one,1000,true);
+    need(target&&*target<catalog&&*target<=low);
+    auto allocated=epoch_pool(fresh,*target,one);
+    need(allocated==*target);
+    need(!resize.decide(allocated,fresh,one,1001,true));
+    resize.settled();
+    // A transient zero after release remains zero until the growth
+    // cooldown and stable observation interval have both elapsed.
+    Plan empty{0,0,catalog,1500*mib};
+    need(epoch_pool(empty,*target,one)==0);
+    need(!resize.decide(0,fresh,one,2000,false));
+    need(!resize.decide(0,fresh,one,61000,false));
+    need(!resize.decide(0,fresh,one,65999,false));
+    auto grow=resize.decide(0,fresh,one,66000,false);
+    need(grow&&*grow==catalog);
+    // Persistent pressure within one pending request settles at zero.
+    PoolResize retries;
+    auto current=catalog;
+    for(unsigned i=0;i<3;++i){
+        Plan smaller{current-one,current-one,current-one,1500*mib};
+        auto shrink=retries.decide(current,smaller,one,1000+i,true);
+        need(shrink&&*shrink<current);
+        current=epoch_pool(fresh,*shrink,one);
+    }
+    need(current==0&&!retries.decide(current,empty,one,1004,true));
+    // Explicit cap reduction is honored without margin or cooldown.
+    PoolResize cap_change;
+    Plan capped_live{round(512*mib),catalog,512*mib,1500*mib};
+    auto limit=cap_change.decide(catalog,capped_live,one,1000,false);
+    need(limit&&*limit==capped_live.pool);
+    std::uint64_t epoch_cases=0;
+    for(std::uint64_t old=0;old<=catalog;old+=one*17)
+        for(std::uint64_t sample=0;sample<=catalog;sample+=one*29){
+            Plan observed{sample,sample,catalog,1500*mib};
+            auto admitted=epoch_pool(observed,old,one);
+            need(admitted<=old&&admitted<=sample&&admitted%one==0);
+            ++epoch_cases;
+        }
+    std::cout<<"rax_pool_resize_validated=yes epoch_bound_cases="<<epoch_cases
+        <<" monotone_shrink=yes mapped_only_fallback=yes growth_cooldown=yes\n";
+    std::cout<<"rax_residency_policy_validated=yes cases="<<cases<<" full_and_zero_pool=yes owner_limits=yes\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
