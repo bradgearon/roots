@@ -33,6 +33,7 @@ audio_identity=importlib.util.module_from_spec(spec);spec.loader.exec_module(aud
 class Model:
     def __init__(self,path,fingerprints=None,cache=None):
         self.path=pathlib.Path(path)
+        self.fingerprints=fingerprints
         self.gg=None;self.metadata=None
         self.index={}
         target=None
@@ -178,6 +179,10 @@ class Recurrent:
         self.log=(work/(stack+".log")).open("wb")
         self.magic=b"RQT1";self.deferred=defer;self.name=stack;self.started=time.perf_counter()
         env=child_env(defer,storage_workers)
+        # The same content identity policy as the existing audio plan cache.
+        digest=model.fingerprints.digest if model.fingerprints is not None else file_digest
+        env["ROOTS_RAX_AUDIO_IDENTITY"]=hashlib.sha256(("RAX_AUDIO_PROJECTION_V2|"+digest(model.path)+"|"+
+            digest(plan)+"|"+digest(exe)).encode("ascii")).hexdigest()
         try:
             self.proc=subprocess.Popen([str(exe),str(model.path),str(plan)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env=env)
         except BaseException:
@@ -222,11 +227,13 @@ class Recurrent:
         # Capability marker keeps existing worker binaries usable with this
         # controller. stdout is a private binary channel, not a log stream.
         if not hasattr(self,"operation_telemetry"):
-            self.operation_telemetry=b"qwen_operation_telemetry=v1" in pathlib.Path(self.log.name).read_bytes()
+            log=pathlib.Path(self.log.name).read_bytes()
+            self.operation_telemetry=2 if b"qwen_operation_telemetry=v2" in log else 1 if b"qwen_operation_telemetry=v1" in log else 0
         if not self.operation_telemetry: return None
         self.command(b"I")
         keys=("compiled","budget","bytes","tensors","lookups","hits","projections","memo_projections","fallbacks")
-        return dict(zip(keys,struct.unpack("<9Q",read_exact(self.proc.stdout,72))))
+        if self.operation_telemetry==2: keys+=("slots","restored","saved")
+        return dict(zip(keys,struct.unpack("<"+str(len(keys))+"Q",read_exact(self.proc.stdout,len(keys)*8))))
     def reset(self): self.command(b"R")
     def mark_prefix(self): self.command(b"M")
     def restore_prefix(self): self.command(b"B")
@@ -758,7 +765,8 @@ def operation_report(engine,previous=None):
               f"budget_bytes={stats['budget']} bytes={stats['bytes']} tensors={stats['tensors']} "
               f"rax_projections={delta['projections']} memo_projections={delta['memo_projections']} "
               f"fallbacks={delta['fallbacks']} lookups={delta['lookups']} hits={delta['hits']} "
-              f"misses={misses} hit_pct={rate:.2f} total_lookups={stats['lookups']} total_hits={stats['hits']}",flush=True)
+              f"misses={misses} hit_pct={rate:.2f} total_lookups={stats['lookups']} total_hits={stats['hits']} "
+              f"slots={stats.get('slots',0)} restored_records={stats.get('restored',0)} saved_records={stats.get('saved',0)}",flush=True)
     if previous is None:
         for name in ("text_encoder","codec","dac"):
             print(f"roots_audio_rax_cache stage={name} status=not_integrated",flush=True)
