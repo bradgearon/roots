@@ -51,6 +51,7 @@ void reply(const Completion& c){
         <<" rcp_materialized_slots="<<c.rcp_materialized_slots;
     std::cout<<" prefill_tokens_reused="<<c.prefill_tokens_reused
         <<" prefill_tokens_executed="<<c.prompt_tokens-c.prefill_tokens_reused
+        <<" live_chat_reused="<<c.live_chat_reused
         <<" prompt_memo_enabled="<<(c.prompt_memo_enabled?"yes":"no")
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
@@ -236,7 +237,7 @@ int main(int argc,char** argv)try{
                         if(!in.eof())throw RequestError("invalid token");
                     }
                     n=prediction_budget(n,tokens.size(),model.context_capacity());
-                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{}));
+                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history"));
                 }catch(const ChatTemplateError&){error("chat_template_unsupported");}
                 catch(const RequestError&){error("invalid_request");}
                 // Device/graph/ownership errors terminate the child. No
