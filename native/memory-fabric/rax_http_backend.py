@@ -4,6 +4,7 @@ The native process alone owns model allocation, qualification, packed
 RAM, routing and policy. HTTP never accepts paths or memory addresses.
 """
 import codecs
+import json
 import math
 import os
 import queue
@@ -303,7 +304,18 @@ class RaxDecoder:
         mode = body.get("prompt_mode", "raw")
         if mode not in ("raw", "chat", "formatted"):
             raise ValueError("prompt_mode must be raw, chat or formatted")
-        if isinstance(prompt, str):
+        if body.get("messages") is not None:
+            if prompt is not None or mode != "chat":raise ValueError("messages require chat mode and no prompt")
+            if self.status_data.get("chat_history") != "yes":raise ValueError("native host does not support chat history; rebuild it")
+            messages=body["messages"]
+            if not isinstance(messages,list) or not messages or len(messages)%2!=1 or any(
+                not isinstance(m,dict) or m.get("role")!=("assistant" if i%2 else "user") or
+                not isinstance(m.get("content"),str) for i,m in enumerate(messages)):
+                raise ValueError("messages must alternate user and assistant and end with user")
+            raw=json.dumps(messages,ensure_ascii=False,separators=(",",":")).encode("utf-8")
+            if len(raw)>65536:raise ValueError("chat history extent")
+            command=f"history {count} "+raw.hex()
+        elif isinstance(prompt, str):
             raw = prompt.encode("utf-8")
             if not raw or len(raw) > 65536 or b"\0" in raw:
                 raise ValueError("prompt extent")
@@ -417,7 +429,7 @@ class RaxDecoder:
         return {"content": content, "tokens": tokens, "tokens_predicted": generated,
                 "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
                 "telemetry": dict(metrics, **cache, decoded_tokens=decoded, backend="rax",
-                                  prompt_mode=mode if isinstance(prompt, str) else "token_ids")}
+                                  prompt_mode=mode if isinstance(prompt, str) or body.get("messages") is not None else "token_ids")}
 
     def close(self):
         if self.proc.poll() is None:

@@ -304,7 +304,17 @@ public:
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
         cognition_model_=std::filesystem::u8path(path).filename().string();
-        if(catalog_.fixed_resident()){initialize_dense(path,mp,capacity);return;}
+        if(catalog_.fixed_resident()){
+            try{initialize_dense(path,mp,capacity);}
+            catch(const std::exception& e){
+                if(!dense_pager_)throw;
+                std::cerr<<"rax_dense_worker_fallback=yes phase=qualification reason="<<e.what()<<std::endl;
+                retire_dense_model();vocab_=nullptr;nv_=0;qualification_values_=0;
+                qualified_=false;dense_profile_="stock";dense_admission_reason_="not_evaluated";
+                initialize_dense(path,mp,capacity,std::numeric_limits<unsigned>::max(),false);
+            }
+            return;
+        }
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -427,6 +437,34 @@ public:
         }
         return tokenize_formatted(rendered);
     }
+    std::vector<Token> tokenize_history(std::string_view json,unsigned requested)const{
+        if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
+            throw RequestError("chat history extent");
+        // Keep complete recent turns and reserve room for the next answer.
+        // This is a minimum available budget, not a generation ceiling.
+        const unsigned reserve=requested?requested:std::min(512u,capacity_/4);
+        for(unsigned dropped=0;;++dropped){
+            std::string rendered;
+            try{rendered=roots::rax2::chat::render_history(loaded_.model.get(),std::string(json),dropped);}
+            catch(const std::exception&){throw ChatTemplateError("embedded history render failed");}
+            if(rendered.empty())break;
+            try{
+                auto ids=tokenize_formatted(rendered);
+                if(ids.size()<capacity_&&reserve<=capacity_-ids.size())return ids;
+            }catch(const RequestError&){}
+        }
+        // If the latest prompt itself is large, do not impose the preferred
+        // answer reserve; use whatever context remains in automatic mode.
+        if(!requested){
+            for(unsigned dropped=0;;++dropped){
+                auto rendered=roots::rax2::chat::render_history(loaded_.model.get(),std::string(json),dropped);
+                if(rendered.empty())break;
+                try{auto ids=tokenize_formatted(rendered);if(ids.size()<capacity_)return ids;}
+                catch(const RequestError&){}
+            }
+        }
+        throw RequestError("chat history and prediction budget exceed context");
+    }
     std::vector<Token> tokenize_mode(std::string_view prompt,std::string_view mode)const{
         if(mode=="raw")return tokenize(prompt);
         if(mode=="chat")return tokenize_chat(prompt);
@@ -521,10 +559,8 @@ private:
     std::uint64_t dense_worker_budget(std::uint64_t free,std::uint64_t resident)const{
         const auto limits=policy::runtime_limits(limits_,rule_);
         const auto cap=std::min(limits.cap,requested_);
-        const auto total=policy::add_saturated(free,resident);
-        const auto reserve=policy::add_saturated(limits.floor,dense_workspace_);
-        const auto pages=total>reserve?total-reserve:0;
-        return std::min(pages,cap>dense_worker_core_charge_?cap-dense_worker_core_charge_:0);
+        return roots::rax2::dense_placement::worker_pool_budget(free,resident,dense_worker_core_charge_,
+            cap,limits.floor,dense_workspace_);
     }
     void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
         // Dense weights are used every token: fit a fixed CUDA suffix
@@ -822,10 +858,13 @@ private:
                 dense_rax_->reset_backend_coverage();
                 dense_rax_->set_admission_profile(profile);
                 auto retry_without_glu=[&](){
-                    if(!dense_rax_->backend_glu_enabled())return;
-                    fresh_context();dense_rax_->disable_backend_glu();--trial;
+                    if(!dense_rax_->backend_pairs_enabled())return;
+                    const bool had_glu=dense_rax_->backend_glu_enabled();
+                    fresh_context();
+                    if(had_glu)dense_rax_->disable_backend_glu();else dense_rax_->disable_backend_pairs();
+                    --trial;
                     std::cout<<"rax_dense_group_fallback=yes profile="<<admission::name(profile)
-                        <<" route=native_pairs reason=group_token_parity"<<std::endl;
+                        <<" route="<<(had_glu?"native_pairs":"individual_reuse")<<std::endl;
                 };
                 const auto eligible=dense_rax_->admission_count();
                 if(!eligible)continue;
@@ -865,7 +904,7 @@ private:
                     saw_slow_profile=true;
                     std::cout<<"rax_dense_profile_rejected=yes profile="<<admission::name(profile)
                         <<" reason=minimum_throughput"<<std::endl;
-                    continue;
+                    retry_without_glu();continue;
                 }
                 dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
@@ -1024,7 +1063,7 @@ public:
             <<" gpu_weight_charge_bytes="<<dense_charge()<<" gpu_free_bytes="<<free
             <<" gpu_free_before_bytes="<<dense_gpu_free_before_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
             <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
-            <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_gpu_layers_?dense_gpu_layers_+1:0)
+            <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_pager_?256:dense_gpu_layers_?dense_gpu_layers_+1:0)
             <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_
             <<" dense_runtime_reserve_bytes="<<dense_workspace_
@@ -1048,7 +1087,7 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes"<<std::endl;
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         auto out=[&]{
@@ -1256,7 +1295,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes"
             <<" production_enabled=no"<<std::endl;
     }
 };

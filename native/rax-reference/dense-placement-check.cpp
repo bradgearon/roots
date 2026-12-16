@@ -37,6 +37,14 @@ int main(){
     using roots::rax2::dense_placement::effective_free;
     using roots::rax2::dense_placement::runtime_fits;
     constexpr std::uint64_t mib=1ull<<20;
+    using roots::rax2::dense_placement::worker_pool_budget;
+    static_assert(worker_pool_budget(2000,6000,2000,UINT64_MAX,1500,256)==6244);
+    static_assert(worker_pool_budget(2000,6000,2000,5000,1500,256)==3000);
+    static_assert(worker_pool_budget(500,0,2000,5000,1500,256)==0);
+    static_assert(worker_pool_budget(8000,0,6000,5000,1500,256)==0);
+    static_assert(worker_pool_budget(UINT64_MAX,1,0,UINT64_MAX,0,0)==UINT64_MAX);
+    static_assert(std::string_view(roots::rax2::model_adapter::connector_name(Route::fixed_dense))=="dense_weight_connector");
+    static_assert(std::string_view(roots::rax2::model_adapter::connector_name(Route::paged_routed))=="routed_expert_connector");
     static_assert(effective_free(2000,true,3000,2000)==1000);
     static_assert(effective_free(2000,true,1000,2000)==0);
     static_assert(effective_free(2000,false,0,0)==2000);

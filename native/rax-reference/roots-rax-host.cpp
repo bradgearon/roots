@@ -25,7 +25,7 @@ std::string unhex(std::string_view h){
 }
 void error(const char* code){std::cout<<"rax_api_error code="<<code<<std::endl;}
 void delta(std::string_view text){std::cout<<"rax_api_delta content_hex="<<hex(text)<<std::endl;}
-bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ");}
+bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ")||line.starts_with("stream_history ");}
 unsigned prediction_budget(unsigned requested,std::size_t prompt,unsigned capacity){
     if(prompt>=capacity)throw RequestError("prompt fills context");
     if(requested>capacity-prompt)throw RequestError("prediction count exceeds available context");
@@ -95,7 +95,7 @@ int main(int argc,char** argv)try{
             if(line.size()>512*1024){error("request_extent");continue;}
             if(line=="status"){model.dense_reconcile(argv[1],mp);model.dense_status("rax_api_status");continue;}
             if(!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
-               !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!streaming_command(line)){error("unknown_command");continue;}
+               !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!line.starts_with("history ")&&!streaming_command(line)){error("unknown_command");continue;}
             if(model.dense_reconcile(argv[1],mp))model.dense_status("rax_api_replanned");
             if(model.dense_pressure()){error("vram_pressure");continue;}
             try{
@@ -114,7 +114,7 @@ int main(int argc,char** argv)try{
                 }else{
                     std::string h,extra;
                     if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
-                    tokens=model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
+                    tokens=op=="history"?model.tokenize_history(unhex(h),n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                 }
                 n=prediction_budget(n,tokens.size(),model.context_capacity());
                 reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{}));
@@ -195,7 +195,7 @@ int main(int argc,char** argv)try{
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
                 if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
-                    !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!streaming_command(line)){
+                    !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!line.starts_with("history ")&&!streaming_command(line)){
                     error("unknown_command");continue;
                 }
                 if(!reconcile(resumed)){
@@ -213,10 +213,10 @@ int main(int argc,char** argv)try{
                 const bool streaming=op.starts_with("stream_");
                 if(streaming)op.erase(0,7);
                     std::vector<Token> tokens;
-                    if(op=="complete"||op=="chat"||op=="formatted"){
+                    if(op=="complete"||op=="chat"||op=="formatted"||op=="history"){
                         std::string h,extra;
                         if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
-                        tokens=model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
+                        tokens=op=="history"?model.tokenize_history(unhex(h),n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                     }else{
                         long long t=0;
                         while(in>>t){
