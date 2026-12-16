@@ -118,10 +118,10 @@ public:
     uint64_t bytes=0;
     Buffers(mem::fabric& f,std::string ep):f_(f),endpoint_(std::move(ep)){}
     ~Buffers(){for(auto a:owned_)try{f_.release(a);}catch(...){}}
-    Ref make(isa::dtype type,uint64_t rows,uint64_t cols,bool writable=true,bool vector=false){
+    Ref make(isa::dtype type,uint64_t rows,uint64_t cols,bool writable=true,bool vector=false,const std::string& endpoint={}){
         need(rows&&cols&&rows<=isa::max_work/cols,"PLaMo buffer geometry");
         auto n=isa::storage_bytes(type,rows*cols),aligned=(n+3)/4*4;
-        auto a=f_.allocate(endpoint_,aligned);
+        auto a=f_.allocate(endpoint.empty()?endpoint_:endpoint,aligned);
         try{owned_.push_back(a);}catch(...){f_.release(a);throw;}
         bytes+=aligned;
         mixed::Binding b{a.registration_id,a,n,writable};
@@ -129,23 +129,31 @@ public:
     }
 };
 class Stage{
-    mixed::Program p_;std::vector<mixed::Binding> b_;
+    mixed::Program p_;std::vector<mixed::Binding> b_;isa::program pending_;
     uint16_t bind(isa::program& p,const Ref& r){
         if(std::none_of(b_.begin(),b_.end(),[&](auto& x){return x.object==r.b.object;}))b_.push_back(r.b);
+        for(size_t j=0;j<p.registers.size();++j)if(isa::same_view(p.registers[j],r.v))return uint16_t(j);
         p.registers.push_back(r.v);return uint16_t(p.registers.size()-1);
+    }
+    void flush(){
+        if(pending_.code.empty())return;
+        p_.push_back(mixed::Tensor{std::move(pending_),true});pending_=isa::program{};
     }
 public:
     void emit(isa::op op,const Ref& dst,const Ref& src,std::optional<Ref> weight={},float imm=0){
-        isa::program p;p.work_budget=isa::max_program_work;
+        // Keep small nonprojection operators in one native program rather
+        // than a separate mixed dependency graph and fabric lease each.
+        if(pending_.registers.size()+3>isa::max_registers||pending_.code.size()>=64)flush();
+        auto& p=pending_;p.work_budget=isa::max_program_work;
         auto d=bind(p,dst),a=bind(p,src),b=weight?bind(p,*weight):isa::none;
-        p.code.push_back({op,d,a,b,imm});p_.push_back(mixed::Tensor{std::move(p),true});
+        p.code.push_back({op,d,a,b,imm});
     }
     void project(const Ref& dst,const Ref& input,const Ref& weight){
-        auto t=weight.v.type;
-        emit(isa::is_quantized(t)?isa::op::matmul_quantized:t==isa::dtype::f16?isa::op::matmul_f16_weight:isa::op::matmul_f32_t,dst,input,weight);
+        flush();auto t=weight.v.type;
+        emit(isa::is_quantized(t)?isa::op::matmul_quantized:t==isa::dtype::f16?isa::op::matmul_f16_weight:isa::op::matmul_f32_t,dst,input,weight);flush();
     }
     void run(Runtime& rt,mem::fabric& f,mixed::TensorProvider& provider){
-        rt.execute_mixed(f,p_,b_,{},&provider);
+        flush();rt.execute_mixed(f,p_,b_,{},&provider);
     }
 };
 class Model {
@@ -153,6 +161,7 @@ class Model {
     Config c_;
     mem::fabric& owner_;mixed::TensorProvider& provider_;
     Runtime runtime_;Buffers buffers_;
+    std::function<std::string(isa::dtype,uint64_t)> weight_endpoint_;
     GgufDirectory::Tensor embedding_;
     std::optional<Ref> embedding_resident_;
     Ref output_,final_norm_;
@@ -168,7 +177,8 @@ class Model {
     }
     Ref weight(const std::string& name,uint64_t rows,uint64_t cols){
         auto t=dir_.matrix(name);need(t.rows==rows&&t.cols==cols,"weight geometry "+name);
-        auto r=buffers_.make(t.type,rows,cols,false);dir_.load(owner_,r.b.base,name);return r;
+        auto endpoint=weight_endpoint_?weight_endpoint_(t.type,cols):std::string{};
+        auto r=buffers_.make(t.type,rows,cols,false,false,endpoint);dir_.load(owner_,r.b.base,name);return r;
     }
     Ref norm_weight(const std::string& name,uint32_t dim){
         auto t=dir_.matrix(name);
@@ -249,8 +259,9 @@ class Model {
         after.run(runtime_,owner_,provider_);
     }
 public:
-    Model(const GgufDirectory& dir,mem::fabric& owner,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,size_t vocab):
-        dir_(dir),c_(dir,context),owner_(owner),provider_(provider),buffers_(owner,endpoint),embedding_(dir.matrix("token_embd.weight")){
+    Model(const GgufDirectory& dir,mem::fabric& owner,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,size_t vocab,
+          unsigned batch_limit=32,std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={}):
+        dir_(dir),c_(dir,context),owner_(owner),provider_(provider),buffers_(owner,endpoint),weight_endpoint_(std::move(weight_endpoint)),embedding_(dir.matrix("token_embd.weight")){
         const auto d=c_.dim,h=c_.head;
         need(embedding_.cols==d&&embedding_.rows==vocab&&vocab<=262144,"PLaMo vocabulary/embedding geometry");
         if(dir_.contains("output.weight"))output_=weight("output.weight",vocab,d);
@@ -276,7 +287,7 @@ public:
             l.values=buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h);
             kv_bytes_+=l.keys.b.extent+l.values.b.extent;layer_.push_back(std::move(l));
         }
-        batch_=std::min(32u,c_.context);
+        batch_=std::min(batch_limit,c_.context);need(batch_&&batch_<=2048,"PLaMo microbatch limit");
         auto alloc=[&](uint64_t n){return buffers_.make(isa::dtype::f32,1,n);};
         auto batched=[&](uint64_t n){return alloc(uint64_t(batch_)*n);};
         hidden_=batched(d);norm_=batched(d);projected_=batched(d);qkv_=batched(maxqkv_);attn_=batched(maxheads_*h);
@@ -312,10 +323,11 @@ public:
         Stage s;s.emit(isa::op::rmsnorm,norm,last,final_norm_,c_.eps);
         const uint64_t rows=embedding_.rows,cols=c_.dim;auto type=output_.v.type;
         auto row_bytes=isa::storage_bytes(type,cols);
-        // Bounded output projection chunks keep the current RAX geometry
-        // and Vulkan descriptor range valid even with a >64k vocabulary.
-        for(uint64_t first=0;first<rows;first+=16384){
-            auto n=std::min<uint64_t>(16384,rows-first);
+        // Elastic providers choose row chunks from real endpoint budgets.
+        // Legacy direct Vulkan uses bounded descriptors as before.
+        const uint64_t chunk=weight_endpoint_?rows:16384;
+        for(uint64_t first=0;first<rows;first+=chunk){
+            auto n=std::min<uint64_t>(chunk,rows-first);
             s.project(f(logits_,1,n,first),norm,slice(output_,first*row_bytes,type,n,cols));
         }
         s.run(runtime_,owner_,provider_);
@@ -334,8 +346,9 @@ using ProgressCallback=std::function<void(const CompletionProgress&)>;
 class Session {
     GgufDirectory dir_;PlamoTokenizer tokenizer_;Model model_;
 public:
-    Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context):
-        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size()){}
+    Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,unsigned batch_limit=32,
+            std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={}):
+        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint)){}
     Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
     Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={}){
         auto notify=[&](const char* phase,size_t done,size_t total,unsigned layer=0,unsigned layers=0){
