@@ -237,7 +237,10 @@ class RaxDecoder:
                       "dense_prepared_reuses", "dense_pair_claims", "dense_glu_groups", "dense_glu_stock_qualified", "dense_glu_stock_rejected", "dense_used_matrices", "routed_host_submissions",
                       "placement_epoch", "gpu_effective_free_bytes", "dense_runtime_reserve_bytes",
                       "dense_decode_threads", "dense_requested_threads", "worker_catalog_bytes", "worker_budget_bytes", "worker_resident_bytes",
-                      "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes"):
+                      "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes",
+                      "prompt_memo_cap_bytes", "prompt_memo_bytes", "prompt_memo_hits", "prompt_memo_reused_tokens",
+                      "dense_prefill_width", "dense_memo_bytes", "dense_memo_used_bytes", "dense_memo_records_per_tensor",
+                      "dense_sparse_matrices", "dense_sparse_cache_bytes", "dense_hybrid_percent"):
                 if k in record:
                     values[k] = int(record[k])
             gpu = values["gpu_layers"]
