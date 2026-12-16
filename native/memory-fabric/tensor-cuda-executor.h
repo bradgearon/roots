@@ -18,7 +18,8 @@
 #include <map>
 #include <tuple>
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
-#include "rax-runtime.h"
+#include "../rax-reference/cuda-projection-adapter.h"
+#include "../rax-reference/resident-projection-memo.h"
 #endif
 #include "../linux-fabric-pager/runtime-matrix-ptx.h"
 namespace roots::memory::compute::tensor {
@@ -36,7 +37,7 @@ struct cuda_stats {
     size_t tile4=0,tile8=0,tile16=0,fused_attention_heads=0,multi_attention_groups=0,fused_norm_residual=0,fused_norm_rope=0,fast_gemv_launches=0,vector_gemv_launches=0,multi_row_gemv_launches=0,dynamic_attention_heads=0,dynamic_attention_groups=0;
     size_t audio_f32_tile_launches=0;
     size_t rax_projections=0,rax_preparations=0,rax_prepared_reuses=0,rax_fallbacks=0;
-    size_t rax_groups=0,rax_max_group=0;
+    size_t rax_groups=0,rax_max_group=0,rax_memo_projections=0;
     size_t aot_loads=0,ptx_loads=0,aot_misses=0;
     uint64_t work=0,metadata_bytes=0,payload_h2d=0,payload_d2h=0,logical_bytes=0;
     double wall_ms=0,kernel_ms=0,jit_ms=0,timeline_start_ms=0,timeline_end_ms=0;
@@ -63,6 +64,7 @@ class cuda_executor {
     CUdeviceptr code_=0,scratch_=0;
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
     CUdeviceptr rax_scratch_=0;
+    std::unique_ptr<roots::rax2::projection::ResidentMemo> rax_memo_;
     static constexpr size_t rax_scratch_bytes_=256*1024;
 #endif
     std::map<std::string,kernel> cache_;
@@ -80,6 +82,7 @@ class cuda_executor {
         if(matrix_scalar_.module)(void)cuModuleUnload(matrix_scalar_.module);
         if(scratch_)(void)cuMemFree(scratch_);
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
+        rax_memo_.reset(); // graphs and stream retired above
         if(rax_scratch_)(void)cuMemFree(rax_scratch_);
 #endif
         for(auto& item:gelu_modules_)if(item.second.module)(void)cuModuleUnload(item.second.module);
@@ -392,6 +395,26 @@ public:
     }
     ~cuda_executor(){try{native_cuda_context::scope scope(*ctx_);cleanup();}catch(...){std::abort();}}
     module_load_policy module_policy()const noexcept{return module_loader_.policy();}
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+    // One immutable model per memo-enabled executor. Call before first graph;
+    // keep the same read-only weight bindings until executor retirement.
+    void configure_rax_operation_memo(std::size_t budget,unsigned slots=16){
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(rax_memo_||!graph_cache_.empty())throw std::logic_error("configure RAX memo before graph creation");
+        native_cuda_context::scope scope(*ctx_);
+        if(budget)rax_memo_=std::make_unique<roots::rax2::projection::ResidentMemo>(budget,slots);
+    }
+    void enable_rax_operation_memo(bool on){
+        std::lock_guard<std::mutex> lock(mutex_);
+        native_cuda_context::scope scope(*ctx_);
+        if(rax_memo_)rax_memo_->enable(on);
+    }
+    roots::rax2::projection::ResidentMemo::Stats rax_operation_memo_stats(){
+        std::lock_guard<std::mutex> lock(mutex_);
+        native_cuda_context::scope scope(*ctx_);
+        return rax_memo_?rax_memo_->stats():roots::rax2::projection::ResidentMemo::Stats{};
+    }
+#endif
     cuda_executor(const cuda_executor&)=delete;cuda_executor& operator=(const cuda_executor&)=delete;
     // Retain compiled modules and executor scratch, but retire graph
     // instances before their external bound allocations are released.
@@ -480,7 +503,9 @@ public:
             bool need_metadata=false;
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
             namespace rt=roots::rax2::runtime;
+            namespace pa=roots::rax2::projection;
             std::vector<rt::Plan> rax_plans(plan.passes.size());
+            std::vector<pa::ResidentMemo::Bound> rax_memos(plan.passes.size());
             std::vector<unsigned char> rax_members(plan.passes.size(),0);
             const bool use_rax=options.rax_projection!=rax_projection_policy::off||!options.rax_shape_rules.empty();
             auto rax_plan=[&](size_t index,rt::Plan& result){
@@ -505,6 +530,15 @@ public:
                        y.address.bytes==size_t(shape.n)*4&&result.workspace_bytes<=rax_scratch_bytes_&&
                        ptr[i.a]%4==0&&ptr[i.dst]%4==0;
             };
+            auto bind_rax_memo=[&](size_t index,const rt::Plan& rp){
+                if(!rax_memo_)return pa::ResidentMemo::Bound{};
+                const auto& op=p.code[plan.passes[index].first];
+                const auto& w=reg(p,op.b);
+                const auto* owner=by_id.at(w.address.object);
+                if(owner->writable)return pa::ResidentMemo::Bound{};
+                const pa::Binding binding{rp,0,reinterpret_cast<const void*>(ptr[op.b]),w.address.bytes,true};
+                return rax_memo_->bind(&f,owner->base.registration_id,owner->base.offset+w.address.offset,binding);
+            };
             auto rax_check=[](cudaError_t status){if(status!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(status));};
             if(use_rax&&!rax_scratch_){
                 // Initialize the CUDA runtime in this retained primary
@@ -522,12 +556,13 @@ public:
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
                 if(rax_plan(index,rax_plans[index])){
                     rax_members[index]=1;
+                    rax_memos[index]=bind_rax_memo(index,rax_plans[index]);
                     // Grow a bounded contiguous group of commuting Q8
                     // projections. The same activation representation can
                     // serve different output widths and weights. Never
                     // cross an intervening pass or mix numerical policies.
                     const auto& first=rax_plans[index];
-                    if(fuse&&first.workspace_bytes){
+                    if(fuse&&first.workspace_bytes&&!rax_memos[index].id){
                         uint64_t work=uint64_t(first.rows)*first.cols;
                         for(size_t next=index+1;next<plan.passes.size()&&next-index<options.rax_group_limit;++next){
                             if(paired[next]||!rax_plan(next,rax_plans[next]))break;
@@ -540,6 +575,9 @@ public:
                             for(size_t prev=index;prev<next;++prev)
                                 if(!rax_group_compatible(p,p.code[plan.passes[prev].first],op)){safe=false;break;}
                             if(!safe)break;
+                            // A memo hit may skip activation preparation, so it cannot
+                            // serve as producer or consumer in a prepared-scratch group.
+                            if(bind_rax_memo(next,candidate).id)break;
                             ++rax_members[index];paired[next]=3;
                             work+=uint64_t(candidate.rows)*candidate.cols;
                         }
@@ -748,6 +786,7 @@ public:
                 for(auto pair:paired)key(pair);
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
                 for(auto count:rax_members)key(count);
+                for(const auto& memo:rax_memos)key(memo.id);
                 if(use_rax)key(rax_scratch_);
 #endif
                 for(auto count:head_counts)key(count);
@@ -786,11 +825,22 @@ public:
                         auto submit=[&]{
                             for(size_t h=0;h<rax_members[j];++h){
                                 const auto& op=p.code[plan.passes[j+h].first];const auto& rp=rax_plans[j+h];
-                                auto fn=h?rt::submit_prepared:rt::submit;
-                                rax_check(fn(rp,0,reinterpret_cast<const void*>(ptr[op.b]),reg(p,op.b).address.bytes,
-                                    reinterpret_cast<const float*>(ptr[op.a]),reg(p,op.a).address.bytes,
-                                    reinterpret_cast<float*>(ptr[op.dst]),reg(p,op.dst).address.bytes,
-                                    reinterpret_cast<void*>(rax_scratch_),rax_scratch_bytes_,reinterpret_cast<cudaStream_t>(stream_)));
+                                const auto& memo=rax_memos[j+h];
+                                if(memo.id){
+                                    const pa::Binding binding{rp,memo.id,reinterpret_cast<const void*>(ptr[op.b]),
+                                        reg(p,op.b).address.bytes,true};
+                                    const pa::Call call{reinterpret_cast<const float*>(ptr[op.a]),reg(p,op.a).address.bytes,
+                                        reinterpret_cast<float*>(ptr[op.dst]),reg(p,op.dst).address.bytes,
+                                        reinterpret_cast<void*>(rax_scratch_),rax_scratch_bytes_,1};
+                                    rax_check(pa::submit_cuda(binding,call,reinterpret_cast<cudaStream_t>(stream_),
+                                        memo.view,true,[]{return cudaErrorInvalidValue;}));
+                                }else{
+                                    auto fn=h?rt::submit_prepared:rt::submit;
+                                    rax_check(fn(rp,0,reinterpret_cast<const void*>(ptr[op.b]),reg(p,op.b).address.bytes,
+                                        reinterpret_cast<const float*>(ptr[op.a]),reg(p,op.a).address.bytes,
+                                        reinterpret_cast<float*>(ptr[op.dst]),reg(p,op.dst).address.bytes,
+                                        reinterpret_cast<void*>(rax_scratch_),rax_scratch_bytes_,reinterpret_cast<cudaStream_t>(stream_)));
+                                }
                             }
                         };
                         if(!cached){
@@ -806,6 +856,7 @@ public:
                         }
                         const size_t count=rax_members[j];const bool packed=rax_plans[j].workspace_bytes!=0;
                         out.rax_projections+=count;out.rax_preparations+=packed?1:0;
+                        if(rax_memos[j].id)++out.rax_memo_projections;
                         out.rax_prepared_reuses+=count-1;out.quantized_projections+=count;
                         if(count>1)++out.rax_groups;
                         out.rax_max_group=std::max(out.rax_max_group,count);
