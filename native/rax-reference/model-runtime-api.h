@@ -1182,7 +1182,9 @@ public:
                 const auto mem=roots::rax2::dense_memory::sample(free_gpu());
                 const auto cap=std::min(dense_pager_->catalog_bytes(),dense_worker_budget(mem.available(),dense_pager_->backing()));
                 if(cap<dense_pager_->budget()||cap-dense_pager_->budget()>=32*policy::mib){
-                    dense_pager_->resize_rct_budget(cap);changed=true;
+                    dense_pager_->resize_rct_budget(cap);
+                    // Physical pool resize is not a logical placement epoch.
+                    // Do not emit a replan record with an unchanged epoch.
                 }
                 if(!dense_pressure())return changed;
             }catch(const std::exception& e){worker_failed=true;std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;}
