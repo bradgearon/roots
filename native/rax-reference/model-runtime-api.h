@@ -1388,7 +1388,7 @@ private:
             // Builds without that inventory use the full executable hash.
             key<<"|dense-dispatch-abi=1";
             const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),build);
-            dense_memo_->enable_partition_persistence(dense_persist_directory_,id);
+            dense_memo_->configure_partition_archive(dense_persist_directory_,id);
         }catch(const std::exception& e){
             std::cerr<<"rax_dense_memo_persistence=no reason="<<e.what()<<std::endl;
         }
@@ -1456,7 +1456,8 @@ private:
                 std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":!replay_hits?"no_replay_hits":"minimum_cache_throughput")<<std::endl;
                 return false;
             }
-            dense_memo_->admit();
+            // Final admission is deferred until the selected model profile
+            // and optional archive identity are known.
             std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"
                 <<" predictions="<<predictions<<" records_per_tensor="<<dense_memo_->window()<<std::endl;
             return true;
@@ -2098,8 +2099,8 @@ private:
         qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
         // Any later startup prefill/KV trial must not occupy user records.
-        if(dense_memo_)dense_memo_->admit();
         enable_dense_persistence();
+        if(dense_memo_)dense_memo_->admit();
         if(!dense_rax_)qualify_stock_memo(path);
         reset();qualified_=true;
     }
@@ -2332,6 +2333,7 @@ public:
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
             <<" dense_memo_enabled="<<((dense_memo_||stock_memo_)?"yes":"no")
             <<" dense_memo_layout="<<(stock_memo_?"stock_q6_gpu":!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
+            <<" dense_memo_storage="<<(stock_memo_?"gpu":!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
             <<" dense_memo_records_per_tensor="<<(stock_memo_?stock_memo_->window():dense_memo_?dense_memo_->window():0)
             <<" dense_memo_bytes="<<(stock_memo_?stock_memo_->bytes():dense_memo_?dense_memo_->bytes():0)
             <<" dense_memo_used_bytes="<<(stock_memo_?stock_memo_->stats(true).used_bytes:dense_memo_?dense_memo_->used_bytes():0)
