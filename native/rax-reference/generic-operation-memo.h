@@ -16,6 +16,10 @@ struct View {
     std::uint64_t* counters=nullptr; // lookups,hits
     std::uint32_t* state=nullptr; // hit,record slot
     unsigned slots=0,stride=0; // stride in 32-bit words
+    // Optional retained tensor-local window. The owner changes this flag
+    // only at a synchronized token boundary, including CUDA graph replay.
+    const std::uint32_t* enabled=nullptr;
+    bool retain=false;
     bool eligible(std::size_t nx,std::size_t ny)const noexcept{
         const auto n=extent(nx,ny);
         return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;
