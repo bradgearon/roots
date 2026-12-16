@@ -1,4 +1,5 @@
 #include "kv-index-archive.h"
+#include "kv-live-cache.h"
 #include <chrono>
 #include <iostream>
 namespace kv=roots::rax2::kv;
@@ -51,6 +52,66 @@ int main()try{
         ix::Archive a(dir.path,ix::PageIdentity{std::string(64,'b'),1,1},8,32);
         require(a.restored()==0&&a.prepare(p,pos,k,v).content!=digest,"model isolation");
     }
+    // The sealed-page service uses the same RAX archive writer for exact
+    // query-dependent states and independent Arc activity. Restore must
+    // rebind content to the current owner generation, not a saved pointer.
+    namespace live=kv::live_cache;
+    namespace att=roots::rax2::attention;
+    const auto root=dir.path/"live";
+    double mask[]{0,-0.25};
+    auto compute=[&](){
+        att::State state(p.value_dims);
+        for(unsigned t=0;t<p.tokens;++t){
+            double score=0;
+            for(unsigned d=0;d<p.key_dims;++d)score+=q[d]*k[t*p.key_dims+d];
+            state.add(score+mask[t],v+t*p.value_dims);
+        }
+        return state;
+    };
+    auto unexpected=[]()->att::State{throw std::runtime_error("exact memo missed");};
+    std::vector<double> expected;
+    {
+        live::Service cache(root,identity,8,32,128,32);
+        auto page=cache.bind(p,pos,k,v);
+        expected=cache.memo.evaluate(page,p.id,3,q,mask,1,0,compute).finish();
+        require(cache.memo.evaluate(page,p.id,3,q,mask,1,0,unexpected).finish()==expected,
+            "recursive memo hit");
+        require(cache.memo.hits()==1&&cache.memo.misses()==1,"cold/warm operation counts");
+        kv::arc::ActivityTrace trace{p.id,{},1,100,1,0.75,20};
+        require(cache.arc.observe(page,p.id,trace,16)&&cache.arc.priority(page,p.id,16)>0,"Arc observation");
+        cache.checkpoint();require(cache.healthy(),"live cache writer");
+    }
+    {
+        live::Service cache(root,identity,8,32,128,32);
+        require(cache.index_restored()==1&&cache.memo.restored()==1&&cache.arc.restored()==1,
+            "persistent index, attention memo and Arc restore");
+        auto previous=p.id;
+        p.id.owner=73;++p.id.generation;p.keys.address=1600;p.values.address=2400;
+        auto page=cache.bind(p,pos,k,v);
+        require(cache.index_hits()==1&&cache.memo.evaluate(page,p.id,3,q,mask,1,0,unexpected).finish()==expected,
+            "cross-process recursive memo hit");
+        require(cache.arc.priority(page,p.id,16)>0,"restored Arc priority");
+        bool rejected=false;
+        try{(void)cache.memo.evaluate(page,previous,3,q,mask,1,0,compute);}
+        catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"old generation operation accepted");
+        q[0]+=1;(void)cache.memo.evaluate(page,p.id,3,q,mask,1,0,compute);q[0]-=1;
+        mask[1]=-0.5;(void)cache.memo.evaluate(page,p.id,3,q,mask,1,0,compute);mask[1]=-0.25;
+        (void)cache.memo.evaluate(page,p.id,4,q,mask,1,0,compute);
+        require(cache.memo.misses()==3,"query/mask/head changes did not miss");
+        ++p.id.generation;k[0]+=1;
+        auto changed=cache.bind(p,pos,k,v);
+        require(changed.indexed.content!=page.indexed.content,"changed page identity");
+        (void)cache.memo.evaluate(changed,p.id,3,q,mask,1,0,compute);
+        require(cache.memo.misses()==4&&cache.arc.priority(changed,p.id,16)==0,
+            "changed content reused exact state or Arc identity");k[0]-=1;
+    }
+    {
+        live::Service cache(root,ix::PageIdentity{identity.model,1,2},8,32,128,32);
+        require(!cache.index_restored()&&!cache.memo.restored()&&!cache.arc.restored(),
+            "different numerical policy reused archive");
+    }
+    std::cout<<"rax_kv_live_cache=pass exact_query=yes restart=yes arc=yes stale_generation_rejected=yes\n";
     std::cout<<"rax_kv_index_archive=pass restart=yes generation=yes content=yes policy=yes query_independent=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
