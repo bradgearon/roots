@@ -17,6 +17,14 @@ constexpr bool runtime_fits(unsigned blocks,std::uint64_t weights,std::uint64_t 
         std::uint64_t free,std::uint64_t floor,std::uint64_t workspace) noexcept {
     return weights<=cap&&(!blocks?weights==0:(free>=floor&&free-floor>=workspace));
 }
+// A model-wide logical GPU schedule is not a physical VRAM commitment.
+// Include bytes already resident when sizing an elastic page budget.
+constexpr std::uint64_t worker_pool_budget(std::uint64_t free,std::uint64_t resident,
+        std::uint64_t core,std::uint64_t cap,std::uint64_t floor,std::uint64_t workspace) noexcept {
+    const auto add=[](std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;};
+    const auto total=add(free,resident),reserve=add(floor,workspace);
+    return std::min(total>reserve?total-reserve:0,cap>core?cap-core:0);
+}
 struct Fit {
     unsigned blocks=0;
     std::uint64_t weights=0,kv=0,available=0,weight_cap=0;
