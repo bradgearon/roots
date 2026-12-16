@@ -106,4 +106,72 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     }
 '@
 }
+# V2: add independent memo pipelines and record owner.
+$memo=One $projection 'layout(set=0,binding=2,std430) writeonly buffer Y { float y[]; };' @'
+layout(set=0,binding=2,std430) writeonly buffer Y { float y[]; };
+layout(set=0,binding=3,std430) buffer Memo { uint memo[]; };
+'@
+$memo=One $memo '    if(row>=p.rows)return;' @'
+    if(row>=p.rows)return;
+    uint memo_base=4u+memo[0]*(1u+p.cols+p.rows)+1u+p.cols;
+    if(memo[1]!=0u){
+        if(subgroupElect())y[p.yb+row]=uintBitsToFloat(memo[memo_base+row]);
+        return;
+    }
+'@
+$memo=One $memo @'
+    if(subgroupElect())for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
+        y[p.yb+(tok+t)*p.rows+row]=v[t];
+'@ @'
+    if(subgroupElect())for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens){
+        y[p.yb+(tok+t)*p.rows+row]=v[t];
+        memo[memo_base+row]=floatBitsToUint(v[t]);
+    }
+'@
+Write-Changed (Join-Path $shaders 'roots_rax_memo_projection.comp') $memo
+Write-Changed (Join-Path $shaders 'roots_rax_memo_check.comp') ([IO.File]::ReadAllText((Join-Path $native 'memo-check.comp')))
+Write-Changed (Join-Path $vk 'roots-rax-live-memo.inc') ([IO.File]::ReadAllText((Join-Path $native 'roots-rax-live-memo.inc')))
+$sha=[IO.File]::ReadAllText((Join-Path $root 'native/rax-reference/portable-sha256.h'))
+$sha=$sha.Replace('std::rotr(', 'roots_rotr32(').Replace('namespace roots::mobile {',"namespace roots::mobile {`ninline uint32_t roots_rotr32(uint32_t x,unsigned n){return (x>>n)|(x<<(32-n));}")
+Write-Changed (Join-Path $vk 'roots-rax-memo-sha256.h') $sha
+Update (Join-Path $shaders 'vulkan-shaders-gen.cpp') 'ROOTS_RAX_MEMO_SHADERS_V2' {
+    param($s)
+    One $s '    // ROOTS_RAX_GRAPH_SHADERS_V1' @'
+    // ROOTS_RAX_MEMO_SHADERS_V2
+    string_to_spv("roots_rax_memo_check","roots_rax_memo_check.comp",{});
+    string_to_spv("roots_rax_memo_projection","roots_rax_memo_projection.comp",{{"ROOTS_RAX_SUBGROUP","1"},{"ROOTS_RAX_Q6_REUSE","1"}});
+    // ROOTS_RAX_GRAPH_SHADERS_V1
+'@
+}
+Update (Join-Path $vk 'ggml-vulkan-types.h') 'ROOTS_RAX_MEMO_TYPES_V2' {
+    param($s)
+    $s=One $s '    vk_pipeline roots_rax_projection,roots_rax_scalar,roots_rax_mesh,roots_rax_merge;' @'
+    vk_pipeline roots_rax_projection,roots_rax_scalar,roots_rax_mesh,roots_rax_merge;
+    vk_pipeline roots_rax_memo_check,roots_rax_memo_projection;
+'@
+    One $s '    uint64_t roots_rax_stock_coopmat2_nodes=0;' @'
+    uint64_t roots_rax_stock_coopmat2_nodes=0;
+    // ROOTS_RAX_MEMO_TYPES_V2
+    struct roots_memo_record {
+        vk_buffer_ref owner;
+        uint64_t offset;
+        uint32_t rows,cols;
+        vk_buffer data;
+        std::string path;
+    };
+    std::vector<roots_memo_record> roots_rax_memo_records;
+    uint64_t roots_rax_memo_restored=0;
+'@
+}
+Update (Join-Path $vk 'ggml-vulkan.cpp') 'ROOTS_RAX_MEMO_PIPELINES_V2' {
+    param($s)
+    $s=One $s '        ggml_vk_create_pipeline(device,device->roots_rax_projection,"roots_rax_projection",roots_rax_projection_len,roots_rax_projection_data,"main",3,32,{2,1,1},{14u,1u},1,false,true,32);' @'
+        // ROOTS_RAX_MEMO_PIPELINES_V2
+        ggml_vk_create_pipeline(device,device->roots_rax_memo_check,"roots_rax_memo_check",roots_rax_memo_check_len,roots_rax_memo_check_data,"main",2,8,{1,1,1},{},1,false,true,32);
+        ggml_vk_create_pipeline(device,device->roots_rax_memo_projection,"roots_rax_memo_projection",roots_rax_memo_projection_len,roots_rax_memo_projection_data,"main",4,32,{2,1,1},{14u,1u},1,false,true,32);
+        ggml_vk_create_pipeline(device,device->roots_rax_projection,"roots_rax_projection",roots_rax_projection_len,roots_rax_projection_data,"main",3,32,{2,1,1},{14u,1u},1,false,true,32);
+'@
+    $anchor="    // discard any unsubmitted command buffers`n    ctx->compute_ctx.reset();`n    // wait for any pending command buffers to finish`n    ggml_vk_synchronize(ctx);"
+    One $s $anchor ($anchor+"`n    roots_vk_memo_retire(ctx);")
+}
 Write-Host 'RAX Vulkan live graph installed; routes remain opt-in.'

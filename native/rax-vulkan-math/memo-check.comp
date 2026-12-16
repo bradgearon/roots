@@ -1,0 +1,32 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer X {float x[];};
+layout(set=0,binding=1,std430) buffer Memo {uint memo[];};
+layout(push_constant) uniform P {uint cols;uint rows;} p;
+shared uint hashes[4],selected,mismatch;
+uint mix(uint a){a^=a>>16u;a*=0x7feb352du;a^=a>>15u;a*=0x846ca68bu;return a^(a>>16u);}
+void main(){
+    uint lane=gl_LocalInvocationID.x,h=0u;
+    for(uint i=lane;i<p.cols;i+=128u)h^=mix(floatBitsToUint(x[i])^mix(i+1u));
+    h=subgroupXor(h);
+    if(subgroupElect())hashes[gl_SubgroupID]=h;
+    barrier();
+    if(lane==0u){
+        selected=(hashes[0]^hashes[1]^hashes[2]^hashes[3])&7u;
+        mismatch=memo[4u+selected*(1u+p.cols+p.rows)]==1u?0u:1u;
+    }
+    barrier();
+    uint base=4u+selected*(1u+p.cols+p.rows),bad=0u;
+    for(uint i=lane;i<p.cols;i+=128u)
+        if(memo[base+1u+i]!=floatBitsToUint(x[i]))bad=1u;
+    if(bad!=0u)atomicOr(mismatch,1u);
+    barrier();
+    if(mismatch!=0u)for(uint i=lane;i<p.cols;i+=128u)
+        memo[base+1u+i]=floatBitsToUint(x[i]);
+    if(lane==0u){
+        memo[0]=selected;memo[1]=mismatch==0u?1u:0u;
+        memo[2]+=1u;memo[3]+=memo[1];memo[base]=1u;
+    }
+}

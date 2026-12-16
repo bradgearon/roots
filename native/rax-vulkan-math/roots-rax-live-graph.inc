@@ -28,6 +28,7 @@ static bool roots_vk_live_device(ggml_backend_vk_context* ctx){
         ctx->device->subgroup_arithmetic&&ctx->device->properties.limits.maxComputeWorkGroupInvocations>=128&&
         ctx->device->properties.limits.maxComputeWorkGroupSize[0]>=128;
 }
+#include "roots-rax-live-memo.inc"
 static bool roots_vk_live_projection(ggml_backend_vk_context* ctx,vk_context& sub,ggml_tensor* dst){
     static const int mode=roots_vk_math_mode("ROOTS_VK_RAX_PROJECTION");
     if(!mode||!roots_vk_live_device(ctx)||ctx->num_additional_fused_ops)return false;
@@ -45,6 +46,7 @@ static bool roots_vk_live_projection(ggml_backend_vk_context* ctx,vk_context& su
     if(mode==1&&w->ne[1]<1024)return false;
     const uint32_t rows=uint32_t(w->ne[1]),cols=uint32_t(w->ne[0]);
     if((rows+1)/2>ctx->device->properties.limits.maxComputeWorkGroupCount[0])return false;
+    if(roots_vk_live_memo(ctx,sub,dst,rows,cols))return true;
     auto& pipe=ctx->device->roots_rax_projection;
     if(!pipe)return false;
     ggml_pipeline_request_descriptor_sets(ctx,pipe,1);

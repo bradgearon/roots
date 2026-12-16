@@ -7,6 +7,8 @@ param(
     [ValidateRange(2,256)][int]$Steps=64,
     [ValidateRange(256,32768)][int]$Context=2048,
     [ValidateRange(0,8192)][int]$PrefixTokens=0,
+    [switch]$Memo,
+    [string]$MemoDirectory,
     [ValidateRange(1,32)][int]$Jobs=8,
     [switch]$StreamLoader,
     [string]$RootsMap,
@@ -40,7 +42,7 @@ if(!(Test-Path -LiteralPath $exe)){throw 'Live benchmark executable not found'}
 $run=Join-Path $Build ('qualification-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $run -Force|Out-Null
 $ref=Join-Path $run 'stock.logits'
-$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS',
+$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS','ROOTS_VK_RAX_MEMO_DIR',
     'WDS_LLAMA_VULKAN_BAR','WDS_LLAMA_VULKAN_BAR_VERIFY','WDS_NVME_GPU_PUBLICATION','WDS_NVME_GPU_PUBLICATION_FAST','WDS_NVME_DEVICE_LOCAL','WDS_NVME_SHARED_STORAGE','WDS_NVME_EARLY_RANGE_ACQUIRE','WDS_NVME_LOAD_LAYER_ORDER','WDS_NVME_ROOTSMAP','WDS_NVME_GPU_PUBLICATION_CACHE')
 $old=@{};foreach($k in $keys){$old[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
 function Set-Mode([string]$p,[string]$s,[string]$m,[string]$segments){
@@ -80,6 +82,15 @@ try{
     )){
         Set-Mode $case.p $case.s $case.m $case.segments
         [void](Invoke-Run $case.name 'compare')
+    }
+    if($Memo){
+        if(!$MemoDirectory){$MemoDirectory=Join-Path $run 'memo'}
+        New-Item -ItemType Directory -Path $MemoDirectory -Force | Out-Null
+        $env:ROOTS_VK_RAX_MEMO_DIR=(Resolve-Path -LiteralPath $MemoDirectory).Path
+        Set-Mode '1' '0' '0' ''; $env:ROOTS_VK_RAX_MEMO='1'
+        [void](Invoke-Run 'memo-first' 'compare')
+        [void](Invoke-Run 'memo-repeat' 'compare')
+        Remove-Item Env:ROOTS_VK_RAX_MEMO_DIR -ErrorAction SilentlyContinue
     }
     if($StreamLoader){
         if(!$RootsMap){Write-Warning 'No RootsMap supplied: mixed ingress probe not admitted; run with -RootsMap for direct publication overlap.'}
