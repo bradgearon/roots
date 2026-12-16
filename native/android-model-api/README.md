@@ -273,3 +273,24 @@ new kernel qualification. The app's normal always-on persistence is
 not disabled by this benchmark. Logcat reports `screen_batch` and
 `sequence_complete` separately; batch operation counts are not attributed
 to individual requests.
+
+#### Progressive screen presentation
+
+The screen batch prioritizes the shortest remaining prefill first.
+Up to 32 prompt tokens share an initial interactive tile; once a lane
+is decoding, up to 16 additional prompt tokens can share its next
+projection. A lone remaining prompt may use the entire fitting batch.
+There is no longer an all-prompt prefill barrier. This favors latency
+to the first visible prefix, at a possible cost in aggregate throughput
+from additional weight passes. The normal model context and persistent
+cache are unchanged. Logcat reports `sequence_first_prefix`,
+`first_token_ms`, and `streamed_prefixes` for each lane.
+
+The attached overlay compositor distinguishes geometry changes from
+text-only updates. A valid in-flight text frame is not rejected just
+because a newer prefix arrived. Actual geometry invalidation, hiding,
+or a new target still rejects old frames. The UI retains the latest
+provisional prefix per active request and reapplies it to measured
+positions after accessibility snapshots; final completions replace
+only their own prefixes. Provisional text is never committed to the
+translation cache.
