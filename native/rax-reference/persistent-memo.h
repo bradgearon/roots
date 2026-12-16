@@ -489,8 +489,12 @@ class Store {
     }
     bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
         if(!n||n>queue_budget_)return false;
+        std::unique_lock lock(mutex_);
+        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_budget_-queued_;});
+        if(failed_||stopping_||n>queue_budget_-queued_)return false;
         Bytes owned(n);std::memcpy(owned.data(),data,n);
-        return submit_owned(kind,index,std::move(owned),wait);
+        jobs_.push_back({kind,index,std::move(owned)});queued_+=n;
+        lock.unlock();cv_.notify_one();return true;
     }
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
