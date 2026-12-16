@@ -70,7 +70,11 @@ struct MemoryProfile{
         const auto y=std::min(range,std::max(max_rows*batch,vocab)*4);
         return x+y;
     }
-    uint64_t cpu_merge(unsigned batch)const{return std::max(max_rows*batch,vocab)*4;}
+    uint64_t cpu_merge(unsigned batch,bool gpu)const{
+        // CPU candidate/reference output and two-digit activation workspace;
+        // the split path additionally needs a contiguous row-chunk result.
+        return std::max(max_rows*batch,vocab)*4*(gpu?2:1)+max_cols*batch*3;
+    }
     unsigned fit(unsigned context,uint64_t budget,bool gpu,uint64_t gpu_free,uint64_t range)const{
         // Reserve scratch and KV before assigning packed weights. Leave a
         // small allowance for alignment, descriptors, and tokenizer metadata.
@@ -78,7 +82,7 @@ struct MemoryProfile{
         if(budget<=fixed)return 0;
         auto n=ep::batch_capacity(context,backend_limit,per_token,budget-fixed);
         while(n){
-            const uint64_t scratch=gpu?gpu_scratch(n,range):0,merge=gpu?cpu_merge(n):0;
+            const uint64_t scratch=gpu?gpu_scratch(n,range):0,merge=cpu_merge(n,gpu);
             if(scratch<=gpu_free&&per_token*n+scratch+merge<=budget-fixed&&
                (!gpu||max_cols*n*4<=range))return n;
             --n;
@@ -97,8 +101,10 @@ inline double select_fraction(const GgufDirectory& dir,const dma::VulkanDevice& 
         if(bytes>gpu_budget||bytes>total_budget||spec.bytes>device.storage_range())return 0;
         ProbeResult cpu,gpu,mixed_result;
         {
-            mem::fabric f;dma::map_ram(f,"ram",bytes);MixedRaxCpuProvider p(workers);
-            cpu=projection_probe(dir,spec,f,"ram",p);
+            mem::fabric f;dma::map_ram(f,"ram",scratch);
+            auto pool=std::make_shared<er::Pool>();pool->ram_cap=pool->total_cap=ep::padded(spec.bytes);
+            er::Placement place(f,pool);er::Provider p(f,workers);
+            cpu=projection_probe(dir,spec,f,"ram",p,place.endpoint(spec.type,spec.cols));
         }
         {
             mem::fabric f;device.map(f,"vk",bytes);dma::MixedRaxVulkanProvider p(device,"vk",true,workers);
@@ -180,7 +186,8 @@ public:
         }
 #endif
         need(batch>0,"PLaMo packed model, KV and one microbatch exceed available memory; reduce context or increase memory budget");
-        if(fraction>0){scratch=profile.gpu_scratch(batch,range);merge=profile.cpu_merge(batch);}
+        if(fraction>0)scratch=profile.gpu_scratch(batch,range);
+        merge=profile.cpu_merge(batch,fraction>0);
         const auto ram_runtime=profile.fixed_ram+profile.per_token*batch;
         const auto weight_budget=budget_-ram_runtime-scratch-merge;
         pool_=std::make_shared<er::Pool>();
