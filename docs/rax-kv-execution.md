@@ -66,6 +66,10 @@ Activity trace fields are scoped to a page generation and include operation, act
 - Q8 checks compare to expanded *quantized* operands, not to original model logits. No production approximate admission or performance claim.
 - Default live attention route is still stock. `ROOTS_RAX_ATTENTION=recursive` is an experimental phase-one route; all new mesh components are portable reference services, not yet wired into the native decode hot path.
 
+## Persistent RAX sensitization and adaptive KV memory
+
+The full technical design is [Anaiero RAX KV mesh — persistent activity and sensitization](rax-kv-sensitization.md). RAX persists observed execution activity for later two-stage priming and confirmed recall; IGFBP2 combines conservative QUEST-style page bounds with a separate learned index, IGF2BP2 binds qualified executable payloads, and Arc consolidates, remodels and regulates residency. Learned activity guides prefetch and scheduling, never exact numerical identity or unqualified omission. The companion defines the shared data plane, persistence, scientific references and phased acceptance criteria. It extends the existing services and preserves the exact-recursive → quantized/bounded → approximate-integral numerical sequence.
+
 ## Fixed-resident (dense) model lifecycle
 
 The small Gemma/fixed-resident path uses the same KV VMM owner as paged routed models. A fresh owner is created around each actual context allocation, including qualification and dense memo growth recreations. Metadata-only fitting and independent control contexts do not opt in. Existing stock/SWA cache layout and the pinned cache constructor still determine eligible device-local buffers; CPU or unsupported layouts are not advertised as elastic. Each owner starts with its own 256-cell commitment, grows before serial and batched decode, and is retired after its context. Dense readiness and completion report real KV ownership and byte/cell counters. Host serialized prefix snapshots remain disabled with elastic KV; exact projection memo is independent. Native GPU qualification on the intended small Gemma model is required.
