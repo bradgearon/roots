@@ -3,6 +3,7 @@
 The native process alone owns model allocation, qualification, packed
 RAM, routing and policy. HTTP never accepts paths or memory addresses.
 """
+import codecs
 import math
 import os
 import queue
@@ -53,7 +54,7 @@ class RaxDecoder:
         def reader():
             try:
                 for line in self.proc.stdout:
-                    if len(line) > 4 * 1024 * 1024:
+                    if len(line) > 64 * 1024 * 1024:
                         raise ValueError("native response exceeds limit")
                     line = line.strip()
                     if not line:
@@ -61,7 +62,7 @@ class RaxDecoder:
                     # Log phase records promptly, even when no HTTP call
                     # is awaiting a native reply. Never log result payloads.
                     if line.startswith(("rax_api_ready ", "rax_api_status ",
-                                        "rax_api_result ", "rax_api_error ", "rax_api_replanned ")):
+                                        "rax_api_result ", "rax_api_error ", "rax_api_replanned ", "rax_api_delta ")):
                         self.last_native_record = line.split(" ", 1)[0]
                         self.lines.put(line)
                     else:
@@ -101,7 +102,7 @@ class RaxDecoder:
             f"native model exited pid={self.proc.pid} exit_code={code} "
             f"exit_hex=0x{code & 0xffffffff:08X} last_record={self.last_native_record}")
 
-    def _receive(self, prefix, timeout):
+    def _receive(self, prefix, timeout, on_delta=None):
         end = time.monotonic() + timeout
         while True:
             try:
@@ -113,6 +114,20 @@ class RaxDecoder:
                 raise self.exit_error(stdout_closed=True)
             if line.startswith(prefix + " "):
                 return fields(line)
+            if line.startswith("rax_api_delta "):
+                if prefix != "rax_api_result" or on_delta is None:
+                    self._abort()
+                    raise RuntimeError("unexpected native token stream")
+                try:
+                    chunk = bytes.fromhex(fields(line)["content_hex"])
+                    if not chunk:raise ValueError("empty delta")
+                    on_delta(chunk)
+                except BaseException:
+                    self._abort()
+                    raise
+                # Deadline is for stalled generation, not response length.
+                end = time.monotonic() + timeout
+                continue
             if line.startswith("rax_api_replanned "):
                 if prefix != "rax_api_result" or self.status_data.get("model_route") not in ("dense", "routed_resident"):
                     self._abort()
@@ -139,7 +154,7 @@ class RaxDecoder:
             self._abort()
             raise RuntimeError("unexpected native protocol record")
 
-    def _exchange(self, line, prefix, timeout=300):
+    def _exchange(self, line, prefix, timeout=300, on_delta=None):
         if self.proc.poll() is not None:
             raise self.exit_error()
         try:
@@ -150,7 +165,7 @@ class RaxDecoder:
                 raise self.exit_error() from exc
             self._abort()
             raise RuntimeError("native model pipe unavailable; child terminated") from exc
-        return self._receive(prefix, timeout)
+        return self._receive(prefix, timeout, on_delta)
 
     def _status(self, record):
         if record.get("model_route") in ("dense", "routed_resident"):
@@ -261,11 +276,11 @@ class RaxDecoder:
     def refresh(self):
         return self._status(self._exchange("status", "rax_api_status"))
 
-    def complete(self, body):
+    def complete(self, body, on_token=None):
         if not isinstance(body, dict):
             raise ValueError("JSON object required")
-        if body.get("stream", False):
-            raise ValueError("streaming HTTP is not implemented")
+        if body.get("stream", False) and on_token is None:
+            raise ValueError("streaming requires a token consumer")
         if body.get("temperature", 0) != 0:
             raise ValueError("RAX native API uses greedy sampling")
         for key in ("stop", "logprobs", "logit_bias"):
@@ -273,9 +288,10 @@ class RaxDecoder:
                 raise ValueError("unsupported option: " + key)
         if body.get("n", 1) != 1 or body.get("echo", False):
             raise ValueError("one completion without prompt echo is supported")
-        count = body.get("n_predict", body.get("max_tokens", 32))
-        if type(count) is not int or not 1 <= count <= min(1024, self.capacity):
+        count = body.get("n_predict", body.get("max_tokens", 0))
+        if type(count) is not int or not -1 <= count <= self.capacity:
             raise ValueError("prediction count")
+        count = max(0, count) # zero or -1 means remaining context
         prompt = body.get("prompt")
         mode = body.get("prompt_mode", "raw")
         if mode not in ("raw", "chat", "formatted"):
@@ -289,13 +305,21 @@ class RaxDecoder:
         elif isinstance(prompt, list):
             if mode != "raw":
                 raise ValueError("token IDs cannot also request prompt formatting")
-            if (not prompt or len(prompt) + count > self.capacity or
+            if (not prompt or len(prompt) >= self.capacity or len(prompt) + count > self.capacity or
                 any(type(x) is not int or not 0 <= x < self.vocab for x in prompt)):
                 raise ValueError("invalid token IDs or context extent")
             command = f"tokens {count} " + " ".join(map(str, prompt))
         else:
             raise ValueError("prompt must be text or token IDs")
-        data = self._exchange(command, "rax_api_result")
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace") if on_token else None
+        def consume(chunk):
+            text = decoder.decode(chunk, final=False)
+            if text:on_token(text)
+        if on_token:command = "stream_" + command
+        data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None)
+        if on_token:
+            tail = decoder.decode(b"", final=True)
+            if tail:on_token(tail)
         try:
             tokens = [] if data["tokens"] == "-" else [int(t) for t in data["tokens"].split(",")]
             content = "" if data["content_hex"] == "-" else bytes.fromhex(data["content_hex"]).decode("utf-8", "replace")
@@ -365,8 +389,10 @@ class RaxDecoder:
                         raise ValueError("invalid fixed projection execution telemetry")
                     cache["rax_host_submissions"] = submissions
                 cache.update(execution_route=route, rax_profile=profile, rax_admitted=admitted)
-            if (generated != len(tokens) or generated > count or not 0 <= decoded <= generated or
-                not 0 < evaluated <= self.capacity-count or
+            budget = count or self.capacity-evaluated
+            if (generated != len(tokens) or generated > budget or not 0 <= decoded <= generated or
+                not 0 < evaluated < self.capacity or evaluated + generated > self.capacity or
+                (count and evaluated + count > self.capacity) or
                 any(t < 0 or t >= self.vocab for t in tokens) or
                 data.get("stopped") not in ("yes", "no") or
                 any(not math.isfinite(v) or v < 0 for v in metrics.values())):
@@ -441,6 +467,11 @@ class RctDecoder(RaxDecoder):
     def complete(self,body):
         if not isinstance(body,dict) or not isinstance(body.get("prompt"),str):
             raise ValueError("RCT service requires a text prompt")
+        body=dict(body)
+        count=body.get("n_predict",body.get("max_tokens",32))
+        if type(count) is not int or not 1<=count<=min(1024,self.capacity):
+            raise ValueError("RCT prediction count")
+        body["n_predict"]=count
         result=super().complete(body)
         result["telemetry"]["backend"]="rct"
         return result
