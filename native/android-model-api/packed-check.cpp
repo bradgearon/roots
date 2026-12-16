@@ -84,6 +84,21 @@ static void reference_check(){
             {reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
             {reinterpret_cast<unsigned char*>(fast.data()),fast.size()*4},tokens,digits,workers);
         if(accelerated)++residual_tests;
+        // Independent token memoization and miss compaction are allowed
+        // only because the same numerical route is bit-stable across tile
+        // widths, including the four-token tile and its remainder.
+        std::vector<float> one(rows);
+        for(unsigned token=0;token<tokens;++token){
+            const std::span<const unsigned char> input{
+                reinterpret_cast<const unsigned char*>(x.data()+token*cols),size_t(cols)*4};
+            std::span<unsigned char> output{reinterpret_cast<unsigned char*>(one.data()),size_t(rows)*4};
+            cpu::submit_fp32(p,raw,input,output,1,workers);
+            require(std::memcmp(one.data(),y.data()+token*rows,size_t(rows)*4)==0,"FP32 token tile bit parity");
+            if(accelerated){
+                require(cpu::submit_residual(p,raw,input,output,1,digits,workers),"single token residual");
+                require(std::memcmp(one.data(),fast.data()+token*rows,size_t(rows)*4)==0,"SDOT token tile bit parity");
+            }
+        }
         // Compare vector activation preparation bit-for-bit against the
         // original scalar two-digit path before checking projection error.
         rx::Plan digit_plan;
@@ -107,6 +122,7 @@ static void reference_check(){
     }
     require(!cpu::has_residual_dot()||residual_tests==6,"residual dot format coverage");
     std::cout<<"rax_residual_sdot_supported="<<(cpu::has_residual_dot()?"yes":"no")<<" verified_formats="<<residual_tests<<"\n";
+    std::cout<<"rax_token_tile_bit_parity=yes independent_cpu_rows=yes\n";
     std::cout<<"rax_fp32_packed_parity=yes types=q4_0,q4_1,q4_k,q5_k,q6_k,q8_0 tokens=5\n";
     std::cout<<"rax_q4k_q4_0_parity=yes kernel="<<RaxPackedMatrix::kernel()<<"\n";
     std::cout<<"rct_packed_parallel_parity=yes sha256_known_answer=yes scratch_bytes="<<scratch.scratch_bytes()<<"\n";
