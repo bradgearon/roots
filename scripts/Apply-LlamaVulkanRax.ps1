@@ -1,0 +1,108 @@
+param([Parameter(Mandatory=$true)][string]$SourceDir)
+$ErrorActionPreference='Stop'
+$source=(Resolve-Path $SourceDir).Path
+if ((git -C $source rev-parse HEAD) -ne '8642541b255bfb5dc39cd351a178be09013a55d6' -or $LASTEXITCODE -ne 0){throw 'RAX Vulkan graph requires pinned b11960'}
+$root=Split-Path $PSScriptRoot -Parent
+$native=Join-Path $root 'native/rax-vulkan-math'
+$vk=Join-Path $source 'ggml/src/ggml-vulkan'
+$utf8=[Text.UTF8Encoding]::new($false)
+function Write-Changed([string]$path,[string]$value){
+    if(!(Test-Path -LiteralPath $path) -or [IO.File]::ReadAllText($path) -ne $value){[IO.File]::WriteAllText($path,$value,$utf8)}
+}
+function One([string]$s,[string]$a,[string]$b){
+    if([regex]::Matches($s,[regex]::Escape($a)).Count -ne 1){throw "RAX Vulkan anchor mismatch: $a"}
+    return $s.Replace($a,$b)
+}
+function Update([string]$path,[string]$marker,[scriptblock]$edit){
+    $s=[IO.File]::ReadAllText($path).Replace([string][char]13,'')
+    if(!$s.Contains($marker)){ $s=& $edit $s; if(!$s.Contains($marker)){throw "Missing marker $marker"}; Write-Changed $path $s }
+}
+$shaders=Join-Path $vk 'vulkan-shaders'
+$projection=[IO.File]::ReadAllText((Join-Path $root 'native/rax-reference/shaders/rax-projection.comp')).Replace([string][char]13,'')
+Write-Changed (Join-Path $shaders 'roots_rax_projection.comp') $projection
+Write-Changed (Join-Path $shaders 'roots_rax_scalar.comp') ([IO.File]::ReadAllText((Join-Path $native 'scalar.comp')))
+$mesh=[IO.File]::ReadAllText((Join-Path $native 'mesh-grouped.comp')).Replace([string][char]13,'')
+$mesh=One $mesh 'uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;' 'uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;uint qhead;uint khead;uint vhead;uint mhead;'
+$mesh=One $mesh '(h%p.mh)*p.tokens+t' '(h%p.mh)*p.mhead+t'
+$mesh=One $mesh '(first_head+j)*p.dk+d' '(first_head+j)*p.qhead+d'
+$mesh=One $mesh '(kv*p.tokens+begin+i)*(p.krow/4u)' 'kv*p.khead+(begin+i)*(p.krow/4u)'
+$mesh=One $mesh '(kv*p.tokens+begin+i)*(p.vrow/4u)' 'kv*p.vhead+(begin+i)*(p.vrow/4u)'
+Write-Changed (Join-Path $shaders 'roots_rax_mesh.comp') $mesh
+$merge=[IO.File]::ReadAllText((Join-Path $native 'merge-parallel.comp')).Replace([string][char]13,'')
+$merge=One $merge 'uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;' 'uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;uint qhead;uint khead;uint vhead;uint mhead;'
+Write-Changed (Join-Path $shaders 'roots_rax_merge.comp') $merge
+Write-Changed (Join-Path $vk 'roots-rax-live-graph.inc') ([IO.File]::ReadAllText((Join-Path $native 'roots-rax-live-graph.inc')))
+Update (Join-Path $shaders 'vulkan-shaders-gen.cpp') 'ROOTS_RAX_GRAPH_SHADERS_V1' {
+    param($s)
+    One $s 'void process_shaders() {' @'
+void process_shaders() {
+    // ROOTS_RAX_GRAPH_SHADERS_V1
+    string_to_spv("roots_rax_projection","roots_rax_projection.comp",{{"ROOTS_RAX_SUBGROUP","1"},{"ROOTS_RAX_Q6_REUSE","1"}});
+    string_to_spv("roots_rax_scalar","roots_rax_scalar.comp",{});
+    string_to_spv("roots_rax_mesh","roots_rax_mesh.comp",{});
+    string_to_spv("roots_rax_merge","roots_rax_merge.comp",{});
+'@
+}
+Update (Join-Path $vk 'ggml-vulkan-types.h') 'ROOTS_RAX_GRAPH_TYPES_V1' {
+    param($s)
+    $s=One $s 'struct vk_device_struct {' @'
+struct vk_device_struct {
+    // ROOTS_RAX_GRAPH_TYPES_V1
+    vk_pipeline roots_rax_projection,roots_rax_scalar,roots_rax_mesh,roots_rax_merge;
+'@
+    One $s 'struct ggml_backend_vk_context {' @'
+struct ggml_backend_vk_context {
+    uint64_t roots_rax_projection_nodes=0,roots_rax_scalar_nodes=0,roots_rax_mesh_nodes=0,roots_rax_mesh_segments=0;
+    uint64_t roots_rax_stock_coopmat2_nodes=0;
+'@
+}
+Update (Join-Path $vk 'ggml-vulkan.cpp') 'ROOTS_RAX_GRAPH_DISPATCH_V1' {
+    param($s)
+    $s=One $s '    // FA scalar has two SPIR-V modules (MMQ vs non-MMQ); FA cm1 has one. K/V' @'
+    // ROOTS_RAX_GRAPH_DISPATCH_V1: these pipeline slots participate in
+    // the existing device compile/retirement lifecycle.
+    if(device->subgroup_size==32&&device->subgroup_basic&&device->subgroup_arithmetic&&
+       device->properties.limits.maxComputeWorkGroupInvocations>=128&&
+       device->properties.limits.maxComputeWorkGroupSize[0]>=128){
+        ggml_vk_create_pipeline(device,device->roots_rax_projection,"roots_rax_projection",roots_rax_projection_len,roots_rax_projection_data,"main",3,32,{2,1,1},{14u,1u},1,false,true,32);
+        ggml_vk_create_pipeline(device,device->roots_rax_scalar,"roots_rax_scalar",roots_rax_scalar_len,roots_rax_scalar_data,"main",2,12,{1,1,1},{},1,false,true,32);
+        if(device->properties.limits.maxComputeSharedMemorySize>=16*1024){
+            ggml_vk_create_pipeline(device,device->roots_rax_mesh,"roots_rax_mesh",roots_rax_mesh_len,roots_rax_mesh_data,"main",7,76,{1,1,1},{},1,false,true,32);
+            ggml_vk_create_pipeline(device,device->roots_rax_merge,"roots_rax_merge",roots_rax_merge_len,roots_rax_merge_data,"main",7,76,{1,1,1},{},1,false,true,32);
+        }
+    }
+    // FA scalar has two SPIR-V modules (MMQ vs non-MMQ); FA cm1 has one. K/V
+'@
+    $s=One $s 'bool ggml_vk_build_graph(ggml_backend_vk_context * ctx,' @'
+bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
+#include "roots-rax-live-graph.inc"
+bool ggml_vk_build_graph(ggml_backend_vk_context * ctx,
+'@
+    $s=One $s '        ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);' @'
+        if(!roots_vk_live_scalar(ctx,compute_ctx,node))
+            ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
+'@
+    $s=One $s '        ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);' @'
+        if(!roots_vk_live_projection(ctx,compute_ctx,node))
+            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+'@
+    $s=One $s '        ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);' @'
+        if(!roots_vk_live_mesh(ctx,compute_ctx,node))
+            ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);
+'@
+    $s=One $s '    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc);' @'
+    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc);
+    if(tuning_params.path==FA_COOPMAT2)++ctx->roots_rax_stock_coopmat2_nodes;
+'@
+    One $s 'void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {' @'
+void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+    if(ctx->roots_rax_projection_nodes||ctx->roots_rax_scalar_nodes||ctx->roots_rax_mesh_nodes||
+       (std::getenv("ROOTS_VK_RAX_TRACE")&&ctx->roots_rax_stock_coopmat2_nodes)){
+        GGML_LOG_INFO("rax_vk_live_graph projection=%llu scalar=%llu mesh=%llu segments=%llu stock_coopmat2=%llu\n",
+            (unsigned long long)ctx->roots_rax_projection_nodes,(unsigned long long)ctx->roots_rax_scalar_nodes,
+            (unsigned long long)ctx->roots_rax_mesh_nodes,(unsigned long long)ctx->roots_rax_mesh_segments,
+            (unsigned long long)ctx->roots_rax_stock_coopmat2_nodes);
+    }
+'@
+}
+Write-Host 'RAX Vulkan live graph installed; routes remain opt-in.'

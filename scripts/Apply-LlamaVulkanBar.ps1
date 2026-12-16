@@ -4251,3 +4251,6 @@ Edit-Source 'src/llama.cpp' 'roots_startup_ingress_prepare_v1' {
         if (!model->load_tensors(ml)) {
 '@
 }
+
+# The same graph kernels are used by ingress worker graphs and normal decoding.
+& (Join-Path $PSScriptRoot 'Apply-LlamaVulkanRax.ps1') -SourceDir $source
