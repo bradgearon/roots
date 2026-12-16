@@ -106,6 +106,11 @@ class ResidentModel {
     unsigned threads_,batch_threads_;
     unsigned dense_requested_threads_=0,dense_prefill_width_=1;
     bool dense_prefill_qualified_=false;
+    const char* dense_startup_phase_="initializing";
+    void dense_startup_phase(const char* phase){
+        dense_startup_phase_=phase;
+        std::cout<<"rax_startup_phase="<<phase<<std::endl;
+    }
     const std::uint64_t requested_;
     const policy::Limits limits_;
     const std::filesystem::path rule_;
@@ -645,6 +650,16 @@ private:
         bool text_identity=live&&!catalog_.fixed_resident()&&!rendered_candidate.empty();
         std::size_t position=0;
         const float* logits=nullptr;auto start=Clock::now();
+        const bool report_startup=epoch.fixed_resident()&&!qualified_;
+        auto last_progress=start;
+        auto progress=[&](const char* stage,std::size_t done,std::size_t total,bool force=false){
+            if(!report_startup)return;
+            const auto now=Clock::now();
+            if(!force&&std::chrono::duration_cast<std::chrono::milliseconds>(now-last_progress).count()<1500)return;
+            last_progress=now;
+            std::cout<<"rax_startup_progress=yes phase="<<dense_startup_phase_<<" stage="<<stage
+                <<" completed="<<done<<" total="<<total<<std::endl;
+        };
         // Only reuse an exact, fully decoded prefix. No partial SWA rollback,
         // context copying, or speculative use of stale KV on a template mismatch.
         if(live&&!live_chat_prefix_.empty()){
@@ -673,6 +688,7 @@ private:
             out.prefill_tokens_reused=unsigned(position);
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
+        progress("prefill",position,input.size(),true);
         struct MemoWindowEnd{
             DenseMemo* memo;
             ~MemoWindowEnd(){if(memo)memo->set_window(false);}
@@ -725,10 +741,12 @@ private:
                 llama_synchronize(context_.get());
                 need(code==0,"dense batch prefill failed");
                 position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
+                progress("prefill",position,input.size());
             }
         }
         while(position<input.size()){
             logits=feed(input[position]);
+            progress("prefill",position,input.size());
             if(use_memo&&memo_qualified_&&position==input.size()-1&&position>out.prefill_tokens_reused){
                 const auto begin=Clock::now();
                 (void)capture_prompt(input,position);
@@ -738,6 +756,7 @@ private:
         out.prompt_memo_enabled=use_memo&&memo_qualified_;
         out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
         out.prefill_ms=elapsed(start);start=Clock::now();
+        progress("decode",0,n,true);
         for(unsigned i=0;i<n;++i){
             auto next=Token(top_finite(logits,nv_));
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
@@ -746,8 +765,10 @@ private:
             if(text.empty())text_identity=false;
             if(sink&&!text.empty())sink(text);
             if(i+1<n){logits=feed(next);++out.decoded_tokens;}
+            progress("decode",out.tokens.size(),n);
         }
         out.decode_ms=elapsed(start);
+        progress(out.stopped?"eos":"complete",out.tokens.size(),n,true);
         if(live){
             live_chat_prefix_=input;
             live_chat_prefix_.insert(live_chat_prefix_.end(),out.tokens.begin(),out.tokens.begin()+out.decoded_tokens);
@@ -821,6 +842,7 @@ private:
     void qualify_dense_prefill(){
         if(dense_prefill_width_<=1||dense_pager_||!catalog_.dense||
             roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled())return;
+        dense_startup_phase("batched_prefill_qualification");
         const std::array<const char*,2> prompts{
             "Write a short Python class that records timestamped measurements and returns their average.",
             "Explain why a database index can make a query faster, with a concrete example."};
@@ -862,6 +884,7 @@ private:
         const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
         const auto cap=setting?policy::parse_memo_mib(setting):64*policy::mib;
         if(!cap||cap>SIZE_MAX)return;
+        dense_startup_phase("prompt_kv_cache_qualification");
         const auto ids=chat_template_ok_?tokenize_chat("Write a short description of the purpose of a time series."):
             tokenize("Write a short description of the purpose of a time series.");
         if(ids.size()<4||ids.size()+4>capacity_)return;
@@ -900,6 +923,7 @@ private:
         // Grow only on real exact reuse.
         const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
         if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=explicit_zero_budget"<<std::endl;return;}
+        dense_startup_phase("tensor_operation_cache_qualification");
         const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
         const unsigned predictions=unsigned(std::min<std::size_t>(16,capacity_>sample.size()?capacity_-sample.size():0));
         if(predictions<4)return;
@@ -946,6 +970,7 @@ private:
         }
     }
     void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
+        dense_startup_phase("gpu_placement_and_model_load");
         // Dense weights are used every token: fit a fixed CUDA suffix
         // within local memory policy, keep the other layers in CPU RAM.
         // Do not pretend this is an elastic MoE promotion pool.
@@ -1153,6 +1178,7 @@ private:
         // decode threads against the actual resident model, preserving the
         // configured batch thread count and greedy output. Explicit override
         // ROOTS_RAX_FIXED_THREADS=1 retains the requested decode count.
+        dense_startup_phase("cpu_thread_qualification");
         if(!dense_requested_threads_)dense_requested_threads_=threads_;
         threads_=dense_requested_threads_;
         llama_set_n_threads(context_.get(),int(threads_),int(batch_threads_));
@@ -1299,7 +1325,9 @@ private:
         const unsigned requested_verify=verify_count?arg_uint(verify_count,4,1024):(catalog_.dense&&!dense_pager_?24u:64u);
         need(long_input.size()<capacity_,"fixed verification prompt exceeds context");
         const unsigned long_predictions=std::min(requested_verify,unsigned(capacity_-long_input.size()));
+        dense_startup_phase("stock_throughput_qualification");
         const auto long_stock=generate(catalog_,nullptr,long_input,long_predictions);
+        dense_startup_phase("native_projection_audit");
         dense_rax_=std::make_unique<DenseRax>(dense_owner_,4,"all",catalog_.routed_resident);
         dense_audit_=true;
         std::uint64_t exact=0;std::size_t positions=0;
@@ -1469,6 +1497,7 @@ private:
                 if(catalog_.dense&&!tested_sparse&&sparse_budget&&!dense_rax_->hybrid_percent()&&
                     !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
                     tested_sparse=true;
+                    dense_startup_phase("sparse_q6_qualification");
                     const auto short_count=std::min(16u,long_predictions);
                     std::vector<Token> inputs;
                     std::vector<std::vector<float>> expected;
@@ -1504,6 +1533,7 @@ private:
                 }
                 // Exercise real graph replay and late-created JIT shapes
                 // before admitting this profile. Keep exact greedy parity.
+                dense_startup_phase("native_throughput_qualification");
                 const auto sustained=generate(catalog_,nullptr,long_input,long_predictions);
                 const bool sustained_parity=sustained.tokens==long_stock.tokens&&sustained.stopped==long_stock.stopped;
                 std::size_t long_first=0;

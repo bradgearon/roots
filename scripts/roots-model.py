@@ -1950,13 +1950,23 @@ def run_resident(a):
     last=None
     history=[]
     try:
-        decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
+        def startup_progress(message):
+            # Native diagnostic records only, not qualification-generated text.
+            if message.startswith("rax_startup_phase="):
+                print(" ROOTS / "+message.split("=",1)[1].replace("_"," "),flush=True)
+            else:
+                values=dict(part.split("=",1) for part in message.split() if "=" in part)
+                print(f"   {values.get('stage','working')}  {values.get('completed','?')}/{values.get('total','?')} tokens",flush=True)
+        decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic,
+                           startup_progress=startup_progress if quiet else None)
         startup=time.monotonic()-start
         if elastic_kv:require(decoder.status_data.get("kv_owner")=="rax_vmm","elastic KV unavailable; rebuild the paged RAX host")
         log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
-        if not a.benchmark or not tokens:
-            require(decoder.status_data.get("token_streaming")=="yes" and decoder.status_data.get("automatic_prediction_budget")=="yes",
-                "resident RAX host is outdated; rebuild roots-rax-host for token streaming and automatic generation")
+        require(decoder.status_data.get("token_streaming")=="yes",
+            "resident RAX host is outdated; rebuild roots-rax-host for token streaming")
+        if not tokens:
+            require(decoder.status_data.get("automatic_prediction_budget")=="yes",
+                "resident RAX host is outdated; rebuild roots-rax-host for automatic generation")
         # Never make a chat UI silently become a raw completion UI.
         if a.interactive and a.prompt_mode=="chat":
             require(decoder.status_data.get("chat_template_supported")=="yes",
@@ -1981,7 +1991,8 @@ def run_resident(a):
                 content="".join(ch for ch in chunk if ch in "\n\t" or
                     (ord(ch)>=32 and not 127<=ord(ch)<=159))
                 print(content,end="",flush=True)
-            streaming=not a.benchmark
+            # Benchmark the same streaming native API used for interactive chat.
+            streaming=True
             if a.interactive:print("\n ROOTS  /  generating...\n",flush=True)
             request=dict(prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0)
             if a.interactive and a.prompt_mode=="chat":
@@ -2051,7 +2062,8 @@ def run_resident(a):
         else:
             prompt=a.prompt or PROMPT
             samples=[]
-            for _ in range(a.benchmark or 1):
+            for index in range(a.benchmark or 1):
+                if a.benchmark:print(f"\n ROOTS / benchmark {index+1}/{a.benchmark} | generating...\n",flush=True)
                 result=complete(prompt)
                 samples.append(result["telemetry"]["tokens_per_second"])
             if a.benchmark:
