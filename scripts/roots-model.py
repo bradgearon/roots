@@ -1923,10 +1923,20 @@ def run_resident(a):
     a.threads=a.threads or 20
     a.threads_batch=a.threads_batch or 24
     a.exe=native_executable("roots-rax-host",a.host)
-    tokens=a.tokens or 128
+    tokens=a.tokens or (min(256,a.context//2) if a.interactive else 128)
     require(1<=tokens<=1024 and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
         1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
-    print("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api",flush=True)
+    quiet=a.interactive and not getattr(a,"verbose",False)
+    # Keep the native protocol and all diagnostics available, but out of the
+    # conversation. One retained process, no extra model or inference pass.
+    diagnostic=tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",errors="replace",
+        prefix="roots-rax-",suffix=".log",delete=False) if quiet else None
+    def log(message):
+        print(message,file=diagnostic,flush=True)
+    log("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api")
+    if quiet:
+        print("\n ROOTS / RAX  |  "+a.gguf.stem,flush=True)
+        print(" Loading model...",flush=True)
     start=time.monotonic()
     env=dict(os.environ)
     # Text instructions use the model’s embedded template, just like the chat API.
@@ -1934,19 +1944,67 @@ def run_resident(a):
     if a.prompt_mode is None:a.prompt_mode="chat"
     if a.prompt_mode!="chat":env["ROOTS_RAX_SKIP_CHAT_PROBE"]="1"
     else:env.pop("ROOTS_RAX_SKIP_CHAT_PROBE",None)
-    decoder=RaxDecoder(a,env=env)
+    decoder=None
+    last=None
     try:
-        print("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=(time.monotonic()-start)*1000)),flush=True)
+        decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
+        startup=time.monotonic()-start
+        log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
+        # Never make a chat UI silently become a raw completion UI.
+        if a.interactive and a.prompt_mode=="chat":
+            require(decoder.status_data.get("chat_template_supported")=="yes",
+                "embedded chat template unavailable; check native diagnostics and rebuild the RAX host if outdated")
+        if quiet:
+            print(f" Ready in {startup:.1f}s  |  {decoder.capacity:,} context  |  {a.prompt_mode} mode")
+            print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
             result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0))
-            print(result["content"],flush=True)
-            print("roots_resident_generation="+json.dumps(dict(result["telemetry"],
-                tokens_predicted=result["tokens_predicted"],tokens_evaluated=result["tokens_evaluated"])),flush=True)
+            telemetry=dict(result["telemetry"],tokens_predicted=result["tokens_predicted"],
+                tokens_evaluated=result["tokens_evaluated"])
+            if quiet:
+                log("roots_resident_generation="+json.dumps(telemetry))
+                print(f"\n ROOTS  /  {telemetry['tokens_per_second']:.1f} tok/s  |  {result['tokens_predicted']} tokens",flush=True)
+                # Avoid letting model-produced terminal control characters
+                # alter the prompt or terminal state. Preserve normal Unicode.
+                content="".join(ch for ch in result["content"] if ch in "\n\t" or
+                    (ord(ch)>=32 and not 127<=ord(ch)<=159))
+                print("\n"+content.strip()+"\n",flush=True)
+                if not result["stop"] and result["tokens_predicted"]>=tokens:
+                    print(" [output limit reached; /tokens N to adjust]\n",flush=True)
+            else:
+                print(result["content"],flush=True)
+                log("roots_resident_generation="+json.dumps(telemetry))
             return result
         if a.interactive:
-            for line in iter(lambda: input("> "),None):
-                if line=="/quit":break
-                if line:complete(line)
+            while True:
+                line=input(" You > " if quiet else "> ")
+                cmd=line.strip()
+                if cmd in ("/quit","/exit"):break
+                if cmd=="/help":
+                    print(" /stats  last generation metrics\n /log    native diagnostic log\n /tokens N  response token limit\n /quit   exit\n Prompts are independent; no conversation history is retained.",flush=True)
+                    continue
+                if cmd=="/stats":
+                    print(json.dumps(last["telemetry"],indent=2) if last else " No generation yet.",flush=True)
+                    continue
+                if cmd=="/log":
+                    print(diagnostic.name if diagnostic else " Diagnostics are printed to the console.",flush=True)
+                    continue
+                if cmd.startswith("/tokens "):
+                    try:
+                        new_tokens=int(cmd.split(maxsplit=1)[1])
+                        if not 1<=new_tokens<=min(1024,decoder.capacity-1):raise ValueError()
+                    except ValueError:
+                        print(f" Use /tokens N (1-{min(1024,decoder.capacity-1)}; prompt must also fit context).",flush=True)
+                        continue
+                    tokens=new_tokens
+                    print(f" Response limit: {tokens} tokens.",flush=True)
+                    continue
+                if not cmd:continue
+                try:
+                    last=complete(line)
+                except ValueError as exc:
+                    print(" Request rejected: "+str(exc),flush=True)
+                    if diagnostic:print(" Diagnostics: "+diagnostic.name,flush=True)
         else:
             prompt=a.prompt or PROMPT
             samples=[]
@@ -1959,10 +2017,16 @@ def run_resident(a):
                     decode_tps_median=statistics.median(samples),decode_tps_min=min(samples),decode_tps_max=max(samples),
                     same_retained_model=True)),flush=True)
         return 0
-    except EOFError:
+    except (EOFError,KeyboardInterrupt):
         return 0
+    except Exception:
+        if diagnostic:print(" Roots diagnostics: "+diagnostic.name,file=sys.stderr,flush=True)
+        raise
     finally:
-        decoder.close()
+        try:
+            if decoder is not None:decoder.close()
+        finally:
+            if diagnostic:diagnostic.close()
 
 def rct_launch(a,serve=False):
     p=json.loads(a.plan.read_text(encoding="utf-8"))
@@ -2406,7 +2470,8 @@ def main(argv=None):
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
     r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
-    r.add_argument("--interactive",action="store_true",help="Keep the native model loaded for independent prompts")
+    r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
+    r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
     r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)
