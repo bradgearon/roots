@@ -304,7 +304,17 @@ public:
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
         cognition_model_=std::filesystem::u8path(path).filename().string();
-        if(catalog_.fixed_resident()){initialize_dense(path,mp,capacity);return;}
+        if(catalog_.fixed_resident()){
+            try{initialize_dense(path,mp,capacity);}
+            catch(const std::exception& e){
+                if(!dense_pager_)throw;
+                std::cerr<<"rax_dense_worker_fallback=yes phase=qualification reason="<<e.what()<<std::endl;
+                retire_dense_model();vocab_=nullptr;nv_=0;qualification_values_=0;
+                qualified_=false;dense_profile_="stock";dense_admission_reason_="not_evaluated";
+                initialize_dense(path,mp,capacity,std::numeric_limits<unsigned>::max(),false);
+            }
+            return;
+        }
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -822,10 +832,13 @@ private:
                 dense_rax_->reset_backend_coverage();
                 dense_rax_->set_admission_profile(profile);
                 auto retry_without_glu=[&](){
-                    if(!dense_rax_->backend_glu_enabled())return;
-                    fresh_context();dense_rax_->disable_backend_glu();--trial;
+                    if(!dense_rax_->backend_pairs_enabled())return;
+                    const bool had_glu=dense_rax_->backend_glu_enabled();
+                    fresh_context();
+                    if(had_glu)dense_rax_->disable_backend_glu();else dense_rax_->disable_backend_pairs();
+                    --trial;
                     std::cout<<"rax_dense_group_fallback=yes profile="<<admission::name(profile)
-                        <<" route=native_pairs reason=group_token_parity"<<std::endl;
+                        <<" route="<<(had_glu?"native_pairs":"individual_reuse")<<std::endl;
                 };
                 const auto eligible=dense_rax_->admission_count();
                 if(!eligible)continue;
@@ -865,7 +878,7 @@ private:
                     saw_slow_profile=true;
                     std::cout<<"rax_dense_profile_rejected=yes profile="<<admission::name(profile)
                         <<" reason=minimum_throughput"<<std::endl;
-                    continue;
+                    retry_without_glu();continue;
                 }
                 dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
