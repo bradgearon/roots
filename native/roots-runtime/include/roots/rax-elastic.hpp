@@ -214,7 +214,7 @@ class Provider final:public mixed::TensorProvider {
     }
 #endif
     struct Segment{mem::fabric::native_span span;uint32_t first,rows;bool gpu;};
-    uint64_t calls_=0,cpu_rows_=0,gpu_rows_=0,gpu_calls_=0,overlap_calls_=0;
+    uint64_t calls_=0,cpu_rows_=0,gpu_rows_=0,gpu_calls_=0,overlap_calls_=0,cpu_token_rows_ = 0;
     double cpu_ms_=0,gpu_ms_=0;
     static bool is_weight(const mixed::Binding& b){return b.base.hardware_id.starts_with("rax-weights-");}
     static bool matrix(const mixed::Tensor& t){
@@ -228,7 +228,7 @@ class Provider final:public mixed::TensorProvider {
         if(!p)throw std::runtime_error("RAX mapped native span");
         return static_cast<unsigned char*>(p);
     }
-    void cpu(const Segment& seg,isa::dtype dtype,uint32_t type,uint32_t cols,uint32_t tokens,
+    bool cpu(const Segment& seg,isa::dtype dtype,uint32_t type,uint32_t cols,uint32_t tokens,
              const unsigned char* input,unsigned char* output,uint32_t stride){
         auto start=std::chrono::steady_clock::now();
         auto* weights=ptr(seg.span);
@@ -236,12 +236,12 @@ class Provider final:public mixed::TensorProvider {
         const bool direct=seg.first==0&&seg.rows==stride;
         unsigned char* out=output;
         if(!direct){cpu_output_.resize(out_bytes);out=cpu_output_.data();}
-        rx::Plan p;
+        rx::Plan p;bool residual=false;
         if(type!=UINT32_MAX&&rx::prepare_plan(p,type,seg.rows,cols,1,rx::Route::fp32))
             {
                 std::span<const unsigned char> w(weights,mem::host_size(seg.span.length)),x(input,size_t(tokens)*cols*4);
                 std::span<unsigned char> y(out,out_bytes);
-                if(accelerated_)cpu_kernel_.run(p,w,x,y,tokens,workers_);
+                if(accelerated_)residual=cpu_kernel_.run(p,w,x,y,tokens,workers_);
                 else roots::rax2::cpu::submit_fp32(p,w,x,y,tokens,workers_);
             }
         else workers_.rows(seg.rows,[&](unsigned first,unsigned last){
@@ -258,7 +258,63 @@ class Provider final:public mixed::TensorProvider {
         });
         if(!direct)for(unsigned t=0;t<tokens;++t)
             std::memcpy(output+(uint64_t(t)*stride+seg.first)*4,out+uint64_t(t)*seg.rows*4,seg.rows*4);
-        cpu_rows_+=seg.rows;cpu_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        cpu_rows_+=seg.rows;cpu_token_rows_+=uint64_t(seg.rows)*tokens;
+        cpu_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        return residual;
+    }
+    // Each packed CPU projection is row-independent within a qualified
+    // numerical kernel. Cache a token's activation and output rather than
+    // the surrounding screen batch. Do not share FP32 with digit8, or
+    // substitute a different reduction path for a GPU/split projection.
+    void cpu_token_memo(const Segment& seg,isa::dtype dtype,uint32_t type,uint32_t cols,
+                        uint32_t tokens,const unsigned char* input,unsigned char* output,
+                        uint32_t rows,roots::rax2::operation_memo::Key key,const rx::Plan& plan){
+        const size_t nx=size_t(cols)*4,ny=size_t(rows)*4;
+        key[5]=1;
+        auto set_route=[&](bool residual){key[2]=uint64_t(type)|(uint64_t(residual?2:1)<<32);};
+        auto save_all=[&](bool residual){
+            set_route(residual);
+            for(unsigned t=0;t<tokens;++t)memo_.save(key,input+t*nx,nx,output+t*ny,ny);
+        };
+        auto selected=accelerated_?cpu_kernel_.qualified_route(plan,tokens):std::optional<bool>(false);
+        if(!selected){
+            // The first actual shape must still be qualified. Store only
+            // the route that really ran, not a predicted approximation.
+            save_all(cpu(seg,dtype,type,cols,tokens,input,output,rows));
+            return;
+        }
+        set_route(*selected);
+        std::vector<unsigned> missing;missing.reserve(tokens);
+        for(unsigned t=0;t<tokens;++t)
+            if(!memo_.find(key,input+t*nx,nx,output+t*ny,ny))missing.push_back(t);
+        if(missing.empty())return;
+        if(missing.size()==tokens){
+            save_all(cpu(seg,dtype,type,cols,tokens,input,output,rows));
+            return;
+        }
+        // Gather only misses. Keep the original batch's qualified kernel
+        // instead of running adaptive selection again on a smaller shape.
+        const auto start=std::chrono::steady_clock::now();
+        const auto n=unsigned(missing.size());
+        std::vector<unsigned char> packed(size_t(n)*nx),out(size_t(n)*ny);
+        for(unsigned j=0;j<n;++j)std::memcpy(packed.data()+j*nx,input+missing[j]*nx,nx);
+        auto* weights=ptr(seg.span);
+        if(!cpu_kernel_.run_selected(plan,{weights,mem::host_size(seg.span.length)},packed,out,n,workers_,*selected)){
+            // An invalid activation may reject digit8. As for ordinary
+            // adaptive execution, recompute the entire original batch in
+            // FP32; do not mix approximate and exact rows on fallback.
+            roots::rax2::cpu::submit_fp32(plan,{weights,mem::host_size(seg.span.length)},
+                {input,size_t(tokens)*nx},{output,size_t(tokens)*ny},tokens,workers_);
+            cpu_rows_+=rows;cpu_token_rows_+=uint64_t(rows)*tokens;
+            save_all(false);
+        }else{
+            cpu_rows_+=rows;cpu_token_rows_+=uint64_t(rows)*n;
+            for(unsigned j=0;j<n;++j){
+                auto t=missing[j];std::memcpy(output+t*ny,out.data()+j*ny,ny);
+                memo_.save(key,input+t*nx,nx,output+t*ny,ny);
+            }
+        }
+        cpu_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     }
 public:
     explicit Provider(mem::fabric& owner,unsigned workers):owner_(owner),workers_(workers){
@@ -310,7 +366,7 @@ public:
     uint64_t calls()const{return calls_;}
     uint64_t residual_calls()const{return cpu_kernel_.residual_calls();}
     uint64_t qualified_cpu_shapes()const{return cpu_kernel_.qualified();}
-    uint64_t cpu_rows()const{return cpu_rows_;}uint64_t gpu_rows()const{return gpu_rows_;}
+    uint64_t cpu_rows()const{return cpu_rows_;}uint64_t cpu_token_rows()const{return cpu_token_rows_;}uint64_t gpu_rows()const{return gpu_rows_;}
     uint64_t gpu_calls()const{return gpu_calls_;}uint64_t overlap_calls()const{return overlap_calls_;}
     double cpu_ms()const{return cpu_ms_;}double gpu_ms()const{return gpu_ms_;}
     bool supports(const mixed::Tensor& t,const std::vector<mixed::Binding>& b)const override{
@@ -336,7 +392,7 @@ public:
             {mixed::locate(b,x.address),x.address.bytes,false},
             {mixed::locate(b,y.address),y.address.bytes,true}};
         namespace memo=roots::rax2::operation_memo;
-        memo::Key key{};bool memoable=false,hit=false;
+        memo::Key key{};bool memoable=false,hit=false,row_memo=false;rx::Plan row_plan;
         // Lookup before allocating or growing GPU scratch. An exact
         // hit bypasses all transfers, kernel launches and weight reads.
         if(memo_limit_&&(!memo_token_limit_||shape.m<=memo_token_limit_)&&!mixed::binding(b,w.address.object).writable){
@@ -346,7 +402,15 @@ public:
                 auto [it,_]=sealed_versions_.try_emplace(allocation->ordinal(),allocation->version());
                 if(it->second!=allocation->version())return;
                 key={allocation->ordinal(),spans[0].offset,type,shape.n,shape.k,shape.m};
-                memoable=memo_.eligible(key,x.address.bytes,y.address.bytes);
+                // Only use shape-independent rows for one contiguous
+                // CPU-packed matrix with the tested independent arithmetic.
+                // Mixed/GPU paths retain the existing exact batch key.
+                auto row_key=key;row_key[5]=1;
+                row_memo=allocation->parts().size()==1&&!allocation->parts().front().gpu&&
+                    spans[0].length==uint64_t(shape.n)*row_bytes&&
+                    type!=UINT32_MAX&&rx::prepare_plan(row_plan,type,shape.n,shape.k,1,rx::Route::fp32)&&
+                    memo_.eligible(row_key,size_t(shape.k)*4,size_t(shape.n)*4);
+                memoable=!row_memo&&memo_.eligible(key,x.address.bytes,y.address.bytes);
                 if(memoable){
                     hit=memo_.find(key,ptr(spans[1]),x.address.bytes,ptr(spans[2]),y.address.bytes);
                     if(hit)spans[2].data->finish_mapped_write();
@@ -390,6 +454,10 @@ public:
                 cpu_parts.push_back(s);
             }
             auto* input=ptr(spans[1]);auto* output=ptr(spans[2]);
+            if(row_memo&&gpu_parts.empty()&&cpu_parts.size()==1&&cpu_parts.front().first==0&&cpu_parts.front().rows==shape.n){
+                cpu_token_memo(cpu_parts.front(),w.type,type,shape.k,shape.m,input,output,shape.n,key,row_plan);
+                spans[2].data->finish_mapped_write();return;
+            }
             auto run_cpu=[&]{for(auto& p:cpu_parts)cpu(p,w.type,type,shape.k,shape.m,input,output,shape.n);};
 #ifdef ROOTS_MOBILE_VULKAN
             if(!gpu_parts.empty()){
