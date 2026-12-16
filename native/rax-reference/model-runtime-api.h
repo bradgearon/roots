@@ -627,8 +627,19 @@ public:
                             if(k<=0||std::size_t(k)>suffix.size()-offset||
                                suffix.substr(offset,std::size_t(k))!=std::string_view(bytes,std::size_t(k)))break;
                             const auto attr=llama_vocab_get_attr(vocab_,tail[j]);
+                            const std::string_view marker(bytes,std::size_t(k));
+                            const auto* raw_template=llama_model_chat_template(loaded_.model.get(),nullptr);
+                            // Some vocabularies (Laguna included) declare
+                            // role delimiters as added but non-special tokens.
+                            // Accept one complete delimiter only if its exact
+                            // literal is in the model's own template.
+                            const bool tag=marker.size()>=3&&
+                                ((marker.front()=='<'&&marker.back()=='>')||
+                                 (marker.front()=='['&&marker.back()==']'));
+                            const bool template_boundary=tag&&raw_template&&
+                                std::string_view(raw_template).find(marker)!=std::string_view::npos;
                             if((attr&(LLAMA_TOKEN_ATTR_CONTROL|LLAMA_TOKEN_ATTR_USER_DEFINED))||
-                               llama_vocab_is_eog(vocab_,tail[j])){boundary=true;break;}
+                               llama_vocab_is_eog(vocab_,tail[j])||template_boundary){boundary=true;break;}
                             if(!std::all_of(bytes,bytes+k,whitespace))break;
                             offset+=std::size_t(k);
                         }
@@ -669,7 +680,7 @@ public:
             try{
                 auto ids=history_tokens(rendered);
                 if(ids.size()<capacity_&&reserve<=capacity_-ids.size()){
-                    if(chat_render_candidate_.empty())if(chat_render_candidate_.empty())chat_render_candidate_=std::move(rendered);return ids;
+                    chat_render_candidate_=std::move(rendered);return ids;
                 }
             }catch(const RequestError&){}
         }

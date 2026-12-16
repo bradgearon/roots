@@ -28,6 +28,22 @@ int main()try{
         need(restored.predict()==p);restored.finish();
         saved.pop_back();need(!restored.restore_profile(saved));
     }
+    // An interrupted live request must be checkpointable without
+    // changing its in-memory counters or applying decay twice.
+    {
+        Groups learner(2,false,256,8);
+        std::uint32_t ids[]={248,249,250,251,252,253,254,255};
+        learner.begin();learner.observe(0,ids,8);
+        Groups restored(2,false,256,8);
+        need(restored.restore_profile(learner.profile(true)));
+        need(restored.heat()[255]==1&&restored.refill_order(8).size()==8);
+        need(learner.heat()[255]==0&&learner.lookups()==1);
+        learner.observe(0,ids,8);learner.finish();
+        need(learner.heat()[255]==2);
+        learner.begin();learner.observe(0,ids,8);
+        need(restored.restore_profile(learner.profile(true))&&restored.heat()[255]==2);
+        learner.finish();need(learner.heat()==restored.heat());
+    }
     std::uint64_t cases=0;
     for(std::size_t layers=1;layers<=32;++layers){
         Groups g(layers);
