@@ -137,6 +137,62 @@ static void check_logits(const std::vector<std::vector<float>>& a,const std::vec
             check(std::isfinite(a[i][j])&&std::abs(a[i][j]-b[i][j])<=0.003+0.003*std::abs(b[i][j]),"elastic logit parity");
     }
 }
+static void independent_sequence_fixture(rt::plamo::Session& session){
+    auto& m=session.model();using Input=rt::plamo::Model::SequenceInput;
+    check(m.sequence_capacity()>=2,"independent lane capacity");
+    const std::array<uint32_t,6> a{1,8,11,12,8,13};
+    const std::array<uint32_t,3> b{1,12,11};
+    m.reset();
+    auto ref_a=m.advance(a);auto next_a=m.step(8);auto after_a=m.step(12);
+    m.reset();auto ref_b=m.advance(b);auto next_b=m.step(13);
+    m.reset(0);m.reset(1);
+    const std::array<Input,2> prefill{{{0,a,true},{1,b,true}}};
+    auto initial=m.advance_many(prefill);
+    check_logits(initial,{ref_a,ref_b});
+    check(m.position(0)==6&&m.position(1)==3,"isolated prefill positions");
+    std::vector<uint8_t> snapshot(m.checkpoint_bytes(3,true));
+    check(m.save_checkpoint(3,snapshot.data(),snapshot.size(),&initial[1],1)==snapshot.size(),"lane checkpoint");
+    const uint32_t ta=8,tb=13;
+    const std::array<Input,2> decode{{{0,std::span<const uint32_t>(&ta,1),true},{1,std::span<const uint32_t>(&tb,1),true}}};
+    check_logits(m.advance_many(decode),{next_a,next_b});
+    m.reset(1);std::vector<float> restored;
+    check(m.restore_checkpoint(3,snapshot.data(),snapshot.size(),restored,1)&&restored==initial[1],"isolated lane checkpoint restore");
+    check(m.position(0)==7&&m.position(1)==3,"lane restore did not affect neighbor");
+    const uint32_t tc=12;
+    const Input one{0,std::span<const uint32_t>(&tc,1),true};
+    check_logits(m.advance_many(std::span<const Input>(&one,1)),{after_a});
+    std::array<std::string,2> prompts{"hello","日本語"};
+    const std::array<unsigned,2> limits{1,3};
+    std::array<rt::plamo::Completion,2> serial;
+    for(unsigned i=0;i<2;++i)serial[i]=session.complete(prompts[i],limits[i]);
+    session.enable_prompt_memo(4*1024*1024);
+    std::array<unsigned,2> completions{};std::array<std::string,2> streamed;
+    auto results=session.complete_many(prompts,limits,[&](size_t lane,std::string_view prefix){
+        check(prefix.starts_with(streamed.at(lane)),"per-lane stream order");streamed[lane]=prefix;
+    },[&](size_t lane,const rt::plamo::Completion& out){
+        ++completions.at(lane);check(out.tokens==serial.at(lane).tokens,"independent sampled token parity");
+    });
+    auto warm=session.complete_many(prompts,limits);
+    for(unsigned i=0;i<2;++i){
+        check(completions[i]==1&&results[i].tokens==serial[i].tokens&&results[i].text==serial[i].text,"per-lane completion parity");
+        check(warm[i].prefill_tokens_reused==warm[i].prompt_tokens.size()&&warm[i].tokens==results[i].tokens,"batched prompt memo replay");
+    }
+    std::cout<<"roots_plamo_independent_sequences=yes local_ring=yes isolated_kv=yes stream_parity=yes prompt_memo=yes"<<std::endl;
+}
+static void sequence_cpu_fixture(const std::filesystem::path& path){
+    mem::fabric f;rt::dma::map_ram(f,"ram",32ull*1024*1024);rt::MixedRaxCpuProvider cpu(4);
+    rt::plamo::Session session(path,f,"ram",cpu,16,16,{},false,4);
+    auto& m=session.model();
+    const std::array<uint32_t,3> a{1,8,11},b{1,12,13};
+    m.reset();auto start=cpu.rax_calls();m.advance(a);m.reset();m.advance(b);
+    const auto serial=cpu.rax_calls()-start;
+    m.reset(0);m.reset(1);start=cpu.rax_calls();
+    const std::array<rt::plamo::Model::SequenceInput,2> inputs{{{0,a,true},{1,b,true}}};
+    m.advance_many(inputs);
+    check((cpu.rax_calls()-start)*2==serial,"shared projection submissions");
+    independent_sequence_fixture(session);
+    std::cout<<"roots_plamo_shared_projection=yes serial_calls="<<serial<<" batch_calls="<<serial/2<<std::endl;
+}
 static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
     namespace ep=roots::rax2::elastic;
     const auto selection=ep::parse("gpu@auto+elastic+workers");
@@ -212,7 +268,7 @@ static void elastic_gpu_fixture(const std::filesystem::path& path,const std::vec
     pool->fraction=.5;pool->gpu_range=1024; // force multiple row chunks
     er::Placement place(f,pool);er::Provider p(f,4,device,"vk-scratch",1024*1024,device.storage_range());
     p.enable_operation_memo(4*1024*1024);
-    rt::plamo::Session session(path,f,"ram",p,64,64,[&](auto type,auto cols){return place.endpoint(type,cols);});
+    rt::plamo::Session session(path,f,"ram",p,64,64,[&](auto type,auto cols){return place.endpoint(type,cols);},false,4);
     check_logits(inspect(session),ref);
     check(pool->gpu_used&&pool->ram_used&&p.cpu_rows()&&p.gpu_rows()&&p.overlap_calls(),"actual CPU/GPU overlap");
     session.model().reset();auto cold=session.model().step(1);
@@ -221,6 +277,7 @@ static void elastic_gpu_fixture(const std::filesystem::path& path,const std::vec
     check(cold==warm&&p.gpu_calls()==gpu_before&&p.cpu_rows()==cpu_before&&p.operation_memo().hits()>memo_before,
           "GPU/CPU memo hit bypass");
     std::cout<<"roots_rax_elastic_memo=yes gpu_dispatches_avoided=yes"<<std::endl;
+    independent_sequence_fixture(session);
     std::cout<<"roots_plamo_elastic_split=yes overlap_calls="<<p.overlap_calls()
              <<" cpu_rows="<<p.cpu_rows()<<" gpu_rows="<<p.gpu_rows()
              <<" subgroup="<<device.subgroup_size()<<std::endl;
@@ -274,6 +331,7 @@ int main(int argc,char** argv)try{
         struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;auto cache=p;cache+=".rax-cache";std::filesystem::remove_all(cache,ec);std::filesystem::remove(p,ec);}} cleanup{path};
         auto ref=cpu_fixture(path);
         elastic_cpu_fixture(path,ref);
+        sequence_cpu_fixture(path);
 #if defined(__linux__) && !defined(__ANDROID__)
         if(argc==3)persistent_fixture(path);
 #endif
