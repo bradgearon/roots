@@ -2,10 +2,11 @@
 // The pageable kernel contract is defined by metadata and tensor geometry,
 // not the name of an architecture. Keep unsupported types fully backed.
 #include "gguf.h"
+#include "../rax-plan.h"
 #include <string>
 #include <string_view>
 namespace roots::rax2::routed_connector {
-inline constexpr unsigned max_experts=1024,max_active_experts=1024,max_tensors=256;
+inline constexpr unsigned max_experts=runtime::max_routed_experts,max_active_experts=runtime::max_routed_slots;
 inline unsigned route_slots(const gguf_context* meta){
     const auto a=gguf_find_key(meta,"general.architecture");
     if(a<0||gguf_get_kv_type(meta,a)!=GGUF_TYPE_STRING)return 0;

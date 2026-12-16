@@ -65,7 +65,7 @@ int main()try{
         }
     }
     // High expert IDs and a different top-k must not alias Gemma's bank.
-    for(unsigned experts:{256u,512u,1024u}){
+    for(unsigned experts:{256u,512u,1024u,2048u,8192u}){
         const unsigned active=10;
         Groups generic(2,false,experts,active);
         std::vector<std::uint32_t> ids(active);
@@ -75,6 +75,19 @@ int main()try{
         Groups restored(2,false,experts,active);need(restored.restore_profile(generic.profile()));
         need(restored.heat()==generic.heat()&&restored.refill_order(20).size()==20);
         ++cases;
+    }
+    // Exercise both previous ceilings simultaneously, including a
+    // high expert ID and a high projection ordinal across restoration.
+    {
+        Groups large(513,true,2049,12);
+        std::uint32_t ids[]={2037,2038,2039,2040,2041,2042,2043,2044,2045,2046,2047,2048};
+        large.begin();large.observe(512,ids,12);large.observe(512,ids,12);large.finish();
+        need(!large.predictive()&&large.hits()==1&&large.heat().back()==2);
+        auto order=large.refill_order(12);
+        need(order.size()==12&&order.back()==513ull*2049-1);
+        Groups restored(513,false,2049,12);
+        need(restored.restore_profile(large.profile())&&restored.heat()==large.heat());
+        need(restored.refill_order(12)==order);++cases;
     }
     std::cout<<"rax_ready_groups_validated=yes cases="<<cases<<" bounded_groups=yes model_local=yes slot_independent=yes\n";
     return 0;

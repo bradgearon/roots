@@ -9,16 +9,19 @@ int main()try{
     constexpr unsigned nx=8,ni=2,ny=4;
     const auto words=record_words(nx,ni,ny);
     need(words==15&&slots_for(30*words*4*128,30,words)==128&&slots_for(0,30,words)==0);
-    need(!record_words(0,ni,ny)&&!record_words(nx,1025,ny));
+    need(!record_words(0,ni,ny)&&record_words(nx,1025,ny)==1+nx+1025+ny);
+    need(!record_words(UINT32_MAX,1,1)&&!record_words(1,UINT32_MAX,1));
     need(slots_for(30ull*words*4*8192,30,words)==8192);
-    for(unsigned projections:{78u,128u,256u}){
+    for(unsigned projections:{78u,128u,256u,513u,1024u,4096u}){
         const auto stride=record_words(2048,8,8*512);
         const auto budget=256ull*1024*1024;
         const auto slots=slots_for(budget,projections,stride);
         need(slots>0&&std::uint64_t(slots)*projections*stride*4<=budget);
         need(replay_window(slots)>0&&replay_window(slots)<=slots);
     }
-    need(!slots_for(256ull*1024*1024,257,words));
+    need(slots_for(256ull*1024*1024,257,words)>0);
+    need(slots_for(256ull*1024*1024,SIZE_MAX,words)==0);
+    need(slots_for(UINT64_MAX,1,SIZE_MAX)==0);
     need(replay_window(0)==0&&replay_window(1)==1&&replay_window(100)==50&&replay_window(4096)==128);
     for(unsigned count:{1u,2u,3u,4u,5u,7u,158u,4096u,UINT32_MAX}){
         for(std::uint32_t h:{0u,1u,17u,UINT32_MAX}){

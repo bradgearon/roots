@@ -22,9 +22,9 @@ bool prepare_routed(RoutedPlan& out,std::uint32_t type,std::uint32_t rows,
         std::uint32_t input_vectors,Route route) noexcept {
     out={};Plan p;
     if((!shared_policy(route)&&route!=Route::q8_1_ordered)||!prepare(p,type,rows,cols,experts,route)||
-       !slots||slots>experts||(input_vectors!=1&&input_vectors!=slots))return false;
-    // Existing matrix bounds (65536 dimensions, 1024 experts) make
-    // each product fit uint64; check size_t before converting.
+       !slots||slots>experts||slots>max_routed_slots||(input_vectors!=1&&input_vectors!=slots))return false;
+    // Matrix dimensions and the CUDA grid-Y limit bound these
+    // products; check size_t before converting.
     std::uint64_t sizes[]={std::uint64_t(cols)*input_vectors*4,
         std::uint64_t(rows)*slots*4,std::uint64_t(slots)*4,
         std::uint64_t(slots)*4,std::uint64_t(p.workspace_bytes)*input_vectors};
@@ -1022,7 +1022,7 @@ cudaError_t submit_routed_indirect_compact(const RoutedPlan& p,const ExpertRegio
         void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream) noexcept{
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||!(p==canonical)||
-       p.slots>1024||m.expert_bytes%4||m.expert_bytes/4>0xffffffffu||
+       p.slots>max_routed_slots||m.expert_bytes%4||m.expert_bytes/4>0xffffffffu||
        m.expert_bytes>SIZE_MAX/p.slots||table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion)||
        materialized_table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion)||staged_bytes<m.expert_bytes*p.slots||
        input_bytes<p.input_bytes||id_bytes<p.id_bytes||output_bytes<p.output_bytes||

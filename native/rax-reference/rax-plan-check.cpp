@@ -6,6 +6,9 @@ using namespace roots::rax2::runtime;
 static void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 int main()try{
     Plan p{};
+    require(prepare_plan(p,12,512,2048,8192,Route::q8_1_shared),"large metadata-derived expert bank");
+    require(p.experts==8192&&p.weight_bytes==p.expert_bytes*8192,"large bank checked extent");
+    require(!prepare_plan(p,12,512,2048,UINT32_MAX,Route::q8_1_shared),"signed graph ID bound");
     require(prepare_plan(p,12,1408,2816,128,Route::q8_1_shared),"Gemma routed gate/up");
     require(p.expert_bytes==2230272&&p.weight_bytes==285474816&&p.workspace_bytes==4224,"Gemma packed geometry");
     require(prepare_plan(p,8,262144,32,1,Route::q8_1_ordered),"dense upper row limit");

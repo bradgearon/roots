@@ -151,7 +151,7 @@ int main(int argc,char** argv)try{
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
     need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
-    const auto layers=arg_uint(argv[2],1,256),capacity=arg_uint(argv[3],128,131072);
+    const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
     llama_backend_init();struct Guard{~Guard(){llama_backend_free();}}guard;

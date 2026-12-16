@@ -359,7 +359,7 @@ public:
                 gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
             if(metadata){
                 const auto layers=roots::model::describe(metadata.get()).blocks;
-                if(layers&&layers<256&&unsigned(mp.n_gpu_layers)<layers+1){
+                if(layers&&layers<unsigned(INT32_MAX)&&unsigned(mp.n_gpu_layers)<layers+1){
                     auto candidate=inspect_catalog(path,selection,layers+1,true);
                     if(!candidate.fixed_resident()&&candidate.weight_bytes>=catalog_.weight_bytes){
                         std::set<std::string> omitted;
@@ -428,13 +428,21 @@ public:
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
                 const auto slots=roots::rax2::operation_memo::slots_for(limit,catalog_.specs.size(),stride);
-                need(slots>0,"operation memo budget cannot hold one record per tensor");
-                catalog_.operation_memo_slots=slots;
-                catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
-                std::cout<<"rax_operation_memo_configured=yes slots_per_tensor="<<slots
-                    <<" ram_bytes="<<catalog_.operation_memo_bytes
-                    <<" replay_window_tokens="<<roots::rax2::operation_memo::replay_window(slots)
-                    <<" budget_policy="<<(setting?"explicit":"bounded_default")<<std::endl;
+                if(!slots){
+                    // An optional memo must not prevent a valid larger
+                    // catalog from running. An explicit inadequate budget
+                    // remains an actionable configuration error.
+                    need(!setting,"operation memo budget cannot hold one record per projection");
+                    std::cout<<"rax_operation_memo_configured=no reason=insufficient_budget"
+                        <<" projections="<<catalog_.specs.size()<<" budget_bytes="<<limit<<std::endl;
+                }else{
+                    catalog_.operation_memo_slots=slots;
+                    catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
+                    std::cout<<"rax_operation_memo_configured=yes slots_per_tensor="<<slots
+                        <<" ram_bytes="<<catalog_.operation_memo_bytes
+                        <<" replay_window_tokens="<<roots::rax2::operation_memo::replay_window(slots)
+                        <<" budget_policy="<<(setting?"explicit":"bounded_default")<<std::endl;
+                }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
          // Model metadata and non-expert tensors must exist before creating

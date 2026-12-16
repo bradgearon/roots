@@ -22,6 +22,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <optional>
 
 namespace rax_page {
 namespace mem=roots::memory;
@@ -102,7 +103,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     const auto tilde=text.find('~');
     if(tilde!=std::string_view::npos){
         need(out.workers,"separate reference placement requires +workers");
-        out.reference_layers=decimal(text.substr(tilde+1),1,256);text=text.substr(0,tilde);
+        out.reference_layers=decimal(text.substr(tilde+1),1,unsigned(INT32_MAX));text=text.substr(0,tilde);
     }
     const auto at=text.find('@');
     auto selector=text.substr(0,at);
@@ -113,21 +114,23 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     }
     need(!out.auto_budget||out.workers,"@auto requires +workers");
     std::vector<std::string> names;
+    std::optional<std::pair<unsigned,unsigned>> explicit_range;
     if(selector=="gpu"||selector=="resident"){
         need(out.workers&&gpu_layers&&at!=std::string_view::npos,"gpu selector requires GPU placement and worker budget");
         need(selector!="resident"||allow_dense,"resident selector requires the model API");
     }else if(selector.starts_with("blk.")){
         const auto dot=selector.find('.',4);
         need(dot!=std::string_view::npos&&roots::rax2::routed_connector::projection_name(selector),"select exact routed gate/up tensor");
-        auto layer=decimal(selector.substr(4,dot-4),0,255);
+        auto layer=decimal(selector.substr(4,dot-4),0,unsigned(INT32_MAX-1));
         names.push_back("blk."+std::to_string(layer)+std::string(selector.substr(dot)));
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
         need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive|+ready|+elastic|+elastic+workers|+compact]");
-        auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
-        need(first<=last&&last-first<32,"page layer range bounds (max 32)");
-        for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
+        auto first=decimal(selector.substr(0,dash),0,unsigned(INT32_MAX-1)),
+             last=decimal(selector.substr(dash+1),0,unsigned(INT32_MAX-1));
+        need(first<=last,"page layer range bounds");
+        explicit_range=std::make_pair(first,last);
     }
     out.file_bytes=std::filesystem::file_size(path);
     ggml_context* raw_tensors=nullptr;
@@ -135,6 +138,13 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         gguf_init_from_file(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
     std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
+    if(explicit_range){
+        const auto structure=roots::model::describe(meta.get());
+        const auto [first,last]=*explicit_range;
+        need(last<structure.blocks&&std::uint64_t(last)-first+1<=std::uint64_t(gguf_get_n_tensors(meta.get())),
+            "explicit projection range exceeds model metadata");
+        for(auto i=first;i<=last;++i)names.push_back(roots::rax2::routed_connector::gate_up_name(i));
+    }
     if(selector=="gpu"||selector=="resident"){
         // Match the pinned llama suffix placement: select all supported
         // gate/up expert tensors within the requested GPU layer suffix.
@@ -142,7 +152,8 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         const auto structure=roots::model::describe(meta.get());
         need(!structure.architecture.empty(),"GGUF architecture");
         const auto layers=structure.blocks;
-        need(layers&&layers<=256,"GGUF layer count");
+        need(layers&&layers<unsigned(INT32_MAX)&&std::uint64_t(layers)<=std::uint64_t(gguf_get_n_tensors(meta.get())),
+            "GGUF layer count exceeds model tensor directory or loader index extent");
         const auto first=layers-std::min(layers,gpu_layers);
         // Group compatible tensors before omitting anything. A mapped pool has
         // uniform slot and operation-memo strides; other groups stay resident.
@@ -170,11 +181,13 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         }
         std::uint64_t best=0;
         for(const auto& [geometry,group]:groups){
-            const auto count=std::min(group.size(),std::size_t(roots::rax2::routed_connector::max_tensors));
+            const auto count=group.size();
+            need(count&&count<=UINT64_MAX/group.front().weight_bytes,"routed projection group extent");
             const auto bytes=group.front().weight_bytes*count;
+            need(bytes<=out.file_bytes,"routed projection group exceeds model file");
             if(bytes<=best)continue;
             best=bytes;names.clear();
-            for(auto it=group.end()-count;it!=group.end();++it)names.push_back(it->name);
+            for(const auto& spec:group)names.push_back(spec.name);
         }
         std::cout<<"rax_routed_catalog=yes geometry_groups="<<groups.size()
             <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
@@ -275,6 +288,11 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     std::sort(ranges.begin(),ranges.end());
     for(std::size_t i=1;i<ranges.size();++i)need(ranges[i-1].second<=ranges[i].first,"overlapping expert source extents");
     need(!out.specs.empty(),"empty page catalog");
+    const auto expert_count=std::size_t(out.experts());
+    // All per-expert metadata and pointers must be addressable.
+    need(expert_count&&out.specs.size()<=SIZE_MAX/expert_count/sizeof(rt::ExpertRegion)&&
+        out.specs.size()<=std::vector<rt::ExpertRegion>().max_size()/expert_count,
+        "routed catalog exceeds addressable expert table");
     std::cout<<"rax_expert_geometry=yes experts="<<out.experts()<<" active_experts="<<out.active_experts()
         <<" rows="<<out.specs.front().rows<<" cols="<<out.specs.front().cols<<" format="<<out.packed_format()<<std::endl;
     if(out.workers)out.budget=std::min(out.budget,out.weight_bytes);
