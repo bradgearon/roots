@@ -11,6 +11,9 @@ struct roots_kv_vmm_stats {
     std::uint64_t reserved_bytes, committed_bytes, buffers, growth_events, fallback_buffers;
     unsigned prepared_cells;
 };
+struct roots_kv_vmm_activity_stats {
+    std::uint64_t bulk_tiles=0,guarded_tiles=0,mma_tiles=0,masked_rows=0,enabled_buffers=0;
+};
 
 extern "C" {
 roots_kv_vmm_owner* roots_kv_vmm_create();
@@ -20,6 +23,9 @@ bool roots_kv_vmm_set_allocating(bool);
 std::size_t roots_kv_vmm_required(roots_kv_vmm_owner*, unsigned cells);
 bool roots_kv_vmm_commit(roots_kv_vmm_owner*, unsigned cells);
 roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner*);
+// Diagnostic only, cumulative device execution counters read at a retired
+// request boundary. No per-token host readback.
+roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv_vmm_owner*);
 bool roots_kv_vmm_prepare_tensor(const ggml_tensor*, unsigned cells);
 }
 

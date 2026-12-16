@@ -22,6 +22,7 @@ struct roots_kv_vmm_buffer {
     std::vector<unsigned char> mapped;
     std::vector<tensor_range> tensors;
     std::vector<mapping> mappings;
+    roots::rax2::kv_mesh::tma::Counters* attention_activity=nullptr;
     roots_kv_vmm_buffer(roots_kv_vmm_owner* o,int d,CUdeviceptr a,size_t n,size_t g):
         owner(o),device(d),address(a),reserved(n),gran(g),mapped(n/g,0){}
 };
@@ -43,10 +44,31 @@ extern "C" bool roots_kv_vmm_set_allocating(bool enabled){
 extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
     return o?o->stats:roots_kv_vmm_stats{};
 }
+static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor* t){
+    if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return nullptr;
+    auto* c=static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context);
+    return c->roots_kv?c->roots_kv->attention_activity:nullptr;
+}
+extern "C" roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv_vmm_owner* owner){
+    roots_kv_vmm_activity_stats total{};
+    if(!owner)return total;
+    int previous=-1;CUDA_CHECK(cudaGetDevice(&previous));
+    for(const auto* b:owner->buffers)if(b->attention_activity){
+        ggml_cuda_set_device(b->device);
+        CUDA_CHECK(cudaDeviceSynchronize()); // diagnostics at retirement only
+        roots::rax2::kv_mesh::tma::Counters value{};
+        CUDA_CHECK(cudaMemcpy(&value,b->attention_activity,sizeof(value),cudaMemcpyDeviceToHost));
+        total.bulk_tiles+=value.bulk;total.guarded_tiles+=value.guarded;
+        total.mma_tiles+=value.mma;total.masked_rows+=value.masked_rows;++total.enabled_buffers;
+    }
+    if(previous>=0)ggml_cuda_set_device(previous);
+    return total;
+}
 static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
     if(!b)return;
     ggml_cuda_set_device(b->device);
     CUDA_CHECK(cudaDeviceSynchronize());
+    if(b->attention_activity)CUDA_CHECK(cudaFree(b->attention_activity));
     for(const auto& m:b->mappings){
         CU_CHECK(cuMemUnmap(b->address+m.offset,m.bytes));
         b->owner->stats.committed_bytes-=m.bytes;
@@ -178,6 +200,15 @@ static ggml_backend_buffer_t roots_kv_vmm_try_alloc(ggml_backend_buffer_type_t b
         if(c){c->dev_ptr=nullptr;delete c;}
         delete backing;CU_CHECK(cuMemAddressFree(addr,reserved));
         ++o->stats.fallback_buffers;return nullptr;
+    }
+    // Optional instrumentation is allocated before graph capture and
+    // shares the actual KV allocation lifetime. Normal decode has no
+    // per-tile atomics or trace readback.
+    if(roots_rax_attention_tma_requested()&&roots_rax_attention_tma_trace_requested()){
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&backing->attention_activity),
+            sizeof(roots::rax2::kv_mesh::tma::Counters)));
+        CUDA_CHECK(cudaMemset(backing->attention_activity,0,sizeof(roots::rax2::kv_mesh::tma::Counters)));
+        CUDA_CHECK(cudaDeviceSynchronize());
     }
     c->roots_kv=backing;
     o->stats.reserved_bytes+=reserved;++o->stats.buffers;

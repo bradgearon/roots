@@ -8,6 +8,9 @@
 #include <climits>
 #include <cstring>
 
+// The allocation owner lives later in the generated ggml CUDA source.
+// Its optional diagnostics pointer is stable for the graph's lifetime.
+static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor*);
 static thread_local bool roots_attention_recursive=false;
 static thread_local roots_rax_attention_stats roots_attention_stats{};
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept {
@@ -99,7 +102,8 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
     if(use_tma){
-        CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream()));
+        CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
+            roots_kv_vmm_tma_counters(k)));
         ++roots_attention_stats.tma_nodes;
         if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
     }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));

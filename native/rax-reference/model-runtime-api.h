@@ -61,6 +61,7 @@ struct Completion {
     roots_rax_attention_stats attention_stats{};
     bool kv_vmm=false;
     roots_kv_vmm_stats kv_stats{};
+    roots_kv_vmm_activity_stats kv_activity{};
     bool prompt_memo_enabled=false;
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
@@ -1158,6 +1159,8 @@ private:
             attention_after.tma_map_hits-attention_before.tma_map_hits,
             attention_after.tma_map_encodes-attention_before.tma_map_encodes,
             attention_after.tma_mma_nodes-attention_before.tma_mma_nodes};
+        if(kv_owner_&&roots_rax_attention_tma_requested()&&roots_rax_attention_tma_trace_requested())
+            out.kv_activity=roots_kv_vmm_read_activity(kv_owner_.get());
         return out;
     }
     void retire_dense_model(){

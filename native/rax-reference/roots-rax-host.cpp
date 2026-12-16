@@ -133,6 +133,11 @@ void reply(const Completion& c){
         <<" rax_kv_tma_map_hits="<<c.attention_stats.tma_map_hits
         <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes
         <<" rax_kv_tma_mma_host_submissions="<<c.attention_stats.tma_mma_nodes;
+    if(c.kv_activity.enabled_buffers)std::cout<<" rax_kv_tma_trace_buffers="<<c.kv_activity.enabled_buffers
+        <<" rax_kv_tma_bulk_tiles_total="<<c.kv_activity.bulk_tiles
+        <<" rax_kv_tma_guarded_tiles_total="<<c.kv_activity.guarded_tiles
+        <<" rax_kv_tma_mma_tiles_total="<<c.kv_activity.mma_tiles
+        <<" rax_kv_tma_masked_rows_total="<<c.kv_activity.masked_rows;
     if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
         <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
         <<" kv_committed_bytes="<<c.kv_stats.committed_bytes
