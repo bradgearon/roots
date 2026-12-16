@@ -58,33 +58,46 @@ ROOTS_MEMO_HD inline unsigned retained_victim(std::uint32_t hash,Bucket b,std::u
 ROOTS_MEMO_HD inline void reward(std::uint32_t* scores,unsigned i){
     if(scores&&scores[i]<15)++scores[i];
 }
-// Scan-resistant admission: every operation is looked up. Prefer
-// early executed positions (the proven replayable working set) and
-// reward actually repeated keys. Later one-off keys can use empty
-// slots, but cannot evict a better candidate merely by arriving later.
+// Scan-resistant, key-based admission. Stable sampling of first-seen
+// keys prevents a long sequential scan from evicting every candidate
+// before its next use. Actual hits are preferred over first-seen
+// candidates. Request position and prefill/decode do not affect rank.
+// The fingerprint is a policy hint only; it never authorizes a hit.
 inline constexpr std::uint32_t repeat_bit=0x80000000u;
 inline constexpr std::uint32_t observed_bit=0x40000000u;
-inline constexpr std::uint32_t priority_mask=0x3fffffffu;
-ROOTS_MEMO_HD inline std::uint32_t prefix_priority(std::uint64_t position){
-    return priority_mask-std::uint32_t(position<priority_mask-1?position:priority_mask-1);
+inline constexpr std::uint32_t age_mask=0x30000000u;
+inline constexpr std::uint32_t age_step=0x10000000u;
+inline constexpr std::uint32_t priority_mask=0x0fffffffu;
+ROOTS_MEMO_HD inline std::uint32_t key_priority(std::uint32_t fp){
+    const auto p=mix(fp,0x85ebca6bu)&priority_mask;
+    return p?p:1;
 }
-// Keep proven reuse protected through the next request, but do not
-// allow a table to become permanently locked by historical hits.
+ROOTS_MEMO_HD inline std::uint32_t retention_value(std::uint32_t score){
+    return score&(repeat_bit|priority_mask);
+}
+ROOTS_MEMO_HD inline std::uint32_t admitted_priority(std::uint32_t priority){
+    return observed_bit|priority;
+}
+// Age at request boundaries, not during a scan. A newly stored or
+// reused entry remains a candidate across intervening requests; an
+// inactive entry eventually loses its admission protection, without
+// invalidating its exact record or changing the persistent record ABI.
 inline std::uint32_t retire_priority(std::uint32_t score)noexcept{
-    return (score&priority_mask)|((score&observed_bit)?repeat_bit:0u);
+    if(score&observed_bit)return retention_value(score);
+    if(!(score&priority_mask)||(score&age_mask)==age_mask)return 0;
+    return (score&priority_mask)|((score&age_mask)+age_step);
 }
 ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
         const std::uint32_t* scores,std::uint32_t priority,unsigned count){
     unsigned choice=victim(hash,b);
     for(unsigned j=0;j<b.width;++j){
-        const auto at=b.first+j;if(scores[at]<scores[choice])choice=at;
+        const auto at=b.first+j;
+        if(retention_value(scores[at])<retention_value(scores[choice]))choice=at;
     }
-    return priority>scores[choice]?choice:count;
+    return priority>retention_value(scores[choice])?choice:count;
 }
 ROOTS_MEMO_HD inline void priority_reward(std::uint32_t* scores,unsigned index,std::uint32_t priority){
-    if(!scores)return;
-    const auto old=scores[index]&priority_mask;
-    scores[index]=repeat_bit|observed_bit|(old>priority?old:priority);
+    if(scores)scores[index]=repeat_bit|observed_bit|priority;
 }
 inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std::size_t output_words){
     // Canonical plans are much smaller. Bound the calculation even
