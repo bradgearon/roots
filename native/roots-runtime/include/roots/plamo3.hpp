@@ -603,6 +603,20 @@ public:
         model_.reset();std::vector<float> logits;
         auto start=clock::now();
         std::vector<int32_t> ids(r.prompt_tokens.begin(),r.prompt_tokens.end());
+        // Save the exact stable translation template boundary in addition
+        // to geometric prefixes. Verify token equality because unigram
+        // segmentation can otherwise merge across a textual boundary.
+        size_t header_tokens=0;
+        if(prefixes_){
+            constexpr std::string_view input="<|plamo:tag|>input",msg="<|plamo:msg|>";
+            const auto marker=prompt.find(input);
+            const auto at=marker==std::string::npos?std::string::npos:prompt.find(msg,marker+input.size());
+            if(at!=std::string::npos){
+                auto header=tokenizer_.encode(std::string_view(prompt).substr(0,at+msg.size()),true,true);
+                if(header.size()<ids.size()&&std::equal(header.begin(),header.end(),r.prompt_tokens.begin()))
+                    header_tokens=header.size();
+            }
+        }
         size_t reused=0;
         if(prefixes_){
             const auto n=prefixes_->match(ids),m=complete_prompts_->match(ids,true);
@@ -627,6 +641,8 @@ public:
                 // with no extra prompt split or repeated model execution.
                 for(size_t pos=8;pos<=i&&pos<ids.size();pos*=2)
                     if(pos>first)capture(*prefixes_,ids,unsigned(pos));
+                if(header_tokens>first&&header_tokens<=i&&(header_tokens&(header_tokens-1))!=0)
+                    capture(*prefixes_,ids,unsigned(header_tokens));
                 if(i==ids.size())capture(*complete_prompts_,ids,unsigned(i),&logits);
                 else capture(*prefixes_,ids,unsigned(i));
                 r.cache_save_ms+=std::chrono::duration<double,std::milli>(clock::now()-began).count();
