@@ -78,6 +78,10 @@ int verify_kv_vmm(){
     buffer.reset();
     const auto freed=roots_kv_vmm_query(owner.get());
     need(!freed.buffers&&!freed.committed_bytes&&!freed.reserved_bytes,"KV test physical retirement");
+    // A fresh context/owner must start at zero, not inherit the old
+    // prepared-cell watermark. Dense startup repeatedly recreates contexts.
+    owner.reset(roots_kv_vmm_create());
+    need(bool(owner)&&roots_kv_vmm_query(owner.get()).prepared_cells==0,"KV test fresh owner watermark");
     std::cout<<"rax_kv_vmm_check=yes stable_addresses=yes retained_data=yes zero_new_pages=yes"
         <<" initial_bytes="<<first.committed_bytes<<" grown_bytes="<<grown.committed_bytes
         <<" reserved_bytes="<<grown.reserved_bytes<<" fully_released=yes"<<std::endl;
