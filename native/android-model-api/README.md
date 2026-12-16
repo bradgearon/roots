@@ -235,3 +235,41 @@ Use the same French sample, context and workspace in the standalone
 benchmark with `--ctx 4096 --app-profile 1 --repeat 3`. This compares
 native execution but does not reproduce the app's Android scheduling
 group or Java/overlay work.
+
+#### Visible-screen sequence batching
+
+The embedded JNI model owner supports up to four independent sequence
+lanes sharing packed weights, projection workspaces, and one worker pool.
+The memory planner accounts for each lane's KV and terminal logits and
+reduces lane count if it cannot fit the requested capacity. The 4096
+context remains per sequence; the 512-token workspace is shared.
+
+The overlay admits up to four visible jobs. The local translation
+provider coalesces arrivals for 45 ms and runs a bounded batch. Each
+sequence keeps isolated causal KV positions, prompt checkpoints, output,
+EOS, streaming and completion callbacks. Batched prefill flattens token
+rows for each layer's projection; decode projects the next token from
+each active lane together. Short completed lanes immediately return
+their own results; another group begins after the active group finishes.
+Desktop routing and the single-owner function-model queue remain intact.
+Persistent prompt/operation memo remains enabled by default.
+
+The ARM64 residual path prepares both activation digits using NEON with
+the same ties-to-even rounding, residual FMA and bounds as the scalar
+implementation. The packed test checks digit bit parity.
+
+For an uncached comparison (standalone benchmark only):
+
+```sh
+ROOTS_RAX_PERSIST=0 ROOTS_RAX_PROMPT_MEMO_MIB=0 ROOTS_RAX_OPERATION_MEMO_MIB=0 \
+  ./roots-mobile-plamo-check model plamo-model.gguf gpu@auto+elastic+workers \
+  --ctx 4096 --app-profile 1 --screen 4 --repeat 3
+```
+
+The command alternates serial/batch order, prints every translation and
+reports elapsed time, aggregate generated tokens per second, projection
+submissions, and exact token matches. The first iteration can include
+new kernel qualification. The app's normal always-on persistence is
+not disabled by this benchmark. Logcat reports `screen_batch` and
+`sequence_complete` separately; batch operation counts are not attributed
+to individual requests.

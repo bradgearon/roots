@@ -181,10 +181,14 @@ class Model {
     GgufDirectory::Tensor embedding_;
     std::optional<Ref> embedding_resident_;
     Ref output_,final_norm_;
-    struct Layer{Ref attn_norm,qkv,q_norm,k_norm,out,post_attn,ff_norm,up,down,post_ff,keys,values;uint32_t ring,stride;};
+    struct Layer{Ref attn_norm,qkv,q_norm,k_norm,out,post_attn,ff_norm,up,down,post_ff,keys,values;uint32_t ring,stride;std::vector<std::array<Ref,2>> extra_kv;};
     std::vector<Layer> layer_;
     Ref hidden_,norm_,qkv_,attn_,projected_,up_,gate_,logits_,prob_,rope_global_,rope_local_;
-    unsigned position_=0,maxheads_=0,maxff_=0,maxqkv_=0;
+    unsigned maxheads_=0,maxff_=0,maxqkv_=0;
+    std::vector<unsigned> positions_;
+    struct BatchRange{unsigned lane,offset,count;};
+    static const Ref& key_ref(const Layer& l,unsigned lane){return lane?l.extra_kv.at(lane-1)[0]:l.keys;}
+    static const Ref& value_ref(const Layer& l,unsigned lane){return lane?l.extra_kv.at(lane-1)[1]:l.values;}
     unsigned batch_=1;
     uint64_t kv_bytes_=0;
     bool reference_attention_=false;
@@ -222,11 +226,11 @@ class Model {
     // one checked Fabric lease per layer. The arithmetic follows the
     // existing tensor assembly reference: sequential FP32 reductions,
     // explicit rounding, identical ring slots, no context-sized copies.
-    void attention(unsigned i,unsigned count){
+    void attention(unsigned i,unsigned count,unsigned offset,unsigned lane){
         auto& l=layer_[i];const unsigned h=c_.head,nq=c_.heads[i],nk=c_.kv[i],qw=nq*h,kw=nk*h,qkvw=qw+2*kw;
         const auto rope=c_.local[i]?rope_local_:rope_global_;
-        const std::array<Ref,7> refs{f(qkv_,count,qkvw),l.q_norm,l.k_norm,
-            f(rope,count,maxheads_*h),l.keys,l.values,f(attn_,count,qw)};
+        const std::array<Ref,7> refs{f(qkv_,count,qkvw,uint64_t(offset)*qkvw),l.q_norm,l.k_norm,
+            f(rope,count,maxheads_*h,uint64_t(offset)*maxheads_*h),key_ref(l,lane),value_ref(l,lane),f(attn_,count,qw,uint64_t(offset)*qw)};
         std::vector<mem::fabric::native_binding> req;req.reserve(refs.size());
         for(unsigned j=0;j<refs.size();++j){
             const auto& r=refs[j];const bool write=j==0||j>=4;
@@ -237,8 +241,14 @@ class Model {
         owner_.with_allocations(req,[&](const auto& spans){
             std::array<unsigned char*,7> ptr{};
             for(unsigned j=0;j<ptr.size();++j){
-                ptr[j]=static_cast<unsigned char*>(spans[j].data->direct_host_destination(spans[j].offset,spans[j].length));
-                need(ptr[j]!=nullptr,"attention RAM binding");
+                const auto& span=spans[j];
+                auto* data=span.data->direct_host_destination(span.offset,span.length);
+                // Legacy direct-Vulkan provider uses coherent mapped
+                // memory for nonprojection operators; the elastic owner
+                // normally binds these buffers in ordinary RAM.
+                if(!data)data=span.data->mapped_write(span.offset,span.length);
+                ptr[j]=static_cast<unsigned char*>(data);
+                need(ptr[j]!=nullptr,"attention mapped binding");
             }
             struct Finish{
                 const std::vector<mem::fabric::native_span>& spans;
@@ -264,7 +274,7 @@ class Model {
                 const auto* rotation=ptr[3]+uint64_t(token)*maxheads_*h*4;
                 for(unsigned j=0;j<nq;++j)norm_rope(q+uint64_t(j)*h*4,ptr[1],rotation+uint64_t(j)*h*4);
                 for(unsigned j=0;j<nk;++j)norm_rope(k+uint64_t(j)*h*4,ptr[2],rotation+uint64_t(j)*h*4);
-                const unsigned pos=position_+token,slot=pos%l.ring,active=std::min(pos+1,l.ring),begin=(pos+1-active)%l.ring;
+                const unsigned pos=positions_[lane]+token,slot=pos%l.ring,active=std::min(pos+1,l.ring),begin=(pos+1-active)%l.ring;
                 const size_t row_bytes=size_t(h)*4;
                 for(unsigned j=0;j<nk;++j){
                     const uint64_t at=(uint64_t(j)*l.stride+slot)*row_bytes;
@@ -320,7 +330,7 @@ class Model {
     // Layer-major prefill: four weight projections for a whole token
     // batch. Attention still visits each token in causal order, preserving
     // the same per-layer ring and the same Roots assembly operations.
-    void layer_step(unsigned i,unsigned count){
+    void layer_step(unsigned i,unsigned count,std::span<const BatchRange> ranges){
         auto& l=layer_[i];const auto h=c_.head,nq=c_.heads[i],nk=c_.kv[i],ff=c_.ff[i],d=c_.dim;
         const unsigned qw=nq*h,kw=nk*h,qkvw=qw+2*kw;
         auto norm=f(norm_,count,d),hidden=f(hidden_,count,d),out=f(projected_,count,d);
@@ -330,7 +340,7 @@ class Model {
         before.project(f(qkv_,count,qkvw),norm,l.qkv);
         before.run(runtime_,owner_,provider_);
         auto attention_start=std::chrono::steady_clock::now();
-        if(!reference_attention_)attention(i,count);
+        if(!reference_attention_){for(auto range:ranges)attention(i,range.count,range.offset,range.lane);}
         else{
         for(unsigned token=0;token<count;++token){
             uint64_t qoffset=uint64_t(token)*qkvw,roffset=uint64_t(token)*maxheads_*h;
@@ -338,7 +348,7 @@ class Model {
             Stage s;
             s.emit(isa::op::rmsnorm,q,q,l.q_norm,c_.eps);s.emit(isa::op::rmsnorm,k,k,l.k_norm,c_.eps);
             s.emit(isa::op::rope_split,q,q,f(rope,nq,h,roffset));s.emit(isa::op::rope_split,k,k,f(rope,nk,h,roffset));
-            const unsigned pos=position_+token;
+            const unsigned pos=positions_[0]+token;
             const unsigned slot=pos%l.ring,active=std::min(pos+1,l.ring),begin=(pos+1-active)%l.ring;
             for(unsigned j=0;j<nk;++j){
                 uint64_t base=uint64_t(j)*l.stride,offset=(base+slot)*h;
@@ -383,8 +393,10 @@ class Model {
     }
 public:
     Model(const GgufDirectory& dir,mem::fabric& owner,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,size_t vocab,
-          unsigned batch_limit=32,std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={},bool reference_attention=false):
+          unsigned batch_limit=32,std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={},bool reference_attention=false,unsigned lanes=1):
         dir_(dir),c_(dir,context),owner_(owner),provider_(provider),buffers_(owner,endpoint),weight_endpoint_(std::move(weight_endpoint)),embedding_(dir.matrix("token_embd.weight")){
+        need(lanes>=1&&lanes<=8&&(!reference_attention||lanes==1),"PLaMo sequence capacity");
+        positions_.resize(lanes);
         reference_attention_=reference_attention;
         const auto d=c_.dim,h=c_.head;
         need(embedding_.cols==d&&embedding_.rows==vocab&&vocab<=262144,"PLaMo vocabulary/embedding geometry");
@@ -409,26 +421,31 @@ public:
             l.stride=l.ring<c_.context?2*l.ring:l.ring;
             l.keys=buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h);
             l.values=buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h);
-            kv_bytes_+=l.keys.b.extent+l.values.b.extent;layer_.push_back(std::move(l));
+            kv_bytes_+=uint64_t(lanes)*(l.keys.b.extent+l.values.b.extent);
+            for(unsigned lane=1;lane<lanes;++lane)l.extra_kv.push_back({
+                buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h),
+                buffers_.make(isa::dtype::f32,uint64_t(nk)*l.stride,h)});
+            layer_.push_back(std::move(l));
         }
         batch_=std::min(batch_limit,c_.context);need(batch_&&batch_<=2048,"PLaMo microbatch limit");
         auto alloc=[&](uint64_t n){return buffers_.make(isa::dtype::f32,1,n);};
         auto batched=[&](uint64_t n){return alloc(uint64_t(batch_)*n);};
         hidden_=batched(d);norm_=batched(d);projected_=batched(d);qkv_=batched(maxqkv_);attn_=batched(maxheads_*h);
-        up_=batched(2*maxff_);gate_=batched(maxff_);logits_=alloc(vocab);prob_=alloc(c_.context);
+        up_=batched(2*maxff_);gate_=batched(maxff_);logits_=alloc(vocab*lanes);prob_=alloc(c_.context);
         rope_global_=batched(maxheads_*h);rope_local_=batched(maxheads_*h);
     }
     const Config& config()const{return c_;}
     uint64_t resident_bytes()const{return buffers_.bytes;}uint64_t kv_bytes()const{return kv_bytes_;}
-    unsigned position()const{return position_;}
+    unsigned sequence_capacity()const{return unsigned(positions_.size());}
+    unsigned position(unsigned lane=0)const{return positions_.at(lane);}
     // Compact full sequence state: only valid rows, in chronological
     // order per layer/head. No stale KV from earlier requests, pointers,
     // sampled answer bodies, or context-sized zero padding.
-    bool checkpoint_possible(unsigned pos)const{
-        if(!pos||pos>position_)return false;
+    bool checkpoint_possible(unsigned pos,unsigned lane=0)const{
+        if(lane>=positions_.size()||!pos||pos>positions_[lane])return false;
         for(auto& l:layer_){
             unsigned first=pos>l.ring?pos-l.ring:0;
-            unsigned oldest=position_>l.ring?position_-l.ring:0;
+            unsigned oldest=positions_[lane]>l.ring?positions_[lane]-l.ring:0;
             if(first<oldest)return false;
         }
         return true;
@@ -447,14 +464,14 @@ public:
         if(logits)*logits=header[1]!=0;
         return true;
     }
-    size_t save_checkpoint(unsigned pos,unsigned char* state,size_t bytes,const std::vector<float>* logits=nullptr){
-        if(!checkpoint_possible(pos)||bytes!=checkpoint_bytes(pos,logits!=nullptr)||
-           !state||(logits&&(pos!=position_||logits->size()!=embedding_.rows)))return 0;
+    size_t save_checkpoint(unsigned pos,unsigned char* state,size_t bytes,const std::vector<float>* logits=nullptr,unsigned lane=0){
+        if(!checkpoint_possible(pos,lane)||bytes!=checkpoint_bytes(pos,logits!=nullptr)||
+           !state||(logits&&(pos!=positions_[lane]||logits->size()!=embedding_.rows)))return 0;
         uint32_t header[2]{pos,logits?1u:0u};std::memcpy(state,header,8);
         size_t at=8;const uint64_t row_bytes=uint64_t(c_.head)*4;
         for(unsigned i=0;i<c_.layers;++i){
             const auto& l=layer_[i];const unsigned active=std::min(pos,l.ring),first=(pos-active)%l.ring;
-            for(const auto* ref:{&l.keys,&l.values})for(unsigned j=0;j<c_.kv[i];++j){
+            for(const auto* ref:{&key_ref(l,lane),&value_ref(l,lane)})for(unsigned j=0;j<c_.kv[i];++j){
                 const uint64_t base=uint64_t(j)*l.stride;
                 const unsigned n=std::min(active,l.ring-first);
                 owner_.download(mem::fabric::offset(ref->b.base,(base+first)*row_bytes),state+at,mem::host_size(n*row_bytes));at+=n*row_bytes;
@@ -466,7 +483,8 @@ public:
         if(logits){std::memcpy(state+at,logits->data(),logits->size()*4);at+=logits->size()*4;}
         return at;
     }
-    bool restore_checkpoint(unsigned pos,const unsigned char* state,size_t bytes,std::vector<float>& logits){
+    bool restore_checkpoint(unsigned pos,const unsigned char* state,size_t bytes,std::vector<float>& logits,unsigned lane=0){
+        if(lane>=positions_.size())return false;
         bool has_logits=false;
         if(!checkpoint_valid(pos,state,bytes,&has_logits))return false;
         // Validate the terminal logit payload before altering any live KV.
@@ -478,7 +496,7 @@ public:
         size_t at=8;const uint64_t row_bytes=uint64_t(c_.head)*4;
         for(unsigned i=0;i<c_.layers;++i){
             const auto& l=layer_[i];const unsigned active=std::min(pos,l.ring),first=(pos-active)%l.ring;
-            for(const auto* ref:{&l.keys,&l.values})for(unsigned j=0;j<c_.kv[i];++j){
+            for(const auto* ref:{&key_ref(l,lane),&value_ref(l,lane)})for(unsigned j=0;j<c_.kv[i];++j){
                 const uint64_t base=uint64_t(j)*l.stride;
                 auto upload=[&](unsigned slot,unsigned n){
                     if(!n)return;
@@ -490,47 +508,82 @@ public:
                 const auto n=std::min(active,l.ring-first);upload(first,n);upload(0,active-n);
             }
         }
-        position_=pos;
+        positions_[lane]=pos;
         return at+(has_logits?logits.size()*4:0)==bytes;
     }
-    void reset(){position_=0;} // stale KV rows are never selected by the new sequence.
+    void reset(unsigned lane=0){positions_.at(lane)=0;} // stale KV rows are never selected by the new sequence.
     using LayerProgress=std::function<void(unsigned,unsigned)>;
     unsigned batch_capacity()const{return batch_;}
     double attention_ms()const{return attention_ms_;}
     std::vector<float> step(uint32_t token,bool logits=true,const LayerProgress& progress={}){
         return advance(std::span<const uint32_t>(&token,1),logits,progress);
     }
-    std::vector<float> advance(std::span<const uint32_t> tokens,bool logits=true,const LayerProgress& progress={}){
-        need(!tokens.empty()&&tokens.size()<=batch_&&tokens.size()<=c_.context-position_,"PLaMo context or batch exhausted");
-        auto count=unsigned(tokens.size());
-        for(unsigned i=0;i<count;++i){
-            embedding(tokens[i],i);
-            auto rg=c_.rope(position_+i,false,maxheads_),rl=c_.rope(position_+i,true,maxheads_);
-            auto offset=uint64_t(i)*maxheads_*c_.head*4;
-            owner_.upload(mem::fabric::offset(rope_global_.b.base,offset),rg.data(),rg.size()*4);
-            owner_.upload(mem::fabric::offset(rope_local_.b.base,offset),rl.data(),rl.size()*4);
+    struct SequenceInput{unsigned lane;std::span<const uint32_t> tokens;bool logits=true;};
+    // All lanes share the immutable weights and projection scratch. Tokens
+    // are flattened for GEMM, but each lane owns distinct position and KV.
+    // Only the final hidden row of lanes requesting logits is projected.
+    std::vector<std::vector<float>> advance_many(std::span<const SequenceInput> inputs,const LayerProgress& progress={}){
+        need(!inputs.empty()&&inputs.size()<=positions_.size(),"PLaMo sequence batch");
+        unsigned count=0,seen=0;
+        std::vector<BatchRange> ranges;ranges.reserve(inputs.size());
+        for(auto& in:inputs){
+            need(in.lane<positions_.size()&&!(seen&(1u<<in.lane))&&!in.tokens.empty()&&
+                 in.tokens.size()<=batch_-count&&in.tokens.size()<=c_.context-positions_[in.lane],"PLaMo context or batch exhausted");
+            seen|=1u<<in.lane;
+            ranges.push_back({in.lane,count,unsigned(in.tokens.size())});
+            count+=unsigned(in.tokens.size());
+        }
+        for(size_t j=0;j<inputs.size();++j){
+            auto& in=inputs[j];auto range=ranges[j];
+            for(unsigned i=0;i<range.count;++i){
+                auto row=range.offset+i;embedding(in.tokens[i],row);
+                auto rg=c_.rope(positions_[in.lane]+i,false,maxheads_),rl=c_.rope(positions_[in.lane]+i,true,maxheads_);
+                auto offset=uint64_t(row)*maxheads_*c_.head*4;
+                owner_.upload(mem::fabric::offset(rope_global_.b.base,offset),rg.data(),rg.size()*4);
+                owner_.upload(mem::fabric::offset(rope_local_.b.base,offset),rl.data(),rl.size()*4);
+            }
         }
         for(unsigned i=0;i<c_.layers;++i){
-            layer_step(i,count);
+            layer_step(i,count,ranges);
             if(progress)progress(i+1,c_.layers);
         }
-        position_+=count;
-        if(!logits)return {};
-        auto last=f(hidden_,1,c_.dim,uint64_t(count-1)*c_.dim),norm=f(norm_,1,c_.dim);
-        Stage s;s.emit(isa::op::rmsnorm,norm,last,final_norm_,c_.eps);
-        const uint64_t rows=embedding_.rows,cols=c_.dim;auto type=output_.v.type;
-        auto row_bytes=isa::storage_bytes(type,cols);
-        // Elastic providers choose row chunks from real endpoint budgets.
-        // Legacy direct Vulkan uses bounded descriptors as before.
-        const uint64_t chunk=weight_endpoint_?rows:16384;
-        for(uint64_t first=0;first<rows;first+=chunk){
-            auto n=std::min<uint64_t>(chunk,rows-first);
-            s.project(f(logits_,1,n,first),norm,slice(output_,first*row_bytes,type,n,cols));
+        for(auto range:ranges)positions_[range.lane]+=range.count;
+        std::vector<std::vector<float>> result(inputs.size());
+        std::vector<size_t> output_indices;
+        Stage s;
+        for(size_t j=0;j<inputs.size();++j)if(inputs[j].logits){
+            auto range=ranges[j];
+            auto last=f(hidden_,1,c_.dim,uint64_t(range.offset+range.count-1)*c_.dim);
+            auto norm=f(norm_,1,c_.dim,uint64_t(output_indices.size())*c_.dim);
+            s.emit(isa::op::rmsnorm,norm,last,final_norm_,c_.eps);
+            output_indices.push_back(j);
+        }
+        if(output_indices.empty())return result;
+        const uint64_t rows=embedding_.rows,cols=c_.dim,m=output_indices.size();
+        auto type=output_.v.type;auto row_bytes=isa::storage_bytes(type,cols);
+        if(weight_endpoint_||rows<=16384){
+            s.project(f(logits_,m,rows),f(norm_,m,cols),output_);
+        }else{
+            // Preserve bounded direct-Vulkan descriptors for the legacy
+            // reference provider. The elastic provider above handles its
+            // own largest-fit row chunks with a shared multi-lane input.
+            for(uint64_t j=0;j<m;++j)for(uint64_t first=0;first<rows;first+=16384){
+                auto n=std::min<uint64_t>(16384,rows-first);
+                s.project(f(logits_,1,n,j*rows+first),f(norm_,1,cols,j*cols),slice(output_,first*row_bytes,type,n,cols));
+            }
         }
         s.run(runtime_,owner_,provider_);
-        std::vector<float> result(rows);owner_.download(logits_.b.base,result.data(),result.size()*4);
-        need(std::all_of(result.begin(),result.end(),[](float x){return std::isfinite(x);}),"PLaMo nonfinite logits");
+        for(size_t j=0;j<m;++j){
+            auto& out=result[output_indices[j]];out.resize(rows);
+            owner_.download(mem::fabric::offset(logits_.b.base,j*rows*4),out.data(),out.size()*4);
+            need(std::all_of(out.begin(),out.end(),[](float x){return std::isfinite(x);}),"PLaMo nonfinite logits");
+        }
         return result;
+    }
+    std::vector<float> advance(std::span<const uint32_t> tokens,bool logits=true,const LayerProgress& progress={}){
+        const SequenceInput in{0,tokens,logits};
+        auto out=advance_many(std::span<const SequenceInput>(&in,1),progress);
+        return std::move(out.front());
     }
 };
 struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0,tokenize_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0,persist_ms=0;};
@@ -547,12 +600,12 @@ class Session {
     std::unique_ptr<Memo> prefixes_,complete_prompts_;
     uint64_t prompt_hits_=0,checkpoint_revision_=0;
     std::function<void(const roots::rax2::prompt::Memo&)> persist_;
-    void capture(Memo& memo,const std::vector<int32_t>& ids,unsigned pos,const std::vector<float>* logits=nullptr){
-        if(!model_.checkpoint_possible(pos))return;
+    void capture(Memo& memo,const std::vector<int32_t>& ids,unsigned pos,const std::vector<float>* logits=nullptr,unsigned lane=0){
+        if(!model_.checkpoint_possible(pos,lane))return;
         try{
             const auto bytes=model_.checkpoint_bytes(pos,logits!=nullptr);
             if(memo.prepare(ids,pos,bytes,logits!=nullptr)){
-                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits),checkpoint_revision_+1)){
+                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits,lane),checkpoint_revision_+1)){
                     ++checkpoint_revision_;if(persist_)persist_(*memo.selected());
                 }
             }
@@ -560,8 +613,8 @@ class Session {
     }
 public:
     Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,unsigned batch_limit=32,
-            std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={},bool reference_attention=false):
-        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint),reference_attention){}
+            std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={},bool reference_attention=false,unsigned lanes=1):
+        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint),reference_attention,lanes){}
     Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
     void check_source()const{dir_.check_source();}
     void enable_prompt_memo(size_t bytes){
@@ -590,6 +643,108 @@ public:
         auto& memo=logits?*complete_prompts_:*prefixes_;
         if(!memo.prepare(ids,count,bytes,logits))return false;
         std::memcpy(memo.write_data(),data,bytes);return memo.commit(bytes);
+    }
+    using BatchTextCallback=std::function<void(size_t,std::string_view)>;
+    using BatchDoneCallback=std::function<void(size_t,const Completion&)>;
+    // Independent greedy sequences, packed together at every projection.
+    // Do not join sentences into a single translation prompt: each has
+    // its own causal attention, EOS, prompt checkpoints and output.
+    std::vector<Completion> complete_many(std::span<const std::string> prompts,std::span<const unsigned> limits,
+            const BatchTextCallback& text_callback={},const BatchDoneCallback& done={}){
+        using clock=std::chrono::steady_clock;
+        const size_t n=prompts.size();
+        need(n&&n<=model_.sequence_capacity()&&n==limits.size()&&n<=model_.batch_capacity(),"completion batch size");
+        if(n==1){
+            auto result=complete(prompts[0],limits[0],{},[&](std::string_view text){if(text_callback)text_callback(0,text);});
+            if(done)done(0,result);
+            return {std::move(result)};
+        }
+        struct Lane{std::vector<int32_t> ids;std::vector<float> logits;size_t pos=0,header=0;uint32_t next=0;bool finished=false;};
+        std::vector<Lane> lanes(n);std::vector<Completion> results(n);
+        const auto started=clock::now();
+        auto ms=[](auto begin){return std::chrono::duration<double,std::milli>(clock::now()-begin).count();};
+        for(size_t i=0;i<n;++i){
+            auto& r=results[i];auto& l=lanes[i];auto start=clock::now();
+            r.prompt_tokens=tokenizer_.encode(prompts[i],true,true);r.tokenize_ms=ms(start);
+            need(limits[i]&&limits[i]<=1024&&!r.prompt_tokens.empty()&&r.prompt_tokens.size()<model_.config().context&&
+                 limits[i]<=model_.config().context-r.prompt_tokens.size(),"completion context or token limit");
+            l.ids.assign(r.prompt_tokens.begin(),r.prompt_tokens.end());model_.reset(unsigned(i));start=clock::now();
+            if(prefixes_){
+                constexpr std::string_view marker="<|plamo:tag|>input",msg="<|plamo:msg|>";
+                auto at=prompts[i].find(marker);
+                if(at!=std::string::npos)at=prompts[i].find(msg,at+marker.size());
+                if(at!=std::string::npos){
+                    auto h=tokenizer_.encode(std::string_view(prompts[i]).substr(0,at+msg.size()),true,true);
+                    if(h.size()<l.ids.size()&&std::equal(h.begin(),h.end(),r.prompt_tokens.begin()))l.header=h.size();
+                }
+                auto a=prefixes_->match(l.ids),b=complete_prompts_->match(l.ids,true);
+                auto* entry=b>=a?complete_prompts_->selected():prefixes_->selected();
+                auto count=std::max(a,b);
+                if(count&&entry&&model_.restore_checkpoint(unsigned(count),entry->data(),entry->state_size(),l.logits,unsigned(i))&&
+                   (count<l.ids.size()||!l.logits.empty())){
+                    l.pos=count;r.prefill_tokens_reused=unsigned(count);++prompt_hits_;
+                }else{model_.reset(unsigned(i));l.logits.clear();}
+            }
+            r.cache_restore_ms=ms(start);
+        }
+        std::vector<Model::SequenceInput> inputs;std::vector<size_t> indices;
+        // Fair-share the largest fitting workspace; a short prompt is
+        // never forced to wait for a long one to consume the entire tile.
+        for(;;){
+            inputs.clear();indices.clear();
+            size_t remaining=0;
+            for(size_t i=0;i<n;++i)if(lanes[i].pos<lanes[i].ids.size())++remaining;
+            if(!remaining)break;
+            size_t budget=model_.batch_capacity();
+            for(size_t i=0;i<n;++i){
+                auto& l=lanes[i];auto& r=results[i];if(l.pos==l.ids.size())continue;
+                const size_t count=std::min(l.ids.size()-l.pos,budget/remaining);
+                need(count>0,"completion batch workspace");
+                inputs.push_back({unsigned(i),std::span<const uint32_t>(r.prompt_tokens).subspan(l.pos,count),l.pos+count==l.ids.size()});
+                indices.push_back(i);budget-=count;--remaining;
+            }
+            auto out=model_.advance_many(inputs);
+            for(size_t j=0;j<inputs.size();++j){
+                auto i=indices[j];auto& l=lanes[i];auto& r=results[i];
+                const auto first=l.pos;l.pos+=inputs[j].tokens.size();l.logits=std::move(out[j]);
+                if(prefixes_){
+                    auto t=clock::now();
+                    for(size_t p=8;p<=l.pos&&p<l.ids.size();p*=2)if(p>first)capture(*prefixes_,l.ids,unsigned(p),nullptr,unsigned(i));
+                    if(l.header>first&&l.header<=l.pos&&(l.header<8||(l.header&(l.header-1))!=0))
+                        capture(*prefixes_,l.ids,unsigned(l.header),nullptr,unsigned(i));
+                    if(l.pos==l.ids.size())capture(*complete_prompts_,l.ids,unsigned(l.pos),&l.logits,unsigned(i));
+                    else capture(*prefixes_,l.ids,unsigned(l.pos),nullptr,unsigned(i));
+                    r.cache_save_ms+=ms(t);
+                }
+            }
+        }
+        for(auto& r:results)r.prefill_ms=ms(started);
+        const auto decode_start=clock::now();
+        auto finish=[&](size_t i){
+            auto& l=lanes[i];if(l.finished)return;l.finished=true;
+            results[i].decode_ms=ms(decode_start);
+            if(done)done(i,results[i]);
+        };
+        for(;;){
+            inputs.clear();indices.clear();
+            for(size_t i=0;i<n;++i){
+                auto& l=lanes[i];auto& r=results[i];if(l.finished)continue;
+                need(!l.logits.empty(),"missing sequence logits");
+                auto next=uint32_t(std::max_element(l.logits.begin(),l.logits.end())-l.logits.begin());
+                if(tokenizer_.stop(next)){r.stopped=true;finish(i);continue;}
+                r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
+                if(auto marker=r.text.find("<|plamo:");marker!=std::string::npos){r.text.resize(marker);r.stopped=true;finish(i);continue;}
+                if(text_callback)text_callback(i,r.text);
+                if(r.tokens.size()==limits[i]){finish(i);continue;}
+                l.next=next;
+                inputs.push_back({unsigned(i),std::span<const uint32_t>(&l.next,1),true});
+                indices.push_back(i);
+            }
+            if(inputs.empty())break;
+            auto out=model_.advance_many(inputs);
+            for(size_t j=0;j<inputs.size();++j){auto i=indices[j];lanes[i].logits=std::move(out[j]);++results[i].decoded;}
+        }
+        return results;
     }
     Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={},const TextCallback& text_callback={}){
         auto notify=[&](const char* phase,size_t done,size_t total,unsigned layer=0,unsigned layers=0){

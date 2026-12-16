@@ -73,9 +73,10 @@ public final class OverlayTranslationCoordinator {
     private final TranslationLatency latency = new TranslationLatency();
     private int viewportHeight = 1;
 
-    // A single outstanding request keeps waiting work reprioritizable on the
-    // main thread. Both built-in providers have one serial inference worker.
-    private static final int PROVIDER_SLOTS = 1;
+    // Admit a bounded visible wave to the shared native sequence batch.
+    // Retained off-screen work and manual requests remain prioritized;
+    // no independent model or worker pool is launched per item.
+    private static final int PROVIDER_SLOTS = 4;
 
     public void setViewportHeight(int height) { viewportHeight=Math.max(1,height); }
     public void noteMeasuredScroll(int dy,long now) {
@@ -312,6 +313,7 @@ public final class OverlayTranslationCoordinator {
             if(priority(p,now,backend,velocity)<=0)break;
             TextCandidate candidate=p.candidate;
             if(!shouldTranslateAutomatically(candidate,target))continue;
+            if(!currentlyVisible(candidate)&&!admission.hasRoom(1))continue;
             String k=key(candidate,target);
             if(admission.contains(k))continue;
             Long retry=retryAfter.get(k);

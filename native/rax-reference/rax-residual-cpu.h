@@ -6,6 +6,7 @@
 #include "rax-packed-cpu.h"
 #include "route-profile.h"
 #include <chrono>
+#include <cfenv>
 #include <map>
 #include <tuple>
 #include <iostream>
@@ -18,13 +19,61 @@ struct DigitWorkspace{
     std::vector<int8_t> hi,lo;
     std::vector<float> scale;
     std::vector<int16_t> hi_sum,lo_sum;
-    bool prepare(const runtime::Plan& p,std::span<const unsigned char> x,unsigned tokens){
+#ifdef __aarch64__
+    static bool vector_group(const unsigned char* x,unsigned g,int8_t* hi,int8_t* lo,float& scale,int16_t& hs,int16_t& ls){
+        auto absmax=vdupq_n_f32(0);
+        auto invalid=vdupq_n_u32(0);
+        const auto exponent=vdupq_n_u32(0x7f800000u);
+        for(unsigned j=0;j<g;j+=4){
+            float32x4_t v;std::memcpy(&v,x+j*4,16);
+            invalid=vorrq_u32(invalid,vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v),exponent),exponent));
+            absmax=vmaxq_f32(absmax,vabsq_f32(v));
+        }
+        if(vmaxvq_u32(invalid))return false;
+        const float peak=vmaxvq_f32(absmax),s=peak*(1.f/127.f),small=s*(1.f/128.f);
+        if(peak>0&&(!s||!small||!std::isfinite(1.f/s)||!std::isfinite(1.f/small)))return false;
+        scale=s;
+        if(!s){std::memset(hi,0,g);std::memset(lo,0,g);hs=ls=0;return true;}
+        const float inv=1.f/s,inv_small=1.f/small;
+        const auto lower=vdupq_n_f32(-127.f),upper=vdupq_n_f32(127.f);
+        auto sh=vdupq_n_s32(0),sl=vdupq_n_s32(0);
+        auto clamp=[&](float32x4_t v){return vminq_f32(upper,vmaxq_f32(lower,v));};
+        auto pack=[](const int32x4_t (&d)[4]){
+            return vcombine_s8(vmovn_s16(vcombine_s16(vmovn_s32(d[0]),vmovn_s32(d[1]))),
+                               vmovn_s16(vcombine_s16(vmovn_s32(d[2]),vmovn_s32(d[3]))));
+        };
+        for(unsigned j=0;j<g;j+=16){
+            int32x4_t q[4],r[4];
+            for(unsigned k=0;k<4;++k){
+                float32x4_t v;std::memcpy(&v,x+(j+k*4)*4,16);
+                q[k]=vcvtnq_s32_f32(clamp(vmulq_n_f32(v,inv)));
+                const auto rem=vfmsq_n_f32(v,vcvtq_f32_s32(q[k]),s);
+                r[k]=vcvtnq_s32_f32(clamp(vmulq_n_f32(rem,inv_small)));
+                sh=vaddq_s32(sh,q[k]);sl=vaddq_s32(sl,r[k]);
+            }
+            vst1q_s8(hi+j,pack(q));vst1q_s8(lo+j,pack(r));
+        }
+        hs=int16_t(vaddvq_s32(sh));ls=int16_t(vaddvq_s32(sl));return true;
+    }
+#endif
+    bool prepare(const runtime::Plan& p,std::span<const unsigned char> x,unsigned tokens,bool vectorized=true){
         if(p.route!=runtime::Route::digit8_residual||x.size()!=uint64_t(tokens)*p.cols*4)return false;
         const auto count=size_t(tokens)*p.cols,groups=size_t(tokens)*p.group_count;
         hi.resize(count);lo.resize(count);scale.resize(groups);hi_sum.resize(groups);lo_sum.resize(groups);
         const unsigned g=p.group_width;
+#ifdef __aarch64__
+        const bool use_vector=vectorized&&(g==16||g==32)&&std::fegetround()==FE_TONEAREST;
+#else
+        (void)vectorized;
+#endif
         for(size_t i=0;i<groups;++i){
             const auto at=i*g;
+#ifdef __aarch64__
+            if(use_vector){
+                if(!vector_group(x.data()+at*4,g,hi.data()+at,lo.data()+at,scale[i],hi_sum[i],lo_sum[i]))return false;
+                continue;
+            }
+#endif
             float max=0;
             for(unsigned j=0;j<g;++j){
                 float v=tensor::read_f32(x.data(),at+j);
