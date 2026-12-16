@@ -20,6 +20,8 @@ struct View {
     // only at a synchronized token boundary, including CUDA graph replay.
     const std::uint32_t* enabled=nullptr;
     bool retain=false;
+    // Device-local directory: avoid PCIe reads for ordinary misses.
+    std::uint32_t* fingerprints=nullptr;
     bool eligible(std::size_t nx,std::size_t ny)const noexcept{
         const auto n=extent(nx,ny);
         return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;
