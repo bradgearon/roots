@@ -166,6 +166,23 @@ void main(){
         // Four adjacent Q6_K codes share one scale. Decode packed
         // words instead of calling the scalar byte decoder per MAC.
         uint blocks=p.cols/256u;
+#ifdef ROOTS_RAX_Q6_REUSE
+        // Each packed high word describes four groups of codes. Decode
+        // it once, and reuse the two low words across both nibble planes.
+        for(uint part=lane;part<blocks*16u;part+=width){
+            uint block=part/16u,h=(part%16u)/8u,j=part%8u,l=j*4u;
+            uint b=(row*blocks+block)*210u;
+            uint lo0=wordat(b+h*64u+l),lo1=wordat(b+h*64u+32u+l);
+            uint hi=wordat(b+128u+h*32u+l);
+            float scale=halfat(b+208u);
+            for(uint g=0u;g<4u;++g){
+                vec4 codes=lanes8((g%2u)==0u?lo0:lo1,(g/2u)*4u,15u)
+                    +16.0*lanes8(hi,g*2u,3u)-32.0;
+                float d=scale*float(signed8(u8(b+192u+h*8u+g*2u+l/16u)));
+                add4(v,tok,block*256u+h*128u+g*32u+l,d*codes);
+            }
+        }
+#else
         for(uint part=lane;part<blocks*64u;part+=width){
             uint block=part/64u,g=(part%64u)/4u,j=part%4u;
             uint b=(row*blocks+block)*210u;
@@ -176,6 +193,7 @@ void main(){
             float d=halfat(b+208u)*float(signed8(u8(b+192u+g)));
             add4(v,tok,block*256u+g*16u+j*4u,d*codes);
         }
+#endif
     }else if(TYPE==0u||TYPE==1u){
         // Dense F32/F16 projections are vector loads when aligned.
         for(uint part=lane;part<p.cols/4u;part+=width){

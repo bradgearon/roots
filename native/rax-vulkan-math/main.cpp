@@ -386,7 +386,51 @@ static Work make_work(const Sample& s){
     }
     return w;
 }
-struct Timing{double wall=0,gpu=0;std::vector<float> output;};
+// Exact mask compaction for a captured query: preserve every row that
+// can contribute to ANY mask head and every original finite bias.
+// This is outside timed replay and must be charged to a future live path.
+static Work compact_mesh(const Work& original){
+    Work w=original;
+    const auto old=original.mesh.tokens;
+    std::vector<u32> keep;keep.reserve(old);
+    for(u32 t=0;t<old;++t){
+        bool live=false;
+        for(u32 h=0;h<w.mesh.mh;++h)
+            live=live||load<std::uint16_t>(original.payload[3],2*(std::size_t(h)*old+t))!=0xfc00u;
+        if(live)keep.push_back(t);
+    }
+    // Keep one masked row if everything is masked, preserving sink/NaN behavior.
+    if(keep.empty())keep.push_back(0);
+    auto compact=[&](unsigned binding,u32 heads,u32 stride){
+        auto& dst=w.payload[binding];dst.clear();dst.reserve(std::size_t(heads)*keep.size()*stride);
+        const auto& src=original.payload[binding];
+        for(u32 h=0;h<heads;++h)for(auto t:keep){
+            const auto at=(std::size_t(h)*old+t)*stride;
+            need(at<=src.size()&&stride<=src.size()-at,"compact mesh payload extent");
+            dst.insert(dst.end(),src.begin()+at,src.begin()+at+stride);
+        }
+    };
+    compact(1,w.mesh.kh,w.mesh.krow);compact(2,w.mesh.vh,w.mesh.vrow);compact(3,w.mesh.mh,2);
+    w.mesh.tokens=u32(keep.size());return w;
+}
+static void mesh_segments(Work& w,u32 count){
+    w.mesh.segments=std::max(1u,std::min(w.mesh.tokens,count));
+    w.scratch=w.mesh.segments>1?std::size_t(w.mesh.heads)*w.mesh.segments*(w.mesh.dv+2u)*4:0;
+}
+static bool grouped_eligible(const Work& w,const Vulkan& g){
+    const auto& p=w.mesh;
+    return p.kfmt==1&&p.vfmt==1&&p.kh==p.vh&&p.kh&&p.heads%p.kh==0&&p.heads/p.kh<=4&&
+        p.dk%2==0&&p.dv%2==0&&p.krow%4==0&&p.vrow%4==0&&
+        p.dk<=512&&p.dv<=512&&p.tokens<=8192&&
+        g.props.limits.maxComputeSharedMemorySize>=16*1024&&g.subgroup>=2;
+}
+enum class Variant{original,compact,grouped,q6_reuse};
+static const char* variant_name(Variant v){
+    switch(v){case Variant::original:return "original";case Variant::compact:return "compact";
+        case Variant::grouped:return "grouped";case Variant::q6_reuse:return "q6_packed_reuse";}
+    return "unknown";
+}
+struct Timing{double wall=0,gpu=0,batch_wall=0;std::vector<float> output;};
 struct Semaphore {
     VkDevice d;VkSemaphore p=VK_NULL_HANDLE;
     explicit Semaphore(VkDevice device):d(device){VkSemaphoreCreateInfo i{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};vkcheck(vkCreateSemaphore(d,&i,nullptr,&p));}
@@ -399,7 +443,7 @@ struct Queries {
     }
     ~Queries(){if(p)vkDestroyQueryPool(d,p,nullptr);}
 };
-static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const Work& w,unsigned repeats){
+static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const Work& w,unsigned repeats,Variant variant){
     std::array<std::unique_ptr<Buffer>,7> buffers,staging;
     Command upload(g,g.tf,g.transfer),compute(g,g.cf,g.compute),readback(g,g.cf,g.compute);
     Semaphore ready(g.device);Queries queries(g.device,g.timestamp_bits!=0);
@@ -417,10 +461,12 @@ static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const 
     // All writes are handed off using a semaphore, including on distinct
     // transfer/compute queue families. Buffer sharing is concurrent.
     const bool tensor=s.family==Family::tensor,mesh=s.family==Family::attention;
-    Program p(g,shaders,tensor?"projection.spv":mesh?"mesh.spv":"scalar.spv",
-        mesh&&w.mesh.segments>1?"merge.spv":nullptr,buffers,tensor,w.projection.type);
-    compute.begin();
-    if(queries.p){vkCmdResetQueryPool(compute.cmd,queries.p,0,2);vkCmdWriteTimestamp(compute.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries.p,0);}
+    const bool grouped=variant==Variant::grouped;
+    Program p(g,shaders,tensor?(variant==Variant::q6_reuse?"projection-q6-reuse.spv":"projection.spv"):
+        mesh?(grouped?"mesh-grouped.spv":"mesh.spv"):"scalar.spv",
+        mesh&&w.mesh.segments>1?(variant==Variant::original?"merge.spv":"merge-parallel.spv"):nullptr,
+        buffers,tensor,w.projection.type);
+    auto record_operation=[&](){
     vkCmdBindDescriptorSets(compute.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p.layout,0,1,&p.set,0,nullptr);
     vkCmdBindPipeline(compute.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p.pipe);
     if(tensor){
@@ -432,7 +478,7 @@ static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const 
         }
     }else if(mesh){
         vkCmdPushConstants(compute.cmd,p.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(w.mesh),&w.mesh);
-        vkCmdDispatch(compute.cmd,w.mesh.heads,w.mesh.segments,1);
+        vkCmdDispatch(compute.cmd,grouped?w.mesh.kh:w.mesh.heads,w.mesh.segments,1);
         if(p.merge){
             barrier(compute.cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
             vkCmdBindPipeline(compute.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p.merge);
@@ -444,22 +490,42 @@ static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const 
     }
     barrier(compute.cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT);
-    if(queries.p)vkCmdWriteTimestamp(compute.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries.p,1);
-    compute.end();compute.run(ready.p);compute.run();
-    std::vector<double> wall,gpu;
+    };
+    // Wall time remains one operation per submission, no query bookkeeping.
+    compute.begin();record_operation();compute.end();compute.run(ready.p);compute.run();
+    std::vector<double> wall,gpu,batch_wall;
     for(unsigned pass=0;pass<3;++pass)for(unsigned i=0;i<repeats;++i){
         const auto start=Clock::now();compute.run();wall.push_back(std::chrono::duration<double,std::micro>(Clock::now()-start).count());
+    }
+    // Fresh command recording and a timestamp interval spanning a batch,
+    // not one resubmitted timestamp pair per operation. Barriers preserve
+    // WAW/RAW ordering for repeated use of the same resident buffers.
+    for(unsigned pass=0;pass<3;++pass){
+        compute.begin();
         if(queries.p){
-            std::uint64_t ticks[2]{};
-            vkcheck(vkGetQueryPoolResults(g.device,queries.p,0,2,sizeof(ticks),ticks,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
-            const auto mask=g.timestamp_bits==64?UINT64_MAX:(std::uint64_t(1)<<g.timestamp_bits)-1;
-            gpu.push_back(double((ticks[1]-ticks[0])&mask)*g.props.limits.timestampPeriod/1000.0);
+            vkCmdResetQueryPool(compute.cmd,queries.p,0,2);
+            vkCmdWriteTimestamp(compute.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries.p,0);
+        }
+        for(unsigned i=0;i<repeats;++i)record_operation();
+        if(queries.p)vkCmdWriteTimestamp(compute.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries.p,1);
+        compute.end();
+        const auto start=Clock::now();compute.run();
+        batch_wall.push_back(std::chrono::duration<double,std::micro>(Clock::now()-start).count()/repeats);
+        if(queries.p){
+            std::uint64_t ticks[4]{};
+            auto status=vkGetQueryPoolResults(g.device,queries.p,0,2,sizeof(ticks),ticks,16,
+                VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            if(status==VK_SUCCESS&&ticks[1]&&ticks[3]){
+                const auto mask=g.timestamp_bits==64?UINT64_MAX:(std::uint64_t(1)<<g.timestamp_bits)-1;
+                const auto us=double((ticks[2]-ticks[0])&mask)*g.props.limits.timestampPeriod/1000.0/repeats;
+                if(std::isfinite(us)&&us>0&&us<=batch_wall.back()*1.05)gpu.push_back(us);
+            }
         }
     }
     Buffer host(g,w.output,true);readback.begin();
     VkBufferCopy copy{0,0,buffers[w.out_binding]->size};vkCmdCopyBuffer(readback.cmd,buffers[w.out_binding]->buffer,host.buffer,1,&copy);
     barrier(readback.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT);
-    readback.end();readback.run();Timing t;t.wall=median(wall);t.gpu=gpu.empty()?0:median(gpu);
+    readback.end();readback.run();Timing t;t.wall=median(wall);t.gpu=gpu.size()==3?median(gpu):0;t.batch_wall=median(batch_wall);
     t.output.resize(w.output/4);std::memcpy(t.output.data(),host.map,w.output);return t;
 }
 struct Error {double rel=0,max=0;std::size_t exact=0,n=0,bad=0;};
@@ -576,24 +642,49 @@ int main(int argc,char** argv)try{
         try{
             const auto work=make_work(s);Stock reference(stock.p,s);const auto stock_us=reference.measure(repeats);
             const auto stock_out=reference.output(),captured=floats(s.output.bytes);
-            const auto control=compare(captured,stock_out);const auto result=candidate(gpu,shaders,s,work,repeats);
-            const auto error=compare(stock_out,result.output);
-            const auto oracle=math_reference(s,work);const auto stock_math=against(oracle,stock_out),candidate_math=against(oracle,result.output);
+            const auto control=compare(captured,stock_out);
+            const auto oracle=math_reference(s,work);const auto stock_math=against(oracle,stock_out);
             const bool control_ok=!control.bad&&control.rel<=1e-5;
-            const bool math_ok=!candidate_math.bad&&candidate_math.rel<=std::max(1e-5,stock_math.rel+1e-4);
+            bool won=false;double best=std::numeric_limits<double>::infinity();std::string best_name="stock";
+            auto run=[&](const Work& candidate_work,Variant variant){
+            const auto result=candidate(gpu,shaders,s,candidate_work,repeats,variant);
+            const auto error=compare(stock_out,result.output);
+            const auto candidate_math=against(oracle,result.output);
+            const bool math_ok=!error.bad&&!candidate_math.bad&&candidate_math.rel<=std::max(1e-5,stock_math.rel+1e-4);
             // Compare wall submit-to-retirement timings, not a GPU-only
             // timestamp against the stock host API's elapsed time.
             const bool exact=error.exact==error.n&&!error.bad;
             const bool faster=stock_us>result.wall*1.03;
-            const unsigned f=unsigned(s.family);++compared[f];wins[f]+=control_ok&&math_ok&&faster;
-            std::cout<<"rax_vk_math family="<<label(s.family)<<" tensor="<<(s.family==Family::tensor?s.src[0].name:s.name)
+            if(control_ok&&math_ok&&faster){won=true;if(result.wall<best){best=result.wall;best_name=variant_name(variant);}}
+            std::cout<<"rax_vk_math family="<<label(s.family)<<" variant="<<variant_name(variant)<<" tensor="<<(s.family==Family::tensor?s.src[0].name:s.name)
                 <<" prefix="<<s.prefix<<" shape="<<s.src[0].ne[0]<<'x'<<s.src[0].ne[1]<<'x'<<s.src[0].ne[2]
-                <<" stock_wall_us="<<stock_us<<" rax_wall_us="<<result.wall<<" rax_gpu_us="<<result.gpu
+                <<" stock_wall_us="<<stock_us<<" rax_wall_us="<<result.wall<<" rax_batch_wall_us="<<result.batch_wall
+                <<" rax_gpu_us="<<result.gpu<<" gpu_timestamp_available="<<(result.gpu>0?"yes":"no")
+                <<" physical_kv_rows="<<work.mesh.tokens<<" evaluated_kv_rows="<<candidate_work.mesh.tokens<<" segments="<<candidate_work.mesh.segments
                 <<" wall_speedup="<<stock_us/result.wall<<" control_rel_l2="<<control.rel<<" control_ok="<<(control_ok?"yes":"no")
                 <<" exact_vs_stock="<<error.exact<<'/'<<error.n<<" relative_l2="<<error.rel<<" max_abs="<<error.max<<" nonfinite_mismatch="<<error.bad
                 <<" math_samples="<<oracle.values.size()<<" stock_vs_math_l2="<<stock_math.rel<<" rax_vs_math_l2="<<candidate_math.rel
                 <<" math_ok="<<(math_ok?"yes":"no")<<" faster="<<(faster?"yes":"no")<<" bitwise="<<(exact?"yes":"no")
                 <<" isolated_win="<<(control_ok&&math_ok&&faster?"yes":"no")<<std::endl;
+            };
+            run(work,Variant::original);
+            if(s.family==Family::tensor&&work.projection.type==GGML_TYPE_Q6_K)run(work,Variant::q6_reuse);
+            if(s.family==Family::attention){
+                auto compact=compact_mesh(work);
+                mesh_segments(compact,(compact.mesh.tokens+31u)/32u);
+                run(compact,Variant::compact);
+                if(grouped_eligible(compact,gpu)){
+                    // Sweep occupancy and tile width without changing
+                    // the captured input or the mathematical reference.
+                    const auto sparse=std::min(128u,std::max(1u,(compact.mesh.tokens+63u)/64u));
+                    const auto wide=std::min(128u,std::max(sparse,32u));
+                    mesh_segments(compact,sparse);run(compact,Variant::grouped);
+                    if(wide!=sparse){mesh_segments(compact,wide);run(compact,Variant::grouped);}
+                }
+            }
+            const unsigned f=unsigned(s.family);++compared[f];wins[f]+=won;
+            std::cout<<"rax_vk_selected family="<<label(s.family)<<" name="<<s.name<<" prefix="<<s.prefix
+                <<" variant="<<best_name<<" isolated_win="<<(won?"yes":"no")<<std::endl;
         }catch(const std::exception& e){++failures;std::cerr<<"rax_vk_math_sample_failed family="<<label(s.family)<<" reason="<<e.what()<<std::endl;}
     }
     std::cout<<"rax_vk_math_summary tensor="<<compared[0]<<" scalar="<<compared[1]<<" mesh="<<compared[2]

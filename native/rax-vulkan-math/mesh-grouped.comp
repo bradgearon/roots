@@ -1,0 +1,129 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// One workgroup per KV head and segment; share F16 K/V across up to
+// four query heads. Each packed half2 is read once for all four heads.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Q {float q[];};
+layout(set=0,binding=1,std430) readonly buffer K {uint k[];};
+layout(set=0,binding=2,std430) readonly buffer V {uint v[];};
+layout(set=0,binding=3,std430) readonly buffer Mask {uint mask[];};
+layout(set=0,binding=4,std430) readonly buffer Sinks {float sinks[];};
+layout(set=0,binding=5,std430) writeonly buffer O {float output_values[];};
+layout(set=0,binding=6,std430) writeonly buffer Partial {float partial[];};
+layout(push_constant) uniform P {
+    uint dk;uint dv;uint tokens;uint heads;uint kh;uint vh;uint mh;uint segments;
+    uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;
+} p;
+shared vec4 queries[512],weights[64],reduction[128],maximum,denominator,invalid;
+float neginf(){return uintBitsToFloat(0xff800000u);}
+float nan_value(){return uintBitsToFloat(0x7fc00000u);}
+float mask_at(uint h,uint t){
+    uint at=(h%p.mh)*p.tokens+t;
+    return unpackHalf2x16(mask[at>>1u])[at&1u];
+}
+void main(){
+    uint kv=gl_WorkGroupID.x,seg=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
+    uint group=p.heads/p.kh,first_head=kv*group;
+    uint begin=p.tokens*seg/p.segments,end=p.tokens*(seg+1u)/p.segments,count=end-begin;
+    for(uint d=lane;d<p.dk;d+=128u){
+        vec4 v=vec4(0.0);
+        for(uint j=0u;j<group;++j)v[j]=q[(first_head+j)*p.dk+d];
+        queries[d]=v;
+    }
+    barrier();
+    for(uint i=gl_SubgroupID;i<count;i+=gl_NumSubgroups){
+        vec4 bias=vec4(neginf());
+        for(uint j=0u;j<group;++j)bias[j]=mask_at(first_head+j,begin+i);
+        vec4 score=vec4(neginf());
+        // Branch is uniform within the subgroup. A row masked for every
+        // member of this group never touches K or V.
+        if(any(notEqual(bias,vec4(neginf())))){
+            vec4 dot_value=vec4(0.0);
+            uint at=(kv*p.tokens+begin+i)*(p.krow/4u);
+            for(uint d=gl_SubgroupInvocationID*2u;d<p.dk;d+=gl_SubgroupSize*2u){
+                vec2 key=unpackHalf2x16(k[at+d/2u]);
+                dot_value=fma(queries[d],vec4(key.x),dot_value);
+                dot_value=fma(queries[d+1u],vec4(key.y),dot_value);
+            }
+            dot_value=subgroupAdd(dot_value)*p.scale;
+            if(p.softcap>0.0)dot_value=p.softcap*tanh(dot_value/p.softcap);
+            for(uint j=0u;j<group;++j)if(bias[j]!=neginf())score[j]=dot_value[j]+bias[j];
+        }
+        if(subgroupElect())weights[i]=score;
+    }
+    barrier();
+    vec4 s=lane<count?weights[lane]:vec4(neginf());
+    vec4 failed=vec4(0.0);
+    for(uint j=0u;j<4u;++j)if(isnan(s[j])||s[j]==uintBitsToFloat(0x7f800000u)){
+        failed[j]=1.0;s[j]=neginf();
+    }
+    vec4 mx=subgroupMax(s);
+    vec4 bad=subgroupMax(failed);
+    // Combine both reductions in one shared-memory round.
+    if(subgroupElect()){
+        reduction[gl_SubgroupID]=mx;
+        reduction[64u+gl_SubgroupID]=bad;
+    }
+    barrier();
+    if(lane==0u){
+        maximum=vec4(neginf());invalid=vec4(0.0);
+        for(uint i=0u;i<gl_NumSubgroups;++i){
+            maximum=max(maximum,reduction[i]);invalid=max(invalid,reduction[64u+i]);
+        }
+    }
+    barrier();
+    vec4 factor=vec4(0.0);
+    for(uint j=0u;j<group;++j)if(invalid[j]==0.0&&maximum[j]!=neginf()&&s[j]!=neginf())
+        factor[j]=exp(s[j]-maximum[j]);
+    if(lane<count)weights[lane]=factor;
+    vec4 subtotal=subgroupAdd(factor);
+    if(subgroupElect())reduction[gl_SubgroupID]=subtotal;
+    barrier();
+    if(lane==0u){
+        denominator=vec4(0.0);
+        for(uint i=0u;i<gl_NumSubgroups;++i)denominator+=reduction[i];
+    }
+    barrier();
+    vec4 m=maximum,den=denominator,a=vec4(1.0);
+    if(p.segments==1u&&p.has_sink!=0u){
+        for(uint j=0u;j<group;++j){
+            float sink=sinks[first_head+j];
+            if(isnan(sink)||sink==uintBitsToFloat(0x7f800000u))den[j]=nan_value();
+            else if(sink!=neginf()){
+                float next=den[j]==0.0?sink:max(m[j],sink);
+                a[j]=den[j]==0.0?0.0:exp(m[j]-next);
+                den[j]=fma(a[j],den[j],exp(sink-next));
+            }
+        }
+    }
+    if(p.segments>1u&&lane==0u)for(uint j=0u;j<group;++j){
+        uint base=((first_head+j)*p.segments+seg)*(p.dv+2u);
+        partial[base]=m[j];partial[base+1u]=invalid[j]==0.0?den[j]:nan_value();
+    }
+    for(uint d=lane*2u;d<p.dv;d+=256u){
+        vec4 n0=vec4(0.0),n1=vec4(0.0);
+        for(uint i=0u;i<count;++i){
+            vec4 w=weights[i];
+            if(any(notEqual(w,vec4(0.0)))){
+                uint at=(kv*p.tokens+begin+i)*(p.vrow/4u)+d/2u;
+                vec2 value=unpackHalf2x16(v[at]);
+                // Avoid contaminating zero-weight heads with nonfinite V.
+                for(uint j=0u;j<group;++j)if(w[j]!=0.0){
+                    n0[j]=fma(w[j],value.x,n0[j]);n1[j]=fma(w[j],value.y,n1[j]);
+                }
+            }
+        }
+        for(uint j=0u;j<group;++j){
+            uint h=first_head+j;
+            if(p.segments==1u){
+                bool ok=invalid[j]==0.0&&den[j]>0.0;
+                output_values[h*p.dv+d]=ok?n0[j]*a[j]/den[j]:nan_value();
+                output_values[h*p.dv+d+1u]=ok?n1[j]*a[j]/den[j]:nan_value();
+            }else{
+                uint base=(h*p.segments+seg)*(p.dv+2u)+2u+d;
+                partial[base]=n0[j];partial[base+1u]=n1[j];
+            }
+        }
+    }
+}
