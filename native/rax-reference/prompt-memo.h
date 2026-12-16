@@ -55,7 +55,7 @@ public:
 };
 // Bounded in-process LRU of independent full sequence snapshots.
 // Matching is longest exact token prefix, never text similarity or hash.
-// No cached logits, generated answers, or disk persistence.
+// Payloads are opaque model state; the enclosing owner controls persistence.
 class MultiMemo {
     std::size_t limit_;
     std::list<Memo> entries_; // most recently used first
@@ -94,6 +94,39 @@ public:
             selected_=&entries_.front();
         }
         return count;
+    }
+    // Select a usable subprefix of a longer cached state. The caller
+    // supplies the model-specific KV retention rule (e.g. sliding rings).
+    // A complete match wins naturally; a sliced state cannot reuse logits.
+    template<class F> std::size_t match_shared(const std::vector<std::int32_t>& input,bool allow_equal,F&& usable)noexcept{
+        abandon();
+        auto best=entries_.end();std::size_t count=0;
+        for(auto i=entries_.begin();i!=entries_.end();++i){
+            auto stored=i->prefix_size();if(!stored)continue;
+            const auto& prefix=i->prefix();
+            const auto end=std::min(stored,input.size());
+            std::size_t n=0;
+            while(n<end&&prefix[n]==input[n])++n;
+            if(n==input.size()&&(!allow_equal||n!=stored)&&n)--n;
+            if(n>count&&usable(stored,n)){count=n;best=i;}
+        }
+        if(best!=entries_.end()){
+            entries_.splice(entries_.begin(),entries_,best);
+            selected_=&entries_.front();
+        }
+        return count;
+    }
+    // Don't insert a duplicate shared header/checkpoint and evict useful
+    // recent history. Identity remains the full exact token prefix.
+    bool touch_exact(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes)noexcept{
+        abandon();
+        if(!count||count>input.size())return false;
+        for(auto i=entries_.begin();i!=entries_.end();++i)
+            if(i->prefix_size()==count&&i->state_size()==bytes&&
+               std::equal(i->prefix().begin(),i->prefix().end(),input.begin())){
+                entries_.splice(entries_.begin(),entries_,i);selected_=&entries_.front();return true;
+            }
+        return false;
     }
     bool prepare(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes,bool allow_equal=false){
         abandon();
