@@ -194,6 +194,7 @@ class Model {
     bool reference_attention_=false;
     std::vector<float> attention_scores_;
     double attention_ms_=0;
+    std::function<void(unsigned,unsigned)> projection_memo_hint_;
     static std::string name(unsigned i,std::string_view s){return "blk."+std::to_string(i)+"."+std::string(s);}
     std::string norm_name(unsigned i,std::string_view s)const{
         auto n=name(i,s);if(dir_.contains(n))return n;return n+".weight";
@@ -527,6 +528,7 @@ public:
     }
     void reset(unsigned lane=0){positions_.at(lane)=0;} // stale KV rows are never selected by the new sequence.
     using LayerProgress=std::function<void(unsigned,unsigned)>;
+    void projection_memo_hint(std::function<void(unsigned,unsigned)> fn){projection_memo_hint_=std::move(fn);}
     unsigned batch_capacity()const{return batch_;}
     double attention_ms()const{return attention_ms_;}
     std::vector<float> step(uint32_t token,bool logits=true,const LayerProgress& progress={}){
@@ -536,7 +538,7 @@ public:
     // All lanes share the immutable weights and projection scratch. Tokens
     // are flattened for GEMM, but each lane owns distinct position and KV.
     // Only the final hidden row of lanes requesting logits is projected.
-    std::vector<std::vector<float>> advance_many(std::span<const SequenceInput> inputs,const LayerProgress& progress={}){
+    std::vector<std::vector<float>> advance_many(std::span<const SequenceInput> inputs,const LayerProgress& progress={},unsigned decode_prefix=UINT32_MAX){
         need(!inputs.empty()&&inputs.size()<=positions_.size(),"PLaMo sequence batch");
         unsigned count=0,seen=0;
         std::vector<BatchRange> ranges;ranges.reserve(inputs.size());
@@ -547,6 +549,9 @@ public:
             ranges.push_back({in.lane,count,unsigned(in.tokens.size())});
             count+=unsigned(in.tokens.size());
         }
+        need(decode_prefix==UINT32_MAX||decode_prefix<=count,"projection decode prefix");
+        struct ClearHint{std::function<void(unsigned,unsigned)>& fn;~ClearHint(){if(fn)fn(0,0);}} clear_hint{projection_memo_hint_};
+        if(projection_memo_hint_&&decode_prefix!=UINT32_MAX)projection_memo_hint_(count,decode_prefix);
         for(size_t j=0;j<inputs.size();++j){
             auto& in=inputs[j];auto range=ranges[j];
             for(unsigned i=0;i<range.count;++i){
@@ -574,6 +579,11 @@ public:
         }
         if(output_indices.empty())return result;
         const uint64_t rows=embedding_.rows,cols=c_.dim,m=output_indices.size();
+        if(projection_memo_hint_&&decode_prefix!=UINT32_MAX){
+            unsigned eligible=0;
+            for(auto j:output_indices)if(ranges[j].offset+ranges[j].count<=decode_prefix)++eligible;
+            projection_memo_hint_(unsigned(m),eligible);
+        }
         auto type=output_.v.type;auto row_bytes=isa::storage_bytes(type,cols);
         if(weight_endpoint_||rows<=16384){
             s.project(f(logits_,m,rows),f(norm_,m,cols),output_);
@@ -594,9 +604,9 @@ public:
         }
         return result;
     }
-    std::vector<float> advance(std::span<const uint32_t> tokens,bool logits=true,const LayerProgress& progress={}){
+    std::vector<float> advance(std::span<const uint32_t> tokens,bool logits=true,const LayerProgress& progress={},unsigned decode_prefix=UINT32_MAX){
         const SequenceInput in{0,tokens,logits};
-        auto out=advance_many(std::span<const SequenceInput>(&in,1),progress);
+        auto out=advance_many(std::span<const SequenceInput>(&in,1),progress,decode_prefix);
         return std::move(out.front());
     }
 };
@@ -798,7 +808,7 @@ public:
                 indices.push_back(i);budget-=count;
             }
             if(inputs.empty())break;
-            auto out=model_.advance_many(inputs);
+            auto out=model_.advance_many(inputs,{},unsigned(decode_count));
             for(size_t j=0;j<inputs.size();++j){
                 auto i=indices[j];auto& l=lanes[i];auto& r=results[i];l.logits=std::move(out[j]);
                 if(j<decode_count){++r.decoded;continue;}
@@ -855,7 +865,7 @@ public:
             auto n=std::min<size_t>(model_.batch_capacity(),r.prompt_tokens.size()-i);
             Model::LayerProgress layers;
             if(progress)layers=[&](unsigned done,unsigned total){notify("prefill",i,r.prompt_tokens.size(),done,total);};
-            logits=model_.advance(std::span<const uint32_t>(r.prompt_tokens).subspan(i,n),i+n==r.prompt_tokens.size(),layers);
+            logits=model_.advance(std::span<const uint32_t>(r.prompt_tokens).subspan(i,n),i+n==r.prompt_tokens.size(),layers,0);
             const auto first=i;i+=n;
             if(prefixes_){
                 auto began=clock::now();
