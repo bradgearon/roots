@@ -80,7 +80,7 @@ void main(){
 #ifdef ROOTS_RAX_GEMM
     // 8 output rows x 8 prompt tokens. Cooperatively unpack one K tile
     // into workgroup memory, then reuse each packed weight across all
-    // eight tokens. Only 16 KiB of transient shared memory is used.
+    // eight tokens. Only 8 KiB of transient shared tile memory is used.
     const uint lane=gl_LocalInvocationID.x;
     const uint row0=p.row0+gl_WorkGroupID.x*8u;
     const uint tok0=gl_WorkGroupID.y*8u;
@@ -90,7 +90,7 @@ void main(){
         // Q4_0 / Q4_1 are the admitted GEMM formats.
         const uint stride=TYPE==2u?18u:20u,prefix=TYPE==2u?2u:4u;
         for(uint part=lane;part<128u;part+=64u){
-            uint r=part/16u,local=part%16u,block=local/4u,j=local%4u;
+            uint r=part/16u,part_in_row=part%16u,block=part_in_row/4u,j=part_in_row%4u;
             uint col=first+block*32u+j*4u;
             vec4 lo=vec4(0.0),hi=vec4(0.0);
             if(row0+r<p.rows&&col<p.cols){
