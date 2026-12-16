@@ -128,22 +128,30 @@ if(ROOTS_RAX_CUDA)
   target_link_libraries(rax-fabric-check PRIVATE roots-rax-runtime CUDA::cuda_driver CUDA::cudart Threads::Threads)
 endif()
 
+add_executable(rax-cache-storage-check cache-storage-check.cpp)
+target_link_libraries(rax-cache-storage-check PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(rax-cache-storage-check PRIVATE bcrypt)
+endif()
+add_test(NAME rax-cache-storage COMMAND rax-cache-storage-check)
 # Small model-free component gates. Use verbose CTest so passing tests
 # also expose counters, parity, admission and persistence diagnostics.
 set(rax_cache_cpu_targets
   rax-operation-memo-check rax-persistent-memo-check rax-prompt-memo-check
   rax-ready-groups-check rax-adaptive-backfill-check rax-residency-policy-check
   rax-elastic-ledger-check rax-hierarchical-memo-check rax-sparse-packed-delta-check
-  rax-kv-mesh-check rax-attention-evaluation-check rax-ready-rcp-check)
+  rax-kv-mesh-check rax-attention-evaluation-check rax-ready-rcp-check
+  rax-cache-storage-check)
 set_tests_properties(
   rax-operation-memo rax-persistent-memo rax-prompt-memo
   rax-ready-groups rax-adaptive-backfill rax-residency-policy
   rax-elastic-ledger rax-hierarchical-memo rax-sparse-packed-delta
-  rax-kv-mesh-reference rax-attention-evaluation rax-ready-rcp
+  rax-kv-mesh-reference rax-attention-evaluation rax-ready-rcp rax-cache-storage
   PROPERTIES LABELS rax-cache-fast TIMEOUT 30)
 if(ROOTS_RAX_CUDA)
   set_tests_properties(rax-ready-extensions-gpu rax-generic-memo rax-attention-evaluation-gpu
-    PROPERTIES LABELS rax-cache-fast TIMEOUT 60 RUN_SERIAL TRUE)
+    PROPERTIES LABELS rax-cache-fast TIMEOUT 60 RUN_SERIAL TRUE
+    ENVIRONMENT "ROOTS_RAX_NATIVE_CACHE=0")
   list(APPEND rax_cache_cpu_targets rax-ready-extensions-gpu rax-generic-memo-check rax-attention-evaluation-cuda)
 endif()
 add_custom_target(rax-cache-fast

@@ -27,7 +27,8 @@ Send the report at `build/rax-cache-tests/rax-cache-report.log`. It contains pas
 | ready-extensions-gpu | Real routed Q4_K lookup/store, exact output, collisions, hot-key scan resistance, restored GPU directory, invalid-source rejection, lower-tier bypass |
 | generic-memo | Real generic projection cache, exact bits, tensor/operation identity, adaptive retention |
 | attention-evaluation-gpu | Real device attention evaluation |
+| cache-storage | Shared host operation growth/eviction/restart, native executable archive validation and key isolation |
 
-The long sequence uses cheap integer keys at the previously reported 139-slot geometry, not a full prompt. GPU fixtures use tiny synthetic weights and compare against uncached execution. The suite tests component correctness, not 100 tokens/s or actual model graph orchestration. Executable-cache compilation/restart and full audio/LLM integration are separate from this lightweight gate.
+The long sequence uses cheap integer keys at the previously reported 139-slot geometry, not a full prompt. GPU fixtures use tiny synthetic weights and compare against uncached execution. The suite tests component correctness, not 100 tokens/s or actual model graph orchestration. Native executable archive persistence is tested with synthetic image bytes, without compiling/loading a CUDA executable. Full model orchestration and actual executable compilation/module reload are not part of this gate. Native executable generation is disabled during the tiny GPU checks so they do not write the normal cache.
 
 First build time depends on the compiler and CUDA toolchain; subsequent runs execute only the small tests. CPU checks can run in parallel; GPU checks run serially. Temporary archives are cleaned up by their fixtures.
