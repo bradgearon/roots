@@ -589,11 +589,20 @@ private:
         const float* logits=nullptr;auto start=Clock::now();
         // Only reuse an exact, fully decoded prefix. No partial SWA rollback,
         // context copying, or speculative use of stale KV on a template mismatch.
-        if(live&&!live_chat_prefix_.empty()&&live_chat_prefix_.size()<input.size()&&
-            std::equal(live_chat_prefix_.begin(),live_chat_prefix_.end(),input.begin())&&
-            llama_memory_seq_pos_max(llama_get_memory(context_.get()),0)==llama_pos(live_chat_prefix_.size()-1)){
-            position=live_chat_prefix_.size();
-        }else reset();
+        if(live&&!live_chat_prefix_.empty()){
+            const auto cached=live_chat_prefix_.size();
+            const auto common=std::size_t(std::mismatch(live_chat_prefix_.begin(),live_chat_prefix_.end(),
+                input.begin(),input.end()).first-live_chat_prefix_.begin());
+            const auto maxpos=llama_memory_seq_pos_max(llama_get_memory(context_.get()),0);
+            if(common==cached&&cached<input.size()&&maxpos==llama_pos(cached-1))position=cached;
+            std::cout<<"rax_live_chat_kv="<<(position?"reused":"cold")
+                <<" cached_tokens="<<cached<<" matched_tokens="<<common
+                <<" input_tokens="<<input.size()<<" gpu_kv_position="<<maxpos
+                <<" prefill_tokens="<<input.size()-position
+                <<" reason="<<(position?"exact_prefix":common!=cached?"prefix_changed":
+                    cached>=input.size()?"no_new_tokens":"kv_position_changed")<<std::endl;
+        }
+        if(!position)reset();
         live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
         // Publish new identity only on successful generation.
         Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
