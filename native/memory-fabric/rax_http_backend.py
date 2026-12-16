@@ -393,6 +393,11 @@ class RaxDecoder:
                     data.get("prompt_memo_enabled") not in ("yes", "no")):
                     raise ValueError("invalid prompt memo accounting")
                 cache.update(memo)
+                if "prefill_batches" in data:
+                    batched, batches = int(data["prefill_batch_tokens"]), int(data["prefill_batches"])
+                    if not 0 < batches <= batched <= memo["prefill_tokens_executed"] - 1:
+                        raise ValueError("invalid prefill batch accounting")
+                    cache.update(prefill_batch_tokens=batched, prefill_batches=batches)
                 live_reused=int(data.get("live_chat_reused",0))
                 if not 0<=live_reused<=memo["prefill_tokens_reused"]:
                     raise ValueError("invalid live chat KV accounting")
