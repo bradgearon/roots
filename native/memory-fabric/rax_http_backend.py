@@ -393,6 +393,10 @@ class RaxDecoder:
                     data.get("prompt_memo_enabled") not in ("yes", "no")):
                     raise ValueError("invalid prompt memo accounting")
                 cache.update(memo)
+                live_reused=int(data.get("live_chat_reused",0))
+                if not 0<=live_reused<=memo["prefill_tokens_reused"]:
+                    raise ValueError("invalid live chat KV accounting")
+                cache["live_chat_reused"]=live_reused
                 cache["prompt_memo_enabled"] = data["prompt_memo_enabled"] == "yes"
                 metrics["prompt_memo_restore_ms"] = float(data["prompt_memo_restore_ms"])
                 metrics["prompt_memo_save_ms"] = float(data["prompt_memo_save_ms"])

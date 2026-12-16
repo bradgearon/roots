@@ -40,7 +40,7 @@ struct Completion {
     double backfill_ms=0;
     bool ready_telemetry=false;
     std::uint64_t ready_group_lookups=0,ready_group_hits=0,ready_prefetch_bytes=0;
-    unsigned prefill_tokens_reused=0;
+    unsigned prefill_tokens_reused=0,live_chat_reused=0;
     bool prompt_memo_enabled=false;
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
@@ -102,6 +102,8 @@ class ResidentModel {
     bool qualified_=false,chat_template_ok_=false;
     static constexpr std::uint64_t overhead_=64*policy::mib;
     std::vector<Qualification> teachers_;
+    // Actual decoded sequence in the existing resident context, not a second KV cache.
+    std::vector<Token> live_chat_prefix_;
     static unsigned top_finite(const float* logits,unsigned nv){
         need(logits&&nv,"native logits");
         unsigned best=0;
@@ -112,6 +114,7 @@ class ResidentModel {
         return best;
     }
     void reset(){
+        live_chat_prefix_.clear();
         llama_synchronize(context_.get());
         auto memory=llama_get_memory(context_.get());
         llama_memory_clear(memory,false);
@@ -497,12 +500,23 @@ private:
     using Observer=std::function<void(std::size_t,Token,const float*)>;
     using TokenSink=std::function<void(std::string_view)>;
     Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
-                        const Observer& observe={},bool use_memo=false,const TokenSink& sink={}){
+                        const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false){
         validate(input,n);
-        reset();Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
+        const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
         std::size_t position=0;
         const float* logits=nullptr;auto start=Clock::now();
-        if(use_memo&&memo_qualified_){
+        // Only reuse an exact, fully decoded prefix. No partial SWA rollback,
+        // context copying, or speculative use of stale KV on a template mismatch.
+        if(live&&!live_chat_prefix_.empty()&&live_chat_prefix_.size()<input.size()&&
+            std::equal(live_chat_prefix_.begin(),live_chat_prefix_.end(),input.begin())&&
+            llama_memory_seq_pos_max(llama_get_memory(context_.get()),0)==llama_pos(live_chat_prefix_.size()-1)){
+            position=live_chat_prefix_.size();
+        }else reset();
+        live_chat_prefix_.clear(); // publish new identity only on successful generation
+        Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
+        out.prefill_tokens_reused=unsigned(position);
+        out.live_chat_reused=unsigned(position);
+        if(!position&&use_memo&&memo_qualified_){
             const auto begin=Clock::now();
             position=restore_prompt(input);
             out.prompt_memo_restore_ms=elapsed(begin);
@@ -551,6 +565,10 @@ private:
             if(i+1<n){logits=feed(next);++out.decoded_tokens;}
         }
         out.decode_ms=elapsed(start);
+        if(live){
+            live_chat_prefix_=input;
+            live_chat_prefix_.insert(live_chat_prefix_.end(),out.tokens.begin(),out.tokens.begin()+out.decoded_tokens);
+        }
         return out;
     }
     void retire_dense_model(){
@@ -1076,7 +1094,7 @@ private:
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
-                               const Observer& observe={},const TokenSink& sink={}){
+                               const Observer& observe={},const TokenSink& sink={},bool retain_chat=false){
         validate(input,n);
         const auto slots=executor.selected_slots(),hits=executor.gpu_slots();
         const auto uploads=executor.upload_bytes(),evictions=executor.evictions();
@@ -1086,7 +1104,7 @@ private:
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         executor.begin_request();
         // Full query trace requires all prefill positions, not a restored KV prefix.
-        auto out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink);
+        auto out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat);
         const auto boundary=Clock::now();
         executor.finish_request();
         out.backfill_ms=elapsed(boundary);
@@ -1182,7 +1200,9 @@ public:
                 const auto mem=roots::rax2::dense_memory::sample(free_gpu());
                 const auto cap=std::min(dense_pager_->catalog_bytes(),dense_worker_budget(mem.available(),dense_pager_->backing()));
                 if(cap<dense_pager_->budget()||cap-dense_pager_->budget()>=32*policy::mib){
-                    dense_pager_->resize_rct_budget(cap);changed=true;
+                    dense_pager_->resize_rct_budget(cap);
+                    // Physical pool resize is not a logical placement epoch.
+                    // Do not emit a replan record with an unchanged epoch.
                 }
                 if(!dense_pressure())return changed;
             }catch(const std::exception& e){worker_failed=true;std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;}
@@ -1243,11 +1263,11 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes"<<std::endl;
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"<<std::endl;
     }
-    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
+    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false){
         auto out=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink);
+            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat);
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
@@ -1451,7 +1471,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"
             <<" production_enabled=no"<<std::endl;
     }
 };
