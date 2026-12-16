@@ -75,7 +75,7 @@ def main():
     if not a.ndk and not a.skip_tests:
         call("cmake", "--build", build, "--config", "Release", "--target", "roots-sdk-checks", "--parallel", a.parallel)
         call("ctest", "--test-dir", build, "-C", "Release", "--output-on-failure", "--no-tests=error",
-             "-R", "^(roots-native-run-cli|roots-runtime-.*|roots-mixed-contract|roots-intent-contract|roots-tiering-contract|rax-operation-memo|rax-persistent-memo|rax-hierarchical-memo|rax-attention-evaluation|rax-kv-mesh-reference|rax-kv-metadata-persistence|rax-attention-evaluation-gpu|rax-kv-streaming-mesh-gpu|rax-kv-transfer-gpu)$")
+             "-R", "^(roots-native-run-cli|roots-sdk-posix-transport|roots-runtime-.*|roots-mixed-contract|roots-intent-contract|roots-tiering-contract|rax-operation-memo|rax-persistent-memo|rax-hierarchical-memo|rax-attention-evaluation|rax-kv-mesh-reference|rax-kv-metadata-persistence|rax-attention-evaluation-gpu|rax-kv-streaming-mesh-gpu|rax-kv-transfer-gpu)$")
     stage = Path(tempfile.mkdtemp(prefix=dist.name+".staging-", dir=dist.parent))
     call("cmake", "--install", build, "--config", "Release", "--component", "Runtime", "--prefix", stage)
     ext = ".exe" if system=="windows" and not a.ndk else ""

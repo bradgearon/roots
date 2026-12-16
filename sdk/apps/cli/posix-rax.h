@@ -129,7 +129,13 @@ inline int run(fs::path host,const Args& a){
     if(!attention.empty()&&attention!="stock"&&attention!="recursive"&&attention!="mesh")throw std::invalid_argument("attention policy");
     if(!context)context=elastic?8192:2048;if(tokens>context)throw std::invalid_argument("token budget");
     if(elastic)set("ROOTS_RAX_KV_VMM","1");if(!attention.empty())set("ROOTS_RAX_ATTENTION",attention);
-    if(!memo&&!std::getenv("ROOTS_RAX_PERSIST_ARCHIVE")&&!std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB"))set("ROOTS_RAX_OPERATION_MEMO_MIB","256");
+    const auto* budget=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+    const auto* archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+    bool ready=false;for(auto suffix:{"+ready","+elastic","+elastic+workers","+workers+elastic","+compact"}){
+        std::string_view end=suffix;
+        if(selection.size()>=end.size()&&selection.compare(selection.size()-end.size(),end.size(),end)==0)ready=true;
+    }
+    if(!memo&&ready&&(!archive||!*archive)&&(!budget||!*budget||std::string_view(budget)=="0"))set("ROOTS_RAX_OPERATION_MEMO_MIB","256");
     set("ROOTS_RAX_SKIP_CHAT_PROBE",mode=="chat"?"":"1");std::signal(SIGPIPE,SIG_IGN);
     Child child({fs::absolute(host).string(),fs::absolute(model).string(),std::to_string(layers),std::to_string(context),std::to_string(threads),std::to_string(batch),selection});
     auto status=child.receive("rax_api_ready",verbose);
@@ -137,6 +143,8 @@ inline int run(fs::path host,const Args& a){
     if(elastic&&get(status,"kv_owner")!="rax_vmm")throw std::runtime_error("elastic KV unavailable");
     if(!attention.empty()&&get(status,"rax_attention_policy")!=attention)throw std::runtime_error("attention route not active");
     if(interactive&&mode=="chat"&&(get(status,"chat_template_supported")!="yes"||get(status,"chat_history")!="yes"))throw std::runtime_error("chat history unavailable");
+    if(!tokens&&get(status,"automatic_prediction_budget")!="yes")throw std::runtime_error("automatic token budget unavailable");
+    if(get(status,"model_route")=="paged_routed"){const auto* m=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");if(m&&*m&&std::string_view(m)!="0"&&(get(status,"operation_memo_qualified")!="yes"||get(status,"operation_memo_bytes")=="0"||get(status,"operation_memo_bytes").empty()))throw std::runtime_error("requested exact memo not qualified");}
     print(status);Args turns;Fields last;
     auto complete=[&](const std::string& text){
         auto next=turns;auto payload=text;auto op=mode=="raw"?"complete":mode;

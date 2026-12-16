@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <cstdint>
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -27,7 +28,7 @@ static fs::path module(){
     if(!n||n>=b.size())throw std::runtime_error("cannot locate Roots executable");
     b.resize(n);return fs::path(b);
 #elif defined(__APPLE__)
-    uint32_t n=0;_NSGetExecutablePath(nullptr,&n);std::string b(n,'\0');
+    uint32_t n=1;char small[1];_NSGetExecutablePath(small,&n);std::string b(n,'\0');
     if(_NSGetExecutablePath(b.data(),&n))throw std::runtime_error("cannot locate Roots executable");
     return fs::canonical(b.c_str());
 #else
