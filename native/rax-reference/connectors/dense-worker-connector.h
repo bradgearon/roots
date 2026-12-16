@@ -3,6 +3,7 @@
 // weight catalog, CUDA VMM pool, next-use scheduler and DMA publication.
 #include "../../roots-llama/live-paged-weights.h"
 #include "../../roots-llama/model-topology.h"
+#include "gguf.h"
 #include "../../roots-llama/roots-rct-omit.h"
 #include "../residency-policy.h"
 #include <filesystem>
@@ -119,7 +120,7 @@ inline std::vector<std::string> dense_page_catalog(const std::filesystem::path& 
     return names;
 }
 inline std::unique_ptr<llama_model,decltype(&llama_model_free)> open_worker_model(
-    const fs::path& base,DensePager& pager,llama_model_params mp=llama_model_default_params()){
+    const std::filesystem::path& base,DensePager& pager,llama_model_params mp=llama_model_default_params()){
     ggml_backend_dev_t devices[]={ggml_backend_dev_by_name("CUDA0"),nullptr};
     require(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"dense worker CUDA0");
     mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=256;
