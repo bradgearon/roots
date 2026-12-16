@@ -211,3 +211,27 @@ Use Roots' local translation test and inspect `adb -d logcat -s RootsRax`
 for the chosen route, disk cache restoration, reused prompt tokens,
 operation hits, and per-request execution counts. Initial app caches are
 separate from the standalone CLI's archive.
+
+#### Interactive translation latency
+
+The embedded app retains its 4096-token context (subject to model
+metadata), but caps its normal prefill arena at 512 tokens. Longer inputs
+use successive fitting microbatches. Standalone/API owners retain their
+maximum-fit defaults. The app's operation memo prioritizes single-token
+projections; prompt checkpoints still cache batched prefill state.
+
+The CPU executor qualifies a full projection per matrix geometry and
+power-of-two token bucket, and reuses measured startup CPU decisions.
+Causal attention uses one checked Fabric lease per layer, with the
+original tensor assembly path retained for parity tests. Persistent
+archives retain all compatible admitted records; unchanged prompt
+checkpoints are not rewritten, and profile payloads move into the
+bounded writer queue rather than being repeatedly copied.
+
+The app logs `profile generated_tokens=...`, projection CPU/GPU time,
+attention time, persistence enqueue time, streaming callback time,
+residual calls, new qualified shapes, allowed CPUs and caller nice.
+Use the same French sample, context and workspace in the standalone
+benchmark with `--ctx 4096 --app-profile 1 --repeat 3`. This compares
+native execution but does not reproduce the app's Android scheduling
+group or Java/overlay work.
