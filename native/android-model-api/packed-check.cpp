@@ -84,6 +84,16 @@ static void reference_check(){
             {reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
             {reinterpret_cast<unsigned char*>(fast.data()),fast.size()*4},tokens,digits,workers);
         if(accelerated)++residual_tests;
+        // Compare vector activation preparation bit-for-bit against the
+        // original scalar two-digit path before checking projection error.
+        rx::Plan digit_plan;
+        require(rx::prepare_plan(digit_plan,type,rows,cols,1,rx::Route::digit8_residual),"RAX digit plan");
+        cpu::DigitWorkspace scalar_digits,vector_digits;
+        const std::span<const unsigned char> activation{reinterpret_cast<const unsigned char*>(x.data()),x.size()*4};
+        require(scalar_digits.prepare(digit_plan,activation,tokens,false)&&vector_digits.prepare(digit_plan,activation,tokens,true),
+                "RAX digit preparation");
+        require(scalar_digits.hi==vector_digits.hi&&scalar_digits.lo==vector_digits.lo&&scalar_digits.scale==vector_digits.scale&&
+                scalar_digits.hi_sum==vector_digits.hi_sum&&scalar_digits.lo_sum==vector_digits.lo_sum,"ARM vector digit bit parity");
         const auto dtype=t::ggml_dtype(type);
         for(unsigned i=0;i<tokens;++i)for(unsigned r=0;r<rows;++r){
             double expected=0,scale=0;
