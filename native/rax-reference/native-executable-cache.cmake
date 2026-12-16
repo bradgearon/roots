@@ -87,8 +87,9 @@ function(roots_rax_native_cache target)
     string(APPEND literals "R\"RAXSRC(${chunk})RAXSRC\"\n")
     math(EXPR pos "${pos}+4096")
   endwhile()
-  file(WRITE "${dir}/rax-native-source.h.tmp" "#pragma once\nnamespace roots::rax2::runtime::native_cache {\ninline constexpr char source_id[]=\"${digest}\";\ninline constexpr char toolkit_include[]=R\"RAXPATH(${cuda_include})RAXPATH\";\ninline constexpr char device_source[]=\n${literals};\n}\n")
-  configure_file("${dir}/rax-native-source.h.tmp" "${dir}/rax-native-source.h" COPYONLY)
+  # Configure directly; a rewritten intermediate must not become a
+  # configure dependency and force Visual Studio to regenerate on every build.
+  file(CONFIGURE OUTPUT "${dir}/rax-native-source.h" CONTENT "#pragma once\nnamespace roots::rax2::runtime::native_cache {\ninline constexpr char source_id[]=\"${digest}\";\ninline constexpr char toolkit_include[]=R\"RAXPATH(${cuda_include})RAXPATH\";\ninline constexpr char device_source[]=\n${literals};\n}\n" @ONLY)
   target_include_directories(${target} PRIVATE "${dir}")
   target_compile_definitions(${target} PRIVATE ROOTS_RAX_NATIVE_CACHE=1 NOMINMAX)
   target_link_libraries(${target} PRIVATE CUDA::cuda_driver CUDA::nvrtc Threads::Threads)
