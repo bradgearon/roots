@@ -13,7 +13,7 @@ class MixedRaxCpuProvider final:public mixed::TensorProvider {
     static std::optional<roots::rax2::runtime::Plan> plan(const mixed::Tensor& t){
         if(t.program.code.size()!=1)return {};
         auto i=t.program.code.front();if(!isa::quantized_matmul(i.code))return {};
-        auto shape=isa::quant_geometry(t.program,i);if(shape.m>256)return {};
+        auto shape=isa::quant_geometry(t.program,i);if(shape.m>2048)return {};
         auto dtype=isa::reg(t.program,i.b).type;
         namespace rx=roots::rax2::runtime;
         for(unsigned type:{2u,3u,6u,7u,8u,12u,13u,14u}){
