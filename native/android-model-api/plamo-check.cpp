@@ -352,7 +352,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N --sentences 1..10]");
     std::string mode=argv[1];
     if(mode=="persist-fixture"&&argc>=4&&argc<=5){
         auto path=std::filesystem::absolute(argv[2]);
@@ -397,7 +397,7 @@ int main(int argc,char** argv)try{
         }return 0;
     }
     if(mode=="model"&&argc>=3){
-        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1,screen=0;uint64_t budget=0;bool app_profile=false;
+        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1,screen=0,sentences=0;uint64_t budget=0;bool app_profile=false;
         int index=3;
         if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
         for(;index<argc;index+=2){
@@ -411,6 +411,7 @@ int main(int argc,char** argv)try{
             else if(option=="--repeat"){check(n>=1&&n<=20,"repeat bound");repeat=unsigned(n);}
             else if(option=="--app-profile"){check(n<=1,"app profile bound");app_profile=n==1;}
             else if(option=="--screen"){check(n>=2&&n<=4,"screen batch bound");screen=unsigned(n);}
+            else if(option=="--sentences"){check(n>=1&&n<=10,"sentence suite bound");sentences=unsigned(n);}
             else throw std::invalid_argument("unknown RAX option");
         }
         rt::plamo::ResidentOptions options;
@@ -419,6 +420,116 @@ int main(int argc,char** argv)try{
         rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout,options);
         auto& s=resident.session();auto& execution=resident.execution();
         std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
+        if(sentences){
+            // A whole-corpus pass, rather than repeating one cached input.
+            // Fixed distinct inputs make retention across rounds and
+            // process restarts measurable; do not assume pass 1 is cold.
+            struct Sample{const char* source;const char* reference;};
+            const std::array<Sample,10> samples{{
+                {"窓を閉めてください。","Please close the window."},
+                {"駅前のパン屋は朝七時に開きます。","The bakery in front of the station opens at seven in the morning."},
+                {"昨日借りた本を図書館に返しました。","I returned the book I borrowed yesterday to the library."},
+                {"この電車は京都まで行きますか？","Does this train go to Kyoto?"},
+                {"仕事が終わったら、母に電話するつもりです。","I plan to call my mother after work."},
+                {"犬が庭で走り回っている間、猫はソファで眠っていました。","While the dog was running around the garden, the cat was sleeping on the sofa."},
+                {"新しい写真を送ってくれてありがとう。海がとてもきれいですね。","Thank you for sending the new photos. The sea is very beautiful."},
+                {"財布を家に忘れたことに気づいたので、駅から引き返しました。","I realized I had left my wallet at home, so I turned back from the station."},
+                {"雨が強くなる前に買い物を済ませて、夕食の準備を始めましょう。","Let's finish shopping before the rain gets heavier and start preparing dinner."},
+                {"明日の会議に参加できない場合は、今日中に資料を確認して意見をメールで送ってください。","If you cannot attend tomorrow's meeting, please review the materials today and email your comments."}
+            }};
+            using clock=std::chrono::steady_clock;
+            const unsigned width=screen?std::min(screen,std::min(s.model().sequence_capacity(),s.model().batch_capacity())):1u;
+            check(width>0,"sentence suite workspace");
+            std::vector<std::string> prompts;
+            std::vector<unsigned> limits;
+            for(unsigned i=0;i<sentences;++i){
+                prompts.push_back(rt::plamo::translation_prompt(samples[i].source,"en","ja"));
+                const auto count=s.tokenizer().encode(prompts.back(),true,true).size();
+                check(count<s.model().config().context,"sentence suite prompt context");
+                limits.push_back(unsigned(std::min<size_t>(512,s.model().config().context-count)));
+            }
+            std::vector<std::vector<uint32_t>> initial_tokens(sentences);
+            std::vector<std::string> initial_text(sentences);
+            std::cout<<"roots_rax_sentence_suite=yes sentences="<<sentences
+                     <<" passes="<<repeat<<" mode="<<(width==1?"serial":"batch")<<" width="<<width
+                     <<" route="<<resident.route()<<" context="<<s.model().config().context
+                     <<" app_profile="<<(app_profile?"yes":"no")<<std::endl;
+            for(unsigned pass=1;pass<=repeat;++pass){
+                const auto pass_start=clock::now();
+                const auto pass_cpu=execution.cpu_rows(),pass_gpu=execution.gpu_calls();
+                const auto pass_hits=execution.operation_memo().hits(),pass_lookups=execution.operation_memo().lookups();
+                size_t generated=0,prompt_count=0,reused=0,exact=0,match=0,stopped=0;
+                double total_first=0;
+                std::vector<double> latencies;
+                for(unsigned base=0;base<sentences;base+=width){
+                    const unsigned count=std::min(width,sentences-base);
+                    const auto before_cpu=execution.cpu_rows(),before_gpu=execution.gpu_calls();
+                    const auto before_hits=execution.operation_memo().hits(),before_lookups=execution.operation_memo().lookups();
+                    const auto start=clock::now();
+                    std::vector<double> completion_ms(count);
+                    for(unsigned i=0;i<count;++i)
+                        std::cout<<"suite_input pass="<<pass<<" sentence="<<base+i+1
+                                 <<" source="<<std::quoted(samples[base+i].source)<<std::endl;
+                    auto output=resident.complete_many(std::span<const std::string>(prompts).subspan(base,count),
+                        std::span<const unsigned>(limits).subspan(base,count),{},
+                        [&](size_t lane,const rt::plamo::Completion&){
+                            completion_ms.at(lane)=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+                        });
+                    const auto elapsed=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+                    size_t group_generated=0,group_reused=0,group_prompt=0;
+                    for(unsigned j=0;j<count;++j){
+                        const auto i=base+j;const auto& result=output.at(j);
+                        check(!result.text.empty(),"empty sentence suite translation");
+                        if(pass==1){initial_tokens[i]=result.tokens;initial_text[i]=result.text;}
+                        const bool same=initial_tokens[i]==result.tokens&&initial_text[i]==result.text;
+                        const bool full=result.prefill_tokens_reused==result.prompt_tokens.size();
+                        match+=same;exact+=full;stopped+=result.stopped;
+                        generated+=result.tokens.size();prompt_count+=result.prompt_tokens.size();reused+=result.prefill_tokens_reused;
+                        group_generated+=result.tokens.size();group_prompt+=result.prompt_tokens.size();group_reused+=result.prefill_tokens_reused;
+                        total_first+=result.first_token_ms;latencies.push_back(completion_ms[j]);
+                        std::cout<<"suite_sentence pass="<<pass<<" sentence="<<i+1
+                                 <<" prompt_tokens="<<result.prompt_tokens.size()
+                                 <<" reused="<<result.prefill_tokens_reused
+                                 <<" computed_prefill_tokens="<<result.prompt_tokens.size()-result.prefill_tokens_reused
+                                 <<" generated_tokens="<<result.tokens.size()
+                                 <<" first_token_ms="<<result.first_token_ms
+                                 <<" prefill_ms="<<result.prefill_ms<<" decode_ms="<<result.decode_ms
+                                 <<" completion_ms="<<completion_ms[j]
+                                 <<" stopped="<<(result.stopped?"yes":"no")
+                                 <<" replay_match="<<(pass==1?"baseline":same?"yes":"no")
+                                 <<" translation="<<std::quoted(result.text)
+                                 <<" reference="<<std::quoted(samples[i].reference)<<std::endl;
+                    }
+                    // Projection counters are shared by all lanes and must
+                    // not be repeated/attributed to individual sequences.
+                    std::cout<<"suite_group pass="<<pass<<" first_sentence="<<base+1<<" sequences="<<count
+                             <<" elapsed_ms="<<elapsed<<" generated_tokens="<<group_generated
+                             <<" computed_prefill_tokens="<<group_prompt-group_reused
+                             <<" cpu_rows="<<execution.cpu_rows()-before_cpu
+                             <<" gpu_dispatches="<<execution.gpu_calls()-before_gpu
+                             <<" operation_hits="<<execution.operation_memo().hits()-before_hits
+                             <<"/"<<execution.operation_memo().lookups()-before_lookups
+                             <<" persistence_enqueue_ms="<<output.front().persist_ms<<std::endl;
+                }
+                const auto elapsed=std::chrono::duration<double,std::milli>(clock::now()-pass_start).count();
+                std::sort(latencies.begin(),latencies.end());
+                const double median=(latencies[(latencies.size()-1)/2]+latencies[latencies.size()/2])/2;
+                std::cout<<"roots_rax_suite_summary=yes pass="<<pass<<" sentences="<<sentences
+                         <<" elapsed_ms="<<elapsed<<" sentences_per_second="<<(elapsed>0?1000*sentences/elapsed:0)
+                         <<" aggregate_tps="<<(elapsed>0?1000*generated/elapsed:0)
+                         <<" mean_first_token_ms="<<total_first/sentences<<" median_completion_ms="<<median
+                         <<" generated_tokens="<<generated<<" prompt_tokens="<<prompt_count
+                         <<" prefill_tokens_reused="<<reused<<" computed_prefill_tokens="<<prompt_count-reused
+                         <<" full_prefill_hits="<<exact<<"/"<<sentences
+                         <<" operation_hits="<<execution.operation_memo().hits()-pass_hits
+                         <<"/"<<execution.operation_memo().lookups()-pass_lookups
+                         <<" cpu_rows="<<execution.cpu_rows()-pass_cpu<<" gpu_dispatches="<<execution.gpu_calls()-pass_gpu
+                         <<" stopped="<<stopped<<"/"<<sentences<<" replay_match="<<match<<"/"<<sentences
+                         <<" prompt_memo_bytes="<<s.prompt_memo_bytes()
+                         <<" operation_memo_bytes="<<execution.operation_memo().bytes()<<std::endl;
+            }
+            return 0;
+        }
         if(screen){
             check(s.model().sequence_capacity()>=screen,"screen benchmark does not fit resident memory");
             const std::array<std::string,4> texts{
