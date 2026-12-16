@@ -2012,6 +2012,11 @@ def run_resident(a):
                 memo_bytes=status.get("operation_memo_bytes",0)
                 restored=status.get("persistent_operation_records_restored",0)
                 print(f" Operation memo  |  {'enabled' if memo_bytes else 'disabled'}  |  {memo_bytes/2**20:.1f} MiB RAM  |  {restored:,} restored records")
+                if memo_bytes and status.get("persistent_cache")=="yes" and "persistent_operation_records_indexed" in status:
+                    print(f" Archive records  |  {status['persistent_operation_records_indexed']:,} indexed"
+                          f"  |  {status.get('persistent_operation_records_rejected',0):,} rejected"
+                          f"  |  {status.get('persistent_operation_index_unreadable',0):,} unreadable index slots")
+                    if not restored:print(" No compatible exact records restored. /log shows selected archive and build identity.")
                 print(f" Routing memo  |  restored {status.get('persistent_profile_restored','no')}  |  persistence {status.get('persistent_cache','no')}")
                 if env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0")!="0":
                     print(f" Hierarchical partial memo  |  {status.get('partial_memo_tensors',0)} admitted projections  |  {status.get('partial_memo_bytes',0)/2**20:.1f} MiB VRAM")

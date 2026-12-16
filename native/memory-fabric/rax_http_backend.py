@@ -205,6 +205,7 @@ class RaxDecoder:
                       "operation_memo_bypassed_nodes", "routed_prepared_reuses",
                       "partial_memo_bytes", "partial_memo_tensors", "partial_memo_calls",
                       "persistent_operation_records_restored", "persistent_operation_records_saved", "persistent_operation_records_dirty",
+                      "persistent_operation_records_indexed", "persistent_operation_records_rejected", "persistent_operation_index_unreadable",
                       "persistent_kv_restored", "persistent_kv_saved", "persistent_profile_saved",
                       "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes", "persistent_package_source_offset",
                       "persistent_operation_records_flushed", "persistent_kv_flushed", "persistent_profile_flushed", "persistent_kv_index_entries",

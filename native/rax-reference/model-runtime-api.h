@@ -611,7 +611,12 @@ public:
                     }
                     persistent_->mark_profile_restored(restored);
                 }
-                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
+                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")
+                    <<" numerical_build="<<(numerical_build.empty()?std::string_view("whole_host"):numerical_build)
+                    <<" memo_slots_per_tensor="<<catalog_.operation_memo_slots<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
+                // Keep the actual filesystem path readable even when it
+                // contains spaces. The protocol status uses the hex key.
+                std::cout<<"rax_persistent_archive_path "<<persistent_->archive_path()<<std::endl;
             }catch(const std::exception& e){
                 persistent_.reset();
                 if(explicit_owner)throw; // never silently discard a selected package
@@ -2163,7 +2168,7 @@ public:
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
                     });
-                }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore\n";}
+                }catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;}
             }
             fn(epoch,executor);
             if(persistent_)try{
@@ -2243,6 +2248,9 @@ public:
             <<" persistent_cache="<<(persistent_?"yes":"no")
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
+            <<" persistent_operation_records_indexed="<<(persistent_?persistent_->operation_restore_report().indexed:0)
+            <<" persistent_operation_records_rejected="<<(persistent_?persistent_->operation_restore_report().rejected:0)
+            <<" persistent_operation_index_unreadable="<<(persistent_?persistent_->operation_restore_report().unreadable_index_words:0)
             <<" persistent_operation_records_saved="<<(persistent_?persistent_->op_saved():0)
             <<" persistent_archive_bytes="<<(persistent_?persistent_->archive_bytes():0)
             <<" persistent_archive_bound="<<(persistent_?persistent_->archive_bound():0)

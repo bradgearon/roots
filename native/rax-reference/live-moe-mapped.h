@@ -23,7 +23,7 @@ class MappedExecutor final:public Executor {
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
-    unsigned profile_checkpoint_tokens_=0;
+    unsigned profile_checkpoint_tokens_=0,operation_checkpoint_tokens_=0;
     roots::rax2::operation_memo::RequestProbe memo_probe_;
     bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
@@ -640,6 +640,15 @@ public:
             if(token_operation_memo_)memo_probe_.observe(token_memo_hit);
             else{memo_bypassed_nodes_+=catalog_.specs.size();memo_probe_.skipped();}
         }
+        // Send small retired operation batches to the existing writer
+        // while generation is in progress. Previously only request/exit
+        // boundaries submitted these records, so an interrupted long
+        // completion could preserve routing heat but lose exact records.
+        if(request_active_&&persistent_&&operation_host_&&++operation_checkpoint_tokens_>=32){
+            operation_checkpoint_tokens_=0;
+            try{persist_operations(false,8ull*1024*1024);}
+            catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
+        }
         // The route memo exists from the first observed token. Periodic
         // small snapshots survive interruption without waiting for exit.
         if(request_active_&&ready_&&persistent_&&++profile_checkpoint_tokens_>=128){
@@ -686,10 +695,9 @@ public:
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
     }
-    void persist_operations(bool drain=false){
+    void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
         if(!persistent_||!operation_host_||active_)return;
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
-        std::size_t budget=32ull*1024*1024;
         for(auto i=dirty_records_.begin();i!=dirty_records_.end();){
             if(!drain&&stride>budget)break;
             if(!persistent_->operation(*i,operation_host_+*i*stride,drain))break;
@@ -771,6 +779,7 @@ public:
             ready_->begin();
         }
         request_active_=true;memo_probe_.reset(full_memo_probe_);
+        operation_checkpoint_tokens_=0;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);

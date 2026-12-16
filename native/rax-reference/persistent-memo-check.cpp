@@ -32,6 +32,7 @@ int main()try{
         std::array<std::uint8_t,slots*stride> restored{};
         reader.restore_operations(restored.data());
         need(reader.op_restored()==2);
+        need(reader.operation_restore_report().indexed==2&&reader.operation_restore_report().rejected==0);
         need(std::equal(three.begin(),three.end(),restored.begin()));
         need(std::equal(two.begin(),two.end(),restored.begin()+5*stride));
         need(restored[stride]==0);
@@ -63,6 +64,7 @@ int main()try{
         std::array<std::uint8_t,slots*stride> restored{};
         reader.restore_operations(restored.data());
         need(reader.op_restored()==1&&restored[0]==0&&restored[5*stride]==29);
+        need(reader.operation_restore_report().indexed==2&&reader.operation_restore_report().rejected==1);
     }
     // Exercise variable-length bank rollover and bounded disk extent.
     {
