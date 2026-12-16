@@ -190,7 +190,7 @@ internal sealed class LocalTranslationGateway : IAsyncDisposable
         app.MapGet("/api/translation/v1/health", () => Results.Json(new
         {
             ok = true, capability = "translate", languageDetection = FastTextLanguageDetectionService.ModelName, model = PLaMoLocalTranslationService.ModelName,
-            backend = "dedicated PLaMo llama.cpp server on 8081", authentication = "required-for-inference"
+            backend = "local PLaMo model endpoint on 8081", authentication = "required-for-inference"
         }));
 
         app.MapPost("/api/translation/v1/detect", async (HttpContext context) =>

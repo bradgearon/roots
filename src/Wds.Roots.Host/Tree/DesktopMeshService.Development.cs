@@ -394,7 +394,7 @@ internal sealed partial class DesktopMeshService
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
         bool rootsProgramming=RootsRuntimeExecutable.IsRoots(spark.Settings.EnginePath);
         if(rootsProgramming&&(request.OperationGrants is {Length:>0}||options.AdvisorPeer!=null||
-            options.NativeThinking||options.MeasureUncertainty||request.RetainUnderstandingCache))
+            options.NativeThinking||request.Reasoning?.MeasureUncertainty==true||request.RetainUnderstandingCache))
             throw new ArgumentException("Roots Programming Lotus currently supports local execution and RAX memoization; legacy remote design, token probes and exported KV are not available.");
         var selector=rootsProgramming?spark:await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
         if(!rootsProgramming&&string.Equals(spark.Settings.ModelPath,selector.Settings.ModelPath,StringComparison.OrdinalIgnoreCase))

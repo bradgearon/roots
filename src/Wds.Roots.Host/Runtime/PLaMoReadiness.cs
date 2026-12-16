@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Wds.Roots.Host.Runtime;
 
-/// <summary>Checks the pinned llama.cpp API contract and expected model alias.
+/// <summary>Checks the local model API contract and expected PLaMo alias.
 /// This establishes endpoint compatibility, not ownership or model provenance.</summary>
 internal static class PLaMoReadiness
 {
@@ -17,11 +17,11 @@ internal static class PLaMoReadiness
             using var health = await client.GetAsync(BaseUrl + "/health", token).ConfigureAwait(false);
             if (health.StatusCode == HttpStatusCode.ServiceUnavailable) return false;
             if (health.StatusCode != HttpStatusCode.OK)
-                throw new InvalidDataException($"The model endpoint on port 8081 returned HTTP {(int)health.StatusCode} for /health. Expected the local PLaMo llama-server.");
+                throw new InvalidDataException($"The model endpoint on port 8081 returned HTTP {(int)health.StatusCode} for /health. Expected the local PLaMo model endpoint.");
             using var status = JsonDocument.Parse(await health.Content.ReadAsStringAsync(token).ConfigureAwait(false));
             if (status.RootElement.ValueKind != JsonValueKind.Object ||
                 !status.RootElement.TryGetProperty("status", out var state) || state.ValueKind != JsonValueKind.String || state.GetString() != "ok")
-                throw new InvalidDataException("Port 8081 answered /health but did not return the expected llama.cpp ready status.");
+                throw new InvalidDataException("Port 8081 answered /health but did not return the expected model ready status.");
 
             using var models = await client.GetAsync(BaseUrl + "/v1/models", token).ConfigureAwait(false);
             if (models.StatusCode == HttpStatusCode.ServiceUnavailable) return false;

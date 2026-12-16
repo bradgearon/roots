@@ -10,8 +10,8 @@ using System.Threading.Tasks;
 namespace Wds.Roots.Api.Translation
 {
     /// <summary>
-    /// Reusable PLaMo 3 Translate client. Uses a dedicated localhost llama.cpp
-    /// server kept resident independently of the integration clients.
+    /// Reusable PLaMo 3 Translate client. Uses the local OpenAI-compatible
+    /// model endpoint kept resident independently of integration clients.
     /// </summary>
     public sealed class PLaMoLocalTranslationService : ITranslationService, IDisposable
     {
