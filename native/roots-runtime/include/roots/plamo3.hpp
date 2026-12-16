@@ -241,8 +241,14 @@ class Model {
         owner_.with_allocations(req,[&](const auto& spans){
             std::array<unsigned char*,7> ptr{};
             for(unsigned j=0;j<ptr.size();++j){
-                ptr[j]=static_cast<unsigned char*>(spans[j].data->direct_host_destination(spans[j].offset,spans[j].length));
-                need(ptr[j]!=nullptr,"attention RAM binding");
+                const auto& span=spans[j];
+                auto* data=span.data->direct_host_destination(span.offset,span.length);
+                // Legacy direct-Vulkan provider uses coherent mapped
+                // memory for nonprojection operators; the elastic owner
+                // normally binds these buffers in ordinary RAM.
+                if(!data)data=span.data->mapped_write(span.offset,span.length);
+                ptr[j]=static_cast<unsigned char*>(data);
+                need(ptr[j]!=nullptr,"attention mapped binding");
             }
             struct Finish{
                 const std::vector<mem::fabric::native_span>& spans;
