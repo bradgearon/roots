@@ -1,0 +1,6 @@
+Roots SDK @PROJECT_VERSION@
+Source revision: @SDK_REVISION@
+Platform: Windows x64 CUDA
+Attention: stock default; recursive and mesh experimental
+Raw run: native C++
+Raw serve: bundled loopback Python transport / native resident model

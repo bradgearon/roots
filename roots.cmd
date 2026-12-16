@@ -1,6 +1,10 @@
 @echo off
 setlocal
-rem Canonical Roots shortcut: always launch the current native CLI.
+rem Prefer the packaged SDK; preserve the old development build when no package exists.
+if exist "%~dp0dist\roots-windows-x64\bin\roots.exe" (
+    "%~dp0dist\roots-windows-x64\bin\roots.exe" %*
+    exit /b
+)
 if exist "%~dp0build\rax-live\Release\roots.exe" (
     "%~dp0build\rax-live\Release\roots.exe" %*
     exit /b

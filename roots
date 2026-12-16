@@ -2,7 +2,7 @@
 # Repository shortcut: native Roots executable, never Python or a stale RCT CLI.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-for exe in "$root/build/rax-live/Release/roots.exe" "$root/build/rax-live/roots.exe" "$root/build/rax-live/roots"; do
+for exe in "$root/dist/roots-windows-x64/bin/roots.exe" "$root/build/rax-live/Release/roots.exe" "$root/build/rax-live/roots.exe" "$root/build/rax-live/roots"; do
     if [ -f "$exe" ]; then exec "$exe" "$@"; fi
 done
 echo "roots executable missing. Build: cmake --build build/rax-live --config Release --target roots roots-rax-host --parallel" >&2
