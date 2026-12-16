@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <optional>
 #include <cmath>
+#include <vector>
+#include <string_view>
+#include <iostream>
 #ifdef __linux__
 #include <sys/stat.h>
 #include <unistd.h>
