@@ -299,7 +299,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N --app-profile 0|1 --screen N]");
     std::string mode=argv[1];
     if(mode=="persist-fixture"&&argc>=4&&argc<=5){
         auto path=std::filesystem::absolute(argv[2]);
@@ -343,7 +343,7 @@ int main(int argc,char** argv)try{
         }return 0;
     }
     if(mode=="model"&&argc>=3){
-        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1;uint64_t budget=0;bool app_profile=false;
+        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1,screen=0;uint64_t budget=0;bool app_profile=false;
         int index=3;
         if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
         for(;index<argc;index+=2){
@@ -356,13 +356,60 @@ int main(int argc,char** argv)try{
             else if(option=="--budget-mib"){check(n<=65536,"memory bound");budget=n*1024*1024;}
             else if(option=="--repeat"){check(n>=1&&n<=20,"repeat bound");repeat=unsigned(n);}
             else if(option=="--app-profile"){check(n<=1,"app profile bound");app_profile=n==1;}
+            else if(option=="--screen"){check(n>=2&&n<=4,"screen batch bound");screen=unsigned(n);}
             else throw std::invalid_argument("unknown RAX option");
         }
         rt::plamo::ResidentOptions options;
-        if(app_profile){options.max_batch=512;options.memo_decode_only=true;}
+        if(app_profile){options.max_batch=512;options.memo_decode_only=true;options.sequence_lanes=4;}
+        if(screen)options.sequence_lanes=screen;
         rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout,options);
         auto& s=resident.session();auto& execution=resident.execution();
         std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
+        if(screen){
+            check(s.model().sequence_capacity()>=screen,"screen benchmark does not fit resident memory");
+            const std::array<std::string,4> texts{
+                "会議は来週の月曜日に変更されました。",
+                "新しい映画を見に行くのが楽しみです。",
+                "明日は雨が降るかもしれないので、傘を持っていこう。",
+                "今朝は少し寒かったですが、午後から暖かくなりました。"};
+            std::vector<std::string> prompts;std::vector<unsigned> limits;
+            for(unsigned i=0;i<screen;++i){
+                prompts.push_back(rt::plamo::translation_prompt(texts[i],"en","ja"));
+                const auto count=s.tokenizer().encode(prompts.back(),true,true).size();
+                check(count<context,"screen prompt context");
+                limits.push_back(unsigned(std::min<size_t>(128,context-count)));
+            }
+            using clock=std::chrono::steady_clock;
+            for(unsigned run=1;run<=repeat;++run){
+                std::vector<rt::plamo::Completion> serial,batch;
+                auto measure=[&](bool parallel){
+                    auto before=execution.calls(),cpu=execution.cpu_rows(),gpu=execution.gpu_calls(),hits=execution.operation_memo().hits();
+                    auto start=clock::now();
+                    auto& output=parallel?batch:serial;
+                    if(parallel)output=resident.complete_many(prompts,limits);
+                    else for(unsigned i=0;i<screen;++i)output.push_back(resident.complete(prompts[i],limits[i]));
+                    const auto elapsed=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+                    size_t generated=0,reused=0;
+                    for(const auto& result:output){generated+=result.tokens.size();reused+=result.prefill_tokens_reused;}
+                    std::cout<<"roots_plamo_screen_bench=yes mode="<<(parallel?"batch":"serial")<<" run="<<run
+                             <<" sequences="<<screen<<" elapsed_ms="<<elapsed<<" generated_tokens="<<generated
+                             <<" aggregate_tps="<<(elapsed>0?1000*generated/elapsed:0)<<" projection_calls="<<execution.calls()-before
+                             <<" cpu_rows="<<execution.cpu_rows()-cpu<<" gpu_dispatches="<<execution.gpu_calls()-gpu
+                             <<" reused_prompt_tokens="<<reused<<" operation_hits="<<execution.operation_memo().hits()-hits<<std::endl;
+                    return elapsed;
+                };
+                double one,many;
+                if(run%2){one=measure(false);many=measure(true);}else{many=measure(true);one=measure(false);}
+                unsigned matching=0;
+                for(unsigned i=0;i<screen;++i){
+                    check(!serial[i].text.empty()&&!batch[i].text.empty(),"empty screen translation");
+                    matching+=serial[i].tokens==batch[i].tokens;
+                    std::cout<<"lane="<<i<<" serial="<<serial[i].text<<" batch="<<batch[i].text<<std::endl;
+                }
+                std::cout<<"roots_plamo_screen_compare=yes speedup="<<(many>0?one/many:0)<<" token_match="<<matching<<"/"<<screen<<std::endl;
+            }
+            return 0;
+        }
         auto p=app_profile?rt::plamo::translation_prompt("Bonjour à tous!","en","fr"):
             rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
         const unsigned output_limit=app_profile?std::min(512u,context>resident.session().tokenizer().encode(p,true,true).size()?context-unsigned(resident.session().tokenizer().encode(p,true,true).size()):0u):48u;
