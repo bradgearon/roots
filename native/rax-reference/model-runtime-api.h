@@ -821,7 +821,7 @@ private:
             cudaDeviceProp gpu{};int driver=0;
             if(cudaGetDeviceProperties(&gpu,0)!=cudaSuccess||cudaDriverGetVersion(&driver)!=cudaSuccess)return {};
             std::ostringstream key;
-            key<<"dense-reject-v2|"<<__DATE__<<"|"<<__TIME__<<"|";
+            key<<"dense-reject-v3-cache-aware|"<<__DATE__<<"|"<<__TIME__<<"|";
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
             key<<roots::rax2::persist::numerical_build_id<<"|";
 #endif
@@ -915,18 +915,21 @@ private:
         if(!memo_qualified_)memo_.reset();
         reset();
     }
-    void qualify_dense_memo(const char* path){
+    bool qualify_dense_memo(const char* path,const std::vector<Token>* replay_input=nullptr,
+                            const Completion* stock_control=nullptr){
+        if(dense_memo_)return true;
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
-            roots::rax2::cognition::bridges::capture_enabled())return;
+            roots::rax2::cognition::bridges::capture_enabled())return false;
         const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
         // Routed-style independent tensor records, bounded initial window.
         // Grow only on real exact reuse.
         const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
-        if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=explicit_zero_budget"<<std::endl;return;}
+        if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=explicit_zero_budget"<<std::endl;return false;}
         dense_startup_phase("tensor_operation_cache_qualification");
-        const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
-        const unsigned predictions=unsigned(std::min<std::size_t>(16,capacity_>sample.size()?capacity_-sample.size():0));
-        if(predictions<4)return;
+        const auto sample=replay_input?*replay_input:(chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence."));
+        const unsigned requested=stock_control?unsigned(stock_control->tokens.size()):16u;
+        const unsigned predictions=unsigned(std::min<std::size_t>(requested,capacity_>sample.size()?capacity_-sample.size():0));
+        if(predictions<4)return false;
         std::vector<Token> positions;std::vector<std::vector<float>> logits;
         const auto reference=generate(catalog_,nullptr,sample,predictions,[&](std::size_t,Token t,const float* l){
             positions.push_back(t);logits.emplace_back(l,l+nv_);
@@ -945,6 +948,7 @@ private:
                 std::filesystem::path{},std::string{},catalog_.file_bytes,budget,0,capacity_,nv_);
             context_=make_dense_context(capacity_);
             bool exact=true;std::uint64_t replay_hits=0;
+            double cold_ms=0,warm_ms=0;unsigned replay_decoded=0;
             for(unsigned pass=0;pass<2;++pass){
                 std::size_t count=0;const auto before=dense_memo_->hits();
                 const auto trial=generate(catalog_,nullptr,sample,predictions,[&](std::size_t pos,Token t,const float* l){
@@ -952,21 +956,36 @@ private:
                     ++count;
                 });
                 exact=exact&&count==positions.size()&&trial.tokens==reference.tokens&&trial.stopped==reference.stopped;
-                if(pass)replay_hits=dense_memo_->hits()-before;
+                if(pass){replay_hits=dense_memo_->hits()-before;warm_ms=trial.decode_ms;replay_decoded=trial.decoded_tokens;}
+                else cold_ms=trial.decode_ms;
             }
-            if(!exact||!replay_hits){
+            // Near-neutral native routes may earn admission through real
+            // exact cache reuse. Compare the same prompt and decode horizon
+            // against stock, and bound cold overhead as well as warm cost.
+            const bool cache_win=!stock_control||(stock_control->tokens==reference.tokens&&
+                stock_control->decoded_tokens==replay_decoded&&stock_control->decode_ms>0&&
+                cold_ms>0&&cold_ms<=stock_control->decode_ms*1.05&&warm_ms>0&&
+                warm_ms<=stock_control->decode_ms*1.01&&
+                (warm_ms<cold_ms*0.99||warm_ms<=stock_control->decode_ms*0.99));
+            std::cout<<"rax_dense_memo_timing=yes native_uncached_ms="<<reference.decode_ms
+                <<" cold_ms="<<cold_ms<<" warm_ms="<<warm_ms<<" replay_hits="<<replay_hits;
+            if(stock_control)std::cout<<" stock_ms="<<stock_control->decode_ms<<" cache_admission="<<(cache_win?"yes":"no");
+            std::cout<<std::endl;
+            if(!exact||!replay_hits||!cache_win){
                 recreate_dense_context();dense_memo_.reset();
                 context_=make_dense_context(capacity_);
-                std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":"no_replay_hits")<<std::endl;
-                return;
+                std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":!replay_hits?"no_replay_hits":"minimum_cache_throughput")<<std::endl;
+                return false;
             }
             dense_memo_->admit();
             std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"
                 <<" predictions="<<predictions<<" records_per_tensor="<<dense_memo_->window()<<std::endl;
+            return true;
         }catch(const std::exception& e){
             recreate_dense_context();dense_memo_.reset();
             context_=make_dense_context(capacity_);
             std::cerr<<"rax_dense_memo_qualification=disabled reason="<<e.what()<<std::endl;
+            return false;
         }
     }
     void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
@@ -1349,7 +1368,7 @@ private:
         auto fallback=[&](const char* why){
             if(dense_admission_reason_=="not_evaluated"||dense_admission_reason_=="admitted")dense_admission_reason_=why;
             dense_profile_="stock";
-            llama_synchronize(context_.get());context_.reset();dense_rax_.reset();
+            llama_synchronize(context_.get());context_.reset();dense_memo_.reset();dense_rax_.reset();
             context_=make_dense_context(capacity);
             std::cout<<"rax_dense_admitted=no reason="<<why<<" route=stock_projection"<<std::endl;
         };
@@ -1545,18 +1564,23 @@ private:
                 if(!sustained_parity)std::cout<<" first_difference="<<long_first;
                 std::cout<<std::endl;
                 if(!sustained_parity){retry_without_glu();continue;}
-                // Keep experimental cognition tracing available, but normal
-                // inference must not admit an exact yet slower accelerator.
-                if(!roots::rax2::cognition::Trace::path()&&
-                        !admission::decode_wins(long_stock.decode_ms,sustained.decode_ms,long_stock.decoded_tokens,sustained.decoded_tokens)){
+                // A cold-only throughput gate cannot judge a retained
+                // operation cache. Test the actual cache-backed route before
+                // rejecting a numerically valid, near-neutral dense candidate.
+                const bool native_win=admission::decode_wins(long_stock.decode_ms,sustained.decode_ms,long_stock.decoded_tokens,sustained.decoded_tokens);
+                const bool cache_candidate=!native_win&&catalog_.dense&&!dense_pager_&&!dense_rax_->hybrid_percent()&&
+                    long_stock.decode_ms>0&&sustained.decode_ms>0&&sustained.decode_ms<=long_stock.decode_ms*1.03&&
+                    long_stock.decoded_tokens>=4&&long_stock.decoded_tokens==sustained.decoded_tokens;
+                const bool cache_win=cache_candidate&&qualify_dense_memo(path,&long_input,&long_stock);
+                if(!roots::rax2::cognition::Trace::path()&&!native_win&&!cache_win){
                     saw_slow_profile=true;
                     std::cout<<"rax_dense_profile_rejected=yes profile="<<admission::name(profile)
                         <<" reason=minimum_throughput"<<std::endl;
                     retry_without_glu();continue;
                 }
-                dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
+                dense_profile_=admission::name(profile);dense_admission_reason_=cache_win?"cache_qualified":"admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
-                    <<" host_submissions="<<submissions<<std::endl;
+                    <<" host_submissions="<<submissions<<" reason="<<dense_admission_reason_<<std::endl;
                 break;
             }
             if(!admitted)fallback(saw_slow_profile?"minimum_throughput":saw_submission?"native_token_parity":"no_native_submission");
@@ -1597,6 +1621,8 @@ private:
         if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
         qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
+        // Any later startup prefill/KV trial must not occupy user records.
+        if(dense_memo_)dense_memo_->admit();
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
