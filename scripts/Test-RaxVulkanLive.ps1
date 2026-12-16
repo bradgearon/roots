@@ -13,6 +13,7 @@ param(
     [switch]$StreamLoader,
     [string]$RootsMap,
     [switch]$NoBuild,
+    [switch]$StockOnly,
     [string]$Prompt='Explain why a scientific experiment should compare its results with a control.'
 )
 $ErrorActionPreference='Stop'
@@ -37,11 +38,13 @@ if(!$NoBuild){
     cmake --build $Build --config Release --target roots-rax-vulkan-live --parallel $Jobs
     if($LASTEXITCODE -ne 0){throw 'Vulkan live build failed'}
 }
+$Build=(Resolve-Path -LiteralPath $Build).Path
 $exe=Join-Path $Build 'Release/roots-rax-vulkan-live.exe'
 if(!(Test-Path -LiteralPath $exe)){throw 'Live benchmark executable not found'}
 $run=Join-Path $Build ('qualification-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $run -Force|Out-Null
 $ref=Join-Path $run 'stock.logits'
+Write-Host "Qualification logs: $run"
 $keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS','ROOTS_VK_RAX_MEMO_DIR',
     'WDS_LLAMA_VULKAN_BAR','WDS_LLAMA_VULKAN_BAR_VERIFY','WDS_NVME_GPU_PUBLICATION','WDS_NVME_GPU_PUBLICATION_FAST','WDS_NVME_DEVICE_LOCAL','WDS_NVME_SHARED_STORAGE','WDS_NVME_EARLY_RANGE_ACQUIRE','WDS_NVME_LOAD_LAYER_ORDER','WDS_NVME_ROOTSMAP','WDS_NVME_GPU_PUBLICATION_CACHE')
 $old=@{};foreach($k in $keys){$old[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
@@ -52,15 +55,46 @@ function Set-Mode([string]$p,[string]$s,[string]$m,[string]$segments){
 }
 function Invoke-Run([string]$name,[string]$mode){
     $path=Join-Path $run "$name.log"
+    $stdout=Join-Path $run "$name.stdout.log"
+    $stderr=Join-Path $run "$name.stderr.log"
     Write-Host "=== $name ==="
-    # Capture native stderr together with stdout without turning every
-    # normal llama log line into a terminating PowerShell error.
-    $previous=$ErrorActionPreference;$ErrorActionPreference='Continue'
-    try { & $exe $Model $Device $Steps $Context $mode $ref 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $path | Where-Object {$_ -match 'rax_vk_|roots graph pipe|WDS Vulkan NVMe gpu_publication'} | ForEach-Object {Write-Host $_}; $rc=$LASTEXITCODE }
-    finally {$ErrorActionPreference=$previous}
-    if($rc -ne 0){Write-Warning "$name exited $rc; inspect $path"}
-    return $rc
+    Write-Host "Executable: $exe"
+    # Windows filenames cannot contain double quotes; quote both file
+    # operands so Start-Process preserves spaces when joining arguments.
+    $arguments=@(('"{0}"' -f $Model),[string]$Device,[string]$Steps,[string]$Context,$mode,('"{0}"' -f $ref))
+    try{
+        $process=Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe -Parent) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru -ErrorAction Stop
+        $rc=[int]$process.ExitCode
+        $process.Dispose()
+    }catch{
+        Write-Host "Failed to start native executable: $($_.Exception.Message)"
+        return [int]1
+    }
+    # Output must never enter the function's success pipeline: callers
+    # receive ONE integer, not an array of log lines and an exit code.
+    @('--- stdout ---'; Get-Content -LiteralPath $stdout; '--- stderr ---'; Get-Content -LiteralPath $stderr) | Set-Content -LiteralPath $path -Encoding utf8
+    $summary=Get-Content -LiteralPath $stdout | Where-Object {$_ -match '^rax_vk_live mode='} | Select-Object -Last 1
+    Get-Content -LiteralPath $stderr | Where-Object {$_ -match 'rax_vk_|roots graph pipe|WDS Vulkan NVMe gpu_publication|roots-rax-vulkan-live:|error|failed|assert'} | ForEach-Object {Write-Host $_}
+    if($summary){Write-Host $summary}
+    if($rc -eq 0 -and !$summary){
+        Write-Warning "$name exited successfully but did not emit a benchmark summary"
+        $rc=1
+    }
+    if($rc -eq 0 -and $mode -eq 'record' -and (!(Test-Path -LiteralPath $ref) -or (Get-Item -LiteralPath $ref).Length -le 16)){
+        Write-Warning 'Stock reference is missing or empty'
+        $rc=1
+    }
+    Write-Host ("Native exit code: {0} (0x{1:X8})" -f $rc,$rc)
+    if($rc -ne 0){
+        Write-Host "Full log: $path"
+        Write-Host '--- Last 80 stderr lines ---'
+        Get-Content -LiteralPath $stderr -Tail 80 | ForEach-Object {Write-Host $_}
+        Write-Host '--- Last 20 stdout lines ---'
+        Get-Content -LiteralPath $stdout -Tail 20 | ForEach-Object {Write-Host $_}
+    }
+    return [int]$rc
 }
+
 try{
     $env:ROOTS_VK_RAX_PROMPT=$Prompt;$env:ROOTS_VK_RAX_TRACE='1'
     $env:ROOTS_VK_RAX_PREFIX_TOKENS=[string]$PrefixTokens
@@ -71,7 +105,8 @@ try{
     Remove-Item Env:ROOTS_VK_RAX_INGRESS_PROMPT -ErrorAction SilentlyContinue
     Set-Mode '0' '0' '0' ''
     $rc=Invoke-Run 'stock' 'record'
-    if($rc -ne 0){throw 'Stock reference failed'}
+    if($rc -ne 0){throw "Stock reference failed (native exit $rc). See $run\stock.log"}
+    if($StockOnly){Write-Host "Stock reference verified: $ref";return}
     foreach($case in @(
         @{name='projection';p='1';s='0';m='0';segments=''},
         @{name='scalar';p='0';s='1';m='0';segments=''},
