@@ -27,6 +27,7 @@ inline uint64_t available_ram(){
 inline unsigned worker_count(unsigned requested){
     if(requested)return std::clamp(requested,1u,16u);
     unsigned cores=std::clamp(std::thread::hardware_concurrency(),1u,64u);
+    const auto fallback=std::clamp((cores+1)/2,1u,8u);
 #ifdef __linux__
     // Prefer the number of fast cores, rather than waking every LITTLE core.
     cpu_set_t allowed;CPU_ZERO(&allowed);const bool affinity=sched_getaffinity(0,sizeof(allowed),&allowed)==0;
@@ -44,7 +45,7 @@ inline unsigned worker_count(unsigned requested){
             [peak](auto x){return x*4>=peak*3;})),1u,8u);
     }
 #endif
-    return std::clamp((cores+1)/2,1u,8u);
+    return std::min(fallback,cores);
 }
 struct MemoryProfile{
     uint64_t weights=0,fixed_ram=0,per_token=0,max_cols=0,max_rows=0,max_elements=0,vocab=0;
@@ -103,7 +104,7 @@ struct MemoryProfile{
 #ifdef ROOTS_MOBILE_VULKAN
 inline double select_fraction(const GgufDirectory& dir,const dma::VulkanDevice& device,
         unsigned workers,uint64_t gpu_budget,uint64_t total_budget,std::ostream& log,
-        const std::filesystem::path& native_dir={}){
+        const std::filesystem::path& native_dir={},roots::rax2::route_profile::Routes* cpu_routes=nullptr){
     try{
         struct Item{GgufDirectory::Tensor spec;unsigned batch;double multiplier;};
         std::vector<Item> items;
@@ -133,7 +134,14 @@ inline double select_fraction(const GgufDirectory& dir,const dma::VulkanDevice& 
                 if(fraction>0)p=std::make_unique<er::Provider>(f,workers,device,"vk-scratch",scratch,device.storage_range(),native_dir);
                 else p=std::make_unique<er::Provider>(f,workers);
                 auto result=projection_probe(dir,spec,f,"ram",*p,place.endpoint(spec.type,spec.cols),item.batch);
-                if(!fraction)reference.push_back(result);
+                if(!fraction){
+                    reference.push_back(result);
+                    if(cpu_routes){
+                        auto encoded=p->qualified_routes();roots::rax2::route_profile::Routes cpu,gpu;
+                        if(roots::rax2::route_profile::decode(encoded.data(),encoded.size(),cpu,gpu))
+                            cpu_routes->insert(cpu.begin(),cpu.end());
+                    }
+                }
                 else if(!p->gpu_calls()||!probe_parity(reference[index],result)||(fraction==1&&p->cpu_rows())||
                         (fraction<1&&!p->overlap_calls()))return 0;
                 // Real resident path, all projection families, vocabulary
@@ -331,6 +339,7 @@ public:
         profile.backend_limit=std::min(profile.backend_limit,std::clamp(options.max_batch,1u,2048u));
         double fraction=0;uint64_t range=0,scratch=0,merge=0;
         bool save_plan=false;
+        roots::rax2::route_profile::Routes probed_cpu_routes;
 #ifdef ROOTS_MOBILE_VULKAN
         if(select.device!=ep::Device::cpu){
             try{device_=std::make_unique<dma::VulkanDevice>();}
@@ -360,7 +369,7 @@ public:
                     }else log<<"roots_rax_device_profile=temporary_cpu_spill reason=memory_headroom"<<std::endl;
                 }else{
                     auto native_dir=cache_root_.empty()?std::filesystem::path{}:cache_root_/"native";
-                    fraction=select_fraction(dir,*device_,workers_,gpu_free_,budget_,log,native_dir);
+                    fraction=select_fraction(dir,*device_,workers_,gpu_free_,budget_,log,native_dir,&probed_cpu_routes);
                     save_plan=!plan_path_.empty();
                 }
             }
@@ -417,6 +426,11 @@ public:
         }
 #endif
         if(!provider_)provider_=std::make_unique<er::Provider>(owner_,workers_);
+        if(!pool_->gpu&&!probed_cpu_routes.empty()){
+            auto qualified=roots::rax2::route_profile::encode(probed_cpu_routes,{});
+            if(provider_->restore_qualified_routes(qualified.data(),qualified.size()))
+                log<<"roots_rax_probe_routes_reused="<<probed_cpu_routes.size()<<std::endl;
+        }
         placement_=std::make_unique<er::Placement>(owner_,pool_);
         log<<"roots_rax_resident_plan=yes selection="<<selection<<" workers="<<workers_
            <<" ram_available="<<ram_free_<<" gpu_available="<<gpu_free_<<" budget="<<budget_
