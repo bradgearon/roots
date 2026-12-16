@@ -11,8 +11,9 @@ namespace roots::rax2::ready {
 // Model-scoped access memo (optionally restored from a local profile). No activations, prompt text,
 // native addresses or computed projection outputs are retained here.
 class Groups {
-    static constexpr std::size_t experts=128,group_limit=64;
-    using Mask=std::array<std::uint64_t,2>;
+    static constexpr std::size_t group_limit=64;
+    const std::size_t experts,slots;
+    using Mask=std::array<std::uint64_t,16>;
     struct Group{Mask mask{};std::uint64_t heat=0,current=0;};
     std::vector<std::vector<Group>> groups_;
     std::vector<std::uint64_t> heat_,current_;
@@ -32,18 +33,21 @@ class Groups {
     static std::uint64_t add(std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;}
     static bool has(const Mask& mask,std::size_t id){return (mask[id/64]>>(id%64))&1;}
 public:
-    explicit Groups(std::size_t layers,bool predictive=false):groups_(layers),heat_(layers*experts),current_(layers*experts),
+    explicit Groups(std::size_t layers,bool predictive=false,std::size_t expert_count=128,std::size_t active_count=8):
+        experts(expert_count),slots(active_count),groups_(layers),heat_(layers*experts),current_(layers*experts),
         predictive_(predictive){
-        if(!layers||layers>32)throw std::invalid_argument("ready group layer extent");
+        if(!layers||layers>256||!experts||experts>1024||!slots||slots>experts)throw std::invalid_argument("ready group geometry");
+        // Avoid an unbounded quadratic predictor for large expert banks.
+        if((layers-1)*experts*experts>16u*1024u*1024u)predictive_=false;
         for(auto& layer:groups_)layer.reserve(group_limit);
-        if(predictive_){transitions_.resize((layers-1)*experts*experts);last_.resize(layers*8);}
+        if(predictive_){transitions_.resize((layers-1)*experts*experts);last_.resize(layers*slots);}
     }
     void begin(){
         if(active_)throw std::logic_error("ready group request already active");
         active_=true;last_layer_=SIZE_MAX;std::fill(current_.begin(),current_.end(),0);
     }
     void observe(std::size_t layer,const std::uint32_t* ids,std::size_t count){
-        if(!active_||layer>=groups_.size()||!ids||count!=8)throw std::invalid_argument("ready group observation");
+        if(!active_||layer>=groups_.size()||!ids||count!=slots)throw std::invalid_argument("ready group observation");
         Mask mask{};
         for(std::size_t j=0;j<count;++j){
             if(ids[j]>=experts)throw std::invalid_argument("ready group expert ID");
@@ -51,12 +55,12 @@ public:
         }
         if(predictive_){
             if(layer&&last_layer_==layer-1){
-                for(unsigned a=0;a<8;++a)for(unsigned b=0;b<8;++b){
-                    auto& n=transitions_[((layer-1)*experts+last_[(layer-1)*8+a])*experts+ids[b]];
+                for(unsigned a=0;a<slots;++a)for(unsigned b=0;b<slots;++b){
+                    auto& n=transitions_[((layer-1)*experts+last_[(layer-1)*slots+a])*experts+ids[b]];
                     if(n!=UINT32_MAX)++n;
                 }
             }
-            std::copy_n(ids,8,last_.begin()+layer*8);last_layer_=layer;
+            std::copy_n(ids,slots,last_.begin()+layer*slots);last_layer_=layer;
         }
         for(std::size_t j=0;j<count;++j){auto& n=current_[layer*experts+ids[j]];n=add(n,1);}
         lookups_=add(lookups_,1);
@@ -85,19 +89,19 @@ public:
         std::vector<std::uint64_t> out(heat_.size());
         if(!predictive_||!active_||last_layer_!=groups_.size()-1)return out;
         for(std::size_t layer=1;layer<groups_.size();++layer){
-            std::array<std::uint64_t,experts> score{};
-            std::array<std::size_t,experts> order{};
+            std::vector<std::uint64_t> score(experts);
+            std::vector<std::size_t> order(experts);
             std::uint64_t total=0;
             for(std::size_t e=0;e<experts;++e){
                 order[e]=e;
-                for(unsigned j=0;j<8;++j)score[e]+=transitions_[((layer-1)*experts+last_[(layer-1)*8+j])*experts+e];
+                for(unsigned j=0;j<slots;++j)score[e]+=transitions_[((layer-1)*experts+last_[(layer-1)*slots+j])*experts+e];
                 total+=score[e];
             }
             if(total<512)continue;
-            std::partial_sort(order.begin(),order.begin()+8,order.end(),[&](auto a,auto b){
+            std::partial_sort(order.begin(),order.begin()+slots,order.end(),[&](auto a,auto b){
                 return score[a]!=score[b]?score[a]>score[b]:a<b;
             });
-            for(unsigned j=0;j<8;++j){
+            for(unsigned j=0;j<slots;++j){
                 const auto e=order[j];if(score[e]*32>=total)out[layer*experts+e]=score[e]*16>=total?4:2;
             }
         }

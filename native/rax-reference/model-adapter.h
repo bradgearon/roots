@@ -7,7 +7,7 @@ enum class Route { unsupported, fixed_dense, fixed_routed, paged_routed };
 constexpr Route select(bool known,bool routed,std::size_t qualified_experts,
                        bool allow_fixed) noexcept {
     if(!known)return Route::unsupported;
-    if(routed&&qualified_experts&&qualified_experts<=32)return Route::paged_routed;
+    if(routed&&qualified_experts&&qualified_experts<=256)return Route::paged_routed;
     if(!allow_fixed)return Route::unsupported;
     return routed?Route::fixed_routed:Route::fixed_dense;
 }

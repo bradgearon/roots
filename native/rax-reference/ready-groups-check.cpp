@@ -48,6 +48,18 @@ int main()try{
             }
         }
     }
+    // High expert IDs and a different top-k must not alias Gemma's bank.
+    for(unsigned experts:{256u,512u,1024u}){
+        const unsigned active=10;
+        Groups generic(2,false,experts,active);
+        std::vector<std::uint32_t> ids(active);
+        for(unsigned i=0;i<active;++i)ids[i]=experts-active+i;
+        generic.begin();generic.observe(0,ids.data(),ids.size());generic.observe(1,ids.data(),ids.size());generic.finish();
+        need(generic.heat().size()==2*experts&&generic.heat()[experts-1]==1&&generic.heat()[2*experts-1]==1);
+        Groups restored(2,false,experts,active);need(restored.restore_profile(generic.profile()));
+        need(restored.heat()==generic.heat()&&restored.refill_order(20).size()==20);
+        ++cases;
+    }
     std::cout<<"rax_ready_groups_validated=yes cases="<<cases<<" bounded_groups=yes model_local=yes slot_independent=yes\n";
     return 0;
 }catch(const std::exception& ex){std::cerr<<ex.what()<<'\n';return 1;}
