@@ -218,6 +218,15 @@ class Recurrent:
     def command(self,value):
         self.proc.stdin.write(value);self.proc.stdin.flush()
         if read_exact(self.proc.stdout,1)!=b"K": raise RuntimeError("native session command")
+    def operation_snapshot(self):
+        # Capability marker keeps existing worker binaries usable with this
+        # controller. stdout is a private binary channel, not a log stream.
+        if not hasattr(self,"operation_telemetry"):
+            self.operation_telemetry=b"qwen_operation_telemetry=v1" in pathlib.Path(self.log.name).read_bytes()
+        if not self.operation_telemetry: return None
+        self.command(b"I")
+        keys=("compiled","budget","bytes","tensors","lookups","hits","projections","memo_projections","fallbacks")
+        return dict(zip(keys,struct.unpack("<9Q",read_exact(self.proc.stdout,72))))
     def reset(self): self.command(b"R")
     def mark_prefix(self): self.command(b"M")
     def restore_prefix(self): self.command(b"B")
@@ -729,10 +738,37 @@ def cached_voice(a,fingerprints=None):
     print("qwen_voice_cache_hit=no extraction_runs=1",flush=True)
     return v
 
+def operation_report(engine,previous=None):
+    current={}
+    for name,worker in (("talker",engine.acoustic.talker),("code_pred",engine.acoustic.pred)):
+        stats=worker.operation_snapshot()
+        current[name]=stats
+        if stats is None:
+            if previous is None:
+                print(f"roots_audio_rax_cache stage={name} status=worker_rebuild_required log={worker.log.name}",flush=True)
+            continue
+        status=("not_compiled" if not stats["compiled"] else "disabled" if not stats["budget"] else
+                "no_eligible_tensors" if not stats["tensors"] else "active")
+        base=(previous or {}).get(name)
+        delta={k:stats[k]-base[k] if base is not None else 0
+               for k in ("lookups","hits","projections","memo_projections","fallbacks")}
+        misses=delta["lookups"]-delta["hits"]
+        rate=100*delta["hits"]/delta["lookups"] if delta["lookups"] else 0.
+        print(f"roots_audio_rax_cache stage={name} status={status} phase={'startup' if previous is None else 'request'} "
+              f"budget_bytes={stats['budget']} bytes={stats['bytes']} tensors={stats['tensors']} "
+              f"rax_projections={delta['projections']} memo_projections={delta['memo_projections']} "
+              f"fallbacks={delta['fallbacks']} lookups={delta['lookups']} hits={delta['hits']} "
+              f"misses={misses} hit_pct={rate:.2f} total_lookups={stats['lookups']} total_hits={stats['hits']}",flush=True)
+    if previous is None:
+        for name in ("text_encoder","codec","dac"):
+            print(f"roots_audio_rax_cache stage={name} status=not_integrated",flush=True)
+    return current
+
 def native_channel(engine,output,shared_pcm=None):
     # Only this private pipe carries audio, never diagnostics. Header:
     # RQA1, then S + <u32 text bytes,u32 language bytes,u32 seed,u8 stream>
     # and UTF-8 payload; replies P + u32 samples + f32le, D, or E.
+    operation_previous=operation_report(engine)
     output.write(b"RQA2" if shared_pcm is not None else b"RQA1");output.flush()
     source=sys.stdin.buffer
     while True:
@@ -768,6 +804,7 @@ def native_channel(engine,output,shared_pcm=None):
             # Timings include native channel waits; overlapping stages are not additive.
             fields=' '.join(f'{k}={v:.3f}' for k,v in stats.items() if k.endswith('_ms'))
             print(f"roots_native_channel_complete=yes format={'pcm' if stream else 'wav'} frames={stats['frames']} codec_calls={stats['codec_calls']} prompt_cache_hit={'yes' if stats['prompt_cache_hit'] else 'no'} dac_rows={stats['dac_rows']} elapsed_ms={stats['total_ms']:.3f} {fields} stop={stats['stop']}",flush=True)
+            operation_previous=operation_report(engine,operation_previous)
             output.write(b"D");output.flush()
         except (BrokenPipeError,EOFError): return
         except Exception as exc:

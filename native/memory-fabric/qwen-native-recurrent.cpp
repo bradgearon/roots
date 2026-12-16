@@ -317,6 +317,7 @@ int main(int argc,char** argv){
         std::vector<t::cuda_executor::prepared_graph> graphs(programs.size());
         auto ptr=[&](uint16_t id){const auto& v=t::reg(p,id);return fabric::offset(objects.at(v.address.object-1).allocation,v.address.offset);};
         uint64_t position=0,prefix=0,rax_replays=0;
+        uint64_t total_rax_projections=0,total_memo_projections=0,total_rax_fallbacks=0;
         size_t last_rax_projections=0,last_rax_preparations=0,last_rax_reuses=0;
         auto launch=[&](size_t i){
             t::cuda_stats stats{};
@@ -325,6 +326,7 @@ int main(int argc,char** argv){
                 std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_groups="<<stats.rax_groups<<" rax_max_group="<<stats.rax_max_group<<" rax_memo_projections="<<stats.rax_memo_projections<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
+            total_rax_projections+=stats.rax_projections;total_memo_projections+=stats.rax_memo_projections;total_rax_fallbacks+=stats.rax_fallbacks;
             last_rax_projections=stats.rax_projections;last_rax_preparations=stats.rax_preparations;last_rax_reuses=stats.rax_prepared_reuses;
             if(stats.rax_projections){
                 ++rax_replays;
@@ -378,6 +380,7 @@ int main(int argc,char** argv){
 #endif
         std::cerr<<"qwen_recurrent_ready=yes heads="<<heads<<" capacity="<<capacity<<" resident_bytes="<<total
                  <<" warm_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-warm_start).count()<<"\n";
+        std::cerr<<"qwen_operation_telemetry=v1\n";
         std::cout.write("RQT1",4).flush();
         std::vector<float> value(d),h(d),scores(vocab);
         // Optional native predictor controller: keep projected embedding
@@ -401,6 +404,20 @@ int main(int argc,char** argv){
 
         for(;;){
             char command=0;if(!std::cin.get(command)||command=='Q')break;
+            // Read-only telemetry snapshot; never writes to the GPU graph or KV.
+            // Fixed little-endian u64 wire fields, including explicit build/budget.
+            if(command=='I'){
+                std::array<uint64_t,9> counters{};
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                const auto memo=exec.rax_operation_memo_stats();
+                counters[0]=1;counters[1]=memo_mib*1024ull*1024;
+                counters[2]=memo.bytes;counters[3]=memo.tensors;
+                counters[4]=memo.lookups;counters[5]=memo.hits;
+#endif
+                counters[6]=total_rax_projections;counters[7]=total_memo_projections;
+                counters[8]=total_rax_fallbacks;
+                std::cout.put('K');std::cout.write(reinterpret_cast<const char*>(counters.data()),sizeof(counters)).flush();continue;
+            }
             if(command=='R'){
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
                 log_memo();
