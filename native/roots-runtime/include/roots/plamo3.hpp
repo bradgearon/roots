@@ -641,7 +641,7 @@ public:
                 // with no extra prompt split or repeated model execution.
                 for(size_t pos=8;pos<=i&&pos<ids.size();pos*=2)
                     if(pos>first)capture(*prefixes_,ids,unsigned(pos));
-                if(header_tokens>first&&header_tokens<=i&&(header_tokens&(header_tokens-1))!=0)
+                if(header_tokens>first&&header_tokens<=i&&(header_tokens<8||(header_tokens&(header_tokens-1))!=0))
                     capture(*prefixes_,ids,unsigned(header_tokens));
                 if(i==ids.size())capture(*complete_prompts_,ids,unsigned(i),&logits);
                 else capture(*prefixes_,ids,unsigned(i));
