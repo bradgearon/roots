@@ -14,6 +14,9 @@ layout(push_constant) uniform Params { uint type; uint rows; uint cols; uint row
 layout(constant_id=0) const uint TYPE=2u;
 layout(constant_id=1) const uint TILE=4u;
 shared vec4 accum[64];
+#ifdef ROOTS_RAX_GEMM
+shared vec4 gemm_w[256],gemm_x[256];
+#endif
 uint u8(uint at) { at+=p.wb;return (w[at>>2u]>>((at&3u)*8u))&255u; }
 uint wordat(uint at) {
     at+=p.wb;uint word=at>>2u,shift=(at&3u)*8u;
@@ -74,6 +77,42 @@ void add4(inout vec4 a,uint token,uint col,vec4 v){
         a[t]+=dot(act4(token+t,col),v);
 }
 void main(){
+#ifdef ROOTS_RAX_GEMM
+    // 8 output rows x 8 prompt tokens. Cooperatively unpack one K tile
+    // into workgroup memory, then reuse each packed weight across all
+    // eight tokens. Only 16 KiB of transient shared memory is used.
+    const uint lane=gl_LocalInvocationID.x;
+    const uint row0=p.row0+gl_WorkGroupID.x*8u;
+    const uint tok0=gl_WorkGroupID.y*8u;
+    const uint row=row0+lane%8u,tok=tok0+lane/8u;
+    float total=0.0;
+    for(uint first=0u;first<p.cols;first+=128u){
+        // Q4_0 / Q4_1 are the admitted GEMM formats.
+        const uint stride=TYPE==2u?18u:20u,prefix=TYPE==2u?2u:4u;
+        for(uint part=lane;part<128u;part+=64u){
+            uint r=part/16u,local=part%16u,block=local/4u,j=local%4u;
+            uint col=first+block*32u+j*4u;
+            vec4 lo=vec4(0.0),hi=vec4(0.0);
+            if(row0+r<p.rows&&col<p.cols){
+                uint b=((row0+r)*(p.cols/32u)+col/32u)*stride;
+                uint q=wordat(b+prefix+j*4u);float d=halfat(b);
+                float bias=TYPE==2u?-8.0*d:halfat(b+2u);
+                lo=d*lanes8(q,0u,15u)+bias;
+                hi=d*lanes8(q,4u,15u)+bias;
+            }
+            uint at=r*32u+block*8u+j;
+            gemm_w[at]=lo;gemm_w[at+4u]=hi;
+        }
+        for(uint part=lane;part<256u;part+=64u){
+            uint t=part/32u,col=first+(part%32u)*4u;
+            gemm_x[part]=(tok0+t<p.tokens&&col<p.cols)?act4(tok0+t,col):vec4(0.0);
+        }
+        barrier();
+        for(uint k=0u;k<32u;++k)total+=dot(gemm_w[(lane%8u)*32u+k],gemm_x[(lane/8u)*32u+k]);
+        barrier();
+    }
+    if(row<p.rows&&tok<p.tokens)y[p.yb+tok*p.rows+row]=total;
+#else
 #ifdef ROOTS_RAX_SUBGROUP
     // One subgroup per row, several rows per workgroup. Like the GGML
     // matvec kernels, reduce in registers instead of six shared barriers.
@@ -123,6 +162,31 @@ void main(){
             if(TYPE==13u)q+=16.0*lanes8(wordat(b+16u+j*4u),g,1u);
             add4(v,tok,block*256u+g*32u+j*4u,halfat(b)*float(sc)*q-halfat(b+2u)*float(mn));
         }
+    }else if(TYPE==14u){
+        // Four adjacent Q6_K codes share one scale. Decode packed
+        // words instead of calling the scalar byte decoder per MAC.
+        uint blocks=p.cols/256u;
+        for(uint part=lane;part<blocks*64u;part+=width){
+            uint block=part/64u,g=(part%64u)/4u,j=part%4u;
+            uint b=(row*blocks+block)*210u;
+            uint h=g/8u,k=(g%8u)/2u,l=(g%2u)*16u+j*4u;
+            uint low=wordat(b+h*64u+(k%2u)*32u+l);
+            uint high=wordat(b+128u+h*32u+l);
+            vec4 codes=lanes8(low,(k/2u)*4u,15u)+16.0*lanes8(high,k*2u,3u)-32.0;
+            float d=halfat(b+208u)*float(signed8(u8(b+192u+g)));
+            add4(v,tok,block*256u+g*16u+j*4u,d*codes);
+        }
+    }else if(TYPE==0u||TYPE==1u){
+        // Dense F32/F16 projections are vector loads when aligned.
+        for(uint part=lane;part<p.cols/4u;part+=width){
+            uint k=part*4u;
+            vec4 a=vec4(weight(row,k),weight(row,k+1u),weight(row,k+2u),weight(row,k+3u));
+            add4(v,tok,k,a);
+        }
+        for(uint k=p.cols/4u*4u+lane;k<p.cols;k+=width){
+            float a=weight(row,k);
+            for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)v[t]=fma(x[p.xb+(tok+t)*p.cols+k],a,v[t]);
+        }
     }else{
         for(uint k=lane;k<p.cols;k+=width){
             float a=weight(row,k);
@@ -142,5 +206,6 @@ void main(){
     }
     if(lane==0u)for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
         y[p.yb+(tok+t)*p.rows+row]=accum[0][t];
+#endif
 #endif
 }
