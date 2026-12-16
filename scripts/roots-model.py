@@ -1919,7 +1919,8 @@ def run_resident(a):
     require(a.selection is None or isinstance(a.selection,str),"resident selection")
     a.selection=a.selection or "gpu@auto+elastic+workers"
     a.gpu_layers=a.gpu_layers or 30
-    a.context=a.context or 2048
+    elastic_kv=getattr(a,"elastic_kv",False)
+    a.context=a.context or (8192 if elastic_kv else 2048)
     a.threads=a.threads or 20
     a.threads_batch=a.threads_batch or 24
     a.exe=native_executable("roots-rax-host",a.host)
@@ -1939,6 +1940,7 @@ def run_resident(a):
         print(" Loading model...",flush=True)
     start=time.monotonic()
     env=dict(os.environ)
+    if elastic_kv:env["ROOTS_RAX_KV_VMM"]="1"
     # Text instructions use the model’s embedded template, just like the chat API.
     # Preserve explicit raw/formatted requests for completion and diagnostics.
     if a.prompt_mode is None:a.prompt_mode="chat"
@@ -1950,6 +1952,7 @@ def run_resident(a):
     try:
         decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
         startup=time.monotonic()-start
+        if elastic_kv:require(decoder.status_data.get("kv_owner")=="rax_vmm","elastic KV unavailable; rebuild the paged RAX host")
         log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
         if not a.benchmark or not tokens:
             require(decoder.status_data.get("token_streaming")=="yes" and decoder.status_data.get("automatic_prediction_budget")=="yes",
@@ -1966,6 +1969,8 @@ def run_resident(a):
                 print(f" RAX paged experts  |  {status['pool_bytes']/2**30:.2f} GiB GPU pool  |  {status.get('workers','?')} workers  |  live KV {status.get('live_chat_kv','no')}")
             else:
                 print(f" {status.get('model_route','resident')}  |  RAX projections {status.get('rax_admitted','unknown')}")
+            if status.get("kv_owner")=="rax_vmm":
+                print(f" KV / RAX VMM  |  {status['kv_committed_bytes']/2**20:.1f} MiB physical  |  {status['kv_reserved_bytes']/2**20:.1f} MiB virtual  |  {status['kv_prepared_cells']} cells committed")
             print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
             request_start=time.monotonic()
@@ -2021,7 +2026,7 @@ def run_resident(a):
                     print(json.dumps(last["telemetry"],indent=2) if last else " No generation yet.",flush=True)
                     continue
                 if cmd=="/status":
-                    print(json.dumps(decoder.status_data,indent=2),flush=True)
+                    print(json.dumps(decoder.refresh(),indent=2),flush=True)
                     continue
                 if cmd=="/log":
                     print(diagnostic.name if diagnostic else " Diagnostics are printed to the console.",flush=True)
@@ -2510,6 +2515,7 @@ def main(argv=None):
     r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
     r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
+    r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
     r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)

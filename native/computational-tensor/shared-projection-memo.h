@@ -9,6 +9,8 @@
 #include "../rax-reference/operation-memo-layout.h"
 #include <algorithm>
 #include <utility>
+#include <atomic>
+#include <limits>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -32,8 +34,14 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     Projection* rax_;
     std::unique_ptr<Store> store_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> kv_;
-    Pinned records_,dirty_,counters_;
+    Pinned records_,dirty_,counters_,enabled_;
+    struct Slice{std::string name;std::size_t word_offset,slot_offset;unsigned words,slots;};
+    std::vector<Slice> slices_;
+    std::size_t partition_bytes_=0,partition_cap_=0;
+    unsigned window_=0,miss_requests_=0;
+    bool partitioned_=false;
     std::uint32_t* state_=nullptr;
+    std::uint32_t* fingerprints_=nullptr;
     View view_{};
     cudaStream_t stream_=nullptr;
     std::size_t stride_=0,slots_=0,max_slots_=0,used_records_=0,used_bytes_=0;
@@ -77,6 +85,14 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     }
     void refresh_usage(){
         used_records_=used_bytes_=0;
+        if(partitioned_){
+            const auto* base=static_cast<const std::uint32_t*>(records_.host);
+            for(const auto& slice:slices_)for(unsigned i=0;i<slice.slots;++i){
+                const auto* r=base+slice.word_offset+std::size_t(i)*slice.words;
+                if(r[0]){++used_records_;used_bytes_+=std::size_t(slice.words)*4;}
+            }
+            return;
+        }
         for(std::size_t i=0;i<slots_;++i)if(auto n=record_words(record_at(records_,i))){
             ++used_records_;used_bytes_+=n*sizeof(std::uint32_t);
         }
@@ -84,6 +100,60 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     void publish_view(){
         view_={static_cast<std::uint32_t*>(records_.device),static_cast<std::uint32_t*>(dirty_.device),
             static_cast<std::uint64_t*>(counters_.device),state_,unsigned(slots_),unsigned(stride_/4)};
+    }
+    void attach_partitions(const std::vector<Slice>& slices,Pinned& records,Pinned& dirty,std::uint32_t* fingerprints){
+        std::map<std::string,View> views;
+        for(const auto& s:slices){
+            View v{static_cast<std::uint32_t*>(records.device)+s.word_offset,
+                static_cast<std::uint32_t*>(dirty.device)+s.slot_offset,
+                static_cast<std::uint64_t*>(counters_.device),state_,s.slots,s.words};
+            v.enabled=static_cast<const std::uint32_t*>(enabled_.device);v.retain=true;
+            v.fingerprints=fingerprints+s.slot_offset;
+            views.emplace(s.name,v);
+        }
+        rax_->attach_tensor_memo(views,&stream_,identities_);
+    }
+    void clear_partitions(){
+        if(!partitioned_)return;
+        if(cudaMemset(fingerprints_,0,slots_*sizeof(std::uint32_t))!=cudaSuccess||cudaDeviceSynchronize()!=cudaSuccess)
+            throw std::runtime_error("clear tensor memo directory");
+        std::memset(records_.host,0,partition_bytes_);
+        std::memset(dirty_.host,0,slots_*sizeof(std::uint32_t));
+        used_records_=used_bytes_=0;
+    }
+    void initialize_partitions(std::uint64_t budget){
+        if(!rax_||!budget||budget>SIZE_MAX)return;
+        const auto extents=rax_->memo_tensor_extents();
+        std::size_t row_words=0;
+        for(const auto& [name,words]:extents){
+            if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
+            if(words>SIZE_MAX-row_words)throw std::runtime_error("tensor cache extent overflow");
+            row_words+=words;
+        }
+        if(!row_words||row_words>SIZE_MAX/4)return;
+        const auto row_bytes=row_words*4;
+        const auto count=std::size_t(std::min<std::uint64_t>(32,budget/row_bytes));
+        if(!count)return;
+        partition_cap_=std::size_t(budget);
+        window_=unsigned(std::min<std::size_t>(count,std::max<std::size_t>(1,(64ull*1024*1024)/row_bytes)));
+        if(!room_to_grow(row_bytes*window_)){window_=0;return;}
+        std::size_t words_at=0,slot_at=0;
+        for(const auto& [name,words]:extents){
+            if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
+            slices_.push_back({name,words_at,slot_at,unsigned(words),window_});
+            words_at+=words*window_;slot_at+=window_;
+        }
+        partition_bytes_=words_at*4;slots_=slot_at;
+        records_.allocate(partition_bytes_);dirty_.allocate(slots_*4);counters_.allocate(16);enabled_.allocate(4);
+        if(cudaMalloc(reinterpret_cast<void**>(&state_),8)!=cudaSuccess)throw std::runtime_error("tensor memo device state");
+        if(cudaMalloc(reinterpret_cast<void**>(&fingerprints_),slots_*sizeof(std::uint32_t))!=cudaSuccess)
+            throw std::runtime_error("tensor memo device directory");
+        if(cudaMemset(fingerprints_,0,slots_*sizeof(std::uint32_t))!=cudaSuccess||cudaDeviceSynchronize()!=cudaSuccess)
+            throw std::runtime_error("initialize tensor memo directory");
+        partitioned_=true;installed_=true;attach_partitions(slices_,records_,dirty_,fingerprints_);
+        std::cerr<<"rax_dense_operation_memo=yes layout=tensor_local_retained tensors="<<slices_.size()
+            <<" slots="<<slots_<<" records_per_tensor="<<window_<<" bytes="<<partition_bytes_
+            <<" capacity_limit_bytes="<<partition_cap_<<" adaptive=yes lookup=exact_cuda_ordered mapped_ram=yes\n";
     }
     static bool room_to_grow(std::size_t bytes){
 #ifdef _WIN32
@@ -138,6 +208,13 @@ public:
                 const std::filesystem::path& dir,const std::string& identity,
                 std::uint64_t source_bytes,std::uint64_t budget,std::size_t kv_budget,
                 std::size_t context,unsigned vocab):owner_(owner),stock_(owner.hook),rax_(rax),identities_(identities){
+        if constexpr(!Archive){
+            if(dir.empty()&&rax_){
+                try{initialize_partitions(budget);}
+                catch(...){if(installed_)rax_->detach_memo();if(state_)cudaFree(state_);if(fingerprints_)cudaFree(fingerprints_);state_=nullptr;fingerprints_=nullptr;throw;}
+                return;
+            }
+        }
         if constexpr(Archive)for(const auto& e:owner_.entries)
             stride_=std::max(stride_,roots::rax2::generic_memo::extent(e.s.cols,e.s.rows));
         if(rax_)stride_=std::max(stride_,rax_->memo_stride());
@@ -198,6 +275,7 @@ public:
             });
         }catch(...){}
         if(state_)cudaFree(state_);
+        if(fingerprints_)cudaFree(fingerprints_);
     }
     void flush(bool drain=false){
         if(!store_||store_->failed()||!admitted_||!slots_)return;
@@ -219,7 +297,8 @@ public:
     void admit(){
         // Synthetic startup qualification is not user cache demand.
         // Discard its dirty records without persisting or growing them.
-        if(slots_){
+        if(partitioned_)clear_partitions();
+        else if(slots_){
             auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
             for(std::size_t i=0;i<slots_;++i)if(dirty[i]){record_at(records_,i)[0]=0;dirty[i]=0;}
         }
@@ -231,6 +310,19 @@ public:
         const auto misses=lookups()-hits(),delta=misses-last_misses_;
         const auto now_hits=hits(),hit_delta=now_hits-last_hits_;
         last_misses_=misses;last_hits_=now_hits;
+        if(partitioned_){
+            if(!delta&&!hit_delta)return;
+            // Preserve one full cold request for a subsequent exact replay.
+            // After two consecutive unrelated/unproductive windows, recycle
+            // the retained records at the synchronized request boundary.
+            if(hit_delta)miss_requests_=0;
+            else if(++miss_requests_>=2){clear_partitions();miss_requests_=0;}
+            const auto row_bytes=window_?partition_bytes_/window_:0;
+            if(hit_delta&&hit_delta>=(delta+99)/99&&row_bytes&&window_<32&&
+                row_bytes<=partition_cap_/(window_+1)&&used_records_>=slots_*2/3)
+                grow_requested_=true;
+            return;
+        }
         // Raw dense activations are not expert routes: a full table of
         // misses is not evidence of reusable work. Only expand for
         // demonstrated >=1% real-request reuse. Archive policy is unchanged.
@@ -240,12 +332,53 @@ public:
         if(slots_<max_slots_&&used_records_>=std::max<std::size_t>(1,slots_*2/3)&&
             delta>=std::max<std::size_t>(1,slots_/16))grow_requested_=true;
     }
-    bool growth_due()const noexcept{return admitted_&&grow_requested_&&slots_<max_slots_;}
+    bool growth_due()const noexcept{return admitted_&&grow_requested_&&(partitioned_?window_<32:slots_<max_slots_);}
+    bool tensor_local()const noexcept{return partitioned_;}
+    unsigned window()const noexcept{return window_;}
+    void set_window(bool active)noexcept{
+        if(partitioned_){*static_cast<std::uint32_t*>(enabled_.host)=active?1u:0u;std::atomic_thread_fence(std::memory_order_seq_cst);}
+    }
     // Caller has retired and destroyed all contexts/graphs holding old
     // device pointers. Rehash exact records, then atomically publish view.
     void grow(){
         if(!growth_due())return;
         grow_requested_=false;stream_=nullptr; // old context was already retired, even if allocation fails
+        if(partitioned_){
+            const auto row_bytes=partition_bytes_/window_;
+            const auto next=unsigned(std::min<std::size_t>({32,std::size_t(window_)*2,partition_cap_/row_bytes}));
+            if(next<=window_||!room_to_grow(row_bytes*next))return;
+            std::uint32_t* next_fingerprints=nullptr;
+            try{
+                Pinned records,dirty;
+                records.allocate(row_bytes*next);dirty.allocate(slices_.size()*next*4);
+                auto updated=slices_;
+                std::size_t w=0,k=0;
+                for(std::size_t i=0;i<slices_.size();++i){
+                    const auto& old=slices_[i];auto& s=updated[i];
+                    std::memcpy(static_cast<std::uint32_t*>(records.host)+w,
+                        static_cast<const std::uint32_t*>(records_.host)+old.word_offset,
+                        std::size_t(old.slots)*old.words*4);
+                    s.word_offset=w;s.slot_offset=k;s.slots=next;w+=std::size_t(s.words)*next;k+=next;
+                }
+                std::vector<std::uint32_t> directory(k,0);
+                for(const auto& s:updated)for(unsigned j=0;j<s.slots;++j)
+                    directory[s.slot_offset+j]=static_cast<const std::uint32_t*>(records.host)[s.word_offset+std::size_t(j)*s.words];
+                if(cudaMalloc(reinterpret_cast<void**>(&next_fingerprints),k*sizeof(std::uint32_t))!=cudaSuccess||
+                    cudaMemcpy(next_fingerprints,directory.data(),k*sizeof(std::uint32_t),cudaMemcpyHostToDevice)!=cudaSuccess||
+                    cudaDeviceSynchronize()!=cudaSuccess)
+                    throw std::runtime_error("grow tensor memo directory");
+                // Build all new views before publishing or releasing any old allocation.
+                attach_partitions(updated,records,dirty,next_fingerprints);
+                records_.swap(records);dirty_.swap(dirty);slices_.swap(updated);
+                std::swap(fingerprints_,next_fingerprints);
+                window_=next;slots_=k;partition_bytes_=w*4;
+                if(next_fingerprints){cudaFree(next_fingerprints);next_fingerprints=nullptr;}
+                refresh_usage();
+                std::cerr<<"rax_dense_operation_memo_grow=yes layout=tensor_local_retained records_per_tensor="<<window_
+                    <<" slots="<<slots_<<" bytes="<<partition_bytes_<<" used_records="<<used_records_<<std::endl;
+            }catch(const std::exception& e){if(next_fingerprints)cudaFree(next_fingerprints);(void)cudaGetLastError();std::cerr<<"rax_dense_operation_memo_grow=no reason="<<e.what()<<std::endl;}
+            return;
+        }
         const auto next=slots_>max_slots_/2?max_slots_:slots_*2;
         if(next>SIZE_MAX/stride_||!room_to_grow(next*stride_)){
             std::cerr<<(Archive?"rct_operation_memo":"rax_dense_operation_memo")<<"_grow=no reason=host_memory_headroom\n";return;
@@ -339,10 +472,10 @@ public:
     std::uint64_t hits()const{return counters_.host?static_cast<const std::uint64_t*>(counters_.host)[1]:0;}
     std::uint64_t skipped()const{return skipped_;}
     std::uint64_t copy_bytes()const{return 0;}
-    std::size_t bytes()const{return slots_*stride_;}
+    std::size_t bytes()const{return partitioned_?partition_bytes_:slots_*stride_;}
     std::size_t used_records()const{return used_records_;}
     std::size_t used_bytes()const{return used_bytes_;}
-    std::size_t capacity_limit_bytes()const{return max_slots_*stride_;}
+    std::size_t capacity_limit_bytes()const{return partitioned_?partition_cap_:max_slots_*stride_;}
     const Store* store()const{return store_.get();}
 };
 }

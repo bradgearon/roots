@@ -27,6 +27,40 @@ int main()try{
     lookup(3,2,false);lookup(4,1,false);
     std::uint32_t changed=0;ok(cudaMemcpy(x+1,&changed,4,cudaMemcpyHostToDevice));lookup(3,1,false);
     std::uint64_t count[2];ok(cudaMemcpy(count,counters,16,cudaMemcpyDeviceToHost));need(count[0]==5&&count[1]==1);
+    // Two independent tensor partitions, each with four retained keys.
+    // A generation longer than the cache must not evict the initial
+    // answer-producing operations before the next request arrives.
+    std::uint32_t *directory=nullptr,*enabled=nullptr;
+    ok(cudaMalloc(&directory,slots*4));ok(cudaMalloc(&enabled,4));
+    ok(cudaMemset(rec,0,slots*stride*4));ok(cudaMemset(directory,0,slots*4));
+    ok(cudaMemset(dirty,0,slots*4));ok(cudaMemset(counters,0,16));
+    const unsigned on=1,off=0;ok(cudaMemcpy(enabled,&on,4,cudaMemcpyHostToDevice));
+    generic_memo::View first{rec,dirty,counters,state,4,stride};
+    first.enabled=enabled;first.retain=true;first.fingerprints=directory;
+    auto second=first;second.records+=4*stride;second.dirty+=4;second.fingerprints+=4;
+    auto call=[&](generic_memo::View view,unsigned tensor,unsigned key,bool hit){
+        std::uint32_t in[4]={key,input[1],input[2],input[3]};
+        ok(cudaMemcpy(x,in,16,cudaMemcpyHostToDevice));
+        v=view;lookup(tensor,2,hit);
+        if(!hit){
+            ok(cudaMemcpy(y,output,12,cudaMemcpyHostToDevice));
+            ok(generic_memo::save(v,tensor,2,reinterpret_cast<const float*>(x),4,reinterpret_cast<const float*>(y),3,nullptr));
+        }else{
+            ok(cudaMemcpy(actual,y,12,cudaMemcpyDeviceToHost));need(!std::memcmp(actual,output,12));
+        }
+    };
+    for(unsigned k=1;k<=4;++k){call(first,10,k,false);call(second,11,k,false);}
+    for(unsigned k=5;k<=260;++k){call(first,10,k,false);call(second,11,k,false);}
+    for(unsigned k=1;k<=4;++k){call(first,10,k,true);call(second,11,k,true);}
+    ok(cudaMemcpy(count,counters,16,cudaMemcpyDeviceToHost));need(count[0]==528&&count[1]==8);
+    // Disabled window is a miss for arithmetic gating but not a cache
+    // lookup; it must neither overwrite records nor count fake hits.
+    ok(cudaMemcpy(enabled,&off,4,cudaMemcpyHostToDevice));
+    call(first,10,1,false);
+    ok(cudaMemcpy(count,counters,16,cudaMemcpyDeviceToHost));need(count[0]==528&&count[1]==8);
+    ok(cudaMemcpy(enabled,&on,4,cudaMemcpyHostToDevice));
+    call(first,10,1,true);
+    ok(cudaFree(enabled));ok(cudaFree(directory));
     cudaFree(counters);cudaFree(y);cudaFree(x);cudaFree(state);cudaFree(dirty);cudaFree(rec);
     std::cout<<"rax_generic_memo_validated=yes exact_bits=yes tensor_op_identity=yes\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

@@ -28,6 +28,7 @@ template<class Owner> class BasicRaxLive {
         Plan plan{};
         std::string name;
         unsigned audited=0,exact=0,memo_id=0;
+        roots::rax2::generic_memo::View local_memo{};
         unsigned live_samples=0;
         double max_rel=0;
         std::uint64_t backend_seen=0,backend_submitted=0;
@@ -257,7 +258,8 @@ template<class Owner> class BasicRaxLive {
                    overlaps(out->data,ggml_nbytes(out),b->src[0]->data,q.weight_bytes))return false;
             }
             if(overlaps(a->data,ggml_nbytes(a),b->data,ggml_nbytes(b)))return false;
-            if(s.backend_glu_&&p==q&&glu->type==GGML_TYPE_F32&&ggml_is_contiguous(glu)&&
+            if(s.backend_glu_&&!s.records_.at(a->src[0]->data).local_memo.records&&
+                !s.records_.at(b->src[0]->data).local_memo.records&&p==q&&glu->type==GGML_TYPE_F32&&ggml_is_contiguous(glu)&&
                glu->buffer&&ggml_backend_buffer_get_type(glu->buffer)==buft&&ggml_nbytes(glu)==std::size_t(p.rows)*4){
                 const auto op=ggml_get_glu_op(glu);
                 const unsigned activation=op==GGML_GLU_OP_SWIGLU?1u:op==GGML_GLU_OP_GEGLU?2u:0u;
@@ -415,7 +417,8 @@ template<class Owner> class BasicRaxLive {
                 }
             }
             if(!trace)s.observe_delta(record,projection_input,stream);
-            const bool memo_enabled=!(trace&&trace->intervention.enabled())&&record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
+            const auto memo_view=record.local_memo.records?record.local_memo:s.memo_;
+            const bool memo_enabled=!(trace&&trace->intervention.enabled())&&record.memo_id&&s.memo_stream_&&memo_view.eligible(p.cols,p.rows)&&
                (!*s.memo_stream_||*s.memo_stream_==stream);
             const auto sparse=s.sparse_.find(t->src[0]->data);
             if(!trace&&sparse!=s.sparse_.end()){
@@ -423,13 +426,13 @@ template<class Owner> class BasicRaxLive {
                 cuda_ok(roots::rax2::runtime::submit_sparse_q6(p,t->src[0]->data,p.weight_bytes,
                     projection_input,ggml_nbytes(t->src[1]),static_cast<float*>(t->data),ggml_nbytes(t),
                     s.work_,p.workspace_bytes,sparse->second.data,sparse->second.bytes,stream,
-                    memo_enabled?s.memo_:roots::rax2::generic_memo::View{},memo_enabled?record.memo_id:0));
+                    memo_enabled?memo_view:roots::rax2::generic_memo::View{},memo_enabled?record.memo_id:0));
                 s.current_prepared_={};
             }else if(memo_enabled){
                 *s.memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
                     projection_input,ggml_nbytes(t->src[1]),
-                    static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream,s.memo_,record.memo_id));
+                    static_cast<float*>(t->data),ggml_nbytes(t),s.work_,p.workspace_bytes,stream,memo_view,record.memo_id));
             }else if(!trace&&s.backend_reuse_&&s.prepared_node_==t&&roots::rax2::runtime::prepared_layout(p.route)){
                 const auto* x=t->src[1];const auto prior=s.previous_prepared_;
                 const bool reuse=prior.tensor==x&&prior.data==x->data&&prior.stream==stream&&
@@ -747,20 +750,20 @@ public:
             auto* x=static_cast<const float*>(t->src[1]->data);auto* y=static_cast<float*>(t->data);
             observe_delta(record,x,stream);
             const auto sparse=sparse_.find(t->src[0]->data);
-            const bool memo_enabled=record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
+            const auto memo_view=record.local_memo.records?record.local_memo:memo_;
+            const bool memo_enabled=record.memo_id&&memo_stream_&&memo_view.eligible(p.cols,p.rows)&&
                 (!*memo_stream_||*memo_stream_==stream);
             if(!hybrid_percent_&&sparse!=sparse_.end()){
                 if(memo_enabled)*memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_sparse_q6(p,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
                     y,ggml_nbytes(t),work_,p.workspace_bytes,sparse->second.data,sparse->second.bytes,stream,
-                    memo_enabled?memo_:roots::rax2::generic_memo::View{},memo_enabled?record.memo_id:0));
+                    memo_enabled?memo_view:roots::rax2::generic_memo::View{},memo_enabled?record.memo_id:0));
             }else if(hybrid_percent_&&roots::rax2::hybrid::project(p,weights,host_weights,x,y,work_,p.workspace_bytes,stream,hybrid_percent_)){
                 ++hybrid_calls_;hybrid_cpu_rows_+=roots::rax2::hybrid::cpu_rows(p.rows,hybrid_percent_);
-            }else if(record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
-                (!*memo_stream_||*memo_stream_==stream)){
+            }else if(memo_enabled){
                 *memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_memo(p,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
-                    y,ggml_nbytes(t),work_,p.workspace_bytes,stream,memo_,record.memo_id));
+                    y,ggml_nbytes(t),work_,p.workspace_bytes,stream,memo_view,record.memo_id));
             }else cuda_ok(roots::rax2::runtime::submit(p,0,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
                     y,ggml_nbytes(t),work_,p.workspace_bytes,stream));
             ++launched_;++record.backend_seen;++record.backend_submitted;return 1;
@@ -825,17 +828,37 @@ public:
         }
         return stride;
     }
+    std::map<std::string,std::size_t> memo_tensor_extents()const{
+        std::map<std::string,std::size_t> out;
+        if(mode_==4&&!auditing_)for(const auto& kv:records_){
+            const auto& r=kv.second;
+            if(qualified(r)&&filter_accepts(backend_filter_,r)&&profile_accepts(r)){
+                const auto n=roots::rax2::generic_memo::extent(r.plan.cols,r.plan.rows);
+                if(n)out.emplace(r.name,n);
+            }
+        }
+        return out;
+    }
+    void attach_tensor_memo(const std::map<std::string,roots::rax2::generic_memo::View>& views,cudaStream_t* stream,
+        const std::map<std::string,unsigned>& identities){
+        memo_={};memo_stream_=stream;
+        for(auto& kv:records_){
+            auto& rec=kv.second;const auto i=identities.find(rec.name);const auto v=views.find(rec.name);
+            rec.local_memo=v==views.end()?roots::rax2::generic_memo::View{}:v->second;
+            rec.memo_id=i==identities.end()||v==views.end()?0:i->second;
+        }
+    }
     void attach_memo(roots::rax2::generic_memo::View view,cudaStream_t* stream,
         const std::map<std::string,unsigned>& identities){
         memo_=view;memo_stream_=stream;
         for(auto& kv:records_){
             auto& r=kv.second;auto i=identities.find(r.name);
-            r.memo_id=i==identities.end()?0:i->second;
+            r.local_memo={};r.memo_id=i==identities.end()?0:i->second;
         }
     }
-    void detach_memo(){memo_={};memo_stream_=nullptr;}
+    void detach_memo(){memo_={};memo_stream_=nullptr;for(auto& kv:records_)kv.second.local_memo={};}
     // Caller has retired and destroyed the previous context/graphs.
-    void reset_backend_stream(){backend_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
+    void reset_backend_stream(){backend_stream_=nullptr;if(memo_stream_)*memo_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
     bool backend_pairs_enabled()const{return backend_pairs_;}
     bool backend_glu_enabled()const{return backend_glu_;}
     void disable_backend_pairs(){

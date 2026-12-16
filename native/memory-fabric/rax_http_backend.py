@@ -194,7 +194,8 @@ class RaxDecoder:
                       "persistent_kv_restored", "persistent_kv_saved", "persistent_profile_saved",
                       "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes", "persistent_package_source_offset",
                       "persistent_operation_records_flushed", "persistent_kv_flushed", "persistent_profile_flushed", "persistent_kv_index_entries",
-                      "predicted_promotions", "predicted_useful", "predicted_late"):
+                      "predicted_promotions", "predicted_useful", "predicted_late",
+                      "kv_reserved_bytes", "kv_committed_bytes", "kv_prepared_cells", "kv_growth_events", "kv_buffers", "kv_fallback_buffers"):
                 if k in record:
                     values[k] = int(record[k])
             if (record.get("version") != "1" or
@@ -211,6 +212,8 @@ class RaxDecoder:
                 not 0 < values["context_capacity"] <= 131072 or
                 record.get("packed_format") != "Q4_K"):
                 raise ValueError("inconsistent native residency status")
+            if record.get("kv_owner")=="rax_vmm" and (not values.get("kv_buffers") or values.get("kv_fallback_buffers") or not 0<values["kv_committed_bytes"]<=values["kv_reserved_bytes"]):
+                raise ValueError("invalid physical KV ownership")
             if self.capacity and (self.capacity != values["context_capacity"] or
                                   self.vocab != values["vocab"]):
                 raise ValueError("native model identity changed")
@@ -405,6 +408,12 @@ class RaxDecoder:
                 cache["prompt_memo_enabled"] = data["prompt_memo_enabled"] == "yes"
                 metrics["prompt_memo_restore_ms"] = float(data["prompt_memo_restore_ms"])
                 metrics["prompt_memo_save_ms"] = float(data["prompt_memo_save_ms"])
+            if data.get("kv_owner")=="rax_vmm":
+                kv={k:int(data[k]) for k in ("kv_reserved_bytes","kv_committed_bytes","kv_prepared_cells","kv_growth_events","kv_buffers","kv_fallback_buffers")}
+                if (any(v<0 for v in kv.values()) or not kv["kv_buffers"] or kv["kv_fallback_buffers"] or
+                    not 0<kv["kv_committed_bytes"]<=kv["kv_reserved_bytes"]):
+                    raise ValueError("invalid physical KV telemetry")
+                cache.update(kv,kv_owner="rax_vmm")
             # The transport can be RAX even when stock owns every projection.
             if self.status_data.get("model_route") in ("dense", "routed_resident"):
                 admitted = self.status_data.get("rax_admitted") == "yes"

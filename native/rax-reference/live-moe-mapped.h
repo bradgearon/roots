@@ -715,8 +715,10 @@ public:
     std::uint64_t pool_retired_slots()const noexcept{return resize_retired_;}
     std::uint64_t pool_preserved_slots()const noexcept{return resize_preserved_;}
     void resize_pool(std::uint64_t bytes){
-        need(catalog_.elastic&&!active_&&!request_active_&&bytes%one_==0&&bytes/one_<=entries_,
-            "elastic pool resize boundary");
+        // KV page growth may reclaim clean expert copies between retired
+        // tokens of a live request. Never grow or remap during a token.
+        need(catalog_.elastic&&!active_&&(!request_active_||bytes<=pool_bytes())&&
+            bytes%one_==0&&bytes/one_<=entries_,"elastic pool resize boundary");
         const auto target=mem::host_size(bytes)/one_;
         const auto previous=capacity_;
         if(target==previous)return;
@@ -756,7 +758,8 @@ public:
         }else grow_segments(target);
         slots_ledger_.check(resident_);
         ++resize_count_;resize_preserved_+=std::min(old_used,used_);
-        if(ready_)refill_order_=ready_->refill_order(capacity_);
+        // The active ready-group accumulator is finalized at finish_request.
+        if(ready_&&!request_active_)refill_order_=ready_->refill_order(capacity_);
         std::cout<<"rax_elastic_resize=yes old_pool_bytes="<<previous*one_
             <<" target_bytes="<<bytes<<" actual_pool_bytes="<<capacity_*one_
             <<" preserved_experts="<<std::min(old_used,used_)

@@ -4,6 +4,8 @@
 #include "cognition-bridge-replay.h"
 #include "cognition-mixed.h"
 #include "cognition-routed-chain.h"
+#include "ggml-alloc.h"
+#include <type_traits>
 
 namespace {
 using namespace rax_page;
@@ -31,6 +33,56 @@ unsigned prediction_budget(unsigned requested,std::size_t prompt,unsigned capaci
     if(requested>capacity-prompt)throw RequestError("prediction count exceeds available context");
     return requested?requested:unsigned(capacity-prompt);
 }
+int verify_kv_vmm(){
+    llama_backend_init();
+    struct Guard{~Guard(){llama_backend_free();}} guard;
+    ck(cudaSetDevice(0));
+    auto* dev=ggml_backend_dev_by_name("CUDA0");
+    need(dev&&ggml_backend_dev_type(dev)==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
+    std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> owner(roots_kv_vmm_create(),roots_kv_vmm_destroy);
+    need(bool(owner),"KV test owner");
+    ggml_init_params params{};
+    params.mem_size=4*ggml_tensor_overhead();params.no_alloc=true;
+    std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(ggml_init(params),ggml_free);
+    need(bool(ctx),"KV test tensor context");
+    auto* k=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_F16,1024,8192);
+    auto* v=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_F16,1024,8192);
+    using Buffer=std::remove_pointer_t<ggml_backend_buffer_t>;
+    std::unique_ptr<Buffer,decltype(&ggml_backend_buffer_free)> buffer(nullptr,ggml_backend_buffer_free);
+    {
+        roots_kv_vmm_owner_scope own(owner.get());
+        roots_kv_vmm_allocation_scope alloc(true);
+        buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(),ggml_backend_dev_buffer_type(dev)));
+    }
+    need(bool(buffer),"KV test buffer");
+    ggml_backend_buffer_clear(buffer.get(),0);
+    need(roots_kv_vmm_commit(owner.get(),256),"KV test first commitment");
+    const auto first=roots_kv_vmm_query(owner.get());
+    need(first.buffers&&first.committed_bytes&&first.committed_bytes<first.reserved_bytes,"KV test lazy allocation");
+    const auto ptr=k->data;const auto ptr_v=v->data;
+    const uint16_t k_marker=0x3c00,v_marker=0x4000;
+    ggml_backend_tensor_set(k,&k_marker,0,sizeof(k_marker));
+    ggml_backend_tensor_set(v,&v_marker,0,sizeof(v_marker));
+    need(roots_kv_vmm_required(owner.get(),4096)>0,"KV test planned growth");
+    need(roots_kv_vmm_commit(owner.get(),4096),"KV test growth");
+    const auto grown=roots_kv_vmm_query(owner.get());
+    uint16_t old_k=0,old_v=0,new_k=1,new_v=1;
+    ggml_backend_tensor_get(k,&old_k,0,sizeof(old_k));
+    ggml_backend_tensor_get(v,&old_v,0,sizeof(old_v));
+    ggml_backend_tensor_get(k,&new_k,4095*k->nb[1],sizeof(new_k));
+    ggml_backend_tensor_get(v,&new_v,4095*v->nb[1],sizeof(new_v));
+    need(ptr==k->data&&ptr_v==v->data&&old_k==k_marker&&old_v==v_marker&&
+        !new_k&&!new_v&&grown.committed_bytes>first.committed_bytes&&
+        grown.reserved_bytes==first.reserved_bytes&&grown.growth_events>first.growth_events,
+        "KV test stable addresses and exact retained/zero-initialized data");
+    buffer.reset();
+    const auto freed=roots_kv_vmm_query(owner.get());
+    need(!freed.buffers&&!freed.committed_bytes&&!freed.reserved_bytes,"KV test physical retirement");
+    std::cout<<"rax_kv_vmm_check=yes stable_addresses=yes retained_data=yes zero_new_pages=yes"
+        <<" initial_bytes="<<first.committed_bytes<<" grown_bytes="<<grown.committed_bytes
+        <<" reserved_bytes="<<grown.reserved_bytes<<" fully_released=yes"<<std::endl;
+    return 0;
+}
 void reply(const Completion& c){
     std::cout<<"rax_api_result prompt_tokens="<<c.prompt_tokens<<" generated="<<c.tokens.size()
         <<" prefill_ms="<<c.prefill_ms<<" decode_ms="<<c.decode_ms
@@ -56,6 +108,13 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
+        <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
+        <<" kv_committed_bytes="<<c.kv_stats.committed_bytes
+        <<" kv_prepared_cells="<<c.kv_stats.prepared_cells
+        <<" kv_growth_events="<<c.kv_stats.growth_events
+        <<" kv_buffers="<<c.kv_stats.buffers
+        <<" kv_fallback_buffers="<<c.kv_stats.fallback_buffers;
     if(c.prefill_batches)std::cout<<" prefill_batch_tokens="<<c.prefill_batch_tokens<<" prefill_batches="<<c.prefill_batches;
     if(c.dense_worker_telemetry)std::cout<<" worker_dma_bytes="<<c.worker_dma_bytes
         <<" worker_prefetch_bytes="<<c.worker_prefetch_bytes<<" worker_evictions="<<c.worker_evictions
@@ -79,6 +138,7 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==2&&std::string_view(argv[1])=="--verify-kv-vmm")return verify_kv_vmm();
     if(argc==5&&(std::string_view(argv[1])=="--invoke-routed-chain"||std::string_view(argv[1])=="--invoke-routed-chain-final"))
         return roots::rax2::cognition::routed_chain::run(std::filesystem::u8path(argv[2]),
             std::filesystem::u8path(argv[3]),std::filesystem::u8path(argv[4]),
