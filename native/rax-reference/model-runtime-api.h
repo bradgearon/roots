@@ -3,6 +3,7 @@
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
+#include "../computational-tensor/shared-projection-memo.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
 #include "connectors/dense-worker-connector.h"
@@ -26,7 +27,12 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false,cache_telemetry=false;
-    bool dense_worker_telemetry=false;
+    bool dense_worker_telemetry=false,dense_memo_telemetry=false;
+    double worker_dma_wait_ms=0;
+    std::uint64_t worker_direct_gpu_sources=0,worker_direct_mapped_sources=0,hybrid_calls=0,hybrid_cpu_rows=0;
+    std::uint64_t delta_pairs=0,delta_coordinates=0,delta_changed=0,delta_blocks=0,delta_changed_blocks=0,delta_exact_pairs=0,delta_sparse_pairs=0;
+    double delta_relative_l2=0;
+    std::uint64_t dense_memo_lookups=0,dense_memo_hits=0,dense_memo_bytes=0,dense_memo_used_bytes=0;
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
     std::uint64_t rax_host_submissions=0;
@@ -69,6 +75,8 @@ class ResidentModel {
     bool dense_worker_mapped_=false;
     DenseProjectionOwner dense_owner_;
     std::unique_ptr<DenseRax> dense_rax_;
+    using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
+    std::unique_ptr<DenseMemo> dense_memo_;
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
     std::string dense_profile_="stock";
@@ -547,7 +555,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();dense_rax_.reset();
+        context_.reset();dense_memo_.reset();dense_rax_.reset();
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -561,6 +569,60 @@ private:
         const auto cap=std::min(limits.cap,requested_);
         return roots::rax2::dense_placement::worker_pool_budget(free,resident,dense_worker_core_charge_,
             cap,limits.floor,dense_workspace_);
+    }
+    void recreate_dense_context(){
+        if(context_)llama_synchronize(context_.get());
+        context_.reset();
+        if(dense_rax_)dense_rax_->reset_backend_stream();
+    }
+    void qualify_dense_memo(const char* path){
+        if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
+            roots::rax2::cognition::bridges::capture_enabled())return;
+        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
+        if(!budget)return;
+        const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
+        if(sample.size()+4>capacity_)return;
+        std::vector<Token> positions;std::vector<std::vector<float>> logits;
+        const auto reference=generate(catalog_,nullptr,sample,4,[&](std::size_t,Token t,const float* l){
+            positions.push_back(t);logits.emplace_back(l,l+nv_);
+        });
+        try{
+            std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
+                gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+            need(meta&&gguf_get_n_tensors(meta.get())<0x7fffffffull,"dense memo tensor directory");
+            std::map<std::string,unsigned> ids;
+            for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i)
+                need(ids.emplace(gguf_get_tensor_name(meta.get(),i),0x80000000u+unsigned(i)).second,"dense memo tensor identity");
+            // RAM-only by default; no accidental sharing across model owners.
+            // Persistence requires a separately versioned full model identity.
+            recreate_dense_context();
+            dense_memo_=std::make_unique<DenseMemo>(dense_owner_,dense_rax_.get(),ids,
+                std::filesystem::path{},std::string{},catalog_.file_bytes,budget,0,capacity_,nv_);
+            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            bool exact=true;std::uint64_t replay_hits=0;
+            for(unsigned pass=0;pass<2;++pass){
+                std::size_t count=0;const auto before=dense_memo_->hits();
+                const auto trial=generate(catalog_,nullptr,sample,4,[&](std::size_t pos,Token t,const float* l){
+                    if(pos>=positions.size()||positions[pos]!=t||std::memcmp(l,logits[pos].data(),nv_*sizeof(float)))exact=false;
+                    ++count;
+                });
+                exact=exact&&count==positions.size()&&trial.tokens==reference.tokens&&trial.stopped==reference.stopped;
+                if(pass)replay_hits=dense_memo_->hits()-before;
+            }
+            if(!exact||!replay_hits){
+                recreate_dense_context();dense_memo_.reset();
+                context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+                std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":"no_replay_hits")<<std::endl;
+                return;
+            }
+            dense_memo_->admit();
+            std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"<<std::endl;
+        }catch(const std::exception& e){
+            recreate_dense_context();dense_memo_.reset();
+            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            std::cerr<<"rax_dense_memo_qualification=disabled reason="<<e.what()<<std::endl;
+        }
     }
     void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
         // Dense weights are used every token: fit a fixed CUDA suffix
@@ -744,7 +806,10 @@ private:
                             <<" forced="<<(worker_setting=="force"?"yes":"no")<<std::endl;
                         if(accepted){
                             const auto* mapped=std::getenv("ROOTS_RAX_DENSE_MAPPED_DIRECT");
-                            dense_worker_mapped_=mapped&&std::string_view(mapped)=="1";
+                            // Keep stock auditing staged. During native qualification,
+                            // test both staged and mapped-direct paths (unless explicitly overridden).
+                            dense_worker_mapped_=false;
+                            (void)mapped;
                             std::cout<<"rax_dense_worker_candidate=yes catalog_bytes="<<dense_pager_->catalog_bytes()
                                 <<" pool_bytes="<<dense_pager_->budget()<<" resident_bytes="<<dense_pager_->backing()
                                 <<" mapped_alias_bytes="<<dense_pager_->rct_mapped_alias_bytes()
@@ -852,6 +917,11 @@ private:
                 need(parity,"GLU shadow changed stock generation");
                 if(!dense_rax_->backend_glu_qualified())dense_rax_->disable_backend_glu();
             }
+            // The stock paging control may be much slower than the CPU/GPU
+            // split. Test direct packed aliases before repeating a long trial.
+            bool tested_worker_routes=false;
+            bool preferred_mapped=false;
+            unsigned preferred_hybrid=0;
             for(std::size_t trial=0;trial<admission::profiles.size();){
                 const auto profile=admission::profiles[trial++];
                 fresh_context(); // retire graphs and stream bindings before changing eligibility
@@ -869,6 +939,62 @@ private:
                 const auto eligible=dense_rax_->admission_count();
                 if(!eligible)continue;
                 if(!activated){dense_rax_->activate_backend(true);activated=true;}
+                if(dense_pager_&&dense_worker_reference&&!tested_worker_routes){
+                    tested_worker_routes=true;
+                    const auto* setting=std::getenv("ROOTS_RAX_DENSE_MAPPED_DIRECT");
+                    const auto* split_setting=std::getenv("ROOTS_RAX_DENSE_HYBRID_PERCENT");
+                    const unsigned requested_split=split_setting?arg_uint(split_setting,0,75):0;
+                    const bool try_staged=!setting||std::string_view(setting)!="1";
+                    const bool try_mapped=!setting||std::string_view(setting)!="0";
+                    double best=std::numeric_limits<double>::infinity();
+                    // Qualify every alternative against the same stock-paged logits.
+                    // A CPU split is experimental and must match ALL output bits.
+                    auto evaluate=[&](bool mapped,unsigned split){
+                        fresh_context();dense_worker_mapped_=mapped;dense_rax_->set_hybrid_percent(split);
+                        dense_pager_->reset_counts();
+                        const auto calls=dense_rax_->hybrid_calls();
+                        const auto trial=generate(catalog_,nullptr,dense_worker_sample,16);
+                        const auto& baseline=*dense_worker_reference;
+                        const bool parity=trial.tokens==baseline.tokens&&trial.stopped==baseline.stopped&&trial.decoded_tokens==baseline.decoded_tokens;
+                        const auto hybrid=dense_rax_->hybrid_calls()-calls;
+                        bool exact=true;std::size_t compared=0;
+                        if(split&&hybrid&&parity){
+                            // Compare the small full-logit stock qualification
+                            // sequence as an independent arithmetic check.
+                            const auto check=generate(catalog_,nullptr,input,predictions,[&](std::size_t i,Token token,const float* l){
+                                if(i>=ref.inputs.size()||token!=ref.inputs[i]||std::memcmp(l,ref.logits[i].data(),nv_*sizeof(float)))exact=false;
+                                ++compared;
+                            });
+                            exact=exact&&compared==ref.inputs.size()&&check.tokens==stock.tokens&&check.stopped==stock.stopped;
+                        }
+                        std::cout<<"rax_dense_route_trial=yes source="<<(mapped?"mapped_direct":"staged_dma")
+                            <<" hybrid_percent="<<split<<" decode_ms="<<trial.decode_ms<<" fixed_decode_ms="<<baseline.decode_ms
+                            <<" token_parity="<<(parity?"yes":"no")<<" full_logit_check="<<(split?(exact&&compared?"exact":"failed"):"not_requested")
+                            <<" hybrid_calls="<<hybrid<<" dma_bytes="<<dense_pager_->rct_dma_bytes()
+                            <<" dma_wait_ms="<<dense_pager_->rct_dma_wait_ms()
+                            <<" direct_gpu_sources="<<dense_pager_->rct_direct_gpu_nodes()
+                            <<" direct_mapped_sources="<<dense_pager_->rct_direct_host_nodes()<<std::endl;
+                        if(parity&&(!split||(hybrid&&exact&&compared))&&trial.decode_ms>0&&trial.decode_ms<best){
+                            best=trial.decode_ms;preferred_mapped=mapped;preferred_hybrid=split;
+                        }
+                    };
+                    if(try_staged)evaluate(false,0);
+                    if(try_mapped){
+                        evaluate(true,0);
+                        // Opt-in row split until CPU/GPU arithmetic is qualified
+                        // across the model; do not slow the ordinary route.
+                        if(requested_split)evaluate(true,requested_split);
+                    }
+                    fresh_context();dense_worker_mapped_=preferred_mapped;dense_rax_->set_hybrid_percent(preferred_hybrid);
+                    std::cout<<"rax_dense_route_selected="<<(std::isfinite(best)?"yes":"no")
+                        <<" source="<<(preferred_mapped?"mapped_direct":"staged_dma")
+                        <<" hybrid_percent="<<preferred_hybrid<<" decode_ms="<<(std::isfinite(best)?best:0)<<std::endl;
+                    // A clearly losing elastic candidate cannot justify a series
+                    // of expensive 64-token profile probes. Restore fixed placement.
+                    if(worker_setting!="force"&&(!std::isfinite(best)||best>dense_worker_reference->decode_ms*1.25)){
+                        saw_slow_profile=true;break;
+                    }
+                }
                 const auto before=dense_rax_->launches();
                 const auto native=generate(catalog_,nullptr,input,predictions);
                 const auto submissions=dense_rax_->launches()-before;
@@ -945,6 +1071,8 @@ private:
                 initialize_dense(path,mp,capacity,ceiling,false);return;
             }
         }
+        // Memo hits must never replace hybrid arithmetic with a different route.
+        if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -991,7 +1119,18 @@ private:
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
+        if(dense_memo_&&dense_memo_->growth_due()){
+            recreate_dense_context();dense_memo_->grow();
+            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+        }
+        const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;
+        const auto hybrid_before=dense_rax_?dense_rax_->hybrid_calls():0,rows_before=dense_rax_?dense_rax_->hybrid_cpu_rows():0;
+        roots::rax2::projection_delta::Tracker delta;
+        const auto* delta_setting=std::getenv("ROOTS_RAX_ACTIVATION_DELTA");
+        const bool measure_delta=dense_rax_&&delta_setting&&std::string_view(delta_setting)=="1"&&!roots::rax2::cognition::Trace::path();
+        struct ClearDelta{DenseRax* r;~ClearDelta(){if(r)r->set_delta_tracker(nullptr);}} clear{measure_delta?dense_rax_.get():nullptr};
+        if(measure_delta){recreate_dense_context();dense_rax_->set_delta_tracker(&delta);context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);}
         if(dense_pager_)dense_pager_->reset_counts();
         auto result=[&]{
             if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},false,sink);
@@ -1011,6 +1150,18 @@ public:
             result.dense_worker_telemetry=true;result.worker_dma_bytes=dense_pager_->rct_dma_bytes();
             result.worker_prefetch_bytes=dense_pager_->rct_prefetch_bytes();result.worker_evictions=dense_pager_->rct_evictions();
             result.worker_resident_bytes=dense_pager_->backing();result.worker_budget_bytes=dense_pager_->budget();
+            result.worker_dma_wait_ms=dense_pager_->rct_dma_wait_ms();
+            result.worker_direct_gpu_sources=dense_pager_->rct_direct_gpu_nodes();result.worker_direct_mapped_sources=dense_pager_->rct_direct_host_nodes();
+        }
+        if(dense_rax_){result.hybrid_calls=dense_rax_->hybrid_calls()-hybrid_before;result.hybrid_cpu_rows=dense_rax_->hybrid_cpu_rows()-rows_before;}
+        if(measure_delta){const auto& d=delta.stats();result.delta_pairs=d.pairs;result.delta_coordinates=d.coordinates;result.delta_changed=d.changed;
+            result.delta_blocks=d.blocks;result.delta_changed_blocks=d.changed_blocks;result.delta_exact_pairs=d.exact_pairs;result.delta_sparse_pairs=d.sparse_pairs;
+            result.delta_relative_l2=std::sqrt(d.difference_sq/std::max(d.reference_sq,1e-30));}
+        if(dense_memo_){
+            dense_memo_->note_request();
+            result.dense_memo_telemetry=true;
+            result.dense_memo_lookups=dense_memo_->lookups()-memo_lookups;result.dense_memo_hits=dense_memo_->hits()-memo_hits;
+            result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
         }
         ++completed_;return result;
     }
@@ -1072,6 +1223,11 @@ public:
             <<" ram_commit_available_bytes="<<mem.commit_available
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
+            <<" dense_hybrid_percent="<<(dense_rax_?dense_rax_->hybrid_percent():0)
+            <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
+            <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
+            <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)
+            <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
             <<" dense_pair_claims="<<(dense_rax_?dense_rax_->backend_pair_claims():0)
             <<" dense_glu_groups="<<(dense_rax_?dense_rax_->backend_glu_groups():0)

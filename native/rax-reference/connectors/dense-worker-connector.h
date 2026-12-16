@@ -73,7 +73,7 @@ template<class Owner,class Rax> struct WorkerHooks {
         auto& s=*static_cast<WorkerHooks*>(u);
         try{
             if(s.rax&&c==1)if(const auto* weights=s.pager.rct_direct_weights(n[0]))
-                return s.rax->mapped_dispatch(b,n[0],weights);
+                return s.rax->mapped_dispatch(b,n[0],weights,s.pager.rct_direct_host_weights(n[0]));
             // Excluded weights must never reach an unguarded stock kernel.
             if(s.rax)for(int i=0;i<c;++i)if(s.pager.rct_direct_candidate(n[i]))return -1;
             return s.native.dispatch(s.native.user,b,n,c);

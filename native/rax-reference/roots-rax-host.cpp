@@ -58,6 +58,15 @@ void reply(const Completion& c){
     if(c.dense_worker_telemetry)std::cout<<" worker_dma_bytes="<<c.worker_dma_bytes
         <<" worker_prefetch_bytes="<<c.worker_prefetch_bytes<<" worker_evictions="<<c.worker_evictions
         <<" worker_resident_bytes="<<c.worker_resident_bytes<<" worker_budget_bytes="<<c.worker_budget_bytes;
+    if(c.dense_worker_telemetry)std::cout<<" worker_dma_wait_ms="<<c.worker_dma_wait_ms
+        <<" worker_direct_gpu_sources="<<c.worker_direct_gpu_sources<<" worker_direct_mapped_sources="<<c.worker_direct_mapped_sources;
+    if(c.dense_memo_telemetry)std::cout<<" dense_memo_lookups="<<c.dense_memo_lookups<<" dense_memo_hits="<<c.dense_memo_hits
+        <<" dense_memo_bytes="<<c.dense_memo_bytes<<" dense_memo_used_bytes="<<c.dense_memo_used_bytes;
+    if(c.hybrid_calls)std::cout<<" hybrid_calls="<<c.hybrid_calls<<" hybrid_cpu_rows="<<c.hybrid_cpu_rows;
+    if(c.delta_pairs)std::cout<<" delta_pairs="<<c.delta_pairs<<" delta_coordinates="<<c.delta_coordinates
+        <<" delta_changed="<<c.delta_changed<<" delta_blocks="<<c.delta_blocks<<" delta_changed_blocks="<<c.delta_changed_blocks
+        <<" delta_exact_pairs="<<c.delta_exact_pairs<<" delta_sparse_pairs="<<c.delta_sparse_pairs
+        <<" delta_relative_l2="<<c.delta_relative_l2;
     if(!c.execution_route.empty())std::cout<<" execution_route="<<c.execution_route<<" rax_profile="<<c.rax_profile
         <<" rax_host_submissions="<<c.rax_host_submissions;
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;

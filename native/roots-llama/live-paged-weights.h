@@ -911,6 +911,11 @@ public:
         require(rct_catalog_,"RCT direct predicate owner");rct_direct_=std::move(predicate);
     }
     bool rct_direct_candidate(const ggml_tensor* t)const{return rct_direct_piece(t)!=nullptr;}
+    const void* rct_direct_host_weights(const ggml_tensor* t)const{
+        size_t id=0;const auto* piece=rct_direct_piece(t,&id);
+        // Do not split fast VRAM-resident projections onto the CPU.
+        return piece&&(dma_pending_||!roots_cuda_weight_vmm_backed(entries_[id]->buffer))?piece->original_data:nullptr;
+    }
     const void* rct_direct_weights(const ggml_tensor* t){
         size_t id=0;const auto* m=rct_direct_piece(t,&id);
         if(!m)return nullptr;
@@ -931,6 +936,7 @@ public:
     uint64_t rct_mapped_alias_bytes()const noexcept{return rct_mapped_alias_bytes_;}
     uint64_t rct_direct_gpu_nodes()const noexcept{return rct_direct_gpu_nodes_;}
     uint64_t rct_direct_host_nodes()const noexcept{return rct_direct_host_nodes_;}
+    double rct_dma_wait_ms()const noexcept{return dma_wait_ms_;}
     uint64_t rct_dma_bytes()const noexcept{return dma_bytes_+dma_fallback_bytes_;}
     uint64_t rct_prefetch_bytes()const noexcept{return prefetch_bytes_;}
     uint64_t rct_evictions()const noexcept{return evictions_;}

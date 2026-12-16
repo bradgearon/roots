@@ -6,6 +6,8 @@
 #include "../rax-reference/cognition-trace.h"
 #include "../rax-reference/cognition-topology.h"
 #include "../rax-reference/fixed-admission.h"
+#include "../rax-reference/projection-delta.h"
+#include "../rax-reference/hybrid-projection.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
 #include <cstring>
 #include <cstdlib>
@@ -79,6 +81,19 @@ template<class Owner> class BasicRaxLive {
     bool backend_active_=false;
     roots::rax2::generic_memo::View memo_{};
     cudaStream_t* memo_stream_=nullptr;
+    roots::rax2::projection_delta::Tracker* delta_tracker_=nullptr;
+    unsigned hybrid_percent_=0;
+    std::uint64_t hybrid_calls_=0,hybrid_cpu_rows_=0;
+    void observe_delta(const Record& record,const float* input,cudaStream_t stream){
+        if(!delta_tracker_||!delta_tracker_->wants(record.name))return;
+        cudaStreamCaptureStatus capture{};
+        cuda_ok(cudaStreamIsCapturing(stream,&capture));
+        if(capture!=cudaStreamCaptureStatusNone)return;
+        std::vector<float> values(record.plan.cols);
+        cuda_ok(cudaMemcpyAsync(values.data(),input,values.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        cuda_ok(cudaStreamSynchronize(stream));
+        delta_tracker_->observe(record.name,std::move(values));
+    }
     std::string backend_filter_="all";
     roots::rax2::fixed_admission::Profile admission_profile_=roots::rax2::fixed_admission::Profile::all;
     enum class GeometryReason : unsigned { valid,stream,operation,omitted,weight_view,quant,shape,dtype,batch,stride,pointer,extra_source,name,ownership,plan,extent,alias,count };
@@ -204,7 +219,7 @@ template<class Owner> class BasicRaxLive {
         auto& s=*static_cast<BasicRaxLive*>(u);
         const auto revision=roots::rax2::runtime::native_cache_revision();
         const bool changed=revision!=s.jit_revision_;s.jit_revision_=revision;
-        return s.backend_active_&&(s.backend_shadow_||s.backend_glu_audit_||roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
+        return s.backend_active_&&(s.backend_shadow_||s.backend_glu_audit_||s.delta_tracker_||roots::rax2::cognition::active||changed||roots::rax2::runtime::native_cache_needs_direct());
     }
     static void backend_begin_node(void* u,ggml_tensor* t,bool ordered,bool adjacent)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -215,7 +230,7 @@ template<class Owner> class BasicRaxLive {
     }
     static int backend_claim_pair(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* a,ggml_tensor* b,ggml_tensor* glu,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
-        if(!s.backend_pairs_||!s.backend_active_||s.auditing_||s.backend_shadow_||
+        if(!s.backend_pairs_||!s.backend_active_||s.auditing_||s.backend_shadow_||s.delta_tracker_||
            roots::rax2::cognition::active||!stream||(s.backend_stream_&&s.backend_stream_!=stream))return false;
         try{
             if(!a||!b||!glu||a->src[1]!=b->src[1]||
@@ -396,6 +411,7 @@ template<class Owner> class BasicRaxLive {
                     projection_input=replacement.data;++trace->input_applied;
                 }
             }
+            if(!trace)s.observe_delta(record,projection_input,stream);
             const bool memo_enabled=!(trace&&trace->intervention.enabled())&&record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
                (!*s.memo_stream_||*s.memo_stream_==stream);
             if(memo_enabled){
@@ -709,7 +725,7 @@ public:
             owner_.match(t)==SIZE_MAX&&
             !overlaps(t->src[1]->data,ggml_nbytes(t->src[1]),t->data,ggml_nbytes(t));
     }
-    int mapped_dispatch(ggml_backend_t b,ggml_tensor* t,const void* weights)noexcept{
+    int mapped_dispatch(ggml_backend_t b,ggml_tensor* t,const void* weights,const void* host_weights=nullptr)noexcept{
         try{
             auto dev=ggml_backend_get_device(b);
             require(dev&&weights&&mapped_eligible(ggml_backend_dev_buffer_type(dev),t),"RCT direct projection contract changed");
@@ -717,7 +733,10 @@ public:
             auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
             require(stream,"RCT direct projection stream");
             auto* x=static_cast<const float*>(t->src[1]->data);auto* y=static_cast<float*>(t->data);
-            if(record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
+            observe_delta(record,x,stream);
+            if(hybrid_percent_&&roots::rax2::hybrid::project(p,weights,host_weights,x,y,work_,p.workspace_bytes,stream,hybrid_percent_)){
+                ++hybrid_calls_;hybrid_cpu_rows_+=roots::rax2::hybrid::cpu_rows(p.rows,hybrid_percent_);
+            }else if(record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
                 (!*memo_stream_||*memo_stream_==stream)){
                 *memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_memo(p,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
@@ -727,6 +746,11 @@ public:
             ++launched_;++record.backend_seen;++record.backend_submitted;return 1;
         }catch(...){owner_.failure=std::current_exception();return -1;}
     }
+    void set_delta_tracker(roots::rax2::projection_delta::Tracker* tracker){delta_tracker_=tracker;}
+    void set_hybrid_percent(unsigned percent){hybrid_percent_=percent;}
+    unsigned hybrid_percent()const{return hybrid_percent_;}
+    std::uint64_t hybrid_calls()const{return hybrid_calls_;}
+    std::uint64_t hybrid_cpu_rows()const{return hybrid_cpu_rows_;}
     std::size_t memo_stride()const{
         std::size_t stride=0;
         if(mode_==4&&!auditing_)for(const auto& kv:records_){

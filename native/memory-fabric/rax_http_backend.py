@@ -415,6 +415,25 @@ class RaxDecoder:
                             self.status_data.get("elastic_pool") != "yes"):
                         raise ValueError("invalid dense worker completion")
                     cache.update(worker)
+                    for k in ("worker_direct_gpu_sources", "worker_direct_mapped_sources"):
+                        if k in data:
+                            cache[k] = int(data[k])
+                    if "worker_dma_wait_ms" in data:
+                        metrics["worker_dma_wait_ms"] = float(data["worker_dma_wait_ms"])
+                for group in (("dense_memo_lookups", "dense_memo_hits", "dense_memo_bytes", "dense_memo_used_bytes"),
+                              ("hybrid_calls", "hybrid_cpu_rows"),
+                              ("delta_pairs", "delta_coordinates", "delta_changed", "delta_blocks", "delta_changed_blocks", "delta_exact_pairs", "delta_sparse_pairs")):
+                    if any(k in data for k in group):
+                        values = {k: int(data[k]) for k in group}
+                        if any(v < 0 for v in values.values()):
+                            raise ValueError("invalid dense projection counters")
+                        cache.update(values)
+                if cache.get("dense_memo_hits", 0) > cache.get("dense_memo_lookups", 0) or cache.get("dense_memo_used_bytes", 0) > cache.get("dense_memo_bytes", 0):
+                    raise ValueError("invalid dense memo accounting")
+                if cache.get("delta_changed", 0) > cache.get("delta_coordinates", 0) or cache.get("delta_changed_blocks", 0) > cache.get("delta_blocks", 0):
+                    raise ValueError("invalid activation delta accounting")
+                if "delta_relative_l2" in data:
+                    metrics["delta_relative_l2"] = float(data["delta_relative_l2"])
             budget = count or self.capacity-evaluated
             if (generated != len(tokens) or generated > budget or not 0 <= decoded <= generated or
                 not 0 < evaluated < self.capacity or evaluated + generated > self.capacity or
