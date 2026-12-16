@@ -911,6 +911,9 @@ public:
         require(rct_catalog_,"RCT direct predicate owner");rct_direct_=std::move(predicate);
     }
     bool rct_direct_candidate(const ggml_tensor* t)const{return rct_direct_piece(t)!=nullptr;}
+    const void* rct_direct_host_weights(const ggml_tensor* t)const{
+        const auto* piece=rct_direct_piece(t);return piece?piece->original_data:nullptr;
+    }
     const void* rct_direct_weights(const ggml_tensor* t){
         size_t id=0;const auto* m=rct_direct_piece(t,&id);
         if(!m)return nullptr;
