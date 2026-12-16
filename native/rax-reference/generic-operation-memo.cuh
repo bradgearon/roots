@@ -26,8 +26,9 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
         first=b.first;width=b.width;fp=h?h:1;mask=bad=0;empty=v.slots;
         for(unsigned w=0;w<width;++w){
             const auto* r=v.records+std::size_t(first+w)*v.stride;
-            if(!r[0]&&empty==v.slots)empty=first+w;
-            if(r[0]==fp&&r[1]==tensor&&r[2]==op&&r[3]==nx&&r[4]==ny)mask|=1u<<w;
+            const auto fingerprint=v.fingerprints?v.fingerprints[first+w]:r[0];
+            if(!fingerprint&&empty==v.slots)empty=first+w;
+            if(fingerprint==fp&&r[0]==fp&&r[1]==tensor&&r[2]==op&&r[3]==nx&&r[4]==ny)mask|=1u<<w;
         }
         hashes[0]=h;
     }
@@ -75,6 +76,7 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
         h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
         r[0]=h?h:1;__threadfence_system();v.dirty[k]=1;__threadfence_system();
+        if(v.fingerprints)v.fingerprints[k]=h?h:1;
     }
 }
 inline cudaError_t lookup(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
