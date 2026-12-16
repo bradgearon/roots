@@ -77,7 +77,7 @@ try
             Console.WriteLine("Roots translation uses one resident owner; requests are serialized.");
         var start=RootsServeProcess.StartInfo(executable,root,model,8081,context,"raw",PLaMoReadiness.ModelAlias);
         start.Environment[AiRuntimeRoot.EnvironmentVariable]=aiRoot;
-        astroProfile=new(enabledModels[0].Id,null,"roots-rax","unverified",null,null,false) with {ContextSize=context};
+        astroProfile=new AstroProfile(enabledModels[0].Id,null,"roots-rax","unverified",null,null,false) with {ContextSize=context};
         Console.WriteLine($"Starting Roots translation: {model}");
         engine=ManagedModelProcess.Start(start,line=>{
             Console.WriteLine("[Roots translation] "+line);
@@ -88,7 +88,8 @@ try
                 using var response=await readiness.GetAsync(PLaMoReadiness.BaseUrl+"/health",token);
                 if(!response.IsSuccessStatusCode)return false;
                 using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-                return doc.RootElement.TryGetProperty("backend",out var backend)&&backend.GetString()=="rax";
+                return doc.RootElement.TryGetProperty("backend",out var backend)&&backend.GetString()=="rax"&&
+                    doc.RootElement.TryGetProperty("status",out var status)&&status.GetString()=="ready";
             }catch(HttpRequestException){return false;}
             catch(TaskCanceledException) when(!token.IsCancellationRequested){return false;}
         },TimeSpan.FromMinutes(5),quit.Token);
