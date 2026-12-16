@@ -1,8 +1,4 @@
-#include <roots/plamo3.hpp>
-#include <roots/rax.hpp>
-#ifdef ROOTS_MOBILE_VULKAN
-#include <roots/plamo-device.hpp>
-#endif
+#include <roots/plamo-resident.hpp>
 #include <iostream>
 #include <iomanip>
 #include <cstdio>
@@ -126,7 +122,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [cpu|auto|vulkan]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N]");
     std::string mode=argv[1];
     if(mode=="fixture"&&(argc==3||argc==4)){
         auto path=std::filesystem::path(argv[2]);fixture(path);
@@ -139,31 +135,28 @@ int main(int argc,char** argv)try{
             return 77;
         }return 0;
     }
-    if(mode=="model"&&(argc==3||argc==4)){
-        std::string device=argc==4?argv[3]:"cpu";
-        check(device=="cpu"||device=="auto"||device=="vulkan","unknown model device");
-#ifdef ROOTS_MOBILE_VULKAN
-        std::unique_ptr<rt::dma::VulkanDevice> vk;
-#endif
-        mem::fabric f;std::unique_ptr<rt::mixed::TensorProvider> provider;std::string endpoint="ram";
-        constexpr uint64_t budget=1536ull*1024*1024;
-#ifdef ROOTS_MOBILE_VULKAN
-        if(device!="cpu"){
-            try{vk=std::make_unique<rt::dma::VulkanDevice>();}catch(...){if(device=="vulkan")throw;}
-            if(vk&&device=="auto"&&!rt::plamo::prefer_vulkan(argv[2],*vk,budget,4,std::cout))vk.reset();
-            if(vk){vk->map(f,"vk",std::min(budget,vk->heap_bytes()));provider=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*vk,"vk",device=="vulkan");endpoint="vk";}
+    if(mode=="model"&&argc>=3){
+        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0;uint64_t budget=0;
+        int index=3;
+        if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
+        for(;index<argc;index+=2){
+            check(index+1<argc,"missing RAX option value");
+            std::string option=argv[index];size_t end=0;
+            auto n=std::stoull(argv[index+1],&end);
+            check(end==std::string_view(argv[index+1]).size(),"invalid RAX option");
+            if(option=="--ctx"){check(n>=8&&n<=8192,"context bound");context=unsigned(n);}
+            else if(option=="--threads"){check(n<=16,"worker bound");threads=unsigned(n);}
+            else if(option=="--budget-mib"){check(n<=65536,"memory bound");budget=n*1024*1024;}
+            else throw std::invalid_argument("unknown RAX option");
         }
-#else
-        check(device!="vulkan","Vulkan not built");
-#endif
-        if(!provider){rt::dma::map_ram(f,endpoint,budget);provider=std::make_unique<rt::MixedRaxCpuProvider>(4);}
-        rt::plamo::Session s(argv[2],f,endpoint,*provider,256);
-        std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
+        rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout);
+        auto& s=resident.session();auto& execution=resident.execution();
+        std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\\n"<<std::flush;
         auto p=rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
         using clock=std::chrono::steady_clock;
         const auto started=clock::now();auto last=started;
         std::string previous;size_t previous_count=0;
-        std::cout<<"roots_plamo_test_started=yes device="<<device<<" endpoint="<<endpoint
+        std::cout<<"roots_plamo_test_started=yes selection="<<selection<<" route="<<resident.route()
                  <<" batch_capacity="<<s.model().batch_capacity()<<" max_output_tokens=48"<<std::endl;
         auto r=s.complete(p,48,[&](const rt::plamo::CompletionProgress& e){
             const auto now=clock::now();
@@ -176,16 +169,14 @@ int main(int argc,char** argv)try{
             if(e.total)std::cout<<" tokens="<<e.completed<<"/"<<e.total;
             if(e.layers_total)std::cout<<" layer="<<e.layers_completed<<"/"<<e.layers_total;
             std::cout<<" elapsed_ms="<<std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
-#ifdef ROOTS_MOBILE_VULKAN
-            if(auto* v=dynamic_cast<rt::dma::MixedRaxVulkanProvider*>(provider.get()))
-                std::cout<<" gpu_dispatches="<<v->gpu_calls()<<" qualified_shapes="<<v->qualified_shapes();
-#endif
+            std::cout<<" gpu_dispatches="<<execution.gpu_calls()<<" cpu_rows="<<execution.cpu_rows()
+                     <<" gpu_rows="<<execution.gpu_rows()<<" overlap_calls="<<execution.overlap_calls();
             std::cout<<std::endl;
         });
         std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" prefill_tps="<<(r.prefill_ms>0?1000*r.prompt_tokens.size()/r.prefill_ms:0)<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<"\n";
-#ifdef ROOTS_MOBILE_VULKAN
-        if(auto* v=dynamic_cast<rt::dma::MixedRaxVulkanProvider*>(provider.get()))std::cout<<"gpu_dispatches="<<v->gpu_calls()<<" qualified_shapes="<<v->qualified_shapes()<<"\n";
-#endif
+        std::cout<<"gpu_dispatches="<<execution.gpu_calls()<<" cpu_rows="<<execution.cpu_rows()
+                 <<" gpu_rows="<<execution.gpu_rows()<<" overlap_calls="<<execution.overlap_calls()
+                 <<" cpu_ms="<<execution.cpu_ms()<<" gpu_ms="<<execution.gpu_ms()<<std::endl;
         check(!r.text.empty(),"empty real-model translation");
         return 0;
     }
