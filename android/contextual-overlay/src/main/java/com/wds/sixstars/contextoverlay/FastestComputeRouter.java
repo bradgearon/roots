@@ -33,7 +33,7 @@ final class FastestComputeRouter implements TranslationProvider {
     private java.util.concurrent.ScheduledFuture<?> maintenance;
     private final AtomicBoolean discovering=new AtomicBoolean();
     private volatile long lanUnavailableUntil;
-    private final ThreadPoolExecutor routes=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(3));
+    private final ThreadPoolExecutor routes=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(8));
     private final Map<String,Estimate> timings=new HashMap<>();
     private final OnDeviceLanguageDetector localDetector=new OnDeviceLanguageDetector();
     private long detectorRetryAfter;
