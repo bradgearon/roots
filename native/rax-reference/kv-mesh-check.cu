@@ -65,8 +65,10 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     p.dk=dk;p.dv=dv;p.tokens=n;p.heads=heads;p.key_heads=kv_heads;p.value_heads=kv_heads;p.mask_heads=1;
     p.segments=segments;p.scale=1.0f/std::sqrt(float(dk));p.softcap=softcap;
     Device<float> scratch(mesh::scratch_floats(p));
-    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
     std::vector<float> result(heads*dv);
+    for(bool parallel:{false,true}){
+    check(parallel?mesh::launch_parallel(p,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
+    check(cudaDeviceSynchronize());
     check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
     double worst=0;
     for(int h=0;h<heads;++h){
@@ -96,8 +98,9 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
             worst=std::max(worst,diff);
         }
     }
-    std::printf("kv_mesh_check dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
-        dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+    std::printf("kv_mesh_check evaluator=%s dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
+        parallel?"parallel":"pipeline",dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+    }
 }
 int main(){
     int devices=0;auto status=cudaGetDeviceCount(&devices);
@@ -111,6 +114,9 @@ int main(){
         run(512,512,259,4,true,false,true,8);
         run(128,64,257,5,false,true,false,0);
         run(128,64,257,5,false,true,true,0);
+        run(128,128,129,1,false,false,false,0);
+        run(256,512,1025,1,false,false,true,8);
+        run(128,128,8192,32,true,false,true,0);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

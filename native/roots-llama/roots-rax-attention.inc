@@ -43,7 +43,7 @@ static bool roots_mesh_view(const ggml_tensor* t,roots::rax2::kv_mesh::View& out
     out={static_cast<const char*>(t->data),t->nb[1],t->nb[2],f};
     return true;
 }
-static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst) {
+static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst,bool parallel=false) {
     namespace mesh=roots::rax2::kv_mesh;
     auto* q=dst->src[0];auto* k=dst->src[1];auto* v=dst->src[2];auto* mask=dst->src[3];auto* sinks=dst->src[4];
     if(!q||!k||!v||!mask||q->type!=GGML_TYPE_F32||
@@ -87,7 +87,8 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
-    CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
+    CUDA_CHECK(parallel?mesh::launch_parallel(p,count?scratch.get():nullptr,ctx.stream()):
+        mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
     ++roots_attention_stats.submitted_nodes;
     roots_attention_stats.submitted_pages+=std::uint64_t(1+(p.tokens-1)/int(roots::rax2::attention::page_tokens))*p.heads;
     ++roots_attention_stats.mesh_nodes;
@@ -97,10 +98,11 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
 
 // 0 means not admitted, 1 means submitted. CUDA launch errors are fatal,
 // never a reason to execute the same node twice.
-static int roots_rax_attention_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst) {
+static int roots_rax_attention_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst,
+        bool mesh=roots_rax_attention_mesh_enabled()) {
     namespace attention=roots::rax2::attention;
     const auto fallback=[](){++roots_attention_stats.fallback_nodes;return 0;};
-    if(roots_rax_attention_mesh_enabled())return roots_rax_mesh_submit(ctx,dst)?1:fallback();
+    if(mesh)return roots_rax_mesh_submit(ctx,dst)?1:fallback();
     auto* q=dst->src[0];auto* k=dst->src[1];auto* v=dst->src[2];auto* mask=dst->src[3];
     if(!q||!k||!v||!mask||dst->src[4]||q->type!=GGML_TYPE_F32||
        k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||mask->type!=GGML_TYPE_F16||

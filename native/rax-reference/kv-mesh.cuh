@@ -206,6 +206,179 @@ static __global__ void merge(Params p,const float* partial) {
         out[j*32+lane]=l==0.0f?CUDART_NAN_F:numerator[j]/l;
 }
 
+// Block-parallel alternative to the two-token pipeline. The three
+// services remain logically separate (payload -> scores -> integration),
+// but all warps participate rather than reserving a warp for each role.
+// A tile of 128 rows shares one max and mass reduction; no shared copy
+// of the complete K/V payload, no per-two-token barrier.
+constexpr int parallel_tile=128;
+template<bool Max> static __device__ __forceinline__ float parallel_reduce(float x,float* scratch) {
+    const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
+    for(int d=16;d;d>>=1){
+        const float y=__shfl_down_sync(0xffffffffu,x,d);
+        x=Max?fmaxf(x,y):x+y;
+    }
+    if(lane==0)scratch[warp]=x;
+    __syncthreads();
+    if(warp==0){
+        x=lane<block_threads/32?scratch[lane]:(Max?-CUDART_INF_F:0.f);
+        for(int d=16;d;d>>=1){
+            const float y=__shfl_down_sync(0xffffffffu,x,d);
+            x=Max?fmaxf(x,y):x+y;
+        }
+        if(lane==0)scratch[0]=x;
+    }
+    __syncthreads();
+    const float result=scratch[0];
+    __syncthreads();
+    return result;
+}
+
+template<int MaxD>
+static __global__ void parallel_pipeline(Params p,float* partial) {
+    const int h=int(blockIdx.x),segment=int(blockIdx.y),tid=int(threadIdx.x);
+    const int lane=tid&31,warp=tid>>5;
+    const int kh=h/(p.heads/p.key_heads),vh=h/(p.heads/p.value_heads);
+    const int begin=int(std::int64_t(p.tokens)*segment/p.segments);
+    const int end=int(std::int64_t(p.tokens)*(segment+1)/p.segments);
+    const auto* q=reinterpret_cast<const float*>(p.query+std::size_t(h)*p.query_head_stride);
+    const auto* mask=p.mask?reinterpret_cast<const __half*>(p.mask+std::size_t(h%p.mask_heads)*p.mask_head_stride):nullptr;
+    __shared__ float scores[parallel_tile],scratch[block_threads/32];
+    float query[MaxD/32],num[MaxD/block_threads];
+    #pragma unroll
+    for(int j=0;j<MaxD/32;++j){
+        const int d=j*32+lane;query[j]=d<p.dk?q[d]:0.f;
+    }
+    #pragma unroll
+    for(int j=0;j<MaxD/block_threads;++j)num[j]=0.f;
+    float m=-CUDART_INF_F,mass=0.f;
+    bool invalid=false;
+    for(int first=begin;first<end;){
+        const int count=min(parallel_tile,end-first);
+        for(int i=warp;i<count;i+=block_threads/32){
+            const float bias=mask?__half2float(mask[first+i]):0.f;
+            float score=-CUDART_INF_F;
+            // Masked padding must never dereference uncommitted VMM.
+            if(bias!=-CUDART_INF_F){
+                float dot=0.f;
+                #pragma unroll
+                for(int j=0;j<MaxD/32;++j){
+                    const int d=j*32+lane;
+                    if(d<p.dk)dot=fmaf(query[j],read_component(p.k,kh,first+i,d),dot);
+                }
+                for(int d=16;d;d>>=1)dot+=__shfl_down_sync(0xffffffffu,dot,d);
+                if(lane==0)score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
+            }
+            if(lane==0)scores[i]=score;
+        }
+        __syncthreads();
+        const float s=tid<count?scores[tid]:-CUDART_INF_F;
+        invalid=invalid||(__syncthreads_or(isnan(s)||s==CUDART_INF_F)!=0);
+        const float tile_m=parallel_reduce<true>(isnan(s)?-CUDART_INF_F:s,scratch);
+        const float w=!invalid&&tile_m!=-CUDART_INF_F&&s!=-CUDART_INF_F?expf(s-tile_m):0.f;
+        if(tid<count)scores[tid]=w;
+        const float tile_mass=parallel_reduce<false>(w,scratch);
+        if(tile_mass>0){
+            float next,a,b;coefficients(m,mass,tile_m,tile_mass,next,a,b);
+            #pragma unroll
+            for(int j=0;j<MaxD/block_threads;++j){
+                const int d=j*block_threads+tid;
+                if(d>=p.dv)continue;
+                float n=0.f;
+                for(int i=0;i<count;++i)if(scores[i]!=0)
+                    n=fmaf(scores[i],read_component(p.v,vh,first+i,d),n);
+                num[j]=fmaf(b,n,a*num[j]);
+            }
+            mass=fmaf(b,tile_mass,a*mass);m=next;
+        }
+        __syncthreads(); // retire scores before the next tile writes them
+        first+=count;
+    }
+    if(p.segments==1){
+        if(p.sinks){
+            const float sink=p.sinks[h];
+            if(isnan(sink)||sink==CUDART_INF_F)invalid=true;
+            else if(sink!=-CUDART_INF_F){
+                float next,a,b;coefficients(m,mass,sink,1.f,next,a,b);
+                #pragma unroll
+                for(int j=0;j<MaxD/block_threads;++j)num[j]*=a;
+                mass=fmaf(a,mass,b);m=next;
+            }
+        }
+        auto* out=reinterpret_cast<float*>(reinterpret_cast<char*>(p.output)+std::size_t(h)*p.output_head_stride);
+        #pragma unroll
+        for(int j=0;j<MaxD/block_threads;++j)if(j*block_threads+tid<p.dv)
+            out[j*block_threads+tid]=!invalid&&mass>0?num[j]/mass:CUDART_NAN_F;
+    }else{
+        float* state=partial+(std::size_t(h)*p.segments+segment)*(p.dv+2);
+        if(tid==0){state[0]=m;state[1]=invalid?CUDART_NAN_F:mass;}
+        #pragma unroll
+        for(int j=0;j<MaxD/block_threads;++j)if(j*block_threads+tid<p.dv)
+            state[2+j*block_threads+tid]=num[j];
+    }
+}
+
+// One block per head. Compute each segment's exponential factor once,
+// broadcast it to the lanes integrating the vector numerator. Sinks
+// contribute mass exactly once, including when every KV row is masked.
+template<int MaxD>
+static __global__ void parallel_merge(Params p,const float* partial) {
+    const int h=int(blockIdx.x),tid=int(threadIdx.x);
+    const auto* states=partial+std::size_t(h)*p.segments*(p.dv+2);
+    __shared__ float factors[parallel_tile],scratch[block_threads/32];
+    float local_m=-CUDART_INF_F,local_mass=0.f;
+    bool bad=false;
+    if(tid<p.segments){
+        const auto* s=states+std::size_t(tid)*(p.dv+2);
+        bad=!isfinite(s[1]);if(!bad&&s[1]>0)local_m=s[0];
+    }
+    const float sink=p.sinks?p.sinks[h]:-CUDART_INF_F;
+    bad=bad||isnan(sink)||sink==CUDART_INF_F;
+    if(tid==0)local_m=fmaxf(local_m,sink);
+    const bool invalid=__syncthreads_or(bad)!=0;
+    const float m=parallel_reduce<true>(local_m,scratch);
+    float factor=0.f;
+    if(tid<p.segments&&!invalid){
+        const auto* s=states+std::size_t(tid)*(p.dv+2);
+        if(s[1]>0){factor=expf(s[0]-m);local_mass=factor*s[1];}
+    }
+    factors[tid]=factor;
+    if(tid==0&&!invalid&&sink!=-CUDART_INF_F)local_mass+=expf(sink-m);
+    const float mass=parallel_reduce<false>(local_mass,scratch);
+    auto* out=reinterpret_cast<float*>(reinterpret_cast<char*>(p.output)+std::size_t(h)*p.output_head_stride);
+    #pragma unroll
+    for(int j=0;j<MaxD/block_threads;++j){
+        const int d=j*block_threads+tid;
+        if(d>=p.dv)continue;
+        float n=0.f;
+        if(!invalid&&mass>0){
+            for(int i=0;i<p.segments;++i)if(factors[i]!=0)
+                n=fmaf(factors[i],states[std::size_t(i)*(p.dv+2)+2+d],n);
+            out[d]=n/mass;
+        }else out[d]=CUDART_NAN_F;
+    }
+}
+template<int MaxD>
+inline cudaError_t launch_parallel_width(const Params& p,float* partial,cudaStream_t stream){
+    parallel_pipeline<MaxD><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial);
+    auto status=cudaGetLastError();
+    if(status!=cudaSuccess||p.segments==1)return status;
+    parallel_merge<MaxD><<<p.heads,block_threads,0,stream>>>(p,partial);
+    return cudaGetLastError();
+}
+inline cudaError_t launch_parallel(const Params& p,float* partial,cudaStream_t stream){
+    if(!p.query||!p.k.data||!p.v.data||!p.output||p.tokens<=0||
+        p.heads<=0||p.key_heads<=0||p.value_heads<=0||p.mask_heads<=0||
+        p.heads%p.key_heads||p.heads%p.value_heads||p.heads%p.mask_heads||
+        p.segments<=0||p.segments>parallel_tile||p.segments>p.tokens||
+        (p.segments>1&&!partial)||p.dk<=0||p.dv<=0||p.dk>512||p.dv>512)
+        return cudaErrorInvalidValue;
+    const int width=p.dk>p.dv?p.dk:p.dv;
+    if(width<=128)return launch_parallel_width<128>(p,partial,stream);
+    if(width<=256)return launch_parallel_width<256>(p,partial,stream);
+    return launch_parallel_width<512>(p,partial,stream);
+}
+
 template<int MaxD>
 inline cudaError_t launch_width(const Params& p,float* partial,cudaStream_t stream) {
     pipeline<MaxD><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial);
