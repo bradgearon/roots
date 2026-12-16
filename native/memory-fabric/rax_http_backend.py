@@ -230,10 +230,17 @@ class RaxDecoder:
             for k in ("gpu_free_before_bytes", "gpu_free_after_load_bytes", "estimated_kv_bytes", "loader_gpu_layers",
                       "dense_prepared_reuses", "dense_pair_claims", "dense_glu_groups", "dense_glu_stock_qualified", "dense_glu_stock_rejected", "dense_used_matrices", "routed_host_submissions",
                       "placement_epoch", "gpu_effective_free_bytes", "dense_runtime_reserve_bytes",
+                      "dense_decode_threads", "dense_requested_threads", "worker_catalog_bytes", "worker_budget_bytes", "worker_resident_bytes",
                       "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes"):
                 if k in record:
                     values[k] = int(record[k])
             gpu = values["gpu_layers"]
+            elastic = record.get("elastic_pool") == "yes"
+            if elastic and (record.get("model_route") != "dense" or record.get("elastic_workers") != "yes" or
+                    record.get("residency_mode") != "dense_dma_next_use" or values["cpu_layers"] != 0 or
+                    not 0 < values.get("worker_budget_bytes", 0) <= values.get("worker_catalog_bytes", 0) or
+                    not 0 <= values.get("worker_resident_bytes", -1) <= values["worker_budget_bytes"]):
+                raise ValueError("invalid dense worker pool status")
             epoch = values.get("placement_epoch", 1)
             effective_free = values.get("gpu_effective_free_bytes", values["gpu_free_bytes"])
             reserve = values.get("dense_runtime_reserve_bytes", 0)
@@ -249,7 +256,7 @@ class RaxDecoder:
                 (not gpu and (record.get("gpu_output") != "no" or record.get("rax_admitted") != "no")) or
                 not values["exact_startup_logits"] or
                 record.get("rax_admitted") not in ("yes", "no") or
-                record.get("elastic_pool") != "no" or
+                record.get("elastic_pool") not in ("yes", "no") or
                 (record["rax_admitted"] == "yes" and not values["dense_host_submissions"]) or
                 (record["status"] == "ready") != ready):
                 raise ValueError("invalid dense residency status")
@@ -389,6 +396,13 @@ class RaxDecoder:
                         raise ValueError("invalid fixed projection execution telemetry")
                     cache["rax_host_submissions"] = submissions
                 cache.update(execution_route=route, rax_profile=profile, rax_admitted=admitted)
+                worker_fields = ("worker_dma_bytes", "worker_prefetch_bytes", "worker_evictions", "worker_resident_bytes", "worker_budget_bytes")
+                if any(k in data for k in worker_fields):
+                    worker = {k: int(data[k]) for k in worker_fields}
+                    if (any(v < 0 for v in worker.values()) or worker["worker_resident_bytes"] > worker["worker_budget_bytes"] or
+                            self.status_data.get("elastic_pool") != "yes"):
+                        raise ValueError("invalid dense worker completion")
+                    cache.update(worker)
             budget = count or self.capacity-evaluated
             if (generated != len(tokens) or generated > budget or not 0 <= decoded <= generated or
                 not 0 < evaluated < self.capacity or evaluated + generated > self.capacity or
