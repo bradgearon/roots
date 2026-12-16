@@ -162,3 +162,13 @@ add_custom_target(rax-cache-fast
   COMMAND "${CMAKE_CTEST_COMMAND}" -C $<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Release> -L "^rax-cache-fast$" -V -j 4 -O "${CMAKE_CURRENT_BINARY_DIR}/rax-cache-report.log"
   DEPENDS ${rax_cache_cpu_targets}
   USES_TERMINAL VERBATIM)
+
+# SDK retired-boundary KV metadata archive contract.
+add_executable(rax-kv-metadata-check ../../sdk/tests/kv-metadata-check.cpp)
+target_compile_features(rax-kv-metadata-check PRIVATE cxx_std_20)
+target_link_libraries(rax-kv-metadata-check PRIVATE Threads::Threads)
+if(WIN32)
+  target_compile_definitions(rax-kv-metadata-check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(rax-kv-metadata-check PRIVATE bcrypt)
+endif()
+add_test(NAME rax-kv-metadata-persistence COMMAND rax-kv-metadata-check)

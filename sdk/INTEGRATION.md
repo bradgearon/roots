@@ -7,7 +7,10 @@
 - KV mesh consumes graph-published operands; ProjectedTail is an independently
   qualified Q8_0 tail-producer prototype, not a production Gemma rewrite.
 - Index Bounds, retrieval Candidate/Selection and Arc Sensitization are
-  portable services; live GPU metadata and durable activity are not wired.
+  portable services. The retired-boundary MetadataStore now persists index
+  summaries and Arc heat via the existing archive profile machinery, with a
+  separate model identity, bounded bytes and an archive restart contract.
+  It is not yet connected to the live GGML VMM page producer.
 - Physical cross-device DMA is not implemented inside the mesh.
 
 ## Required implementation order
