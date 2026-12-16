@@ -529,11 +529,11 @@ public:
         }
         s.run(runtime_,owner_,provider_);
         std::vector<float> result(rows);owner_.download(logits_.b.base,result.data(),result.size()*4);
-        for(auto x:result)need(std::isfinite(x),"PLaMo nonfinite logits");
+        need(std::all_of(result.begin(),result.end(),[](float x){return std::isfinite(x);}),"PLaMo nonfinite logits");
         return result;
     }
 };
-struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0,tokenize_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0;};
+struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0,tokenize_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0,persist_ms=0;};
 struct CompletionProgress {
     const char* phase;
     size_t completed,total;
