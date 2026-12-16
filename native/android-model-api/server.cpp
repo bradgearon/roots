@@ -32,7 +32,8 @@ public:
     uint64_t resident_bytes(){return resident_.session().model().resident_bytes();}
     uint64_t kv_bytes(){return resident_.session().model().kv_bytes();}
     uint64_t gpu_calls()const{return resident_.execution().gpu_calls();}
-    uint64_t qualified_shapes()const{return 0;} // resident route probe, not per-shape qualification
+    uint64_t qualified_shapes()const{return resident_.execution().qualified_cpu_shapes();}
+    uint64_t residual_calls()const{return resident_.execution().residual_calls();}
     uint64_t cpu_rows()const{return resident_.execution().cpu_rows();}
     uint64_t gpu_rows()const{return resident_.execution().gpu_rows();}
     uint64_t overlap_calls()const{return resident_.execution().overlap_calls();}
@@ -186,7 +187,7 @@ int main(int argc,char** argv)try{
                 auto before=plamo->gpu_calls(),cpu_before=plamo->cpu_rows(),gpu_before=plamo->gpu_rows(),overlap_before=plamo->overlap_calls();auto r=plamo->complete(prompt,n);
                 send(res,{{"content",r.text},{"tokens_predicted",r.tokens.size()},{"tokens_evaluated",r.prompt_tokens.size()},
                     {"tokens",r.tokens},{"prompt_tokens",r.prompt_tokens},{"stop",r.stopped},
-                    {"gpu_dispatches",plamo->gpu_calls()-before},{"cpu_rows",plamo->cpu_rows()-cpu_before},{"gpu_rows",plamo->gpu_rows()-gpu_before},{"overlap_calls",plamo->overlap_calls()-overlap_before},{"backend",route},
+                    {"gpu_dispatches",plamo->gpu_calls()-before},{"cpu_rows",plamo->cpu_rows()-cpu_before},{"gpu_rows",plamo->gpu_rows()-gpu_before},{"overlap_calls",plamo->overlap_calls()-overlap_before},{"qualified_cpu_shapes",plamo->qualified_shapes()},{"cpu_residual_calls",plamo->residual_calls()},{"backend",route},
                     {"timings",{{"prompt_n",r.prompt_tokens.size()},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},
                         {"predicted_ms",r.decode_ms},{"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
             }catch(const std::exception& e){std::cerr<<"roots_mobile_completion_failed="<<e.what()<<"\n";send(res,{{"error",e.what()}},400);}
