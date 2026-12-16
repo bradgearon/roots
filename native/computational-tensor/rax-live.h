@@ -83,6 +83,9 @@ template<class Owner> class BasicRaxLive {
     cudaStream_t* memo_stream_=nullptr;
     roots::rax2::projection_delta::Tracker* delta_tracker_=nullptr;
     unsigned hybrid_percent_=0;
+    struct SparseEntry {void* data=nullptr;std::size_t bytes=0;};
+    std::map<const void*,SparseEntry> sparse_;
+    std::size_t sparse_bytes_=0;
     std::uint64_t hybrid_calls_=0,hybrid_cpu_rows_=0;
     void observe_delta(const Record& record,const float* input,cudaStream_t stream){
         if(!delta_tracker_||!delta_tracker_->wants(record.name))return;
@@ -246,7 +249,7 @@ template<class Owner> class BasicRaxLive {
                     s.profile_accepts(it->second)&&filter_accepts(s.backend_filter_,it->second)&&
                     s.owner_.match(t)==SIZE_MAX;
             };
-            if(!eligible(a,p)||!eligible(b,q))return false;
+            if(!eligible(a,p)||!eligible(b,q)||s.sparse_.count(a->src[0]->data)||s.sparse_.count(b->src[0]->data))return false;
             const auto* x=a->src[1];
             for(auto* out:{a,b}){
                 if(overlaps(out->data,ggml_nbytes(out),x->data,ggml_nbytes(x))||
@@ -414,7 +417,15 @@ template<class Owner> class BasicRaxLive {
             if(!trace)s.observe_delta(record,projection_input,stream);
             const bool memo_enabled=!(trace&&trace->intervention.enabled())&&record.memo_id&&s.memo_stream_&&s.memo_.eligible(p.cols,p.rows)&&
                (!*s.memo_stream_||*s.memo_stream_==stream);
-            if(memo_enabled){
+            const auto sparse=s.sparse_.find(t->src[0]->data);
+            if(!trace&&sparse!=s.sparse_.end()){
+                if(memo_enabled)*s.memo_stream_=stream;
+                cuda_ok(roots::rax2::runtime::submit_sparse_q6(p,t->src[0]->data,p.weight_bytes,
+                    projection_input,ggml_nbytes(t->src[1]),static_cast<float*>(t->data),ggml_nbytes(t),
+                    s.work_,p.workspace_bytes,sparse->second.data,sparse->second.bytes,stream,
+                    memo_enabled?s.memo_:roots::rax2::generic_memo::View{},memo_enabled?record.memo_id:0));
+                s.current_prepared_={};
+            }else if(memo_enabled){
                 *s.memo_stream_=stream;
                 cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
                     projection_input,ggml_nbytes(t->src[1]),
@@ -655,6 +666,7 @@ public:
         if(backend_active_)roots_rax_backend_set(previous_backend_);
         owner_.hook=stock_;
         if(work_||shadow_){cudaSetDevice(0);cudaDeviceSynchronize();}
+        clear_sparse();
         if(work_)cudaFree(work_);if(shadow_)cudaFree(shadow_);
         if(routed_work_)cudaFree(routed_work_);if(routed_shadow_)cudaFree(routed_shadow_);if(routed_status_)cudaFree(routed_status_);
     }
@@ -734,7 +746,15 @@ public:
             require(stream,"RCT direct projection stream");
             auto* x=static_cast<const float*>(t->src[1]->data);auto* y=static_cast<float*>(t->data);
             observe_delta(record,x,stream);
-            if(hybrid_percent_&&roots::rax2::hybrid::project(p,weights,host_weights,x,y,work_,p.workspace_bytes,stream,hybrid_percent_)){
+            const auto sparse=sparse_.find(t->src[0]->data);
+            const bool memo_enabled=record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
+                (!*memo_stream_||*memo_stream_==stream);
+            if(!hybrid_percent_&&sparse!=sparse_.end()){
+                if(memo_enabled)*memo_stream_=stream;
+                cuda_ok(roots::rax2::runtime::submit_sparse_q6(p,weights,p.weight_bytes,x,ggml_nbytes(t->src[1]),
+                    y,ggml_nbytes(t),work_,p.workspace_bytes,sparse->second.data,sparse->second.bytes,stream,
+                    memo_enabled?memo_:roots::rax2::generic_memo::View{},memo_enabled?record.memo_id:0));
+            }else if(hybrid_percent_&&roots::rax2::hybrid::project(p,weights,host_weights,x,y,work_,p.workspace_bytes,stream,hybrid_percent_)){
                 ++hybrid_calls_;hybrid_cpu_rows_+=roots::rax2::hybrid::cpu_rows(p.rows,hybrid_percent_);
             }else if(record.memo_id&&memo_stream_&&memo_.eligible(p.cols,p.rows)&&
                 (!*memo_stream_||*memo_stream_==stream)){
@@ -747,6 +767,51 @@ public:
         }catch(...){owner_.failure=std::current_exception();return -1;}
     }
     void set_delta_tracker(roots::rax2::projection_delta::Tracker* tracker){delta_tracker_=tracker;}
+    // Called only after retiring graphs, and before creating the next context.
+    // Smaller matrices first, deterministic tensor-name tie breaker.
+    void clear_sparse()noexcept{
+        for(auto& item:sparse_)if(item.second.data)(void)cudaFree(item.second.data);
+        sparse_.clear();sparse_bytes_=0;
+    }
+    std::size_t prepare_sparse(std::size_t budget){
+        require(!backend_stream_&&!pending_&&!pending_glu_,"sparse cache needs retired context");
+        clear_sparse();
+        using Candidate=std::pair<const void*,const Record*>;
+        std::vector<Candidate> candidates;
+        for(const auto& item:records_){
+            const auto& r=item.second;
+            if(r.exact==3&&qualified(r)&&profile_accepts(r)&&filter_accepts(backend_filter_,r)&&
+                roots::rax2::runtime::sparse_q6_cache_bytes(r.plan))candidates.emplace_back(item.first,&r);
+        }
+        std::sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){
+            if(a.second->plan.weight_bytes!=b.second->plan.weight_bytes)return a.second->plan.weight_bytes<b.second->plan.weight_bytes;
+            return a.second->name<b.second->name;
+        });
+        for(const auto& item:candidates){
+            const auto n=roots::rax2::runtime::sparse_q6_cache_bytes(item.second->plan);
+            if(n>budget-sparse_bytes_)continue;
+            auto [where,inserted]=sparse_.emplace(item.first,SparseEntry{});
+            if(!inserted)continue;
+            auto& slot=where->second;
+            if(cudaMalloc(&slot.data,n)!=cudaSuccess){(void)cudaGetLastError();sparse_.erase(where);break;}
+            if(cudaMemset(slot.data,0,n)!=cudaSuccess){(void)cudaFree(slot.data);(void)cudaGetLastError();sparse_.erase(where);break;}
+            slot.bytes=n;sparse_bytes_+=n;
+        }
+        if(!sparse_.empty())cuda_ok(cudaDeviceSynchronize());
+        return sparse_.size();
+    }
+    std::size_t sparse_bytes()const noexcept{return sparse_bytes_;}
+    std::size_t sparse_matrices()const noexcept{return sparse_.size();}
+    roots::rax2::runtime::SparseQ6Stats sparse_stats()const{
+        roots::rax2::runtime::SparseQ6Stats out{};
+        for(const auto& item:sparse_){
+            roots::rax2::runtime::SparseQ6Stats sample{};
+            cuda_ok(cudaMemcpy(&sample,item.second.data,sizeof(sample),cudaMemcpyDeviceToHost));
+            out.changed+=sample.changed;out.reused+=sample.reused;out.exceptional+=sample.exceptional;
+            out.delta_words+=sample.delta_words;out.reused_words+=sample.reused_words;out.recomputed_words+=sample.recomputed_words;
+        }
+        return out;
+    }
     void set_hybrid_percent(unsigned percent){hybrid_percent_=percent;}
     unsigned hybrid_percent()const{return hybrid_percent_;}
     std::uint64_t hybrid_calls()const{return hybrid_calls_;}

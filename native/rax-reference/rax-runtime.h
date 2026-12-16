@@ -63,6 +63,18 @@ cudaError_t submit_materialized(const Plan& plan, unsigned expert,
                    float* output, std::size_t output_bytes,
                    void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream) noexcept;
+// Exact sparse temporal Q6_K projection. Cache the prepared activation
+// blocks and each row's ordered FMA operands, not a rounded output delta.
+// Cache is per immutable tensor and stream, zero-initialized by owner.
+struct SparseQ6Stats {
+    std::uint64_t changed=0,reused=0,exceptional=0;
+    std::uint64_t delta_words=0,reused_words=0,recomputed_words=0;
+};
+std::size_t sparse_q6_cache_bytes(const Plan& p) noexcept;
+cudaError_t submit_sparse_q6(const Plan& p,const void* weights,std::size_t weight_bytes,
+    const float* input,std::size_t input_bytes,float* output,std::size_t output_bytes,
+    void* workspace,std::size_t workspace_bytes,void* cache,std::size_t cache_bytes,
+    cudaStream_t stream,generic_memo::View memo={},unsigned tensor=0) noexcept;
 // Experimental persisted homogeneous two-projection GLU program.
 // Returns false when no exact qualified group image is available;
 // caller retains the ordinary projection/GLU route. All buffers borrowed.
