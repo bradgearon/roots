@@ -223,3 +223,101 @@ dependencies between MUL_MAT and FLASH_ATTN_EXT. The production hook
 must prove complete subgraph coverage and numerical parity before
 removing any of those nodes. Do not route a raw projection directly
 to attention.
+
+
+## GDS branch: native TMA, GQA, MMA and persistent sealed-page service
+
+Status: CUDA source implementation and qualification harness, **not a
+measured model speedup**. Stock attention remains the default; the new
+hardware path is an explicit subroute of mesh until tested on SM120.
+
+- `kv-mesh-tma.cuh`: precomputed rank-four byte tensor maps, cached by
+  device/address/geometry; by-value grid-constant descriptors survive
+  graph capture and host-cache eviction. Supports same-width F16
+  (64/128/256/512) and aligned Q8_0 (256/512), head-major and token-major
+  interleaved layouts, common masks and compatible K/V head maps. Uses
+  two native-format shared slots, one issuing lane, TMA bulk tensor
+  instructions and independent ready/score/retire mbarriers. One warp
+  per Q head shares each K/V tile. Exact live mask span is derived
+  on every replay; full visible tiles use TMA and guarded holes/tails
+  use direct native loads. No per-tile CTA barrier. No VMM padding
+  read, cross-CTA spin, CPU transfer, or archive I/O in the tile loop.
+- Optional F16 `mma.sync.m16n8k16` QK scoring uses K as rows and Q as
+  columns. Q is split into high/residual halves with separate FP32
+  accumulators. Guarded tiles use scalar scoring; Q8 remains scalar
+  on native Q8 bytes. This is a distinct numerical route, not a
+  promise of exact stock rounding. FP32 recursive softmax and
+  weighted value reduction remain.
+- `roots-rax-attention.inc` admits the hardware route before launch;
+  other geometry stays on qualified mesh/stock. The existing graph
+  publishes canonical post-normalization/post-RoPE operands. No new
+  KV allocator or weight cache. Existing RAX prefix/projection cache
+  restores remain independent; TMA and MMA get separate numerical
+  archive identities, and descriptor addresses are never persisted.
+- `kv-live-cache.h`: sealed-page owner service over the existing RAX
+  asynchronous Store and persistent index archive. Exact recursive
+  state records compare full Q/mask/scale/softcap/head bits and bind
+  canonical content digest; Arc observations persist separately.
+  The portable test verifies restore, generation/position/content
+  invalidation, query/mask/head misses and policy isolation.
+  **Not yet connected to live GPU query-dependent state lookups or
+  persistent Arc page observations.** VMM currently owns allocation
+  and commitment, but does not issue canonical per-page content
+  generations on every graph KV write/overwrite/shift/restore.
+  The next owner integration must publish those generations and
+  canonical identities once at seal/restore, attach GPU memo entries
+  to them, and retire activity asynchronously. Do not use addresses,
+  padded extents, or an allocation epoch as content identity.
+
+### Build qualification
+
+```powershell
+cmake --build build/rax-mesh-check --config Release --target rax-kv-streaming-mesh-cuda rax-kv-index-archive-check --parallel 8
+.\build\rax-mesh-check\Release\rax-kv-streaming-mesh-cuda.exe
+.\build\rax-mesh-check\Release\rax-kv-index-archive-check.exe
+```
+
+CUDA qualification prints actual bulk/guarded/masked-row/MMA counts;
+eligible contiguous masks must execute hardware instructions, not
+merely take a guarded fallback. Tests cover interleaved layout, dense
+and irregular masks, all-masked rows, graph replay, and legacy/tile/TMA/
+MMA CUDA-event comparisons (including repeated CUDA graph launches).
+The existing projected-tail oracle remains separate from production
+RAX projection fusion.
+
+### Live model qualification
+
+Build both executables in the existing CUDA live configuration:
+
+```powershell
+cmake --build build/rax-live --config Release --target roots roots-rax-host --parallel 8
+$env:ROOTS_RAX_MESH_TMA = "1"
+$env:ROOTS_RAX_MESH_TMA_MMA = "0"
+$env:ROOTS_RAX_MESH_TRACE = "1"
+.\build\rax-live\Release\roots.exe run --model <model.gguf> --interactive --attention mesh --elastic-kv --context 8192
+```
+
+Use `ROOTS_RAX_MESH_TMA_MMA=1` in a separate fresh process for tensor
+scoring. Set TMA=0 for the existing tile mesh. Use `--attention stock`
+for the production baseline. Set TRACE=0 for throughput measurements.
+Trace is allocated only on VMM-owned KV backing before graph capture;
+it returns cumulative actual device counts at request retirement.
+It is **not** a persistent Arc activity journal. Without VMM or trace,
+only host-submission and prepared-map counters are available.
+No claim of actual GPU execution from host counters alone.
+
+Look for:
+- `rax_kv_tma_host_submissions`, `rax_kv_tma_fallback_nodes`
+- `rax_kv_tma_map_hits`, `rax_kv_tma_map_encodes`
+- `rax_kv_tma_mma_host_submissions`
+- `rax_kv_tma_bulk_tiles_total`, `rax_kv_tma_guarded_tiles_total`,
+  `rax_kv_tma_mma_tiles_total`, `rax_kv_tma_masked_rows_total` (trace)
+
+Compare equal model, context, masks, token horizon, GPU placement and
+cache state. Do not enable unqualified routes by default. Numerical
+library rebuilds can invalidate old exact records under the existing
+build identity; leave old archives intact rather than import incompatible
+records. The portable sealed-page cache is a prerequisite for real
+persistent attention memo and Arc integration, not evidence of live
+memo hits.
+
