@@ -33,3 +33,32 @@ For a qualified feature map phi with exp(q dot k * scale) approximately phi(q)^T
 ## Persistence and admission
 
 Use the existing persistent operation and routing infrastructure. Attention state memo keys must include model/layer/head, complete query and mask identity, page content version, scale/position/bias/softcap and numerical policy; verify full keys rather than trusting fingerprints or addresses. Store immutable summaries separately from query-dependent states; append invalidates only changed pages/ancestors. Bound storage by bytes and measured benefit, asynchronously checkpoint, and never block the token hot path on disk. Keep routing heat compatible only where safe; numerical records remain scoped to compatible execution. Quantized pages, selection, integral summaries and cross-device execution are follow-on work, not phase-one claims.
+
+
+## Anaiero KV mesh: distinct authority, shared data plane
+
+The Anaiero distributed-address / rebuildable-engram design motivates a separation of registration, payload recruitment, and post-activity stabilization. These are software analogies; IGFBP2, IGF2BP2 and Arc are not established biological pointer/cache implementations. Preserve distinct authority as in Anaiero's Reader, Retrieval Spirit, and Evaluator roles.
+
+| Service | Reference implementation | Authority |
+| --- | --- | --- |
+| RAX KV Page / Residency | `kv-page.h` + existing KV VMM | Owner-scoped page generation and borrowed physical regions. Sealing, mapping, retirement and leases remain the owner's responsibility. |
+| RAX KV Index (IGFBP2-inspired) | `kv-attention-index.h` | Register bounds and value norms; never copy payloads or select based on learned heat alone. |
+| RAX KV Retrieval (IGF2BP2-inspired) | `kv-retrieval.h`, `kv-page.h` | Resolve exact page identities and recruit pages through the owner. |
+| RAX KV Activity (Arc-inspired) | `kv-activity.h` | Record measured attention mass, predecessor/activation and retrieval cost; derive decaying sensitization. No numerical decision authority. |
+| RAX Attention Evaluation | `attention-evaluation.h/.cuh`, `kv-quantized-page.h` | Evaluate borrowed operands, merge partial states, normalize once. |
+| RAX Projection | existing projection adapter/runtime | Preserve existing qualified weight execution and exact memo. |
+
+A page descriptor contains owner, layer, key/value head, logical page and generation, shape, encoding, sealing status and physical locator. Relocation preserves identity; a write, remask-sensitive change, position shift or restore requires identity/provenance validation. Owner-local generation IDs are not durable content keys across restarts. Persistent numeric identities additionally bind full model/content, numerical policy, mask and query. The resolver deliberately does not grant a lifetime lease; that must be supplied by the existing residency owner.
+
+The index bounds are per-dimension extrema of actual post-position keys. For signed coefficients c = scale*q, upper score is sum(max(c*low,c*high)), then monotonic softcap and the current query's additive-mask upper bound. Eligible token counts come from verified masking, not learned activity. Aggregate omitted mass in log space; an unknown or stale bound becomes +infinity. A zero tolerance evaluates all nonmasked pages. The reference selector orders by the bound, with activity as a tie-breaker, and stops only when the local error budget permits. Floating-point/device margins and quantization error must be qualified before enabling omission in production.
+
+The Q8 reference reuses one prepared 32-code query block per page, computes INT32 block dot products, rescales using FP64, and accumulates weighted packed value codes directly. Its FP32-scale 36-byte block is an arithmetic oracle, **not** the GGML Q8_0 wire format. It does not implement integer-only softmax, live KV quantization or GPU packing. The native path should borrow the existing GGML/RAx quantized operands and share their prepared-query scratch, not introduce a second page cache.
+
+Activity trace fields are scoped to a page generation and include operation, activation signature, predecessor, monotonic tick, measured attention mass and retrieval cost. Decaying activity can drive speculative prefetch or promotion; it never licenses omission. Persist qualified activity/relationship records through the existing asynchronous routing/persistence infrastructure after owner integration. Do not serialize raw pointers or blindly restore generation-local activity onto a different page. The reference service has no disk I/O; the persistent connection, GPU index update, packed GPU execution and page table wiring remain follow-up implementation.
+
+### Current qualification
+
+- Phase 1 CPU reference: 63 cases passed, using the committed source blobs. The CUDA evaluator and host API are present but not compiled/tested in this environment.
+- Phase 2 reference: 72 index cases and 72 Q8 arithmetic cases passed; also covers generation rejection, physical relocation, activity decay, exact-versus-bounded selection, and a cold relevant page against a hot irrelevant one.
+- Q8 checks compare to expanded *quantized* operands, not to original model logits. No production approximate admission or performance claim.
+- Default live attention route is still stock. `ROOTS_RAX_ATTENTION=recursive` is an experimental phase-one route; all new mesh components are portable reference services, not yet wired into the native decode hot path.
