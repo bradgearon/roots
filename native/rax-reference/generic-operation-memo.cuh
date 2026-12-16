@@ -83,8 +83,15 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
             const auto* r=v.records+std::size_t(k)*v.stride;
             if(r[0]==fp&&r[1]==tensor&&r[2]==op&&r[3]==nx&&r[4]==ny&&k<local)local=k;
         }
-        if(local<v.slots)atomicMin(&candidate,local);
-        if(free<v.slots)atomicMin(&empty,free);
+        // Reduce within each warp before touching shared directory minima.
+        for(unsigned delta=16;delta;delta>>=1){
+            local=min(local,__shfl_down_sync(0xffffffffu,local,delta));
+            free=min(free,__shfl_down_sync(0xffffffffu,free,delta));
+        }
+        if(!(tid&31)){
+            if(local<v.slots)atomicMin(&candidate,local);
+            if(free<v.slots)atomicMin(&empty,free);
+        }
         __syncthreads();
         if(candidate==v.slots)break;
         const auto* r=v.records+std::size_t(candidate)*v.stride+header_words;
