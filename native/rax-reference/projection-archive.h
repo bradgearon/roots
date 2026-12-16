@@ -14,7 +14,7 @@ public:
     };
 private:
     std::string identity_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Batch> jobs_;
     std::size_t queued_=0;
@@ -74,6 +74,7 @@ public:
         jobs_.push_back(std::move(batch));queued_+=bytes;
         lock.unlock();cv_.notify_all();
     }
+    void ensure_healthy()const{std::lock_guard lock(mutex_);if(failed_)throw std::runtime_error("RAX operation archive writer failed");}
     std::uint64_t saved()const noexcept{return saved_.load();}
 };
 } // namespace roots::rax2::projection
