@@ -1,4 +1,5 @@
 #include "persistent-memo.h"
+#include "projection-archive.h"
 #include "operation-memo-layout.h"
 #include "prompt-memo.h"
 #include "ready-groups.h"
@@ -175,6 +176,32 @@ int main()try{
         need(std::equal(record.begin(),record.end(),resized.begin()+dest*words));
         need(!om::import_record(resized.data(),13,words,record.data(),nx,ni,dest));
         std::cout<<"rax_exact_archive=validated immutable_snapshot=yes directory_restore=yes capacity_import=yes\n";
+    }
+    // A logical reference store crosses the old 4096-slot archive boundary
+    // without invalidating legacy shard zero or requiring a format migration.
+    {
+        const auto folder=dir/"projection-shards";fs::create_directories(folder);
+        const auto path=folder/"tensor.rax";const std::string identity(64,'a');
+        const unsigned boundary=projection::ProjectionArchive::max_slots;
+        {
+            projection::ProjectionArchive archive(identity);
+            projection::ProjectionArchive::Batch batch;
+            batch.path=path;batch.words=4;batch.slots={0,boundary-1,boundary,2*boundary+9};
+            for(unsigned slot:batch.slots)for(unsigned i=0;i<16;++i)batch.records.push_back(std::uint8_t(slot+i));
+            archive.submit(std::move(batch));
+        }
+        {
+            projection::ProjectionArchive archive(identity);
+            std::vector<std::uint64_t> seen;
+            archive.restore(path,4,[&](std::uint64_t slot,const auto& bytes){
+                need(bytes.size()==16);
+                for(unsigned i=0;i<16;++i)need(bytes[i]==std::uint8_t(slot+i));
+                seen.push_back(slot);return true;
+            });
+            std::sort(seen.begin(),seen.end());
+            need(seen==std::vector<std::uint64_t>{0,boundary-1,boundary,2*boundary+9});
+        }
+        std::cout<<"rax_projection_archive_shards=passed legacy_and_extended_slots=yes\n";
     }
     std::size_t files=0;
     for(const auto& entry:fs::directory_iterator(dir))if(entry.is_regular_file())++files;

@@ -48,7 +48,8 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     struct Slice{std::string name;std::size_t word_offset,slot_offset;unsigned words,slots;};
     std::vector<Slice> slices_;
     std::size_t partition_bytes_=0,partition_cap_=0;
-    unsigned window_=0,miss_requests_=0;
+    unsigned window_=0,miss_requests_=0,requested_window_=0,max_partition_used_=0;
+    bool elastic_partitions_=false,restore_tail_pending_=false;
     bool partitioned_=false,partition_gpu_=false;
     std::uint32_t* state_=nullptr;
     std::uint32_t* fingerprints_=nullptr;
@@ -58,7 +59,8 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     std::uint64_t partition_restored_=0,partition_queued_=0;
     std::size_t checkpoint_cursor_=0;
     bool partition_archive_failed_=false;
-    static constexpr unsigned partition_max=roots::rax2::projection::ProjectionArchive::max_slots;
+    // Slot IDs are 32-bit device indices, not an application cache cap.
+    static constexpr unsigned partition_max=UINT32_MAX-1;
     View view_{};
     cudaStream_t stream_=nullptr;
     std::size_t stride_=0,slots_=0,max_slots_=0,used_records_=0,used_bytes_=0;
@@ -103,20 +105,29 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     void refresh_usage(){
         used_records_=used_bytes_=0;
         if(partitioned_){
+            max_partition_used_=0;
             if(partition_gpu_){
                 // The directory is a compact, synchronized occupancy summary.
                 // Do not download the projection payload just to count records.
                 std::vector<std::uint32_t> directory(slots_);
                 if(cudaMemcpy(directory.data(),fingerprints_,slots_*4,cudaMemcpyDeviceToHost)!=cudaSuccess)
                     throw std::runtime_error("read tensor memo occupancy");
-                for(const auto& slice:slices_)for(unsigned i=0;i<slice.slots;++i)
-                    if(directory[slice.slot_offset+i]){++used_records_;used_bytes_+=std::size_t(slice.words)*4;}
+                for(const auto& slice:slices_){
+                    unsigned used=0;
+                    for(unsigned i=0;i<slice.slots;++i)
+                        if(directory[slice.slot_offset+i]){++used;++used_records_;used_bytes_+=std::size_t(slice.words)*4;}
+                    max_partition_used_=std::max(max_partition_used_,used);
+                }
                 return;
             }
             const auto* base=static_cast<const std::uint32_t*>(records_.host);
-            for(const auto& slice:slices_)for(unsigned i=0;i<slice.slots;++i){
-                const auto* r=base+slice.word_offset+std::size_t(i)*slice.words;
-                if(r[0]){++used_records_;used_bytes_+=std::size_t(slice.words)*4;}
+            for(const auto& slice:slices_){
+                unsigned used=0;
+                for(unsigned i=0;i<slice.slots;++i){
+                    const auto* r=base+slice.word_offset+std::size_t(i)*slice.words;
+                    if(r[0]){++used;++used_records_;used_bytes_+=std::size_t(slice.words)*4;}
+                }
+                max_partition_used_=std::max(max_partition_used_,used);
             }
             return;
         }
@@ -138,6 +149,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
             v.fingerprints=fingerprints+s.slot_offset;
             v.device_local=partition_gpu_;
             v.scores=scores+s.slot_offset;v.priority_retention=true;
+            v.preserve_on_full=elastic_partitions_;
             views.emplace(s.name,v);
         }
         rax_->attach_tensor_memo(views,&stream_,identities_);
@@ -173,6 +185,11 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         partition_cap_=std::size_t(budget);
         const auto* policy=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
         const bool exact_mode=policy&&std::string_view(policy)=="exact";
+        const auto* growth=std::getenv("ROOTS_RAX_DENSE_MEMO_GROWTH");
+        if(growth&&std::string_view(growth)!="elastic"&&std::string_view(growth)!="fixed")
+            throw std::runtime_error("ROOTS_RAX_DENSE_MEMO_GROWTH must be elastic or fixed");
+        elastic_partitions_=growth?std::string_view(growth)=="elastic":exact_mode;
+        if(elastic_partitions_)partition_cap_=SIZE_MAX;
         // An explicit exact-cache budget is a requested working set, not
         // just a ceiling. The old 64 MiB bootstrap retained seven tokens
         // per projection on E4B, then grew only AFTER a 128-token request
@@ -207,7 +224,9 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         std::cerr<<"rax_dense_memo_initial_plan=yes policy="<<(exact_mode?"exact":"performance")
             <<" budget_records_per_tensor="<<count<<" target_records_per_tensor="<<target
             <<" allocated_records_per_tensor="<<window_<<" bytes_per_full_tensor_row="<<row_bytes
-            <<" headroom_limited="<<(actual<target?"yes":"no")<<'\n';
+            <<" headroom_limited="<<(actual<target?"yes":"no")
+            <<" growth="<<(elastic_partitions_?"elastic":"fixed")
+            <<" capacity_policy="<<(elastic_partitions_?"physical_headroom":"configured_budget")<<'\n';
         std::size_t words_at=0,slot_at=0;
         for(const auto& [name,words]:extents){
             if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
@@ -249,12 +268,20 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         if(!partition_archive_||!partitioned_)return;
         std::vector<std::uint32_t> directory(slots_,0);
         std::uint64_t outside_window=0;
+        partition_restored_=0;
         for(const auto& s:slices_){
             const auto bytes=std::size_t(s.words)*4;
             std::vector<std::uint32_t> data(std::size_t(s.slots)*s.words,0);
             try{
                 partition_archive_->restore(slice_path(s),s.words,[&](std::uint64_t slot,const auto& record){
-                    if(slot>=s.slots){++outside_window;return true;} // keep larger archive entries on disk
+                    if(slot>=s.slots){
+                        ++outside_window;
+                        if(elastic_partitions_&&slot<partition_max){
+                            requested_window_=std::max(requested_window_,unsigned(slot+1));
+                            restore_tail_pending_=true;
+                        }
+                        return true;
+                    } // keep larger archive entries on disk
                     if(record.size()!=bytes)return true;
                     auto* dst=data.data()+std::size_t(slot)*s.words;
                     std::memcpy(dst,record.data(),bytes);
@@ -539,7 +566,7 @@ public:
             const auto row_bytes=window_?partition_bytes_/window_:0;
             const auto* mode=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
             const bool exact_mode=mode&&std::string_view(mode)=="exact";
-            if((exact_mode||(hit_delta&&hit_delta>=(delta+99)/99))&&row_bytes&&window_<partition_max&&
+            if(!elastic_partitions_&&(exact_mode||(hit_delta&&hit_delta>=(delta+99)/99))&&row_bytes&&window_<partition_max&&
                 row_bytes<=partition_cap_/(window_+1)&&used_records_>=slots_*2/3)
                 grow_requested_=true;
             return;
@@ -553,6 +580,33 @@ public:
         if(slots_<max_slots_&&used_records_>=std::max<std::size_t>(1,slots_*2/3)&&
             delta>=std::max<std::size_t>(1,slots_/16))grow_requested_=true;
     }
+    // Reserve room for a worst-case new exact key per decode step BEFORE
+    // graph capture and inference. Repeated requests reuse the same storage;
+    // growth is driven by actual occupied slots, not cumulative token count.
+    void reserve_request(unsigned predictions){
+        if(!admitted_||!partitioned_||!elastic_partitions_||!window_)return;
+        const auto row_bytes=partition_bytes_/window_;
+        // A larger persisted window may be full even though only its
+        // bootstrap prefix is resident. Reserve for both the archive tail
+        // and the next request, rather than restoring a full table.
+        const auto occupied=std::max(max_partition_used_,requested_window_);
+        const auto desired=std::min<std::uint64_t>(partition_max,
+            std::uint64_t(occupied)+predictions);
+        if(desired<=window_)return;
+        const auto maximum=std::min<std::uint64_t>(partition_max,SIZE_MAX/row_bytes);
+        std::size_t lo=window_,hi=std::size_t(std::min(desired,maximum));
+        while(lo<hi){
+            const auto mid=lo+(hi-lo+1)/2;
+            if(partition_gpu_?device_room(row_bytes*mid):room_to_grow(row_bytes*mid))lo=mid;
+            else hi=mid-1;
+        }
+        if(lo>window_){requested_window_=unsigned(lo);grow_requested_=true;}
+        if(lo<desired)std::cerr<<"rax_dense_memo_growth_pressure=yes requested_records_per_tensor="
+            <<desired<<" available_records_per_tensor="<<lo<<" preserve_existing=yes\n";
+    }
+    // Once user execution begins, never overwrite live entries by
+    // reloading the initial archive snapshot after a later growth.
+    void finish_initial_restore()noexcept{restore_tail_pending_=false;requested_window_=0;}
     bool growth_due()const noexcept{return admitted_&&grow_requested_&&(partitioned_?window_<partition_max:slots_<max_slots_);}
     bool tensor_local()const noexcept{return partitioned_;}
     unsigned window()const noexcept{return window_;}
@@ -566,7 +620,8 @@ public:
         grow_requested_=false;stream_=nullptr; // old context was already retired, even if allocation fails
         if(partitioned_){
             const auto row_bytes=partition_bytes_/window_;
-            const auto next=unsigned(std::min<std::size_t>({std::size_t(partition_max),std::size_t(window_)*2,partition_cap_/row_bytes}));
+            const auto next=unsigned(std::min<std::size_t>({std::size_t(partition_max),
+                elastic_partitions_?std::size_t(requested_window_):std::size_t(window_)*2,partition_cap_/row_bytes}));
             if(next<=window_||!(partition_gpu_?device_room(row_bytes*next):room_to_grow(row_bytes*next)))return;
             std::uint32_t* next_fingerprints=nullptr;
             std::uint32_t* next_scores=nullptr;
@@ -625,8 +680,13 @@ public:
                 records_.swap(records);dirty_.swap(dirty);slices_.swap(updated);
                 std::swap(fingerprints_,next_fingerprints);std::swap(scores_,next_scores);
                 window_=next;slots_=k;partition_bytes_=w*4;
+                requested_window_=0;
                 if(next_fingerprints){cudaFree(next_fingerprints);next_fingerprints=nullptr;}
                 if(next_scores){cudaFree(next_scores);next_scores=nullptr;}
+                if(restore_tail_pending_){
+                    restore_tail_pending_=false;
+                    restore_partition_archive();
+                }
                 refresh_usage();
                 std::cerr<<"rax_dense_operation_memo_grow=yes layout=tensor_local_retained records_per_tensor="<<window_
                     <<" slots="<<slots_<<" bytes="<<partition_bytes_<<" used_records="<<used_records_<<std::endl;

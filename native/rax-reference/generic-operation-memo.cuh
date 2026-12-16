@@ -55,7 +55,8 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
             const auto priority=operation_memo::key_priority(fp);
             if(hits)operation_memo::priority_reward(v.scores,selected,priority);
             else{
-                if(empty==v.slots)selected=operation_memo::admission_slot(hashes[0],{first,width},v.scores,priority,v.slots);
+                if(empty==v.slots)selected=v.preserve_on_full?v.slots:
+                    operation_memo::admission_slot(hashes[0],{first,width},v.scores,priority,v.slots);
                 if(selected<v.slots)v.scores[selected]=operation_memo::admitted_priority(priority);
             }
         }
@@ -121,7 +122,8 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
             const auto priority=operation_memo::key_priority(fp);
             if(hit)operation_memo::priority_reward(v.scores,selected,priority);
             else{
-                selected=empty<v.slots?empty:operation_memo::admission_slot(hashes[0],{0,v.slots},v.scores,priority,v.slots);
+                selected=empty<v.slots?empty:v.preserve_on_full?v.slots:
+                    operation_memo::admission_slot(hashes[0],{0,v.slots},v.scores,priority,v.slots);
                 if(selected<v.slots)v.scores[selected]=operation_memo::admitted_priority(priority);
             }
         }else{
