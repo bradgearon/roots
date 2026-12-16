@@ -797,6 +797,7 @@ public:
             if(cudaMemset(slot.data,0,n)!=cudaSuccess){(void)cudaFree(slot.data);(void)cudaGetLastError();sparse_.erase(where);break;}
             slot.bytes=n;sparse_bytes_+=n;
         }
+        if(!sparse_.empty())cuda_ok(cudaDeviceSynchronize());
         return sparse_.size();
     }
     std::size_t sparse_bytes()const noexcept{return sparse_bytes_;}
@@ -807,6 +808,7 @@ public:
             roots::rax2::runtime::SparseQ6Stats sample{};
             cuda_ok(cudaMemcpy(&sample,item.second.data,sizeof(sample),cudaMemcpyDeviceToHost));
             out.changed+=sample.changed;out.reused+=sample.reused;out.exceptional+=sample.exceptional;
+            out.delta_words+=sample.delta_words;out.reused_words+=sample.reused_words;out.recomputed_words+=sample.recomputed_words;
         }
         return out;
     }
