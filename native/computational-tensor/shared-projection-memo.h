@@ -364,7 +364,8 @@ public:
                 for(const auto& s:updated)for(unsigned j=0;j<s.slots;++j)
                     directory[s.slot_offset+j]=static_cast<const std::uint32_t*>(records.host)[s.word_offset+std::size_t(j)*s.words];
                 if(cudaMalloc(reinterpret_cast<void**>(&next_fingerprints),k*sizeof(std::uint32_t))!=cudaSuccess||
-                    cudaMemcpy(next_fingerprints,directory.data(),k*sizeof(std::uint32_t),cudaMemcpyHostToDevice)!=cudaSuccess)
+                    cudaMemcpy(next_fingerprints,directory.data(),k*sizeof(std::uint32_t),cudaMemcpyHostToDevice)!=cudaSuccess||
+                    cudaDeviceSynchronize()!=cudaSuccess)
                     throw std::runtime_error("grow tensor memo directory");
                 // Build all new views before publishing or releasing any old allocation.
                 attach_partitions(updated,records,dirty,next_fingerprints);
