@@ -19,7 +19,7 @@ class HostMemo {
     List records_;
     std::unordered_multimap<uint64_t,List::iterator> index_;
     size_t limit_=0,used_=0;
-    uint64_t lookups_=0,hits_=0,evictions_=0;
+    uint64_t lookups_=0,hits_=0,evictions_=0,revision_=0;
     static constexpr size_t overhead=256,max_record=2*1024*1024;
     static bool geometry(const Key& k,size_t& nx,size_t& ny){
         if(!k[0]||!k[3]||!k[4]||!k[5]||k[3]>262144||k[4]>65536||k[5]>2048)return false;
@@ -38,12 +38,13 @@ class HostMemo {
     void evict(){
         auto it=std::prev(records_.end());auto [a,z]=index_.equal_range(it->hash);
         for(;a!=z;++a)if(a->second==it){index_.erase(a);break;}
-        used_-=it->bits.capacity()+overhead;records_.erase(it);++evictions_;
+        used_-=it->bits.capacity()+overhead;records_.erase(it);++evictions_;++revision_;
     }
 public:
     void limit(size_t bytes){limit_=bytes;while(used_>limit_)evict();}
     size_t bytes()const{return used_;}
     size_t entries()const{return records_.size();}
+    uint64_t revision()const{return revision_;}
     uint64_t lookups()const{return lookups_;}uint64_t hits()const{return hits_;}uint64_t evictions()const{return evictions_;}
     bool eligible(const Key& key,size_t nx,size_t ny)const{
         size_t a=0,b=0;return geometry(key,a,b)&&a==nx&&b==ny&&nx+ny+overhead<=limit_;
@@ -75,7 +76,7 @@ public:
             records_.push_front(std::move(rec));
             try{index_.emplace(hash,records_.begin());}
             catch(...){records_.pop_front();throw;}
-            used_+=records_.front().bits.capacity()+overhead;return true;
+            used_+=records_.front().bits.capacity()+overhead;++revision_;return true;
         }catch(const std::bad_alloc&){return false;}
     }
     // Same model/profile identity is enforced by the enclosing RAX
