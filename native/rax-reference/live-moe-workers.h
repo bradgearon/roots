@@ -63,11 +63,11 @@ class WorkerBacking {
         }
         source_->check();preload_ms_=elapsed(start);
         need(read_bytes_==catalog_.weight_bytes&&stored_bytes_<=read_bytes_&&
-            ready_bindings_.size()==catalog_.specs.size()*128,"compact catalog coverage");
+            ready_bindings_.size()==catalog_.specs.size()*catalog_.experts(),"compact catalog coverage");
         std::cout<<"rax_moe_worker_preload=yes read_workers=4 read_jobs="<<jobs
             <<" source_bytes="<<read_bytes_<<" ram_resident_bytes="<<stored_bytes_
             <<" wall_ms="<<preload_ms_<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
-        std::cout<<"rax_moe_ram_ready=yes packed_format=Q4_K ram_encoding=RCP1_mixed"
+        std::cout<<"rax_moe_ram_ready=yes packed_format="<<catalog_.packed_format()<<" ram_encoding=RCP1_mixed"
             <<" ready_bytes="<<stored_bytes_<<" logical_bytes="<<read_bytes_
             <<" compressed_experts="<<compressed_experts_<<" saved_bytes="<<read_bytes_-stored_bytes_
             <<" logical_expert_bindings="<<ready_bindings_.size()
@@ -94,12 +94,12 @@ public:
             std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
                 <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"<<std::endl;
         }
-        if(catalog_.compact){prepare_compact();return;}
+        if(catalog_.compact){need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;}
         const auto one=catalog_.specs.front().expert_bytes;
         const auto start=Clock::now();
         std::vector<mem::fabric::native_binding> fill;
         for(const auto& spec:catalog_.specs){
-            need(spec.expert_bytes==one&&spec.weight_bytes==128*one,"worker slab geometry");
+            need(spec.expert_bytes==one&&spec.weight_bytes==std::uint64_t(spec.experts)*one,"worker slab geometry");
             slabs_.push_back(fabric_.allocate("ram",spec.weight_bytes));
             fill.push_back({slabs_.back(),spec.weight_bytes,true});
         }
@@ -115,7 +115,7 @@ public:
             // Eight contiguous experts per read job; the stable Source
             // uses bounded 8 MiB internal reads. No disk bandwidth claim.
             for(unsigned e=0;e<spec.experts;e+=8)
-                jobs.push_back({spec.offset+e*one,8*one,base+mem::host_size(e*one)});
+                jobs.push_back({spec.offset+e*one,std::min<unsigned>(8,spec.experts-e)*one,base+mem::host_size(e*one)});
         }
         std::atomic<std::size_t> next{0},done{0};
         std::atomic<std::uint64_t> bytes{0};
@@ -155,11 +155,11 @@ public:
         <<" source_bytes="<<read_bytes<<" ram_resident_bytes="<<catalog_.weight_bytes
         <<" wall_ms="<<preload_ms<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
         read_bytes_=stored_bytes_=read_bytes;preload_ms_=preload_ms;
-        ready_bindings_.reserve(catalog_.specs.size()*128);
+        ready_bindings_.reserve(catalog_.specs.size()*catalog_.experts());
         for(std::size_t i=0;i<slabs_.size();++i)
             for(unsigned e=0;e<catalog_.specs[i].experts;++e)
                 ready_bindings_.push_back({mem::fabric::offset(slabs_[i],e*one),one,false});
-        std::cout<<"rax_moe_ram_ready=yes packed_format=Q4_K ready_bytes="<<read_bytes_
+        std::cout<<"rax_moe_ram_ready=yes packed_format="<<catalog_.packed_format()<<" ready_bytes="<<read_bytes_
             <<" logical_expert_bindings="<<ready_bindings_.size()
             <<" prepared_projection_plans="<<catalog_.specs.size()
             <<" rct_reencoded=no"<<std::endl;

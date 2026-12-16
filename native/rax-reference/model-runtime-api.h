@@ -421,7 +421,7 @@ public:
         std::cout<<"rax_api_model_loaded=yes omitted_bytes="<<loaded_.omission.omitted_bytes
             <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
             <<" context_capacity="<<capacity_<<" load_ms="<<load_ms
-            <<" packed_format=Q4_K"<<std::endl;
+            <<" packed_format="<<catalog_.packed_format()<<std::endl;
         std::cout<<"rax_parallel_startup="<<(parallel?"yes":"no")
             <<" model_load_ms="<<model_load_ms<<" guard_ms="<<guard_ms
             <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second
@@ -430,7 +430,7 @@ public:
         probe_chat_template();
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
-        if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive);
+        if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
 #ifdef _WIN32
         const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
         const char* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
@@ -1667,12 +1667,12 @@ private:
             out.ready_group_lookups=ready_->lookups()-group_lookups;
             out.ready_group_hits=ready_->hits()-group_hits;
             out.ready_prefetch_bytes=executor.ready_prefetch_bytes()-prefetched;
-            need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*8==out.expert_slots,
+            need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*epoch.active_experts()==out.expert_slots,
                 "request ready group accounting");
         }
-        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens)*epoch.specs.size()*8&&
+        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens)*epoch.specs.size()*epoch.active_experts()&&
             out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
-            out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*8,
+            out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*epoch.active_experts(),
             "request expert accounting");
         return out;
     }
@@ -1837,6 +1837,7 @@ public:
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false){
         auto out=[&]{
             if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat);
+            if(epoch.active_experts()>8)throw RequestError("cognition diagnostic supports up to eight active experts");
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
@@ -1856,9 +1857,8 @@ public:
             }
             const auto before=executor.selected_slots();
             auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n,{},sink);}();
-            // Each mapped projection selects eight experts, independently
-            // of how those experts are placed or whether memoization hit.
-            const auto calls=(executor.selected_slots()-before)/8;
+            // Count actual routed projections independently of placement or memo hits.
+            const auto calls=(executor.selected_slots()-before)/epoch.active_experts();
             trace.write(cognition_model_,calls,qualified_,qualified_?"mapped_exact_candidate":"not_qualified");
             return result;
         }();
@@ -1979,10 +1979,11 @@ public:
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
             <<" kv_buffers="<<kv.buffers<<" kv_fallback_buffers="<<kv.fallback_buffers
             <<" context_capacity="<<capacity_<<" vocab="<<nv_
+            <<" model_route=paged_routed expert_count="<<catalog_.experts()<<" active_experts="<<catalog_.active_experts()
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()
             <<" ram_packed_bytes="<<backing_->stored_bytes()<<" ram_logical_bytes="<<catalog_.weight_bytes
             <<" rcp_compressed_experts="<<backing_->compressed_experts()
-            <<" ram_encoding="<<(catalog_.compact?"RCP1_mixed":"raw_Q4_K")
+            <<" ram_encoding="<<(catalog_.compact?"RCP1_mixed":catalog_.specs.front().type==GGML_TYPE_Q4_K?"raw_Q4_K":"raw_Q5_K")
             <<" source_read_bytes="<<backing_->source_bytes()
             <<" trial_source_bytes=0 gpu_free_bytes="<<free<<" floor_bytes="<<next.floor
             <<" effective_cap_bytes="<<next.cap<<" requests="<<completed_<<" pool_epochs="<<epochs_
@@ -2043,7 +2044,7 @@ public:
             <<" predicted_useful="<<executor.predicted_useful()
             <<" predicted_late="<<executor.predicted_late()
             <<" exact_startup_logits="<<qualification_values_
-            <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
+            <<" packed_format="<<catalog_.packed_format()<<" workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"
             <<" production_enabled=no"<<std::endl;

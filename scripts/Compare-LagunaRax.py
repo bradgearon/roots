@@ -38,7 +38,7 @@ def run(args, model, label, stock=False, gemma=False):
         p = subprocess.run(
             [str(args.host.resolve()), str(model.resolve()), str(args.gpu_layers),
              str(args.context), str(args.threads), str(args.threads_batch),
-             "gpu@auto+elastic+workers"],
+             "resident@auto+elastic+workers" if stock else "gpu@auto+elastic+workers"],
             input=commands, encoding="utf-8", errors="replace", env=env,
             stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout,
         )
@@ -64,7 +64,7 @@ def run(args, model, label, stock=False, gemma=False):
         raise RuntimeError(f"{label}: stock control did not disable the resident RAX hook; inspect {path}")
     if not gemma and route not in ("routed_resident", "paged_routed"):
         raise RuntimeError(f"{label}: Laguna did not select a routed model adapter")
-    if not gemma and "architecture=laguna" not in output:
+    if not gemma and not re.search(r"architecture=laguna\b", output):
         raise RuntimeError(f"{label}: expected a Laguna architecture GGUF")
     slots = sum(int(r.get("expert_slots", "0")) for r in results)
     gpu_slots = sum(int(r.get("expert_gpu_slots", "0")) for r in results)

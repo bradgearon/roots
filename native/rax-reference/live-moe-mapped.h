@@ -9,6 +9,7 @@ class MappedExecutor final:public Executor {
     std::vector<std::size_t> refill_order_;
     std::uint64_t ready_prefetch_bytes_=0;
     bool ready_retired_=false;
+    const std::size_t experts,slots,packet_words;
     const std::size_t entries_,one_,table_bytes_,audit_bytes_;
     std::size_t capacity_=0;
     std::vector<const void*> hosts_;
@@ -100,7 +101,6 @@ class MappedExecutor final:public Executor {
     std::uint64_t promotion_batches_=0,promotion_bytes_=0,distinct_host_uses_=0;
     std::uint64_t published_batches_=0,tokens_pending_at_entry_=0,pending_at_finish_=0;
     double audit_ms_=0,promotion_ms_=0,submit_ms_=0,promotion_event_ms_=0,final_drain_ms_=0;
-    static constexpr std::size_t experts=128,slots=8,packet_words=2*slots+3;
     void retire()noexcept{
         // The borrowed compute stream is owned by the llama context
         // and may already be destroyed during exception unwinding.
@@ -231,7 +231,8 @@ public:
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr,
         roots::rax2::persist::Store* persistent=nullptr):
-        catalog_(catalog),ready_(ready),entries_(catalog.specs.size()*experts),
+        catalog_(catalog),ready_(ready),experts(catalog.experts()),slots(catalog.active_experts()),packet_words(2*slots+3),
+         entries_(catalog.specs.size()*experts),
         one_(mem::host_size(catalog.specs.front().expert_bytes)),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
@@ -418,7 +419,8 @@ public:
             // real RAX submission. Its actual memo status is known at retirement.
             const auto* executable=rt::native_cache_take_executable();
             roots::rax2::cognition::Sample x{},y{};
-            std::array<roots::rax2::cognition::Sample,slots> outputs{};
+            std::array<roots::rax2::cognition::Sample,8> outputs{};
+            need(slots<=outputs.size(),"cognition diagnostic supports up to eight route slots");
             bool sampled=false;
             if(trace->want_samples()&&p.matrix.cols>=x.size()&&p.matrix.rows>=y.size()){
                 // Explicit diagnostic mode only. Capture before any later
@@ -452,7 +454,7 @@ public:
         // plan enables this diagnostic. Original route IDs are unchanged.
         if(trace&&!trace->intervention.input_swap&&trace->intervention_target(spec.name)){
             ++trace->intervention_visits;
-            std::array<std::int32_t,slots> ids{};
+            std::vector<std::int32_t> ids(slots);
             ck(cudaMemcpyAsync(ids.data(),t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToHost,stream));
             ck(cudaStreamSynchronize(stream));
             for(unsigned j=0;j<slots;++j)
@@ -789,7 +791,7 @@ public:
         std::cout<<"rax_moe_ready_retirement=yes retired_gpu_copies="<<used_
             <<" ram_ready_bytes="<<ram_stored_bytes_
             <<" memo_groups="<<ready_->group_count()<<" cumulative_retired_experts="<<ready_->retired()
-            <<" gpu_to_ram_copy_bytes=0 packed_format=Q4_K"<<std::endl;
+            <<" gpu_to_ram_copy_bytes=0 packed_format="<<catalog_.packed_format()<<std::endl;
     }
     void report(){
         need(!active_&&!request_active_,"mapped report during request");

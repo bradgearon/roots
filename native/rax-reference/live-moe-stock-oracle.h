@@ -37,16 +37,16 @@ class StockKernelExecutor final:public Executor{
 public:
     StockKernelExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans):catalog_(catalog){
-        need(spans.size()>=catalog.specs.size()*128,"oracle source coverage");
+        need(spans.size()>=catalog.specs.size()*catalog.experts(),"oracle source coverage");
         for(std::size_t i=0;i<catalog.specs.size();++i){
             const auto& spec=catalog.specs[i];
             if(catalog_.compact){
-                const auto& first=spans[i*128];
+                const auto& first=spans[i*spec.experts];
                 auto* ram=dynamic_cast<mem::native_cuda_ram*>(first.data);
                 need(ram&&ram->context()==&context,"oracle compact slab owner");
                 bool contiguous=true;
-                for(unsigned e=0;e<128;++e){
-                    const auto& r=spans[i*128+e];
+                for(unsigned e=0;e<spec.experts;++e){
+                    const auto& r=spans[i*spec.experts+e];
                     need(r.data==first.data&&r.length&&r.length<=spec.expert_bytes&&r.length%4==0,"oracle compact region");
                     encoded_.push_back({ram->mapped_write(r.offset,r.length),mem::host_size(r.length)});
                     contiguous=contiguous&&r.length==spec.expert_bytes&&r.offset==first.offset+e*spec.expert_bytes;
@@ -54,12 +54,12 @@ public:
                 slabs_.push_back(contiguous?ram->mapped_write(first.offset,spec.weight_bytes):nullptr);
                 continue;
             }
-            const auto& first=spans[i*128];
+            const auto& first=spans[i*spec.experts];
             auto* ram=dynamic_cast<mem::native_cuda_ram*>(first.data);
             need(ram&&ram->context()==&context&&!first.offset&&first.length==spec.expert_bytes,
                 "oracle contiguous pinned slab");
-            for(unsigned e=0;e<128;++e){
-                const auto& r=spans[i*128+e];
+            for(unsigned e=0;e<spec.experts;++e){
+                const auto& r=spans[i*spec.experts+e];
                 need(r.data==first.data&&r.offset==e*spec.expert_bytes&&r.length==spec.expert_bytes,
                     "oracle slab coverage");
             }
@@ -85,10 +85,10 @@ public:
         // Full original tensor, no compact remapping or RAX arithmetic.
         const void* raw=slabs_[i];
         if(!raw){
-            need(catalog_.compact&&encoded_.size()==catalog_.specs.size()*128,"oracle compact source coverage");
+            need(catalog_.compact&&encoded_.size()==catalog_.specs.size()*catalog_.experts(),"oracle compact source coverage");
             expanded_.resize(mem::host_size(spec.weight_bytes)/4);
-            for(unsigned e=0;e<128;++e){
-                const auto& r=encoded_[i*128+e];
+            for(unsigned e=0;e<spec.experts;++e){
+                const auto& r=encoded_[i*spec.experts+e];
                 roots::rax2::rcp_ready::decode(r.data,r.bytes,
                     expanded_.data()+e*mem::host_size(spec.expert_bytes)/4,mem::host_size(spec.expert_bytes));
             }

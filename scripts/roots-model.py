@@ -2061,16 +2061,27 @@ def run_resident(a):
                     if diagnostic:print(" Diagnostics: "+diagnostic.name,flush=True)
         else:
             prompt=a.prompt or PROMPT
-            samples=[]
+            samples=[];runs=[]
             for index in range(a.benchmark or 1):
                 if a.benchmark:print(f"\n ROOTS / benchmark {index+1}/{a.benchmark} | generating...\n",flush=True)
                 result=complete(prompt)
-                samples.append(result["telemetry"]["tokens_per_second"])
+                m=result["telemetry"];samples.append(m["tokens_per_second"])
+                if a.benchmark:
+                    route=m.get("execution_route",decoder.status_data.get("model_route","unknown"))
+                    lookups=m.get("dense_memo_lookups",m.get("operation_memo_lookups",0))
+                    hits=m.get("dense_memo_hits",m.get("operation_memo_hits",0))
+                    reused=m.get("prefill_tokens_reused",0)
+                    runs.append(dict(execution_route=route,decode_tps=m["tokens_per_second"],
+                        prefill_ms=m["prefill_ms"],decode_ms=m["decode_ms"],operation_lookups=lookups,
+                        operation_hits=hits,prefill_tokens_reused=reused))
+                    print(f" ROOTS / {route} | {m['tokens_per_second']:.2f} tok/s | "
+                          f"prefill {m['prefill_ms']:.0f} ms | KV reused {reused} tokens | "
+                          f"operation cache {hits}/{lookups} hits",flush=True)
             if a.benchmark:
                 import statistics
                 print("roots_resident_benchmark="+json.dumps(dict(samples=len(samples),
                     decode_tps_median=statistics.median(samples),decode_tps_min=min(samples),decode_tps_max=max(samples),
-                    same_retained_model=True)),flush=True)
+                    same_retained_model=True,runs=runs)),flush=True)
         return 0
     except (EOFError,KeyboardInterrupt):
         return 0

@@ -34,17 +34,17 @@ struct Spec{
 };
 static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char* tensor){
     Spec s;s.name=tensor;s.file_bytes=file_bytes;
-    need(s.name.starts_with("blk.")&&s.name.ends_with(".ffn_gate_up_exps.weight"),"select exact gate/up expert tensor");
+    need(roots::rax2::routed_connector::projection_name(s.name),"select a routed gate/up projection");
     auto i=gguf_find_tensor(meta,tensor);need(i>=0,"selected tensor not in GGUF");
     const auto* ne=gguf_get_tensor_ne(meta,i);
     s.type=unsigned(gguf_get_tensor_type(meta,i));
-    // Only the exact geometry established by 3.2/3.3. A different
-    // architecture or datatype requires separate qualification.
+    // Every selected geometry is separately qualified against the stock CUDA kernel.
     need(roots::rax2::routed_connector::accepts(meta,i),
-        "selected tensor is not the qualified Q4_K gate/up geometry");
+        "unsupported routed gate/up tensor geometry or quantization");
     s.cols=unsigned(ne[0]);s.rows=unsigned(ne[1]);s.experts=unsigned(ne[2]);
     rt::RoutedPlan p;
-    need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,roots::rax2::routed_connector::active_experts,1,rt::Route::q8_1_shared),"catalog plan");
+    need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,roots::rax2::routed_connector::route_slots(meta),1,rt::Route::q8_1_shared),"catalog plan");
+    need(p.workspace_bytes<=moe_workspace_cap&&p.output_bytes<=moe_output_cap&&p.slots<=moe_status_cap,"routed catalog workspace extent");
     s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;s.ready_plan=p;
     auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
     need(base<=s.file_bytes&&off<=s.file_bytes-base,"GGUF offset");
@@ -66,6 +66,9 @@ struct Catalog {
     std::uint64_t dense_output_bytes=0,dense_kv_token_bytes=0;
     unsigned reference_layers=0,operation_memo_slots=0;
     std::uint64_t operation_memo_bytes=0;
+    unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
+    unsigned active_experts()const noexcept{return specs.empty()?0:specs.front().ready_plan.slots;}
+    const char* packed_format()const noexcept{return specs.empty()?"none":specs.front().type==GGML_TYPE_Q4_K?"Q4_K":"Q5_K";}
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
         const std::string_view name=ggml_get_name(w);
@@ -110,13 +113,14 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     }
     need(!out.auto_budget||out.workers,"@auto requires +workers");
     std::vector<std::string> names;
-    if(selector=="gpu"){
+    if(selector=="gpu"||selector=="resident"){
         need(out.workers&&gpu_layers&&at!=std::string_view::npos,"gpu selector requires GPU placement and worker budget");
+        need(selector!="resident"||allow_dense,"resident selector requires the model API");
     }else if(selector.starts_with("blk.")){
-        constexpr std::string_view suffix=".ffn_gate_up_exps.weight";
-        need(selector.ends_with(suffix)&&selector.size()>4+suffix.size(),"select exact gate/up expert tensor");
-        auto layer=decimal(selector.substr(4,selector.size()-4-suffix.size()),0,255);
-        names.push_back("blk."+std::to_string(layer)+std::string(suffix));
+        const auto dot=selector.find('.',4);
+        need(dot!=std::string_view::npos&&roots::rax2::routed_connector::projection_name(selector),"select exact routed gate/up tensor");
+        auto layer=decimal(selector.substr(4,dot-4),0,255);
+        names.push_back("blk."+std::to_string(layer)+std::string(selector.substr(dot)));
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
@@ -131,7 +135,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         gguf_init_from_file(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
     std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
-    if(selector=="gpu"){
+    if(selector=="gpu"||selector=="resident"){
         // Match the pinned llama suffix placement: select all supported
         // gate/up expert tensors within the requested GPU layer suffix.
         // Actual CUDA graph ownership is still checked by Hook.
@@ -140,11 +144,41 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         const auto layers=structure.blocks;
         need(layers&&layers<=256,"GGUF layer count");
         const auto first=layers-std::min(layers,gpu_layers);
-        for(unsigned l=first;l<layers;++l){
-            const auto name=roots::rax2::routed_connector::gate_up_name(l);
-            const auto index=gguf_find_tensor(meta.get(),name.c_str());
-            if(roots::rax2::routed_connector::accepts(meta.get(),index))names.push_back(name);
+        // Group compatible tensors before omitting anything. A mapped pool has
+        // uniform slot and operation-memo strides; other groups stay resident.
+        // Preserve graph order (up before gate for separate projections).
+        using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned>;
+        std::map<Geometry,std::vector<Spec>> groups;
+        for(unsigned l=first;selector=="gpu"&&l<layers;++l){
+            const auto prefix="blk."+std::to_string(l);
+            for(const auto* suffix:{".ffn_gate_up_exps.weight",".ffn_up_exps.weight",".ffn_gate_exps.weight"}){
+                const auto name=prefix+suffix;
+                const auto index=gguf_find_tensor(meta.get(),name.c_str());
+                if(!roots::rax2::routed_connector::accepts(meta.get(),index))continue;
+                // The optional RCP1 codec is a Q4_K codec, not a generic quantizer.
+                if(out.compact&&gguf_get_tensor_type(meta.get(),index)!=GGML_TYPE_Q4_K)continue;
+                const auto* ne=gguf_get_tensor_ne(meta.get(),index);
+                rt::RoutedPlan trial;
+                if(!rt::prepare_routed(trial,unsigned(gguf_get_tensor_type(meta.get(),index)),unsigned(ne[1]),unsigned(ne[0]),
+                        unsigned(ne[2]),roots::rax2::routed_connector::route_slots(meta.get()),1,rt::Route::q8_1_shared)||
+                    trial.workspace_bytes>moe_workspace_cap||trial.output_bytes>moe_output_cap||
+                    trial.matrix.expert_bytes%4||trial.matrix.expert_bytes>out.budget/trial.slots)continue;
+                auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
+                auto& group=groups[{spec.type,spec.rows,spec.cols,spec.experts,spec.ready_plan.slots}];
+                group.push_back(std::move(spec));
+            }
         }
+        std::uint64_t best=0;
+        for(const auto& [geometry,group]:groups){
+            const auto count=std::min(group.size(),std::size_t(roots::rax2::routed_connector::max_tensors));
+            const auto bytes=group.front().weight_bytes*count;
+            if(bytes<=best)continue;
+            best=bytes;names.clear();
+            for(auto it=group.end()-count;it!=group.end();++it)names.push_back(it->name);
+        }
+        std::cout<<"rax_routed_catalog=yes geometry_groups="<<groups.size()
+            <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
+            <<" mixed_geometry_policy=largest_uniform_group"<<std::endl;
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
             structure.topology==roots::model::Topology::routed,names.size(),allow_dense);
@@ -227,7 +261,12 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
     for(const auto& name:names){
         auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
-        need(spec.file_bytes==out.file_bytes&&spec.expert_bytes*8<=out.budget,"page source or routed group budget");
+        need(!out.compact||spec.type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");
+        need(spec.file_bytes==out.file_bytes&&spec.expert_bytes<=out.budget/spec.ready_plan.slots&&spec.expert_bytes%4==0,"page source or routed group budget");
+        if(!out.specs.empty()){
+            const auto& first=out.specs.front();
+            need(spec.type==first.type&&spec.rows==first.rows&&spec.cols==first.cols&&spec.experts==first.experts&&spec.ready_plan.slots==first.ready_plan.slots,"mixed explicit paging geometry requires separate catalog");
+        }
         need(spec.weight_bytes<=UINT64_MAX-out.weight_bytes,"page catalog size");
         out.weight_bytes+=spec.weight_bytes;
         ranges.emplace_back(spec.offset,spec.offset+spec.weight_bytes);
@@ -236,6 +275,8 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     std::sort(ranges.begin(),ranges.end());
     for(std::size_t i=1;i<ranges.size();++i)need(ranges[i-1].second<=ranges[i].first,"overlapping expert source extents");
     need(!out.specs.empty(),"empty page catalog");
+    std::cout<<"rax_expert_geometry=yes experts="<<out.experts()<<" active_experts="<<out.active_experts()
+        <<" rows="<<out.specs.front().rows<<" cols="<<out.specs.front().cols<<" format="<<out.packed_format()<<std::endl;
     if(out.workers)out.budget=std::min(out.budget,out.weight_bytes);
     else need(out.budget<out.weight_bytes,"GPU cache budget must be below omitted payload");
     return out;
@@ -299,11 +340,11 @@ public:
         if(catalog_.mapped)return; // mapped session owns its own packets
         mem::native_cuda_context::scope scope(*context_);
         try{
-            ck(cudaMalloc(reinterpret_cast<void**>(&table_),128*sizeof(rt::ExpertRegion)));
+            ck(cudaMalloc(reinterpret_cast<void**>(&table_),catalog_.experts()*sizeof(rt::ExpertRegion)));
             ck(cudaMalloc(&scratch_,moe_workspace_cap));
-            ck(cudaMalloc(reinterpret_cast<void**>(&status_),8*sizeof(std::uint32_t)));
-            ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),128*sizeof(rt::ExpertRegion)));
-            ck(cudaMallocHost(reinterpret_cast<void**>(&host_status_),8*sizeof(std::uint32_t)));
+            ck(cudaMalloc(reinterpret_cast<void**>(&status_),catalog_.active_experts()*sizeof(std::uint32_t)));
+            ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),catalog_.experts()*sizeof(rt::ExpertRegion)));
+            ck(cudaMallocHost(reinterpret_cast<void**>(&host_status_),catalog_.active_experts()*sizeof(std::uint32_t)));
         }catch(...){cleanup();throw;}
     }
     ~Cache(){try{mem::native_cuda_context::scope scope(*context_);cleanup();}catch(...){std::abort();}}
@@ -325,7 +366,7 @@ public:
             <<" ram_resident_bytes="<<m.ram_bytes<<" wall_ms="<<preload_ms_<<std::endl;
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p) override{
-        need(p.matrix.experts==spec.experts&&p.matrix.expert_bytes==spec.expert_bytes&&p.slots==8,
+        need(p.matrix.experts==spec.experts&&p.matrix.expert_bytes==spec.expert_bytes&&p.slots==spec.ready_plan.slots,
             "live cache plan geometry");
         auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
         need(stream!=nullptr,"live paged backend stream");
@@ -399,7 +440,7 @@ public:
         const auto one=catalog_.specs.front().expert_bytes;
         for(const auto& spec:catalog_.specs)need(spec.expert_bytes==one,"mapped slot geometry");
         const auto capacity=catalog_.budget/one*one;
-        need(capacity>=8*one&&capacity<catalog_.weight_bytes,"mapped pool capacity");
+        need(capacity>=catalog_.active_experts()*one&&capacity<catalog_.weight_bytes,"mapped pool capacity");
         std::vector<std::string> keys;
         for(const auto& spec:catalog_.specs)for(unsigned id=0;id<spec.experts;++id)keys.push_back(key(spec,id));
         cache_->use_many(keys,mem::tiered_residency::tier::ram,[&](mem::fabric& f,const std::vector<mem::tiered_residency::region_view>& regions){
@@ -473,7 +514,7 @@ class Hook{
             w->ne[1]==spec.rows&&w->ne[2]==spec.experts&&w->ne[3]==1,"paged weight geometry");
         if(!cache_){
             rt::RoutedPlan p;need(!moe_eligibility(b,t,p),"stock control routed layout");
-            need(p.slots==8&&p.input_vectors==1,"stock qualified route shape");
+            need(p.slots==spec.ready_plan.slots&&p.input_vectors==1,"stock qualified route shape");
             return p;
         }
         need(roots_rct_omitted(w)&&w->buffer&&w->data&&roots_cuda_weight_vmm_backed(w->buffer)==0,
@@ -483,8 +524,8 @@ class Hook{
             ggml_backend_buffer_get_size(w->buffer)>=spec.weight_bytes,"paged virtual binding");
         need(x->type==GGML_TYPE_F32&&ids->type==GGML_TYPE_I32&&t->type==GGML_TYPE_F32&&
             x->ne[0]==spec.cols&&x->ne[1]==1&&x->ne[2]==1&&x->ne[3]==1&&
-            ids->ne[0]==8&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
-            t->ne[0]==spec.rows&&t->ne[1]==8&&t->ne[2]==1&&t->ne[3]==1,"paged single-token geometry");
+            ids->ne[0]==spec.ready_plan.slots&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
+            t->ne[0]==spec.rows&&t->ne[1]==spec.ready_plan.slots&&t->ne[2]==1&&t->ne[3]==1,"paged single-token geometry");
         for(unsigned i=3;i<GGML_MAX_SRC;++i)need(!t->src[i],"extra paged projection source");
         need(ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
             owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
@@ -493,7 +534,7 @@ class Hook{
         // and extents. The runtime itself validates canonical geometry.
         const auto& p=spec.ready_plan;
         need(p.matrix.type==spec.type&&p.matrix.rows==spec.rows&&p.matrix.cols==spec.cols&&
-            p.matrix.experts==spec.experts&&p.slots==8&&p.input_vectors==1&&
+            p.matrix.experts==spec.experts&&p.slots==spec.ready_plan.slots&&p.input_vectors==1&&
             p.matrix.route==rt::Route::q8_1_shared,"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
             ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&

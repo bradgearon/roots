@@ -185,6 +185,8 @@ class RaxDecoder:
         )
         try:
             values = {k: int(record[k]) for k in numeric}
+            values["active_experts"] = int(record.get("active_experts", 8))
+            values["expert_count"] = int(record.get("expert_count", 128))
             for k in ("gpu_evictions", "uploaded_weight_bytes", "rebalance_batches",
                       "ram_ready_bytes", "ready_group_entries", "ready_group_lookups",
                       "ready_group_hits", "ready_retired_experts", "ready_prefetch_bytes",
@@ -212,7 +214,8 @@ class RaxDecoder:
                 values["gpu_slots"] > values["selected_slots"] or
                 not 0 < values["vocab"] < 1000000 or
                 not 0 < values["context_capacity"] <= 131072 or
-                record.get("packed_format") != "Q4_K"):
+                not 0 < values["active_experts"] <= values["expert_count"] <= 1024 or
+                record.get("packed_format") not in ("Q4_K", "Q5_K")):
                 raise ValueError("inconsistent native residency status")
             if record.get("kv_owner")=="rax_vmm" and (not values.get("kv_buffers") or values.get("kv_fallback_buffers") or not 0<values["kv_committed_bytes"]<=values["kv_reserved_bytes"]):
                 raise ValueError("invalid physical KV ownership")
@@ -362,7 +365,7 @@ class RaxDecoder:
                 if any(k in data for k in ("expert_memo_slots", "operation_memo_lookups", "operation_memo_hits")):
                     cache.update({k: int(data[k]) for k in ("expert_memo_slots", "operation_memo_lookups", "operation_memo_hits")})
                     if (cache["operation_memo_hits"] > cache["operation_memo_lookups"] or
-                        cache["expert_memo_slots"] != 8 * cache["operation_memo_hits"]):
+                        cache["expert_memo_slots"] != self.status_data.get("active_experts", 8) * cache["operation_memo_hits"]):
                         raise ValueError("invalid operation memo accounting")
                     cache["operation_memo_hit_rate"] = (cache["operation_memo_hits"] / cache["operation_memo_lookups"]
                                                         if cache["operation_memo_lookups"] else 0.0)
@@ -379,7 +382,7 @@ class RaxDecoder:
                 ready = {k: int(data[k]) for k in ready_fields}
                 if (not cache or any(v < 0 for v in ready.values()) or
                     ready["ready_group_hits"] > ready["ready_group_lookups"] or
-                    ready["ready_group_lookups"] * 8 != cache["expert_slots"] or
+                    ready["ready_group_lookups"] * self.status_data.get("active_experts", 8) != cache["expert_slots"] or
                     ready["ready_prefetch_bytes"] > cache["expert_upload_bytes"]):
                     raise ValueError("invalid ready group accounting")
                 ready["ready_group_hit_rate"] = (ready["ready_group_hits"] / ready["ready_group_lookups"]
