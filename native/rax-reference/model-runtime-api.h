@@ -78,6 +78,7 @@ class ResidentModel {
     const llama_vocab* vocab_=nullptr;
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
+    unsigned dense_requested_threads_=0;
     const std::uint64_t requested_;
     const policy::Limits limits_;
     const std::filesystem::path rule_;
@@ -190,6 +191,27 @@ class ResidentModel {
                 const auto* logits=decode(hook,next);(void)top_finite(logits,nv_);
                 q.logits.emplace_back(logits,logits+nv_);
                 teachers_.push_back(std::move(q));
+            }
+            // Instruct models must also qualify the actual chat boundary and
+            // several autoregressive steps, not only raw text and one token.
+            if(chat_template_ok_){
+                Qualification q;q.inputs=tokenize_chat("Write a simple Python class that records event times.");
+                if(q.inputs.size()+8<=capacity_){
+                    reset();Hook hook(catalog_,&oracle);
+                    for(std::size_t i=0;i<q.inputs.size();++i){
+                        const auto* logits=decode(hook,q.inputs[i]);(void)top_finite(logits,nv_);
+                        q.logits.emplace_back(logits,logits+nv_);
+                    }
+                    for(unsigned i=0;i<8;++i){
+                        const auto next=Token(top_finite(q.logits.back().data(),nv_));
+                        if(llama_vocab_is_eog(vocab_,next))break;
+                        q.inputs.push_back(next);
+                        const auto* logits=decode(hook,next);(void)top_finite(logits,nv_);
+                        q.logits.emplace_back(logits,logits+nv_);
+                    }
+                    std::cout<<"rax_chat_reference=yes compared_positions="<<q.inputs.size()<<std::endl;
+                    teachers_.push_back(std::move(q));
+                }
             }
             oracle.report();
         });
@@ -566,6 +588,41 @@ private:
         std::cout<<"rax_api_model_loaded=yes model_route="<<catalog_.model_route()<<" omitted_bytes=0 context_capacity="
             <<capacity_<<" load_ms="<<elapsed(start)<<std::endl;
         probe_chat_template();
+        // Dense spill is memory-bandwidth bound. Auto placement also tunes
+        // decode threads against the actual resident model, preserving the
+        // configured batch thread count and greedy output. Explicit override
+        // ROOTS_RAX_FIXED_THREADS=1 retains the requested decode count.
+        if(!dense_requested_threads_)dense_requested_threads_=threads_;
+        threads_=dense_requested_threads_;
+        llama_set_n_threads(context_.get(),int(threads_),int(batch_threads_));
+        const auto* fixed_threads=std::getenv("ROOTS_RAX_FIXED_THREADS");
+        if(catalog_.auto_budget&&dense_gpu_layers_<count&&threads_>4&&
+                !(fixed_threads&&std::string_view(fixed_threads)=="1")&&
+                !roots::rax2::cognition::Trace::path()){
+            const auto sample=chat_template_ok_?tokenize_chat("List three uses of a timer."):tokenize("List three uses of a timer.");
+            if(sample.size()+12<=capacity_){
+                (void)generate(catalog_,nullptr,sample,4); // warm the graph
+                const auto baseline=generate(catalog_,nullptr,sample,12);
+                double best=baseline.decode_ms;
+                unsigned best_threads=threads_;
+                const std::array<unsigned,2> alternatives{std::max(2u,threads_/2),std::max(2u,threads_/4)};
+                for(const auto candidate:alternatives){
+                    llama_set_n_threads(context_.get(),int(candidate),int(batch_threads_));
+                    (void)generate(catalog_,nullptr,sample,4);
+                    const auto trial=generate(catalog_,nullptr,sample,12);
+                    const bool parity=trial.tokens==baseline.tokens&&trial.stopped==baseline.stopped&&trial.decoded_tokens==baseline.decoded_tokens;
+                    std::cout<<"rax_dense_cpu_thread_trial=yes threads="<<candidate<<" decode_ms="<<trial.decode_ms
+                        <<" baseline_ms="<<baseline.decode_ms<<" token_parity="<<(parity?"yes":"no")<<std::endl;
+                    if(parity&&trial.decoded_tokens>=8&&trial.decode_ms>0&&trial.decode_ms<best*0.95){
+                        best=trial.decode_ms;best_threads=candidate;
+                    }
+                }
+                threads_=best_threads;
+                llama_set_n_threads(context_.get(),int(threads_),int(batch_threads_));
+                std::cout<<"rax_dense_cpu_thread_fit=yes requested_threads="<<dense_requested_threads_
+                    <<" selected_threads="<<threads_<<" stock_decode_ms="<<baseline.decode_ms<<" selected_decode_ms="<<best<<std::endl;
+            }
+        }
         // The same RAX executor used by RCT: audit against stock first,
         // then use a fresh graph context and verify greedy token parity.
         const auto input=tokenize("Explain binary search.");
@@ -629,7 +686,7 @@ private:
         else{
             namespace admission=roots::rax2::fixed_admission;
             dense_rax_->finish_audit(roots::rax2::cognition::Trace::path()!=nullptr);
-            bool admitted=false,activated=false,saw_submission=false;
+            bool admitted=false,activated=false,saw_submission=false,saw_slow_profile=false;
             if(const char* diagnostic=std::getenv("ROOTS_RAX_FIXED_SHADOW");diagnostic&&std::string_view(diagnostic)=="1"){
                 fresh_context();
                 dense_rax_->set_admission_profile(admission::Profile::all);
@@ -700,12 +757,21 @@ private:
                 if(!sustained_parity)std::cout<<" first_difference="<<long_first;
                 std::cout<<std::endl;
                 if(!sustained_parity){retry_without_glu();continue;}
+                // Keep experimental cognition tracing available, but normal
+                // inference must not admit an exact yet slower accelerator.
+                if(!roots::rax2::cognition::Trace::path()&&
+                        !admission::decode_wins(long_stock.decode_ms,sustained.decode_ms,long_stock.decoded_tokens,sustained.decoded_tokens)){
+                    saw_slow_profile=true;
+                    std::cout<<"rax_dense_profile_rejected=yes profile="<<admission::name(profile)
+                        <<" reason=minimum_throughput"<<std::endl;
+                    continue;
+                }
                 dense_profile_=admission::name(profile);dense_admission_reason_="admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
                     <<" host_submissions="<<submissions<<std::endl;
                 break;
             }
-            if(!admitted)fallback(saw_submission?"native_token_parity":"no_native_submission");
+            if(!admitted)fallback(saw_slow_profile?"minimum_throughput":saw_submission?"native_token_parity":"no_native_submission");
         }
         // Exact shadow logits are diagnostic, not a stronger admission
         // rule than the existing RCT relative-error/greedy parity policy.
@@ -825,6 +891,7 @@ public:
             <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
             <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_gpu_layers_?dense_gpu_layers_+1:0)
             <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
+            <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_
             <<" dense_runtime_reserve_bytes="<<dense_workspace_
             <<" dxgi_local_valid="<<(mem.local_valid?"yes":"no")<<" dxgi_local_budget_bytes="<<mem.local_budget
             <<" dxgi_local_usage_bytes="<<mem.local_usage<<" ram_available_bytes="<<mem.ram_available

@@ -2,6 +2,10 @@
 #include <array>
 #include <string_view>
 namespace roots::rax2::fixed_admission {
+// Require a measurable win over the same stock decode, not merely parity.
+constexpr bool decode_wins(double stock_ms,double native_ms,unsigned stock_tokens,unsigned native_tokens) noexcept {
+    return stock_tokens>=4&&stock_tokens==native_tokens&&stock_ms>0&&native_ms>0&&native_ms<=stock_ms*0.99;
+}
 enum class Profile { all, no_output, ffn, attention, attention_input, attention_output, attention_other, exact_only };
 inline constexpr std::array profiles{Profile::all,Profile::no_output,Profile::ffn,Profile::attention,Profile::attention_input,Profile::attention_output,Profile::attention_other,Profile::exact_only};
 constexpr const char* name(Profile p) noexcept {
