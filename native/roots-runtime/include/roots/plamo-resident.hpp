@@ -295,24 +295,23 @@ class Resident {
             auto prompt_revision=session_->checkpoint_revision();
             bool prompt_dirty=prompt_revision!=persisted_prompt_revision_;
             if(op_revision==persisted_op_revision_&&routes==persisted_routes_&&!prompt_dirty)return;
-            const auto cap=profile_cap_-12-routes.size();
-            auto op=provider_->operation_memo().profile(mem::host_size(cap));
-            std::vector<uint8_t> data(12+routes.size()+op.size());
-            uint32_t header[]{profile_magic,uint32_t(routes.size()),uint32_t(op.size())};
-            std::memcpy(data.data(),header,12);
-            std::memcpy(data.data()+12,routes.data(),routes.size());
-            if(!op.empty())std::memcpy(data.data()+12+routes.size(),op.data(),op.size());
-            // Queue profile first, then all bounded live KV checkpoints.
-            // The archive worker flushes the profile before publishing KV.
-            // Never drop a dirty record just because an earlier write is
-            // still in flight; backpressure remains bounded by headroom.
-            if(!persistent_->profile(data,true))return;
-            persisted_routes_=std::move(routes);persisted_op_revision_=op_revision;
+            if(op_revision!=persisted_op_revision_||routes!=persisted_routes_){
+                const auto cap=profile_cap_-12-routes.size();
+                std::vector<uint8_t> data(12+routes.size());
+                std::memcpy(data.data()+12,routes.data(),routes.size());
+                provider_->operation_memo().append_profile(data,mem::host_size(cap));
+                uint32_t header[]{profile_magic,uint32_t(routes.size()),uint32_t(data.size()-12-routes.size())};
+                std::memcpy(data.data(),header,12);
+                // Transfer ownership of one snapshot to the asynchronous
+                // writer instead of copying the full profile three times.
+                if(!persistent_->profile(std::move(data),true))return;
+                persisted_routes_=std::move(routes);persisted_op_revision_=op_revision;
+            }
             if(prompt_dirty){
                 bool ok=true;
                 session_->visit_checkpoints([&](const auto& entry){
                     if(!persistent_->kv(entry.prefix(),entry.data(),entry.state_size(),true))ok=false;
-                });
+                },persisted_prompt_revision_);
                 if(ok)persisted_prompt_revision_=prompt_revision;
             }
             std::clog<<"roots_rax_persistent_cache_queued=yes operation_records="<<provider_->operation_memo().entries()
