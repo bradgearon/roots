@@ -37,7 +37,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     View view_{};
     cudaStream_t stream_=nullptr;
     std::size_t stride_=0,slots_=0,max_slots_=0,used_records_=0,used_bytes_=0;
-    std::uint64_t last_misses_=0;
+    std::uint64_t last_misses_=0,last_hits_=0;
     bool grow_requested_=false;
     std::map<std::string,unsigned> identities_;
     std::uint64_t skipped_=0;
@@ -223,13 +223,20 @@ public:
             auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
             for(std::size_t i=0;i<slots_;++i)if(dirty[i]){record_at(records_,i)[0]=0;dirty[i]=0;}
         }
-        admitted_=true;refresh_usage();last_misses_=lookups()-hits();
+        admitted_=true;refresh_usage();last_misses_=lookups()-hits();last_hits_=hits();
     }
     void note_request(){
         if(!admitted_||!slots_)return;
         refresh_usage();
         const auto misses=lookups()-hits(),delta=misses-last_misses_;
-        last_misses_=misses;
+        const auto now_hits=hits(),hit_delta=now_hits-last_hits_;
+        last_misses_=misses;last_hits_=now_hits;
+        // Raw dense activations are not expert routes: a full table of
+        // misses is not evidence of reusable work. Only expand for
+        // demonstrated >=1% real-request reuse. Archive policy is unchanged.
+        if constexpr(!Archive){
+            if(!hit_delta||hit_delta<(delta+99)/99){grow_requested_=false;return;}
+        }
         if(slots_<max_slots_&&used_records_>=std::max<std::size_t>(1,slots_*2/3)&&
             delta>=std::max<std::size_t>(1,slots_/16))grow_requested_=true;
     }
