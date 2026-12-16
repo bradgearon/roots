@@ -1961,9 +1961,18 @@ def run_resident(a):
             require(decoder.status_data.get("chat_history")=="yes","rebuild roots-rax-host to enable interactive conversation history")
         if quiet:
             print(f" Ready in {startup:.1f}s  |  {decoder.capacity:,} context  |  {a.prompt_mode} mode")
+            status=decoder.status_data
+            if status.get("pool_bytes") is not None:
+                print(f" RAX paged experts  |  {status['pool_bytes']/2**30:.2f} GiB GPU pool  |  {status.get('workers','?')} workers  |  live KV {status.get('live_chat_kv','no')}")
+            else:
+                print(f" {status.get('model_route','resident')}  |  RAX projections {status.get('rax_admitted','unknown')}")
             print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
+            request_start=time.monotonic()
+            first_token=None
             def emit(chunk):
+                nonlocal first_token
+                if first_token is None:first_token=(time.monotonic()-request_start)*1000
                 content="".join(ch for ch in chunk if ch in "\n\t" or
                     (ord(ch)>=32 and not 127<=ord(ch)<=159))
                 print(content,end="",flush=True)
@@ -1982,9 +1991,12 @@ def run_resident(a):
                 history[:]=messages+[dict(role="assistant",content=result["content"])]
             telemetry=dict(result["telemetry"],tokens_predicted=result["tokens_predicted"],
                 tokens_evaluated=result["tokens_evaluated"])
+            if first_token is not None:telemetry["first_token_ms"]=first_token
+            result["telemetry"].update(telemetry)
             if quiet:
                 log("roots_resident_generation="+json.dumps(telemetry))
-                print(f"\n\n ROOTS  /  {telemetry['tokens_per_second']:.1f} tok/s  |  {result['tokens_predicted']} tokens\n",flush=True)
+                first=f"  |  first {first_token/1000:.2f}s" if first_token is not None else ""
+                print(f"\n\n ROOTS  /  {telemetry['tokens_per_second']:.1f} tok/s  |  {result['tokens_predicted']} tokens{first}\n",flush=True)
                 if not result["stop"]:
                     reason="context capacity reached; relaunch with --context N" if not tokens else "explicit response limit reached; /tokens auto removes it"
                     print(" ["+reason+"]\n",flush=True)
@@ -1999,7 +2011,7 @@ def run_resident(a):
                 cmd=line.strip()
                 if cmd in ("/quit","/exit"):break
                 if cmd=="/help":
-                    print(" /stats  last generation metrics\n /log    native diagnostic log\n /tokens auto|N  automatic or explicit response budget\n /clear  start a new conversation\n /quit   exit\n Chat mode retains recent complete turns within the model context.",flush=True)
+                    print(" /stats  last generation metrics\n /status  startup allocation and route\n /log    native diagnostic log\n /tokens auto|N  automatic or explicit response budget\n /clear  start a new conversation\n /quit   exit\n Chat mode retains recent complete turns within the model context.",flush=True)
                     continue
                 if cmd=="/clear":
                     history.clear();last=None
@@ -2007,6 +2019,9 @@ def run_resident(a):
                     continue
                 if cmd=="/stats":
                     print(json.dumps(last["telemetry"],indent=2) if last else " No generation yet.",flush=True)
+                    continue
+                if cmd=="/status":
+                    print(json.dumps(decoder.status_data,indent=2),flush=True)
                     continue
                 if cmd=="/log":
                     print(diagnostic.name if diagnostic else " Diagnostics are printed to the console.",flush=True)
