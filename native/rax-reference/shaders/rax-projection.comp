@@ -1,4 +1,8 @@
 #version 450
+#ifdef ROOTS_RAX_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 // Roots RAX shared packed layout. FP32 input, no expanded weight buffer.
 // One workgroup per output row and four prompt tokens. Each lane decodes
 // packed words once and reuses them across the activation tile.
@@ -70,7 +74,18 @@ void add4(inout vec4 a,uint token,uint col,vec4 v){
         a[t]+=dot(act4(token+t,col),v);
 }
 void main(){
-    uint row=p.row0+gl_WorkGroupID.x,tok=gl_WorkGroupID.y*TILE,lane=gl_LocalInvocationID.x;
+#ifdef ROOTS_RAX_SUBGROUP
+    // One subgroup per row, several rows per workgroup. Like the GGML
+    // matvec kernels, reduce in registers instead of six shared barriers.
+    const uint width=gl_SubgroupSize;
+    uint row=p.row0+gl_WorkGroupID.x*(64u/width)+gl_SubgroupID;
+    uint lane=gl_SubgroupInvocationID;
+    if(row>=p.rows)return;
+#else
+    const uint width=64u;
+    uint row=p.row0+gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+#endif
+    uint tok=gl_WorkGroupID.y*TILE;
     vec4 v=vec4(0.0);
     if(TYPE==2u||TYPE==3u){
         // Four bytes contain eight weights; each scale is decoded once.
@@ -78,7 +93,7 @@ void main(){
         const uint stride=TYPE==2u?18u:20u;
         const uint prefix=TYPE==2u?2u:4u;
         uint blocks=p.cols/32u;
-        for(uint part=lane;part<blocks*4u;part+=64u){
+        for(uint part=lane;part<blocks*4u;part+=width){
             uint block=part/4u,j=part%4u;
             uint base=(row*blocks+block)*stride,at=block*32u+j*4u;
             uint word=wordat(base+prefix+j*4u);
@@ -89,7 +104,7 @@ void main(){
         }
     }else if(TYPE==8u){
         uint blocks=p.cols/32u;
-        for(uint part=lane;part<blocks*8u;part+=64u){
+        for(uint part=lane;part<blocks*8u;part+=width){
             uint block=part/8u,j=part%8u;
             uint base=(row*blocks+block)*34u;
             add4(v,tok,block*32u+j*4u,halfat(base)*signed_bytes(wordat(base+2u+j*4u)));
@@ -98,7 +113,7 @@ void main(){
         const uint stride=TYPE==12u?144u:176u;
         const uint prefix=TYPE==12u?16u:48u;
         uint blocks=p.cols/256u;
-        for(uint part=lane;part<blocks*64u;part+=64u){
+        for(uint part=lane;part<blocks*64u;part+=width){
             uint block=part/64u,g=(part%64u)/8u,j=part%8u;
             uint b=(row*blocks+block)*stride;
             uint sc=g<4u?u8(b+4u+g)&63u:(u8(b+8u+g)&15u)|((u8(b+g)>>6u)<<4u);
@@ -109,12 +124,17 @@ void main(){
             add4(v,tok,block*256u+g*32u+j*4u,halfat(b)*float(sc)*q-halfat(b+2u)*float(mn));
         }
     }else{
-        for(uint k=lane;k<p.cols;k+=64u){
+        for(uint k=lane;k<p.cols;k+=width){
             float a=weight(row,k);
             for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
                 v[t]=fma(x[p.xb+(tok+t)*p.cols+k],a,v[t]);
         }
     }
+#ifdef ROOTS_RAX_SUBGROUP
+    v=subgroupAdd(v);
+    if(subgroupElect())for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
+        y[p.yb+(tok+t)*p.rows+row]=v[t];
+#else
     accum[lane]=v;barrier();
     for(uint step=32u;step>0u;step>>=1u){
         if(lane<step)accum[lane]+=accum[lane+step];
@@ -122,4 +142,5 @@ void main(){
     }
     if(lane==0u)for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
         y[p.yb+(tok+t)*p.rows+row]=accum[0][t];
+#endif
 }
