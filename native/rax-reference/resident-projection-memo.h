@@ -18,7 +18,7 @@ class ResidentMemo {
         Allocation()=default;Allocation(const Allocation&)=delete;
         bool allocate(std::size_t n){
             if(cudaMalloc(&ptr,n)!=cudaSuccess){(void)cudaGetLastError();return false;}
-            if(cudaMemset(ptr,0,n)!=cudaSuccess){(void)cudaFree(ptr);ptr=nullptr;(void)cudaGetLastError();return false;}
+            if(cudaMemset(ptr,0,n)!=cudaSuccess||cudaDeviceSynchronize()!=cudaSuccess){(void)cudaFree(ptr);ptr=nullptr;(void)cudaGetLastError();return false;}
             return true;
         }
     };
