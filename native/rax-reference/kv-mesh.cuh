@@ -22,6 +22,16 @@ struct View {
     std::size_t token_stride, head_stride;
     Format format;
 };
+// Experimental same-kernel tail producer. Matrix rows use the existing
+// quantized View ABI. Memo rows must be independently exact-qualified.
+// Production admission must also prove norm, RoPE and KV-write semantics.
+struct ProjectedTail {
+    const float* activation=nullptr;
+    View key_weights{},value_weights{};
+    const float* key_memo=nullptr;
+    const float* value_memo=nullptr;
+    int token=-1,cols=0;
+};
 struct Params {
     const char* query;
     const char* mask; // optional, contiguous fp16 mask for one query/sequence
@@ -62,6 +72,16 @@ static __device__ __forceinline__ float read_component(
         float(reinterpret_cast<const std::int8_t*>(block+sizeof(__half))[component%32]);
 }
 
+static __device__ __forceinline__ float projected_component(
+    const ProjectedTail& tail,const View& weights,const float* memo,
+    int head,int component,int dims,Format cache_format){
+    float result=0;
+    if(memo)result=memo[std::size_t(head)*dims+component];
+    else for(int i=0;i<tail.cols;++i)
+        result=fmaf(tail.activation[i],read_component(weights,head,component,i),result);
+    return cache_format==Format::f16?__half2float(__float2half_rn(result)):result;
+}
+
 // Merge a new one-token/page state into (max, mass, weighted numerator).
 // Its numerator is kept relative to its own max; corrections are emitted
 // while the pipeline is running. Zero mass is an identity (including an
@@ -74,8 +94,8 @@ static __device__ __forceinline__ void coefficients(
     b=new_l==0.0f?0.0f:expf(new_m-m);
 }
 
-template<int MaxD>
-static __global__ void pipeline(Params p,float* partial) {
+template<int MaxD,bool Projected=false>
+static __global__ void pipeline(Params p,float* partial,ProjectedTail tail) {
     const int h=int(blockIdx.x), segment=int(blockIdx.y);
     const int kh=h/(p.heads/p.key_heads),vh=h/(p.heads/p.value_heads);
     const char* mask=p.mask?p.mask+std::size_t(h%p.mask_heads)*p.mask_head_stride:nullptr;
@@ -139,6 +159,17 @@ static __global__ void pipeline(Params p,float* partial) {
                 if(lane==0)biases[slot][t]=bias;
                 // A masked/padded cell must not touch uncommitted VMM bytes.
                 if(bias==-CUDART_INF_F)continue;
+                if constexpr(Projected){
+                    if(token==tail.token){
+                        // Supply produces the next tile while scoring and
+                        // accumulation consume older slots in the same CTA.
+                        for(int d=lane;d<p.dk;d+=32)
+                            keys[slot][t][d]=projected_component(tail,tail.key_weights,tail.key_memo,kh,d,p.dk,p.k.format);
+                        for(int d=lane;d<p.dv;d+=32)
+                            values[slot][t][d]=projected_component(tail,tail.value_weights,tail.value_memo,vh,d,p.dv,p.v.format);
+                        continue;
+                    }
+                }
                 for(int d=lane;d<p.dk;d+=32)keys[slot][t][d]=read_component(p.k,kh,token,d);
                 for(int d=lane;d<p.dv;d+=32)values[slot][t][d]=read_component(p.v,vh,token,d);
             }
@@ -238,23 +269,45 @@ static __global__ void merge(Params p,const float* partial) {
         out[j*32+lane]=l==0.0f?CUDART_NAN_F:numerator[j]/l;
 }
 
-template<int MaxD>
-inline cudaError_t launch_width(const Params& p,float* partial,cudaStream_t stream) {
-    pipeline<MaxD><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial);
+template<int MaxD,bool Projected=false>
+inline cudaError_t launch_width(const Params& p,float* partial,cudaStream_t stream,ProjectedTail tail={}) {
+    pipeline<MaxD,Projected><<<dim3(p.heads,p.segments),block_threads,0,stream>>>(p,partial,tail);
     auto status=cudaGetLastError();
     if(status!=cudaSuccess||p.segments==1)return status;
     merge<MaxD><<<p.heads,32,0,stream>>>(p,partial);
     return cudaGetLastError();
 }
-inline cudaError_t launch(const Params& p,float* partial,cudaStream_t stream) {
-    if(!p.query||!p.k.data||!p.v.data||!p.output||p.tokens<=0||
+inline bool valid(const Params& p,const float* partial){
+    return !(!p.query||!p.k.data||!p.v.data||!p.output||p.tokens<=0||
         p.heads<=0||p.key_heads<=0||p.value_heads<=0||p.mask_heads<=0||
         p.heads%p.key_heads||p.heads%p.value_heads||p.heads%p.mask_heads||p.segments<=0||
         p.segments>p.tokens||(p.segments>1&&!partial)||p.dk<=0||p.dv<=0||
-        p.dk>512||p.dv>512)return cudaErrorInvalidValue;
+        p.dk>512||p.dv>512);
+}
+inline cudaError_t launch(const Params& p,float* partial,cudaStream_t stream) {
+    if(!valid(p,partial))return cudaErrorInvalidValue;
     const int width=p.dk>p.dv?p.dk:p.dv;
     if(width<=128)return launch_width<128>(p,partial,stream);
     if(width<=256)return launch_width<256>(p,partial,stream);
     return launch_width<512>(p,partial,stream);
+}
+// Test route only; production graph hook does not infer this descriptor.
+inline cudaError_t launch_projected(const Params& p,const ProjectedTail& tail,float* partial,cudaStream_t stream){
+    if(!valid(p,partial)||!tail.activation||tail.cols<=0||tail.token<0||tail.token>=p.tokens||
+       (!tail.key_memo&&!tail.key_weights.data)||(!tail.value_memo&&!tail.value_weights.data)||
+       p.k.format==Format::q8_0||p.v.format==Format::q8_0)return cudaErrorInvalidValue;
+    auto valid_weights=[&](const View& w,const float* memo,int dims){
+        if(memo)return true;
+        if(w.format==Format::q8_0&&tail.cols%32)return false;
+        const auto row=w.format==Format::q8_0?std::size_t(tail.cols/32)*q8_block_bytes:
+            std::size_t(tail.cols)*(w.format==Format::f32?4:2);
+        return w.token_stride>=row&&w.head_stride>=std::size_t(dims)*w.token_stride;
+    };
+    if(!valid_weights(tail.key_weights,tail.key_memo,p.dk)||!valid_weights(tail.value_weights,tail.value_memo,p.dv))
+        return cudaErrorInvalidValue;
+    const int width=p.dk>p.dv?p.dk:p.dv;
+    if(width<=128)return launch_width<128,true>(p,partial,stream,tail);
+    if(width<=256)return launch_width<256,true>(p,partial,stream,tail);
+    return launch_width<512,true>(p,partial,stream,tail);
 }
 } // namespace roots::rax2::kv_mesh

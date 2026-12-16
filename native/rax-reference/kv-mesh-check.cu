@@ -20,7 +20,7 @@ struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
 static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
-                bool padded=false){
+                bool padded=false,bool projected=false,bool memo_value=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -65,6 +65,37 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     p.query_head_stride=dk*sizeof(float);p.output_head_stride=dv*sizeof(float);
     p.dk=dk;p.dv=dv;p.tokens=n;p.heads=heads;p.key_heads=kv_heads;p.value_heads=kv_heads;p.mask_heads=1;
     p.segments=segments;p.scale=1.0f/std::sqrt(float(dk));p.softcap=softcap;
+    // Old device KV tail deliberately differs from the expected producer
+    // result. A kernel reading the old tail cannot pass this oracle.
+    constexpr int cols=32;
+    std::vector<float> activation(cols),memo_v(kv_heads*dv);
+    std::vector<Q8> kw(kv_heads*dk),vw(kv_heads*dv);
+    Device<float> activation_device(projected?cols:0),memo_device(projected&&memo_value?memo_v.size():0);
+    Device<Q8> kw_device(projected?kw.size():0),vw_device(projected?vw.size():0);
+    mesh::ProjectedTail tail{};
+    if(projected){
+        if(quant||padded||all_mask||n<3)throw std::runtime_error("projected test geometry");
+        for(int i=0;i<cols;++i)activation[i]=float((i%11)-5)/16.f;
+        auto weights=[&](std::vector<Q8>& w,std::vector<float>& cache,int dims,float* memo){
+            for(int h=0;h<kv_heads;++h)for(int d=0;d<dims;++d){
+                auto& row=w[h*dims+d];row.d=__float2half_rn(1.f/32.f);
+                float value=0;
+                for(int i=0;i<cols;++i){
+                    row.qs[i]=std::int8_t((h*17+d*5+i*7)%29-14);
+                    value=std::fma(activation[i],float(row.qs[i])/32.f,value);
+                }
+                if(memo)memo[h*dims+d]=value;
+                cache[(h*n+n-1)*dims+d]=__half2float(__float2half_rn(value));
+            }
+        };
+        weights(kw,k,dk,nullptr);weights(vw,v,dv,memo_v.data());
+        activation_device.upload(activation);kw_device.upload(kw);vw_device.upload(vw);
+        if(memo_value)memo_device.upload(memo_v);
+        tail.activation=activation_device.p;tail.cols=cols;tail.token=n-1;
+        tail.key_weights={reinterpret_cast<const char*>(kw_device.p),sizeof(Q8),std::size_t(dk)*sizeof(Q8),mesh::Format::q8_0};
+        tail.value_weights={reinterpret_cast<const char*>(vw_device.p),sizeof(Q8),std::size_t(dv)*sizeof(Q8),mesh::Format::q8_0};
+        tail.value_memo=memo_device.p;
+    }
     Device<float> scratch(mesh::scratch_floats(p));
     auto compare=[&](){
     std::vector<float> result(heads*dv);
@@ -100,8 +131,9 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     std::printf("kv_mesh_check dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
         dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
     };
-    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
-    compare();
+    check(projected?mesh::launch_projected(p,tail,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
+    check(cudaDeviceSynchronize());compare();
+    if(projected)std::printf("rax_kv_mesh_live_projection_tile=validated memo_value=%d\n",int(memo_value));
     if(padded){
         // Capture addresses and launch geometry once. Change which cells are
         // visible without recapturing; both newly visible and retired cells
@@ -140,6 +172,8 @@ int main(){
         run(128,128,2049,7,false,false,false,0,true);
         run(256,256,2049,9,true,false,true,12,true);
         run(512,512,513,4,true,false,false,0,true);
+        run(64,96,257,1,false,false,false,0,false,true,false);
+        run(128,128,257,5,false,false,true,8,false,true,true);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
