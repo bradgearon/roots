@@ -687,14 +687,14 @@ public:
     }
     std::uint64_t backend_shadow_samples()const{return backend_shadow_samples_;}
     std::uint64_t backend_shadow_exact()const{return backend_shadow_exact_;}
-    void activate_backend(){
+    void activate_backend(bool prefer_reuse=false){
         require(mode_==4&&!auditing_&&!backend_active_,"RAX backend activation state");
         const char* reuse=std::getenv("ROOTS_RAX_FIXED_PREPARED_REUSE");
         const char* pairs=std::getenv("ROOTS_RAX_FIXED_NATIVE_PAIRS");
         const char* glu=std::getenv("ROOTS_RAX_FIXED_FUSED_GLU");
         backend_glu_=glu&&std::string_view(glu)=="1";
-        backend_pairs_=backend_glu_||(pairs&&std::string_view(pairs)=="1");
-        backend_reuse_=backend_pairs_||(reuse&&std::string_view(reuse)=="1");
+        backend_pairs_=backend_glu_||(pairs?std::string_view(pairs)=="1":prefer_reuse);
+        backend_reuse_=backend_pairs_||(reuse?std::string_view(reuse)=="1":prefer_reuse);
         previous_backend_=roots_rax_backend_set(&backend_hook_);
         backend_active_=true;
     }
