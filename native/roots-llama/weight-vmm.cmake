@@ -192,6 +192,12 @@ configure_file("${generated}.tmp" "${generated}" COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}")
 set_source_files_properties("${original}" TARGET_DIRECTORY ggml-cuda PROPERTIES HEADER_FILE_ONLY TRUE)
 target_sources(ggml-cuda PRIVATE "${generated}")
+# The generated CUDA backend includes the same CCCL TMA headers as the
+# standalone mesh qualification. Apply the host flag to CUDA sources.
+if(MSVC AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+  target_compile_options(ggml-cuda PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
+endif()
 target_include_directories(ggml-cuda PRIVATE "${ROOTS_LLAMA_SOURCE}/ggml/src/ggml-cuda" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(roots-llama PRIVATE ROOTS_LLAMA_WEIGHT_VMM=1)
 

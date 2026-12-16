@@ -90,6 +90,12 @@ if(ROOTS_RAX_CUDA)
   set_target_properties(rax-attention-evaluation-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   add_test(NAME rax-attention-evaluation-gpu COMMAND rax-attention-evaluation-cuda)
   add_executable(rax-kv-streaming-mesh-cuda kv-mesh-check.cu)
+  # CUDA 13.5 CCCL (cuda/barrier, cuda/ptx) requires the conforming
+  # MSVC host preprocessor. Forward through NVCC, not as a device flag.
+  if(MSVC AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    target_compile_options(rax-kv-streaming-mesh-cuda PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
+  endif()
   set_target_properties(rax-kv-streaming-mesh-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   add_test(NAME rax-kv-streaming-mesh-gpu COMMAND rax-kv-streaming-mesh-cuda)
   set_tests_properties(rax-kv-streaming-mesh-gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
