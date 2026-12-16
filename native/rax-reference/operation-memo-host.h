@@ -81,18 +81,22 @@ public:
     }
     // Same model/profile identity is enforced by the enclosing RAX
     // IndexedArchive. Payloads contain neither device addresses nor text.
-    std::vector<uint8_t> profile(size_t cap)const{
-        std::vector<uint8_t> out;const uint64_t magic=0x31504f584152ull; // RAXOP1
-        if(cap<16)return out;
-        out.reserve(std::min(cap,used_+16));out.resize(16);std::memcpy(out.data(),&magic,8);
+    void append_profile(std::vector<uint8_t>& out,size_t cap)const{
+        const uint64_t magic=0x31504f584152ull; // RAXOP1
+        if(cap<16)return;
+        const auto start=out.size();
+        out.reserve(start+std::min(cap,used_+16));out.resize(start+16);std::memcpy(out.data()+start,&magic,8);
         uint64_t count=0;
         for(const auto& r:records_){
             auto n=sizeof(Key)+r.bits.size();
-            if(n>cap-out.size())break;
+            if(n>cap-(out.size()-start))break;
             auto at=out.size();out.resize(at+n);std::memcpy(out.data()+at,r.key.data(),sizeof(Key));
             std::memcpy(out.data()+at+sizeof(Key),r.bits.data(),r.bits.size());++count;
         }
-        std::memcpy(out.data()+8,&count,8);return out;
+        std::memcpy(out.data()+start+8,&count,8);
+    }
+    std::vector<uint8_t> profile(size_t cap)const{
+        std::vector<uint8_t> out;append_profile(out,cap);return out;
     }
     size_t restore(const std::vector<uint8_t>& in,uint64_t tensors){
         if(in.size()<16)return 0;
