@@ -4,6 +4,7 @@
 // registered tensor views are unchanged. No dense weight expansion.
 #include "roots/rax.hpp"
 #include "../../../rax-reference/rax-residual-cpu.h"
+#include "../../../rax-reference/operation-memo-host.h"
 #include <cstdlib>
 #include "roots/projection.hpp"
 #include "../../../rax-reference/elastic-plan.h"
@@ -37,7 +38,7 @@ public:
     };
 private:
     std::shared_ptr<Pool> pool_;
-    uint64_t size_,row_;
+    uint64_t size_,row_,ordinal_=0,version_=0;
     std::vector<Part> parts_;
     void release()noexcept{
         for(auto& p:parts_){
@@ -84,11 +85,13 @@ public:
             try{allocate_parts(0);++pool_->spills;}
             catch(...){release();throw;}
         }
-        ++pool_->allocations;
+        ordinal_=++pool_->allocations;
     }
     ~WeightAllocation()override{release();}
     WeightAllocation(const WeightAllocation&)=delete;
     uint64_t row_bytes()const{return row_;}
+    uint64_t ordinal()const{return ordinal_;}
+    uint64_t version()const{return version_;}
     const std::vector<Part>& parts()const{return parts_;}
     void read(mem::bytes at,void* out,size_t n)override{
         ranges(at,n,[&](Part& p,uint64_t off,uint64_t dst,uint64_t len){
@@ -96,6 +99,8 @@ public:
         });
     }
     void write(mem::bytes at,const void* in,size_t n)override{
+        if(version_==UINT64_MAX)throw std::overflow_error("RAX immutable weight generation");
+        ++version_;
         ranges(at,n,[&](Part& p,uint64_t off,uint64_t src,uint64_t len){
             p.data->write(off,static_cast<const unsigned char*>(in)+src,mem::host_size(len));
         });
@@ -186,6 +191,9 @@ class Provider final:public mixed::TensorProvider {
     mem::RowWorkers workers_;
     roots::rax2::cpu::AdaptiveProjection cpu_kernel_;
     bool accelerated_=true;
+    roots::rax2::operation_memo::HostMemo memo_;
+    std::map<uint64_t,uint64_t> sealed_versions_;
+    size_t memo_limit_=0;
     std::vector<unsigned char> cpu_output_;
 #ifdef ROOTS_MOBILE_VULKAN
     std::unique_ptr<dma::RaxVulkanExecutor> gpu_;
@@ -265,6 +273,10 @@ public:
         if(gy_bytes_)try{owner_.release(gy_);}catch(...){}
     }
 #endif
+    void enable_operation_memo(size_t bytes){memo_limit_=bytes;memo_.limit(bytes);}
+    const roots::rax2::operation_memo::HostMemo& operation_memo()const{return memo_;}
+    size_t restore_operation_memo(const std::vector<uint8_t>& profile,uint64_t tensors){return memo_.restore(profile,tensors);}
+    void seal_weights(){sealed_versions_.clear();}
     uint64_t calls()const{return calls_;}
     uint64_t residual_calls()const{return cpu_kernel_.residual_calls();}
     uint64_t qualified_cpu_shapes()const{return cpu_kernel_.qualified();}
@@ -293,6 +305,25 @@ public:
             {mixed::locate(b,w.address),w.address.bytes,false},
             {mixed::locate(b,x.address),x.address.bytes,false},
             {mixed::locate(b,y.address),y.address.bytes,true}};
+        namespace memo=roots::rax2::operation_memo;
+        memo::Key key{};bool memoable=false,hit=false;
+        // Lookup before allocating or growing GPU scratch. An exact
+        // hit bypasses all transfers, kernel launches and weight reads.
+        if(memo_limit_&&!mixed::binding(b,w.address.object).writable){
+            f.with_allocations(bindings,[&](const auto& spans){
+                auto* allocation=dynamic_cast<WeightAllocation*>(spans[0].data);
+                if(!allocation||allocation->row_bytes()!=row_bytes)return;
+                auto [it,_]=sealed_versions_.try_emplace(allocation->ordinal(),allocation->version());
+                if(it->second!=allocation->version())return;
+                key={allocation->ordinal(),spans[0].offset,type,shape.n,shape.k,shape.m};
+                memoable=memo_.eligible(key,x.address.bytes,y.address.bytes);
+                if(memoable){
+                    hit=memo_.find(key,ptr(spans[1]),x.address.bytes,ptr(spans[2]),y.address.bytes);
+                    if(hit)spans[2].data->finish_mapped_write();
+                }
+            });
+            if(hit){++calls_;return;}
+        }
 #ifdef ROOTS_MOBILE_VULKAN
         bool gpu_ready=false;
         uint32_t gpu_chunk=0;
@@ -363,6 +394,7 @@ public:
             }else
 #endif
                 run_cpu();
+            if(memoable)memo_.save(key,input,x.address.bytes,output,y.address.bytes);
             spans[2].data->finish_mapped_write();
         });
         ++calls_;
