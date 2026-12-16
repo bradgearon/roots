@@ -133,3 +133,37 @@ device performance and memory before switching application traffic.
 Full RCT/RAX archive-level model orchestration, RCT Vulkan kernels,
 ONNX-to-Roots graph import and fully GPU-resident fused graphs remain separate tasks.
 No real-device speedup is asserted from host fixture tests.
+
+### RAX memo caches
+
+The standalone PLaMo resident owner uses the same desktop RAX prompt memo
+and indexed archive infrastructure. The operation memo uses immutable
+weight identity, byte offset, exact geometry and all input activation
+bits. A hit skips projection submission; it is not an answer cache.
+Complete prompt checkpoints include valid KV and terminal logits;
+partial prefix checkpoints exclude invalid or overwritten ring rows.
+
+Default lazy caps: 32 MiB prompt state and 48 MiB operation memo, clipped
+by memory headroom after model, KV, microbatch and native workspaces.
+Set `ROOTS_RAX_PROMPT_MEMO_MIB` or `ROOTS_RAX_OPERATION_MEMO_MIB` to 0
+for a cold benchmark. Use `--repeat 3` with `roots-mobile-plamo-check model`
+to compare cold and warm inference within one model owner.
+
+Cross-process persistence is opt-in with `ROOTS_RAX_PERSIST_DIR`. The
+archive is owner-local and may contain prompt-derived activations and
+KV state; use a private directory. Model and executable content hashes,
+context, batch, placement, driver and numerical settings identify the
+archive. Cross-process restore is restricted to fixed GPU residency or
+explicit FP32 CPU execution (`ROOTS_RAX_CPU_FP32=1`). It does not restore
+mixed-device or approximate CPU route state across launches.
+Vulkan native executable data uses the driver-specific pipeline cache
+under `ROOTS_RAX_NATIVE_CACHE_DIR` or the persistence directory's native
+subdirectory. No answer strings, raw device pointers or compiled model
+frontend are stored.
+
+The new cooperative Q4 prefill kernel is admitted per shape only after
+numeric comparison and measured improvement over the packed matvec
+kernel. `ROOTS_RAX_VK_GEMM=0` selects the existing packed path for
+comparison. Q6_K projections use packed-word vector decoding.
+Dense PLaMo does not have routed experts; the MoE expert-ready group and
+RCP expert promotion caches are not used by this graph.
