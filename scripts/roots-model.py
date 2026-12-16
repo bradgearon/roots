@@ -563,7 +563,7 @@ def service(a):
         engine=native_executable("roots-rax-host",a.host)
         cmd=[sys.executable,str(ROOT/"native/memory-fabric/serve-gemma-native.py"),"--backend","rax",
             "--exe",str(engine),"--gguf",str(source),"--port",str(a.port),"--selection",a.selection or "gpu@auto+elastic+workers",
-            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 512),*common]
+            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 4096),*common]
     else:
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
@@ -1919,7 +1919,7 @@ def run_resident(a):
     require(a.selection is None or isinstance(a.selection,str),"resident selection")
     a.selection=a.selection or "gpu@auto+elastic+workers"
     a.gpu_layers=a.gpu_layers or 30
-    a.context=a.context or (4096 if a.interactive else 512)
+    a.context=a.context or 4096
     a.threads=a.threads or 20
     a.threads_batch=a.threads_batch or 24
     a.exe=native_executable("roots-rax-host",a.host)
@@ -1962,9 +1962,10 @@ def run_resident(a):
                 content="".join(ch for ch in chunk if ch in "\n\t" or
                     (ord(ch)>=32 and not 127<=ord(ch)<=159))
                 print(content,end="",flush=True)
+            streaming=not a.benchmark
             if a.interactive:print("\n ROOTS  /  generating...\n",flush=True)
             result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0),
-                on_token=emit if a.interactive else None)
+                on_token=emit if streaming else None)
             telemetry=dict(result["telemetry"],tokens_predicted=result["tokens_predicted"],
                 tokens_evaluated=result["tokens_evaluated"])
             if quiet:
@@ -1974,7 +1975,7 @@ def run_resident(a):
                     reason="context capacity reached; relaunch with --context N" if not tokens else "explicit response limit reached; /tokens auto removes it"
                     print(" ["+reason+"]\n",flush=True)
             else:
-                if a.interactive:print(flush=True)
+                if streaming:print(flush=True)
                 else:print(result["content"],flush=True)
                 log("roots_resident_generation="+json.dumps(telemetry))
             return result
