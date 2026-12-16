@@ -45,7 +45,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         }
     };
     encode(k,kh,kq);encode(v,vh,vq);
-    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||i%7==0?
+    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(n>1&&i%7==0)?
         -INFINITY:float(i%5)*-0.125f);
     Device<float> dq(q.size()),ds(with_sink?sinks.size():0),out(heads*dv);
     Device<__half> dkh(quant?0:kh.size()),dvh(quant?0:vh.size()),dm(mask.size());
@@ -104,6 +104,7 @@ int main(){
     if(status!=cudaSuccess||!devices){std::puts("CUDA device unavailable");return 77;}
     try{
         run(64,96,1,1,false,false,true,0);
+        run(64,96,1,1,false,false,false,0);
         run(64,96,257,1,false,false,false,0);
         run(128,128,257,5,true,false,false,0);
         run(256,256,1025,8,false,false,true,12);

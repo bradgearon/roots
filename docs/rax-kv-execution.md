@@ -34,7 +34,6 @@ For a qualified feature map phi with exp(q dot k * scale) approximately phi(q)^T
 
 Use the existing persistent operation and routing infrastructure. Attention state memo keys must include model/layer/head, complete query and mask identity, page content version, scale/position/bias/softcap and numerical policy; verify full keys rather than trusting fingerprints or addresses. Store immutable summaries separately from query-dependent states; append invalidates only changed pages/ancestors. Bound storage by bytes and measured benefit, asynchronously checkpoint, and never block the token hot path on disk. Keep routing heat compatible only where safe; numerical records remain scoped to compatible execution. Quantized pages, selection, integral summaries and cross-device execution are follow-on work, not phase-one claims.
 
-## Streaming mesh policy
 
 See [Elastic streaming KV mesh](../native/rax-reference/KV-MESH.md). The opt-in `ROOTS_RAX_ATTENTION=mesh` policy runs supply/dequantization, QK shuffle reduction, and online integration concurrently on successive shared-memory tiles within a single CTA; adaptive independent CTA segments emit compact recursive states. This is the existing attention service, not a duplicate KV owner. Resident F16/F32/Q8_0 operands are borrowed directly. Stock and recursive policies remain available; full same-kernel RAX projection/memo publishers and remote DMA are follow-on work. Mesh numerical identity is isolated from both baseline policies.
 
@@ -70,3 +69,7 @@ Activity trace fields are scoped to a page generation and include operation, act
 ## Fixed-resident (dense) model lifecycle
 
 The small Gemma/fixed-resident path uses the same KV VMM owner as paged routed models. A fresh owner is created around each actual context allocation, including qualification and dense memo growth recreations. Metadata-only fitting and independent control contexts do not opt in. Existing stock/SWA cache layout and the pinned cache constructor still determine eligible device-local buffers; CPU or unsupported layouts are not advertised as elastic. Each owner starts with its own 256-cell commitment, grows before serial and batched decode, and is retired after its context. Dense readiness and completion report real KV ownership and byte/cell counters. Host serialized prefix snapshots remain disabled with elastic KV; exact projection memo is independent. Native GPU qualification on the intended small Gemma model is required.
+
+## Streaming mesh policy
+
+See [Elastic streaming KV mesh](../native/rax-reference/KV-MESH.md). The opt-in `ROOTS_RAX_ATTENTION=mesh` policy runs supply/dequantization, QK shuffle reduction, and online integration concurrently on successive shared-memory tiles within a single CTA; adaptive independent CTA segments emit compact recursive states. This is the existing attention service, not a duplicate KV owner. Resident F16/F32/Q8_0 operands are borrowed directly. Stock and recursive policies remain available; full same-kernel RAX projection/memo publishers and remote DMA are follow-on work. Mesh numerical identity is isolated from both baseline policies.

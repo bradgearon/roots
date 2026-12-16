@@ -72,8 +72,8 @@ or recursive for the corresponding baseline; unset it for stock.
 Standalone CUDA qualification:
 
     cmake -S native/rax-reference -B build/rax-mesh-check -DROOTS_RAX_CUDA=ON
-    cmake --build build/rax-mesh-check --config Release --target rax-kv-mesh-check
-    ctest --test-dir build/rax-mesh-check -C Release -R "^rax-kv-mesh$" --output-on-failure
+    cmake --build build/rax-mesh-check --config Release --target rax-kv-streaming-mesh-cuda
+    ctest --test-dir build/rax-mesh-check -C Release -R "^rax-kv-streaming-mesh-gpu$" --output-on-failure
 
 The test compares against independent double-precision dense attention for
 F16 and Q8_0, mixed query/value widths, GQA, odd histories, segmented and
@@ -97,3 +97,5 @@ Page/prefetch feedback can steer placement and retention, but never change
 exact attention scores or token causality. For cross-device pages use
 supported peer/transfer events rather than sharing raw pointers across
 address spaces. Keep persistence and migration out of the tile hot path.
+
+The fixed-resident Gemma path now uses the same real VMM owner as paged models. Rebuilding both `roots` and `roots-rax-host` is necessary to expose the new owner and attention readiness fields. The portable KV mesh/index checks remain separate from this CUDA kernel qualification target.
