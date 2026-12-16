@@ -187,6 +187,7 @@ struct ResidentOptions {
     bool memo_decode_only=false;
     unsigned sequence_lanes=1;
     unsigned prompt_memo_mib=32;
+    unsigned operation_disk_mib=512;
 };
 class Resident {
 #ifdef ROOTS_MOBILE_VULKAN
@@ -199,7 +200,7 @@ class Resident {
     std::unique_ptr<Session> session_;
     std::unique_ptr<roots::rax2::persist::Store> persistent_;
     uint64_t prompt_limit_=0,operation_limit_=0,queue_budget_=0,profile_cap_=0;
-    uint64_t persisted_op_revision_=0,persisted_prompt_revision_=0;
+    uint64_t persisted_op_revision_=0,persisted_prompt_revision_=0,operation_disk_limit_=0,profile_requested_=0;
     size_t restored_operation_records_=0;
     std::vector<uint8_t> persisted_routes_;
     std::filesystem::path cache_root_,plan_path_;
@@ -226,7 +227,7 @@ class Resident {
             model_id_=cache::content_id(path,cache_root_,log);dir.check_source();
             auto binary_id=options.build_identity.empty()?cache::content_id("/proc/self/exe",cache_root_,log):options.build_identity;
             std::ostringstream config;
-            config<<"ROOTS-DENSE-RAX-CACHE-6|"<<options.prompt_memo_mib<<'|'<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<options.sequence_lanes<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
+            config<<"ROOTS-DENSE-RAX-CACHE-7|"<<options.prompt_memo_mib<<'|'<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<options.sequence_lanes<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
             const char* exact=std::getenv("ROOTS_RAX_CPU_FP32");
             const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");
             const char* shared=std::getenv("ROOTS_RAX_VK_SHARED_REDUCTION");
@@ -261,7 +262,7 @@ class Resident {
             auto bytes=std::filesystem::file_size(path);
             std::ostringstream config;
             config<<base_identity_<<'|'<<route_<<'|'<<batch<<'|'<<session_->model().sequence_capacity()<<'|'<<prompt_limit_<<'|'<<operation_limit_
-                  <<'|'<<profile_cap_<<'|'<<pool_->gpu_range;
+                  <<'|'<<profile_cap_<<'|'<<operation_disk_limit_<<'|'<<pool_->gpu_range;
             for(auto part:pool_->layout)config<<'|'<<part;
             auto id=cache::digest(config.str());
             auto directory=cache_root_/id;cache::private_directory(directory);
@@ -286,6 +287,11 @@ class Resident {
                 [&](const auto& tokens,size_t count,const uint8_t* data,size_t n){
                     return session_->import_checkpoint(tokens,count,data,n);
                 });
+            if(operation_limit_&&operation_disk_limit_&&provider_->open_operation_disk(directory/"operations.rax",operation_disk_limit_,routes_restored)){
+                log<<"roots_rax_operation_disk=yes capacity_bytes="<<provider_->operation_memo().disk_capacity()
+                   <<" indexed_records="<<provider_->operation_memo().disk_entries()<<std::endl;
+                restored+=provider_->operation_memo().disk_entries();
+            }
             restored_operation_records_=restored;
             persistent_->mark_profile_restored(routes_restored);
             if(routes_restored){
@@ -310,18 +316,27 @@ class Resident {
             auto op_revision=provider_->operation_memo().revision();
             auto prompt_revision=session_->checkpoint_revision();
             bool prompt_dirty=prompt_revision!=persisted_prompt_revision_;
-            if(op_revision==persisted_op_revision_&&routes==persisted_routes_&&!prompt_dirty)return;
-            if(op_revision!=persisted_op_revision_||routes!=persisted_routes_){
+            const bool disk_operations=provider_->operation_memo().disk_capacity()!=0;
+            if(!disk_operations&&op_revision==persisted_op_revision_&&routes==persisted_routes_&&!prompt_dirty)return;
+            if(routes!=persisted_routes_||(!disk_operations&&op_revision!=persisted_op_revision_)){
                 const auto cap=profile_cap_-12-routes.size();
                 std::vector<uint8_t> data(12+routes.size());
                 std::memcpy(data.data()+12,routes.data(),routes.size());
-                provider_->operation_memo().append_profile(data,mem::host_size(cap));
+                if(!disk_operations)provider_->operation_memo().append_profile(data,mem::host_size(cap));
                 uint32_t header[]{profile_magic,uint32_t(routes.size()),uint32_t(data.size()-12-routes.size())};
                 std::memcpy(data.data(),header,12);
                 // Transfer ownership of one snapshot to the asynchronous
                 // writer instead of copying the full profile three times.
                 if(!persistent_->profile(std::move(data),true))return;
+                ++profile_requested_;
                 persisted_routes_=std::move(routes);persisted_op_revision_=op_revision;
+            }
+            if(disk_operations){
+                // Publish variable records only after the numerical profile
+                // they were computed under is durable. No large snapshot
+                // is copied just because the RAM LRU evicted a record.
+                if(!persistent_->wait_profile_flushed(profile_requested_))return;
+                if(provider_->commit_operation_disk())persisted_op_revision_=op_revision;
             }
             if(prompt_dirty){
                 bool ok=true;
@@ -330,6 +345,7 @@ class Resident {
                 },persisted_prompt_revision_);
                 if(ok)persisted_prompt_revision_=prompt_revision;
             }
+            if(op_revision==persisted_op_revision_&&!prompt_dirty&&routes==persisted_routes_&&disk_operations)return;
             std::clog<<"roots_rax_persistent_cache_queued=yes operation_records="<<provider_->operation_memo().entries()
                      <<" prompt_memo_bytes="<<session_->prompt_memo_bytes()<<std::endl;
         }catch(const std::exception& e){std::clog<<"roots_rax_cache_save_failed="<<e.what()<<std::endl;}
@@ -414,7 +430,20 @@ public:
         const auto desired=disk?std::min<uint64_t>(192*ep::mib,spare/2):0;
         const auto disk_reserve=desired>=3*(route_reserve+256*1024)?desired:0;
         queue_budget_=disk_reserve/3;
-        const auto available=spare-disk_reserve;
+        // Disk storage is a separate bounded tier, not a larger resident
+        // allocation. Reserve metadata and read scratch in the RAM plan.
+        uint64_t disk_index_reserve=0;
+#ifdef __linux__
+        if(disk_reserve){
+            std::error_code ec;const auto free=std::filesystem::space(cache_root_,ec).available;
+            const auto desired_ops=std::min<uint64_t>(1024*ep::mib,cache_limit("ROOTS_RAX_OPERATION_DISK_MIB",uint64_t(options.operation_disk_mib)*ep::mib));
+            if(!ec&&free>256*ep::mib&&spare-disk_reserve>32*ep::mib){
+                auto banks=std::min({desired_ops/(32*ep::mib),(free-256*ep::mib)/(32*ep::mib),(spare-disk_reserve)/(4*ep::mib)});
+                if(banks){operation_disk_limit_=banks*32*ep::mib;disk_index_reserve=(banks+2)*ep::mib;}
+            }
+        }
+#endif
+        const auto available=spare-disk_reserve-disk_index_reserve;
         prompt_limit_=std::min(cache_limit("ROOTS_RAX_PROMPT_MEMO_MIB",uint64_t(std::clamp(options.prompt_memo_mib,1u,64u))*ep::mib),available/3);
         operation_limit_=std::min(cache_limit("ROOTS_RAX_OPERATION_MEMO_MIB",48*ep::mib),available-prompt_limit_);
         if(queue_budget_){
@@ -422,7 +451,7 @@ public:
             operation_limit_=std::min<uint64_t>(operation_limit_,queue_budget_-route_reserve);
             profile_cap_=operation_limit_+route_reserve;
         }
-        const auto weight_budget=budget_-ram_runtime-scratch-merge-prompt_limit_-operation_limit_-disk_reserve;
+        const auto weight_budget=budget_-ram_runtime-scratch-merge-prompt_limit_-operation_limit_-disk_reserve-disk_index_reserve;
         pool_=std::make_shared<er::Pool>();
         pool_->ram_cap=weight_budget;pool_->total_cap=weight_budget;
         pool_->fraction=fraction;pool_->spill=select.elastic;
@@ -460,7 +489,7 @@ public:
         log<<"roots_rax_resident_loaded=yes ram_weight_bytes="<<pool_->ram_used
            <<" gpu_weight_bytes="<<pool_->gpu_used<<" spills="<<pool_->spills<<" route="<<route_<<std::endl;
         log<<"roots_rax_memo_limits=yes prompt_limit_bytes="<<prompt_limit_
-           <<" operation_limit_bytes="<<operation_limit_<<" allocated_bytes=0"<<std::endl;
+           <<" operation_limit_bytes="<<operation_limit_<<" operation_disk_limit_bytes="<<operation_disk_limit_<<" allocated_bytes=0"<<std::endl;
         if(save_plan&&(!fraction||pool_->gpu_used)&&!pool_->spills)
             log<<"roots_rax_device_profile="<<(roots::rax2::resident_cache::write_fraction(plan_path_,pool_->fraction)?"saved":"write_failed")
                <<" gpu_fraction="<<pool_->fraction<<std::endl;
