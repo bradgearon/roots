@@ -90,6 +90,7 @@ std::string info(){
     std::ostringstream out;
     out<<"runtime=roots-rax-native backend="<<resident->route()
        <<" workers="<<resident->workers()<<" batch_capacity="<<resident->session().model().batch_capacity()
+       <<" sequence_lanes="<<resident->session().model().sequence_capacity()
        <<" resident_bytes="<<resident->session().model().resident_bytes()
        <<" kv_bytes="<<resident->session().model().kv_bytes()
        <<" ram_weight_bytes="<<resident->memory().ram_used<<" gpu_weight_bytes="<<resident->memory().gpu_used
@@ -138,7 +139,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
         AndroidLogBuffer buffer;std::ostream log(&buffer);
         // 512 is a workload cap, not a context limit. Long inputs still
         // prefill in the largest fitting chunks without a 2048-token arena.
-        plamo::ResidentOptions options{directory,build_identity(),512,true};
+        plamo::ResidentOptions options{directory,build_identity(),512,true,4};
         // Retain the old translation contract: up to 3000 prompt tokens
         // plus 512 output tokens. No fixed 512-token CLI smoke-test limit.
         unsigned context=4096;
@@ -211,4 +212,83 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_wds_sixstars_contextoverlay_Roo
             (unsigned long long)(exec.residual_calls()-residual),(unsigned long long)(exec.qualified_cpu_shapes()-qualified),resident->session().model().config().context,resident->session().model().batch_capacity(),allowed,getpriority(PRIO_PROCESS,0));
         return bytes(e,r.text);
     }catch(const std::exception& ex){fail(e,ex);return nullptr;}catch(...){fail_unknown(e);return nullptr;}
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxTranslationNative_generateBatch(
+        JNIEnv* e,jclass,jobjectArray input,jobject listener){
+    std::lock_guard lock(gate);
+    try{
+        if(!resident||!input||!listener)throw std::invalid_argument("RAX batch not initialized");
+        const size_t n=size_t(e->GetArrayLength(input));
+        if(!n||n>8)throw std::invalid_argument("RAX batch extent");
+        auto cls=e->GetObjectClass(listener);if(!cls)return;
+        auto prefix=e->GetMethodID(cls,"onPrefix","(I[B)V");
+        if(!prefix||e->ExceptionCheck()){e->DeleteLocalRef(cls);return;}
+        auto done=e->GetMethodID(cls,"onComplete","(I[B[J)V");
+        if(!done||e->ExceptionCheck()){e->DeleteLocalRef(cls);return;}
+        auto error=e->GetMethodID(cls,"onError","(ILjava/lang/String;)V");
+        e->DeleteLocalRef(cls);if(!error||e->ExceptionCheck())return;
+        std::vector<std::string> prompts;std::vector<unsigned> limits;std::vector<size_t> ids;
+        for(size_t i=0;i<n;++i){
+            try{
+                auto a=static_cast<jbyteArray>(e->GetObjectArrayElement(input,jsize(i)));
+                if(e->ExceptionCheck())return;
+                const auto len=a?e->GetArrayLength(a):0;
+                if(len<=0||len>32768){if(a)e->DeleteLocalRef(a);throw std::invalid_argument("RAX prompt byte extent");}
+                std::string p(size_t(len),'\0');
+                e->GetByteArrayRegion(a,0,len,reinterpret_cast<jbyte*>(p.data()));e->DeleteLocalRef(a);
+                if(e->ExceptionCheck())return;
+                auto count=resident->session().tokenizer().encode(p,true,true).size();
+                auto context=resident->session().model().config().context;
+                if(!count||count>3000||count>=context)throw std::invalid_argument("RAX prompt exceeds supported context");
+                prompts.push_back(std::move(p));limits.push_back(unsigned(std::min<size_t>(512,context-count)));ids.push_back(i);
+            }catch(const std::invalid_argument&){
+                auto msg=e->NewStringUTF("Invalid translation prompt or context");
+                if(!msg||e->ExceptionCheck())return;
+                e->CallVoidMethod(listener,error,jint(i),msg);e->DeleteLocalRef(msg);if(e->ExceptionCheck())return;
+            }
+        }
+        auto capacity=std::min(resident->session().model().sequence_capacity(),resident->session().model().batch_capacity());
+        for(size_t base=0;base<prompts.size();base+=capacity){
+            const auto count=std::min<size_t>(capacity,prompts.size()-base);
+            const auto& exec=resident->execution();
+            const auto hits=exec.operation_memo().hits(),lookups=exec.operation_memo().lookups(),cpu=exec.cpu_rows(),gpu=exec.gpu_calls();
+            const auto cpu_ms=exec.cpu_ms(),gpu_ms=exec.gpu_ms(),attention=resident->session().model().attention_ms();
+            auto start=Clock::now();
+            std::vector<size_t> sent(count);std::vector<Clock::time_point> last(count,start);
+            auto emit=[&](size_t lane,std::string_view text){
+                auto now=Clock::now();
+                if(text.size()<=sent[lane]||(sent[lane]&&now-last[lane]<std::chrono::milliseconds(40)))return;
+                auto payload=bytes(e,text);if(!payload||e->ExceptionCheck())throw std::runtime_error("RAX batch stream allocation");
+                e->CallVoidMethod(listener,prefix,jint(ids[base+lane]),payload);e->DeleteLocalRef(payload);
+                if(e->ExceptionCheck())throw std::runtime_error("RAX batch stream callback");
+                sent[lane]=text.size();last[lane]=now;
+            };
+            auto finish=[&](size_t lane,const plamo::Completion& result){
+                auto payload=bytes(e,result.text);auto timings=e->NewLongArray(9);
+                if(!payload||!timings||e->ExceptionCheck())throw std::runtime_error("RAX batch result allocation");
+                // Projection counts are batch-wide and logged once below.
+                jlong stats[9]={used?1:0,0,jlong(std::lround(result.tokenize_ms)),jlong(std::lround(result.prefill_ms)),
+                    jlong(std::lround(result.decode_ms)),jlong(result.prompt_tokens.size()),jlong(result.tokens.size()),
+                    jlong(resident->workers()),jlong(result.prefill_tokens_reused)};
+                e->SetLongArrayRegion(timings,0,9,stats);
+                if(!e->ExceptionCheck())e->CallVoidMethod(listener,done,jint(ids[base+lane]),payload,timings);
+                e->DeleteLocalRef(timings);e->DeleteLocalRef(payload);
+                if(e->ExceptionCheck())throw std::runtime_error("RAX batch completion callback");
+                __android_log_print(ANDROID_LOG_INFO,tag,"sequence_complete lane=%zu prompt_tokens=%zu reused=%u generated_tokens=%zu prefill_ms=%.3f decode_ms=%.3f",
+                    lane,result.prompt_tokens.size(),result.prefill_tokens_reused,result.tokens.size(),result.prefill_ms,result.decode_ms);
+            };
+            auto results=resident->complete_many(std::span<const std::string>(prompts).subspan(base,count),
+                std::span<const unsigned>(limits).subspan(base,count),emit,finish);
+            size_t generated=0,reused=0,prompt_count=0;
+            for(const auto& x:results){generated+=x.tokens.size();reused+=x.prefill_tokens_reused;prompt_count+=x.prompt_tokens.size();}
+            const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            used=true;
+            __android_log_print(ANDROID_LOG_INFO,tag,"screen_batch sequences=%zu backend=%s prompt_tokens=%zu reused=%zu generated_tokens=%zu elapsed_ms=%.3f aggregate_tokens_per_second=%.3f operation_hits=%llu/%llu cpu_rows=%llu gpu_dispatches=%llu projection_cpu_ms=%.3f projection_gpu_ms=%.3f attention_ms=%.3f persistence_enqueue_ms=%.3f",
+                count,resident->route().c_str(),prompt_count,reused,generated,elapsed,elapsed>0?1000*generated/elapsed:0,
+                (unsigned long long)(exec.operation_memo().hits()-hits),(unsigned long long)(exec.operation_memo().lookups()-lookups),
+                (unsigned long long)(exec.cpu_rows()-cpu),(unsigned long long)(exec.gpu_calls()-gpu),exec.cpu_ms()-cpu_ms,
+                exec.gpu_ms()-gpu_ms,resident->session().model().attention_ms()-attention,results.front().persist_ms);
+        }
+    }catch(const std::exception& ex){fail(e,ex);}catch(...){fail_unknown(e);}
 }
