@@ -563,7 +563,7 @@ def service(a):
         engine=native_executable("roots-rax-host",a.host)
         cmd=[sys.executable,str(ROOT/"native/memory-fabric/serve-gemma-native.py"),"--backend","rax",
             "--exe",str(engine),"--gguf",str(source),"--port",str(a.port),"--selection",a.selection or "gpu@auto+elastic+workers",
-            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 512),*common]
+            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 4096),*common]
     else:
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
@@ -1919,12 +1919,12 @@ def run_resident(a):
     require(a.selection is None or isinstance(a.selection,str),"resident selection")
     a.selection=a.selection or "gpu@auto+elastic+workers"
     a.gpu_layers=a.gpu_layers or 30
-    a.context=a.context or 512
+    a.context=a.context or 4096
     a.threads=a.threads or 20
     a.threads_batch=a.threads_batch or 24
     a.exe=native_executable("roots-rax-host",a.host)
-    tokens=a.tokens or (min(256,a.context//2) if a.interactive else 128)
-    require(1<=tokens<=1024 and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
+    tokens=0 if a.tokens is None else max(0,a.tokens)
+    require((a.tokens is None or a.tokens>=-1) and tokens<=a.context and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
         1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
     quiet=a.interactive and not getattr(a,"verbose",False)
     # Keep the native protocol and all diagnostics available, but out of the
@@ -1950,6 +1950,9 @@ def run_resident(a):
         decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
         startup=time.monotonic()-start
         log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
+        if not a.benchmark or not tokens:
+            require(decoder.status_data.get("token_streaming")=="yes" and decoder.status_data.get("automatic_prediction_budget")=="yes",
+                "resident RAX host is outdated; rebuild roots-rax-host for token streaming and automatic generation")
         # Never make a chat UI silently become a raw completion UI.
         if a.interactive and a.prompt_mode=="chat":
             require(decoder.status_data.get("chat_template_supported")=="yes",
@@ -1958,21 +1961,25 @@ def run_resident(a):
             print(f" Ready in {startup:.1f}s  |  {decoder.capacity:,} context  |  {a.prompt_mode} mode")
             print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
-            result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0))
+            def emit(chunk):
+                content="".join(ch for ch in chunk if ch in "\n\t" or
+                    (ord(ch)>=32 and not 127<=ord(ch)<=159))
+                print(content,end="",flush=True)
+            streaming=not a.benchmark
+            if a.interactive:print("\n ROOTS  /  generating...\n",flush=True)
+            result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0),
+                on_token=emit if streaming else None)
             telemetry=dict(result["telemetry"],tokens_predicted=result["tokens_predicted"],
                 tokens_evaluated=result["tokens_evaluated"])
             if quiet:
                 log("roots_resident_generation="+json.dumps(telemetry))
-                print(f"\n ROOTS  /  {telemetry['tokens_per_second']:.1f} tok/s  |  {result['tokens_predicted']} tokens",flush=True)
-                # Avoid letting model-produced terminal control characters
-                # alter the prompt or terminal state. Preserve normal Unicode.
-                content="".join(ch for ch in result["content"] if ch in "\n\t" or
-                    (ord(ch)>=32 and not 127<=ord(ch)<=159))
-                print("\n"+content.strip()+"\n",flush=True)
-                if not result["stop"] and result["tokens_predicted"]>=tokens:
-                    print(" [output limit reached; /tokens N to adjust]\n",flush=True)
+                print(f"\n\n ROOTS  /  {telemetry['tokens_per_second']:.1f} tok/s  |  {result['tokens_predicted']} tokens\n",flush=True)
+                if not result["stop"]:
+                    reason="context capacity reached; relaunch with --context N" if not tokens else "explicit response limit reached; /tokens auto removes it"
+                    print(" ["+reason+"]\n",flush=True)
             else:
-                print(result["content"],flush=True)
+                if streaming:print(flush=True)
+                else:print(result["content"],flush=True)
                 log("roots_resident_generation="+json.dumps(telemetry))
             return result
         if a.interactive:
@@ -1981,7 +1988,7 @@ def run_resident(a):
                 cmd=line.strip()
                 if cmd in ("/quit","/exit"):break
                 if cmd=="/help":
-                    print(" /stats  last generation metrics\n /log    native diagnostic log\n /tokens N  response token limit\n /quit   exit\n Prompts are independent; no conversation history is retained.",flush=True)
+                    print(" /stats  last generation metrics\n /log    native diagnostic log\n /tokens auto|N  automatic or explicit response budget\n /quit   exit\n Prompts are independent; no conversation history is retained.",flush=True)
                     continue
                 if cmd=="/stats":
                     print(json.dumps(last["telemetry"],indent=2) if last else " No generation yet.",flush=True)
@@ -1991,13 +1998,14 @@ def run_resident(a):
                     continue
                 if cmd.startswith("/tokens "):
                     try:
-                        new_tokens=int(cmd.split(maxsplit=1)[1])
-                        if not 1<=new_tokens<=min(1024,decoder.capacity-1):raise ValueError()
+                        value=cmd.split(maxsplit=1)[1]
+                        new_tokens=0 if value=="auto" else int(value)
+                        if not 0<=new_tokens<decoder.capacity:raise ValueError()
                     except ValueError:
-                        print(f" Use /tokens N (1-{min(1024,decoder.capacity-1)}; prompt must also fit context).",flush=True)
+                        print(f" Use /tokens auto or /tokens N (1-{decoder.capacity-1}; prompt must also fit context).",flush=True)
                         continue
                     tokens=new_tokens
-                    print(f" Response limit: {tokens} tokens.",flush=True)
+                    print(f" Response budget: {tokens} tokens." if tokens else " Response budget: automatic (until EOS or context capacity).",flush=True)
                     continue
                 if not cmd:continue
                 try:

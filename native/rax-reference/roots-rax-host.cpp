@@ -24,6 +24,13 @@ std::string unhex(std::string_view h){
     return out;
 }
 void error(const char* code){std::cout<<"rax_api_error code="<<code<<std::endl;}
+void delta(std::string_view text){std::cout<<"rax_api_delta content_hex="<<hex(text)<<std::endl;}
+bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ");}
+unsigned prediction_budget(unsigned requested,std::size_t prompt,unsigned capacity){
+    if(prompt>=capacity)throw RequestError("prompt fills context");
+    if(requested>capacity-prompt)throw RequestError("prediction count exceeds available context");
+    return requested?requested:unsigned(capacity-prompt);
+}
 void reply(const Completion& c){
     std::cout<<"rax_api_result prompt_tokens="<<c.prompt_tokens<<" generated="<<c.tokens.size()
         <<" prefill_ms="<<c.prefill_ms<<" decode_ms="<<c.decode_ms
@@ -48,6 +55,9 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.dense_worker_telemetry)std::cout<<" worker_dma_bytes="<<c.worker_dma_bytes
+        <<" worker_prefetch_bytes="<<c.worker_prefetch_bytes<<" worker_evictions="<<c.worker_evictions
+        <<" worker_resident_bytes="<<c.worker_resident_bytes<<" worker_budget_bytes="<<c.worker_budget_bytes;
     if(!c.execution_route.empty())std::cout<<" execution_route="<<c.execution_route<<" rax_profile="<<c.rax_profile
         <<" rax_host_submissions="<<c.rax_host_submissions;
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
@@ -85,12 +95,14 @@ int main(int argc,char** argv)try{
             if(line.size()>512*1024){error("request_extent");continue;}
             if(line=="status"){model.dense_reconcile(argv[1],mp);model.dense_status("rax_api_status");continue;}
             if(!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
-               !line.starts_with("chat ")&&!line.starts_with("formatted ")){error("unknown_command");continue;}
+               !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!streaming_command(line)){error("unknown_command");continue;}
             if(model.dense_reconcile(argv[1],mp))model.dense_status("rax_api_replanned");
             if(model.dense_pressure()){error("vram_pressure");continue;}
             try{
                 std::istringstream in(line);std::string op;unsigned n=0;
-                if(!(in>>op>>n)||!n||n>1024)throw RequestError("prediction count");
+                if(!(in>>op>>n)||n>model.context_capacity())throw RequestError("prediction count");
+                const bool streaming=op.starts_with("stream_");
+                if(streaming)op.erase(0,7);
                 std::vector<Token> tokens;
                 if(op=="tokens"){
                     long long t=0;
@@ -104,7 +116,8 @@ int main(int argc,char** argv)try{
                     if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
                     tokens=model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                 }
-                reply(model.complete_dense(tokens,n));
+                n=prediction_budget(n,tokens.size(),model.context_capacity());
+                reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{}));
             }catch(const ChatTemplateError&){error("chat_template_unsupported");}
             catch(const RequestError&){error("invalid_request");}
         }
@@ -182,7 +195,7 @@ int main(int argc,char** argv)try{
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
                 if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
-                    !line.starts_with("chat ")&&!line.starts_with("formatted ")){
+                    !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!streaming_command(line)){
                     error("unknown_command");continue;
                 }
                 if(!reconcile(resumed)){
@@ -196,7 +209,9 @@ int main(int argc,char** argv)try{
                 if(free_gpu()<next.floor){error("vram_pressure");continue;}
                 try{
                     std::istringstream in(line);std::string op;unsigned n=0;
-                    if(!(in>>op>>n)||!n||n>1024)throw RequestError("prediction count");
+                    if(!(in>>op>>n)||n>model.context_capacity())throw RequestError("prediction count");
+                const bool streaming=op.starts_with("stream_");
+                if(streaming)op.erase(0,7);
                     std::vector<Token> tokens;
                     if(op=="complete"||op=="chat"||op=="formatted"){
                         std::string h,extra;
@@ -211,7 +226,8 @@ int main(int argc,char** argv)try{
                         }
                         if(!in.eof())throw RequestError("invalid token");
                     }
-                    reply(model.complete(epoch,executor,tokens,n));
+                    n=prediction_budget(n,tokens.size(),model.context_capacity());
+                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{}));
                 }catch(const ChatTemplateError&){error("chat_template_unsupported");}
                 catch(const RequestError&){error("invalid_request");}
                 // Device/graph/ownership errors terminate the child. No

@@ -11,6 +11,14 @@ constexpr Route select(bool known,bool routed,std::size_t qualified_experts,
     if(!allow_fixed)return Route::unsupported;
     return routed?Route::fixed_routed:Route::fixed_dense;
 }
+constexpr const char* connector_name(Route route) noexcept {
+    switch(route){
+        case Route::fixed_dense:return "dense_weight_connector";
+        case Route::fixed_routed:return "resident_routed_connector";
+        case Route::paged_routed:return "routed_expert_connector";
+        default:return "unsupported";
+    }
+}
 constexpr bool fixed(Route route) noexcept {
     return route==Route::fixed_dense||route==Route::fixed_routed;
 }
