@@ -513,7 +513,10 @@ public:
         if(disk_reserve)initialize_archive(path,context,batch,log);
         else if(disk)log<<"roots_rax_persistent_cache=no reason=memory_headroom"<<std::endl;
     }
-    ~Resident(){save_memos();if(provider_)provider_->drain_operation_disk();}
+    ~Resident(){
+        save_memos();
+        if(provider_&&!provider_->drain_operation_disk()&&disk_profile_only_)save_memos();
+    }
     Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={},const TextCallback& text_callback={}){
         auto result=session_->complete(prompt,limit,progress,text_callback);
         const auto persist_start=std::chrono::steady_clock::now();
