@@ -476,7 +476,9 @@ static std::vector<float> floats(const Bytes& x){
     need(x.size()%4==0,"float payload");std::vector<float> a(x.size()/4);std::memcpy(a.data(),x.data(),x.size());return a;
 }
 static void decode_row(const Tensor& t,const Bytes& data,std::size_t row,float* out){
-    const auto width=t.ne[0],stride=t.row_bytes();const auto* p=data.data()+row*stride;
+    const std::int64_t width=t.ne[0];
+    const std::size_t stride=t.row_bytes();
+    const auto* p=data.data()+row*stride;
     if(t.type==GGML_TYPE_F32)std::memcpy(out,p,std::size_t(width)*4);
     else{auto* traits=ggml_get_type_traits(t.type);need(traits&&traits->to_float,"model weight decoder");traits->to_float(p,out,width);}
 }
