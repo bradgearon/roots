@@ -38,6 +38,7 @@ final class AutoSceneSurfaceManager {
     private List<AutoOverlaySceneView.TextItem> lastPaint = Collections.emptyList();
     private AutoWindowTarget lastPaintTarget;
     private boolean hasPaint;
+    private long lastGeometryVersion=Long.MIN_VALUE;
 
     AutoSceneSurfaceManager(AccessibilityService service, AutoScenePresentation presentation) {
         this.service = service;
@@ -92,14 +93,18 @@ final class AutoSceneSurfaceManager {
         return true;
     }
     void present(List<AutoOverlaySceneView.TextItem> items) {
+        present(items,lastGeometryVersion);
+    }
+    void present(List<AutoOverlaySceneView.TextItem> items,long geometryVersion) {
         if(target==null){releaseAttached();removeFallback();lastPaint=Collections.emptyList();hasPaint=false;return;}
-        if(samePaint(items)&&(items.isEmpty()||attached!=null||fallback!=null))return;
+        if(lastGeometryVersion==geometryVersion&&samePaint(items)&&(items.isEmpty()||attached!=null||fallback!=null))return;
+        lastGeometryVersion=geometryVersion;
         lastPaint = Collections.unmodifiableList(new ArrayList<>(items));
         lastPaintTarget=target;hasPaint=true;
         if (attached != null) {
             try {
                 if (items.isEmpty()) attached.present(items);
-                else attached.present(items, target);
+                else attached.present(items, target,geometryVersion);
                 return;
             } catch (RuntimeException error) {
                 attachFailed = true;
@@ -118,7 +123,7 @@ final class AutoSceneSurfaceManager {
                         service, target, presentation,
                         () -> onAttachedFailure(attachedId, generation));
                 attached = created;
-                created.present(items, target);
+                created.present(items, target,geometryVersion);
                 removeFallback();
                 lastError = "";
                 return;

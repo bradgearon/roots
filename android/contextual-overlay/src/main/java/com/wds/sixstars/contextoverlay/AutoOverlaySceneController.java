@@ -453,7 +453,7 @@ final class AutoOverlaySceneController {
 
         // The scene is one touchless window-attached GPU surface (API 34+),
         // or the existing FLAG_NOT_TOUCHABLE WindowManager fallback.
-        surfaces.present(painted);
+        surfaces.present(painted,positions.version());
         renderEmotions(palette,present);
         for (String key : new HashSet<>(controls.keySet())) {
             if (!present.contains(key)) removeControls(key);
@@ -666,6 +666,7 @@ final class AutoOverlaySceneController {
         positions.clear();
         clearEmotionAnchors();emotionScores=Map.of();
         activeTranslations.clear();
+        partials.clear();
         for (String id : new HashSet<>(controls.keySet())) removeControls(id);
         visibleCount = 0;
         surfaces.clear();
