@@ -1,0 +1,41 @@
+name: Roots SDK platform build
+on:
+  push:
+    branches: [feature/roots-sdk]
+    paths:
+      - 'sdk/**'
+      - 'native/roots-runtime/**'
+      - 'native/rax-reference/**'
+      - 'native/android-model-api/**'
+      - '.github/workflows/roots-sdk-platforms.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python sdk/Build.py --backend cpu --tensor-only --parallel 2
+  android:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cpu, vulkan]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Cross-build Android native package
+        shell: bash
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          python3 sdk/Build.py --backend ${{ matrix.backend }} --ndk "$ndk" --parallel 2

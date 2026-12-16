@@ -1,61 +1,80 @@
-# Roots SDK — Windows x64 CUDA (development release)
+# Roots SDK — multi-platform development distribution
 
-The SDK is the production-oriented build area. Canonical application entry points are in
-`apps/cli` and `apps/rax-host`; resident model ownership is in `src/model`;
-the KV page, index, retrieval, activity, quantization and attention code is in `src/kv`.
-RAX numerical kernels, plans and memo layout are in `src/rax`; persistent archives
-and CPU/audio projection memo owners are in `src/storage`.
-Old native entry files and KV headers are compatibility includes, not duplicate implementations.
+The SDK has one source tree and separate platform/backend builds. Canonical
+CLI and resident host sources are in apps, with model, RAX, storage and KV
+implementations in src. The existing RCT, memory fabric, Roots::Runtime and
+platform adapters are built directly, not copied into another runtime.
 
-The relocated RAX numerical library, existing RCT compiler, memory fabric, Roots::Runtime,
-GGML adapter and qualification targets are intentionally built from their existing
-source projects. Do not copy them into another cache or graph implementation.
+## Profiles
+
+| Platform | CPU | CUDA | Vulkan |
+| --- | --- | --- | --- |
+| Windows x64 | stock GGUF and tensor runtime | resident RAX, RCT, experimental mesh | stock GGUF and tensor runtime |
+| Linux x64/arm64 | stock GGUF and tensor runtime | resident RAX port (qualification required) | stock GGUF and tensor runtime |
+| macOS arm64/x64 | stock CPU GGUF and tensor runtime | unsupported | requires a compatible Vulkan SDK/loader; unqualified |
+| Android arm64-v8a/x86_64 | native projection API | unsupported | Vulkan memory/copy plus CPU projection |
+
+CPU/Vulkan desktop paths do not provide CUDA memo/mesh parity. Android's
+native projection API does not provide complete GGUF generation; it explicitly
+rejects completion. Optional ONNX Runtime requires the matching extracted AAR.
+The Windows RCT full decoder is not included on Linux yet. iOS is not included.
 
 ## Build
 
-Requirements: Windows x64, VS 2022 C++ tools, CMake 3.24+, CUDA toolkit supporting
-the requested architectures (default 86 and 120), and the clean pinned llama.cpp
-b11960 checkout (commit 8642541b255bfb5dc39cd351a178be09013a55d6).
-Use a separate clean checkout; the existing adapter's numerical identity and
-upstream pin remain in force.
+CMake 3.24+, a C++20 compiler, Python 3 (build orchestration only), plus the
+appropriate backend SDK. Desktop GGUF requires a clean pinned llama.cpp
+b11960 checkout (8642541b255bfb5dc39cd351a178be09013a55d6). CUDA default
+architectures are 86 and 120; override for other GPUs/toolkits.
 
-From the repository root:
+Windows CUDA (from repo root):
 
-    powershell -ExecutionPolicy Bypass -File sdk/Build.ps1 -LlamaSource C:\src\llama.cpp
+    .\sdk\Build.ps1 -LlamaSource C:\src\llama.cpp
 
-Build intermediates: `build/roots-sdk`. The publish directory is
-`dist/roots-windows-x64`. The installer stages and smoke-tests the binaries
-before replacing the package. A previous package is retained as a backup.
-Do not distribute the build directory.
+Linux CUDA or CPU:
+
+    python3 sdk/Build.py --backend cuda --llama-source /src/llama.cpp
+    python3 sdk/Build.py --backend cpu --llama-source /src/llama.cpp
+
+Vulkan desktop (stock GGML backend):
+
+    python3 sdk/Build.py --backend vulkan --llama-source /src/llama.cpp
+
+Portable tensor-only (no llama dependency):
+
+    python3 sdk/Build.py --backend cpu --tensor-only
+
+Android NDK cross-build from Windows, Linux or macOS:
+
+    python3 sdk/Build.py --backend vulkan --ndk /path/to/ndk --abi arm64-v8a
+
+Add --llama-source for local GGUF metadata sources or --ort-root for ONNX.
+Use adb to push bin and run roots-mobile-packed-check, roots-mobile-dma-check
+(and roots-mobile-dma-check vulkan), roots-mobile-gguf-check and the API on
+the actual device. Cross compilation does not establish device performance.
+
+Each build has separate intermediates at build/roots-sdk-PLATFORM-BACKEND and
+a staged package at dist/roots-PLATFORM-BACKEND. A tensor-only package has
+a -tensor suffix. The publisher never deletes a previous working package
+before the replacement has built, installed and passed applicable smoke tests.
 
 ## End-user usage
 
-Copy the whole publish directory, including bin and share, to any location.
-A compatible NVIDIA driver and Microsoft Visual C++ runtime are required.
-Model files are user-supplied; no weights or persistent user caches ship.
-Raw run requires no Python. Shape-specialized NVRTC compilation requires the matching build toolkit headers; if absent, the runtime falls back to compiled kernels (existing compatible cached images may still be reused). Raw serve uses the bundled loopback HTTP transport
-with a Python 3 installation (standard library only). No API key is invented.
+Copy the entire package. CPU and native CUDA inference are C++; raw CUDA
+HTTP serve uses the bundled standard-library Python transport. Linux expects
+compatible system libraries and CUDA toolkit runtime; Windows packages
+redistributable CUDA DLLs and requires the NVIDIA driver/MSVC runtime.
+CUDA runtime specialization requires matching toolkit headers; compiled
+kernels remain as fallback. Vulkan requires the platform loader and driver.
 
-    bin\roots.exe run --model D:\models\gemma.gguf --interactive --elastic-kv --context 8192
-    bin\roots.exe serve --model D:\models\gemma.gguf --elastic-kv --port 18083
-    bin\roots.exe runtime info
-    bin\roots.exe rct --help
+    bin/roots run --model /models/gemma.gguf --prompt "Hello"
+    bin/roots runtime info
 
-Stock attention is the safe default. Use `--attention mesh` explicitly for
-experimental CUDA qualification. Use `--auth key` with ROOTS_RESIDENT_API_KEY
-to require a supplied local credential. The HTTP adapter binds loopback only.
+CUDA resident profile:
 
-Raw GGUF run and serve, direct RCT engine and the runtime CLI are the package
-scope. Source-tree compile/optimize/treemap and legacy named model management
-remain development workflows, not advertised as standalone packaged features.
-Android/Vulkan and speech/audio are separate existing projects, not included
-in this first Windows package. A stable installable C++ SDK/ABI is follow-up;
-source consumers still use Roots::Runtime.
+    bin/roots run --model /models/gemma.gguf --interactive --elastic-kv --context 8192 --attention mesh
+    bin/roots serve --model /models/gemma.gguf --elastic-kv --port 18083
 
-## Release gates
-
-CPU reference checks, CUDA arithmetic checks, native CLI fixture and package
-smoke tests are separate from actual model qualification. A GPU skip is not
-a hardware pass. Run stock, RAX-only, mesh-only and joint tests on the target
-models. Verify full logits/tokens, first-token latency, memory, restart
-restoration and effective GPU execution. See INTEGRATION.md.
+Stock attention remains default. Model data and user caches are never bundled.
+Release metadata records actual target platform/backend and model capability.
+Compile/optimize/treemap and legacy named plans still require the source tree.
+See INTEGRATION.md for the remaining live KV integration and qualification gates.

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -77,7 +78,7 @@ public:
         }
     }
     Child(const Child&)=delete;
-    ~Child(){if(pid_>0){fclose(input_);fclose(output_);kill(pid_,SIGTERM);while(waitpid(pid_,nullptr,0)<0&&errno==EINTR){}}}
+    ~Child(){if(pid_>0){if(input_)fclose(input_);if(output_)fclose(output_);kill(pid_,SIGTERM);while(waitpid(pid_,nullptr,0)<0&&errno==EINTR){}}}
     void send(const std::string& s){if(fputs((s+"\n").c_str(),input_)<0||fflush(input_))throw std::runtime_error("RAX host input closed");}
     Fields receive(const std::string& prefix,bool verbose,bool stream=false){
         char* buf=nullptr;size_t cap=0;

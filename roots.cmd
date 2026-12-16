@@ -1,6 +1,10 @@
 @echo off
 setlocal
 rem Prefer the packaged SDK; preserve the old development build when no package exists.
+if exist "%~dp0dist\roots-windows-x64-cuda\bin\roots.exe" (
+    "%~dp0dist\roots-windows-x64-cuda\bin\roots.exe" %*
+    exit /b
+)
 if exist "%~dp0dist\roots-windows-x64\bin\roots.exe" (
     "%~dp0dist\roots-windows-x64\bin\roots.exe" %*
     exit /b

@@ -78,6 +78,8 @@ static int run(Args a){
 #ifdef ROOTS_SDK_RETAINED_CUDA
         std::cout<<"  roots run --model MODEL.gguf --interactive --elastic-kv --attention stock|recursive|mesh\n"
                  <<"  roots serve --model MODEL.gguf [--port N] (Python transport)\n";
+#elif defined(ROOTS_SDK_TENSOR_ONLY)
+        std::cout<<"  Tensor runtime only; no model host installed.\n";
 #else
         std::cout<<"  Stock GGUF raw one-shot generation; no resident RAX or elastic KV on this backend.\n";
 #endif
@@ -92,7 +94,7 @@ static int run(Args a){
         cmd.insert(cmd.end(),a.begin(),a.end());return launch("python3",cmd,true);
     }
     if(a[0]=="run")return roots_posix::run(sibling(bin,"roots-rax-host"),Args(a.begin()+1,a.end()));
-#else
+#elif !defined(ROOTS_SDK_TENSOR_ONLY)
     if(a[0]=="run"){
         if(flag(a,"--help")||flag(a,"-h"))return launch(sibling(bin,"roots-llama"),{"--help"});
         for(auto* key:{"--interactive","--elastic-kv","--attention","--operation-memo-mib","--partial-memo-mib","--selection","--benchmark","--prompt-mode","--host"})
