@@ -747,7 +747,12 @@ public:
     void detach_memo(){memo_={};memo_stream_=nullptr;}
     // Caller has retired and destroyed the previous context/graphs.
     void reset_backend_stream(){backend_stream_=nullptr;previous_prepared_={};current_prepared_={};prepared_node_=nullptr;}
+    bool backend_pairs_enabled()const{return backend_pairs_;}
     bool backend_glu_enabled()const{return backend_glu_;}
+    void disable_backend_pairs(){
+        require(!backend_stream_&&!pending_&&!pending_glu_,"pair fallback requires fresh context");
+        backend_pairs_=false;backend_glu_=false;backend_glu_audit_=false;
+    }
     void set_backend_glu_audit(bool enabled){
         require(mode_==4&&backend_active_&&!backend_stream_&&!pending_glu_,"GLU oracle requires fresh context");
         backend_glu_audit_=enabled;
