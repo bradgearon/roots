@@ -9,7 +9,7 @@ import queue
 import subprocess
 import threading
 import time
-from rax_host_build import prepare_rax_host
+from rax_host_build import prepare_rax_host, resolve_rax_host
 
 
 def fields(line):
@@ -17,11 +17,21 @@ def fields(line):
 
 
 class RaxDecoder:
-    def __init__(self, args, command=None, env=None):
+    def __init__(self, args, command=None, env=None, diagnostic_stream=None):
         # RCT supplies its own command; raw GGUF resolves a prebuilt
         # resident host. Native RAX operation JIT remains inside that host.
+        self.diagnostic_stream = diagnostic_stream
+        def log(message):
+            print(message, file=self.diagnostic_stream, flush=True)
+        self.log = log
+        def host():
+            if diagnostic_stream is None:
+                return prepare_rax_host(args.exe)
+            path = resolve_rax_host(args.exe)
+            log(f"roots_rax_host_executable={path}")
+            return path
         cmd = command if command is not None else [
-            str(prepare_rax_host(args.exe)), str(args.gguf.resolve()),
+            str(host()), str(args.gguf.resolve()),
             str(args.gpu_layers), str(args.context), str(args.threads),
             str(args.threads_batch), args.selection,
         ]
@@ -31,7 +41,7 @@ class RaxDecoder:
         flags = (subprocess.CREATE_NEW_PROCESS_GROUP
                  if os.name == "nt" and self.persistent_requested else 0)
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, text=True,
+                                     stdout=subprocess.PIPE, stderr=diagnostic_stream, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1,
                                      creationflags=flags, env=env)
         self.lines = queue.Queue(maxsize=256)
@@ -56,9 +66,9 @@ class RaxDecoder:
                         self.lines.put(line)
                     else:
                         self.last_native_record = line.split(" ", 1)[0][:128]
-                        print(line, flush=True)
+                        self.log(line)
             except (OSError, ValueError) as exc:
-                print("rax_native_reader_failed=" + type(exc).__name__, flush=True)
+                self.log("rax_native_reader_failed=" + type(exc).__name__)
             finally:
                 self.lines.put(None)
 
