@@ -76,6 +76,12 @@ public:
         return s.str();
     }
 };
+inline std::string routing_identity(std::string_view file_key,std::string_view config,std::string_view build){
+    Sha h;constexpr std::string_view kind="RAX_ROUTING_HINT_ONLY_V1";
+    h.add(kind.data(),kind.size());h.add(file_key.data(),file_key.size());
+    h.add(config.data(),config.size());h.add(build.data(),build.size());
+    return h.finish();
+}
 inline std::string identity(const fixture::Source& source,std::uint64_t size,const std::string& config,
                             std::string_view numerical_build={}){
     Sha h;h.add(config.data(),config.size());h.source(source,size);

@@ -523,15 +523,20 @@ public:
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
                 numerical_build=roots::rax2::persist::numerical_build_id;
 #endif
-                const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),numerical_build);
                 const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
+                // Routing heat affects admission order only, never arithmetic,
+                // so it need not force a second full-model read on startup.
+                const auto hint_key=(!records&&!memo_&&!explicit_owner)?source_->routing_profile_identity():std::string{};
+                const bool hint_only=!hint_key.empty();
+                const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key.str(),numerical_build):
+                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),numerical_build);
                 persistent_=std::make_unique<roots::rax2::persist::Store>(
                     dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{},records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
                 if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
-                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
+                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
             }catch(const std::exception& e){
                 persistent_.reset();
                 if(explicit_owner)throw; // never silently discard a selected package

@@ -93,6 +93,19 @@ public:
     }
     Source(const Source&)=delete;Source& operator=(const Source&)=delete;
     void check()const{std::lock_guard<std::mutex> lock(mutex_);check_unlocked();}
+#ifdef _WIN32
+    // This cheap identity is suitable ONLY for non-authoritative routing
+    // heat. Exact numeric/KV caches must retain the full content hash.
+    std::string routing_profile_identity()const{
+        std::lock_guard<std::mutex> lock(mutex_);check_unlocked();
+        const auto i=info();
+        if(!(i.nFileIndexHigh||i.nFileIndexLow))return {};
+        return std::to_string(i.dwVolumeSerialNumber)+":"+std::to_string(i.nFileIndexHigh)+":"+
+            std::to_string(i.nFileIndexLow)+":"+std::to_string(length_)+":"+
+            std::to_string(i.ftCreationTime.dwHighDateTime)+":"+std::to_string(i.ftCreationTime.dwLowDateTime)+":"+
+            std::to_string(i.ftLastWriteTime.dwHighDateTime)+":"+std::to_string(i.ftLastWriteTime.dwLowDateTime);
+    }
+#endif
     void read(bytes off,void* dst,bytes n)const{
         if(off>length_||n>length_-off||n>SIZE_MAX||(n&&!dst))
             throw std::out_of_range("fixture GGUF read extent");
