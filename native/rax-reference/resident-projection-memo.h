@@ -155,6 +155,7 @@ public:
     // immutable copies on one bounded archive worker, never graph memory.
     bool checkpoint(bool allow_growth=true){
         if(!archive_)return false;
+        archive_->ensure_healthy();
         bool due=false;
         for(auto& item:entries_){
             auto& e=*item.second;const auto v=e.view;
@@ -196,6 +197,7 @@ public:
         }
     }
     Stats stats()const{
+        if(archive_)archive_->ensure_healthy();
         Stats s{};s.bytes=used_;s.tensors=entries_.size();s.restored=restored_;s.saved=archive_?archive_->saved():0;
         for(const auto& item:entries_)s.slots+=item.second->view.slots;
         if(available()){
