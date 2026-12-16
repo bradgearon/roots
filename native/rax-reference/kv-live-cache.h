@@ -58,6 +58,9 @@ public:
             if(at<entries_.size()&&b.size()==extent_&&slot(b)==at&&valid(b)){
                 entries_[std::size_t(at)]=b;++restored_;restored(b);
             }
+            // IndexedArchive expects a continuation flag, not a void
+            // visitor. Keep scanning even if a record fails validation.
+            return true;
         });
     }
     const Bytes* find(const Bytes& key)const noexcept{
