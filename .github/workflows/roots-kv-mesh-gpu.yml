@@ -1,0 +1,65 @@
+name: Roots KV mesh and dense memo CUDA qualification
+on:
+  push:
+    branches: [feature/rax-kv-streaming-mesh]
+    paths:
+      - 'native/rax-reference/**'
+      - 'native/computational-tensor/shared-projection-memo.h'
+      - '.github/workflows/roots-kv-mesh-gpu.yml'
+      - 'tests/rax-kv-mesh-persistence.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roots-llama-grasshoppah
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'bradgearon/roots' && github.ref == 'refs/heads/feature/rax-kv-streaming-mesh' && github.actor == 'bradgearon' && github.triggering_actor == 'bradgearon'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Confirm intended runner
+        run: |
+          if ($env:RUNNER_NAME -ine 'GRASSHOPPAH') { throw 'Wrong runner' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Qualify CUDA mesh, graph replay, producer and operation memo
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP "roots-mesh-ref-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $cmake = if (Test-Path 'C:\Program Files\CMake\bin\cmake.exe') { 'C:\Program Files\CMake\bin\cmake.exe' } else { 'cmake' }
+          & $cmake -S native/rax-reference -B $build -G 'Visual Studio 17 2022' -A x64 -DROOTS_RAX_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $cmake --build $build --config Release --target rax-kv-streaming-mesh-cuda rax-generic-memo-check --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $build 'Release/rax-kv-streaming-mesh-cuda.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $build 'Release/rax-generic-memo-check.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build pinned live runtime and verify smaller Gemma across restart
+        env:
+          ROOTS_LLAMA_SOURCE: ${{ vars.ROOTS_LLAMA_SOURCE }}
+          ROOTS_LLAMA_GEMMA_E4B: ${{ vars.ROOTS_LLAMA_GEMMA_E4B }}
+        run: |
+          $source = $env:ROOTS_LLAMA_SOURCE
+          if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'include/llama.h'))) { throw 'Set ROOTS_LLAMA_SOURCE to the clean pinned checkout' }
+          $model = $env:ROOTS_LLAMA_GEMMA_E4B
+          if (-not $model) {
+            $models = @(Get-ChildItem -LiteralPath 'R:\models\llm' -File -Filter '*gemma*E4B*Q6_K.gguf' -ErrorAction SilentlyContinue)
+            if ($models.Count -eq 1) { $model = $models[0].FullName }
+          }
+          if (-not $model -or -not (Test-Path -LiteralPath $model -PathType Leaf)) { throw 'Set ROOTS_LLAMA_GEMMA_E4B to the actual smaller Gemma GGUF' }
+          $build = Join-Path $env:RUNNER_TEMP "roots-mesh-live-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $cmake = if (Test-Path 'C:\Program Files\CMake\bin\cmake.exe') { 'C:\Program Files\CMake\bin\cmake.exe' } else { 'cmake' }
+          & $cmake -S native/roots-llama -B $build -G 'Visual Studio 17 2022' -A x64 "-DROOTS_LLAMA_SOURCE=$source" -DROOTS_LLAMA_CUDA=ON -DROOTS_LLAMA_VMM=ON -DROOTS_LLAMA_LIVE_GRAPH=ON -DROOTS_LLAMA_RAX_PROBE=ON -DCMAKE_CUDA_ARCHITECTURES=120
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $cmake --build $build --config Release --target roots roots-rax-host --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = if (Test-Path 'C:\Python312\python.exe') { 'C:\Python312\python.exe' } else { 'python' }
+          & $python -u tests/rax-kv-mesh-persistence.py --host (Join-Path $build 'Release/roots-rax-host.exe') --model $model --performance-control
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
