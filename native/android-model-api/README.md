@@ -320,3 +320,41 @@ benchmark of previously unseen screen text. Compare like-for-like app
 settings using `--ctx 4096 --app-profile 1 --repeat 3`; no cache-disable
 flags are needed to check repeated warm execution. Build/route identity
 continues to invalidate incompatible numerical archives.
+
+#### Ten distinct sentences: real translation and cache retention
+
+Use the fixed Japanese-to-English corpus rather than repeating the
+single demonstration sentence. It contains ten distinct inputs with
+varying lengths, shared translation templates, and human-readable
+reference translations. A pass visits each input once; the next pass
+revisits the entire corpus in the same order, without clearing the
+cache. This exposes eviction under realistic multi-prompt use rather
+than only testing an immediate exact replay.
+
+```sh
+ROOTS_RAX_PERSIST_DIR=./rax-suite-serial \
+  ./roots-mobile-plamo-check model plamo-model.gguf gpu@auto+elastic+workers \
+  --ctx 4096 --app-profile 1 --sentences 10 --repeat 2
+
+ROOTS_RAX_PERSIST_DIR=./rax-suite-batch \
+  ./roots-mobile-plamo-check model plamo-model.gguf gpu@auto+elastic+workers \
+  --ctx 4096 --app-profile 1 --sentences 10 --screen 4 --repeat 2
+```
+
+Use previously unused directories for a first-encounter comparison.
+Run the same command again to measure restored disk caches; persistence
+is enabled throughout. The first pass of an already populated directory
+is not necessarily cold. The two modes use independent archives to
+avoid allowing one mode to warm the other's first pass. Startup and
+qualification are reported separately from corpus timings; first-pass
+timings can include lazy kernel qualification.
+
+Each `suite_sentence` reports translation, reference, first-token
+latency, prefill reuse, decode and completion time, and exact token/text
+match with that sentence's first result. Reference text is for human
+quality review, not exact-string scoring. A `suite_group` reports actual
+shared projection/cache counters. `roots_rax_suite_summary` gives the
+total wall time, aggregate throughput, full prompt-cache hit count,
+operation hits/lookups and replay stability. A full prompt hit need not
+imply a full operation-cache hit; the bounded memo can evict earlier
+projections even while their KV checkpoints remain resident.
