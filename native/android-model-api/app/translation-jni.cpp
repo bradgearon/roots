@@ -255,14 +255,15 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
             const auto hits=exec.operation_memo().hits(),lookups=exec.operation_memo().lookups(),cpu=exec.cpu_rows(),gpu=exec.gpu_calls();
             const auto cpu_ms=exec.cpu_ms(),gpu_ms=exec.gpu_ms(),attention=resident->session().model().attention_ms();
             auto start=Clock::now();
-            std::vector<size_t> sent(count);std::vector<Clock::time_point> last(count,start);
+            std::vector<size_t> sent(count),prefix_count(count);std::vector<Clock::time_point> last(count,start);
             auto emit=[&](size_t lane,std::string_view text){
                 auto now=Clock::now();
-                if(text.size()<=sent[lane]||(sent[lane]&&now-last[lane]<std::chrono::milliseconds(40)))return;
+                if(text.size()<=sent[lane]||(sent[lane]&&now-last[lane]<std::chrono::milliseconds(16)))return;
                 auto payload=bytes(e,text);if(!payload||e->ExceptionCheck())throw std::runtime_error("RAX batch stream allocation");
                 e->CallVoidMethod(listener,prefix,jint(ids[base+lane]),payload);e->DeleteLocalRef(payload);
                 if(e->ExceptionCheck())throw std::runtime_error("RAX batch stream callback");
                 sent[lane]=text.size();last[lane]=now;
+                if(++prefix_count[lane]==1)__android_log_print(ANDROID_LOG_INFO,tag,"sequence_first_prefix lane=%zu elapsed_ms=%.3f",lane,std::chrono::duration<double,std::milli>(now-start).count());
             };
             auto finish=[&](size_t lane,const plamo::Completion& result){
                 auto payload=bytes(e,result.text);auto timings=e->NewLongArray(9);
@@ -275,8 +276,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
                 if(!e->ExceptionCheck())e->CallVoidMethod(listener,done,jint(ids[base+lane]),payload,timings);
                 e->DeleteLocalRef(timings);e->DeleteLocalRef(payload);
                 if(e->ExceptionCheck())throw std::runtime_error("RAX batch completion callback");
-                __android_log_print(ANDROID_LOG_INFO,tag,"sequence_complete lane=%zu prompt_tokens=%zu reused=%u generated_tokens=%zu prefill_ms=%.3f decode_ms=%.3f",
-                    lane,result.prompt_tokens.size(),result.prefill_tokens_reused,result.tokens.size(),result.prefill_ms,result.decode_ms);
+                __android_log_print(ANDROID_LOG_INFO,tag,"sequence_complete lane=%zu prompt_tokens=%zu reused=%u generated_tokens=%zu prefill_ms=%.3f decode_ms=%.3f first_token_ms=%.3f streamed_prefixes=%zu",
+                    lane,result.prompt_tokens.size(),result.prefill_tokens_reused,result.tokens.size(),result.prefill_ms,result.decode_ms,result.first_token_ms,prefix_count[lane]);
             };
             auto results=resident->complete_many(std::span<const std::string>(prompts).subspan(base,count),
                 std::span<const unsigned>(limits).subspan(base,count),emit,finish);
