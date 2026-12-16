@@ -1929,7 +1929,11 @@ def run_resident(a):
     print("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api",flush=True)
     start=time.monotonic()
     env=dict(os.environ)
+    # Text instructions use the model’s embedded template, just like the chat API.
+    # Preserve explicit raw/formatted requests for completion and diagnostics.
+    if a.prompt_mode is None:a.prompt_mode="chat"
     if a.prompt_mode!="chat":env["ROOTS_RAX_SKIP_CHAT_PROBE"]="1"
+    else:env.pop("ROOTS_RAX_SKIP_CHAT_PROBE",None)
     decoder=RaxDecoder(a,env=env)
     try:
         print("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=(time.monotonic()-start)*1000)),flush=True)
@@ -2025,6 +2029,7 @@ def rct_launch(a,serve=False):
 
 def replay(a):
     if a.model is not None:return run_resident(a)
+    if a.prompt_mode is None:a.prompt_mode="raw" # preserve compiled-plan replay semantics
     require(not (a.interactive and (a.prompt is not None or a.benchmark)),"interactive conflicts with prompt/benchmark")
     p=json.loads(a.plan.read_text(encoding="utf-8"));c=p["config"]
     if c["format"]=="rct":
@@ -2396,7 +2401,7 @@ def main(argv=None):
     r.add_argument("--host",type=Path,help="Explicit local native engine override for RCT tests, or resident RAX host executable")
     r.add_argument("--gpu-layers",type=int);r.add_argument("--context",type=int)
     r.add_argument("--threads",type=int);r.add_argument("--threads-batch",type=int)
-    r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="raw",help="Raw text by default; explicitly request chat formatting or already formatted input")
+    r.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default=None,help="Resident GGUF defaults to embedded chat formatting; compiled plans default to raw; explicitly select raw or formatted to override")
     r.add_argument("--verify-source",action="store_true",help="Rehash original GGUF; native package verification is always enabled")
     r.add_argument("--full-audit",action="store_true",help="Override a quick-qualified RCT route with exhaustive numerical startup audit")
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
