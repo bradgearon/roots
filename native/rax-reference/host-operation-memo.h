@@ -98,6 +98,7 @@ public:
         archive_.submit(std::move(batch));t.records[slot]=std::move(rec);
     }
     std::array<std::uint64_t,8> stats()const{
+        archive_.ensure_healthy();
         return {lookups_,hits_,used_,slots_,restored_,archive_.saved(),tables_.size(),budget_};
     }
 };

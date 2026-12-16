@@ -547,6 +547,10 @@ if(ROOTS_LLAMA_RAX_PROBE)
   set(ROOTS_LLAMA_RAX_RUNTIME_LIB "" CACHE FILEPATH "Existing standalone roots-rax-runtime static library (same compiler, toolkit, architecture and configuration)")
   add_executable(rax-live-probe ../rax-reference/live-probe.cpp)
   add_executable(roots-rax-host ../rax-reference/roots-rax-host.cpp)
+  if(TARGET roots)
+    # Building the engine also keeps the repository's native shortcut current.
+    add_dependencies(roots-rax-host roots)
+  endif()
   # Keep the existing C++17 template helper isolated from RAX's
   # C++20 runtime (in particular the helper's UTF-8 char literals).
   add_library(roots-rax-chat STATIC ../rax-reference/rax-chat-template.cpp)

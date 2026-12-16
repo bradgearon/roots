@@ -87,6 +87,39 @@ int main()try{
         catch(const std::runtime_error&){rejected=true;}
         need(rejected);
     }
+    // Fresh sparse archive has no index allocation, which is normal.
+    {
+        const auto path=dir/"empty.rax";
+        persist::IndexedArchive fresh(path,693888,64,0,0);
+        persist::IndexedArchive::RestoreReport report{};
+        need(fresh.visit_operations([](auto,const auto&){return true;},&report)==0);
+        need(report.indexed==0&&report.rejected==0&&report.unreadable_index_words==0);
+    }
+    fs::remove(dir/"empty.rax");
+    // Legacy hint import uses no exact records and checks source size,
+    // geometry, payload checksum and nonempty routing heat.
+    {
+        const auto legacy=dir/"legacy"/"model.rax";
+        fs::create_directories(legacy.parent_path());
+        {
+            persist::IndexedArchive a(legacy,8,64,0,learner.profile_bytes(),std::string(64,'c'),12345);
+            a.profile(learner.profile());a.flush();
+        }
+        need(persist::legacy_routing_profile(legacy,12345,learner.profile_bytes())==learner.profile());
+        need(persist::legacy_routing_profile(legacy,12346,learner.profile_bytes()).empty());
+        auto old=persist::recover_legacy_routing(dir,12345,learner.profile_bytes());
+        need(old.path==legacy&&old.data==learner.profile());
+        // Reopen independent profile archive with no operation geometry.
+        auto routing=dir/"routing-v2"/"profile";
+        {
+            persist::Store w(routing,0,0,0,learner.profile_bytes(),std::string(64,'d'),12345);
+            need(w.profile(old.data,true));
+        }
+        {
+            persist::Store r(routing,0,0,0,learner.profile_bytes(),std::string(64,'d'),12345);
+            need(r.restore_profile(learner.profile_bytes())==learner.profile());
+        }
+    }
     std::size_t files=0;
     for(const auto& entry:fs::directory_iterator(dir))if(entry.is_regular_file())++files;
     need(files==2); // model.rax plus independent rollover test archive; no sidecars

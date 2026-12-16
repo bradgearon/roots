@@ -101,7 +101,10 @@ class ResidentModel {
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
-    std::unique_ptr<roots::rax2::persist::Store> persistent_;
+    std::unique_ptr<roots::rax2::persist::Store> persistent_,routing_persistent_;
+    roots::rax2::persist::Store* routing_store()const noexcept{
+        return routing_persistent_?routing_persistent_.get():persistent_.get();
+    }
     std::filesystem::path operation_import_archive_;
     std::string operation_family_identity_;
     unsigned operation_import_slots_=0;
@@ -462,8 +465,8 @@ public:
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
-                const auto* fixed_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_FIXED");
-                const bool fixed=(package&&*package)||(fixed_setting&&std::string_view(fixed_setting)=="1");
+                // Respect the exact user budget; never pin another context's
+                // worth of operation results merely because RAM is available.
                 // Expert slabs have not been allocated yet. Reserve their
                 // full worst-case bytes, plus configurable OS headroom.
                 const auto memory=roots::rax2::dense_memory::sample(free_gpu());
@@ -473,10 +476,11 @@ public:
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
                 const auto fit=roots::rax2::operation_memo::context_capacity(limit,available,
-                    catalog_.specs.size(),stride,capacity,fixed);
+                    catalog_.specs.size(),stride,capacity,true);
                 const auto slots=fit.slots;
                 catalog_.operation_memo_target_slots=fit.target_slots;
-                catalog_.operation_memo_pressure_limited=fit.pressure_limited;
+                catalog_.operation_memo_pressure_limited=memory.ram_valid&&
+                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>available;
                 if(!slots){
                     throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
@@ -487,8 +491,8 @@ public:
                         <<" target_slots_per_tensor="<<fit.target_slots
                         <<" context_tokens="<<capacity<<" requested_bytes="<<limit
                         <<" available_ram_after_experts="<<available
-                        <<" ram_pressure_limited="<<(fit.pressure_limited?"yes":"no")
-                        <<" budget_policy="<<(fixed?"fixed":"context_adaptive")
+                        <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
+                        <<" budget_policy=fixed_owner_bytes"
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
@@ -577,6 +581,45 @@ public:
         }
         if(dir&&std::string_view(dir)=="0")dir=nullptr;
         const bool explicit_owner=explicit_archive&&*explicit_archive;
+        // Routing is an advisory placement profile, not numeric output.
+        // Keep its identity independent of the numerical build, memo slots,
+        // context, thread count, driver and physical GPU allocation.
+        if(ready_&&dir&&*dir&&!explicit_owner)try{
+            std::ostringstream geometry;
+            geometry<<"RAX_ROUTE_GEOMETRY_V2|"<<catalog_.experts()<<'|'<<catalog_.active_experts()
+                <<'|'<<ready_->profile_bytes()<<'|'<<ready_->predictive();
+            for(const auto& spec:catalog_.specs)geometry<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
+            const auto file_key=source_->routing_profile_identity();
+            const auto route_id=file_key.empty()?roots::rax2::persist::identity(*source_,catalog_.file_bytes,geometry.str(),"routing-only-v2"):
+                roots::rax2::persist::routing_identity(file_key,geometry.str(),"routing-only-v2");
+            const auto route_dir=std::filesystem::path(dir)/"routing-v2"/route_id;
+            routing_persistent_=std::make_unique<roots::rax2::persist::Store>(route_dir,0,0,0,
+                ready_->profile_bytes(),route_id,catalog_.file_bytes);
+            auto profile=routing_persistent_->restore_profile(ready_->profile_bytes());
+            bool restored=roots::rax2::persist::has_routing_heat(profile)&&ready_->restore_profile(profile);
+            if(!restored){
+                // Old archives do not expose the source hash separately.
+                // Recover ONLY advisory heat from size/geometry-compatible
+                // legacy files; never accept an exact operation or KV record
+                // on that weaker identity. Explicit owner selection wins.
+                auto legacy=roots::rax2::persist::recover_legacy_routing(
+                    std::filesystem::path(dir),catalog_.file_bytes,ready_->profile_bytes(),
+                    std::getenv("ROOTS_RAX_ROUTING_IMPORT"));
+                if(!legacy.data.empty()){
+                    restored=ready_->restore_profile(legacy.data);
+                    if(restored){
+                        (void)routing_persistent_->profile(ready_->profile(),true);
+                        std::cout<<"rax_routing_profile_migrated=yes trust=legacy_geometry_hint numerical_records=no path="<<legacy.path<<std::endl;
+                    }
+                }
+            }
+            routing_persistent_->mark_profile_restored(restored);
+            std::cout<<"rax_routing_profile_store=yes restored="<<(restored?"yes":"no")
+                <<" independent_of_operation_capacity=yes path="<<routing_persistent_->archive_path()<<std::endl;
+        }catch(const std::exception& e){
+            routing_persistent_.reset();
+            std::cerr<<"rax_routing_profile_store=no reason="<<e.what()<<std::endl;
+        }
         if((dir&&*dir)||explicit_owner){
             try{
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
@@ -644,7 +687,7 @@ public:
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
-                if(ready_){
+                if(ready_&&!routing_persistent_){
                     bool restored=ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes()));
                     // Enabling exact records changes the archive geometry.
                     // Import existing hint-only routing heat when available
@@ -2129,12 +2172,10 @@ public:
             return result;
         }();
         ++completed_;
-        if(persistent_){
-            try{
-                executor.persist_operations();
-                if(ready_)(void)persistent_->profile(ready_->profile());
-            }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_checkpoint\n";}
-        }
+        if(persistent_)try{executor.persist_operations();}
+        catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_checkpoint\n";}
+        if(ready_&&routing_store())try{(void)routing_store()->profile(ready_->profile());}
+        catch(const std::exception&){std::cerr<<"rax_routing_profile_error=yes action=defer_checkpoint\n";}
         return out;
     }
     // Local diagnostic, not an HTTP request. Reuse the immutable RAM
@@ -2205,7 +2246,7 @@ public:
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
         backing_->with_pool(epoch.elastic?0:pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
-            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get());
+            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get(),routing_store());
             ++epochs_;
             if(!qualified_){
                 executor.warm_ready_profile();
@@ -2240,8 +2281,9 @@ public:
                 if(memo_qualified_&&memo_)memo_->visit([&](const auto& entry){
                     (void)persistent_->kv(entry.prefix(),entry.data(),entry.state_size(),true);
                 });
-                if(ready_)(void)persistent_->profile(ready_->profile(),true);
             }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=shutdown_checkpoint\n";}
+            if(ready_&&routing_store())try{(void)routing_store()->profile(ready_->profile(),true);}
+            catch(const std::exception&){std::cerr<<"rax_routing_profile_error=yes action=shutdown_checkpoint\n";}
             if(executor.stats.nodes)executor.report();
             executor.retire_ready();
             std::cout<<"rax_api_pool_retiring=yes epoch="<<epochs_
@@ -2327,13 +2369,14 @@ public:
             <<" persistent_archive_flushes="<<(persistent_?persistent_->flushes():0)
             <<" persistent_operation_records_flushed="<<(persistent_?persistent_->op_flushed():0)
             <<" persistent_kv_flushed="<<(persistent_?persistent_->kv_flushed():0)
-            <<" persistent_profile_flushed="<<(persistent_?persistent_->profile_flushed():0)
+            <<" persistent_profile_flushed="<<(routing_store()?routing_store()->profile_flushed():0)
             <<" persistent_kv_index_entries="<<(persistent_?persistent_->kv_index_entries():0)
             <<" persistent_operation_records_dirty="<<executor.dirty_records()
             <<" persistent_kv_restored="<<(persistent_?persistent_->kv_restored():0)
             <<" persistent_kv_saved="<<(persistent_?persistent_->kv_saved():0)
-            <<" persistent_profile_restored="<<(persistent_&&persistent_->profile_restored()?"yes":"no")
-            <<" persistent_profile_saved="<<(persistent_?persistent_->profile_saved():0)
+            <<" persistent_profile_restored="<<(routing_store()&&routing_store()->profile_restored()?"yes":"no")
+            <<" persistent_routing_cache="<<(routing_store()?"yes":"no")
+            <<" persistent_profile_saved="<<(routing_store()?routing_store()->profile_saved():0)
             <<" cross_layer_predict="<<(ready_&&ready_->predictive()?"yes":"no")
             <<" predicted_promotions="<<executor.predicted_promotions()
             <<" predicted_useful="<<executor.predicted_useful()

@@ -400,6 +400,11 @@ if((ROOTS_MEMORY_FABRIC_RAX OR ROOTS_RAX_REFERENCE_SOURCE) AND ROOTS_MEMORY_FABR
   add_executable(roots-rax-operation-cache roots-rax-operation-cache.cpp)
   target_compile_features(roots-rax-operation-cache PRIVATE cxx_std_20)
   target_link_libraries(roots-rax-operation-cache PRIVATE roots-memory-fabric)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME roots-audio-operation-persistence
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/rax-host-operation-memo-check.py"
+        --exe $<TARGET_FILE:roots-rax-operation-cache>)
+  endif()
   if(WIN32)
     target_compile_definitions(roots-rax-operation-cache PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
     target_link_libraries(roots-rax-operation-cache PRIVATE bcrypt)
