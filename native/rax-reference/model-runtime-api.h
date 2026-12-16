@@ -3,6 +3,7 @@
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
+#include "../computational-tensor/shared-projection-memo.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
 #include "connectors/dense-worker-connector.h"
@@ -26,7 +27,8 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false,cache_telemetry=false;
-    bool dense_worker_telemetry=false;
+    bool dense_worker_telemetry=false,dense_memo_telemetry=false;
+    std::uint64_t dense_memo_lookups=0,dense_memo_hits=0,dense_memo_bytes=0,dense_memo_used_bytes=0;
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
     std::uint64_t rax_host_submissions=0;
@@ -69,6 +71,8 @@ class ResidentModel {
     bool dense_worker_mapped_=false;
     DenseProjectionOwner dense_owner_;
     std::unique_ptr<DenseRax> dense_rax_;
+    using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
+    std::unique_ptr<DenseMemo> dense_memo_;
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
     std::string dense_profile_="stock";
@@ -547,7 +551,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();dense_rax_.reset();
+        context_.reset();dense_memo_.reset();dense_rax_.reset();
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -561,6 +565,60 @@ private:
         const auto cap=std::min(limits.cap,requested_);
         return roots::rax2::dense_placement::worker_pool_budget(free,resident,dense_worker_core_charge_,
             cap,limits.floor,dense_workspace_);
+    }
+    void recreate_dense_context(){
+        if(context_)llama_synchronize(context_.get());
+        context_.reset();
+        if(dense_rax_)dense_rax_->reset_backend_stream();
+    }
+    void qualify_dense_memo(const char* path){
+        if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
+            roots::rax2::cognition::bridges::capture_enabled())return;
+        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
+        if(!budget)return;
+        const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
+        if(sample.size()+4>capacity_)return;
+        std::vector<Token> positions;std::vector<std::vector<float>> logits;
+        const auto reference=generate(catalog_,nullptr,sample,4,[&](std::size_t,Token t,const float* l){
+            positions.push_back(t);logits.emplace_back(l,l+nv_);
+        });
+        try{
+            std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
+                gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+            need(meta&&gguf_get_n_tensors(meta.get())<0x7fffffffull,"dense memo tensor directory");
+            std::map<std::string,unsigned> ids;
+            for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i)
+                need(ids.emplace(gguf_get_tensor_name(meta.get(),i),0x80000000u+unsigned(i)).second,"dense memo tensor identity");
+            // RAM-only by default; no accidental sharing across model owners.
+            // Persistence requires a separately versioned full model identity.
+            recreate_dense_context();
+            dense_memo_=std::make_unique<DenseMemo>(dense_owner_,dense_rax_.get(),ids,
+                std::filesystem::path{},std::string{},catalog_.file_bytes,budget,0,capacity_,nv_);
+            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            bool exact=true;std::uint64_t replay_hits=0;
+            for(unsigned pass=0;pass<2;++pass){
+                std::size_t count=0;const auto before=dense_memo_->hits();
+                const auto trial=generate(catalog_,nullptr,sample,4,[&](std::size_t pos,Token t,const float* l){
+                    if(pos>=positions.size()||positions[pos]!=t||std::memcmp(l,logits[pos].data(),nv_*sizeof(float)))exact=false;
+                    ++count;
+                });
+                exact=exact&&count==positions.size()&&trial.tokens==reference.tokens&&trial.stopped==reference.stopped;
+                if(pass)replay_hits=dense_memo_->hits()-before;
+            }
+            if(!exact||!replay_hits){
+                recreate_dense_context();dense_memo_.reset();
+                context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+                std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":"no_replay_hits")<<std::endl;
+                return;
+            }
+            dense_memo_->admit();
+            std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"<<std::endl;
+        }catch(const std::exception& e){
+            recreate_dense_context();dense_memo_.reset();
+            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            std::cerr<<"rax_dense_memo_qualification=disabled reason="<<e.what()<<std::endl;
+        }
     }
     void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
         // Dense weights are used every token: fit a fixed CUDA suffix
@@ -945,6 +1003,7 @@ private:
                 initialize_dense(path,mp,capacity,ceiling,false);return;
             }
         }
+        qualify_dense_memo(path);
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -991,6 +1050,11 @@ private:
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
+        if(dense_memo_&&dense_memo_->growth_due()){
+            recreate_dense_context();dense_memo_->grow();
+            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+        }
+        const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;
         if(dense_pager_)dense_pager_->reset_counts();
         auto result=[&]{
@@ -1011,6 +1075,12 @@ public:
             result.dense_worker_telemetry=true;result.worker_dma_bytes=dense_pager_->rct_dma_bytes();
             result.worker_prefetch_bytes=dense_pager_->rct_prefetch_bytes();result.worker_evictions=dense_pager_->rct_evictions();
             result.worker_resident_bytes=dense_pager_->backing();result.worker_budget_bytes=dense_pager_->budget();
+        }
+        if(dense_memo_){
+            dense_memo_->note_request();
+            result.dense_memo_telemetry=true;
+            result.dense_memo_lookups=dense_memo_->lookups()-memo_lookups;result.dense_memo_hits=dense_memo_->hits()-memo_hits;
+            result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
         }
         ++completed_;return result;
     }
@@ -1072,6 +1142,9 @@ public:
             <<" ram_commit_available_bytes="<<mem.commit_available
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
+            <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
+            <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)
+            <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
             <<" dense_pair_claims="<<(dense_rax_?dense_rax_->backend_pair_claims():0)
             <<" dense_glu_groups="<<(dense_rax_?dense_rax_->backend_glu_groups():0)
