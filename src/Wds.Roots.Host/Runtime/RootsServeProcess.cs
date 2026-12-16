@@ -47,7 +47,7 @@ internal sealed class RootsServeProcess : IAsyncDisposable
         try{
             await process.WaitUntilReadyAsync(async token=>{
                 using var probe=CancellationTokenSource.CreateLinkedTokenSource(token);
-                probe.CancelAfter(TimeSpan.FromSeconds(3));
+                probe.CancelAfter(TimeSpan.FromSeconds(20));
                 try{
                     using var response=await http.GetAsync("health",probe.Token);
                     if(!response.IsSuccessStatusCode)return false;

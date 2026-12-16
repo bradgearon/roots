@@ -18,8 +18,8 @@ internal sealed class DevelopmentLotusWindow:Form
     readonly ListBox runs=new(){Dock=DockStyle.Fill,IntegralHeight=false};
     readonly TextBox output=new(){Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(850,0)};
-    const string DefaultModel=@"R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf";
-    readonly TextBox model=new(){Dock=DockStyle.Fill,PlaceholderText="Local GGUF model"};
+    readonly Button startProgramming=new(){Text="Start programming",AutoSize=true,Enabled=false};
+    bool connected;
     bool busy,polling,updating,closed;
     Guid selectedRun,uncertainRun,uncertainGrant;
     string uncertainObjective="";
@@ -53,13 +53,15 @@ internal sealed class DevelopmentLotusWindow:Form
         var browse=new Button{Text="Choose folder…",AutoSize=true};
         browse.Click+=(_,_)=>{using var dialog=new FolderBrowserDialog();if(dialog.ShowDialog(this)==DialogResult.OK)workspace.Text=dialog.SelectedPath;};
         Add(right,workspace);Add(right,Bar(browse));
-        Add(right,Heading("Model (Roots / RAX)"));Add(right,Picker(model,"GGUF model|*.gguf"));
-        Add(right,Button("Start programming",StartAsync));
+        Add(right,Heading("Model: Laguna XS · automatic (Roots / RAX)"));
+        startProgramming.Click+=async(_,_)=>await Guard(StartAsync);
+        Add(right,startProgramming);
         Add(right,Heading("Changes are staged until you review and apply them."));
         Add(right,status);Add(right,output,SizeType.Percent,100);
         runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item){selectedRun=item.Job.Run;_ = Guard(RefreshAsync,true);}};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
-        Shown+=async(_,_)=>{timer.Start();await Guard(async()=>{await LoadModelsAsync();await RefreshAsync();});};
+        status.Text="Connecting to local Roots host…";
+        Shown+=async(_,_)=>{timer.Start();await Guard(RefreshAsync,true);};
         FormClosing+=(_,_)=>{closed=true;timer.Stop();lifetime.Cancel();};
         FormClosed+=(_,_)=>timer.Dispose();
     }
@@ -75,37 +77,38 @@ internal sealed class DevelopmentLotusWindow:Form
     {var bar=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};bar.Controls.AddRange(items);return bar;}
     Button Button(string value,Func<Task> action)
     {var b=new Button{Text=value,AutoSize=true};b.Click+=async(_,_)=>await Guard(action);return b;}
-    Control Picker(TextBox box,string filter)
-    {
-        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,AutoSize=true};
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        row.Controls.Add(box,0,0);
-        var button=new Button{Text="Browse…",AutoSize=true};
-        button.Click+=(_,_)=>{using var dialog=new OpenFileDialog{Filter=filter,CheckFileExists=true};
-            if(dialog.ShowDialog(this)==DialogResult.OK)box.Text=dialog.FileName;};
-        row.Controls.Add(button,1,0);return row;
-    }
     async Task Guard(Func<Task> action,bool poll=false)
     {
         if(closed||busy||polling)return;
         if(poll)polling=true;else busy=true;
+        startProgramming.Enabled=false;
         try{await action();}
         catch(OperationCanceledException) when(lifetime.IsCancellationRequested){}
-        catch(Exception e){if(!closed)status.Text=e.Message;}
-        finally{if(poll)polling=false;else busy=false;}
+        catch(Exception e){
+            if(!closed){
+                if(poll)connected=false;
+                status.Text=(poll?"Local Roots connection: ":"")+e.Message;
+            }
+        }
+        finally{
+            if(poll)polling=false;else busy=false;
+            if(!closed)startProgramming.Enabled=connected;
+        }
     }
     static HttpClient Client()
     {
+        if(!File.Exists(LotusNodeInstance.TokenPath))
+            throw new IOException("Waiting for Roots to create its local session token.");
         string token=File.ReadAllText(LotusNodeInstance.TokenPath).Trim();
         var c=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
-            BaseAddress=new Uri(LotusNodeInstance.AdminBase),Timeout=TimeSpan.FromSeconds(30),MaxResponseContentBufferSize=8*1024*1024};
+            BaseAddress=new Uri(LotusNodeInstance.AdminBase),Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=8*1024*1024};
         c.DefaultRequestHeaders.Add("X-SixStars-Token",token);return c;
     }
     const string Prefix="lotus/development/";
     async Task<T> Get<T>(string path)
     {
         using var c=Client();using var r=await c.GetAsync(path,lifetime.Token);
-        if(!r.IsSuccessStatusCode)throw new IOException("Roots host "+(int)r.StatusCode+" · "+path);
+        if(!r.IsSuccessStatusCode)throw new IOException("Roots host "+(int)r.StatusCode+" · "+path+" · "+await r.Content.ReadAsStringAsync(lifetime.Token));
         return await r.Content.ReadFromJsonAsync<T>(Json,lifetime.Token)??throw new IOException("Empty host response.");
     }
     async Task<T> Post<T>(string path,object? value)
@@ -113,27 +116,6 @@ internal sealed class DevelopmentLotusWindow:Form
         using var c=Client();using var r=await c.PostAsJsonAsync(path,value,Json,lifetime.Token);
         if(!r.IsSuccessStatusCode)throw new IOException("Roots host "+(int)r.StatusCode+" · "+path);
         return await r.Content.ReadFromJsonAsync<T>(Json,lifetime.Token)??throw new IOException("Empty host response.");
-    }
-    async Task LoadModelsAsync()
-    {
-        var mappings=await Get<IntelligenceMappings>("lotus/cognitive/intelligence-mappings");
-        var current=mappings.Resolve(IntelligenceNeeds.DevelopmentSpark);
-        model.Text=Environment.GetEnvironmentVariable("ROOTS_LAGUNA_MODEL")??
-            (RootsRuntimeExecutable.IsRoots(current?.EnginePath)?current?.ModelPath:null)??DefaultModel;
-    }
-    async Task SaveModelAsync()
-    {
-        string executable=RootsRuntimeExecutable.Resolve();
-        string path=Path.GetFullPath(model.Text.Trim());
-        if(!File.Exists(path)||!Path.GetExtension(path).Equals(".gguf",StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Choose an existing local GGUF model.");
-        var mappings=await Get<IntelligenceMappings>("lotus/cognitive/intelligence-mappings");
-        var selected=new IntelligenceModelMapping(IntelligenceModelMapping.Native,executable,path,99,0,
-            CacheMode:IntelligenceCacheLayout.Exact);
-        if(mappings.Resolve(IntelligenceNeeds.DevelopmentSpark)==selected)return;
-        mappings.Models["development-roots"]=selected;
-        mappings.Needs[IntelligenceNeeds.DevelopmentSpark]="development-roots";
-        await Post<IntelligenceMappings>("lotus/cognitive/intelligence-mappings",mappings);
     }
     DevelopmentWorkspaceGrant SelectedGrant()=>((grants.SelectedItem as GrantItem)?.Grant)
         ??throw new InvalidOperationException("Select a workspace permission.");
@@ -188,7 +170,6 @@ internal sealed class DevelopmentLotusWindow:Form
             if(uncertainObjective!=text||!string.Equals(g.Workspace,workspace.Text,StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("An earlier start is unresolved. Restore its path and task before retrying.");
         }else{
-            await SaveModelAsync();
             g=await EnsureGrantAsync(text);
             uncertainRun=Guid.NewGuid();uncertainGrant=g.Id;uncertainObjective=text;
         }
@@ -210,6 +191,8 @@ internal sealed class DevelopmentLotusWindow:Form
         var g=await Get<DevelopmentWorkspaceGrant[]>(Prefix+"grants");
         var catalog=await Get<DevelopmentGrantCatalog>(Prefix+"catalog");
         if(closed)return;
+        if(!connected)status.Text="Connected to local Roots · Laguna XS selected automatically.";
+        connected=true;
         updating=true;
         try{
             var newGrants=g.Select(x=>new GrantItem(x)).ToArray();

@@ -9,7 +9,7 @@
   PLaMo GGUF at the configured AI root. It does not install or start a
   separate llama-server. Translation is currently one serialized RAX owner.
 - Programming Lotus defaults to R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf.
-  ROOTS_LAGUNA_MODEL or the optional model picker overrides it. Enter a task
+  ROOTS_LAGUNA_MODEL or a previously saved Roots mapping overrides it. No model picker is required. Enter a task
   and optionally a project directory. A blank path proposes
   Documents/Roots/Projects/<task-slug>, with a collision suffix.
 - The first use of a project requires a local workspace grant. The existing
@@ -33,3 +33,5 @@
   file is created/reviewable, close/reopen the window, then exit the tray and
   confirm all owned workers stop. Check logs and diagnostics if native
   model admission or natural-stop generation fails.
+
+The desktop opens its authenticated local administration API before waiting for the translation model; Programming Lotus automatically reconnects and selects the model on the host. The tray distinguishes process existence from a successful local catalog request.
