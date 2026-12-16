@@ -9,9 +9,12 @@ set(new [=[    size_t roots_reserved=0;
     CUmemGenericAllocationHandle roots_handle{};
     bool roots_mapped=false;
     bool roots_omitted=false;
+    roots_kv_vmm_buffer* roots_kv=nullptr;
 
     ~ggml_backend_cuda_buffer_context() {
-        if(roots_reserved){
+        if(roots_kv){
+            roots_kv_vmm_release(roots_kv);
+        }else if(roots_reserved){
             ggml_cuda_set_device(device);
             if(roots_mapped){
                 CU_CHECK(cuMemUnmap(reinterpret_cast<CUdeviceptr>(dev_ptr),roots_reserved));
@@ -33,7 +36,7 @@ string(FIND "${source}" "${marker}" found)
 if(found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA buffer context changed")
 endif()
-string(REPLACE "${marker}" "struct roots_weight_pool;\nstatic void roots_weight_pool_discard(roots_weight_pool*, CUmemGenericAllocationHandle, size_t);\n${marker}" source "${source}")
+string(REPLACE "${marker}" "struct roots_weight_pool;\nstatic void roots_weight_pool_discard(roots_weight_pool*, CUmemGenericAllocationHandle, size_t);\nstruct roots_kv_vmm_buffer;\nstatic void roots_kv_vmm_release(roots_kv_vmm_buffer*);\nstatic bool roots_kv_vmm_register(roots_kv_vmm_buffer*, const ggml_tensor*);\nstatic bool roots_kv_vmm_clear(roots_kv_vmm_buffer*, uint8_t);\nstatic ggml_backend_buffer_t roots_kv_vmm_try_alloc(ggml_backend_buffer_type_t,size_t);\n${marker}" source "${source}")
 # Native RAX is optional and only intercepts unfused single-node dispatch
 # on CUDA0 stream zero. Stock fusion and existing graph capture remain.
 set(rax_old [=[static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -154,7 +157,31 @@ if(rax_graph_found EQUAL -1)
   message(FATAL_ERROR "Pinned CUDA graph compute anchor changed")
 endif()
 string(REPLACE "${rax_graph_old}" "${rax_graph_new}" source "${source}")
-string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n")
+
+# The thread-local opt-in is scoped to llama_kv_cache's own allocation.
+# Ordinary CUDA buffers never enter this physical backing path.
+set(kv_alloc_old [=[    void * dev_ptr;
+    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);]=])
+set(kv_alloc_new [=[    if (auto * kv = roots_kv_vmm_try_alloc(buft, size)) return kv;
+    void * dev_ptr;
+    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);]=])
+set(kv_init_old [=[    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {]=])
+set(kv_init_new [=[    if (ctx->roots_kv) {
+        return roots_kv_vmm_register(ctx->roots_kv, tensor) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
+    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {]=])
+set(kv_clear_old [=[    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));]=])
+set(kv_clear_new [=[    if (roots_kv_vmm_clear(ctx->roots_kv, value)) return;
+    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));]=])
+foreach(anchor IN ITEMS kv_alloc kv_init kv_clear)
+  string(FIND "${source}" "${${anchor}_old}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "Pinned CUDA KV VMM anchor changed: ${anchor}")
+  endif()
+  string(REPLACE "${${anchor}_old}" "${${anchor}_new}" source "${source}")
+endforeach()
+string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n#include \"roots-kv-vmm.inc\"\n")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
 file(WRITE "${generated}.tmp" "${source}")
 configure_file("${generated}.tmp" "${generated}" COPYONLY)
