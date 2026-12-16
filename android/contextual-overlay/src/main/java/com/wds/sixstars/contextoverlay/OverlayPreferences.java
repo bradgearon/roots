@@ -86,7 +86,6 @@ public final class OverlayPreferences {
         }
         prefs.edit().putString(INLINE_THEME, value).apply();
     }
-    /** Experimental GPU mode is opt-in; normal builds use accelerated CPU kernels. */
     // New installations default to RAX automatic device selection. Existing
     // explicit CPU-only choices are retained.
     public boolean localVulkanEnabled() { return prefs.getBoolean("local_vulkan", true); }
