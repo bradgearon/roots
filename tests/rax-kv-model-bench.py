@@ -293,7 +293,7 @@ def main():
             if route == "rax-exact" and not a.skip_restart:
                 execute("rax-exact-restart", route, archive / route)
         if not a.skip_trace:
-            for route in ("tma-guarded", "tma-resident", "tma-auto", "rax-exact"):
+            for route in ("tma-guarded", "tma-resident", "tma-auto", "rax-no-memo", "rax-exact"):
                 if route in phases:
                     # Keep trace out of the measured archive, except the exact
                     # combined route where we want the restored operation memo.
@@ -304,8 +304,7 @@ def main():
             if result.get("trace") or not result.get("samples"):
                 continue
             route = result["route"]
-            proof_route = "tma-auto" if route == "rax-no-memo" else route
-            trace = traces.get(proof_route)
+            trace = traces.get(route)
             if ROUTES[route][1] == "1":
                 result["hardware_trace_verified"] = bool(trace and not trace["issues"] and
                     (trace.get("trace_delta") or {}).get("rax_kv_tma_bulk_tiles_total", 0) > 0)
