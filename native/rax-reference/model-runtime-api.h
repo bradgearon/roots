@@ -1183,6 +1183,7 @@ private:
             key.write(reinterpret_cast<const char*>(&gpu.uuid),sizeof(gpu.uuid));
             for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_NATIVE_PAIRS",
                     "ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_SPARSE_CACHE_MIB","ROOTS_RAX_OPERATION_MEMO_MIB",
+                    "ROOTS_RAX_DENSE_MEMO_STORAGE",
                     "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
                     "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
                 const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
@@ -1323,7 +1324,8 @@ private:
                 warm_ms<=stock_control->decode_ms*1.01&&
                 (warm_ms<cold_ms*0.99||warm_ms<=stock_control->decode_ms*0.99));
             std::cout<<"rax_dense_memo_timing=yes native_uncached_ms="<<reference.decode_ms
-                <<" cold_ms="<<cold_ms<<" warm_ms="<<warm_ms<<" replay_hits="<<replay_hits;
+                <<" cold_ms="<<cold_ms<<" warm_ms="<<warm_ms<<" replay_hits="<<replay_hits
+                <<" memo_storage="<<(dense_memo_->gpu_resident()?"gpu":"mapped_ram");
             if(stock_control)std::cout<<" stock_ms="<<stock_control->decode_ms<<" cache_admission="<<(cache_win?"yes":"no");
             std::cout<<std::endl;
             if(!exact||!replay_hits||!cache_win){
@@ -1920,7 +1922,7 @@ private:
                 // rejecting a numerically valid, near-neutral dense candidate.
                 const bool native_win=admission::decode_wins(long_stock.decode_ms,sustained.decode_ms,long_stock.decoded_tokens,sustained.decoded_tokens);
                 const bool cache_candidate=!native_win&&catalog_.dense&&!dense_pager_&&!dense_rax_->hybrid_percent()&&
-                    long_stock.decode_ms>0&&sustained.decode_ms>0&&sustained.decode_ms<=long_stock.decode_ms*1.03&&
+                    long_stock.decode_ms>0&&sustained.decode_ms>0&&sustained.decode_ms<=long_stock.decode_ms*1.10&&
                     long_stock.decoded_tokens>=4&&long_stock.decoded_tokens==sustained.decoded_tokens;
                 const bool cache_win=cache_candidate&&qualify_dense_memo(path,&long_input,&long_stock);
                 if(!roots::rax2::cognition::Trace::path()&&!native_win&&!cache_win){
@@ -2196,6 +2198,7 @@ public:
             <<" dense_hybrid_percent="<<(dense_rax_?dense_rax_->hybrid_percent():0)
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
             <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
+            <<" dense_memo_storage="<<(!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
             <<" dense_memo_layout="<<(!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
             <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():0)
             <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)

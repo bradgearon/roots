@@ -11,6 +11,8 @@
 #include <utility>
 #include <atomic>
 #include <limits>
+#include <cstdlib>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -20,13 +22,20 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     using View=roots::rax2::generic_memo::View;
     struct Pinned {
         void* host=nullptr;void* device=nullptr;
-        void allocate(std::size_t n){
+        bool local=false;
+        void allocate(std::size_t n,bool device_local=false){
+            if(device_local){
+                local=true;
+                if(cudaMalloc(&device,n)!=cudaSuccess)throw std::runtime_error("tensor memo VRAM allocation");
+                if(cudaMemset(device,0,n)!=cudaSuccess)throw std::runtime_error("tensor memo VRAM initialization");
+                return;
+            }
             if(cudaHostAlloc(&host,n,cudaHostAllocMapped)!=cudaSuccess)throw std::runtime_error("memo pinned RAM allocation");
             if(cudaHostGetDevicePointer(&device,host,0)!=cudaSuccess)throw std::runtime_error("memo mapped RAM alias");
             std::memset(host,0,n);
         }
-        void swap(Pinned& other)noexcept{std::swap(host,other.host);std::swap(device,other.device);}
-        ~Pinned(){if(host)cudaFreeHost(host);}
+        void swap(Pinned& other)noexcept{std::swap(host,other.host);std::swap(device,other.device);std::swap(local,other.local);}
+        ~Pinned(){if(local){if(device)cudaFree(device);}else if(host)cudaFreeHost(host);}
         Pinned()=default;Pinned(const Pinned&)=delete;Pinned& operator=(const Pinned&)=delete;
     };
     Owner& owner_;
@@ -39,7 +48,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     std::vector<Slice> slices_;
     std::size_t partition_bytes_=0,partition_cap_=0;
     unsigned window_=0,miss_requests_=0;
-    bool partitioned_=false;
+    bool partitioned_=false,partition_gpu_=false;
     std::uint32_t* state_=nullptr;
     std::uint32_t* fingerprints_=nullptr;
     View view_{};
@@ -86,6 +95,16 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     void refresh_usage(){
         used_records_=used_bytes_=0;
         if(partitioned_){
+            if(partition_gpu_){
+                // The directory is a compact, synchronized occupancy summary.
+                // Do not download the projection payload just to count records.
+                std::vector<std::uint32_t> directory(slots_);
+                if(cudaMemcpy(directory.data(),fingerprints_,slots_*4,cudaMemcpyDeviceToHost)!=cudaSuccess)
+                    throw std::runtime_error("read tensor memo occupancy");
+                for(const auto& slice:slices_)for(unsigned i=0;i<slice.slots;++i)
+                    if(directory[slice.slot_offset+i]){++used_records_;used_bytes_+=std::size_t(slice.words)*4;}
+                return;
+            }
             const auto* base=static_cast<const std::uint32_t*>(records_.host);
             for(const auto& slice:slices_)for(unsigned i=0;i<slice.slots;++i){
                 const auto* r=base+slice.word_offset+std::size_t(i)*slice.words;
@@ -117,8 +136,14 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         if(!partitioned_)return;
         if(cudaMemset(fingerprints_,0,slots_*sizeof(std::uint32_t))!=cudaSuccess||cudaDeviceSynchronize()!=cudaSuccess)
             throw std::runtime_error("clear tensor memo directory");
-        std::memset(records_.host,0,partition_bytes_);
-        std::memset(dirty_.host,0,slots_*sizeof(std::uint32_t));
+        if(partition_gpu_){
+            if(cudaMemset(records_.device,0,partition_bytes_)!=cudaSuccess||
+               cudaMemset(dirty_.device,0,slots_*sizeof(std::uint32_t))!=cudaSuccess||
+               cudaDeviceSynchronize()!=cudaSuccess)throw std::runtime_error("clear GPU tensor memo");
+        }else{
+            std::memset(records_.host,0,partition_bytes_);
+            std::memset(dirty_.host,0,slots_*sizeof(std::uint32_t));
+        }
         used_records_=used_bytes_=0;
     }
     void initialize_partitions(std::uint64_t budget){
@@ -136,7 +161,14 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         if(!count)return;
         partition_cap_=std::size_t(budget);
         window_=unsigned(std::min<std::size_t>(count,std::max<std::size_t>(1,(64ull*1024*1024)/row_bytes)));
-        if(!room_to_grow(row_bytes*window_)){window_=0;return;}
+        const auto* setting=std::getenv("ROOTS_RAX_DENSE_MEMO_STORAGE");
+        const std::string_view storage=setting?setting:"auto";
+        if(storage!="auto"&&storage!="gpu"&&storage!="mapped")
+            throw std::runtime_error("ROOTS_RAX_DENSE_MEMO_STORAGE must be auto, gpu or mapped");
+        const bool gpu_room=device_room(row_bytes*window_);
+        partition_gpu_=storage!="mapped"&&gpu_room;
+        if(storage=="gpu"&&!partition_gpu_)throw std::runtime_error("insufficient GPU tensor memo headroom");
+        if(!partition_gpu_&&!room_to_grow(row_bytes*window_)){window_=0;return;}
         std::size_t words_at=0,slot_at=0;
         for(const auto& [name,words]:extents){
             if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
@@ -144,7 +176,8 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
             words_at+=words*window_;slot_at+=window_;
         }
         partition_bytes_=words_at*4;slots_=slot_at;
-        records_.allocate(partition_bytes_);dirty_.allocate(slots_*4);counters_.allocate(16);enabled_.allocate(4);
+        records_.allocate(partition_bytes_,partition_gpu_);dirty_.allocate(slots_*4,partition_gpu_);
+        counters_.allocate(16,partition_gpu_);enabled_.allocate(4);
         if(cudaMalloc(reinterpret_cast<void**>(&state_),8)!=cudaSuccess)throw std::runtime_error("tensor memo device state");
         if(cudaMalloc(reinterpret_cast<void**>(&fingerprints_),slots_*sizeof(std::uint32_t))!=cudaSuccess)
             throw std::runtime_error("tensor memo device directory");
@@ -153,7 +186,13 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         partitioned_=true;installed_=true;attach_partitions(slices_,records_,dirty_,fingerprints_);
         std::cerr<<"rax_dense_operation_memo=yes layout=tensor_local_retained tensors="<<slices_.size()
             <<" slots="<<slots_<<" records_per_tensor="<<window_<<" bytes="<<partition_bytes_
-            <<" capacity_limit_bytes="<<partition_cap_<<" adaptive=yes lookup=exact_cuda_ordered mapped_ram=yes\n";
+            <<" capacity_limit_bytes="<<partition_cap_<<" adaptive=yes lookup=exact_cuda_ordered"
+            <<" storage="<<(partition_gpu_?"gpu":"mapped_ram")<<" mapped_ram="<<(partition_gpu_?"no":"yes")<<'\n';
+    }
+    static bool device_room(std::size_t bytes){
+        std::size_t free=0,total=0;
+        constexpr std::size_t reserve=2ull*1024*1024*1024;
+        return cudaMemGetInfo(&free,&total)==cudaSuccess&&free>reserve&&bytes<=free-reserve;
     }
     static bool room_to_grow(std::size_t bytes){
 #ifdef _WIN32
@@ -346,27 +385,43 @@ public:
         if(partitioned_){
             const auto row_bytes=partition_bytes_/window_;
             const auto next=unsigned(std::min<std::size_t>({32,std::size_t(window_)*2,partition_cap_/row_bytes}));
-            if(next<=window_||!room_to_grow(row_bytes*next))return;
+            if(next<=window_||!(partition_gpu_?device_room(row_bytes*next):room_to_grow(row_bytes*next)))return;
             std::uint32_t* next_fingerprints=nullptr;
             try{
                 Pinned records,dirty;
-                records.allocate(row_bytes*next);dirty.allocate(slices_.size()*next*4);
+                records.allocate(row_bytes*next,partition_gpu_);dirty.allocate(slices_.size()*next*4,partition_gpu_);
                 auto updated=slices_;
                 std::size_t w=0,k=0;
                 for(std::size_t i=0;i<slices_.size();++i){
                     const auto& old=slices_[i];auto& s=updated[i];
-                    std::memcpy(static_cast<std::uint32_t*>(records.host)+w,
-                        static_cast<const std::uint32_t*>(records_.host)+old.word_offset,
-                        std::size_t(old.slots)*old.words*4);
+                    const auto bytes=std::size_t(old.slots)*old.words*4;
+                    if(partition_gpu_){
+                        if(cudaMemcpy(static_cast<std::uint32_t*>(records.device)+w,
+                            static_cast<const std::uint32_t*>(records_.device)+old.word_offset,
+                            bytes,cudaMemcpyDeviceToDevice)!=cudaSuccess)
+                            throw std::runtime_error("grow GPU tensor memo payload");
+                    }else std::memcpy(static_cast<std::uint32_t*>(records.host)+w,
+                        static_cast<const std::uint32_t*>(records_.host)+old.word_offset,bytes);
                     s.word_offset=w;s.slot_offset=k;s.slots=next;w+=std::size_t(s.words)*next;k+=next;
                 }
-                std::vector<std::uint32_t> directory(k,0);
-                for(const auto& s:updated)for(unsigned j=0;j<s.slots;++j)
-                    directory[s.slot_offset+j]=static_cast<const std::uint32_t*>(records.host)[s.word_offset+std::size_t(j)*s.words];
-                if(cudaMalloc(reinterpret_cast<void**>(&next_fingerprints),k*sizeof(std::uint32_t))!=cudaSuccess||
-                    cudaMemcpy(next_fingerprints,directory.data(),k*sizeof(std::uint32_t),cudaMemcpyHostToDevice)!=cudaSuccess||
-                    cudaDeviceSynchronize()!=cudaSuccess)
+                if(cudaMalloc(reinterpret_cast<void**>(&next_fingerprints),k*sizeof(std::uint32_t))!=cudaSuccess)
                     throw std::runtime_error("grow tensor memo directory");
+                if(partition_gpu_){
+                    if(cudaMemset(next_fingerprints,0,k*sizeof(std::uint32_t))!=cudaSuccess)
+                        throw std::runtime_error("initialize grown GPU memo directory");
+                    for(std::size_t i=0;i<slices_.size();++i)
+                        if(cudaMemcpy(next_fingerprints+updated[i].slot_offset,
+                            fingerprints_+slices_[i].slot_offset,slices_[i].slots*4,
+                            cudaMemcpyDeviceToDevice)!=cudaSuccess)
+                            throw std::runtime_error("grow GPU tensor memo directory");
+                }else{
+                    std::vector<std::uint32_t> directory(k,0);
+                    for(const auto& s:updated)for(unsigned j=0;j<s.slots;++j)
+                        directory[s.slot_offset+j]=static_cast<const std::uint32_t*>(records.host)[s.word_offset+std::size_t(j)*s.words];
+                    if(cudaMemcpy(next_fingerprints,directory.data(),k*sizeof(std::uint32_t),cudaMemcpyHostToDevice)!=cudaSuccess)
+                        throw std::runtime_error("grow tensor memo directory");
+                }
+                if(cudaDeviceSynchronize()!=cudaSuccess)throw std::runtime_error("retire tensor memo growth");
                 // Build all new views before publishing or releasing any old allocation.
                 attach_partitions(updated,records,dirty,next_fingerprints);
                 records_.swap(records);dirty_.swap(dirty);slices_.swap(updated);
@@ -468,8 +523,19 @@ public:
             }
         }catch(const std::exception& e){kv_->clear();std::cerr<<"rct_prompt_memo_save_error="<<e.what()<<"\n";}
     }
-    std::uint64_t lookups()const{return counters_.host?static_cast<const std::uint64_t*>(counters_.host)[0]:0;}
-    std::uint64_t hits()const{return counters_.host?static_cast<const std::uint64_t*>(counters_.host)[1]:0;}
+    std::uint64_t counter(unsigned i)const{
+        if(partition_gpu_&&counters_.device){
+            std::uint64_t result=0;
+            if(cudaMemcpy(&result,static_cast<const std::uint64_t*>(counters_.device)+i,
+                sizeof(result),cudaMemcpyDeviceToHost)!=cudaSuccess)
+                throw std::runtime_error("read GPU tensor memo counters");
+            return result;
+        }
+        return counters_.host?static_cast<const std::uint64_t*>(counters_.host)[i]:0;
+    }
+    std::uint64_t lookups()const{return counter(0);}
+    std::uint64_t hits()const{return counter(1);}
+    bool gpu_resident()const noexcept{return partition_gpu_;}
     std::uint64_t skipped()const{return skipped_;}
     std::uint64_t copy_bytes()const{return 0;}
     std::size_t bytes()const{return partitioned_?partition_bytes_:slots_*stride_;}

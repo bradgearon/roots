@@ -99,3 +99,62 @@ supported peer/transfer events rather than sharing raw pointers across
 address spaces. Keep persistence and migration out of the tile hot path.
 
 The fixed-resident Gemma path now uses the same real VMM owner as paged models. Rebuilding both `roots` and `roots-rax-host` is necessary to expose the new owner and attention readiness fields. The portable KV mesh/index checks remain separate from this CUDA kernel qualification target.
+
+
+## Second pass: mesh + projection memo cooperation
+
+Gemma E4B Q6_K measured 60 tokens/s across 969 output tokens with all 42
+layers on CUDA. Its 24-token projection trial was ~202 ms stock versus
+207 ms RAX, and the mapped-RAM warm memo trial was ~230 ms despite 1,218
+exact hits. It therefore ran stock projections with mesh attention.
+The 26B routed model did restore 4,722 records; on a repeated 328-token
+answer 2,908/10,470 lookups hit (27.8%), reaching 57.1 tokens/s.
+
+This increment:
+- Trim each CTA to the exact non-masked span with a GPU warp reduction,
+  computed on every graph replay. Keep internal masked holes and finite
+  biases intact. Never read masked/uncommitted payloads.
+- Increase tiles from 2 to 4 or 8 tokens for widths up to 256/128;
+  preserve the 3-stage pipeline, register accumulator and bounded scratch.
+- Put dense tensor-local memo records, dirty state and lookup counters
+  in VRAM when enough headroom remains. GPU directory and exact
+  activation checks are retained; counters/occupancy are read only at
+  retired boundaries. ROOTS_RAX_DENSE_MEMO_STORAGE=auto|gpu|mapped
+  selects automatic GPU admission, required GPU, or mapped-RAM control.
+- Use shuffle XOR reductions for generic memo fingerprints; retain exact
+  full input comparison, record ABI and output bits. No hash-only hits.
+- Allow near-neutral projection candidates (up to 10% slower uncached)
+  to attempt the real memo qualification, but keep the original strict
+  cold/warm throughput and exact-logit gates for actual admission.
+
+This is still a single-context sequential autoregressive decoder. The
+three attention movements consume graph-published projection outputs;
+the projection producer is not yet fused into the same live kernel.
+The new dense GPU memo is session-local, not a new persistence format.
+Changing numerical libraries may invalidate existing routed archives
+under the conservative numerical-build identity. Do not bypass it.
+
+Performance target (single sequence, actual generated tokens): 400 t/s
+for RAX projections and 500 t/s jointly. Measure cold and warm,
+fresh and growing context, identical prompt/continuation, output parity,
+KV reuse, physical bytes read, actual replay count and GPU timings.
+For a 256-bit, 15 GHz DDR effective clock interface the theoretical
+bandwidth is approximately 960 GB/s; 500 t/s permits at most 1.92 GB
+of external reads/token even before overhead. The logged ~4.06 GB
+model extent is not its measured active read volume. Novel dense
+activations generally have low exact reuse; hitting this target may
+require exact speculative verification, avoiding output-logit host
+transfers, fused quantized projections, or other measured weight-read
+reductions. No throughput gain is claimed before CUDA testing.
+
+Compare the same fixed model and prompts with:
+- ROOTS_RAX_FIXED_PROFILE=stock and --attention stock (baseline)
+- ROOTS_RAX_FIXED_PROFILE=stock and --attention mesh (mesh only)
+- ROOTS_RAX_FIXED_PROFILE=auto and --attention stock (RAX only, qualified)
+- ROOTS_RAX_FIXED_PROFILE=auto and --attention mesh (joint, qualified)
+
+For requalification use ROOTS_RAX_REQUALIFY=1. Test both mapped and GPU
+memo storage and repeat the same input and output horizon before novel
+prompts. The stock projection fallback remains intentional when the
+qualified path is slower; nonzero mesh submissions are not proof that
+the RAX projection route is admitted.

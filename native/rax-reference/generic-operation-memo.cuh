@@ -5,6 +5,19 @@
 namespace roots::rax2::generic_memo {
 // All calls on a single ordered stream; no host round trip, allocation,
 // or synchronization. Fully checked exact keys, not hash-only hits.
+static __device__ __forceinline__ unsigned block_xor(unsigned h,unsigned* scratch){
+    const unsigned lane=threadIdx.x&31u,warp=threadIdx.x>>5;
+    for(unsigned d=16;d;d>>=1)h^=__shfl_down_sync(0xffffffffu,h,d);
+    if(!lane)scratch[warp]=h;
+    __syncthreads();
+    if(warp==0){
+        h=lane<8?scratch[lane]:0;
+        for(unsigned d=16;d;d>>=1)h^=__shfl_down_sync(0xffffffffu,h,d);
+        if(!lane)scratch[0]=h;
+    }
+    __syncthreads();
+    return scratch[0];
+}
 static __global__ void find_record(View v,unsigned tensor,unsigned op,
     const std::uint32_t* x,unsigned nx,std::uint32_t* y,unsigned ny){
     __shared__ unsigned hashes[256],first,width,mask,bad,selected,fp,empty;
@@ -12,11 +25,7 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
     if(v.enabled&&!*v.enabled){if(!tid){v.state[0]=0;v.state[1]=v.slots;}return;}
     unsigned h=0;
     for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
-    }
+    h=block_xor(h,hashes);
     if(!tid){
         h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
@@ -61,11 +70,7 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
     if(v.enabled&&!*v.enabled){if(!tid){v.state[0]=0;v.state[1]=v.slots;}return;}
     unsigned h=0;
     for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
-    }
+    h=block_xor(h,hashes);
     if(!tid){
         h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
@@ -124,11 +129,7 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
     __shared__ unsigned hashes[256];
     unsigned h=0;
     for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
-    }
+    h=block_xor(h,hashes);
     auto* r=v.records+std::size_t(k)*v.stride;
     if(!tid){r[0]=0;r[1]=tensor;r[2]=op;r[3]=nx;r[4]=ny;}
     __syncthreads();

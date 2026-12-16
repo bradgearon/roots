@@ -19,7 +19,8 @@ template<class T> struct Device {
 struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
-static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap){
+static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
+                bool padded=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -45,7 +46,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         }
     };
     encode(k,kh,kq);encode(v,vh,vq);
-    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(n>1&&i%7==0)?
+    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(padded&&(i<n/3||i>=n/2))||(n>1&&i%7==0)?
         -INFINITY:float(i%5)*-0.125f);
     Device<float> dq(q.size()),ds(with_sink?sinks.size():0),out(heads*dv);
     Device<__half> dkh(quant?0:kh.size()),dvh(quant?0:vh.size()),dm(mask.size());
@@ -111,6 +112,10 @@ int main(){
         run(512,512,259,4,true,false,true,8);
         run(128,64,257,5,false,true,false,0);
         run(128,64,257,5,false,true,true,0);
+        // Long padded/sliding extents with internal holes and empty segments.
+        run(128,128,2049,7,false,false,false,0,true);
+        run(256,256,2049,9,true,false,true,12,true);
+        run(512,512,513,4,true,false,false,0,true);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
