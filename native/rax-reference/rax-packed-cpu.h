@@ -193,7 +193,7 @@ inline void submit_fp32(const runtime::Plan& plan,std::span<const unsigned char>
         unsigned tokens,RowWorkers& workers){
     runtime::Plan expected;
     need(runtime::prepare_plan(expected,plan.type,plan.rows,plan.cols,1,runtime::Route::fp32)&&
-         expected==plan&&tokens&&tokens<=256&&weights.size()==plan.weight_bytes&&
+         expected==plan&&tokens&&tokens<=2048&&weights.size()==plan.weight_bytes&&
          input.size()==uint64_t(tokens)*plan.cols*4&&output.size()==uint64_t(tokens)*plan.rows*4,
          "RAX CPU submission geometry");
     switch(plan.type){
