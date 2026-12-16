@@ -1,11 +1,14 @@
 #include "operation-memo-layout.h"
 #include <algorithm>
 #include <iostream>
+#include <source_location>
 #include <stdexcept>
 #include <vector>
 #include <utility>
 using namespace roots::rax2::operation_memo;
-static void need(bool ok){if(!ok)throw std::runtime_error("operation memo regression");}
+static void need(bool ok,const std::source_location& at=std::source_location::current()){
+    if(!ok)throw std::runtime_error(std::string(at.file_name())+":"+std::to_string(at.line())+": cache regression");
+}
 int main()try{
     constexpr unsigned nx=8,ni=2,ny=4;
     const auto words=record_words(nx,ni,ny);

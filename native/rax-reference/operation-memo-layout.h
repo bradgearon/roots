@@ -117,6 +117,17 @@ inline unsigned slots_for(std::uint64_t budget,std::size_t layers,std::size_t wo
     const auto n=budget/(std::uint64_t(words)*4)/layers;
     return unsigned(n>max_records?max_records:n);
 }
+// Rebuild both GPU directory halves from the persisted record ABI.
+inline void restore_metadata(const std::uint8_t* records,std::size_t count,
+        std::size_t stride,std::uint32_t* metadata)noexcept{
+    for(std::size_t i=0;i<count;++i){
+        std::uint32_t fp=0;
+        const auto* p=records+i*stride;
+        for(unsigned j=0;j<4;++j)fp|=std::uint32_t(p[j])<<(8*j);
+        metadata[count+i]=fp;
+        metadata[i]=fp?key_priority(fp):0;
+    }
+}
 // Budget planning is independent of lookup admission. The table always
 // participates in every routed operation, including long responses.
 // Prefer enough entries for an entire context and a second context of

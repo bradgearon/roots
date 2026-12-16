@@ -1,10 +1,14 @@
 #include "persistent-memo.h"
+#include "operation-memo-layout.h"
 #include "prompt-memo.h"
 #include "ready-groups.h"
 #include <chrono>
 #include <iostream>
+#include <source_location>
 using namespace roots::rax2;
-static void need(bool ok){if(!ok)throw std::runtime_error("persistent memo regression");}
+static void need(bool ok,const std::source_location& at=std::source_location::current()){
+    if(!ok)throw std::runtime_error(std::string(at.file_name())+":"+std::to_string(at.line())+": cache regression");
+}
 int main()try{
     namespace fs=std::filesystem;
     const auto dir=fs::temp_directory_path()/("rax-persistence-check-"+std::to_string(
@@ -129,6 +133,43 @@ int main()try{
             persist::Store r(routing,0,0,0,learner.profile_bytes(),std::string(64,'d'),12345);
             need(r.restore_profile(learner.profile_bytes())==learner.profile());
         }
+    }
+    // Persist actual operation ABI records, not just arbitrary bytes.
+    {
+        namespace om=roots::rax2::operation_memo;
+        constexpr unsigned nx=8,ni=2,ny=4,count=7;
+        const auto words=om::record_words(nx,ni,ny),bytes=words*4;
+        std::vector<std::uint32_t> record(words),live(count*words),restored(count*words);
+        const std::uint32_t x[nx]={0x80000000u,1,2,3,4,5,6,7},ids[ni]={2,1};
+        record[0]=om::fingerprint(x,nx,ids,ni);
+        for(unsigned i=0;i<nx+ni;++i)record[i+1]=om::key_word(x,nx,ids,i);
+        for(unsigned i=0;i<ny;++i)record[1+nx+ni+i]=0x3f800000u+i;
+        unsigned at=count;
+        need(om::import_record(live.data(),count,words,record.data(),nx,ni,at));
+        const auto cache=dir/"exact";
+        {
+            persist::Store w(cache,count,bytes,0,0);
+            need(w.operation(at,live.data()+at*words,true));
+            live[at*words+1]=0; // queued snapshot must remain immutable
+        }
+        {
+            persist::Store r(cache,count,bytes,0,0);
+            r.restore_operations(restored.data());
+            need(r.op_restored()==1&&r.operation_restore_report().rejected==0);
+            need(std::equal(record.begin(),record.end(),restored.begin()+at*words));
+        }
+        std::vector<std::uint32_t> metadata(count*2,0xffffffffu);
+        om::restore_metadata(reinterpret_cast<const std::uint8_t*>(restored.data()),count,bytes,metadata.data());
+        for(unsigned i=0;i<count;++i){
+            need(metadata[count+i]==(i==at?record[0]:0));
+            need(metadata[i]==(i==at?om::key_priority(record[0]):0));
+        }
+        std::vector<std::uint32_t> resized(13*words);
+        unsigned dest=13;
+        need(om::import_record(resized.data(),13,words,restored.data()+at*words,nx,ni,dest));
+        need(std::equal(record.begin(),record.end(),resized.begin()+dest*words));
+        need(!om::import_record(resized.data(),13,words,record.data(),nx,ni,dest));
+        std::cout<<"rax_exact_archive=validated immutable_snapshot=yes directory_restore=yes capacity_import=yes\n";
     }
     std::size_t files=0;
     for(const auto& entry:fs::directory_iterator(dir))if(entry.is_regular_file())++files;

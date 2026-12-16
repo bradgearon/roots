@@ -37,7 +37,7 @@ struct State {
         const double a=std::exp(maximum-m),b=std::exp(other.maximum-m);
         for(std::size_t i=0;i<numerator.size();++i)
             numerator[i]=a*numerator[i]+b*other.numerator[i];
-        denominator=a*denominator+b;maximum=m;
+        denominator=a*denominator+b*other.denominator;maximum=m;
     }
     // Empty states are valid intermediate identities, not normalized outputs.
     std::vector<double> finish() const {
