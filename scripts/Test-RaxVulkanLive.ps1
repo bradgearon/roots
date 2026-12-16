@@ -15,6 +15,7 @@ param(
     [switch]$NoBuild,
     [switch]$StockOnly,
     [switch]$AsyncDecode,
+    [switch]$AsyncInput,
     [switch]$TokenTrace,
     [switch]$GpuProfile,
     [string[]]$Cases,
@@ -49,14 +50,14 @@ $run=Join-Path $Build ('qualification-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HH
 New-Item -ItemType Directory -Path $run -Force|Out-Null
 $ref=Join-Path $run 'stock.logits'
 Write-Host "Qualification logs: $run"
-$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS','ROOTS_VK_RAX_MEMO_DIR','ROOTS_VK_RAX_ASYNC_DECODE','ROOTS_VK_RAX_TOKEN_TRACE',
+$keys=@('ROOTS_VK_RAX_PROJECTION','ROOTS_VK_RAX_SCALAR','ROOTS_VK_RAX_MESH','ROOTS_VK_RAX_MESH_SEGMENTS','ROOTS_VK_RAX_FUSED_NORM','ROOTS_VK_RAX_MEMO','ROOTS_VK_RAX_TRACE','ROOTS_VK_RAX_PROMPT','ROOTS_VK_RAX_INGRESS_PROMPT','ROOTS_VK_RAX_PREFIX_TOKENS','ROOTS_VK_RAX_MEMO_DIR','ROOTS_VK_RAX_ASYNC_DECODE','ROOTS_VK_RAX_TOKEN_TRACE','ROOTS_VK_RAX_ASYNC_INPUT',
     'GGML_VK_SERIALIZE_SUBMISSIONS','GGML_VK_DISABLE_ASYNC','GGML_VK_PERF_LOGGER','GGML_VK_PERF_LOGGER_CONCURRENT',
     'WDS_LLAMA_VULKAN_BAR','WDS_LLAMA_VULKAN_BAR_VERIFY','WDS_NVME_GPU_PUBLICATION','WDS_NVME_GPU_PUBLICATION_FAST','WDS_NVME_DEVICE_LOCAL','WDS_NVME_SHARED_STORAGE','WDS_NVME_EARLY_RANGE_ACQUIRE','WDS_NVME_LOAD_LAYER_ORDER','WDS_NVME_ROOTSMAP','WDS_NVME_GPU_PUBLICATION_CACHE')
 $old=@{};foreach($k in $keys){$old[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
 function Set-Mode([string]$p,[string]$s,[string]$m,[string]$segments){
     $env:ROOTS_VK_RAX_PROJECTION=$p;$env:ROOTS_VK_RAX_SCALAR=$s;$env:ROOTS_VK_RAX_MESH=$m
     $env:ROOTS_VK_RAX_MESH_SEGMENTS=$segments
-    $env:ROOTS_VK_RAX_FUSED_NORM='0';$env:ROOTS_VK_RAX_MEMO='0'
+    $env:ROOTS_VK_RAX_FUSED_NORM='0';$env:ROOTS_VK_RAX_MEMO='0';$env:ROOTS_VK_RAX_ASYNC_INPUT='0'
 }
 function Invoke-Run([string]$name,[string]$mode){
     $path=Join-Path $run "$name.log"
@@ -137,6 +138,12 @@ try{
         if($Cases -and $case.name -notin $Cases){continue}
         Set-Mode $case.p $case.s $case.m $case.segments
         [void](Invoke-Run $case.name 'compare')
+    }
+    if($AsyncInput){
+        Set-Mode '0' '0' '0' ''; $env:ROOTS_VK_RAX_ASYNC_INPUT='1'
+        [void](Invoke-Run 'stock-queued-input' 'compare')
+        Set-Mode '1' '1' '1' '16'; $env:ROOTS_VK_RAX_ASYNC_INPUT='1'
+        [void](Invoke-Run 'combined-queued-input' 'compare')
     }
     if($Memo){
         if(!$MemoDirectory){$MemoDirectory=Join-Path $run 'memo'}

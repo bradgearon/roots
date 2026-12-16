@@ -213,4 +213,128 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 '@
 }
+# V4: optional owned small input updates; count native host fences for
+# both stock and RAX, independently of the queue-input experiment.
+Write-Changed (Join-Path $vk 'roots-rax-queued-input.inc') ([IO.File]::ReadAllText((Join-Path $native 'roots-rax-queued-input.inc')))
+Update (Join-Path $vk 'ggml-vulkan-types.h') 'ROOTS_RAX_QUEUE_INPUT_V4' {
+    param($s)
+    One $s '    double roots_rax_mesh_prepare_us=0;' @'
+    double roots_rax_mesh_prepare_us=0;
+    // ROOTS_RAX_QUEUE_INPUT_V4
+    uint64_t roots_rax_input_updates=0,roots_rax_input_bytes=0;
+    uint64_t roots_rax_input_pending=0,roots_rax_input_pending_bytes=0;
+    uint64_t roots_rax_fence_waits=0,roots_rax_fence_wait_us=0;
+    uint64_t roots_rax_upload_fallbacks=0,roots_rax_readback_fallbacks=0;
+'@
+}
+Update (Join-Path $vk 'ggml-vulkan.cpp') 'ROOTS_RAX_QUEUE_INPUT_V4' {
+    param($s)
+    $s=One $s '#include "ggml-vulkan-common.h"' ('#include "ggml-vulkan-common.h"'+[char]10+'#include <chrono>')
+    $s=One $s 'void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {' @'
+void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+    // ROOTS_RAX_QUEUE_INPUT_V4
+    const auto roots_wait_start=std::chrono::steady_clock::now();
+    ++ctx->roots_rax_fence_waits;
+'@
+    $s=One $s @'
+    ctx->device->device.resetFences({ ctx->fence });
+}
+
+static bool ggml_vk_strip_decode_vector
+'@ @'
+    ctx->device->device.resetFences({ ctx->fence });
+    ctx->roots_rax_fence_wait_us+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-roots_wait_start).count());
+}
+
+static bool ggml_vk_strip_decode_vector
+'@
+    $s=One $s 'void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {' @'
+void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+    // This cleanup follows a completed backend synchronization.
+    ctx->roots_rax_input_pending=ctx->roots_rax_input_pending_bytes=0;
+'@
+    $upload=@'
+    bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+
+    if (!ret) {
+'@
+    $s=One $s $upload ($upload+[char]10+'        ++ctx->roots_rax_upload_fallbacks;')
+    $download=@'
+    bool ret = ggml_vk_buffer_read_2d_async(compute_ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies);
+
+    if (!ret) {
+'@
+    $s=One $s $download ($download+[char]10+'        ++ctx->roots_rax_readback_fallbacks;')
+    $s=One $s 'static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {' @'
+#include "roots-rax-queued-input.inc"
+static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
+'@
+    $s=One $s '    /* .get_proc_address = */ NULL,' '    /* .get_proc_address = */ roots_vk_reg_get_proc_address,'
+    One $s '    roots_vk_memo_retire(ctx);' @'
+    roots_vk_memo_retire(ctx);
+    if(std::getenv("ROOTS_VK_RAX_TRACE")){
+        GGML_LOG_INFO("rax_vk_queue fence_waits=%llu fence_wait_ms=%.3f upload_fallbacks=%llu readback_fallbacks=%llu input_updates=%llu input_bytes=%llu\n",
+            (unsigned long long)ctx->roots_rax_fence_waits,ctx->roots_rax_fence_wait_us/1000.0,
+            (unsigned long long)ctx->roots_rax_upload_fallbacks,(unsigned long long)ctx->roots_rax_readback_fallbacks,
+            (unsigned long long)ctx->roots_rax_input_updates,(unsigned long long)ctx->roots_rax_input_bytes);
+    }
+'@
+}
+# Keep the scheduler independent of Vulkan at link time. Query the owner
+# backend for an optional extension. Only a single GPU split, one copy,
+# and CPU-owned user inputs can use it; otherwise preserve all old waits.
+Update (Join-Path $source 'ggml/src/ggml-backend.cpp') 'ROOTS_RAX_QUEUE_INPUT_V4' {
+    param($s)
+    $s=One $s 'static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {' @'
+static bool ggml_roots_queued_inputs(ggml_backend_sched_t sched,struct ggml_backend_sched_split* split){
+    // ROOTS_RAX_QUEUE_INPUT_V4
+    static const bool enabled=[](){
+        const char* v=getenv("ROOTS_VK_RAX_ASYNC_INPUT");return v&&strcmp(v,"1")==0;
+    }();
+    if(!enabled||sched->n_backends!=2||sched->n_copies!=1||sched->callback_eval||
+        ggml_backend_dev_type(ggml_backend_get_device(sched->backends[split->backend_id]))!=GGML_BACKEND_DEVICE_TYPE_GPU)return false;
+    int gpu_splits=0;
+    for(int i=0;i<sched->n_splits;++i){
+        if(sched->splits[i].backend_id==split->backend_id)++gpu_splits;
+        else if(i>0)return false; // optional CPU prefix, never interleaved CPU work
+    }
+    if(gpu_splits!=1)return false;
+    // No GPU graph operand may borrow mutable host storage directly.
+    // All user inputs must enter through copies owned by the GPU.
+    for(int i=0;i<split->graph.n_nodes;++i){
+        const auto* n=split->graph.nodes[i];
+        for(int j=0;j<GGML_MAX_SRC;++j){
+            const auto* t=n->src[j];
+            if(t&&t->buffer&&ggml_backend_buffer_is_host(t->buffer)&&
+                ggml_backend_buffer_get_usage(t->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS)return false;
+        }
+    }
+    return true;
+}
+static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input,bool roots_queue_input) {
+'@
+    $s=One $s @'
+    if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+        // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+'@ @'
+    if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+        if(roots_queue_input&&input_backend&&
+           ggml_backend_dev_type(ggml_backend_get_device(input_backend))==GGML_BACKEND_DEVICE_TYPE_CPU){
+            using queue_fn=bool(*)(ggml_backend_t,const ggml_tensor*,ggml_tensor*);
+            auto* dev=ggml_backend_get_device(split_backend);
+            auto* reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+            auto fn=reg?reinterpret_cast<queue_fn>(ggml_backend_reg_get_proc_address(reg,"roots_vk_queue_input")):nullptr;
+            if(fn&&fn(split_backend,input,input_cpy))return;
+        }
+        // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+'@
+    $s=One $s '        // copy the input tensors to the split backend' @'
+        const bool roots_queue_input=ggml_roots_queued_inputs(sched,split);
+        // copy the input tensors to the split backend
+'@
+    $s=$s.Replace('ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);','ggml_backend_sched_copy_input(sched, split, split->inputs[input_id],roots_queue_input);')
+    if([regex]::Matches($s,'ggml_backend_sched_copy_input\(sched, split, split->inputs\[input_id\],roots_queue_input\);').Count -ne 2){throw 'scheduler copy anchors'}
+    $s
+}
 Write-Host 'RAX Vulkan live graph installed; routes remain opt-in.'
