@@ -376,6 +376,10 @@ int unified(int argc,wchar_t** argv){
         if(!fs::is_regular_file(runtime)&&!root.empty())runtime=root/"build"/"roots-runtime"/"roots-runtime-cli.exe";
         return native_child(runtime,argc,argv,1);
     }
+    if(fs::is_regular_file(bin.parent_path()/"share"/"roots"/"release.txt")){
+        std::cerr<<"This command requires the source-tree model planner; the installed SDK supports raw run/serve, rct and runtime.\n";
+        return 1;
+    }
     std::wstring planner;
     std::vector<wchar_t> env(32768);
     auto n=GetEnvironmentVariableW(L"ROOTS_MODEL_PLANNER",env.data(),static_cast<DWORD>(env.size()));

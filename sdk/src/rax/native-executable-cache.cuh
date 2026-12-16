@@ -2,7 +2,7 @@
 // Optional, shape-specialized CUDA machine-code cache. No weights, input
 // activations, expert IDs or device addresses are persisted.
 #include "rax-native-source.h"
-#include "../../../native/rax-reference/native-executable-archive.h"
+#include "../storage/native-executable-archive.h"
 #include <cuda.h>
 #include <nvrtc.h>
 #include <atomic>

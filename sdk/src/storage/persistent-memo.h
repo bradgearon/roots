@@ -1,0 +1,747 @@
+#pragma once
+// Owner-local, opt-in disk cache. No live CUDA pointer crosses the
+// worker boundary. Only retired immutable copies enter its queue.
+#include "../../../native/rax-reference/fixture-source.h"
+#include <array>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <thread>
+#include <vector>
+#include <sstream>
+#include <iomanip>
+#include <fstream>
+#include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <chrono>
+#include <algorithm>
+#include <string_view>
+#include <system_error>
+#include <cerrno>
+#ifdef _WIN32
+#include <bcrypt.h>
+#include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#endif
+
+namespace roots::rax2::persist {
+using Bytes=std::vector<std::uint8_t>;
+namespace fs=std::filesystem;
+inline std::uint64_t checksum(const void* p,std::size_t n){
+    const auto* b=static_cast<const std::uint8_t*>(p);
+    std::uint64_t h=14695981039346656037ull;
+    for(std::size_t i=0;i<n;++i){h^=b[i];h*=1099511628211ull;}
+    return h?h:1; // torn-write detector, NOT authentication
+}
+inline std::string hex(std::uint64_t n){
+    std::ostringstream s;s<<std::hex<<std::setw(16)<<std::setfill('0')<<n;return s.str();
+}
+#ifdef _WIN32
+class Sha {
+    BCRYPT_ALG_HANDLE alg_=nullptr;
+    BCRYPT_HASH_HANDLE hash_=nullptr;
+    Bytes object_;
+    static void ck(NTSTATUS s){if(s<0)throw std::runtime_error("persistent SHA256");}
+public:
+    Sha(){
+        ck(BCryptOpenAlgorithmProvider(&alg_,BCRYPT_SHA256_ALGORITHM,nullptr,0));
+        try{
+            DWORD size=0,got=0;
+            ck(BCryptGetProperty(alg_,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&size),sizeof(size),&got,0));
+            object_.resize(size);
+            ck(BCryptCreateHash(alg_,&hash_,object_.data(),size,nullptr,0,0));
+        }catch(...){BCryptCloseAlgorithmProvider(alg_,0);throw;}
+    }
+    ~Sha(){if(hash_)BCryptDestroyHash(hash_);if(alg_)BCryptCloseAlgorithmProvider(alg_,0);}
+    Sha(const Sha&)=delete;Sha& operator=(const Sha&)=delete;
+    void add(const void* data,std::size_t n){
+        const auto* p=static_cast<const std::uint8_t*>(data);
+        while(n){const auto chunk=static_cast<ULONG>(std::min<std::size_t>(n,8*1024*1024));
+            ck(BCryptHashData(hash_,const_cast<PUCHAR>(p),chunk,0));p+=chunk;n-=chunk;}
+    }
+    void source(const fixture::Source& source,std::uint64_t size){
+        Bytes buf(8*1024*1024);
+        for(std::uint64_t off=0;off<size;){auto n=std::min<std::uint64_t>(buf.size(),size-off);
+            source.read(off,buf.data(),n);add(buf.data(),std::size_t(n));off+=n;}
+    }
+    std::string finish(){
+        std::array<std::uint8_t,32> digest{};
+        ck(BCryptFinishHash(hash_,digest.data(),DWORD(digest.size()),0));
+        std::ostringstream s;for(auto b:digest)s<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(b);
+        return s.str();
+    }
+};
+inline std::string routing_identity(std::string_view file_key,std::string_view config,std::string_view build){
+    Sha h;constexpr std::string_view kind="RAX_ROUTING_HINT_ONLY_V1";
+    h.add(kind.data(),kind.size());h.add(file_key.data(),file_key.size());
+    h.add(config.data(),config.size());h.add(build.data(),build.size());
+    return h.finish();
+}
+inline std::string identity(const fixture::Source& source,std::uint64_t size,const std::string& config,
+                            std::string_view numerical_build={}){
+    Sha h;h.add(config.data(),config.size());h.source(source,size);
+    if(!numerical_build.empty()){
+        h.add(numerical_build.data(),numerical_build.size());return h.finish();
+    }
+    // Conservative fallback for builds without a verified library inventory.
+    std::wstring exe(32768,L'\0');
+    const auto n=GetModuleFileNameW(nullptr,exe.data(),DWORD(exe.size()));
+    if(!n||n>=exe.size())throw std::runtime_error("persistent executable identity");
+    exe.resize(n);const auto bytes=fs::file_size(exe);
+    fixture::Source binary(fs::path(exe),bytes);h.source(binary,bytes);
+    return h.finish();
+}
+#endif
+
+// One seekable, versioned archive. The Windows handle denies other
+// writers, while allowing read-only inspection. No external lock file.
+// All persistent mutation is owned by the asynchronous Store worker.
+class ArchiveFile {
+#ifdef _WIN32
+    HANDLE file_=INVALID_HANDLE_VALUE;
+    [[noreturn]] static void io_error(const char* action,std::uint64_t offset=0,std::size_t bytes=0){
+        const auto code=GetLastError();
+        throw std::system_error(static_cast<int>(code),std::system_category(),
+            std::string(action)+" offset="+std::to_string(offset)+" bytes="+std::to_string(bytes));
+    }
+#else
+    int file_=-1;
+#endif
+public:
+    explicit ArchiveFile(const fs::path& path){
+#ifdef _WIN32
+        file_=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,
+            nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
+        if(file_==INVALID_HANDLE_VALUE)io_error("open RAX archive");
+        DWORD returned=0;
+        if(!DeviceIoControl(file_,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr)){
+            const auto code=GetLastError();
+            std::cerr<<"rax_archive_sparse=no win32_error="<<code<<" logical_allocation_may_be_dense=yes\n";
+        }
+#else
+        file_=::open(path.c_str(),O_RDWR|O_CREAT,0600);
+        if(file_<0)throw std::runtime_error("open RAX archive");
+        if(::flock(file_,LOCK_EX|LOCK_NB)!=0){::close(file_);file_=-1;throw std::runtime_error("RAX archive in use");}
+#endif
+    }
+    ~ArchiveFile(){
+#ifdef _WIN32
+        if(file_!=INVALID_HANDLE_VALUE)CloseHandle(file_);
+#else
+        if(file_>=0)::close(file_);
+#endif
+    }
+    ArchiveFile(const ArchiveFile&)=delete;ArchiveFile& operator=(const ArchiveFile&)=delete;
+    std::uint64_t size()const{
+#ifdef _WIN32
+        LARGE_INTEGER n{};
+        if(!GetFileSizeEx(file_,&n)||n.QuadPart<0)throw std::runtime_error("RAX archive size");
+        return std::uint64_t(n.QuadPart);
+#else
+        struct stat st{};
+        if(::fstat(file_,&st)!=0||st.st_size<0)throw std::runtime_error("RAX archive size");
+        return std::uint64_t(st.st_size);
+#endif
+    }
+    bool read(std::uint64_t off,void* data,std::size_t n){
+        auto* p=static_cast<std::uint8_t*>(data);
+        while(n){
+            const auto chunk=std::min<std::size_t>(n,8*1024*1024);
+#ifdef _WIN32
+            LARGE_INTEGER at{};at.QuadPart=static_cast<LONGLONG>(off);
+            DWORD got=0;
+            if(!SetFilePointerEx(file_,at,nullptr,FILE_BEGIN))throw std::runtime_error("RAX archive seek");
+            if(!ReadFile(file_,p,DWORD(chunk),&got,nullptr)){
+                if(GetLastError()==ERROR_HANDLE_EOF)return false;
+                throw std::runtime_error("RAX archive read");
+            }
+#else
+            const auto got=::pread(file_,p,chunk,static_cast<off_t>(off));
+            if(got<0)throw std::runtime_error("RAX archive read");
+#endif
+            if(!got)return false;
+            off+=got;p+=got;n-=got;
+        }
+        return true;
+    }
+    void write(std::uint64_t off,const void* data,std::size_t n){
+        const auto* p=static_cast<const std::uint8_t*>(data);
+        while(n){
+            const auto chunk=std::min<std::size_t>(n,8*1024*1024);
+#ifdef _WIN32
+            LARGE_INTEGER at{};at.QuadPart=static_cast<LONGLONG>(off);
+            DWORD got=0;
+            if(!SetFilePointerEx(file_,at,nullptr,FILE_BEGIN))io_error("RAX archive write seek",off,chunk);
+            if(!WriteFile(file_,p,DWORD(chunk),&got,nullptr))io_error("RAX archive write",off,chunk);
+            if(!got)throw std::runtime_error("RAX archive zero-byte write offset="+std::to_string(off));
+#else
+            const auto got=::pwrite(file_,p,chunk,static_cast<off_t>(off));
+            if(got<0)throw std::system_error(errno,std::generic_category(),"RAX archive write offset="+std::to_string(off));
+            if(!got)throw std::runtime_error("RAX archive zero-byte write");
+#endif
+            off+=got;p+=got;n-=got;
+        }
+    }
+    void flush(){
+#ifdef _WIN32
+        if(!FlushFileBuffers(file_))io_error("RAX archive flush");
+#else
+        if(::fsync(file_)!=0)throw std::runtime_error("RAX archive flush");
+#endif
+    }
+};
+
+class IndexedArchive {
+public:
+    // On-disk layout uses explicit fixed-width little-endian words.
+    // v1 is a cache package, not yet a standalone executable image.
+    static constexpr std::uint64_t magic=0x3148435241584152ull; // RAXARCH1
+    static constexpr std::uint64_t bank_magic=0x314b4e4142584152ull;
+    static constexpr std::uint64_t kv_magic=0x31564b584152ull;
+    static constexpr std::uint64_t profile_magic=0x31465250584152ull;
+    static constexpr std::uint64_t header_bytes=4096;
+    static constexpr std::size_t max_payload=64ull*1024*1024;
+    // [magic,version,records,stride,kv budget,profile capacity,
+    //  operation index,operation payload,profile 0,profile 1,
+    //  KV bank 0,KV bank 1,logical bound,source GGUF bytes,
+    //  64 ASCII bytes of compatibility SHA256,header checksum]
+    using Header=std::array<std::uint64_t,23>;
+    // Optional immutable package directory in reserved header space.
+    static constexpr std::uint64_t package_magic=0x3130474b50584152ull; // RAXPKG01
+    static constexpr std::uint64_t package_directory_offset=256,recipe_offset=512;
+    using Package=std::array<std::uint64_t,17>;
+    using Bank=std::array<std::uint64_t,3>; // magic,generation,checksum
+    using Entry=std::array<std::uint64_t,6>; // magic,generation,key,size,payload checksum,header checksum
+private:
+    struct Ref{std::uint64_t key,offset,bytes,hash;};
+    ArchiveFile file_;
+    Header h_{};
+    std::vector<Ref> kv_; // oldest first; exact tokens remain in each payload
+    unsigned bank_=0;
+    std::uint64_t generation_=0,used_=sizeof(Bank);
+    bool packaged_=false;
+    std::uint64_t source_offset_=0;
+    unsigned profile_slot_=0;
+    std::uint64_t profile_generation_=0;
+    static std::uint64_t add(std::uint64_t a,std::uint64_t b){
+        if(b>std::uint64_t(INT64_MAX)-a)throw std::invalid_argument("RAX archive extent");
+        return a+b;
+    }
+    static std::uint64_t mul(std::uint64_t a,std::uint64_t b){
+        if(a&&b>std::uint64_t(INT64_MAX)/a)throw std::invalid_argument("RAX archive extent");
+        return a*b;
+    }
+    static std::uint64_t align(std::uint64_t n){return add(n,4095)&~std::uint64_t(4095);}
+    template<class T> static std::uint64_t seal(const T& a){return checksum(a.data(),sizeof(a)-8);}
+    template<class T> bool get(std::uint64_t at,T& a){return file_.read(at,a.data(),sizeof(a));}
+    template<class T> void put(std::uint64_t at,const T& a){file_.write(at,a.data(),sizeof(a));}
+    std::uint64_t bank_capacity()const{return h_[4]+sizeof(Bank);}
+    std::uint64_t bank_base(unsigned b)const{return h_[10+b];}
+    bool read_bank(unsigned b,Bank& x){
+        return get(bank_base(b),x)&&x[0]==bank_magic&&x[1]&&x[2]==seal(x);
+    }
+    void publish_bank(unsigned b,std::uint64_t gen){
+        Bank x{bank_magic,gen,0};x[2]=seal(x);put(bank_base(b),x);file_.flush();
+    }
+    Bytes payload(const Ref& r,std::uint64_t limit){
+        if(!r.bytes||r.bytes>limit||r.bytes>max_payload)return {};
+        Bytes data(std::size_t(r.bytes),0);
+        if(!file_.read(r.offset,data.data(),data.size())||checksum(data.data(),data.size())!=r.hash)return {};
+        return data;
+    }
+    void index(Ref r){
+        auto i=std::find_if(kv_.begin(),kv_.end(),[&](auto& old){return old.key==r.key;});
+        if(i!=kv_.end())kv_.erase(i);
+        kv_.push_back(r);
+    }
+    void scan_bank(){
+        kv_.clear();used_=sizeof(Bank);
+        while(used_<=bank_capacity()&&bank_capacity()-used_>=sizeof(Entry)){
+            Entry e{};const auto off=bank_base(bank_)+used_;
+            if(!get(off,e)||e[0]!=kv_magic||e[1]!=generation_||e[5]!=seal(e)||!e[3]||
+                e[3]>max_payload||e[3]>bank_capacity()-used_-sizeof(Entry))break;
+            // Read only the directory entry, skip the variable payload.
+            // Verify payload checksum on restore, before exposing bytes.
+            index({e[2],off+sizeof(Entry),e[3],e[4]});used_+=sizeof(Entry)+e[3];
+        }
+    }
+    Ref append(unsigned bank,std::uint64_t gen,std::uint64_t& used,std::uint64_t key,const Bytes& data){
+        if(data.empty()||used>bank_capacity()||sizeof(Entry)+data.size()>bank_capacity()-used)
+            throw std::runtime_error("RAX KV bank extent");
+        const auto off=bank_base(bank)+used;
+        Entry e{kv_magic,gen,key,data.size(),checksum(data.data(),data.size()),0};e[5]=seal(e);
+        file_.write(off+sizeof(Entry),data.data(),data.size());
+        put(off,e); // header publishes payload; invalid/torn data is rejected
+        used+=sizeof(Entry)+data.size();
+        // Prevent stale tail records after crash/recovery or reuse.
+        if(bank_capacity()-used>=sizeof(std::uint64_t)){
+            const std::uint64_t zero=0;file_.write(bank_base(bank)+used,&zero,8);
+        }
+        return {key,off+sizeof(Entry),data.size(),e[4]};
+    }
+    void inspect_package(){
+        if(file_.size()<=h_[12])return;
+        Package p{};
+        if(!get(package_directory_offset,p)||p[0]!=package_magic||p[1]!=1||p[2]!=2||
+            p[3]!=align(h_[12])||!p[4]||p[4]!=h_[13]||p[5]!=recipe_offset||
+            !p[6]||p[6]>header_bytes-recipe_offset||p[7]||p[16]!=seal(p)||
+            add(p[3],p[4])!=file_.size())
+            throw std::runtime_error("RAX package section extent");
+        std::array<char,4> gguf{};
+        if(!get(p[3],gguf)||gguf!=std::array<char,4>{'G','G','U','F'})
+            throw std::runtime_error("RAX package GGUF signature");
+        // The owner loader verifies the embedded GGUF and recipe before
+        // staging; the model key independently checks the actual source.
+        packaged_=true;source_offset_=p[3];
+    }
+    void discover_profile(){
+        for(unsigned s=0;s<2;++s){
+            Entry e{};if(get(h_[8+s],e)&&e[0]==profile_magic&&e[1]>profile_generation_&&
+                e[5]==seal(e)&&e[3]&&e[3]<=h_[5]){
+                if(!payload({0,h_[8+s]+sizeof(Entry),e[3],e[4]},h_[5]).empty()){
+                    profile_slot_=s;profile_generation_=e[1];
+                }
+            }
+        }
+    }
+public:
+    IndexedArchive(const fs::path& path,std::uint64_t records,std::uint64_t stride,std::uint64_t kv_cap,std::uint64_t profile_cap,
+                   std::string_view identity={},std::uint64_t source_bytes=0):
+        file_(path){
+        if(!identity.empty()&&(identity.size()!=64||
+            !std::all_of(identity.begin(),identity.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})))
+            throw std::invalid_argument("RAX archive fingerprint");
+        if((records&&(!stride||stride>max_payload))||profile_cap>max_payload)
+            throw std::invalid_argument("RAX archive geometry");
+        h_={magic,1,records,stride,kv_cap,profile_cap,header_bytes,0,0,0,0,0,0,0};
+        h_[7]=align(add(h_[6],mul(records,8)));
+        h_[8]=align(add(h_[7],mul(records,stride)));
+        h_[9]=align(add(h_[8],add(sizeof(Entry),profile_cap)));
+        h_[10]=align(add(h_[9],add(sizeof(Entry),profile_cap)));
+        h_[11]=align(add(h_[10],add(sizeof(Bank),kv_cap)));
+        h_[12]=add(h_[11],add(sizeof(Bank),kv_cap));
+        h_[13]=source_bytes;
+        if(!identity.empty())std::memcpy(h_.data()+14,identity.data(),identity.size());
+        h_[22]=seal(h_);
+        if(file_.size()==0){put(0,h_);file_.flush();}
+        else{
+            Header actual{};
+            if(!get(0,actual)||actual!=h_)
+                throw std::runtime_error("RAX archive incompatible header");
+            inspect_package();
+        }
+        Bank a{},b{};const bool va=read_bank(0,a),vb=read_bank(1,b);
+        if(va||vb){
+            bank_=vb&&(!va||b[1]>a[1])?1:0;generation_=bank_?b[1]:a[1];scan_bank();
+        }else if(kv_cap){generation_=1;publish_bank(0,generation_);}
+        if(profile_cap)discover_profile();
+    }
+    std::uint64_t size()const{return file_.size();}
+    std::uint64_t bound()const{return h_[12];}
+    bool packaged()const noexcept{return packaged_;}
+    std::uint64_t source_offset()const noexcept{return source_offset_;}
+    std::size_t kv_entries()const{return kv_.size();}
+    void flush(){file_.flush();}
+    void operation(std::uint64_t i,const Bytes& data){
+        if(i>=h_[2]||data.size()!=h_[3])throw std::invalid_argument("RAX operation index");
+        const auto hash=checksum(data.data(),data.size());
+        file_.write(h_[7]+i*h_[3],data.data(),data.size());
+        file_.write(h_[6]+i*8,&hash,8);
+    }
+    struct RestoreReport {
+        std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
+    };
+    template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
+        if(report)*report={};
+        if(!h_[2])return 0;
+        constexpr std::size_t block=4096;
+        std::array<std::uint64_t,block> index{};
+        Bytes data(std::size_t(h_[3]),0);
+        std::uint64_t restored=0;
+        // Sparse, unallocated index tail beyond EOF represents empty
+        // slots. Do not discard a partially present block or flag a new
+        // header-only archive as corrupt.
+        const auto file_bytes=file_.size();
+        const auto present=file_bytes>h_[6]?file_bytes-h_[6]:0;
+        const auto available=std::min(h_[2],present/8);
+        if(report&&available<h_[2]&&present%8)report->unreadable_index_words=1;
+        for(std::uint64_t first=0;first<available;){
+            const auto count=std::min<std::uint64_t>(block,available-first);
+            index.fill(0);
+            if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
+                if(report)report->unreadable_index_words+=available-first;
+                break;
+            }
+            for(std::uint64_t i=0;i<count;++i)if(index[i]){
+                if(report)++report->indexed;
+                const auto n=first+i;
+                if(file_.read(h_[7]+n*h_[3],data.data(),data.size())&&checksum(data.data(),data.size())==index[i]){
+                    std::uint32_t valid=0;if(data.size()>=4)std::memcpy(&valid,data.data(),4);
+                    if(valid){if(!visitor(n,data))return restored;++restored;continue;}
+                }
+                if(report)++report->rejected;
+            }
+            first+=count;
+        }
+        return restored;
+    }
+    std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
+        if(!dst)return 0;
+        return visit_operations([&](std::uint64_t n,const Bytes& data){
+            std::memcpy(static_cast<std::uint8_t*>(dst)+n*h_[3],data.data(),data.size());return true;
+        },report);
+    }
+    void kv(std::uint64_t key,const Bytes& data){
+        if(!generation_||sizeof(Entry)+data.size()>h_[4])throw std::invalid_argument("RAX KV budget");
+        const auto required=sizeof(Entry)+data.size();
+        if(required<=bank_capacity()-used_){index(append(bank_,generation_,used_,key,data));return;}
+        // Copy only the newest still-live checkpoints to the other bank.
+        // Old bank remains authoritative until its successor is flushed.
+        if(generation_==UINT64_MAX)throw std::runtime_error("RAX KV generation exhausted");
+        const unsigned next=1-bank_;const auto gen=generation_+1;
+        std::vector<Ref> keep;
+        std::uint64_t remaining=h_[4]-required;
+        for(auto i=kv_.rbegin();i!=kv_.rend();++i){
+            if(i->key==key||sizeof(Entry)+i->bytes>remaining)continue;
+            keep.push_back(*i);remaining-=sizeof(Entry)+i->bytes;
+        }
+        std::uint64_t used=sizeof(Bank);std::vector<Ref> fresh;
+        for(auto i=keep.rbegin();i!=keep.rend();++i){
+            auto old=payload(*i,h_[4]);if(!old.empty())fresh.push_back(append(next,gen,used,i->key,old));
+        }
+        fresh.push_back(append(next,gen,used,key,data));
+        file_.flush();publish_bank(next,gen);
+        bank_=next;generation_=gen;used_=used;kv_=std::move(fresh);
+    }
+    template<class F> void visit_kv(F&& fn){
+        for(const auto& r:kv_){auto data=payload(r,h_[4]);if(!data.empty())fn(data);}
+    }
+    void profile(const Bytes& data){
+        if(data.empty()||data.size()>h_[5]||profile_generation_==UINT64_MAX)
+            throw std::invalid_argument("RAX profile extent");
+        const auto slot=1-profile_slot_;const auto gen=profile_generation_+1;
+        Entry e{profile_magic,gen,0,data.size(),checksum(data.data(),data.size()),0};e[5]=seal(e);
+        file_.write(h_[8+slot]+sizeof(Entry),data.data(),data.size());put(h_[8+slot],e);
+        profile_slot_=slot;profile_generation_=gen;
+    }
+    Bytes restore_profile(std::uint64_t limit){
+        if(!profile_generation_)return {};
+        Entry e{};if(!get(h_[8+profile_slot_],e)||e[5]!=seal(e))return {};
+        return payload({0,h_[8+profile_slot_]+sizeof(Entry),e[3],e[4]},limit);
+    }
+};
+
+// Read legacy profile payloads without opening them for writing or
+// trusting their operation/KV sections. Geometry alone is an advisory
+// match, not a proof of model identity; callers must never import results.
+inline bool has_routing_heat(const Bytes& data){
+    return std::any_of(data.begin(),data.end(),[](auto b){return b!=0;});
+}
+inline Bytes legacy_routing_profile(const fs::path& path,std::uint64_t source_bytes,std::size_t profile_bytes){
+    if(!profile_bytes||profile_bytes>IndexedArchive::max_payload)return {};
+    std::ifstream file(path,std::ios::binary);
+    if(!file)return {};
+    auto read=[&](std::uint64_t offset,void* dst,std::size_t bytes){
+        if(offset>std::uint64_t(INT64_MAX)||bytes>std::uint64_t(INT64_MAX)-offset)return false;
+        file.clear();file.seekg(std::streamoff(offset));file.read(static_cast<char*>(dst),std::streamsize(bytes));return bool(file);
+    };
+    IndexedArchive::Header h{};
+    if(!read(0,h.data(),sizeof(h))||h[0]!=IndexedArchive::magic||h[1]!=1||
+        h[22]!=checksum(h.data(),sizeof(h)-8)||h[13]!=source_bytes||h[5]!=profile_bytes||
+        h[6]!=IndexedArchive::header_bytes||h[8]<h[7]||h[9]<=h[8]||h[10]<=h[9]||h[12]<h[10])return {};
+    Bytes best;std::uint64_t generation=0;
+    for(unsigned i=0;i<2;++i){
+        const auto off=h[8+i],end=h[9+i];
+        IndexedArchive::Entry e{};
+        if(end<off||end-off<sizeof(e)||profile_bytes>end-off-sizeof(e)||
+            !read(off,e.data(),sizeof(e))||e[0]!=IndexedArchive::profile_magic||
+            e[1]<=generation||e[3]!=profile_bytes||e[5]!=checksum(e.data(),sizeof(e)-8))continue;
+        Bytes data(profile_bytes);
+        if(read(off+sizeof(e),data.data(),data.size())&&checksum(data.data(),data.size())==e[4]&&has_routing_heat(data)){
+            generation=e[1];best=std::move(data);
+        }
+    }
+    return best;
+}
+struct LegacyRouting {fs::path path;Bytes data;};
+inline LegacyRouting recover_legacy_routing(const fs::path& root,std::uint64_t source_bytes,
+        std::size_t profile_bytes,const char* explicit_path=nullptr){
+    if(explicit_path&&*explicit_path){
+        fs::path path(explicit_path);
+        return {path,legacy_routing_profile(path,source_bytes,profile_bytes)};
+    }
+    LegacyRouting result;fs::file_time_type newest{};
+    std::error_code ec;
+    for(fs::recursive_directory_iterator i(root,fs::directory_options::skip_permission_denied,ec),end;!ec&&i!=end;i.increment(ec)){
+        if(i->path().filename()=="routing-v2"&&i->is_directory(ec)){i.disable_recursion_pending();continue;}
+        if(i->path().filename()!="model.rax")continue;
+        std::error_code probe;
+        if(!i->is_regular_file(probe)||probe)continue;
+        const auto time=fs::last_write_time(i->path(),probe);
+        if(probe||(!result.data.empty()&&time<=newest))continue;
+        auto data=legacy_routing_profile(i->path(),source_bytes,profile_bytes);
+        if(!data.empty()){newest=time;result={i->path(),std::move(data)};}
+    }
+    return result;
+}
+
+// Legacy operation records are numerical candidates, not trusted
+// results. This reader NEVER writes an old archive or returns a hit.
+// The caller must independently execute and compare every candidate
+// against the current model's immutable projection before publication.
+class LegacyOperations {
+    std::ifstream file_;
+    IndexedArchive::Header h_{};
+    std::uint64_t available_=0;
+    bool valid_=false;
+    bool read(std::uint64_t offset,void* dst,std::size_t bytes){
+        if(offset>std::uint64_t(INT64_MAX)||bytes>std::uint64_t(INT64_MAX)-offset)return false;
+        file_.clear();file_.seekg(std::streamoff(offset));file_.read(static_cast<char*>(dst),std::streamsize(bytes));return bool(file_);
+    }
+public:
+    LegacyOperations(const fs::path& path,std::uint64_t source_bytes,std::uint64_t records,std::uint64_t stride):
+        file_(path,std::ios::binary){
+        if(!file_||!records||stride<4||stride>IndexedArchive::max_payload||
+            !read(0,h_.data(),sizeof(h_))||h_[0]!=IndexedArchive::magic||h_[1]!=1||
+            h_[22]!=checksum(h_.data(),sizeof(h_)-8)||h_[13]!=source_bytes||
+            h_[2]!=records||h_[3]!=stride||h_[6]!=IndexedArchive::header_bytes||
+            h_[7]<h_[6]||records>(h_[7]-h_[6])/8||h_[8]<h_[7]||
+            records>(h_[8]-h_[7])/stride||h_[8]>h_[12])return;
+        file_.clear();file_.seekg(0,std::ios::end);const auto end=file_.tellg();
+        if(end<0)return;
+        const auto bytes=std::uint64_t(end);
+        available_=std::min(records,bytes>h_[6]?(bytes-h_[6])/8:0);
+        valid_=true;
+    }
+    explicit operator bool()const noexcept{return valid_&&available_!=0;}
+    // Bounded, read-only samples of a single projection. Use the same
+    // archive header and payload checks as legacy numerical recovery.
+    struct SampleReport {std::uint64_t indexed=0,valid=0,rejected=0;};
+    template<class F> SampleReport sample(std::uint64_t first,std::uint64_t count,unsigned limit,F&& visit){
+        SampleReport report;
+        if(!*this||first>=available_||!limit)return report;
+        const auto end=first+std::min(count,available_-first);
+        std::array<std::uint64_t,4096> index{};
+        Bytes data(std::size_t(h_[3]),0);
+        for(auto at=first;at<end&&report.indexed<limit;){
+            const auto n=std::min<std::uint64_t>(index.size(),end-at);
+            if(!read(h_[6]+at*8,index.data(),std::size_t(n)*8))break;
+            for(std::uint64_t i=0;i<n&&report.indexed<limit;++i)if(index[i]){
+                ++report.indexed;
+                if(!read(h_[7]+(at+i)*h_[3],data.data(),data.size())||
+                    checksum(data.data(),data.size())!=index[i]){++report.rejected;continue;}
+                std::uint32_t fp=0;std::memcpy(&fp,data.data(),4);
+                if(!fp){++report.rejected;continue;}
+                ++report.valid;visit(at+i,data);
+            }
+            at+=n;
+        }
+        return report;
+    }
+    template<class F> std::uint64_t visit(F&& validate){
+        if(!*this)return 0;
+        std::array<std::uint64_t,4096> index{};
+        Bytes data(std::size_t(h_[3]),0);std::uint64_t accepted=0;
+        for(std::uint64_t first=0;first<available_;){
+            const auto n=std::min<std::uint64_t>(index.size(),available_-first);
+            if(!read(h_[6]+first*8,index.data(),std::size_t(n)*8))break;
+            for(std::uint64_t i=0;i<n;++i)if(index[i]&&
+                read(h_[7]+(first+i)*h_[3],data.data(),data.size())&&
+                checksum(data.data(),data.size())==index[i]){
+                std::uint32_t valid=0;std::memcpy(&valid,data.data(),4);
+                if(valid&&validate(first+i,data))++accepted;
+            }
+            first+=n;
+        }
+        return accepted;
+    }
+};
+inline std::vector<fs::path> legacy_operation_archives(const fs::path& current,
+        std::uint64_t source_bytes,std::uint64_t records,std::uint64_t stride){
+    // v1/<identity>/model.rax or v1/<identity>/slots-N/model.rax.
+    // Prefer the older, proven prefix archives over the recent scan-
+    // polluted caches. Every record still requires numerical validation.
+    auto root=current.parent_path();
+    if(root.filename().string().rfind("slots-",0)==0)root=root.parent_path();
+    root=root.parent_path();
+    std::vector<std::pair<fs::file_time_type,fs::path>> paths;
+    std::error_code ec;
+    for(fs::recursive_directory_iterator i(root,fs::directory_options::skip_permission_denied,ec),end;!ec&&i!=end;i.increment(ec)){
+        if(i->path().filename()=="routing-v2"&&i->is_directory(ec)){i.disable_recursion_pending();continue;}
+        if(i->path()==current||i->path().filename()!="model.rax")continue;
+        std::error_code probe;if(!i->is_regular_file(probe)||probe)continue;
+        LegacyOperations candidate(i->path(),source_bytes,records,stride);
+        if(!candidate)continue;
+        const auto time=fs::last_write_time(i->path(),probe);
+        if(!probe)paths.emplace_back(time,i->path());
+    }
+    std::sort(paths.begin(),paths.end());
+    std::vector<fs::path> result;for(auto& p:paths)result.push_back(std::move(p.second));return result;
+}
+
+class Store {
+    enum class Kind{operation,kv,profile};
+    struct Job{Kind kind;std::uint64_t index;Bytes data;};
+    static constexpr std::size_t queue_limit=IndexedArchive::max_payload;
+    fs::path path_;
+    std::uint64_t records_,record_bytes_,kv_cap_,profile_cap_;
+    std::unique_ptr<IndexedArchive> archive_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Job> jobs_;
+    std::size_t queued_=0;
+    bool stopping_=false;
+    std::atomic<bool> failed_{false};
+    std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0},
+        op_flushed_{0},kv_flushed_{0},profile_flushed_{0},archive_bytes_{0},flushes_{0},kv_index_entries_{0};
+    std::uint64_t op_restored_=0,kv_restored_=0;
+    IndexedArchive::RestoreReport op_restore_report_{};
+    bool profile_restored_=false;
+    std::thread worker_;
+    void run()noexcept{
+        const char* stage="idle";std::uint64_t index=0;std::size_t bytes=0;
+        try{
+            std::uint64_t dirty=0;
+            auto last=std::chrono::steady_clock::now();
+            auto flush=[&]{
+                if(!dirty)return;
+                stage="flush";archive_->flush();archive_bytes_=archive_->size();
+                op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
+                kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();
+            };
+            for(;;){
+                Job job;
+                {
+                    std::unique_lock lock(mutex_);
+                    cv_.wait_for(lock,std::chrono::seconds(1),[&]{return stopping_||!jobs_.empty();});
+                    if(jobs_.empty()){
+                        const bool stop=stopping_;lock.unlock();flush();if(stop)break;continue;
+                    }
+                    job=std::move(jobs_.front());jobs_.pop_front();
+                }
+                index=job.index;bytes=job.data.size();
+                stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
+                if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
+                else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
+                else{archive_->profile(job.data);++profile_saved_;}
+                dirty+=job.data.size();
+                bool idle=false;
+                {std::lock_guard lock(mutex_);queued_-=job.data.size();idle=jobs_.empty();}
+                cv_.notify_all();
+                if(idle||dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::seconds(1))flush();
+            }
+        }catch(const std::exception& e){
+            {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
+            cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes stage="<<stage
+                <<" index="<<index<<" bytes="<<bytes<<" reason="<<e.what()<<std::endl;
+        }catch(...){
+            {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
+            cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes stage="<<stage<<" reason=unknown\n";
+        }
+    }
+    bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
+        if(!n||n>queue_limit)return false;
+        std::unique_lock lock(mutex_);
+        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_limit-queued_;});
+        if(failed_||stopping_||n>queue_limit-queued_)return false;
+        Job job{kind,index,Bytes(n)};
+        std::memcpy(job.data.data(),data,n);jobs_.push_back(std::move(job));queued_+=n;
+        lock.unlock();cv_.notify_one();return true;
+    }
+public:
+    Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
+          std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
+          const fs::path& explicit_archive={}):
+        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap){
+        const std::uint16_t endian_probe=1;
+        if(*reinterpret_cast<const std::uint8_t*>(&endian_probe)!=1)
+            throw std::runtime_error("RAX archive v1 requires little endian");
+        if(explicit_archive.empty()){
+            fs::create_directories(dir);path_=dir/"model.rax";
+        }else{
+            if(!fs::is_regular_file(explicit_archive))throw std::runtime_error("explicit RAX archive missing");
+            path_=explicit_archive;
+        }
+        archive_=std::make_unique<IndexedArchive>(path_,records_,record_bytes_,kv_cap_,profile_cap_,identity,source_bytes);
+        archive_bytes_=archive_->size();kv_index_entries_=archive_->kv_entries();
+        worker_=std::thread([this]{run();});
+    }
+    ~Store(){
+        {std::lock_guard lock(mutex_);stopping_=true;}cv_.notify_all();
+        if(worker_.joinable())worker_.join();
+        std::cout<<"rax_persistent_cache_shutdown="<<(failed_?"failed":"flushed")
+            <<" operation_records_saved="<<op_saved_.load()<<" operation_records_flushed="<<op_flushed_.load()
+            <<" kv_saved="<<kv_saved_.load()<<" profile_saved="<<profile_saved_.load()
+            <<" archive_bytes="<<archive_bytes_.load()<<std::endl;
+    }
+    Store(const Store&)=delete;Store& operator=(const Store&)=delete;
+    // Startup only; no producer submissions until restoration returns.
+    void restore_operations(void* dst){
+        op_restored_=archive_->restore_operations(dst,&op_restore_report_);
+        std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
+            <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed
+            <<" rejected_records="<<op_restore_report_.rejected
+            <<" unreadable_index_words="<<op_restore_report_.unreadable_index_words
+            <<" record_capacity="<<records_<<" record_bytes="<<record_bytes_
+            <<" archive_bytes="<<archive_->size()<<std::endl;
+    }
+    const fs::path& archive_path()const noexcept{return path_;}
+    const IndexedArchive::RestoreReport& operation_restore_report()const noexcept{return op_restore_report_;}
+    template<class Visitor> void visit_operations(Visitor&& visitor){
+        op_restored_=archive_->visit_operations(visitor);
+    }
+    bool operation(std::uint64_t index,const void* data,bool wait=false){
+        return index<records_&&submit(Kind::operation,index,data,std::size_t(record_bytes_),wait);
+    }
+    bool kv(const std::vector<std::int32_t>& tokens,const std::uint8_t* data,std::size_t n,bool wait=false){
+        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_limit-16||
+            tokens.size()>(queue_limit-16-n)/4)return false;
+        const std::uint64_t count=tokens.size(),size=n;
+        Bytes packed(16+tokens.size()*4+n);
+        if(packed.size()+sizeof(IndexedArchive::Entry)>kv_cap_)return false;
+        std::memcpy(packed.data(),&count,8);std::memcpy(packed.data()+8,&size,8);
+        std::memcpy(packed.data()+16,tokens.data(),tokens.size()*4);
+        std::memcpy(packed.data()+16+tokens.size()*4,data,n);
+        return submit(Kind::kv,checksum(tokens.data(),tokens.size()*4),packed.data(),packed.size(),wait);
+    }
+    template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
+        if(!kv_cap_)return;
+        archive_->visit_kv([&](const Bytes& data){
+            if(data.size()<16)return;
+            std::uint64_t count=0,n=0;std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);
+            if(!count||count>=capacity||count>(data.size()-16)/4||!n||n!=data.size()-16-count*4)return;
+            std::vector<std::int32_t> tokens(std::size_t(count)+1);
+            std::memcpy(tokens.data(),data.data()+16,std::size_t(count)*4);
+            if(std::any_of(tokens.begin(),tokens.end(),[&](auto t){return t<0||unsigned(t)>=vocab;}))return;
+            if(load(tokens,std::size_t(count),data.data()+16+count*4,std::size_t(n)))++kv_restored_;
+        });
+    }
+    bool profile(const Bytes& data,bool wait=false){
+        return data.size()<=profile_cap_&&submit(Kind::profile,0,data.data(),data.size(),wait);
+    }
+    Bytes restore_profile(std::size_t limit){return archive_->restore_profile(limit);}
+    void mark_profile_restored(bool value){profile_restored_=value;}
+    std::uint64_t op_restored()const{return op_restored_;}
+    std::uint64_t kv_restored()const{return kv_restored_;}
+    bool profile_restored()const{return profile_restored_;}
+    std::uint64_t op_saved()const{return op_saved_.load();}
+    std::uint64_t kv_saved()const{return kv_saved_.load();}
+    std::uint64_t profile_saved()const{return profile_saved_.load();}
+    std::uint64_t op_flushed()const{return op_flushed_.load();}
+    std::uint64_t kv_flushed()const{return kv_flushed_.load();}
+    std::uint64_t profile_flushed()const{return profile_flushed_.load();}
+    std::uint64_t archive_bytes()const{return archive_bytes_.load();}
+    std::uint64_t archive_bound()const{return archive_->bound();}
+    bool packaged()const noexcept{return archive_->packaged();}
+    std::uint64_t source_offset()const noexcept{return archive_->source_offset();}
+    std::uint64_t flushes()const{return flushes_.load();}
+    std::uint64_t kv_index_entries()const{return kv_index_entries_.load();}
+    bool failed()const{return failed_.load();}
+};
+} // namespace roots::rax2::persist

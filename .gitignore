@@ -20,3 +20,6 @@ android/.roots-deps/
 # Independently built Whirlwind transport
 /native/whirlwind/target/
 /android/.roots-whirlwind/
+
+# Staged and published local SDK distribution.
+/dist/

@@ -50,7 +50,11 @@ install(FILES apps/http/roots-serve.py
   "${ROOTS_REPO}/native/memory-fabric/rax_http_backend.py"
   "${ROOTS_REPO}/native/memory-fabric/rax_host_build.py"
   DESTINATION share/roots/http COMPONENT Runtime)
-install(FILES README.md DESTINATION . COMPONENT Runtime)
+install(FILES README.md INTEGRATION.md DESTINATION . COMPONENT Runtime)
+install(FILES "${ROOTS_REPO}/LICENSE" DESTINATION share/roots/licenses COMPONENT Runtime)
+if(EXISTS "${ROOTS_LLAMA_SOURCE}/LICENSE")
+  install(FILES "${ROOTS_LLAMA_SOURCE}/LICENSE" DESTINATION share/roots/licenses RENAME llama-LICENSE COMPONENT Runtime)
+endif()
 find_package(Git QUIET)
 set(SDK_REVISION "unknown")
 if(Git_FOUND)

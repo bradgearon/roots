@@ -3,9 +3,11 @@
 The SDK is the production-oriented build area. Canonical application entry points are in
 `apps/cli` and `apps/rax-host`; resident model ownership is in `src/model`;
 the KV page, index, retrieval, activity, quantization and attention code is in `src/kv`.
+RAX numerical kernels, plans and memo layout are in `src/rax`; persistent archives
+and CPU/audio projection memo owners are in `src/storage`.
 Old native entry files and KV headers are compatibility includes, not duplicate implementations.
 
-The existing RAX numerical library, RCT compiler, memory fabric, Roots::Runtime,
+The relocated RAX numerical library, existing RCT compiler, memory fabric, Roots::Runtime,
 GGML adapter and qualification targets are intentionally built from their existing
 source projects. Do not copy them into another cache or graph implementation.
 
@@ -31,7 +33,7 @@ Do not distribute the build directory.
 Copy the whole publish directory, including bin and share, to any location.
 A compatible NVIDIA driver and Microsoft Visual C++ runtime are required.
 Model files are user-supplied; no weights or persistent user caches ship.
-Raw run requires no Python. Raw serve uses the bundled loopback HTTP transport
+Raw run requires no Python. Shape-specialized NVRTC compilation requires the matching build toolkit headers; if absent, the runtime falls back to compiled kernels (existing compatible cached images may still be reused). Raw serve uses the bundled loopback HTTP transport
 with a Python 3 installation (standard library only). No API key is invented.
 
     bin\roots.exe run --model D:\models\gemma.gguf --interactive --elastic-kv --context 8192

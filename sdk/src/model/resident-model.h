@@ -3,14 +3,14 @@
 #include "../../../native/rax-reference/rax-chat-template.h"
 #include "../../../native/rax-reference/prompt-memo.h"
 #include "../../../native/rax-reference/dense-model-owner.h"
-#include "../../../native/rax-reference/../computational-tensor/shared-projection-memo.h"
+#include "../../../native/computational-tensor/shared-projection-memo.h"
 #include "../../../native/rax-reference/dense-placement.h"
 #include "../../../native/rax-reference/dense-memory.h"
 #include "../../../native/rax-reference/dense-negative-profile.h"
 #include "llama-context.h"
 #include "../../../native/rax-reference/connectors/dense-worker-connector.h"
 #include "../../../native/rax-reference/cognition-trace.h"
-#include "../../../native/rax-reference/../roots-llama/roots-rax-attention-hook.h"
+#include "../../../native/roots-llama/roots-rax-attention-hook.h"
 #include <cstdlib>
 #include <optional>
 #include <sstream>
