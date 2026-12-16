@@ -4,10 +4,7 @@
 #include <roots/rax.hpp>
 #ifdef ROOTS_MOBILE_GGUF
 #include <roots/gguf.hpp>
-#include <roots/plamo3.hpp>
-#ifdef ROOTS_MOBILE_VULKAN
-#include <roots/plamo-device.hpp>
-#endif
+#include <roots/plamo-resident.hpp>
 #endif
 #ifdef ROOTS_MOBILE_ONNX
 #include "onnx-json.h"
@@ -27,52 +24,23 @@ namespace rt=roots::runtime;namespace mem=roots::memory;
 // The API owns a registered model tensor and invokes the existing runtime.
 // No llama session, secondary tensor interpreter or dense weight expansion.
 class NativePlamo {
-#ifdef ROOTS_MOBILE_VULKAN
-    std::unique_ptr<rt::dma::VulkanDevice> device_;
-#endif
-    mem::fabric owner_;
-    std::unique_ptr<rt::mixed::TensorProvider> provider_;
-    std::unique_ptr<rt::plamo::Session> session_;
-    std::string route_="roots-rax-cpu";
+    rt::plamo::Resident resident_;
 public:
-    NativePlamo(const fs::path& path,uint64_t budget,unsigned threads,unsigned ctx,const std::string& selection){
-        std::string endpoint="ram";
-        if(selection!="cpu"){
-#ifdef ROOTS_MOBILE_VULKAN
-            // Only unavailable hardware during capability discovery may
-            // select CPU automatically; never retry failed model execution.
-            try{device_=std::make_unique<rt::dma::VulkanDevice>();}
-            catch(const std::exception& e){if(selection=="vulkan")throw;std::cerr<<"roots_vulkan_unavailable="<<e.what()<<"\n";}
-            if(device_&&selection=="auto"&&!rt::plamo::prefer_vulkan(path,*device_,budget,std::min(threads,16u)))device_.reset();
-            if(device_){
-                device_->map(owner_,"vk",std::min(budget,device_->heap_bytes()));
-                provider_=std::make_unique<rt::dma::MixedRaxVulkanProvider>(*device_,"vk",selection=="vulkan",std::min(threads,16u));
-                endpoint="vk";route_=selection=="vulkan"?"roots-rax-vulkan":"roots-rax-vulkan-auto";
-            }
-#else
-            if(selection=="vulkan")throw std::runtime_error("Vulkan not built");
-#endif
-        }
-        if(!provider_){rt::dma::map_ram(owner_,endpoint,budget);provider_=std::make_unique<rt::MixedRaxCpuProvider>(std::min(threads,16u));}
-        session_=std::make_unique<rt::plamo::Session>(path,owner_,endpoint,*provider_,ctx);
-    }
-    const std::string& route()const{return route_;}
-    uint64_t resident_bytes(){return session_->model().resident_bytes();}
-    uint64_t kv_bytes(){return session_->model().kv_bytes();}
-    uint64_t gpu_calls()const{
-#ifdef ROOTS_MOBILE_VULKAN
-        if(auto* p=dynamic_cast<rt::dma::MixedRaxVulkanProvider*>(provider_.get()))return p->gpu_calls();
-#endif
-        return 0;
-    }
-    uint64_t qualified_shapes()const{
-#ifdef ROOTS_MOBILE_VULKAN
-        if(auto* p=dynamic_cast<rt::dma::MixedRaxVulkanProvider*>(provider_.get()))return p->qualified_shapes();
-#endif
-        return 0;
-    }
-    rt::plamo::Completion complete(const std::string& p,unsigned n){return session_->complete(p,n);}
-    std::vector<uint32_t> tokenize(const std::string& p){return session_->tokenizer().encode(p);}
+    NativePlamo(const fs::path& path,uint64_t budget,unsigned threads,unsigned ctx,const std::string& selection):
+        resident_(path,selection,budget,threads,ctx){}
+    const std::string& route()const{return resident_.route();}
+    uint64_t resident_bytes(){return resident_.session().model().resident_bytes();}
+    uint64_t kv_bytes(){return resident_.session().model().kv_bytes();}
+    uint64_t gpu_calls()const{return resident_.execution().gpu_calls();}
+    uint64_t qualified_shapes()const{return 0;} // resident route probe, not per-shape qualification
+    uint64_t cpu_rows()const{return resident_.execution().cpu_rows();}
+    uint64_t gpu_rows()const{return resident_.execution().gpu_rows();}
+    uint64_t overlap_calls()const{return resident_.execution().overlap_calls();}
+    unsigned batch_capacity(){return resident_.session().model().batch_capacity();}
+    uint64_t ram_weight_bytes()const{return resident_.memory().ram_used;}
+    uint64_t gpu_weight_bytes()const{return resident_.memory().gpu_used;}
+    rt::plamo::Completion complete(const std::string& p,unsigned n){return resident_.session().complete(p,n);}
+    std::vector<uint32_t> tokenize(const std::string& p){return resident_.session().tokenizer().encode(p);}
 };
 class NativeProjection {
     rt::GgufDirectory model_;
@@ -114,18 +82,18 @@ static unsigned number(const char* s,unsigned low,unsigned high){
     require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
 }
 int main(int argc,char** argv)try{
-    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|plamo|rax|onnx|rct|rwm|rct-project|rax-q4k|rax-q4_0 PATH [--tensor NAME] [--ctx N] [--device auto|cpu|vulkan] [--id N] [--offset BYTES --rows N --cols N] [--provider auto|cpu|xnnpack] [--threads N] [--port N] [--packed-budget-mib N]");
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|plamo|rax|onnx|rct|rwm|rct-project|rax-q4k|rax-q4_0 PATH [--tensor NAME] [--ctx N] [--selection gpu@auto+elastic+workers|cpu|vulkan] [--id N] [--offset BYTES --rows N --cols N] [--provider auto|cpu|xnnpack] [--threads N] [--port N] [--packed-budget-mib N]");
     const std::string format=argv[1],path=argv[2];
-    unsigned port=18083,threads=4,id=2048,ctx=512;bool gpu=false,budget_given=false;std::string provider="auto",tensor,selection="auto";
+    unsigned port=18083,threads=4,id=2048,ctx=512;bool gpu=false,budget_given=false,threads_given=false;std::string provider="auto",tensor,selection="gpu@auto+elastic+workers";
     unsigned rows=0,cols=0;uint64_t offset=0,budget=512ull*1024*1024;
     for(int i=3;i<argc;++i){
         std::string s=argv[i];if(s=="--gpu"){gpu=true;selection="vulkan";continue;}
         require(i+1<argc,"missing option value");
         if(s=="--port")port=number(argv[++i],1024,65535);
-        else if(s=="--threads")threads=number(argv[++i],1,32);
+        else if(s=="--threads"){threads=number(argv[++i],1,32);threads_given=true;}
         else if(s=="--tensor")tensor=argv[++i];
         else if(s=="--ctx")ctx=number(argv[++i],8,8192);
-        else if(s=="--device"){selection=argv[++i];require(selection=="auto"||selection=="cpu"||selection=="vulkan","device selection");gpu=selection=="vulkan";}
+        else if(s=="--device"||s=="--selection"){selection=argv[++i];gpu=selection=="vulkan"||selection=="gpu";}
         else if(s=="--id")id=number(argv[++i],0,2047);
         else if(s=="--provider")provider=argv[++i];
         else if(s=="--packed-budget-mib"){budget=uint64_t(number(argv[++i],16,8192))*1024*1024;budget_given=true;}
@@ -150,8 +118,7 @@ int main(int argc,char** argv)try{
     if(format=="gguf"||format=="plamo"||format=="rax"){
 #ifdef ROOTS_MOBILE_GGUF
         if((format=="gguf"||format=="plamo")&&tensor.empty()){
-            if(!budget_given)budget=1536ull*1024*1024;
-            plamo=std::make_unique<NativePlamo>(path,budget,threads,ctx,selection);route=plamo->route();
+            plamo=std::make_unique<NativePlamo>(path,budget_given?budget:0,threads_given?threads:0,ctx,selection);route=plamo->route();
         }else if(format=="gguf"){
             require(!gpu&&!tensor.empty(),"single projection requires CPU and --tensor NAME");
             gguf=std::make_unique<NativeProjection>(path,tensor,budget,threads);
@@ -198,7 +165,8 @@ int main(int argc,char** argv)try{
 #ifdef ROOTS_MOBILE_GGUF
         if(gguf){result["architecture"]=gguf->architecture();result["packed_resident_bytes"]=gguf->bytes();}
         if(plamo){result["architecture"]="plamo3";result["generation_supported"]=true;result["resident_bytes"]=plamo->resident_bytes();
-            result["kv_bytes"]=plamo->kv_bytes();result["model_quality_qualified"]=false;}
+            result["kv_bytes"]=plamo->kv_bytes();result["batch_capacity"]=plamo->batch_capacity();
+            result["ram_weight_bytes"]=plamo->ram_weight_bytes();result["gpu_weight_bytes"]=plamo->gpu_weight_bytes();result["model_quality_qualified"]=false;}
 #endif
         send(res,result);
     });
@@ -215,10 +183,10 @@ int main(int argc,char** argv)try{
                 else require(mode=="raw"||mode=="formatted","PLaMo prompt mode raw, formatted or translation");
                 unsigned n=p.value("n_predict",128u);
                 std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock){send(res,{{"error","model busy"}},429);return;}
-                auto before=plamo->gpu_calls();auto r=plamo->complete(prompt,n);
+                auto before=plamo->gpu_calls(),cpu_before=plamo->cpu_rows(),gpu_before=plamo->gpu_rows(),overlap_before=plamo->overlap_calls();auto r=plamo->complete(prompt,n);
                 send(res,{{"content",r.text},{"tokens_predicted",r.tokens.size()},{"tokens_evaluated",r.prompt_tokens.size()},
                     {"tokens",r.tokens},{"prompt_tokens",r.prompt_tokens},{"stop",r.stopped},
-                    {"gpu_dispatches",plamo->gpu_calls()-before},{"qualified_gpu_shapes",plamo->qualified_shapes()},{"backend",route},
+                    {"gpu_dispatches",plamo->gpu_calls()-before},{"cpu_rows",plamo->cpu_rows()-cpu_before},{"gpu_rows",plamo->gpu_rows()-gpu_before},{"overlap_calls",plamo->overlap_calls()-overlap_before},{"backend",route},
                     {"timings",{{"prompt_n",r.prompt_tokens.size()},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},
                         {"predicted_ms",r.decode_ms},{"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
             }catch(const std::exception& e){std::cerr<<"roots_mobile_completion_failed="<<e.what()<<"\n";send(res,{{"error",e.what()}},400);}
