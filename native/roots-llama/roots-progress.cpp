@@ -352,7 +352,11 @@ int unified(int argc,wchar_t** argv){
         if(raw_model||!legacy_plan)return native_run::run(argc,argv,bin,root);
     }
     if(action==L"--self-test-render"||action==L"--self-test-argv")return run(argc,argv);
-    if(action==L"rct")return native_child(bin/"roots-rct.exe",argc,argv,2);
+    if(action==L"rct"){
+        auto rct=bin/"roots-rct.exe";
+        if(!fs::is_regular_file(rct)&&!root.empty())rct=root/"build"/"rct"/"Release"/"roots-rct.exe";
+        return native_child(rct,argc,argv,2);
+    }
     if(action==L"rax-host")return native_child(bin/"roots-rax-host.exe",argc,argv,2);
     if(action==L"runtime"){
         auto runtime=bin/"roots-runtime-cli.exe";

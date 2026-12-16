@@ -11,6 +11,7 @@
 #include <vector>
 #include <sstream>
 #include <iomanip>
+#include <fstream>
 #include <atomic>
 #include <cstdlib>
 #include <memory>
@@ -363,11 +364,18 @@ public:
         std::array<std::uint64_t,block> index{};
         Bytes data(std::size_t(h_[3]),0);
         std::uint64_t restored=0;
-        for(std::uint64_t first=0;first<h_[2];){
-            const auto count=std::min<std::uint64_t>(block,h_[2]-first);
+        // Sparse, unallocated index tail beyond EOF represents empty
+        // slots. Do not discard a partially present block or flag a new
+        // header-only archive as corrupt.
+        const auto file_bytes=file_.size();
+        const auto present=file_bytes>h_[6]?file_bytes-h_[6]:0;
+        const auto available=std::min(h_[2],present/8);
+        if(report&&available<h_[2]&&present%8)report->unreadable_index_words=1;
+        for(std::uint64_t first=0;first<available;){
+            const auto count=std::min<std::uint64_t>(block,available-first);
             index.fill(0);
             if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
-                if(report)report->unreadable_index_words=h_[2]-first;
+                if(report)report->unreadable_index_words+=available-first;
                 break;
             }
             for(std::uint64_t i=0;i<count;++i)if(index[i]){
@@ -428,6 +436,60 @@ public:
         return payload({0,h_[8+profile_slot_]+sizeof(Entry),e[3],e[4]},limit);
     }
 };
+
+// Read legacy profile payloads without opening them for writing or
+// trusting their operation/KV sections. Geometry alone is an advisory
+// match, not a proof of model identity; callers must never import results.
+inline bool has_routing_heat(const Bytes& data){
+    return std::any_of(data.begin(),data.end(),[](auto b){return b!=0;});
+}
+inline Bytes legacy_routing_profile(const fs::path& path,std::uint64_t source_bytes,std::size_t profile_bytes){
+    if(!profile_bytes||profile_bytes>IndexedArchive::max_payload)return {};
+    std::ifstream file(path,std::ios::binary);
+    if(!file)return {};
+    auto read=[&](std::uint64_t offset,void* dst,std::size_t bytes){
+        if(offset>std::uint64_t(INT64_MAX)||bytes>std::uint64_t(INT64_MAX)-offset)return false;
+        file.clear();file.seekg(std::streamoff(offset));file.read(static_cast<char*>(dst),std::streamsize(bytes));return bool(file);
+    };
+    IndexedArchive::Header h{};
+    if(!read(0,h.data(),sizeof(h))||h[0]!=IndexedArchive::magic||h[1]!=1||
+        h[22]!=checksum(h.data(),sizeof(h)-8)||h[13]!=source_bytes||h[5]!=profile_bytes||
+        h[6]!=IndexedArchive::header_bytes||h[8]<h[7]||h[9]<=h[8]||h[10]<=h[9]||h[12]<h[10])return {};
+    Bytes best;std::uint64_t generation=0;
+    for(unsigned i=0;i<2;++i){
+        const auto off=h[8+i],end=h[9+i];
+        IndexedArchive::Entry e{};
+        if(end<off||end-off<sizeof(e)||profile_bytes>end-off-sizeof(e)||
+            !read(off,e.data(),sizeof(e))||e[0]!=IndexedArchive::profile_magic||
+            e[1]<=generation||e[3]!=profile_bytes||e[5]!=checksum(e.data(),sizeof(e)-8))continue;
+        Bytes data(profile_bytes);
+        if(read(off+sizeof(e),data.data(),data.size())&&checksum(data.data(),data.size())==e[4]&&has_routing_heat(data)){
+            generation=e[1];best=std::move(data);
+        }
+    }
+    return best;
+}
+struct LegacyRouting {fs::path path;Bytes data;};
+inline LegacyRouting recover_legacy_routing(const fs::path& root,std::uint64_t source_bytes,
+        std::size_t profile_bytes,const char* explicit_path=nullptr){
+    if(explicit_path&&*explicit_path){
+        fs::path path(explicit_path);
+        return {path,legacy_routing_profile(path,source_bytes,profile_bytes)};
+    }
+    LegacyRouting result;fs::file_time_type newest{};
+    std::error_code ec;
+    for(fs::recursive_directory_iterator i(root,fs::directory_options::skip_permission_denied,ec),end;!ec&&i!=end;i.increment(ec)){
+        if(i->path().filename()=="routing-v2"&&i->is_directory(ec)){i.disable_recursion_pending();continue;}
+        if(i->path().filename()!="model.rax")continue;
+        std::error_code probe;
+        if(!i->is_regular_file(probe)||probe)continue;
+        const auto time=fs::last_write_time(i->path(),probe);
+        if(probe||(!result.data.empty()&&time<=newest))continue;
+        auto data=legacy_routing_profile(i->path(),source_bytes,profile_bytes);
+        if(!data.empty()){newest=time;result={i->path(),std::move(data)};}
+    }
+    return result;
+}
 
 class Store {
     enum class Kind{operation,kv,profile};

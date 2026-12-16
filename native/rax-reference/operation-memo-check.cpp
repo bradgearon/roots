@@ -18,7 +18,7 @@ int main()try{
         const auto slots=slots_for(budget,projections,stride);
         need(slots>0&&std::uint64_t(slots)*projections*stride*4<=budget);
         const auto planned=context_capacity(budget,budget,projections,stride,8192);
-        need(planned.slots==slots&&planned.pressure_limited);
+        need(planned.slots==slots&&!planned.pressure_limited);
     }
     need(slots_for(256ull*1024*1024,257,words)>0);
     need(slots_for(256ull*1024*1024,SIZE_MAX,words)==0);
@@ -26,11 +26,13 @@ int main()try{
     {
         const auto unit=std::uint64_t(78)*words*4;
         const auto a=context_capacity(128*unit,16384*unit,78,words,8192);
-        need(a.slots==16384&&a.target_slots==16384&&!a.pressure_limited);
-        const auto b=context_capacity(128*unit,4100*unit,78,words,8192);
-        need(b.slots==4096&&b.pressure_limited);
+        need(a.slots==128&&a.target_slots==128&&!a.pressure_limited);
+        const auto b=context_capacity(128*unit,4100*unit,78,words,131072);
+        need(b.slots==128&&!b.pressure_limited);
         const auto c=context_capacity(128*unit,4097*unit,78,words,8192);
         need(c.slots==b.slots);
+        const auto real=context_capacity(256ull*1024*1024,32ull*1024*1024*1024,78,6145,8192);
+        need(real.slots>0&&std::uint64_t(real.slots)*78*6145*4<=256ull*1024*1024);
         const auto fixed=context_capacity(128*unit,16384*unit,78,words,8192,true);
         need(fixed.slots==128&&!fixed.pressure_limited);
         need(context_capacity(128*unit,64*unit,78,words,8192).pressure_limited);

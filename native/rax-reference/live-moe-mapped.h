@@ -80,7 +80,7 @@ class MappedExecutor final:public Executor {
     std::size_t compact_entries_=0;
     std::uint32_t* operation_records_=nullptr,*operation_scores_=nullptr;
     std::uint8_t* operation_host_=nullptr;
-    roots::rax2::persist::Store* persistent_=nullptr;
+    roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
     std::vector<unsigned char> predicted_,prefetch_intent_;
     std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
@@ -265,7 +265,7 @@ public:
     Stats stats;
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr,
-        roots::rax2::persist::Store* persistent=nullptr):
+        roots::rax2::persist::Store* persistent=nullptr,roots::rax2::persist::Store* routing=nullptr):
         catalog_(catalog),ready_(ready),experts(catalog.experts()),slots(catalog.active_experts()),packet_words(2*slots+3),
          entries_(catalog.specs.size()*experts),
         one_(mem::host_size(catalog.specs.front().expert_bytes)),
@@ -273,7 +273,7 @@ public:
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
-        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),temporal_(entries_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),predicted_(entries_,0),prefetch_intent_(entries_,0){
+        heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),temporal_(entries_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),routing_persistent_(routing?routing:persistent),predicted_(entries_,0),prefetch_intent_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
          need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
@@ -646,9 +646,9 @@ public:
         }
         // The route memo exists from the first observed token. Periodic
         // small snapshots survive interruption without waiting for exit.
-        if(request_active_&&ready_&&persistent_&&++profile_checkpoint_tokens_>=128){
+        if(request_active_&&ready_&&routing_persistent_&&++profile_checkpoint_tokens_>=128){
             profile_checkpoint_tokens_=0;
-            try{(void)persistent_->profile(ready_->profile(true));}
+            try{(void)routing_persistent_->profile(ready_->profile(true));}
             catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_profile\n";}
         }
         service_promotions(false);

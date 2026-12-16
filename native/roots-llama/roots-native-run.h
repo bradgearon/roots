@@ -337,7 +337,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
             <<"  |  "<<double(u64(status,"operation_memo_bytes"))/(1ull<<20)<<" MiB RAM  |  "
             <<u64(status,"persistent_operation_records_restored")+u64(status,"persistent_operation_records_imported")<<" restored records\n";
         std::cout<<" Memo coverage  |  "<<u64(status,"operation_memo_slots_per_tensor")<<" slots/projection  |  "<<get(status,"operation_memo_policy","legacy")<<'\n';
-        std::cout<<" Routing memo  |  restored "<<get(status,"persistent_profile_restored","no")<<"  |  persistence "<<get(status,"persistent_cache","no")<<'\n';
+        std::cout<<" Routing memo  |  restored "<<get(status,"persistent_profile_restored","no")<<"  |  persistence "<<get(status,"persistent_routing_cache",get(status,"persistent_cache","no").c_str())<<'\n';
     }else std::cout<<" "<<get(status,"model_route","resident")<<"  |  RAX projections "<<get(status,"rax_admitted","unknown")<<'\n';
     if(get(status,"kv_owner")=="rax_vmm")std::cout<<" KV / RAX VMM  |  "<<double(u64(status,"kv_committed_bytes"))/(1ull<<20)
         <<" MiB physical  |  "<<double(u64(status,"kv_reserved_bytes"))/(1ull<<20)<<" MiB virtual\n";

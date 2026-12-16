@@ -2022,7 +2022,7 @@ def run_resident(a):
                           f"  |  {status.get('persistent_operation_records_rejected',0):,} rejected"
                           f"  |  {status.get('persistent_operation_index_unreadable',0):,} unreadable index slots")
                     if not restored:print(" No compatible exact records restored. /log shows selected archive and build identity.")
-                print(f" Routing memo  |  restored {status.get('persistent_profile_restored','no')}  |  persistence {status.get('persistent_cache','no')}")
+                print(f" Routing memo  |  restored {status.get('persistent_profile_restored','no')}  |  persistence {status.get('persistent_routing_cache',status.get('persistent_cache','no'))}")
                 if env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0")!="0":
                     print(f" Hierarchical partial memo  |  {status.get('partial_memo_tensors',0)} admitted projections  |  {status.get('partial_memo_bytes',0)/2**20:.1f} MiB VRAM")
             print(" /help for commands  |  /quit to exit\n",flush=True)
@@ -2598,7 +2598,7 @@ def main(argv=None):
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
     r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
     r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
-    r.add_argument("--operation-memo-mib",type=int,help="Raw paged RAX exact memo minimum MiB (default 256; grows at startup to fit context and available RAM; 0 disables; ROOTS_RAX_OPERATION_MEMO_FIXED=1 fixes size)")
+    r.add_argument("--operation-memo-mib",type=int,help="Raw paged RAX exact memo RAM budget in MiB (default 256; 0 disables; no context-based expansion)")
     r.add_argument("--partial-memo-mib",type=int,help="Experimental hierarchical exact partial-dot VRAM budget; admit only bitwise-exact faster routed projections (default off)")
     r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
