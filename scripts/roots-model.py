@@ -1954,6 +1954,11 @@ def run_resident(a):
         if env.get("ROOTS_RAX_OPERATION_MEMO_MIB") in (None,"","0"):
             env["ROOTS_RAX_OPERATION_MEMO_MIB"]="256"
     log("roots_operation_memo_requested_mib="+env.get("ROOTS_RAX_OPERATION_MEMO_MIB","native_default"))
+    partial=getattr(a,"partial_memo_mib",None)
+    if partial is not None:
+        require(partial>=0,"partial memo budget must be nonnegative")
+        env["ROOTS_RAX_PARTIAL_MEMO_MIB"]=str(partial)
+    log("roots_partial_memo_requested_mib="+env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0"))
     if elastic_kv:env["ROOTS_RAX_KV_VMM"]="1"
     # Text instructions use the model’s embedded template, just like the chat API.
     # Preserve explicit raw/formatted requests for completion and diagnostics.
@@ -2008,6 +2013,8 @@ def run_resident(a):
                 restored=status.get("persistent_operation_records_restored",0)
                 print(f" Operation memo  |  {'enabled' if memo_bytes else 'disabled'}  |  {memo_bytes/2**20:.1f} MiB RAM  |  {restored:,} restored records")
                 print(f" Routing memo  |  restored {status.get('persistent_profile_restored','no')}  |  persistence {status.get('persistent_cache','no')}")
+                if env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0")!="0":
+                    print(f" Hierarchical partial memo  |  {status.get('partial_memo_tensors',0)} admitted projections  |  {status.get('partial_memo_bytes',0)/2**20:.1f} MiB VRAM")
             print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
             request_start=time.monotonic()
@@ -2048,6 +2055,11 @@ def run_resident(a):
                       + (f"  |  bypassed {telemetry['operation_memo_bypassed_nodes']:,}"
                          f"  |  shared prep {telemetry.get('routed_prepared_reuses',0):,}"
                          if 'operation_memo_bypassed_nodes' in telemetry else "")+"\n",flush=True)
+                if telemetry.get("partial_memo_tensors",0):
+                    print(f" Partial memo  |  unchanged pairs {telemetry.get('partial_unchanged_pairs',0):,}"
+                          f"  |  delta pairs {telemetry.get('partial_delta_pairs',0):,}"
+                          f"  |  reused experts {telemetry.get('partial_reused_experts',0):,}"
+                          f"  |  eligible pairs {telemetry.get('partial_eligible_pairs',0):,}",flush=True)
                 if not result["stop"]:
                     reason="context capacity reached; relaunch with --context N" if not tokens else "explicit response limit reached; /tokens auto removes it"
                     print(" ["+reason+"]\n",flush=True)
@@ -2577,6 +2589,7 @@ def main(argv=None):
     r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
     r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
     r.add_argument("--operation-memo-mib",type=int,help="Raw RAX exact operation memo budget in MiB (default 256 for ready routes; 0 explicitly disables)")
+    r.add_argument("--partial-memo-mib",type=int,help="Experimental hierarchical exact partial-dot VRAM budget; admit only bitwise-exact faster routed projections (default off)")
     r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)

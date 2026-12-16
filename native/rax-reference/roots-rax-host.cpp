@@ -96,6 +96,10 @@ void reply(const Completion& c){
         <<" operation_memo_lookups="<<c.operation_memo_lookups<<" operation_memo_hits="<<c.operation_memo_hits
         <<" operation_memo_bypassed_nodes="<<c.operation_memo_bypassed_nodes
         <<" routed_prepared_reuses="<<c.routed_prepared_reuses
+        <<" partial_memo_bytes="<<c.partial_memo_bytes<<" partial_memo_tensors="<<c.partial_memo_tensors
+        <<" partial_memo_calls="<<c.partial_memo_calls<<" partial_unchanged_pairs="<<c.partial_unchanged_pairs
+        <<" partial_delta_pairs="<<c.partial_delta_pairs<<" partial_eligible_pairs="<<c.partial_eligible_pairs
+        <<" partial_reused_experts="<<c.partial_reused_experts
         <<" expert_upload_bytes="<<c.expert_upload_bytes<<" expert_evictions="<<c.expert_evictions
         <<" expert_pool_bytes="<<c.expert_pool_bytes<<" expert_populated_bytes="<<c.expert_populated_bytes
         <<" backfill_ms="<<c.backfill_ms;

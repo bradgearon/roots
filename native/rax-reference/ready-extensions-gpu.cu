@@ -1,6 +1,7 @@
 #include "rax-runtime.h"
 #include "ready-rcp.h"
 #include "operation-memo-layout.h"
+#include "hierarchical-memo.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -97,6 +98,53 @@ int main()try{
     for(unsigned i=0;i<4;++i){x[0]=float(i+1)*0.125f;run(false);}
     for(unsigned i=0;i<4;++i){x[0]=float(i+1)*0.125f;run(true);}
     view={records.alias,record_bytes,1};
+    // Hierarchical partial dots: raw immutable experts, reordered routes,
+    // changed activation scales, sparse and wide signed-code changes.
+    {
+        std::array<rt::ExpertRegion,4> raw_table{};
+        for(unsigned e=0;e<4;++e)raw_table[e]={std::uint64_t(reinterpret_cast<std::uintptr_t>(weights.p+e*one/4)),one};
+        Buffer<rt::ExpertRegion> raw_regions(4);raw_regions.set(raw_table.data());
+        const auto bytes=rt::routed_partial_memo_bytes(plan);
+        need(bytes>0,"partial cache geometry");
+        Buffer<std::uint8_t> partial(bytes);ck(cudaMemset(partial.p,0,bytes));
+        auto check_partial=[&](){
+            input.set(x.data());ids.set(route.data());
+            ck(rt::submit_routed(plan,weights.p,weights.bytes(),input.p,input.bytes(),ids.p,ids.bytes(),
+                reference.p,reference.bytes(),status.p,status.bytes(),workspace.p,workspace.bytes(),nullptr));
+            ck(rt::submit_routed_indirect_partial(plan,raw_regions.p,raw_regions.bytes(),input.p,input.bytes(),ids.p,ids.bytes(),
+                out.p,out.bytes(),status.p,status.bytes(),workspace.p,workspace.bytes(),{partial.p,bytes},nullptr));
+            ck(cudaDeviceSynchronize());
+            const auto a=reference.get(),b=out.get();const auto s=status.get();
+            need(std::memcmp(a.data(),b.data(),out.bytes())==0&&
+                std::all_of(s.begin(),s.end(),[](auto v){return v==0;}),"hierarchical partial bitwise parity");
+        };
+        route={0,3};check_partial();std::swap(route[0],route[1]);check_partial();
+        for(auto& v:x)v*=2;check_partial();
+        x[0]+=0.125f;check_partial();x[1]=-x[1];check_partial();
+        route={1,3};check_partial();route={1,1};check_partial();
+        // An exact top-tier hit must leave the lower-tier history
+        // untouched, while a top-tier miss may update it.
+        Pinned top_records(4*record_bytes);
+        rt::OperationMemoView top{top_records.alias,4*record_bytes,4};
+        auto cascade=[&](bool hit){
+            input.set(x.data());ids.set(route.data());
+            ck(rt::submit_routed(plan,weights.p,weights.bytes(),input.p,input.bytes(),ids.p,ids.bytes(),
+                reference.p,reference.bytes(),status.p,status.bytes(),workspace.p,workspace.bytes(),nullptr));
+            ck(rt::submit_routed_indirect_memo(plan,raw_regions.p,raw_regions.bytes(),input.p,input.bytes(),ids.p,ids.bytes(),
+                out.p,out.bytes(),status.p,status.bytes(),workspace.p,workspace.bytes(),top,state.p,
+                nullptr,0,nullptr,0,error.p,nullptr,{partial.p,bytes}));
+            ck(cudaDeviceSynchronize());
+            const auto a=reference.get(),b=out.get();
+            need(std::memcmp(a.data(),b.data(),out.bytes())==0&&state.get()[0]==unsigned(hit),"hierarchical cascade parity");
+        };
+        cascade(false);auto snapshot=partial.get();cascade(true);
+        need(partial.get()==snapshot,"exact hit leaves lower-tier cache unchanged");
+        roots::rax2::hierarchical::Counters counts{};
+        ck(cudaMemcpy(&counts,partial.p,sizeof(counts),cudaMemcpyDeviceToHost));
+        need(counts.unchanged_pairs&&counts.reused_experts&&counts.eligible_pairs,"hierarchical actual reuse coverage");
+        std::cout<<"rax_hierarchical_gpu=exact unchanged_pairs="<<counts.unchanged_pairs
+            <<" delta_pairs="<<counts.delta_pairs<<" reused_experts="<<counts.reused_experts<<'\n';
+    }
     // A valid hit cannot be stored for corrupt compact bytes.
     ck(cudaDeviceSynchronize());records.host[0]=0;
     packed.host[0]=2;route={0,3};ids.set(route.data());input.set(x.data());

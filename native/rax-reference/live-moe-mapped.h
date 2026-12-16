@@ -31,6 +31,22 @@ class MappedExecutor final:public Executor {
     rt::Plan prepared_plan_{};
     std::string_view prepared_block_;
     std::uint64_t prepared_reuses_=0;
+    struct PartialBank {
+        rt::RoutedPartialMemo view{};
+        cudaEvent_t begin=nullptr,end=nullptr;
+        double baseline=0,candidate=0;
+        std::size_t baseline_calls=0,candidate_calls=0;
+        bool admitted=false;
+    };
+    std::vector<PartialBank> partial_banks_;
+    unsigned partial_trial_=0; // 1 ordinary, 2 hierarchical
+    std::uint64_t partial_bytes_=0,partial_calls_=0;
+    void release_partial(PartialBank& bank)noexcept{
+        if(bank.begin)(void)cudaEventDestroy(bank.begin);
+        if(bank.end)(void)cudaEventDestroy(bank.end);
+        if(bank.view.data)(void)cudaFree(bank.view.data);
+        bank={};
+    }
     std::uint64_t memo_bypassed_nodes_=0;
     roots::rax2::backfill::TemporalRoutes temporal_;
     std::vector<std::uint64_t> normalized_heat_;
@@ -132,6 +148,7 @@ class MappedExecutor final:public Executor {
     void cleanup()noexcept{
         retire();
         free_segments();
+        for(auto& bank:partial_banks_)release_partial(bank);
         if(copy_begin_)(void)cudaEventDestroy(copy_begin_);
         if(copy_ready_)(void)cudaEventDestroy(copy_ready_);
         if(lane_ready_)(void)cudaEventDestroy(lane_ready_);
@@ -428,6 +445,11 @@ public:
         prep.reuse=allow_preparation&&prepared_input_==t->src[1]&&prepared_data_==projection_input&&
             prepared_block_==block&&rt::prepared_compatible(prepared_plan_,p.matrix);
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
+        auto* partial=partial_banks_.empty()?nullptr:&partial_banks_[i];
+        const bool measure_partial=partial_trial_&&partial&&partial->view.data;
+        const bool use_partial=partial&&partial->view.data&&(partial_trial_==2||partial->admitted)&&
+            !compact_entries_&&!trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled();
+        if(measure_partial)ck(cudaEventRecord(partial->begin,stream));
         if(token_operation_memo_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
@@ -438,7 +460,15 @@ public:
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
                 packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),memo,packet+2*slots+1,
                 materialized_table_,compact_entries_?experts*sizeof(rt::ExpertRegion):0,
-                materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream));
+                materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream,
+                use_partial?partial->view:rt::RoutedPartialMemo{}));
+            if(use_partial)++partial_calls_; // dispatches; exact hits skip lower-tier math on device
+        }else if(use_partial){
+            ck(rt::submit_routed_indirect_partial(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
+                projection_input,p.input_bytes,static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,
+                static_cast<float*>(t->data),p.output_bytes,packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),
+                partial->view,stream));
+            ++partial_calls_;
         }else if(compact_entries_){
             ck(rt::submit_routed_indirect_compact(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
@@ -451,7 +481,8 @@ public:
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
             packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),stream,allow_preparation?&prep:nullptr));
         }
-        if(allow_preparation&&prep.materialized){
+        if(measure_partial)ck(cudaEventRecord(partial->end,stream));
+        if(allow_preparation&&!use_partial&&prep.materialized){
             prepared_input_=t->src[1];prepared_data_=projection_input;prepared_block_=block;prepared_plan_=p.matrix;
             prepared_reuses_+=prep.reused;
         }
@@ -545,6 +576,11 @@ public:
         // One contiguous status/ID read for the entire token.
         ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_));
         ck(cudaStreamSynchronize(compute_));
+        if(partial_trial_)for(auto& bank:partial_banks_)if(bank.view.data){
+            float ms=0;ck(cudaEventElapsedTime(&ms,bank.begin,bank.end));
+            if(partial_trial_==1){bank.baseline+=ms;++bank.baseline_calls;}
+            else{bank.candidate+=ms;++bank.candidate_calls;}
+        }
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
         bool token_memo_hit=false;
         for(std::size_t i=0;i<catalog_.specs.size();++i){
@@ -623,6 +659,11 @@ public:
     // Only call at retired token/request boundaries. The worker owns
     // its copies; the next GPU token can overwrite live records safely.
     void clear_operations(){
+        // Whole-result qualification can itself visit the lower tiers.
+        // Clear synthetic partial records before real requests.
+        for(auto& bank:partial_banks_)if(bank.view.data)ck(cudaMemset(bank.view.data,0,bank.view.bytes));
+        if(partial_bytes_)ck(cudaDeviceSynchronize());
+        partial_calls_=0;
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
@@ -917,6 +958,81 @@ public:
     std::uint64_t operation_hits()const noexcept{return operation_hits_;}
     std::uint64_t memo_bypassed_nodes()const noexcept{return memo_bypassed_nodes_;}
     std::uint64_t prepared_reuses()const noexcept{return prepared_reuses_;}
+    std::uint64_t partial_bytes()const noexcept{return partial_bytes_;}
+    std::uint64_t partial_calls()const noexcept{return partial_calls_;}
+    std::size_t partial_tensors()const noexcept{
+        return std::count_if(partial_banks_.begin(),partial_banks_.end(),[](const auto& b){return b.admitted;});
+    }
+    roots::rax2::hierarchical::Counters partial_counters()const{
+        roots::rax2::hierarchical::Counters out{};
+        for(const auto& bank:partial_banks_)if(bank.view.data){
+            roots::rax2::hierarchical::Counters c{};
+            ck(cudaMemcpy(&c,bank.view.data,sizeof(c),cudaMemcpyDeviceToHost));
+            out.unchanged_pairs+=c.unchanged_pairs;out.delta_pairs+=c.delta_pairs;
+            out.eligible_pairs+=c.eligible_pairs;out.reused_experts+=c.reused_experts;
+            out.selected_experts+=c.selected_experts;
+        }
+        return out;
+    }
+    bool allocate_partial_candidates(){
+        need(!active_&&!request_active_&&partial_banks_.empty(),"partial candidate boundary");
+        if(!catalog_.partial_memo_budget||catalog_.compact)return false;
+        const auto bytes=rt::routed_partial_memo_bytes(catalog_.specs.front().ready_plan);
+        if(!bytes||bytes>catalog_.partial_memo_budget)return false;
+        const auto n=std::min<std::size_t>(catalog_.specs.size(),mem::host_size(catalog_.partial_memo_budget)/bytes);
+        partial_banks_.resize(catalog_.specs.size());
+        // Spread initial candidates through the graph rather than
+        // assuming that a particular model or layer is always hottest.
+        for(std::size_t j=0;j<n;++j){
+            const auto i=j*catalog_.specs.size()/n;
+            auto& bank=partial_banks_[i];
+            void* ptr=nullptr;const auto result=cudaMalloc(&ptr,bytes);
+            if(result==cudaErrorMemoryAllocation){(void)cudaGetLastError();break;}
+            ck(result);bank.view={ptr,bytes};partial_bytes_+=bytes;
+            ck(cudaMemset(ptr,0,bytes));
+            ck(cudaEventCreate(&bank.begin));ck(cudaEventCreate(&bank.end));
+        }
+        std::cout<<"rax_hierarchical_candidates=yes bytes="<<partial_bytes_
+            <<" tensors="<<partial_bytes_/bytes<<" budget_bytes="<<catalog_.partial_memo_budget<<std::endl;
+        return partial_bytes_!=0;
+    }
+    void begin_partial_trial(bool candidate){
+        need(!active_&&!request_active_&&!partial_trial_,"partial trial boundary");
+        partial_trial_=candidate?2:1;
+        if(candidate){
+            for(auto& bank:partial_banks_)if(bank.view.data)ck(cudaMemset(bank.view.data,0,bank.view.bytes));
+            ck(cudaDeviceSynchronize());
+        }
+    }
+    void end_partial_trial(){
+        need(!active_&&!request_active_&&partial_trial_,"partial trial retirement");
+        partial_trial_=0;
+    }
+    void admit_partial_candidates(bool exact){
+        need(!active_&&!request_active_&&!partial_trial_,"partial admission boundary");
+        for(std::size_t i=0;i<partial_banks_.size();++i){
+            auto& bank=partial_banks_[i];if(!bank.view.data)continue;
+            roots::rax2::hierarchical::Counters c{};
+            ck(cudaMemcpy(&c,bank.view.data,sizeof(c),cudaMemcpyDeviceToHost));
+            const bool faster=bank.baseline_calls&&bank.candidate_calls==bank.baseline_calls&&
+                bank.baseline>0&&bank.candidate>0&&bank.candidate<bank.baseline*0.98;
+            bank.admitted=exact&&faster&&(c.unchanged_pairs||c.delta_pairs);
+            std::cout<<"rax_hierarchical_admission="<<(bank.admitted?"qualified":"rejected")
+                <<" tensor="<<catalog_.specs[i].name<<" exact="<<(exact?"yes":"no")
+                <<" baseline_ms="<<bank.baseline<<" candidate_ms="<<bank.candidate
+                <<" unchanged_pairs="<<c.unchanged_pairs<<" delta_pairs="<<c.delta_pairs
+                <<" reused_experts="<<c.reused_experts<<" compared_calls="<<bank.candidate_calls<<std::endl;
+            if(!bank.admitted){partial_bytes_-=bank.view.bytes;release_partial(bank);continue;}
+            ck(cudaEventDestroy(bank.begin));bank.begin=nullptr;
+            ck(cudaEventDestroy(bank.end));bank.end=nullptr;
+            // Never keep synthetic qualification activations in live cache.
+            ck(cudaMemset(bank.view.data,0,bank.view.bytes));
+        }
+        if(partial_bytes_)ck(cudaDeviceSynchronize());
+        partial_calls_=0;
+        std::cout<<"rax_hierarchical_qualification="<<(partial_tensors()?"admitted":"disabled")
+            <<" retained_bytes="<<partial_bytes_<<" retained_tensors="<<partial_tensors()<<std::endl;
+    }
     void set_qualification_paths(bool memo,bool prepared){
         need(!active_&&!request_active_,"qualification path boundary");
         qualification_memo_=memo;prepared_reuse_enabled_=prepared;

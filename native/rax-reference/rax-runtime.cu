@@ -1,5 +1,6 @@
 #include "rax-runtime.h"
 #include "sparse-packed-delta.h"
+#include "hierarchical-memo.h"
 #include "ready-rcp-reader.h"
 #include "operation-memo-layout.h"
 #include "generic-operation-memo.cuh"
@@ -465,6 +466,155 @@ template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection
     for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
     if(!lane)y[row]=v;
 }
+// One cache bank for each active expert; match the prior expert identity
+// before assigning new banks. Slot order remains exactly the router's order.
+// Tags are zero for invalid/uninitialized banks. Weight location may change,
+// but each immutable model expert's bytes must not.
+__global__ void partial_route_map(const ExpertRegion* table,const std::int32_t* ids,
+        unsigned experts,unsigned slots,std::size_t one,unsigned* tags,unsigned* mapping,
+        unsigned* reused,unsigned* used,unsigned* reuse_count,unsigned long long* counts,const unsigned* memo_hit){
+    if((memo_hit&&*memo_hit)||blockIdx.x||threadIdx.x)return;
+    for(unsigned i=0;i<slots;++i){used[i]=0;mapping[i]=0xffffffffu;reused[i]=0;}
+    unsigned n=0;
+    for(unsigned i=0;i<slots;++i){
+        const int id=ids[i];
+        if(id<0||unsigned(id)>=experts)continue;
+        const auto r=table[unsigned(id)];
+        if(!r.address||r.address%4||r.length<one||r.length>~std::uint64_t(0)-r.address)continue;
+        const auto tag=unsigned(id)+1;
+        for(unsigned j=0;j<slots;++j)if(!used[j]&&tags[j]==tag){
+            mapping[i]=j;used[j]=1;reused[i]=1;++n;break;
+        }
+    }
+    unsigned free=0;
+    for(unsigned i=0;i<slots;++i)if(mapping[i]==0xffffffffu){
+        while(used[free])++free;
+        mapping[i]=free;used[free]=1;
+        const int id=ids[i];unsigned tag=0;
+        if(id>=0&&unsigned(id)<experts){
+            const auto r=table[unsigned(id)];
+            if(r.address&&!(r.address%4)&&r.length>=one&&r.length<=~std::uint64_t(0)-r.address)tag=unsigned(id)+1;
+        }
+        tags[free]=tag;
+    }
+    *reuse_count=n;counts[3]+=n;counts[4]+=slots;
+}
+// Compare packed signed codes once per activation word, not per output
+// row. No FP32 identity assumption; the current scale is applied below.
+__global__ void partial_activation_delta(const unsigned* q,unsigned* old,
+        unsigned* delta,unsigned* mode,const unsigned* reuse_count,unsigned long long* counts,const unsigned* memo_hit){
+    if(memo_hit&&*memo_hit)return;
+    const auto i=threadIdx.x,b=blockIdx.x,at=b*64+i;
+    const auto value=q[at];const auto diff=roots::rax2::sparse_delta::difference(old[at],value);
+    old[at]=value;delta[at]=diff.packed;mode[at]=diff.mode;
+    __syncthreads();
+    const auto n=*reuse_count;
+    const auto m=(i%8<4)?roots::rax2::hierarchical::pair_mode(mode[at],mode[at+4]):2u;
+    const unsigned unchanged=__syncthreads_count(m==0),changed=__syncthreads_count(m==1);
+    if(!i&&n){
+        atomicAdd(counts,static_cast<unsigned long long>(unchanged)*n);
+        atomicAdd(counts+1,static_cast<unsigned long long>(changed)*n);
+        atomicAdd(counts+2,32ull*n);
+    }
+}
+template<int T> __device__ __forceinline__ float ordered_partial_cached(
+        const std::uint8_t* p,unsigned part,const unsigned* a,const float2* ds,
+        const float* x,const std::int16_t* sums,const unsigned* delta,const unsigned* modes,
+        roots::rax2::hierarchical::Dots* record,bool reuse){
+    const unsigned g0=2*(part/4),j=part%4;
+    roots::rax2::hierarchical::Dots saved{};
+    if(reuse)saved=*record;
+    float scaled_dot=0.0f,scaled_min=0.0f,exception=0.0f;
+    #pragma unroll
+    for(unsigned i=0;i<2;++i){
+        const unsigned g=g0+i,k=8*g+j;
+        const unsigned m=reuse?roots::rax2::hierarchical::pair_mode(modes[k],modes[k+4]):2;
+        int dot=saved.value[i];
+        if(m==2){
+            dot=__dp4a(int(codes4<T>(p,g,j)),int(a[k]),0);
+            dot=__dp4a(int(codes4<T>(p,g,j+4)),int(a[k+4]),dot);
+        }else if(m==1){
+            if(modes[k])dot=__dp4a(int(codes4<T>(p,g,j)),int(delta[k]),dot);
+            else dot=__dp4a(int(codes4<T>(p,g,j+4)),int(delta[k+4]),dot);
+        }
+        saved.value[i]=static_cast<std::int16_t>(dot);
+        if(ds[g].x<0.0f){
+            if(!j)exception+=direct_group<T>(p,g,x+32*g);
+            continue;
+        }
+        const int sum=int(sums[4*g+j]);
+        const auto* s=p+4;unsigned d,z;
+        if(g<4){d=s[g]&63;z=s[g+4]&63;}
+        else{d=(s[g+4]&15)|((s[g-4]>>6)<<4);z=(s[g+4]>>4)|((s[g]>>6)<<4);}
+        scaled_dot+=ds[g].x*float(int(d)*dot);
+        scaled_min+=ds[g].x*float(int(z)*sum);
+    }
+    *record=saved;
+    if(exception!=0.0f)return scale16(p)*scaled_dot-scale16(p+2)*scaled_min+exception;
+    return scale16(p)*scaled_dot-scale16(p+2)*scaled_min;
+}
+template<int T> __global__ void projection_routed_partial(const ExpertRegion* table,
+        const float* x,const std::int32_t* ids,float* y,unsigned* status,
+        const unsigned* q,const float2* ds,const std::int16_t* sums,unsigned rows,
+        unsigned cols,unsigned experts,std::size_t one,const unsigned* mapping,
+        const unsigned* reused,const unsigned* delta,const unsigned* modes,
+        roots::rax2::hierarchical::Dots* dots,const unsigned* memo_hit){
+    const unsigned row=blockIdx.x,slot=blockIdx.y,tid=threadIdx.x,lane=tid%32,part=tid%16;
+    const int id=ids[slot];unsigned error=(id>=0&&unsigned(id)<experts)?0u:1u;
+    if(memo_hit&&*memo_hit){
+        if(!tid&&!row)status[slot]=error;
+        if(error&&!tid)y[std::size_t(slot)*rows+row]=__int_as_float(0x7fc00000);
+        return;
+    }
+    const std::uint8_t* w=nullptr;
+    if(!error){
+        const auto r=table[unsigned(id)];
+        if(!r.address||r.address%4||r.length<one||r.length>~std::uint64_t(0)-r.address)error=2;
+        else w=reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(r.address));
+    }
+    if(!tid&&!row)status[slot]=error;
+    auto* out=y+std::size_t(slot)*rows;
+    if(error){if(!tid)out[row]=__int_as_float(0x7fc00000);return;}
+    const unsigned blocks=cols/256;float v=0.0f;
+    const auto bank=mapping[slot];
+    for(unsigned b=tid/16;b<blocks;b+=8){
+        const auto index=((std::size_t(bank)*rows+row)*blocks+b)*16+part;
+        const auto* p=w+(std::size_t(row)*blocks+b)*QSpec<T>::stride;
+        v+=ordered_partial_cached<T>(p,part,q+std::size_t(b)*64,ds+std::size_t(b)*8,
+            x+std::size_t(b)*256,sums+std::size_t(b)*32,delta+std::size_t(b)*64,
+            modes+std::size_t(b)*64,dots+index,reused[slot]!=0);
+    }
+    __shared__ float partials[96];
+    if(tid>=32)partials[tid-32]=v;
+    __syncthreads();
+    if(tid>=32)return;
+    v+=partials[lane];v+=partials[lane+32];v+=partials[lane+64];
+    for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
+    if(!lane)out[row]=v;
+}
+template<int T> cudaError_t launch_routed_partial(const RoutedPlan& p,const ExpertRegion* table,
+        const float* x,const std::int32_t* ids,float* y,unsigned* status,std::uint8_t* scratch,
+        RoutedPartialMemo cache,cudaStream_t stream,const unsigned* memo_hit){
+    const auto& m=p.matrix;const auto l=roots::rax2::hierarchical::layout(m.rows,m.cols,p.slots);
+    auto* c=static_cast<std::uint8_t*>(cache.data);
+    auto word=[&](std::size_t offset){return reinterpret_cast<unsigned*>(c+offset);};
+    auto* q=reinterpret_cast<unsigned*>(scratch+m.high_offset);
+    auto* ds=reinterpret_cast<float2*>(scratch+m.scale_offset);
+    auto* sums=reinterpret_cast<std::int16_t*>(ds+m.cols/32);
+    prepare_q8_1<true,true,true><<<dim3((m.cols+127)/128,1),128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
+    auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+    auto* counts=reinterpret_cast<unsigned long long*>(c);
+    auto* reused_count=word(sizeof(roots::rax2::hierarchical::Counters));
+    partial_route_map<<<1,1,0,stream>>>(table,ids,m.experts,p.slots,m.expert_bytes,word(l.tags),
+        word(l.mapping),word(l.reused),word(l.used),reused_count,counts,memo_hit);
+    err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+    partial_activation_delta<<<m.cols/256,64,0,stream>>>(q,word(l.previous),word(l.delta),word(l.mode),reused_count,counts,memo_hit);
+    err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+    projection_routed_partial<T><<<dim3(m.rows,p.slots),128,0,stream>>>(table,x,ids,y,status,q,ds,sums,
+        m.rows,m.cols,m.experts,m.expert_bytes,word(l.mapping),word(l.reused),word(l.delta),word(l.mode),
+        reinterpret_cast<roots::rax2::hierarchical::Dots*>(c+l.dots),memo_hit);
+    return cudaPeekAtLastError();
+}
 template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,const std::uint8_t* w,
         const ExpertRegion* table,const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
         std::uint8_t* scratch,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr,
@@ -917,6 +1067,13 @@ cudaError_t submit_prepared(const Plan& p,unsigned expert,const void* weights,st
                    void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
     return submit_impl(p,expert,weights,weight_bytes,x,input_bytes,y,output_bytes,scratch,scratch_bytes,stream,true);
 }
+std::size_t routed_partial_memo_bytes(const RoutedPlan& p) noexcept{
+    RoutedPlan canonical;
+    if((p.matrix.type!=12&&p.matrix.type!=13)||p.matrix.route!=Route::q8_1_shared||p.input_vectors!=1||
+       !prepare_routed(canonical,p.matrix.type,p.matrix.rows,p.matrix.cols,p.matrix.experts,p.slots,p.input_vectors,p.matrix.route)||
+       canonical!=p)return 0;
+    return roots::rax2::hierarchical::layout(p.matrix.rows,p.matrix.cols,p.slots).bytes;
+}
 template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& p,
         const void* weights_or_table,std::size_t supplied_bytes,
         const float* x,std::size_t input_bytes,
@@ -924,8 +1081,9 @@ template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& 
         float* y,std::size_t output_bytes,
         std::uint32_t* status,std::size_t status_bytes,
         void* scratch,std::size_t scratch_bytes,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr,
-        RoutedPreparation* preparation=nullptr) noexcept {
+        RoutedPreparation* preparation=nullptr,RoutedPartialMemo partial={}) noexcept {
     if(preparation&&(memo_hit||p.input_vectors!=1))return cudaErrorInvalidValue;
+    if(partial.data&&(!INDIRECT||preparation))return cudaErrorInvalidValue;
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||
        !(canonical==p)||input_bytes<p.input_bytes||
@@ -952,6 +1110,15 @@ template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& 
     const auto* w=INDIRECT?nullptr:static_cast<const std::uint8_t*>(weights_or_table);
     const auto* table=INDIRECT?static_cast<const ExpertRegion*>(weights_or_table):nullptr;
     auto* s=static_cast<std::uint8_t*>(scratch);
+    if(partial.data){
+        const auto bytes=routed_partial_memo_bytes(p);
+        if(!bytes||partial.bytes<bytes||!span_ok(partial.data,bytes,8))return cudaErrorInvalidValue;
+        for(const auto& span:a)if(overlaps(partial.data,bytes,span.data,span.size))return cudaErrorInvalidValue;
+        if(memo_hit&&overlaps(partial.data,bytes,memo_hit,4))return cudaErrorInvalidValue;
+        if(m.type==12)return launch_routed_partial<12>(p,table,x,ids,y,status,s,partial,stream,memo_hit);
+        if(m.type==13)return launch_routed_partial<13>(p,table,x,ids,y,status,s,partial,stream,memo_hit);
+        return cudaErrorInvalidValue;
+    }
     if(m.type==6)return launch_routed<6,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
     if(m.type==8)return launch_routed<8,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
     if(m.type==14)return launch_routed<14,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
@@ -974,6 +1141,15 @@ cudaError_t submit_routed_indirect(const RoutedPlan& p,
         void* scratch,std::size_t scratch_bytes,cudaStream_t stream,RoutedPreparation* preparation) noexcept {
     return submit_routed_impl<true>(p,table,table_bytes,x,input_bytes,ids,id_bytes,
         y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,nullptr,preparation);
+}
+cudaError_t submit_routed_indirect_partial(const RoutedPlan& p,
+        const ExpertRegion* table,std::size_t table_bytes,const float* x,std::size_t input_bytes,
+        const std::int32_t* ids,std::size_t id_bytes,float* y,std::size_t output_bytes,
+        std::uint32_t* status,std::size_t status_bytes,void* scratch,std::size_t scratch_bytes,
+        RoutedPartialMemo cache,cudaStream_t stream) noexcept{
+    if(!cache.data)return cudaErrorInvalidValue;
+    return submit_routed_impl<true>(p,table,table_bytes,x,input_bytes,ids,id_bytes,
+        y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,nullptr,nullptr,cache);
 }
 namespace {
 __device__ bool ready_region(ExpertRegion r,std::size_t bytes){
@@ -1121,7 +1297,7 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
         void* scratch,std::size_t scratch_bytes,OperationMemoView memo,std::uint32_t* state,
         ExpertRegion* materialized,std::size_t materialized_table_bytes,
-        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream) noexcept{
+        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream,RoutedPartialMemo partial) noexcept{
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||!(p==canonical)||
        !memo.slots||p.input_bytes%4||p.id_bytes%4||p.output_bytes%4||
@@ -1147,6 +1323,11 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         for(unsigned j=0;j<i;++j)if(i>=3&&overlaps(spans[i].ptr,spans[i].bytes,spans[j].ptr,spans[j].bytes))
             return cudaErrorInvalidValue;
     }
+    if(partial.data){
+        const auto bytes=routed_partial_memo_bytes(p);
+        if(compact||!bytes||partial.bytes<bytes||!span_ok(partial.data,bytes,8))return cudaErrorInvalidValue;
+        for(const auto& span:spans)if(overlaps(partial.data,bytes,span.ptr,span.bytes))return cudaErrorInvalidValue;
+    }
     auto err=cudaMemsetAsync(error,0,4,stream);if(err!=cudaSuccess)return err;
     const auto* xx=reinterpret_cast<const std::uint32_t*>(x);
     const auto* ii=reinterpret_cast<const std::uint32_t*>(ids);
@@ -1160,7 +1341,7 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     }
     err=submit_routed_impl<true>(p,compact?materialized:table,compact?materialized_table_bytes:table_bytes,
-        x,input_bytes,ids,id_bytes,y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,state);
+        x,input_bytes,ids,id_bytes,y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,state,nullptr,partial);
     if(err!=cudaSuccess)return err;
     operation_memo_store<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,status,error,memo.records,memo.slots,stride,state);
     return cudaPeekAtLastError();
