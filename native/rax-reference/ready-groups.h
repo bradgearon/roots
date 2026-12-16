@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <vector>
 #include <cstring>
+#include <limits>
 
 namespace roots::rax2::ready {
 // Model-scoped access memo (optionally restored from a local profile). No activations, prompt text,
@@ -13,8 +14,11 @@ namespace roots::rax2::ready {
 class Groups {
     static constexpr std::size_t group_limit=64;
     const std::size_t experts,slots;
-    using Mask=std::array<std::uint64_t,16>;
-    struct Group{Mask mask{};std::uint64_t heat=0,current=0;};
+    // Store only observed expert IDs, not a fixed-size expert-bank
+    // bitmask. Scratch is reused per observation (no per-token allocation).
+    using Mask=std::vector<std::uint32_t>;
+    struct Group{Mask mask;std::uint64_t heat=0,current=0;};
+    Mask observed_;
     std::vector<std::vector<Group>> groups_;
     std::vector<std::uint64_t> heat_,current_;
     std::vector<std::size_t> ranked_;
@@ -31,9 +35,12 @@ class Groups {
     bool active_=false;
     std::uint64_t lookups_=0,hits_=0,retired_=0;
     static std::uint64_t add(std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;}
-    static bool has(const Mask& mask,std::size_t id){return (mask[id/64]>>(id%64))&1;}
     static std::size_t checked_experts(std::size_t layers,std::size_t count,std::size_t active){
-        if(!layers||layers>256||!count||count>1024||!active||active>count)throw std::invalid_argument("ready group geometry");
+        if(!layers||!count||count>std::uint32_t(INT32_MAX)||!active||active>count||
+            layers>std::vector<std::uint64_t>().max_size()/count||
+            layers>SIZE_MAX/sizeof(std::uint64_t)/count||
+            layers>std::vector<std::vector<Group>>().max_size())
+            throw std::invalid_argument("ready group geometry or addressable extent");
         return count;
     }
 public:
@@ -41,9 +48,17 @@ public:
         experts(checked_experts(layers,expert_count,active_count)),slots(active_count),groups_(layers),heat_(layers*experts),current_(layers*experts),
         predictive_(predictive){
         // Avoid an unbounded quadratic predictor for large expert banks.
-        if((layers-1)*experts*experts>16u*1024u*1024u)predictive_=false;
+        // This is a memory budget for an optional quadratic predictor,
+        // not an architecture limit. Division prevents overflow.
+        constexpr std::size_t profile_budget=64ull*1024*1024;
+        const auto heat_bytes=heat_.size()*sizeof(std::uint64_t);
+        const auto transition_budget=heat_bytes<profile_budget?(profile_budget-heat_bytes)/sizeof(std::uint32_t):0;
+        if(layers>1&&(experts>transition_budget/experts/(layers-1)))predictive_=false;
+        observed_.reserve(slots);
         for(auto& layer:groups_)layer.reserve(group_limit);
         if(predictive_){transitions_.resize((layers-1)*experts*experts);last_.resize(layers*slots);}
+        if(transitions_.size()>(SIZE_MAX-heat_.size()*sizeof(std::uint64_t))/sizeof(std::uint32_t))
+            throw std::invalid_argument("ready profile addressable extent");
     }
     void begin(){
         if(active_)throw std::logic_error("ready group request already active");
@@ -51,11 +66,13 @@ public:
     }
     void observe(std::size_t layer,const std::uint32_t* ids,std::size_t count){
         if(!active_||layer>=groups_.size()||!ids||count!=slots)throw std::invalid_argument("ready group observation");
-        Mask mask{};
+        observed_.clear();
         for(std::size_t j=0;j<count;++j){
             if(ids[j]>=experts)throw std::invalid_argument("ready group expert ID");
-            mask[ids[j]/64]|=std::uint64_t(1)<<(ids[j]%64);
+            observed_.push_back(ids[j]);
         }
+        std::sort(observed_.begin(),observed_.end());
+        observed_.erase(std::unique(observed_.begin(),observed_.end()),observed_.end());
         if(predictive_){
             if(layer&&last_layer_==layer-1){
                 for(unsigned a=0;a<slots;++a)for(unsigned b=0;b<slots;++b){
@@ -68,14 +85,13 @@ public:
         for(std::size_t j=0;j<count;++j){auto& n=current_[layer*experts+ids[j]];n=add(n,1);}
         lookups_=add(lookups_,1);
         auto& list=groups_[layer];
-        for(auto& g:list)if(g.mask==mask){g.current=add(g.current,1);hits_=add(hits_,1);return;}
-        Group fresh{mask,0,1};
-        if(list.size()<group_limit)list.push_back(fresh);
+        for(auto& g:list)if(g.mask==observed_){g.current=add(g.current,1);hits_=add(hits_,1);return;}
+        if(list.size()<group_limit)list.push_back(Group{observed_,0,1});
         else{
             auto cold=std::min_element(list.begin(),list.end(),[](const Group& a,const Group& b){
                 return add(a.heat,a.current)<add(b.heat,b.current);
             });
-            *cold=fresh;
+            cold->mask.assign(observed_.begin(),observed_.end());cold->heat=0;cold->current=1;
         }
     }
     void finish(){
@@ -147,8 +163,8 @@ public:
         std::stable_sort(ranks.begin(),ranks.end(),[](const Rank& a,const Rank& b){return a.heat>b.heat;});
         std::vector<std::size_t> out;out.reserve(n);
         auto append=[&](std::size_t e){if(wanted[e]){wanted[e]=0;out.push_back(e);}};
-        for(const auto& r:ranks)for(std::size_t id=0;id<experts;++id)
-            if(has(groups_[r.layer][r.index].mask,id))append(r.layer*experts+id);
+        for(const auto& r:ranks)for(auto id:groups_[r.layer][r.index].mask)
+            append(r.layer*experts+id);
         for(std::size_t i=0;i<n;++i)append(ranked_[i]);
         if(out.size()!=n)throw std::logic_error("ready group refill coverage");
         return out;

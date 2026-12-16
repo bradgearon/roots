@@ -222,7 +222,8 @@ class RaxDecoder:
                 values["gpu_slots"] > values["selected_slots"] or
                 not 0 < values["vocab"] < 1000000 or
                 not 0 < values["context_capacity"] <= 131072 or
-                not 0 < values["active_experts"] <= values["expert_count"] <= 1024 or
+                not 0 < values["active_experts"] <= min(values["expert_count"],65535) or
+                not 0 < values["expert_count"] <= 2147483647 or
                 record.get("packed_format") not in ("Q4_K", "Q5_K")):
                 raise ValueError("inconsistent native residency status")
             if record.get("kv_owner")=="rax_vmm" and (not values.get("kv_buffers") or values.get("kv_fallback_buffers") or not 0<values["kv_committed_bytes"]<=values["kv_reserved_bytes"]):

@@ -22,6 +22,11 @@ struct Plan {
     bool operator!=(const Plan& p) const noexcept {return !(*this==p);}
 };
 
+// Expert IDs are signed int32 on the GGML graph. CUDA's grid Y
+// dimension limits simultaneously dispatched slots, not the number
+// of experts in an immutable bank or projections in a model.
+inline constexpr std::uint32_t max_routed_experts=std::uint32_t(INT32_MAX);
+inline constexpr std::uint32_t max_routed_slots=65535u;
 inline constexpr bool plan_shared_policy(Route r){return r==Route::q8_1_shared||r==Route::q8_1_paired;}
 inline constexpr bool plan_q8_policy(Route r){return r==Route::q8_1_compat||r==Route::q8_1_ordered||plan_shared_policy(r);}
 inline bool prepare_plan(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,std::uint32_t experts,Route route) noexcept {
@@ -33,7 +38,7 @@ inline bool prepare_plan(Plan& out,std::uint32_t type,std::uint32_t rows,std::ui
         case 12:block=256;stride=144;break;case 13:block=256;stride=176;break;
         case 14:block=256;stride=210;gw=16;break;default:return false;
     }
-    if(!rows||rows>(experts==1?262144u:65536u)||!cols||cols>65536||cols%block||!experts||experts>1024||
+    if(!rows||rows>(experts==1?262144u:65536u)||!cols||cols>65536||cols%block||!experts||experts>max_routed_experts||
        (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual&&!plan_q8_policy(route)))return false;
     if(plan_shared_policy(route)&&type!=12&&type!=13)return false;
     if(plan_q8_policy(route)){

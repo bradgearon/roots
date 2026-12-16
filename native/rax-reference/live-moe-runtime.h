@@ -22,6 +22,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <optional>
 
 namespace rax_page {
 namespace mem=roots::memory;
@@ -44,7 +45,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
     s.cols=unsigned(ne[0]);s.rows=unsigned(ne[1]);s.experts=unsigned(ne[2]);
     rt::RoutedPlan p;
     need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,roots::rax2::routed_connector::route_slots(meta),1,rt::Route::q8_1_shared),"catalog plan");
-    need(p.workspace_bytes<=moe_workspace_cap&&p.output_bytes<=moe_output_cap&&p.slots<=moe_status_cap,"routed catalog workspace extent");
+    need(p.workspace_bytes&&p.output_bytes&&p.status_bytes,"routed catalog workspace extent");
     s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;s.ready_plan=p;
     auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
     need(base<=s.file_bytes&&off<=s.file_bytes-base,"GGUF offset");
@@ -68,6 +69,25 @@ struct Catalog {
     std::uint64_t operation_memo_bytes=0;
     unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
     unsigned active_experts()const noexcept{return specs.empty()?0:specs.front().ready_plan.slots;}
+    std::size_t workspace_bytes()const noexcept{return specs.empty()?0:specs.front().ready_plan.workspace_bytes;}
+    std::uint64_t mapped_overhead()const{
+        if(specs.empty())return 0;
+        // Account for two device address tables, the token audit,
+        // and optional materialized weights before admitting the pool.
+        const auto entries=std::uint64_t(specs.size())*experts();
+        const auto packet=2ull*active_experts()+3;
+        need(entries<=UINT64_MAX/(2*sizeof(rt::ExpertRegion))&&
+             specs.size()<=UINT64_MAX/packet/sizeof(std::uint32_t),
+             "routed device metadata extent");
+        auto bytes=roots::rax2::policy::add_saturated(entries*2*sizeof(rt::ExpertRegion),
+            std::uint64_t(specs.size())*packet*sizeof(std::uint32_t));
+        bytes=roots::rax2::policy::add_saturated(bytes,workspace_bytes());
+        if(compact){
+            bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(experts())*sizeof(rt::ExpertRegion));
+            bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(active_experts())*specs.front().expert_bytes);
+        }
+        return bytes;
+    }
     const char* packed_format()const noexcept{return specs.empty()?"none":specs.front().type==GGML_TYPE_Q4_K?"Q4_K":"Q5_K";}
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
@@ -102,7 +122,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     const auto tilde=text.find('~');
     if(tilde!=std::string_view::npos){
         need(out.workers,"separate reference placement requires +workers");
-        out.reference_layers=decimal(text.substr(tilde+1),1,256);text=text.substr(0,tilde);
+        out.reference_layers=decimal(text.substr(tilde+1),1,unsigned(INT32_MAX));text=text.substr(0,tilde);
     }
     const auto at=text.find('@');
     auto selector=text.substr(0,at);
@@ -113,21 +133,23 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     }
     need(!out.auto_budget||out.workers,"@auto requires +workers");
     std::vector<std::string> names;
+    std::optional<std::pair<unsigned,unsigned>> explicit_range;
     if(selector=="gpu"||selector=="resident"){
         need(out.workers&&gpu_layers&&at!=std::string_view::npos,"gpu selector requires GPU placement and worker budget");
         need(selector!="resident"||allow_dense,"resident selector requires the model API");
     }else if(selector.starts_with("blk.")){
         const auto dot=selector.find('.',4);
         need(dot!=std::string_view::npos&&roots::rax2::routed_connector::projection_name(selector),"select exact routed gate/up tensor");
-        auto layer=decimal(selector.substr(4,dot-4),0,255);
+        auto layer=decimal(selector.substr(4,dot-4),0,unsigned(INT32_MAX-1));
         names.push_back("blk."+std::to_string(layer)+std::string(selector.substr(dot)));
         need(names.back()==selector,"noncanonical tensor name");
     }else{
         auto dash=selector.find('-');
         need(dash!=std::string_view::npos&&at!=std::string_view::npos,"use tensor-name or FIRST-LAST@GPU_MiB|auto[~REFERENCE_LAYERS][+warm|+mapped|+async|+workers|+adaptive|+ready|+elastic|+elastic+workers|+compact]");
-        auto first=decimal(selector.substr(0,dash),0,255),last=decimal(selector.substr(dash+1),0,255);
-        need(first<=last&&last-first<32,"page layer range bounds (max 32)");
-        for(unsigned i=first;i<=last;++i)names.push_back("blk."+std::to_string(i)+".ffn_gate_up_exps.weight");
+        auto first=decimal(selector.substr(0,dash),0,unsigned(INT32_MAX-1)),
+             last=decimal(selector.substr(dash+1),0,unsigned(INT32_MAX-1));
+        need(first<=last,"page layer range bounds");
+        explicit_range=std::make_pair(first,last);
     }
     out.file_bytes=std::filesystem::file_size(path);
     ggml_context* raw_tensors=nullptr;
@@ -135,6 +157,13 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         gguf_init_from_file(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
     std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
+    if(explicit_range){
+        const auto structure=roots::model::describe(meta.get());
+        const auto [first,last]=*explicit_range;
+        need(last<structure.blocks&&std::uint64_t(last)-first+1<=std::uint64_t(gguf_get_n_tensors(meta.get())),
+            "explicit projection range exceeds model metadata");
+        for(auto i=first;i<=last;++i)names.push_back(roots::rax2::routed_connector::gate_up_name(i));
+    }
     if(selector=="gpu"||selector=="resident"){
         // Match the pinned llama suffix placement: select all supported
         // gate/up expert tensors within the requested GPU layer suffix.
@@ -142,7 +171,8 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         const auto structure=roots::model::describe(meta.get());
         need(!structure.architecture.empty(),"GGUF architecture");
         const auto layers=structure.blocks;
-        need(layers&&layers<=256,"GGUF layer count");
+        need(layers&&layers<unsigned(INT32_MAX)&&std::uint64_t(layers)<=std::uint64_t(gguf_get_n_tensors(meta.get())),
+            "GGUF layer count exceeds model tensor directory or loader index extent");
         const auto first=layers-std::min(layers,gpu_layers);
         // Group compatible tensors before omitting anything. A mapped pool has
         // uniform slot and operation-memo strides; other groups stay resident.
@@ -161,7 +191,6 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 rt::RoutedPlan trial;
                 if(!rt::prepare_routed(trial,unsigned(gguf_get_tensor_type(meta.get(),index)),unsigned(ne[1]),unsigned(ne[0]),
                         unsigned(ne[2]),roots::rax2::routed_connector::route_slots(meta.get()),1,rt::Route::q8_1_shared)||
-                    trial.workspace_bytes>moe_workspace_cap||trial.output_bytes>moe_output_cap||
                     trial.matrix.expert_bytes%4||trial.matrix.expert_bytes>out.budget/trial.slots)continue;
                 auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
                 auto& group=groups[{spec.type,spec.rows,spec.cols,spec.experts,spec.ready_plan.slots}];
@@ -170,11 +199,13 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         }
         std::uint64_t best=0;
         for(const auto& [geometry,group]:groups){
-            const auto count=std::min(group.size(),std::size_t(roots::rax2::routed_connector::max_tensors));
+            const auto count=group.size();
+            need(count&&count<=UINT64_MAX/group.front().weight_bytes,"routed projection group extent");
             const auto bytes=group.front().weight_bytes*count;
+            need(bytes<=out.file_bytes,"routed projection group exceeds model file");
             if(bytes<=best)continue;
             best=bytes;names.clear();
-            for(auto it=group.end()-count;it!=group.end();++it)names.push_back(it->name);
+            for(const auto& spec:group)names.push_back(spec.name);
         }
         std::cout<<"rax_routed_catalog=yes geometry_groups="<<groups.size()
             <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
@@ -275,6 +306,13 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     std::sort(ranges.begin(),ranges.end());
     for(std::size_t i=1;i<ranges.size();++i)need(ranges[i-1].second<=ranges[i].first,"overlapping expert source extents");
     need(!out.specs.empty(),"empty page catalog");
+    const auto expert_count=std::size_t(out.experts());
+    // All per-expert metadata and pointers must be addressable.
+    need(expert_count&&out.specs.size()<=SIZE_MAX/expert_count/sizeof(rt::ExpertRegion)&&
+        out.specs.size()<=std::vector<rt::ExpertRegion>().max_size()/expert_count&&
+        out.specs.size()<=SIZE_MAX/(2ull*out.active_experts()+3)/sizeof(std::uint32_t),
+        "routed catalog exceeds addressable expert table or audit extent");
+    (void)out.mapped_overhead();
     std::cout<<"rax_expert_geometry=yes experts="<<out.experts()<<" active_experts="<<out.active_experts()
         <<" rows="<<out.specs.front().rows<<" cols="<<out.specs.front().cols<<" format="<<out.packed_format()<<std::endl;
     if(out.workers)out.budget=std::min(out.budget,out.weight_bytes);
@@ -341,7 +379,7 @@ public:
         mem::native_cuda_context::scope scope(*context_);
         try{
             ck(cudaMalloc(reinterpret_cast<void**>(&table_),catalog_.experts()*sizeof(rt::ExpertRegion)));
-            ck(cudaMalloc(&scratch_,moe_workspace_cap));
+            ck(cudaMalloc(&scratch_,catalog_.workspace_bytes()));
             ck(cudaMalloc(reinterpret_cast<void**>(&status_),catalog_.active_experts()*sizeof(std::uint32_t)));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),catalog_.experts()*sizeof(rt::ExpertRegion)));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_status_),catalog_.active_experts()*sizeof(std::uint32_t)));
@@ -410,7 +448,7 @@ public:
                     ck(cudaMemcpyAsync(table_,host_table_,tb,cudaMemcpyHostToDevice,stream));
                     ck(rt::submit_routed_indirect(p,table_,tb,static_cast<const float*>(t->src[1]->data),p.input_bytes,
                         static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
-                        status_,p.status_bytes,scratch_,moe_workspace_cap,stream));
+                        status_,p.status_bytes,scratch_,catalog_.workspace_bytes(),stream));
                     ck(cudaMemsetAsync(table_,0,tb,stream));
                     ck(cudaMemcpyAsync(host_status_,status_,p.status_bytes,cudaMemcpyDeviceToHost,stream));
                     ck(cudaStreamSynchronize(stream));
@@ -513,7 +551,7 @@ class Hook{
         need(w&&x&&ids&&!w->view_src&&w->type==spec.type&&w->ne[0]==spec.cols&&
             w->ne[1]==spec.rows&&w->ne[2]==spec.experts&&w->ne[3]==1,"paged weight geometry");
         if(!cache_){
-            rt::RoutedPlan p;need(!moe_eligibility(b,t,p),"stock control routed layout");
+            rt::RoutedPlan p;need(!moe_eligibility(b,t,p,false),"stock control routed layout");
             need(p.slots==spec.ready_plan.slots&&p.input_vectors==1,"stock qualified route shape");
             return p;
         }
@@ -538,7 +576,7 @@ class Hook{
             p.matrix.route==rt::Route::q8_1_shared,"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
             ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&
-            ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=moe_workspace_cap,"paged exact extents");
+            ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact extents");
         need(!tensor_overlap(x,t)&&!tensor_overlap(ids,t),"paged output aliases inputs");
         return p;
     }

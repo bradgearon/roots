@@ -68,7 +68,7 @@ static bool tensor_overlap(const ggml_tensor* a,const ggml_tensor* b){
     const auto x=reinterpret_cast<std::uintptr_t>(a->data),y=reinterpret_cast<std::uintptr_t>(b->data);
     return x<y+ggml_nbytes(b)&&y<x+ggml_nbytes(a);
 }
-static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::RoutedPlan& p){
+static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::RoutedPlan& p,bool diagnostic_buffers=true){
     if(!cuda0(b)||!t||t->op!=GGML_OP_MUL_MAT_ID)return "not_cuda_moe";
     const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
     if(!w||!x||!ids)return "missing_source";
@@ -76,7 +76,7 @@ static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::Rou
     if(x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||ids->type!=GGML_TYPE_I32)return "unsupported_activation_or_id_type";
     for(unsigned i=3;i<GGML_MAX_SRC;++i)if(t->src[i])return "extra_source";
     if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
-       w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
+       w->ne[2]<=0||w->ne[2]>rt::max_routed_experts||w->ne[3]!=1||
        x->ne[0]!=w->ne[0]||x->ne[2]!=1||x->ne[3]!=1||
        ids->ne[0]<=0||ids->ne[0]>w->ne[2]||ids->ne[1]!=1||ids->ne[2]!=1||ids->ne[3]!=1||
        t->ne[0]!=w->ne[1]||t->ne[1]!=ids->ne[0]||t->ne[2]!=1||t->ne[3]!=1)
@@ -87,7 +87,7 @@ static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::Rou
     if(!rt::prepare_routed(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),
                            unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),rt::Route::q8_1_shared))
         return "invalid_routed_plan";
-    if(p.workspace_bytes>moe_workspace_cap||p.output_bytes>moe_output_cap||p.slots>moe_status_cap)
+    if(diagnostic_buffers&&(p.workspace_bytes>moe_workspace_cap||p.output_bytes>moe_output_cap||p.slots>moe_status_cap))
         return "diagnostic_capacity";
     auto bt=ggml_backend_dev_buffer_type(ggml_backend_get_device(b));
     if(!owned(w,bt)||!owned(x,bt)||!owned(ids,bt)||!owned(t,bt))return "not_owned_cuda0";

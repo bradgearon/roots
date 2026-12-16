@@ -79,11 +79,12 @@ static int roots_rax_moe_page(const char* path,llama_model_params mp,unsigned st
         auto sizing=make_context(model.get(),512,20,24);
         const auto limits=roots::rax2::policy::runtime_limits(roots::rax2::policy::local_limits(),roots::rax2::policy::rule_path());
         const auto plan=roots::rax2::policy::plan(free_gpu(),catalog.weight_bytes,catalog.specs.front().expert_bytes,
-            catalog.budget,limits,moe_workspace_cap+16*roots::rax2::policy::mib);
+            catalog.budget,limits,roots::rax2::policy::add_saturated(catalog.mapped_overhead(),16*roots::rax2::policy::mib));
         catalog.budget=plan.pool;
         std::cout<<"rax_moe_budget_resolved=yes gpu_pool_bytes="<<plan.pool<<" available_bytes="<<plan.available
             <<" cap_bytes="<<plan.cap<<" reserve_bytes="<<plan.floor<<" context_accounted=yes"<<std::endl;
-    }else need(catalog.budget+moe_workspace_cap+256ull*1024*1024<candidate_free,
+    }else need(roots::rax2::policy::add_saturated(catalog.budget,
+        roots::rax2::policy::add_saturated(catalog.mapped_overhead(),256ull*1024*1024))<candidate_free,
         "GPU payload budget leaves insufficient context headroom (minimum 256 MiB reserve)");
     std::uint64_t native_nodes=0;
     Compare same_placement,placement_drift;

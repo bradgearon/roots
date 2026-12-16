@@ -47,15 +47,19 @@ ROOTS_MEMO_HD inline unsigned victim(std::uint32_t hash,Bucket b){
 inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std::size_t output_words){
     // Canonical plans are much smaller. Bound the calculation even
     // for an untrusted standalone caller; zero means invalid.
-    if(!input_words||!id_words||!output_words||input_words>(1u<<24)||id_words>1024||
-        output_words>(1u<<24))return 0;
-    return 1+input_words+id_words+output_words;
+    // Kernel lengths are unsigned and every key/output index must
+    // remain representable. Also check host byte extent.
+    if(!input_words||!id_words||!output_words||input_words>=UINT32_MAX||
+        id_words>UINT32_MAX-input_words-1||
+        output_words>UINT32_MAX-input_words-id_words-1)return 0;
+    const auto words=1+input_words+id_words+output_words;
+    return words<=SIZE_MAX/4?words:0;
 }
 inline unsigned slots_for(std::uint64_t budget,std::size_t layers,std::size_t words){
-    // Match the routed catalog's supported projection count, rather
-    // than the original 32-projection Gemma fixture.
-    if(!layers||layers>256||!words||words>(1u<<26))return 0;
-    const auto n=budget/(std::uint64_t(layers)*words*4);
+    // A projection count is not a cache policy. Divide first to
+    // avoid overflow and let the owner's byte budget bound capacity.
+    if(!layers||!words||words>UINT64_MAX/4)return 0;
+    const auto n=budget/(std::uint64_t(words)*4)/layers;
     return unsigned(n>max_records?max_records:n);
 }
 // Keep a replayable prefix instead of allowing an arbitrarily long
