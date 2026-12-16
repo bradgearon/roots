@@ -74,6 +74,17 @@ public:
         jobs_.push_back(std::move(batch));queued_+=bytes;
         lock.unlock();cv_.notify_all();
     }
+    // Nonblocking request-boundary admission. The owner retains its dirty
+    // marks on backpressure and retries at a subsequent retired boundary.
+    bool try_submit(Batch&& batch){
+        if(batch.slots.empty())return true;
+        constexpr std::size_t limit=64ull*1024*1024;
+        const auto bytes=batch.records.size();
+        std::lock_guard lock(mutex_);
+        if(failed_||stop_||bytes>limit||queued_>limit-bytes)return false;
+        jobs_.push_back(std::move(batch));queued_+=bytes;cv_.notify_one();
+        return true;
+    }
     void ensure_healthy()const{std::lock_guard lock(mutex_);if(failed_)throw std::runtime_error("RAX operation archive writer failed");}
     std::uint64_t saved()const noexcept{return saved_.load();}
 };

@@ -101,6 +101,7 @@ class ResidentModel {
     std::unique_ptr<DenseRax> dense_rax_;
     using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
     std::unique_ptr<DenseMemo> dense_memo_;
+    std::filesystem::path dense_persist_directory_;
     bool dense_memo_retire_pending_=false;
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
@@ -395,6 +396,27 @@ public:
         (void)policy::runtime_limits(limits_,rule_);
         cognition_model_=std::filesystem::u8path(path).filename().string();
         if(catalog_.fixed_resident()){
+#ifdef _WIN32
+            // Open the immutable source before loading weights. Exact
+            // records use full content identity, never the cheap route hint.
+            // Initially opt in: full content hashing and archive restore
+            // have not yet passed the dense startup throughput gate.
+            if(const auto* enabled=std::getenv("ROOTS_RAX_DENSE_PERSIST");enabled&&std::string_view(enabled)=="1"){
+                const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+                const auto* budget=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+                if((!dir||std::string_view(dir)!="0")&&(!budget||std::string_view(budget)!="0")){
+                    try{
+                        if(dir&&*dir)dense_persist_directory_=std::filesystem::u8path(dir)/"dense";
+                        else if(const auto* local=std::getenv("LOCALAPPDATA"))
+                            dense_persist_directory_=std::filesystem::u8path(local)/"Roots"/"RaxModelCache"/"v1"/"dense";
+                        if(!dense_persist_directory_.empty())source_=std::make_shared<Source>(path,catalog_.file_bytes);
+                    }catch(const std::exception& e){
+                        dense_persist_directory_.clear();source_.reset();
+                        std::cerr<<"rax_dense_memo_persistence=no reason="<<e.what()<<std::endl;
+                    }
+                }
+            }
+#endif
             try{initialize_dense(path,mp,capacity);}
             catch(const std::exception& e){
                 if(!dense_pager_)throw;
@@ -1272,6 +1294,39 @@ private:
         if(!memo_qualified_)memo_.reset();
         reset();
     }
+    void enable_dense_persistence(){
+#ifdef _WIN32
+        if(!dense_memo_||!dense_memo_->tensor_local()||dense_memo_->persistent_partitions()||
+            !source_||dense_persist_directory_.empty())return;
+        try{
+            int driver=0,runtime=0,device=0;cudaDeviceProp props{};
+            ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&runtime));
+            ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+            std::ostringstream key;
+            key<<"RAX-DENSE-TENSOR-RECORDS-V1|"<<dense_profile_<<'|'<<capacity_<<'|'<<dense_gpu_layers_
+                <<'|'<<threads_<<'|'<<batch_threads_<<'|'<<dense_prefill_width_<<'|'<<driver<<'|'<<runtime
+                <<'|'<<props.major<<'|'<<props.minor<<'|'<<(elastic_kv_requested_?1:0)
+                <<'|'<<(roots_rax_attention_mesh_enabled()?"mesh-v1":roots_rax_attention_enabled()?"recursive-v2-parallel":"stock");
+            key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+            for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_PREPARED_REUSE",
+                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_FUSED_GLU","ROOTS_RAX_SPARSE_CACHE_MIB",
+                    "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT","ROOTS_RAX_FIXED_PROFILE"}){
+                const auto* value=std::getenv(name);key<<'|'<<name<<'='<<(value?value:"default");
+            }
+            std::string_view build;
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+            build=roots::rax2::persist::numerical_build_id;
+#endif
+            // Include the host dispatch ABI as it is not completely covered
+            // by the linked numerical-library inventory.
+            key<<"|dense-dispatch-abi=1|"<<__DATE__<<'|'<<__TIME__;
+            const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),build);
+            dense_memo_->enable_partition_persistence(dense_persist_directory_,id);
+        }catch(const std::exception& e){
+            std::cerr<<"rax_dense_memo_persistence=no reason="<<e.what()<<std::endl;
+        }
+#endif
+    }
     bool qualify_dense_memo(const char* path,const std::vector<Token>* replay_input=nullptr,
                             const Completion* stock_control=nullptr){
         if(dense_memo_)return true;
@@ -1976,6 +2031,7 @@ private:
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
         // Any later startup prefill/KV trial must not occupy user records.
         if(dense_memo_)dense_memo_->admit();
+        enable_dense_persistence();
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -2202,6 +2258,9 @@ public:
             <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():0)
             <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)
             <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
+            <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->persistent_partitions()?"yes":"no")
+            <<" dense_memo_records_restored="<<(dense_memo_?dense_memo_->persistent_restored():0)
+            <<" dense_memo_records_saved="<<(dense_memo_?dense_memo_->persistent_saved():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
             <<" dense_pair_claims="<<(dense_rax_?dense_rax_->backend_pair_claims():0)
             <<" dense_glu_groups="<<(dense_rax_?dense_rax_->backend_glu_groups():0)

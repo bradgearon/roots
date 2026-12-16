@@ -3,6 +3,7 @@
 // single-vector kernels. CUDA writes mapped RAM; the archive worker
 // receives copies only after the whole decode stream retires.
 #include "../rax-reference/persistent-memo.h"
+#include "../rax-reference/projection-archive.h"
 #include "../rax-reference/residency-policy.h"
 #include "../rax-reference/prompt-memo.h"
 #include "../rax-reference/generic-operation-memo.h"
@@ -33,6 +34,10 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     roots_live_graph_hook stock_;
     Projection* rax_;
     std::unique_ptr<Store> store_;
+    std::unique_ptr<roots::rax2::projection::ProjectionArchive> partition_archive_;
+    std::filesystem::path partition_directory_;
+    std::uint64_t partition_restored_=0;
+    std::size_t partition_flush_cursor_=0;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> kv_;
     Pinned records_,dirty_,counters_,enabled_;
     struct Slice{std::string name;std::size_t word_offset,slot_offset;unsigned words,slots;};
@@ -112,6 +117,47 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
             views.emplace(s.name,v);
         }
         rax_->attach_tensor_memo(views,&stream_,identities_);
+    }
+    std::filesystem::path partition_path(const Slice& s)const{
+        return partition_directory_/(std::to_string(identities_.at(s.name))+"-"+std::to_string(s.words)+".rax");
+    }
+    bool partition_record_valid(const Slice& s,const std::uint32_t* r)const{
+        const auto n=roots::rax2::generic_memo::extent(r[3],r[4]);
+        return r[0]&&r[1]==identities_.at(s.name)&&n==s.words;
+    }
+    void flush_partitions(bool drain=false){
+        if(!partition_archive_||!admitted_||slices_.empty())return;
+        auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
+        auto* records=static_cast<const std::uint32_t*>(records_.host);
+        std::size_t remaining=8ull*1024*1024;
+        const auto count=slices_.size();
+        for(std::size_t pass=0;pass<count;++pass){
+            const auto index=partition_flush_cursor_;
+            const auto& s=slices_[index];
+            roots::rax2::projection::ProjectionArchive::Batch batch;
+            batch.path=partition_path(s);batch.words=s.words;
+            const auto stride=std::size_t(s.words)*4;
+            for(unsigned j=0;j<s.slots;++j)if(dirty[s.slot_offset+j]){
+                const auto* r=records+s.word_offset+std::size_t(j)*s.words;
+                if(!partition_record_valid(s,r)){dirty[s.slot_offset+j]=0;continue;}
+                if(!drain&&stride>remaining)break;
+                batch.slots.push_back(j);
+                const auto* raw=reinterpret_cast<const std::uint8_t*>(r);
+                batch.records.insert(batch.records.end(),raw,raw+stride);
+                if(!drain)remaining-=stride;
+            }
+            if(!batch.slots.empty()){
+                const auto submitted=batch.slots;
+                if(drain)partition_archive_->submit(std::move(batch));
+                else if(!partition_archive_->try_submit(std::move(batch)))return;
+                for(auto j:submitted)dirty[s.slot_offset+j]=0;
+            }
+            bool pending=false;
+            for(unsigned j=0;j<s.slots;++j)pending=pending||dirty[s.slot_offset+j]!=0;
+            if(pending&&!drain)return;
+            partition_flush_cursor_=(index+1)%count;
+            if(!drain&&!remaining)return;
+        }
     }
     void clear_partitions(){
         if(!partitioned_)return;
@@ -278,6 +324,7 @@ public:
         if(fingerprints_)cudaFree(fingerprints_);
     }
     void flush(bool drain=false){
+        if(partitioned_){flush_partitions(drain);return;}
         if(!store_||store_->failed()||!admitted_||!slots_)return;
         // Caller has synchronized all graph work (Whole::decode).
         auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
@@ -304,6 +351,37 @@ public:
         }
         admitted_=true;refresh_usage();last_misses_=lookups()-hits();last_hits_=hits();
     }
+    // Restore only after independent cold/warm qualification and after
+    // synthetic startup records are discarded. The live mapped allocation
+    // and graph-visible addresses are unchanged.
+    void enable_partition_persistence(const std::filesystem::path& dir,const std::string& identity){
+        if(!partitioned_||!admitted_||partition_archive_||dir.empty())return;
+        partition_directory_=dir/identity;
+        std::filesystem::create_directories(partition_directory_);
+        auto archive=std::make_unique<roots::rax2::projection::ProjectionArchive>(identity);
+        std::vector<std::uint32_t> directory(slots_,0);
+        auto* records=static_cast<std::uint32_t*>(records_.host);
+        for(const auto& s:slices_){
+            archive->restore(partition_path(s),s.words,[&](std::uint64_t i,const roots::rax2::persist::Bytes& data){
+                if(i>=s.slots)return false;
+                if(data.size()!=std::size_t(s.words)*4)return true;
+                // Avoid treating a byte-vector's address as aligned words.
+                auto* r=records+s.word_offset+std::size_t(i)*s.words;
+                std::memcpy(r,data.data(),data.size());
+                if(!partition_record_valid(s,r)){std::memset(r,0,data.size());return true;}
+                directory[s.slot_offset+std::size_t(i)]=r[0];++partition_restored_;return true;
+            });
+        }
+        if(cudaMemcpy(fingerprints_,directory.data(),slots_*4,cudaMemcpyHostToDevice)!=cudaSuccess)
+            throw std::runtime_error("restore dense tensor memo directory");
+        partition_archive_=std::move(archive);
+        refresh_usage();
+        std::cerr<<"rax_dense_memo_persistence=yes restored="<<partition_restored_
+            <<" path="<<partition_directory_.string()<<"\n";
+    }
+    bool persistent_partitions()const noexcept{return bool(partition_archive_);}
+    std::uint64_t persistent_restored()const noexcept{return partition_restored_;}
+    std::uint64_t persistent_saved()const noexcept{return partition_archive_?partition_archive_->saved():0;}
     void note_request(){
         if(!admitted_||!slots_)return;
         refresh_usage();
@@ -315,7 +393,16 @@ public:
             // Preserve one full cold request for a subsequent exact replay.
             // After two consecutive unrelated/unproductive windows, recycle
             // the retained records at the synchronized request boundary.
-            if(hit_delta)miss_requests_=0;
+            if(partition_archive_){
+                // Persistent records must not be erased wholesale after
+                // unrelated requests. Backpressure retains dirty slots.
+                // Retained tables currently fill rather than evict; a
+                // future policy can replace low-priority records individually.
+                try{flush_partitions(false);}catch(const std::exception& e){
+                    std::cerr<<"rax_dense_memo_checkpoint_deferred=yes reason="<<e.what()<<std::endl;
+                }
+                miss_requests_=0;
+            }else if(hit_delta)miss_requests_=0;
             else if(++miss_requests_>=2){clear_partitions();miss_requests_=0;}
             const auto row_bytes=window_?partition_bytes_/window_:0;
             if(hit_delta&&hit_delta>=(delta+99)/99&&row_bytes&&window_<32&&
@@ -358,6 +445,9 @@ public:
                     std::memcpy(static_cast<std::uint32_t*>(records.host)+w,
                         static_cast<const std::uint32_t*>(records_.host)+old.word_offset,
                         std::size_t(old.slots)*old.words*4);
+                    std::memcpy(static_cast<std::uint32_t*>(dirty.host)+k,
+                        static_cast<const std::uint32_t*>(dirty_.host)+old.slot_offset,
+                        std::size_t(old.slots)*4);
                     s.word_offset=w;s.slot_offset=k;s.slots=next;w+=std::size_t(s.words)*next;k+=next;
                 }
                 std::vector<std::uint32_t> directory(k,0);
