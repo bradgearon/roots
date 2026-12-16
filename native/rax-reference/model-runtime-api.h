@@ -33,6 +33,7 @@ struct Completion {
     std::uint64_t worker_direct_gpu_sources=0,worker_direct_mapped_sources=0,hybrid_calls=0,hybrid_cpu_rows=0;
     std::uint64_t delta_pairs=0,delta_coordinates=0,delta_changed=0,delta_blocks=0,delta_changed_blocks=0,delta_exact_pairs=0,delta_sparse_pairs=0;
     double delta_relative_l2=0;
+    std::uint64_t sparse_changed_blocks=0,sparse_reused_blocks=0,sparse_exceptional_blocks=0,sparse_cache_bytes=0;
     std::uint64_t dense_memo_lookups=0,dense_memo_hits=0,dense_memo_bytes=0,dense_memo_used_bytes=0;
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
@@ -695,6 +696,13 @@ private:
             return out;
         };
         const auto mem_pre=roots::rax2::dense_memory::sample(free_gpu());
+        cudaDeviceProp gpu{};ck(cudaGetDeviceProperties(&gpu,0));
+        int bus_width=0,clock_khz=0;
+        (void)cudaDeviceGetAttribute(&bus_width,cudaDevAttrGlobalMemoryBusWidth,0);
+        (void)cudaDeviceGetAttribute(&clock_khz,cudaDevAttrMemoryClockRate,0);
+        std::cout<<"rax_gpu_preflight=yes device=0 sm_count="<<gpu.multiProcessorCount<<" warp_width="<<gpu.warpSize
+            <<" memory_bus_bits="<<bus_width<<" memory_clock_khz="<<clock_khz<<" total_vram_bytes="<<gpu.totalGlobalMem
+            <<" available_vram_bytes="<<mem_pre.available()<<" context="<<capacity<<std::endl;
         const auto overhead=policy::add_saturated(limits.floor,workspace);
         // WDDM allocation granularity and driver bookkeeping are not part
         // of the GGML graph estimator. Reserve a bounded additional margin.
@@ -713,6 +721,11 @@ private:
             // exact no-allocation constraint by monotone metadata probes.
             if(coarse.blocks)hi=coarse.blocks;
             BudgetEstimate chosen{};
+            if(hi){
+                const auto upper=estimate(hi);
+                if(fits_estimate(upper)){lo=hi;chosen=upper;}
+                else --hi;
+            }
             while(lo<hi){
                 const unsigned mid=lo+(hi-lo+1)/2;
                 const auto e=estimate(mid);
@@ -724,7 +737,6 @@ private:
                 if(fit){lo=mid;chosen=e;}else hi=mid-1;
             }
             max_blocks=lo;
-            if(lo){chosen=estimate(lo);}
             std::cout<<"rax_dense_preflight_selected=yes gpu_layers="<<lo<<" cpu_layers="<<count-lo
                 <<" context="<<capacity<<" predicted_model_bytes="<<chosen.model
                 <<" predicted_kv_bytes="<<chosen.kv<<" predicted_graph_bytes="<<chosen.compute<<std::endl;
@@ -858,8 +870,18 @@ private:
         const std::string_view worker_setting=worker_mode?worker_mode:"auto";
         need(worker_setting=="auto"||worker_setting=="0"||worker_setting=="force","ROOTS_RAX_DENSE_WORKERS must be auto, 0 or force");
         const auto* stock_setting=std::getenv("ROOTS_RAX_FIXED_PROFILE");
+        // Dense models require every projection on every token. Unlike
+        // the routed executor's eight-of-128 demand, cycling a model-wide
+        // undersized VMM pool is guaranteed to repeatedly move weights.
+        // Keep the preflight-selected resident GPU suffix and CPU spill by
+        // default; an explicitly forced experimental pager still exists.
+        if(try_workers&&catalog_.dense&&catalog_.elastic_workers&&catalog_.auto_budget&&dense_gpu_layers_<count&&worker_setting=="auto"){
+            std::cout<<"rax_dense_residency_plan=stable_gpu_cpu reason=mandatory_dense_weights"
+                <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<count-dense_gpu_layers_
+                <<" repeated_full_model_load=no sparse_projection_candidate=yes"<<std::endl;
+        }
         if(try_workers&&catalog_.dense&&catalog_.elastic_workers&&catalog_.auto_budget&&dense_gpu_layers_<count&&
-                worker_setting!="0"&&!(stock_setting&&std::string_view(stock_setting)=="stock")&&
+                worker_setting=="force"&&!(stock_setting&&std::string_view(stock_setting)=="stock")&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
             const auto fixed_layers=dense_gpu_layers_;
             bool retired=false,accepted=false;
@@ -1017,9 +1039,13 @@ private:
             bool tested_worker_routes=false;
             bool preferred_mapped=false;
             unsigned preferred_hybrid=0;
-            for(std::size_t trial=0;trial<admission::profiles.size();){
+            bool tested_sparse=false;
+            const auto* profile_search=std::getenv("ROOTS_RAX_FIXED_SEARCH_PROFILES");
+            const auto profile_limit=(profile_search&&std::string_view(profile_search)=="1")||dense_pager_||catalog_.routed_resident?admission::profiles.size():std::size_t(1);
+            for(std::size_t trial=0;trial<profile_limit;){
                 const auto profile=admission::profiles[trial++];
                 fresh_context(); // retire graphs and stream bindings before changing eligibility
+                dense_rax_->clear_sparse();
                 dense_rax_->reset_backend_coverage();
                 dense_rax_->set_admission_profile(profile);
                 auto retry_without_glu=[&](){
@@ -1105,6 +1131,42 @@ private:
                     <<" native_token="<<(first<native.tokens.size()?native.tokens[first]:-1);
                 std::cout<<std::endl;
                 if(!parity||!submissions){retry_without_glu();continue;}
+                // Exact temporal sparsity is a different execution candidate:
+                // compare quantized blocks and reuse cached FMA operands.
+                // Do not consume VRAM beyond a small reserved scratch slice.
+                const auto* sparse_setting=std::getenv("ROOTS_RAX_SPARSE_CACHE_MIB");
+                const auto sparse_budget=sparse_setting?policy::parse_memo_mib(sparse_setting):32*policy::mib;
+                if(catalog_.dense&&!tested_sparse&&sparse_budget&&!dense_rax_->hybrid_percent()&&
+                    !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
+                    tested_sparse=true;
+                    const auto short_count=std::min(16u,long_predictions);
+                    std::vector<Token> inputs;
+                    std::vector<std::vector<float>> expected;
+                    const auto control=generate(catalog_,nullptr,long_input,short_count,[&](std::size_t,Token t,const float* l){
+                        inputs.push_back(t);expected.emplace_back(l,l+nv_);
+                    });
+                    fresh_context();
+                    const auto budget=std::min<std::uint64_t>(sparse_budget,64*policy::mib);
+                    const auto matrices=dense_rax_->prepare_sparse(std::size_t(budget));
+                    if(matrices){
+                        bool exact=true;std::size_t positions=0;
+                        const auto candidate=generate(catalog_,nullptr,long_input,short_count,[&](std::size_t i,Token t,const float* l){
+                            if(i>=expected.size()||inputs[i]!=t||std::memcmp(l,expected[i].data(),nv_*sizeof(float)))exact=false;
+                            ++positions;
+                        });
+                        const auto counters=dense_rax_->sparse_stats();
+                        exact=exact&&positions==expected.size()&&candidate.tokens==control.tokens&&candidate.stopped==control.stopped;
+                        const bool faster=admission::decode_wins(control.decode_ms,candidate.decode_ms,control.decoded_tokens,candidate.decoded_tokens);
+                        const bool keep=exact&&faster&&counters.reused;
+                        std::cout<<"rax_sparse_q6_qualification="<<(keep?"admitted":"disabled")
+                            <<" full_logits="<<(exact?"exact":"mismatch")<<" matrices="<<matrices
+                            <<" cache_bytes="<<dense_rax_->sparse_bytes()
+                            <<" changed_blocks="<<counters.changed<<" reused_blocks="<<counters.reused
+                            <<" exceptional_blocks="<<counters.exceptional
+                            <<" control_decode_ms="<<control.decode_ms<<" sparse_decode_ms="<<candidate.decode_ms<<std::endl;
+                        if(!keep){fresh_context();dense_rax_->clear_sparse();}
+                    }
+                }
                 // Exercise real graph replay and late-created JIT shapes
                 // before admitting this profile. Keep exact greedy parity.
                 const auto sustained=generate(catalog_,nullptr,long_input,long_predictions);
@@ -1258,6 +1320,10 @@ public:
             result.dense_memo_lookups=dense_memo_->lookups()-memo_lookups;result.dense_memo_hits=dense_memo_->hits()-memo_hits;
             result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
         }
+        if(dense_rax_&&dense_rax_->sparse_matrices()){
+            const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
+            result.sparse_changed_blocks=d.changed;result.sparse_reused_blocks=d.reused;result.sparse_exceptional_blocks=d.exceptional;
+        }
         ++completed_;return result;
     }
     bool dense_pressure()const{
@@ -1320,6 +1386,8 @@ public:
             <<" ram_commit_available_bytes="<<mem.commit_available
             <<" floor_bytes="<<limits.floor<<" effective_cap_bytes="<<std::min(limits.cap,requested_)<<" rax_admitted="<<(dense_rax_?"yes":"no")
             <<" dense_host_submissions="<<(dense_rax_?dense_rax_->launches():0)
+            <<" dense_sparse_matrices="<<(dense_rax_?dense_rax_->sparse_matrices():0)
+            <<" dense_sparse_cache_bytes="<<(dense_rax_?dense_rax_->sparse_bytes():0)
             <<" dense_hybrid_percent="<<(dense_rax_?dense_rax_->hybrid_percent():0)
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
             <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
