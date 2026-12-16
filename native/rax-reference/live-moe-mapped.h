@@ -712,11 +712,7 @@ public:
         // Rebuild the device-local index from checksum-verified exact
         // records. Admission rank is independent of process, capacity
         // and token position; no new persistent format is needed.
-        for(std::size_t i=0;i<count;++i){
-            std::uint32_t fp=0;std::memcpy(&fp,operation_host_+i*stride,4);
-            metadata[count+i]=fp;
-            if(fp)metadata[i]=roots::rax2::operation_memo::key_priority(fp);
-        }
+        roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
         ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
     }
     void restore_operations(){

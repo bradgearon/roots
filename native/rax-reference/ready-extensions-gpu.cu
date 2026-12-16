@@ -102,18 +102,37 @@ int main()try{
     x[0]=0.125f;for(unsigned i=0;i<8;++i)run(true);
     // A new key in the same bucket must not displace the proven hot key.
     x[0]=1.5f;run(false);x[0]=0.125f;run(true);
-    // Exercise actual CUDA lookup/store with a saturated bucket.
-    // A long scan must not wipe the admitted early keys.
+    // Exercise the production CUDA API, not a simulated lookup.
     {
-        Pinned protected_records(4*record_bytes);
-        Buffer<std::uint32_t> priorities(4);ck(cudaMemset(priorities.p,0,priorities.bytes()));
-        view={protected_records.alias,4*record_bytes,4,priorities.p,memo::prefix_priority(0)};
-        for(unsigned i=0;i<4;++i){view.admission_priority=memo::prefix_priority(i);x[0]=float(i+1)*0.125f;run(false);}
-        for(unsigned i=4;i<132;++i){
-            view.admission_priority=memo::prefix_priority(i);x[0]=float(i+1)*0.125f;run(false);
-            need(state.get()[1]==4,"saturated scan must reject store, not lookup");
+        constexpr unsigned count=4;
+        Pinned hot(count*record_bytes);
+        Buffer<std::uint32_t> priorities(count),directory(count);
+        ck(cudaMemset(priorities.p,0,priorities.bytes()));
+        ck(cudaMemset(directory.p,0,directory.bytes()));
+        view={hot.alias,count*record_bytes,count,priorities.p,1,directory.p};
+        route={0,3};
+        for(unsigned i=0;i<count;++i){x[0]=float(i+1)*0.125f;run(false);}
+        for(unsigned i=0;i<count;++i){x[0]=float(i+1)*0.125f;run(true);}
+        auto original=std::vector<std::uint32_t>(hot.host,hot.host+count*record_bytes/4);
+        for(unsigned i=count;i<count+32;++i){
+            x[0]=float(i+1)*0.125f;run(false);
+            need(state.get()[1]==count,"hot bucket: new key evicted repeated record");
         }
-        for(unsigned i=0;i<4;++i){view.admission_priority=memo::prefix_priority(i);x[0]=float(i+1)*0.125f;run(true);}
+        need(std::equal(original.begin(),original.end(),hot.host),"rejected admission changed records");
+        x[0]=0.125f;run(true);
+        const float saved=x[1];x[1]+=0.125f;run(false);
+        need(state.get()[1]==count,"fingerprint collision hit or evicted hot record");
+        x[1]=saved;run(true);
+        Pinned restored(count*record_bytes);
+        std::memcpy(restored.host,original.data(),count*record_bytes);
+        std::vector<std::uint32_t> metadata(count*2);
+        memo::restore_metadata(reinterpret_cast<const std::uint8_t*>(restored.host),count,record_bytes,metadata.data());
+        priorities.set(metadata.data());directory.set(metadata.data()+count);
+        view.records=restored.alias;
+        for(unsigned i=0;i<count;++i){x[0]=float(i+1)*0.125f;run(true);}
+        const auto slot=state.get()[1];restored.host[slot*record_bytes/4]=0;
+        run(false); // stale directory must not authorize an invalid record
+        std::cout<<"rax_routed_directory=validated exact_collision_rejected=yes restored_hits=4/4 scan_rejected=32\n";
     }
     view={records.alias,record_bytes,1};
     // Hierarchical partial dots: raw immutable experts, reordered routes,
