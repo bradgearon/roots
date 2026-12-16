@@ -585,6 +585,22 @@ public:
         }
         if(admitted)submit_queued();
     }
+    // Restore learned placement before measuring inference. Previously a
+    // restart admitted only 64 entries at a time while tokens were decoding.
+    void warm_ready_profile(){
+        need(!active_&&!request_active_,"mapped warm profile boundary");
+        if(!ready_||refill_order_.empty()||!capacity_)return;
+        const auto start=Clock::now();const auto before=used_;
+        for(;;){
+            if(!pending_.empty())publish_pending(true);
+            if(!queued_.empty()){submit_queued();continue;}
+            ready_refill();
+            if(pending_.empty()&&queued_.empty())break;
+        }
+        std::cout<<"rax_expert_profile_warm=yes promoted_experts="<<used_-before
+            <<" gpu_resident_experts="<<used_<<" profile_candidates="<<refill_order_.size()
+            <<" warm_ms="<<elapsed(start)<<std::endl;
+    }
     void begin_request(){
         need(!active_&&!request_active_,"mapped request boundary");
         if(ready_){service_promotions(false);ready_refill();ready_->begin();}

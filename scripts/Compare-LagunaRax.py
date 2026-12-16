@@ -28,6 +28,9 @@ def run(args, model, label, stock=False, gemma=False):
                ROOTS_RAX_FIXED_PROFILE="stock" if stock else "auto")
     if args.cache:
         env["ROOTS_RAX_NATIVE_CACHE_DIR"] = str(args.cache.resolve())
+    if args.profile_cache:
+        env["ROOTS_RAX_PERSIST_DIR"] = str(args.profile_cache.resolve())
+        env.pop("ROOTS_RAX_PERSIST_ARCHIVE", None)
     commands = "\n".join(
         [f"chat {args.tokens} {p.encode('utf-8').hex()}" for p in PROMPTS]
         + ["status", "quit", ""]
@@ -80,6 +83,10 @@ def run(args, model, label, stock=False, gemma=False):
         routed_native_dispatches=len(re.findall(r"rax_native_dispatch=yes[^\n]*route=routed\b", output)),
         expert_slots=slots, expert_gpu_hit_rate=gpu_slots / (slots - memo_slots) if slots > memo_slots else None,
         persistent_cache=status[-1].get("persistent_cache"),
+        persistent_profile_restored=ready[-1].get("persistent_profile_restored"),
+        warm_profile_promotions=sum(int(r.get("promoted_experts", "0")) for r in records("rax_expert_profile_warm=yes")),
+        expert_upload_bytes=sum(int(r.get("expert_upload_bytes", "0")) for r in results),
+        oracle_upload_bytes=sum(int(r.get("uploaded_reference_bytes", "0")) for r in records("rax_moe_stock_oracle=yes")),
         decode_tps=statistics.median(float(r["tokens_per_second"]) for r in results),
         tokens=[r["tokens"] for r in results],
     )
@@ -93,7 +100,8 @@ def main():
     p.add_argument("--host", type=pathlib.Path, default=pathlib.Path("build/rax-live/Release/roots-rax-host.exe"))
     p.add_argument("--cache", type=pathlib.Path, help="Existing persistent native executable cache directory; never deleted")
     p.add_argument("--logs", type=pathlib.Path, default=pathlib.Path("build/laguna-qualification"))
-    p.add_argument("--gpu-layers", type=int, default=40)
+    p.add_argument("--profile-cache", type=pathlib.Path, help="Optional persistent model routing-profile directory")
+    p.add_argument("--gpu-layers", type=int, default=30)
     p.add_argument("--context", type=int, default=2048)
     p.add_argument("--threads", type=int, default=20)
     p.add_argument("--threads-batch", type=int, default=24)
@@ -119,6 +127,7 @@ def main():
         routed_executable_cache_reused=warm["routed_disk_hits"] > 0 and warm["routed_native_dispatches"] > 0,
         routed_runtime_active=warm["routed_kernel"] == "qualified_resident" and warm["routed_host_submissions"] > 0,
         expert_paging_active=warm["route"] == "paged_routed" and warm["expert_slots"] > 0,
+        expert_profile_reused=warm["persistent_cache"] == "yes" and warm["persistent_profile_restored"] == "yes",
         stock_speedup=warm["decode_tps"] / stock["decode_tps"],
         target_met=warm["decode_tps"] >= args.target_tps,
         gemma_speedup=warm["decode_tps"] / gemma["decode_tps"] if gemma else None,
@@ -127,7 +136,7 @@ def main():
     print(json.dumps({k:v for k,v in report.items() if k not in ("stock","first","restart","gemma")}, indent=2))
     # Do not accept stock fallback or a cache artifact without actual dispatch.
     ok = (report["token_parity"] and report["routed_executable_cache_reused"]
-          and (report["routed_runtime_active"] or report["expert_paging_active"])
+          and report["expert_paging_active"] and report["expert_profile_reused"]
           and report["target_met"] and report["stock_speedup"] >= 1)
     return 0 if ok else 1
 

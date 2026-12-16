@@ -656,7 +656,28 @@ static void guard_stock(llama_model* model){
     std::array<Token,32> tokens{};
     auto n=llama_tokenize(llama_model_get_vocab(model),prompt,5,tokens.data(),int(tokens.size()),true,false);
     need(n>0,"guard prompt tokenization");
-    auto st=llama_decode(ctx.get(),llama_batch_get_one(tokens.data(),1));llama_synchronize(ctx.get());
-    need(st!=0,"omitted routed graph must fail without hook");
+    // This is an intentional negative test, not a failed user decode.
+    // Suppress only the pinned scheduler's known negative-test diagnostics.
+    struct GuardLog {
+        ggml_log_callback previous=nullptr;
+        void* user=nullptr;
+        GuardLog(){
+            llama_log_get(&previous,&user);
+            llama_log_set([](ggml_log_level level,const char* message,void* opaque){
+                auto& self=*static_cast<GuardLog*>(opaque);
+                const std::string_view m=message?message:"";
+                if(m.find("graph_compute: ggml_backend_sched_graph_compute_async failed with error -1")!=std::string_view::npos||
+                   m.find("process_ubatch: failed to compute graph, compute status: -1")!=std::string_view::npos||
+                   m.find("decode: removing memory module entries")!=std::string_view::npos||
+                   m.find("llama_decode: failed to decode, ret = -3")!=std::string_view::npos)return;
+                if(self.previous)self.previous(level,message,self.user);
+            },this);
+        }
+        ~GuardLog(){llama_log_set(previous,user);}
+    };
+    int st=0;
+    {GuardLog scope;st=llama_decode(ctx.get(),llama_batch_get_one(tokens.data(),1));llama_synchronize(ctx.get());}
+    need(st==-3,"omitted routed graph did not return expected guarded failure");
+    std::cout<<"rax_omission_guard=passed expected_unbacked_graph_rejection=yes decode_status="<<st<<std::endl;
 }
 } // namespace rax_page

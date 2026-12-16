@@ -1931,10 +1931,14 @@ def run_resident(a):
     # Keep the native protocol and all diagnostics available, but out of the
     # conversation. One retained process, no extra model or inference pass.
     diagnostic=tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",errors="replace",
-        prefix="roots-rax-",suffix=".log",delete=False) if quiet else None
+        prefix="roots-rax-",suffix=".log",delete=False)
     def log(message):
         print(message,file=diagnostic,flush=True)
-    log("roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api")
+    dispatch="roots_runtime_dispatch=resident_rax selection="+a.selection+" transport=shared_server_api"
+    log(dispatch)
+    if not quiet:
+        print(dispatch,flush=True)
+        print("roots_native_diagnostic_log="+diagnostic.name,flush=True)
     if quiet:
         print("\n ROOTS / RAX  |  "+a.gguf.stem,flush=True)
         print(" Loading model...",flush=True)
@@ -1961,7 +1965,9 @@ def run_resident(a):
                            startup_progress=startup_progress if quiet else None)
         startup=time.monotonic()-start
         if elastic_kv:require(decoder.status_data.get("kv_owner")=="rax_vmm","elastic KV unavailable; rebuild the paged RAX host")
-        log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
+        ready_record="roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000))
+        log(ready_record)
+        if not quiet:print(ready_record,flush=True)
         require(decoder.status_data.get("token_streaming")=="yes",
             "resident RAX host is outdated; rebuild roots-rax-host for token streaming")
         if not tokens:
@@ -2019,7 +2025,9 @@ def run_resident(a):
             else:
                 if streaming:print(flush=True)
                 else:print(result["content"],flush=True)
-                log("roots_resident_generation="+json.dumps(telemetry))
+                generation_record="roots_resident_generation="+json.dumps(telemetry)
+                log(generation_record)
+                print(generation_record,flush=True)
             return result
         if a.interactive:
             while True:

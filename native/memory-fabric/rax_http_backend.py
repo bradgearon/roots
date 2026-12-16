@@ -39,7 +39,15 @@ class RaxDecoder:
             str(args.gpu_layers), str(args.context), str(args.threads),
             str(args.threads_batch), args.selection,
         ]
-        self.persistent_requested = bool(os.environ.get("ROOTS_RAX_PERSIST_DIR") or os.environ.get("ROOTS_RAX_PERSIST_ARCHIVE"))
+        # Model-scoped routing heat is persistent by default on Windows.
+        # Respect explicit per-process environments and an explicit opt-out.
+        env = dict(os.environ if env is None else env)
+        if (os.name == "nt" and command is None and
+                "ROOTS_RAX_PERSIST_DIR" not in env and not env.get("ROOTS_RAX_PERSIST_ARCHIVE")
+                and env.get("LOCALAPPDATA")):
+            env["ROOTS_RAX_PERSIST_DIR"] = os.path.join(env["LOCALAPPDATA"], "Roots", "RaxModelCache", "v1")
+        self.persistent_requested = bool(
+            (env.get("ROOTS_RAX_PERSIST_DIR") not in (None, "", "0")) or env.get("ROOTS_RAX_PERSIST_ARCHIVE"))
         # Ctrl+C belongs to the parent. The child should retire its
         # CUDA leases and finish its write queue on the explicit quit.
         flags = (subprocess.CREATE_NEW_PROCESS_GROUP
