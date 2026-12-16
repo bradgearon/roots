@@ -158,6 +158,16 @@ cudaError_t submit_routed_indirect(const RoutedPlan& plan,
     float* output,std::size_t output_bytes,
     std::uint32_t* status,std::size_t status_bytes,
     void* workspace,std::size_t workspace_bytes,cudaStream_t stream,RoutedPreparation* preparation=nullptr) noexcept;
+// Optional tier-2/3 exact integer partial-dot cache. One zero-initialized
+// device allocation per immutable projection; reuse survives route reordering
+// and relocation of the same expert bytes, but never crosses tensor identity.
+std::size_t routed_partial_memo_bytes(const RoutedPlan& plan) noexcept;
+struct RoutedPartialMemo {void* data=nullptr;std::size_t bytes=0;};
+cudaError_t submit_routed_indirect_partial(const RoutedPlan& plan,
+    const ExpertRegion* table,std::size_t table_bytes,
+    const float* input,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
+    float* output,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
+    void* workspace,std::size_t workspace_bytes,RoutedPartialMemo cache,cudaStream_t stream) noexcept;
 // Optional lossless RCT-ready RCP1 source materialization. Same raw
 // arithmetic as submit_routed_indirect, no new quantization. Owner
 // validates packed bytes on CPU before publication. error is an
