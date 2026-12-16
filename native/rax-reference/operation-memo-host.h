@@ -24,7 +24,7 @@ class HostMemo {
     size_t limit_=0,used_=0;
     uint64_t lookups_=0,hits_=0,evictions_=0,revision_=0,disk_hits_=0;
 #ifdef __linux__
-    std::unique_ptr<DiskMemo> disk_;
+    std::unique_ptr<AsyncDiskMemo> disk_;
     void disable_disk()noexcept{disk_.reset();std::clog<<"roots_rax_operation_disk=disabled reason=io_or_memory_failure"<<std::endl;}
 #endif
     static constexpr size_t overhead=256,max_record=2*1024*1024;
@@ -66,17 +66,44 @@ public:
     }
     uint64_t disk_capacity()const{
 #ifdef __linux__
-        return disk_?disk_->capacity():0;
+        return disk_&&disk_->healthy()?disk_->capacity():0;
 #else
         return 0;
 #endif
     }
 #ifdef __linux__
-    bool open_disk(const std::filesystem::path& path,uint64_t budget,bool restore,uint64_t route_seal)noexcept{
-        try{disk_=std::make_unique<DiskMemo>(path,budget,restore,route_seal);return true;}
+    bool open_disk(const std::filesystem::path& path,uint64_t budget,bool restore,uint64_t route_seal,size_t queue_bytes=16*1024*1024)noexcept{
+        try{disk_=std::make_unique<AsyncDiskMemo>(path,budget,restore,route_seal,queue_bytes);return true;}
         catch(...){disable_disk();return false;}
     }
 #endif
+    bool drain_disk()noexcept{
+#ifdef __linux__
+        if(disk_)try{return disk_->drain();}catch(...){disable_disk();}
+#endif
+        return false;
+    }
+    uint64_t disk_writer_stalls()const{
+#ifdef __linux__
+        return disk_?disk_->stalls():0;
+#else
+        return 0;
+#endif
+    }
+    size_t disk_pending_bytes()const{
+#ifdef __linux__
+        return disk_?disk_->pending_bytes():0;
+#else
+        return 0;
+#endif
+    }
+    uint64_t disk_pending_hits()const{
+#ifdef __linux__
+        return disk_?disk_->pending_hits():0;
+#else
+        return 0;
+#endif
+    }
     bool commit_disk(uint64_t route_seal)noexcept{
 #ifdef __linux__
         if(disk_)try{disk_->commit(route_seal);return true;}catch(...){disable_disk();}
