@@ -294,3 +294,29 @@ provisional prefix per active request and reapplies it to measured
 positions after accessibility snapshots; final completions replace
 only their own prefixes. Provisional text is never committed to the
 translation cache.
+
+#### Exact shared prefill cache
+
+A complete prompt checkpoint can now restore a shorter matching token
+prefix, provided every required KV row is still retained (never slice
+a checkpoint after a local ring has overwritten needed history).
+Terminal logits are restored only for the exact complete checkpoint.
+Repeated identical prefix snapshots are deduplicated. During screen
+prefill, a lane can defer redundant work and restore a shared checkpoint
+produced by another lane in the preceding tile.
+
+The embedded app and `--app-profile 1` benchmark request a lazy 64 MiB
+prompt memo cap, still clipped by RAM/queue headroom. Small projection
+batches up to the admitted decode lane count now participate in the
+existing exact operation memo. Keys still include projection geometry
+and every input activation bit; batch reordering may miss. Large new
+prefill tiles rely on the KV checkpoint memo rather than filling the
+operation cache with large transient activation matrices.
+
+Logcat reports `computed_prefill_tokens`, cache restore/save milliseconds,
+and actual reused token counts. Distinct text beyond an exact prefix
+still needs model inference. A repeated warm console sample is not a
+benchmark of previously unseen screen text. Compare like-for-like app
+settings using `--ctx 4096 --app-profile 1 --repeat 3`; no cache-disable
+flags are needed to check repeated warm execution. Build/route identity
+continues to invalidate incompatible numerical archives.
