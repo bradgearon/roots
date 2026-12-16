@@ -563,7 +563,7 @@ def service(a):
         engine=native_executable("roots-rax-host",a.host)
         cmd=[sys.executable,str(ROOT/"native/memory-fabric/serve-gemma-native.py"),"--backend","rax",
             "--exe",str(engine),"--gguf",str(source),"--port",str(a.port),"--selection",a.selection or "gpu@auto+elastic+workers",
-            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 4096),*common]
+            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 2048),*common]
     else:
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
