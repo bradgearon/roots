@@ -92,3 +92,13 @@ activation, checks numerical parity, warms all ways, rejects a new candidate,
 and checks that the retained exact records survive. These are controlled real-
 data perturbations, not a capture of the chronological token stream. Native
 executable selection and actual live graph/KV dispatch remain outside this test.
+
+The routing test restores the real profile, observes actual archived routes
+twice, verifies group hits, request-boundary heat and checkpoint parity,
+checks hottest-set refill selection, and reopens a temporary routing archive.
+The current profile stores heat/transitions, not group masks. A bounded
+read-only KV sample (up to 32 MiB) tests exact-prefix matching, mismatch
+rejection, required live tail and opaque state bytes through persistence
+and restart. If no suitable KV payload exists, this is reported as
+`not_available`, not a pass. This does not restore KV tensors into a model
+context or run actual attention; those still require a live graph test.

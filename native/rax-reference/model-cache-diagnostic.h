@@ -89,7 +89,7 @@ inline std::size_t directory(const Records& records,Device& metadata,unsigned sl
     const auto n=om::restore_metadata(reinterpret_cast<const std::uint8_t*>(records.host),slots,stride,words.data());
     metadata.put(words.data());return n;
 }
-inline bool route_profile(const Catalog& catalog,const Source& source,const Candidate& archive){
+inline bool route_profile(const Catalog& catalog,const Source& source,const Candidate& archive,const fs::path& temp){
     const auto* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
     const bool predictive=catalog.elastic_workers&&prediction&&std::string_view(prediction)=="1";
     rg::Groups profile(catalog.specs.size(),predictive,catalog.experts(),catalog.active_experts());
@@ -112,7 +112,91 @@ inline bool route_profile(const Catalog& catalog,const Source& source,const Cand
     const auto populated=std::count_if(profile.heat().begin(),profile.heat().end(),[](auto n){return n!=0;});
     std::cout<<"rax_actual_routing_profile="<<(restored?"restored":"not_found")
         <<" nonzero_heat="<<populated<<" profile_bytes="<<raw.size()<<" path="<<path<<std::endl;
-    return restored;
+    if(!restored){
+        std::cout<<"rax_cache_stage mechanism=routing_profile status=not_available"<<std::endl;return false;
+    }
+    need(profile.profile()==raw,"routing profile restored bytes differ");
+    const auto stride=om::record_words(catalog.specs.front().ready_plan.input_bytes/4,
+        catalog.specs.front().ready_plan.id_bytes/4,catalog.specs.front().ready_plan.output_bytes/4)*4;
+    ps::LegacyOperations reader(archive.path,catalog.file_bytes,std::uint64_t(archive.slots)*catalog.specs.size(),stride);
+    std::vector<std::uint64_t> expected=profile.heat();
+    for(auto& heat:expected)heat/=2;
+    unsigned observed=0;
+    profile.begin();
+    for(auto layer:layers(catalog)){
+        const auto& p=catalog.specs[layer].ready_plan;
+        reader.sample(layer*std::uint64_t(archive.slots),archive.slots,1,[&](auto,const auto& data){
+            std::vector<std::uint32_t> ids(p.slots);
+            std::memcpy(ids.data(),data.data()+4+p.input_bytes,p.id_bytes);
+            for(auto id:ids)need(id<catalog.experts(),"routing recorded expert range");
+            for(unsigned i=0;i<2;++i)profile.observe(layer,ids.data(),ids.size());
+            for(auto id:ids){
+                auto& heat=expected[layer*catalog.experts()+id];
+                heat=heat>UINT64_MAX-2?UINT64_MAX:heat+2;
+            }
+            ++observed;
+        });
+    }
+    need(observed&&profile.lookups()==2*observed&&profile.hits()==observed,"routing actual group reuse");
+    const auto checkpoint=profile.profile(true);profile.finish();
+    need(profile.heat()==expected&&profile.profile()==checkpoint,"routing heat retirement/checkpoint");
+    const auto count=std::max<std::size_t>(1,expected.size()/4);
+    const auto order=profile.refill_order(count);
+    std::vector<std::size_t> ranked;
+    for(std::size_t i=0;i<expected.size();++i)if(expected[i])ranked.push_back(i);
+    std::sort(ranked.begin(),ranked.end(),[&](auto a,auto b){return expected[a]!=expected[b]?expected[a]>expected[b]:a<b;});
+    ranked.resize(std::min(count,ranked.size()));
+    auto sorted=order;std::sort(sorted.begin(),sorted.end());std::sort(ranked.begin(),ranked.end());
+    need(sorted==ranked,"routing refill does not select hottest expert set");
+    {ps::Store writer(temp,0,0,0,profile.profile_bytes());need(writer.profile(checkpoint,true),"routing profile queue");}
+    rg::Groups reopened(catalog.specs.size(),predictive,catalog.experts(),catalog.active_experts());
+    {ps::Store reader2(temp,0,0,0,profile.profile_bytes());
+        need(reopened.restore_profile(reader2.restore_profile(profile.profile_bytes())),"routing profile reopen");}
+    need(reopened.profile()==checkpoint&&reopened.heat()==expected,"routing profile restart parity");
+    std::cout<<"rax_cache_stage mechanism=routing_heat_group_refill_restart status=pass observations="<<2*observed
+        <<" group_hits="<<profile.hits()<<" refill_count="<<order.size()
+        <<" group_masks_persisted=no heat_persisted=yes"<<std::endl;
+    return true;
+}
+inline bool verify_kv_prefix(ps::LegacyOperations& reader,const fs::path& temp){
+    auto sample=reader.sample_kv(32ull*1024*1024);
+    std::cout<<"rax_actual_kv_inventory bank_valid="<<(sample.bank_valid?"yes":"no")
+        <<" indexed="<<sample.indexed<<" rejected="<<sample.rejected<<" oversized="<<sample.oversize<<std::endl;
+    need(!sample.rejected,"actual KV archive checksum/extent");
+    if(sample.data.empty()){
+        std::cout<<"rax_cache_stage mechanism=kv_prefix_archive status=not_available"<<std::endl;return false;
+    }
+    std::uint64_t n=0,bytes=0;
+    std::memcpy(&n,sample.data.data(),8);std::memcpy(&bytes,sample.data.data()+8,8);
+    std::vector<std::int32_t> tokens(std::size_t(n)+1,0);
+    std::memcpy(tokens.data(),sample.data.data()+16,std::size_t(n)*4);
+    need(std::all_of(tokens.begin(),tokens.end(),[](auto token){return token>=0;}),"actual KV tokens negative");
+    const auto* payload=sample.data.data()+16+std::size_t(n)*4;
+    roots::rax2::prompt::MultiMemo memo(std::size_t(bytes)+std::size_t(n)*4+64);
+    need(memo.prepare(tokens,std::size_t(n),std::size_t(bytes)),"actual KV prefix prepare");
+    std::memcpy(memo.write_data(),payload,std::size_t(bytes));
+    need(memo.commit(std::size_t(bytes))&&memo.match(tokens)==n&&memo.state_size()==bytes&&
+        std::memcmp(memo.data(),payload,std::size_t(bytes))==0,"actual KV prefix exact lookup");
+    auto unequal=tokens;unequal[0]=tokens[0]==0?1:0;
+    need(!memo.match(unequal),"actual KV prefix mismatch accepted");
+    tokens.pop_back();
+    need(!memo.match(tokens)&&memo.match(tokens,true)==n,"KV leave-live-token rule");
+    // Verify the actual payload through the ordinary asynchronous writer
+    // and model-scoped restoration API using only a temporary archive.
+    const auto cap=std::uint64_t(sample.data.size())+sizeof(ps::IndexedArchive::Entry)+4096;
+    {ps::Store writer(temp,0,0,cap,0);need(writer.kv(tokens,payload,std::size_t(bytes),true),"actual KV checkpoint queue");}
+    unsigned restored=0;
+    {ps::Store reopened(temp,0,0,cap,0);
+        reopened.restore_kv(std::size_t(n)+1,UINT32_MAX,[&](const auto& key,std::size_t count,const auto* data,std::size_t size){
+            need(count==n&&size==bytes&&std::equal(tokens.begin(),tokens.end(),key.begin())&&
+                std::memcmp(data,payload,size)==0,"KV checkpoint restart payload");
+            ++restored;return true;
+        });
+    }
+    need(restored==1,"actual KV checkpoint not restored");
+    std::cout<<"rax_cache_stage mechanism=kv_prefix_archive status=pass tokens="<<n<<" bytes="<<bytes
+        <<" exact_prefix=yes mismatch_rejected=yes live_tail=yes restart=yes opaque_state_only=yes"<<std::endl;
+    return true;
 }
 struct Counts{
     unsigned compared=0,parity=0,archive_hits=0,cold_stores=0,warm_hits=0,rebound_hits=0,restart_hits=0,partial_checks=0,errors=0;
@@ -446,11 +530,15 @@ inline int run(const char* path,unsigned gpu_layers,const char* explicit_archive
     std::cout<<"rax_actual_cache_begin=yes model="<<path<<" archive="<<archive.path
         <<" projections="<<catalog.specs.size()<<" slots_per_tensor="<<archive.slots
         <<" record_bytes="<<stride<<" max_samples=6 full_model_loaded=no"<<std::endl;
-    const bool routing=route_profile(catalog,source,archive);
     ps::LegacyOperations reader(archive.path,catalog.file_bytes,std::uint64_t(archive.slots)*catalog.specs.size(),stride);
     const auto temp=fs::temp_directory_path()/("rax-real-data-"+std::to_string(Clock::now().time_since_epoch().count()));
     struct Cleanup{fs::path path;~Cleanup(){std::error_code ec;fs::remove_all(path,ec);}} cleanup{temp};
     Counts totals;
+    bool routing=false,kv_prefix=false;
+    try{routing=route_profile(catalog,source,archive,temp/"routing");}
+    catch(const std::exception& e){++totals.errors;std::cerr<<"rax_cache_stage mechanism=routing_profile status=fail reason="<<e.what()<<std::endl;}
+    try{kv_prefix=verify_kv_prefix(reader,temp/"kv");}
+    catch(const std::exception& e){++totals.errors;std::cerr<<"rax_cache_stage mechanism=kv_prefix_archive status=fail reason="<<e.what()<<std::endl;}
     std::uint64_t indexed=0,readable=0,min_layer=archive.slots,max_layer=0,empty_layers=0,full_layers=0;
     for(std::size_t layer=0;layer<catalog.specs.size();++layer){
         const auto inv=reader.inventory(layer*std::uint64_t(archive.slots),archive.slots);
@@ -482,7 +570,8 @@ inline int run(const char* path,unsigned gpu_layers,const char* explicit_archive
         <<" rebound_hits="<<totals.rebound_hits<<" restart_hits="<<totals.restart_hits<<" partial_checks="<<totals.partial_checks
         <<" bypass_checks="<<totals.bypass_checks<<" prepared_checks="<<totals.prepared_checks
         <<" pressure_checks="<<totals.pressure_checks<<" rehash_checks="<<totals.rehash_checks
-        <<" routing_restored="<<(routing?"yes":"no")<<" gguf_weight_bytes_read="<<totals.gguf_bytes
+        <<" routing_restored="<<(routing?"yes":"no")<<" kv_prefix_tested="<<(kv_prefix?"yes":"no")
+        <<" gguf_weight_bytes_read="<<totals.gguf_bytes
         <<" errors="<<totals.errors<<" elapsed_ms="<<elapsed(start)
         <<" model_context_created=no kv_graph_tested=no native_executable_dispatch_tested=no"<<std::endl;
     return !totals.errors&&samples&&totals.restart_hits==samples&&totals.bypass_checks==samples&&

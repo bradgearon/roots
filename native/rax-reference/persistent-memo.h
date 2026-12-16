@@ -561,6 +561,45 @@ public:
         }
         return report;
     }
+    // Read one real KV payload from the current committed bank without
+    // opening the production archive for writes or loading model state.
+    struct KvSample {Bytes data;std::uint64_t indexed=0,rejected=0,oversize=0;bool bank_valid=false;};
+    KvSample sample_kv(std::size_t limit){
+        KvSample out;
+        if(!*this||!h_[4]||!limit||h_[4]>UINT64_MAX-sizeof(IndexedArchive::Bank))return out;
+        const auto cap=h_[4]+sizeof(IndexedArchive::Bank);
+        if(h_[10]<h_[8]||h_[11]<h_[10]||h_[12]<h_[11]||
+            cap>h_[11]-h_[10]||cap>h_[12]-h_[11]||h_[12]>std::uint64_t(INT64_MAX))return out;
+        IndexedArchive::Bank best{};unsigned bank=0;
+        for(unsigned b=0;b<2;++b){
+            IndexedArchive::Bank value{};
+            if(read(h_[10+b],value.data(),sizeof(value))&&value[0]==IndexedArchive::bank_magic&&
+                value[1]>best[1]&&value[2]==checksum(value.data(),sizeof(value)-8)){best=value;bank=b;}
+        }
+        if(!best[1])return out;
+        out.bank_valid=true;
+        std::uint64_t offset=sizeof(best);
+        while(offset<=cap&&cap-offset>=sizeof(IndexedArchive::Entry)){
+            IndexedArchive::Entry e{};const auto at=h_[10+bank]+offset;
+            if(!read(at,e.data(),sizeof(e))||e[0]!=IndexedArchive::kv_magic||e[1]!=best[1])break;
+            if(e[5]!=checksum(e.data(),sizeof(e)-8)||!e[3]||e[3]>IndexedArchive::max_payload||
+                e[3]>cap-offset-sizeof(e)){++out.rejected;break;}
+            ++out.indexed;
+            if(e[3]>limit)++out.oversize;
+            else if(out.data.empty()){
+                Bytes data(std::size_t(e[3]),0);
+                if(read(at+sizeof(e),data.data(),data.size())&&checksum(data.data(),data.size())==e[4]){
+                    std::uint64_t count=0,n=0;
+                    if(data.size()>=16){std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);}
+                    if(data.size()>=16&&count&&count<=(data.size()-16)/4&&n&&n==data.size()-16-count*4&&
+                        checksum(data.data()+16,std::size_t(count)*4)==e[2])out.data=std::move(data);
+                    else ++out.rejected;
+                }else ++out.rejected;
+            }
+            offset+=sizeof(e)+e[3];
+        }
+        return out;
+    }
     template<class F> std::uint64_t visit(F&& validate){
         if(!*this)return 0;
         std::array<std::uint64_t,4096> index{};
