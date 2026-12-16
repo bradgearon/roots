@@ -1,0 +1,84 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Wds.Roots.Api.Lotus;
+
+namespace Wds.Roots.Host.Runtime;
+
+// One Roots-owned resident model, not a separately provisioned llama-server.
+// The current serve command owns the HTTP adapter and the native RAX model worker.
+internal sealed class RootsServeProcess : IAsyncDisposable
+{
+    readonly ManagedModelProcess process;
+    readonly HttpClient http;
+    RootsServeProcess(ManagedModelProcess process,HttpClient http){this.process=process;this.http=http;}
+
+    internal static ProcessStartInfo StartInfo(string executable,string repository,string model,int port,int context,
+        string promptMode,string? alias=null,string? key=null)
+    {
+        if(!RootsRuntimeExecutable.IsRoots(executable)||!File.Exists(executable))
+            throw new FileNotFoundException("Roots runtime executable missing.",executable);
+        if(!File.Exists(model))throw new FileNotFoundException("Local model missing.",model);
+        var start=new ProcessStartInfo(executable){WorkingDirectory=repository};
+        foreach(string argument in new[]{"serve","--model",model,"--port",port.ToString(CultureInfo.InvariantCulture),
+            "--context",context.ToString(CultureInfo.InvariantCulture),"--prompt-mode",promptMode,
+            "--gpu-layers","99","--elastic-kv","--auth",key==null?"none":"key"})
+            start.ArgumentList.Add(argument);
+        start.Environment.Remove("ROOTS_RESIDENT_API_KEY");
+        start.Environment.Remove("ROOTS_MODEL_ALIAS");
+        if(key!=null)start.Environment["ROOTS_RESIDENT_API_KEY"]=key;
+        if(alias!=null)start.Environment["ROOTS_MODEL_ALIAS"]=alias;
+        return start;
+    }
+
+    internal static async Task<RootsServeProcess> StartProgrammingAsync(string executable,string model,
+        Action<string> log,CancellationToken ct)
+    {
+        const int port=18084;
+        RuntimePort.EnsureAvailable(port);
+        string key=Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var start=StartInfo(executable,Directory.GetCurrentDirectory(),model,port,8192,"chat",key:key);
+        var process=ManagedModelProcess.Start(start,log,"Roots Programming Lotus");
+        var http=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
+            BaseAddress=new Uri($"http://127.0.0.1:{port}/"),Timeout=Timeout.InfiniteTimeSpan};
+        http.DefaultRequestHeaders.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",key);
+        try{
+            await process.WaitUntilReadyAsync(async token=>{
+                using var probe=CancellationTokenSource.CreateLinkedTokenSource(token);
+                probe.CancelAfter(TimeSpan.FromSeconds(3));
+                try{
+                    using var response=await http.GetAsync("health",probe.Token);
+                    if(!response.IsSuccessStatusCode)return false;
+                    using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(probe.Token));
+                    return doc.RootElement.TryGetProperty("backend",out var backend)&&backend.GetString()=="rax"&&
+                        doc.RootElement.TryGetProperty("status",out var status)&&status.GetString()=="ready";
+                }catch(HttpRequestException){return false;}
+                catch(OperationCanceledException) when(!token.IsCancellationRequested){return false;}
+            },TimeSpan.FromMinutes(5),ct);
+            return new(process,http);
+        }catch{http.Dispose();await process.DisposeAsync();throw;}
+    }
+
+    internal async Task<(string Text,PoeticMetrics Metrics)> GenerateAsync(string prompt,int limit,CancellationToken ct)
+    {
+        if(limit!=DevelopmentGenerationPolicy.UntilNaturalStop)
+            throw new ArgumentException("Programming Lotus requires natural-stop generation.");
+        await process.ThrowIfExitedAsync();
+        using var response=await http.PostAsJsonAsync("completion",new{prompt,prompt_mode="chat",n_predict=-1,temperature=0,stream=false},ct);
+        string json=await response.Content.ReadAsStringAsync(ct);
+        if(!response.IsSuccessStatusCode)throw new IOException("Roots completion HTTP "+(int)response.StatusCode+": "+json);
+        using var doc=JsonDocument.Parse(json);
+        var result=doc.RootElement;
+        if(!result.TryGetProperty("stop",out var stop)||stop.ValueKind!=JsonValueKind.True)
+            throw new DevelopmentGenerationException("Roots did not report a natural stop. Increase context or narrow the task.");
+        string text=result.GetProperty("content").GetString()??"";
+        if(string.IsNullOrWhiteSpace(text))throw new DevelopmentGenerationException("Roots produced an empty response.");
+        int Number(string name)=>result.TryGetProperty(name,out var value)&&value.TryGetInt32(out int n)?n:0;
+        double Timing(string name)=>result.TryGetProperty("telemetry",out var data)&&data.TryGetProperty(name,out var value)&&value.TryGetDouble(out double n)?n:0;
+        return(text,new PoeticMetrics(0,Number("tokens_evaluated"),Number("tokens_predicted"),Timing("prefill_ms"),Timing("decode_ms")));
+    }
+
+    public async ValueTask DisposeAsync(){http.Dispose();await process.DisposeAsync();}
+}

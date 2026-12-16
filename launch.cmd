@@ -46,7 +46,14 @@ if defined ROOTS_PREPARE_VOICE_RUNTIME if exist "%LOCALAPPDATA%\Roots\models\voi
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Ensure-VoiceReadingRuntime.ps1
     if errorlevel 1 echo Optional voice neural reading runtime unavailable. Continuing Roots normally.
 )
-rem Run the actual host directly; do not leave dotnet run supervising it.
+rem Default to a resident, windowless tray; keep foreground diagnostics and batch tools.
+for %%A in (%*) do if /i "%%~A"=="--foreground" goto foreground
+dotnet build src\Wds.Roots.Lotus -c Release
+if errorlevel 1 exit /b %ERRORLEVEL%
+start "" "%CD%\src\Wds.Roots.Lotus\bin\Release\net9.0-windows\Wds.Roots.Lotus.exe" --tray %ROOTS_LAN% %*
+exit /b %ERRORLEVEL%
+
+:foreground
 dotnet "%CD%\src\Wds.Roots.Host\bin\Release\net9.0\Wds.Roots.Host.dll" %ROOTS_LAN% %*
 exit /b %ERRORLEVEL%
 

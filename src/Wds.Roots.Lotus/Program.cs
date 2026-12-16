@@ -11,6 +11,12 @@ internal static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if(args.Contains("--tray",StringComparer.Ordinal)){
+            using var instance=new Mutex(true,@"Local\Roots.Desktop.Tray",out bool first);
+            if(!first)return;
+            using var tray=new RootsTrayContext(args.Where(x=>x!="--tray").ToArray());
+            Application.Run(tray);return;
+        }
         if(args.Contains("--development",StringComparer.Ordinal)){Application.Run(new DevelopmentLotusWindow());return;}
         if(args.Contains("--poetic",StringComparer.Ordinal)){Application.Run(new PoeticLotusWindow());return;}
         string phone=Environment.GetEnvironmentVariable("ROOTS_TELEPHONE_PHONE")??"";
