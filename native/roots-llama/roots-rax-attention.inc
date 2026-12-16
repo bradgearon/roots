@@ -88,7 +88,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const bool requested=roots_rax_attention_tma_requested();
     mesh::tma::Plan tma_plan{};
     const auto before=mesh::tma::map_stats();
-    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan);
+    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan,roots_rax_attention_tma_mma_requested());
     const auto after=mesh::tma::map_stats();
     roots_attention_stats.tma_map_hits+=after.hits-before.hits;
     roots_attention_stats.tma_map_encodes+=after.encodes-before.encodes;
@@ -101,6 +101,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     if(use_tma){
         CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream()));
         ++roots_attention_stats.tma_nodes;
+        if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
     }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
     ++roots_attention_stats.submitted_nodes;
     roots_attention_stats.submitted_pages+=std::uint64_t(1+(p.tokens-1)/int(roots::rax2::attention::page_tokens))*p.heads;

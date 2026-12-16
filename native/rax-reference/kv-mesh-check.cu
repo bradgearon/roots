@@ -143,9 +143,10 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     check(cudaDeviceSynchronize());compare(projected?"projected":"tile");
     if(projected)std::printf("rax_kv_mesh_live_projection_tile=validated memo_value=%d\n",int(memo_value));
     namespace tma=mesh::tma;
-    tma::Plan tma_plan{};
+    tma::Plan tma_plan{},mma_plan{};
     const auto map_before=tma::map_stats();
     const bool tma_ready=!projected&&tma::prepare(p,tma_plan);
+    const bool mma_ready=tma_ready&&tma::prepare(p,mma_plan,true)&&mma_plan.mma;
     int device=0,major=0;check(cudaGetDevice(&device));
     check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
     if(major>=9&&contiguous&&!tma_ready)throw std::runtime_error("eligible TMA descriptor rejected");
@@ -161,10 +162,19 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         check(cudaMemcpy(&actual,stats.p,sizeof(actual),cudaMemcpyDeviceToHost));
         if(contiguous&&n/segments>=tma_plan.tile&&!actual.bulk)
             throw std::runtime_error("TMA kernel did not execute bulk transfers");
-        if(!actual.bulk&&!actual.guarded)throw std::runtime_error("TMA tile execution not observed");
-        std::printf("rax_kv_tma_validation dk=%d tokens=%d tile=%d gqa=%d bulk_tiles=%llu guarded_tiles=%llu map_hits=%llu\n",
-            dk,n,tma_plan.tile,tma_plan.group,actual.bulk,actual.guarded,
+        if(!actual.bulk&&!actual.guarded&&!actual.masked_rows)throw std::runtime_error("TMA tile execution not observed");
+        std::printf("rax_kv_tma_validation dk=%d tokens=%d tile=%d gqa=%d bulk_tiles=%llu guarded_tiles=%llu masked_rows=%llu map_hits=%llu\n",
+            dk,n,tma_plan.tile,tma_plan.group,actual.bulk,actual.guarded,actual.masked_rows,
             static_cast<unsigned long long>(tma::map_stats().hits-map_before.hits));
+        if(mma_ready){
+            check(cudaMemset(stats.p,0,sizeof(tma::Counters)));
+            check(tma::launch(p,mma_plan,scratch.p,nullptr,stats.p));
+            check(cudaDeviceSynchronize());compare("tma-mma");
+            check(cudaMemcpy(&actual,stats.p,sizeof(actual),cudaMemcpyDeviceToHost));
+            if(contiguous&&n/segments>=mma_plan.tile&&!actual.mma)
+                throw std::runtime_error("eligible MMA path did not execute");
+            std::printf("rax_kv_tma_mma_validation dk=%d tokens=%d mma_tiles=%llu\n",dk,n,actual.mma);
+        }
     }
     if(timing){
         // A/B on identical device operands and launch geometry. The timing
@@ -172,8 +182,8 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         // This is kernel-level timing, not end-to-end model throughput.
         auto measure=[&](int route){
             auto launch=[&](){check(route==0?mesh::launch_legacy(p,scratch.p,nullptr):
-                route==1?mesh::launch(p,scratch.p,nullptr):tma::launch(p,tma_plan,scratch.p,nullptr));};
-            launch();check(cudaDeviceSynchronize());compare(route==0?"legacy":route==1?"tile":"tma");
+                route==1?mesh::launch(p,scratch.p,nullptr):tma::launch(p,route==2?tma_plan:mma_plan,scratch.p,nullptr));};
+            launch();check(cudaDeviceSynchronize());compare(route==0?"legacy":route==1?"tile":route==2?"tma":"tma-mma");
             for(int i=0;i<5;++i)launch();
             check(cudaDeviceSynchronize());
             cudaEvent_t start=nullptr,stop=nullptr;
@@ -198,6 +208,13 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
             const float tma_us=(t1+t2)*0.5f,base_us=(b1+b2)*0.5f;
             std::printf("rax_kv_tma_ab dk=%d tokens=%d quant=%d contiguous=%d tile_us=%.3f tma_us=%.3f speedup=%.4f\n",
                 dk,n,int(quant),int(contiguous),base_us,tma_us,base_us/tma_us);
+            if(mma_ready){
+                const float m1=measure(3),s1=measure(2);
+                const float s2=measure(2),m2=measure(3);
+                const float m_us=(m1+m2)*0.5f,s_us=(s1+s2)*0.5f;
+                std::printf("rax_kv_mma_ab dk=%d tokens=%d contiguous=%d tma_us=%.3f mma_us=%.3f speedup=%.4f\n",
+                    dk,n,int(contiguous),s_us,m_us,s_us/m_us);
+            }
         }
     }
     if(padded){

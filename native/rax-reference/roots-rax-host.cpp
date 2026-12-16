@@ -131,7 +131,8 @@ void reply(const Completion& c){
         <<" rax_kv_tma_host_submissions="<<c.attention_stats.tma_nodes
         <<" rax_kv_tma_fallback_nodes="<<c.attention_stats.tma_fallback_nodes
         <<" rax_kv_tma_map_hits="<<c.attention_stats.tma_map_hits
-        <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes;
+        <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes
+        <<" rax_kv_tma_mma_host_submissions="<<c.attention_stats.tma_mma_nodes;
     if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
         <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
         <<" kv_committed_bytes="<<c.kv_stats.committed_bytes

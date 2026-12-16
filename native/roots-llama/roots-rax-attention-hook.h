@@ -9,11 +9,18 @@
 struct roots_rax_attention_stats {
     std::uint64_t submitted_nodes=0, fallback_nodes=0, submitted_pages=0;
     std::uint64_t mesh_nodes=0, mesh_segments=0;
-    std::uint64_t tma_nodes=0,tma_fallback_nodes=0,tma_map_hits=0,tma_map_encodes=0;
+    std::uint64_t tma_nodes=0,tma_fallback_nodes=0,tma_map_hits=0,tma_map_encodes=0,tma_mma_nodes=0;
 };
 // Keep the existing public mesh policy and use an explicit diagnostic subroute.
 inline bool roots_rax_attention_tma_requested() noexcept {
     const auto* s=std::getenv("ROOTS_RAX_MESH_TMA");return s&&std::strcmp(s,"1")==0;
+}
+inline bool roots_rax_attention_tma_mma_requested() noexcept {
+    const auto* s=std::getenv("ROOTS_RAX_MESH_TMA_MMA");return s&&std::strcmp(s,"1")==0;
+}
+inline const char* roots_rax_attention_mesh_identity() noexcept {
+    if(!roots_rax_attention_tma_requested())return "mesh-v1";
+    return roots_rax_attention_tma_mma_requested()?"mesh-tma-mma-v1":"mesh-tma-v1";
 }
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept;
 extern "C" bool roots_rax_attention_enabled() noexcept;
