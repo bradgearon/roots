@@ -1,6 +1,6 @@
 #pragma once
 #include <algorithm>
-#include <bit>
+#include <cstring>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -17,7 +17,7 @@ inline bool measure(const std::vector<float>& old,const std::vector<float>& now,
     bool dirty=false;
     for(std::size_t i=0;i<now.size();++i){
         if(!std::isfinite(old[i])||!std::isfinite(now[i]))return false;
-        const bool different=std::bit_cast<std::uint32_t>(old[i])!=std::bit_cast<std::uint32_t>(now[i]);
+        const bool different=std::memcmp(&old[i],&now[i],sizeof(float))!=0;
         s.changed+=different;dirty|=different;
         const double d=double(now[i])-old[i];s.difference_sq+=d*d;s.reference_sq+=double(now[i])*now[i];
         if((i+1)%block==0||i+1==now.size()){++s.blocks;s.changed_blocks+=dirty;dirty=false;}
