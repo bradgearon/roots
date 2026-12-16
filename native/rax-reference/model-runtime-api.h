@@ -387,6 +387,7 @@ public:
         // context path unchanged for ordinary existing deployments.
         const auto* elastic_kv=std::getenv("ROOTS_RAX_KV_VMM");
         if(elastic_kv&&std::string_view(elastic_kv)=="1"){
+            need(!memo_,"elastic KV retains device state directly; set ROOTS_RAX_PROMPT_MEMO_MIB=0 to disable host snapshot memo");
             kv_owner_.reset(roots_kv_vmm_create());
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
