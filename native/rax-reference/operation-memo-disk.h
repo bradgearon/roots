@@ -7,6 +7,11 @@
 #include <unordered_map>
 #include <array>
 #include <limits>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <thread>
 namespace roots::rax2::operation_memo {
 class DiskMemo {
     using Key=std::array<uint64_t,6>;
@@ -20,6 +25,7 @@ class DiskMemo {
     persist::ArchiveFile file_;
     std::vector<Bank> banks_;
     std::unordered_multimap<uint64_t,Ref> index_;
+    mutable std::mutex index_mutex_;
     std::vector<uint8_t> scratch_;
     unsigned current_=0;
     uint64_t generation_=0,route_seal_=0;
@@ -32,6 +38,7 @@ class DiskMemo {
         file_.write(base(b),h.data(),sizeof(h));
     }
     void erase_bank(unsigned b){
+        std::lock_guard lock(index_mutex_);
         for(auto i=index_.begin();i!=index_.end();)
             if(i->second.bank==b)i=index_.erase(i);else ++i;
     }
@@ -82,12 +89,19 @@ public:
         if(!generation_)rotate();
     }
     uint64_t capacity()const{return banks_.size()*bank_bytes;}
-    size_t entries()const{return index_.size();}
+    size_t entries()const{std::lock_guard lock(index_mutex_);return index_.size();}
     bool find(uint64_t fingerprint,const Key& key,const unsigned char* x,size_t nx,unsigned char* y,size_t ny){
-        auto [a,z]=index_.equal_range(fingerprint);
-        for(;a!=z;++a){
-            const auto& r=a->second;
-            if(r.key!=key||r.nx!=nx||r.ny!=ny)continue;
+        // Only copy candidate metadata under the directory lock. POSIX
+        // pread/pwrite are independent; never hold the lookup lock across
+        // writes or fsync. A concurrently recycled bank can only cause a
+        // miss: both payload checksums and the exact input must still match.
+        std::vector<Ref> candidates;
+        {
+            std::lock_guard lock(index_mutex_);
+            auto [a,z]=index_.equal_range(fingerprint);
+            for(;a!=z;++a)if(a->second.key==key&&a->second.nx==nx&&a->second.ny==ny)candidates.push_back(a->second);
+        }
+        for(const auto& r:candidates){
             scratch_.resize(nx+ny);
             if(!file_.read(r.offset,scratch_.data(),scratch_.size())||
                persist::checksum(scratch_.data(),nx)!=r.xhash||
@@ -106,9 +120,10 @@ public:
         std::copy(key.begin(),key.end(),r.begin()+3);
         r[9]=nx;r[10]=ny;r[11]=persist::checksum(x,nx);r[12]=persist::checksum(y,ny);r.back()=seal(r);
         const auto off=base(current_)+b.used;
-        file_.write(off+sizeof(r),x,nx);file_.write(off+sizeof(r)+nx,y,ny);
+        if(y==x+nx)file_.write(off+sizeof(r),x,nx+ny);
+        else{file_.write(off+sizeof(r),x,nx);file_.write(off+sizeof(r)+nx,y,ny);}
         file_.write(off,r.data(),sizeof(r));
-        index_.emplace(fingerprint,Ref{current_,off+sizeof(r),key,nx,ny,r[11],r[12]});
+        {std::lock_guard lock(index_mutex_);index_.emplace(fingerprint,Ref{current_,off+sizeof(r),key,nx,ny,r[11],r[12]});}
         b.used+=required;++b.count;b.dirty=true;dirty_=true;
     }
     // Only call after the corresponding qualified numerical route profile
@@ -120,6 +135,113 @@ public:
         file_.flush();
         for(auto& b:banks_)b.dirty=false;
         dirty_=false;
+    }
+};
+// Bounded producer/consumer queue. Owned activation+output records remain
+// readable while queued, including after eviction from the host LRU.
+// Only the writer touches file offsets and publishes committed banks.
+class AsyncDiskMemo {
+    using Key=std::array<uint64_t,6>;
+    struct Pending{uint64_t hash;Key key;size_t nx,ny;std::vector<unsigned char> bits;};
+    struct Job{std::shared_ptr<Pending> record;uint64_t route;};
+    DiskMemo disk_;
+    const size_t budget_;
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Job> jobs_;
+    std::unordered_multimap<uint64_t,std::shared_ptr<Pending>> pending_;
+    size_t bytes_=0,peak_=0;
+    bool stopping_=false,working_=false,failed_=false;
+    uint64_t stalls_=0,pending_hits_=0,saved_=0;
+    std::thread writer_;
+    static size_t charge(const Pending& p){return p.bits.capacity()+256;}
+    void run()noexcept{
+        try{
+            for(;;){
+                Job j;
+                {
+                    std::unique_lock lock(mutex_);
+                    cv_.wait(lock,[&]{return stopping_||!jobs_.empty();});
+                    if(jobs_.empty())break;
+                    j=std::move(jobs_.front());jobs_.pop_front();working_=true;
+                }
+                if(j.record){
+                    auto& p=*j.record;
+                    disk_.save(p.hash,p.key,p.bits.data(),p.nx,p.bits.data()+p.nx,p.ny);
+                }else disk_.commit(j.route);
+                {
+                    std::lock_guard lock(mutex_);
+                    if(j.record){
+                        auto& p=*j.record;
+                        auto [a,z]=pending_.equal_range(p.hash);
+                        for(;a!=z;++a)if(a->second==j.record){pending_.erase(a);break;}
+                        bytes_-=charge(p);++saved_;
+                    }
+                    working_=false;
+                }
+                cv_.notify_all();
+            }
+        }catch(const std::exception& e){
+            {std::lock_guard lock(mutex_);failed_=true;working_=false;jobs_.clear();pending_.clear();bytes_=0;}
+            cv_.notify_all();std::clog<<"roots_rax_operation_writer=failed reason="<<e.what()<<std::endl;
+        }catch(...){
+            {std::lock_guard lock(mutex_);failed_=true;working_=false;jobs_.clear();pending_.clear();bytes_=0;}
+            cv_.notify_all();
+        }
+    }
+public:
+    AsyncDiskMemo(const std::filesystem::path& path,uint64_t budget,bool restore,uint64_t seal,size_t queue_bytes):
+        disk_(path,budget,restore,seal),budget_(std::max<size_t>(queue_bytes,2*1024*1024+256)),writer_([this]{run();}){}
+    ~AsyncDiskMemo(){
+        {std::lock_guard lock(mutex_);stopping_=true;}
+        cv_.notify_all();if(writer_.joinable())writer_.join();
+    }
+    uint64_t capacity()const{return disk_.capacity();}
+    bool healthy()const{std::lock_guard lock(mutex_);return !failed_;}
+    size_t entries()const{std::lock_guard lock(mutex_);return disk_.entries()+pending_.size();}
+    size_t pending_bytes()const{std::lock_guard lock(mutex_);return bytes_;}
+    size_t peak_bytes()const{std::lock_guard lock(mutex_);return peak_;}
+    uint64_t stalls()const{std::lock_guard lock(mutex_);return stalls_;}
+    uint64_t pending_hits()const{std::lock_guard lock(mutex_);return pending_hits_;}
+    uint64_t saved()const{std::lock_guard lock(mutex_);return saved_;}
+    bool find(uint64_t hash,const Key& key,const unsigned char* x,size_t nx,unsigned char* y,size_t ny){
+        {
+            std::lock_guard lock(mutex_);
+            auto [a,z]=pending_.equal_range(hash);
+            for(;a!=z;++a){
+                const auto& p=*a->second;
+                if(p.key==key&&p.nx==nx&&p.ny==ny&&!std::memcmp(p.bits.data(),x,nx)){
+                    std::memcpy(y,p.bits.data()+nx,ny);++pending_hits_;return true;
+                }
+            }
+        }
+        return disk_.find(hash,key,x,nx,y,ny);
+    }
+    void save(uint64_t hash,const Key& key,const unsigned char* x,size_t nx,const unsigned char* y,size_t ny){
+        std::unique_lock lock(mutex_);
+        if(nx+ny+256>budget_)throw std::length_error("operation writer record exceeds queue");
+        if(nx+ny+256>budget_-bytes_||jobs_.size()>=4096)++stalls_;
+        cv_.wait(lock,[&]{return failed_||stopping_||(nx+ny+256<=budget_-bytes_&&jobs_.size()<4096);});
+        if(failed_||stopping_)throw std::runtime_error("operation writer unavailable");
+        auto p=std::make_shared<Pending>();p->hash=hash;p->key=key;p->nx=nx;p->ny=ny;p->bits.resize(nx+ny);
+        std::memcpy(p->bits.data(),x,nx);std::memcpy(p->bits.data()+nx,y,ny);
+        if(charge(*p)>budget_-bytes_)throw std::length_error("operation writer allocation");
+        auto it=pending_.emplace(hash,p);
+        try{jobs_.push_back({p,0});}catch(...){pending_.erase(it);throw;}
+        bytes_+=charge(*p);peak_=std::max(peak_,bytes_);
+        lock.unlock();cv_.notify_one();
+    }
+    void commit(uint64_t route){
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock,[&]{return failed_||stopping_||jobs_.size()<4096;});
+        if(failed_||stopping_)throw std::runtime_error("operation writer unavailable");
+        if(!jobs_.empty()&&!jobs_.back().record)jobs_.back().route=route;
+        else jobs_.push_back({{},route});
+        lock.unlock();cv_.notify_one();
+    }
+    bool drain(){
+        std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return failed_||(!working_&&jobs_.empty());});
+        return !failed_;
     }
 };
 }
