@@ -2012,6 +2012,11 @@ def run_resident(a):
                 memo_bytes=status.get("operation_memo_bytes",0)
                 restored=status.get("persistent_operation_records_restored",0)
                 print(f" Operation memo  |  {'enabled' if memo_bytes else 'disabled'}  |  {memo_bytes/2**20:.1f} MiB RAM  |  {restored:,} restored records")
+                if memo_bytes and status.get("operation_memo_policy"):
+                    print(f" Memo coverage  |  {status.get('operation_memo_slots_per_tensor',0):,} slots/projection"
+                          f"  |  target {status.get('operation_memo_target_slots',0):,}"
+                          f"  |  all tokens, all routed projections"
+                          + ("  |  RAM limited" if status.get("operation_memo_pressure_limited")=="yes" else ""))
                 if memo_bytes and status.get("persistent_cache")=="yes" and "persistent_operation_records_indexed" in status:
                     print(f" Archive records  |  {status['persistent_operation_records_indexed']:,} indexed"
                           f"  |  {status.get('persistent_operation_records_rejected',0):,} rejected"
@@ -2593,7 +2598,7 @@ def main(argv=None):
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
     r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
     r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
-    r.add_argument("--operation-memo-mib",type=int,help="Raw RAX exact operation memo budget in MiB (default 256 for ready routes; 0 explicitly disables)")
+    r.add_argument("--operation-memo-mib",type=int,help="Raw paged RAX exact memo minimum MiB (default 256; grows at startup to fit context and available RAM; 0 disables; ROOTS_RAX_OPERATION_MEMO_FIXED=1 fixes size)")
     r.add_argument("--partial-memo-mib",type=int,help="Experimental hierarchical exact partial-dot VRAM budget; admit only bitwise-exact faster routed projections (default off)")
     r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")

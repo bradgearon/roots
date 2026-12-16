@@ -459,21 +459,34 @@ public:
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
-                const auto slots=roots::rax2::operation_memo::slots_for(limit,catalog_.specs.size(),stride);
+                const auto* fixed_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_FIXED");
+                const bool fixed=(package&&*package)||(fixed_setting&&std::string_view(fixed_setting)=="1");
+                // Expert slabs have not been allocated yet. Reserve their
+                // full worst-case bytes, plus configurable OS headroom.
+                const auto memory=roots::rax2::dense_memory::sample(free_gpu());
+                const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
+                const auto reserve=policy::add_saturated(catalog_.weight_bytes,
+                    reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
+                const auto physical=std::min(memory.ram_available,memory.commit_available);
+                const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
+                const auto fit=roots::rax2::operation_memo::context_capacity(limit,available,
+                    catalog_.specs.size(),stride,capacity,fixed);
+                const auto slots=fit.slots;
+                catalog_.operation_memo_target_slots=fit.target_slots;
+                catalog_.operation_memo_pressure_limited=fit.pressure_limited;
                 if(!slots){
-                    // An optional memo must not prevent a valid larger
-                    // catalog from running. An explicit inadequate budget
-                    // remains an actionable configuration error.
-                    need(!setting,"operation memo budget cannot hold one record per projection");
-                    std::cout<<"rax_operation_memo_configured=no reason=insufficient_budget"
-                        <<" projections="<<catalog_.specs.size()<<" budget_bytes="<<limit<<std::endl;
+                    throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
                     catalog_.operation_memo_slots=slots;
                     catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
                     std::cout<<"rax_operation_memo_configured=yes slots_per_tensor="<<slots
                         <<" ram_bytes="<<catalog_.operation_memo_bytes
-                        <<" replay_window_tokens="<<roots::rax2::operation_memo::replay_window(slots)
-                        <<" budget_policy="<<(setting?"explicit":"bounded_default")<<std::endl;
+                        <<" target_slots_per_tensor="<<fit.target_slots
+                        <<" context_tokens="<<capacity<<" requested_bytes="<<limit
+                        <<" available_ram_after_experts="<<available
+                        <<" ram_pressure_limited="<<(fit.pressure_limited?"yes":"no")
+                        <<" budget_policy="<<(fixed?"fixed":"context_adaptive")
+                        <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
@@ -902,8 +915,7 @@ private:
                 dense_memo_->set_window(position>=input.size()-1&&
                     position-(input.size()-1)<dense_memo_->window()&&
                     !roots::rax2::cognition::active);
-            if(executor&&position==input.size()-1)executor->memo_answer_boundary();
-            grow_live_kv(executor,position+1);
+             grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
             if(auto* trace=roots::rax2::cognition::active;
@@ -1888,6 +1900,10 @@ private:
             out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
             out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*epoch.active_experts(),
             "request expert accounting");
+        if(epoch.operation_memo_slots)
+            need(out.operation_memo_bypassed_nodes==0&&
+                out.operation_memo_lookups==out.expert_slots/epoch.active_experts(),
+                "enabled operation memo must cover every executed routed projection");
         return out;
     }
 public:
@@ -2231,6 +2247,9 @@ public:
             <<" operation_memo_bytes="<<catalog_.operation_memo_bytes
             <<" operation_memo_qualified="<<(qualified_&&catalog_.operation_memo_slots?"yes":"no")
             <<" operation_memo_slots_per_tensor="<<catalog_.operation_memo_slots
+            <<" operation_memo_target_slots="<<catalog_.operation_memo_target_slots
+            <<" operation_memo_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
+            <<" operation_memo_policy="<<(catalog_.operation_memo_slots?"all_projections_all_tokens":"disabled")
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()
             <<" operation_memo_bypassed_nodes="<<executor.memo_bypassed_nodes()

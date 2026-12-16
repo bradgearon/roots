@@ -76,37 +76,37 @@ inline unsigned slots_for(std::uint64_t budget,std::size_t layers,std::size_t wo
     const auto n=budget/(std::uint64_t(words)*4)/layers;
     return unsigned(n>max_records?max_records:n);
 }
-// Keep a replayable prefix instead of allowing an arbitrarily long
-// completion to evict every record before the next request. Half the
-// table leaves space for collisions and more than one useful prefix.
-inline unsigned replay_window(unsigned records){
-    if(!records)return 0;
-    const auto half=records/2;
-    return half? (half<128?half:128):1;
-}
-// Bound lookup/store traffic by attempted tokens, not elapsed tokens.
-// A quiet stretch is not proof of no future reuse. Sample again after
-// a cooldown and at the prefill/decode boundary, retaining live records.
-class RequestProbe {
-    unsigned quiet_=0,used_=0,cooldown_=0;
-    bool full_=false;
-public:
-    static constexpr unsigned no_hit_tokens=4,probe_interval=32;
-    void reset(bool full=false)noexcept{quiet_=used_=cooldown_=0;full_=full;}
-    bool enabled(unsigned window)const noexcept{
-        return used_<window&&(full_||!cooldown_);
-    }
-    void observe(bool hit)noexcept{
-        if(used_!=UINT32_MAX)++used_;
-        if(hit)quiet_=0;
-        else if(!full_&&++quiet_>=no_hit_tokens){
-            quiet_=0;cooldown_=probe_interval;
-        }
-    }
-    void skipped()noexcept{if(cooldown_)--cooldown_;}
-    // Reopen the probe at the answer-producing token, without
-    // resetting the total request budget or evicting any records.
-    void answer_boundary()noexcept{quiet_=cooldown_=0;}
+// Budget planning is independent of lookup admission. The table always
+// participates in every routed operation, including long responses.
+// Prefer enough entries for an entire context and a second context of
+// collision/previous-request slack if physical memory permits. Capacity
+// classes grow by powers of two to avoid tiny free-memory variations
+// selecting a different persistent archive on every launch.
+struct CapacityPlan {
+    unsigned slots=0,target_slots=0;
+    bool pressure_limited=false;
 };
+inline CapacityPlan context_capacity(std::uint64_t requested,std::uint64_t available,
+        std::size_t projections,std::size_t words,unsigned context,bool fixed=false)noexcept{
+    const auto minimum=slots_for(requested,projections,words);
+    const auto maximum=slots_for(available,projections,words);
+    if(!minimum)return {};
+    if(fixed)return {minimum,minimum,false};
+    const auto target=std::uint64_t(context)*2;
+    const auto desired=unsigned(target>max_records?max_records:target);
+    CapacityPlan result{minimum,minimum>desired?minimum:desired,false};
+    if(maximum<minimum){result.pressure_limited=true;return result;}
+    while(result.slots<result.target_slots){
+        const auto next=std::uint64_t(result.slots)*2;
+        const auto step=unsigned(next>result.target_slots?result.target_slots:next);
+        if(step>maximum)break;
+        result.slots=step;
+    }
+    result.pressure_limited=result.slots<result.target_slots;
+    return result;
+}
+inline bool use_exact_memo(bool allocated,bool request_active,bool qualification_enabled)noexcept{
+    return allocated&&(request_active||qualification_enabled);
+}
 #undef ROOTS_MEMO_HD
 } // namespace roots::rax2::operation_memo

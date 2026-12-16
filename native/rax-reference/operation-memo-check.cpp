@@ -17,31 +17,28 @@ int main()try{
         const auto budget=256ull*1024*1024;
         const auto slots=slots_for(budget,projections,stride);
         need(slots>0&&std::uint64_t(slots)*projections*stride*4<=budget);
-        need(replay_window(slots)>0&&replay_window(slots)<=slots);
+        const auto planned=context_capacity(budget,budget,projections,stride,8192);
+        need(planned.slots==slots&&planned.pressure_limited);
     }
     need(slots_for(256ull*1024*1024,257,words)>0);
     need(slots_for(256ull*1024*1024,SIZE_MAX,words)==0);
     need(slots_for(UINT64_MAX,1,SIZE_MAX)==0);
     {
-        RequestProbe probe;
-        probe.reset();
-        for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
-        need(!probe.enabled(128));
-        for(unsigned i=0;i<RequestProbe::probe_interval;++i){
-            need(!probe.enabled(128));probe.skipped();
-        }
-        need(probe.enabled(128));probe.observe(true);
-        for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
-        need(!probe.enabled(128));probe.answer_boundary();need(probe.enabled(128));
-        probe.reset();
-        for(unsigned i=0;i<64;++i){need(probe.enabled(64));probe.observe(i%4==3);}
-        need(!probe.enabled(64));
-        probe.reset(true);
-        for(unsigned i=0;i<16;++i){need(probe.enabled(16));probe.observe(false);}
-        need(!probe.enabled(16));
-        probe.reset();need(probe.enabled(1));probe.observe(true);need(!probe.enabled(1));
+        const auto unit=std::uint64_t(78)*words*4;
+        const auto a=context_capacity(128*unit,16384*unit,78,words,8192);
+        need(a.slots==16384&&a.target_slots==16384&&!a.pressure_limited);
+        const auto b=context_capacity(128*unit,4100*unit,78,words,8192);
+        need(b.slots==4096&&b.pressure_limited);
+        const auto c=context_capacity(128*unit,4097*unit,78,words,8192);
+        need(c.slots==b.slots);
+        const auto fixed=context_capacity(128*unit,16384*unit,78,words,8192,true);
+        need(fixed.slots==128&&!fixed.pressure_limited);
+        need(context_capacity(128*unit,64*unit,78,words,8192).pressure_limited);
+        need(!use_exact_memo(false,true,true)&&!use_exact_memo(true,false,false));
+        need(use_exact_memo(true,false,true));
+        // A 32k response, misses included, has no admission cutoff.
+        for(unsigned token=0;token<32768;++token)need(use_exact_memo(true,true,false));
     }
-    need(replay_window(0)==0&&replay_window(1)==1&&replay_window(100)==50&&replay_window(4096)==128);
     for(unsigned count:{1u,2u,3u,4u,5u,7u,158u,4096u,UINT32_MAX}){
         for(std::uint32_t h:{0u,1u,17u,UINT32_MAX}){
             const auto b=bucket(h,count);

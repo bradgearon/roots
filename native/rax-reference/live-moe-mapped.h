@@ -24,8 +24,7 @@ class MappedExecutor final:public Executor {
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
     unsigned profile_checkpoint_tokens_=0,operation_checkpoint_tokens_=0;
-    roots::rax2::operation_memo::RequestProbe memo_probe_;
-    bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
+     bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
     const void* prepared_data_=nullptr;
     rt::Plan prepared_plan_{};
@@ -51,8 +50,7 @@ class MappedExecutor final:public Executor {
     roots::rax2::backfill::TemporalRoutes temporal_;
     std::vector<std::uint64_t> normalized_heat_;
     unsigned worker_epoch_tokens_=0;
-    bool full_memo_probe_=false;
-    // Online workers learn only from retired, actually executed routes.
+     // Online workers learn only from retired, actually executed routes.
     // Bound swaps per request and never wait for a pending weight copy.
     std::vector<std::uint64_t> recent_;
     std::vector<unsigned char> protected_slots_;
@@ -277,9 +275,7 @@ public:
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
         heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),temporal_(entries_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),predicted_(entries_,0),prefetch_intent_(entries_,0){
         queued_.reserve(entries_);pending_.reserve(entries_);
-        const auto* memo_policy=std::getenv("ROOTS_RAX_OPERATION_MEMO_POLICY");
-        full_memo_probe_=memo_policy&&std::string_view(memo_policy)=="full";
-        need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
+         need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
             need(ready_->heat().size()==entries_,"ready group catalog identity");
             heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
@@ -374,11 +370,11 @@ public:
         service_promotions(true);
         active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
-        // Qualification always exercises the exact memo. Real requests
-        // reserve a bounded replay window; the remainder retains the
-        // previously qualified uncached native execution path.
-        token_operation_memo_=operation_records_&&(request_active_?
-            memo_probe_.enabled(roots::rax2::operation_memo::replay_window(catalog_.operation_memo_slots)):qualification_memo_);
+        // Exact memo participates in every real routed projection.
+        // Only qualification can deliberately select the independent
+        // uncached path. No miss streak or token window disables reuse.
+        token_operation_memo_=roots::rax2::operation_memo::use_exact_memo(
+            operation_records_!=nullptr,request_active_,qualification_memo_);
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
@@ -593,14 +589,13 @@ public:
             else{bank.candidate+=ms;++bank.candidate_calls;}
         }
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
-        bool token_memo_hit=false;
-        for(std::size_t i=0;i<catalog_.specs.size();++i){
+         for(std::size_t i=0;i<catalog_.specs.size();++i){
             const auto* packet=host_audit_+i*packet_words;
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
             if(token_operation_memo_){
                 need(packet[2*slots+1]<=1&&packet[2*slots+2]<catalog_.operation_memo_slots,"operation memo audit");
-                ++operation_lookups_;operation_hits_+=memo_hit;token_memo_hit|=memo_hit;
+                ++operation_lookups_;operation_hits_+=memo_hit;
                 if(persistent_&&request_active_&&!memo_hit)
                     dirty_records_.insert(i*std::size_t(catalog_.operation_memo_slots)+packet[2*slots+2]);
             }
@@ -636,10 +631,8 @@ public:
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
         ++token_count_;active_=false;compute_=nullptr;
-        if(request_active_&&operation_records_){
-            if(token_operation_memo_)memo_probe_.observe(token_memo_hit);
-            else{memo_bypassed_nodes_+=catalog_.specs.size();memo_probe_.skipped();}
-        }
+        if(request_active_&&operation_records_&&!token_operation_memo_)
+            memo_bypassed_nodes_+=catalog_.specs.size();
         // Send small retired operation batches to the existing writer
         // while generation is in progress. Previously only request/exit
         // boundaries submitted these records, so an interrupted long
@@ -778,7 +771,7 @@ public:
             else service_promotions(false);
             ready_->begin();
         }
-        request_active_=true;memo_probe_.reset(full_memo_probe_);
+        request_active_=true;
         operation_checkpoint_tokens_=0;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
@@ -981,11 +974,7 @@ public:
     std::uint64_t operation_lookups()const noexcept{return operation_lookups_;}
     std::uint64_t operation_hits()const noexcept{return operation_hits_;}
     std::uint64_t memo_bypassed_nodes()const noexcept{return memo_bypassed_nodes_;}
-    void memo_answer_boundary()override{
-        need(!active_&&request_active_,"operation memo answer boundary");
-        memo_probe_.answer_boundary();
-    }
-    std::uint64_t prepared_reuses()const noexcept{return prepared_reuses_;}
+     std::uint64_t prepared_reuses()const noexcept{return prepared_reuses_;}
     std::uint64_t partial_bytes()const noexcept{return partial_bytes_;}
     std::uint64_t partial_calls()const noexcept{return partial_calls_;}
     std::size_t partial_tensors()const noexcept{
