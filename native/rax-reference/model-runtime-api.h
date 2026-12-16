@@ -680,7 +680,7 @@ public:
                     }
                     for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
                     key<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
-                    if(roots_rax_attention_mesh_enabled())key<<"|attention=mesh-v1";
+                    if(roots_rax_attention_mesh_enabled())key<<(roots_rax_attention_tma_requested()?"|attention=mesh-tma-v1":"|attention=mesh-v1");
                     else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
                     return key.str();
                 };
@@ -1152,7 +1152,11 @@ private:
             attention_after.fallback_nodes-attention_before.fallback_nodes,
             attention_after.submitted_pages-attention_before.submitted_pages,
             attention_after.mesh_nodes-attention_before.mesh_nodes,
-            attention_after.mesh_segments-attention_before.mesh_segments};
+            attention_after.mesh_segments-attention_before.mesh_segments,
+            attention_after.tma_nodes-attention_before.tma_nodes,
+            attention_after.tma_fallback_nodes-attention_before.tma_fallback_nodes,
+            attention_after.tma_map_hits-attention_before.tma_map_hits,
+            attention_after.tma_map_encodes-attention_before.tma_map_encodes};
         return out;
     }
     void retire_dense_model(){
@@ -1230,7 +1234,7 @@ private:
                     "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
                 const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
             }
-            if(roots_rax_attention_mesh_enabled())key<<"|attention=mesh-v1";
+            if(roots_rax_attention_mesh_enabled())key<<(roots_rax_attention_tma_requested()?"|attention=mesh-tma-v1":"|attention=mesh-v1");
                     else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
             return key.str();
         }catch(...){return {};}
@@ -1383,7 +1387,7 @@ private:
             key<<"RAX-DENSE-TENSOR-RECORDS-V1|"<<dense_profile_<<'|'<<capacity_<<'|'<<dense_gpu_layers_
                 <<'|'<<threads_<<'|'<<batch_threads_<<'|'<<dense_prefill_width_<<'|'<<driver<<'|'<<runtime
                 <<'|'<<props.major<<'|'<<props.minor<<'|'<<(elastic_kv_requested_?1:0)
-                <<'|'<<(roots_rax_attention_mesh_enabled()?"mesh-v1":roots_rax_attention_enabled()?"recursive-v2-parallel":"stock");
+                <<'|'<<(roots_rax_attention_mesh_enabled()?(roots_rax_attention_tma_requested()?"mesh-tma-v1":"mesh-v1"):roots_rax_attention_enabled()?"recursive-v2-parallel":"stock");
             key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
             for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_PREPARED_REUSE",
                     "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_FUSED_GLU","ROOTS_RAX_SPARSE_CACHE_MIB",
@@ -2131,7 +2135,7 @@ private:
                     <<"|"<<dense_rax_->sparse_matrices()<<"|"<<dense_rax_->hybrid_percent();
                 key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
                 for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
-                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION",
+                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION","ROOTS_RAX_MESH_TMA",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT"}){
                     const auto* value=std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
                 }
@@ -2357,6 +2361,7 @@ public:
         const auto kv=roots_kv_vmm_query(kv_owner_.get());
         std::cout<<prefix<<" version=1 status="<<(ready?"ready":"pressure")
             <<" rax_attention_policy="<<(roots_rax_attention_mesh_enabled()?"mesh":roots_rax_attention_enabled()?"recursive":"stock")
+            <<" rax_kv_tma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()?"yes":"no")
             <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
             <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
@@ -2574,6 +2579,7 @@ public:
         const auto kv=roots_kv_vmm_query(kv_owner_.get());
         std::cout<<prefix<<" version=1 status="<<(free>=next.floor?"ready":"pressure")
             <<" rax_attention_policy="<<(roots_rax_attention_mesh_enabled()?"mesh":roots_rax_attention_enabled()?"recursive":"stock")
+            <<" rax_kv_tma_requested="<<(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()?"yes":"no")
             <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
             <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events

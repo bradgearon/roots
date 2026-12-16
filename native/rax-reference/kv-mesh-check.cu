@@ -1,4 +1,5 @@
 #include "kv-mesh.cuh"
+#include "kv-mesh-tma.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,7 +21,7 @@ struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
 static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
-                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false){
+                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false,bool contiguous=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -46,7 +47,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         }
     };
     encode(k,kh,kq);encode(v,vh,vq);
-    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(padded&&(i<n/3||i>=n/2))||(n>1&&i%7==0)?
+    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||(padded&&(i<n/3||i>=n/2))||(!contiguous&&n>1&&i%7==0)?
         -INFINITY:float(i%5)*-0.125f);
     Device<float> dq(q.size()),ds(with_sink?sinks.size():0),out(heads*dv);
     Device<__half> dkh(quant?0:kh.size()),dvh(quant?0:vh.size()),dm(mask.size());
@@ -141,14 +142,38 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     check(projected?mesh::launch_projected(p,tail,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
     check(cudaDeviceSynchronize());compare(projected?"projected":"tile");
     if(projected)std::printf("rax_kv_mesh_live_projection_tile=validated memo_value=%d\n",int(memo_value));
+    namespace tma=mesh::tma;
+    tma::Plan tma_plan{};
+    const auto map_before=tma::map_stats();
+    const bool tma_ready=!projected&&tma::prepare(p,tma_plan);
+    int device=0,major=0;check(cudaGetDevice(&device));
+    check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
+    if(major>=9&&contiguous&&!tma_ready)throw std::runtime_error("eligible TMA descriptor rejected");
+    if(tma_ready){
+        tma::Plan again{};
+        if(!tma::prepare(p,again)||tma::map_stats().hits<map_before.hits+2)
+            throw std::runtime_error("prepared tensor map cache not reused");
+        Device<tma::Counters> stats(1);
+        check(cudaMemset(stats.p,0,sizeof(tma::Counters)));
+        check(tma::launch(p,tma_plan,scratch.p,nullptr,stats.p));
+        check(cudaDeviceSynchronize());compare("tma");
+        tma::Counters actual{};
+        check(cudaMemcpy(&actual,stats.p,sizeof(actual),cudaMemcpyDeviceToHost));
+        if(contiguous&&n/segments>=tma_plan.tile&&!actual.bulk)
+            throw std::runtime_error("TMA kernel did not execute bulk transfers");
+        if(!actual.bulk&&!actual.guarded)throw std::runtime_error("TMA tile execution not observed");
+        std::printf("rax_kv_tma_validation dk=%d tokens=%d tile=%d gqa=%d bulk_tiles=%llu guarded_tiles=%llu map_hits=%llu\n",
+            dk,n,tma_plan.tile,tma_plan.group,actual.bulk,actual.guarded,
+            static_cast<unsigned long long>(tma::map_stats().hits-map_before.hits));
+    }
     if(timing){
         // A/B on identical device operands and launch geometry. The timing
         // includes split-state reduction, but excludes oracle/copy/creation.
         // This is kernel-level timing, not end-to-end model throughput.
-        auto measure=[&](bool legacy){
-            auto launch=[&](){check(legacy?mesh::launch_legacy(p,scratch.p,nullptr):
-                mesh::launch(p,scratch.p,nullptr));};
-            launch();check(cudaDeviceSynchronize());compare(legacy?"legacy":"tile");
+        auto measure=[&](int route){
+            auto launch=[&](){check(route==0?mesh::launch_legacy(p,scratch.p,nullptr):
+                route==1?mesh::launch(p,scratch.p,nullptr):tma::launch(p,tma_plan,scratch.p,nullptr));};
+            launch();check(cudaDeviceSynchronize());compare(route==0?"legacy":route==1?"tile":"tma");
             for(int i=0;i<5;++i)launch();
             check(cudaDeviceSynchronize());
             cudaEvent_t start=nullptr,stop=nullptr;
@@ -162,11 +187,18 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
             return elapsed*1000.0f/repetitions;
         };
         // Alternate ordering to reduce systematic warm-clock bias.
-        const float old1=measure(true),new1=measure(false);
-        const float new2=measure(false),old2=measure(true);
+        const float old1=measure(0),new1=measure(1);
+        const float new2=measure(1),old2=measure(0);
         const float old_us=(old1+old2)*0.5f,new_us=(new1+new2)*0.5f;
         std::printf("rax_kv_tile_ab dk=%d dv=%d tokens=%d segments=%d quant=%d legacy_us=%.3f tile_us=%.3f speedup=%.4f\n",
             dk,dv,n,segments,int(quant),old_us,new_us,old_us/new_us);
+        if(tma_ready){
+            const float t1=measure(2),b1=measure(1);
+            const float b2=measure(1),t2=measure(2);
+            const float tma_us=(t1+t2)*0.5f,base_us=(b1+b2)*0.5f;
+            std::printf("rax_kv_tma_ab dk=%d tokens=%d quant=%d contiguous=%d tile_us=%.3f tma_us=%.3f speedup=%.4f\n",
+                dk,n,int(quant),int(contiguous),base_us,tma_us,base_us/tma_us);
+        }
     }
     if(padded){
         // Capture addresses and launch geometry once. Change which cells are
@@ -175,11 +207,11 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
         check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
         check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
-        check(mesh::launch(p,scratch.p,stream));
+        check(tma_ready?tma::launch(p,tma_plan,scratch.p,stream):mesh::launch(p,scratch.p,stream));
         check(cudaStreamEndCapture(stream,&graph));
         check(cudaGraphInstantiateWithFlags(&exec,graph,0));
         check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-replay");
-        for(int i=0;i<n;++i)mask[i]=__float2half_rn(i<n/2||i%11==0?
+        for(int i=0;i<n;++i)mask[i]=__float2half_rn(i<n/2?
             -INFINITY:float(i%3)*-0.25f);
         dm.upload(mask);
         check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-replay");
@@ -187,7 +219,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         dm.upload(mask);
         check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-replay");
         check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
-        std::puts("rax_kv_mesh_graph_replay=mask_changed_exact_span");
+        std::puts(tma_ready?"rax_kv_tma_graph_replay=mask_changed_exact_span":"rax_kv_mesh_graph_replay=mask_changed_exact_span");
     }
 }
 int main(){
@@ -212,6 +244,10 @@ int main(){
         run(128,128,8192,16,false,false,false,0,false,false,false,true);
         run(256,256,8192,16,true,false,true,12,false,false,false,true);
         run(512,512,8192,16,false,false,false,0,false,false,false,true);
+        // Dense masks prove actual TMA transfers rather than only guarded fallback.
+        run(128,128,8192,16,false,false,false,0,false,false,false,true,true);
+        run(256,256,8192,16,true,false,true,12,false,false,false,true,true);
+        run(512,512,8192,16,false,false,false,0,false,false,false,true,true);
         std::puts("rax_kv_mesh_qualification=passed");return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

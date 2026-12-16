@@ -140,7 +140,7 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     const int kh=h0/(p.heads/p.key_heads),seg=int(blockIdx.y);
     const int begin=int(std::int64_t(p.tokens)*seg/p.segments);
     const int end=int(std::int64_t(p.tokens)*(seg+1)/p.segments);
-    const int tiles=(end-begin+Tile-1)/Tile;
+    const int tiles=(end-begin)/Tile+((end-begin)%Tile!=0);
     const auto* mask=reinterpret_cast<const __half*>(p.mask);
     const auto* q=active?reinterpret_cast<const float*>(p.query+std::size_t(h)*p.query_head_stride):nullptr;
     float qr[D/32],o[D/32],m=-CUDART_INF_F,l=0;

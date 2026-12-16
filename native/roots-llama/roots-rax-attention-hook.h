@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 // Independent RAX Attention Evaluation policy and dispatch telemetry.
 // Set only before creating a model/context, restore after graph retirement.
@@ -7,7 +9,12 @@
 struct roots_rax_attention_stats {
     std::uint64_t submitted_nodes=0, fallback_nodes=0, submitted_pages=0;
     std::uint64_t mesh_nodes=0, mesh_segments=0;
+    std::uint64_t tma_nodes=0,tma_fallback_nodes=0,tma_map_hits=0,tma_map_encodes=0;
 };
+// Keep the existing public mesh policy and use an explicit diagnostic subroute.
+inline bool roots_rax_attention_tma_requested() noexcept {
+    const auto* s=std::getenv("ROOTS_RAX_MESH_TMA");return s&&std::strcmp(s,"1")==0;
+}
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept;
 extern "C" bool roots_rax_attention_enabled() noexcept;
 extern "C" bool roots_rax_attention_mesh_enabled() noexcept;

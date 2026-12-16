@@ -127,7 +127,11 @@ void reply(const Completion& c){
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes
         <<" rax_attention_submitted_pages="<<c.attention_stats.submitted_pages
         <<" rax_kv_mesh_nodes="<<c.attention_stats.mesh_nodes
-        <<" rax_kv_mesh_segments="<<c.attention_stats.mesh_segments;
+        <<" rax_kv_mesh_segments="<<c.attention_stats.mesh_segments
+        <<" rax_kv_tma_host_submissions="<<c.attention_stats.tma_nodes
+        <<" rax_kv_tma_fallback_nodes="<<c.attention_stats.tma_fallback_nodes
+        <<" rax_kv_tma_map_hits="<<c.attention_stats.tma_map_hits
+        <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes;
     if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
         <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
         <<" kv_committed_bytes="<<c.kv_stats.committed_bytes

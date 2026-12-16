@@ -3,6 +3,7 @@
 #include "roots-rax-attention-hook.h"
 #include "../rax-reference/attention-evaluation.cuh"
 #include "../rax-reference/kv-mesh.cuh"
+#include "../rax-reference/kv-mesh-tma.cuh"
 #include <cstdlib>
 #include <climits>
 #include <cstring>
@@ -83,12 +84,24 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     p.dk=int(q->ne[0]);p.dv=int(v->ne[0]);p.tokens=int(k->ne[1]);p.heads=int(q->ne[2]);
     p.key_heads=int(k->ne[2]);p.value_heads=int(v->ne[2]);p.mask_heads=int(mask->ne[2]);
     p.scale=params[0];p.softcap=params[2];
-    p.segments=mesh::segment_count(p.tokens,p.heads,p.dv,ggml_cuda_info().devices[ctx.device].nsm);
+    (void)parallel; // merged test-only launch_parallel is now mesh::launch
+    const bool requested=roots_rax_attention_tma_requested();
+    mesh::tma::Plan tma_plan{};
+    const auto before=mesh::tma::map_stats();
+    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan);
+    const auto after=mesh::tma::map_stats();
+    roots_attention_stats.tma_map_hits+=after.hits-before.hits;
+    roots_attention_stats.tma_map_encodes+=after.encodes-before.encodes;
+    if(requested&&!use_tma)++roots_attention_stats.tma_fallback_nodes;
+    p.segments=mesh::segment_count(p.tokens,use_tma?p.heads/tma_plan.group:p.heads,p.dv,
+        ggml_cuda_info().devices[ctx.device].nsm);
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
-    CUDA_CHECK(parallel?mesh::launch_parallel(p,count?scratch.get():nullptr,ctx.stream()):
-        mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
+    if(use_tma){
+        CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream()));
+        ++roots_attention_stats.tma_nodes;
+    }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
     ++roots_attention_stats.submitted_nodes;
     roots_attention_stats.submitted_pages+=std::uint64_t(1+(p.tokens-1)/int(roots::rax2::attention::page_tokens))*p.heads;
     ++roots_attention_stats.mesh_nodes;
