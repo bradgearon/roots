@@ -13,7 +13,7 @@ class DiskMemo {
     static constexpr uint64_t bank_magic=0x32424f584152ull,record_magic=0x324f50584152ull;
     static constexpr uint64_t bank_bytes=32ull*1024*1024;
     static constexpr size_t max_records=4096,max_payload=2*1024*1024;
-    using BankHeader=std::array<uint64_t,7>; // magic, bank extent, banks, generation, used, count, seal
+    using BankHeader=std::array<uint64_t,8>; // magic, bank extent, banks, generation, used, count, route seal, header seal
     using Record=std::array<uint64_t,14>; // magic, generation, fingerprint, key[6], nx,ny,xhash,yhash,seal
     struct Bank{uint64_t generation=0,used=sizeof(BankHeader),count=0;bool dirty=false;};
     struct Ref{unsigned bank;uint64_t offset;Key key;uint64_t nx,ny,xhash,yhash;};
@@ -22,13 +22,13 @@ class DiskMemo {
     std::unordered_multimap<uint64_t,Ref> index_;
     std::vector<uint8_t> scratch_;
     unsigned current_=0;
-    uint64_t generation_=0;
+    uint64_t generation_=0,route_seal_=0;
     bool dirty_=false;
     template<class T> static uint64_t seal(const T& a){return persist::checksum(a.data(),sizeof(a)-8);}
     uint64_t base(unsigned b)const{return uint64_t(b)*bank_bytes;}
     void publish(unsigned b){
         auto& x=banks_[b];
-        BankHeader h{bank_magic,bank_bytes,banks_.size(),x.generation,x.used,x.count,0};h.back()=seal(h);
+        BankHeader h{bank_magic,bank_bytes,banks_.size(),x.generation,x.used,x.count,route_seal_,0};h.back()=seal(h);
         file_.write(base(b),h.data(),sizeof(h));
     }
     void erase_bank(unsigned b){
@@ -46,7 +46,7 @@ class DiskMemo {
         BankHeader h{};
         if(!file_.read(base(b),h.data(),sizeof(h))||h[0]!=bank_magic||h[1]!=bank_bytes||
            h[2]!=banks_.size()||!h[3]||h[4]<sizeof(h)||h[4]>bank_bytes||
-           h[5]>max_records||h.back()!=seal(h))return;
+           h[5]>max_records||h[6]!=route_seal_||h.back()!=seal(h))return;
         auto& bank=banks_[b];bank.generation=h[3];
         for(uint64_t i=0;i<h[5];++i){
             if(bank.used>h[4]||h[4]-bank.used<sizeof(Record))break;
@@ -61,20 +61,23 @@ class DiskMemo {
         if(bank.generation>generation_){generation_=bank.generation;current_=b;}
     }
 public:
-    DiskMemo(const std::filesystem::path& path,uint64_t budget,bool restore):file_(path),
-        banks_(size_t(std::clamp<uint64_t>(budget/bank_bytes,1,32))){
+    DiskMemo(const std::filesystem::path& path,uint64_t budget,bool restore,uint64_t route_seal):file_(path),
+        banks_(size_t(std::clamp<uint64_t>(budget/bank_bytes,1,32))),route_seal_(route_seal){
         // Cache identity and numerical route profile are checked by the
         // resident owner before this object is allowed to restore records.
         // Read headers even on reset, so a newly written generation never
         // aliases a previously committed one.
-        for(unsigned b=0;b<banks_.size();++b)scan(b);
-        if(!restore){
+        if(restore)for(unsigned b=0;b<banks_.size();++b)scan(b);
+        if(!restore||!generation_){
             index_.clear();for(auto& b:banks_)b={};
             // Invalidate all bank headers; the existing sparse file is
             // reused, and old payloads cannot be rediscovered.
             const BankHeader zero{};
-            for(unsigned b=0;b<banks_.size();++b)file_.write(base(b),zero.data(),sizeof(zero));
-            file_.flush();current_=0;generation_=0;
+            if(file_.size()){
+                for(unsigned b=0;b<banks_.size();++b)file_.write(base(b),zero.data(),sizeof(zero));
+                file_.flush();
+            }
+            current_=0;generation_=0;
         }
         if(!generation_)rotate();
     }
@@ -110,9 +113,10 @@ public:
     }
     // Only call after the corresponding qualified numerical route profile
     // has been flushed. A crash before publication discards the tail.
-    void commit(){
-        if(!dirty_)return;
-        for(unsigned b=0;b<banks_.size();++b)if(banks_[b].dirty)publish(b);
+    void commit(uint64_t route_seal){
+        const bool changed=route_seal_!=route_seal;route_seal_=route_seal;
+        if(!dirty_&&!changed)return;
+        for(unsigned b=0;b<banks_.size();++b)if(banks_[b].generation&&(banks_[b].dirty||changed))publish(b);
         file_.flush();
         for(auto& b:banks_)b.dirty=false;
         dirty_=false;
