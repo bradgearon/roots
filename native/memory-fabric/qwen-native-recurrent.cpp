@@ -275,6 +275,28 @@ int main(int argc,char** argv){
                 }
             }
         }
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+        // Admission remains the existing explicit numerical route policy.
+        // Memo uses the same ordered projection and never changes sampling.
+        const bool memo_route=opts.rax_projection==t::rax_projection_policy::q8_1_ordered||
+            std::any_of(opts.rax_shape_rules.begin(),opts.rax_shape_rules.end(),
+                [](const auto& rule){return rule.policy==t::rax_projection_policy::q8_1_ordered;});
+        size_t memo_mib=memo_route?64:0;
+        if(const auto* value=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB")){
+            const std::string raw(value);size_t used=0;const auto n=std::stoull(raw,&used);
+            require(!raw.empty()&&raw.front()!='-'&&used==raw.size()&&n<=SIZE_MAX/(1024ull*1024),"RAX operation memo budget");
+            memo_mib=memo_route?size_t(n):0;
+        }
+        exec.configure_rax_operation_memo(memo_mib*1024ull*1024);
+        // Capture the cache-aware graphs with the live flag off so dummy
+        // warmup vectors never consume slots.
+        auto log_memo=[&]{
+            if(!memo_mib)return;
+            const auto s=exec.rax_operation_memo_stats();
+            std::cerr<<"roots_audio_operation_memo=yes heads="<<heads<<" bytes="<<s.bytes
+                     <<" tensors="<<s.tensors<<" lookups="<<s.lookups<<" hits="<<s.hits<<"\n";
+        };
+#endif
         std::cerr<<"qwen_rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" heads="<<heads
                  <<" shape_rules="<<opts.rax_shape_rules.size()<<" group_limit="<<opts.rax_group_limit<<"\n";
         // List actual compiled projection geometries (including symbolic QKV
@@ -300,7 +322,7 @@ int main(int argc,char** argv){
             t::cuda_stats stats{};
             if(!graphs[i].ready()||!exec.replay(mem,graphs[i],stats)){
                 stats=exec.execute(mem,programs[i],bindings,t::cuda_route::compiled,true,opts,nullptr,&graphs[i]);
-                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_groups="<<stats.rax_groups<<" rax_max_group="<<stats.rax_max_group<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
+                std::cerr<<"qwen_graph_compiled index="<<i<<" launches="<<stats.launches<<" fused_swiglu="<<stats.fused_swiglu<<" fused_projection_activation="<<stats.fused_projection_activation<<" grouped_warp_reductions="<<stats.grouped_warp_reductions<<" rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" rax_projections="<<stats.rax_projections<<" rax_preparations="<<stats.rax_preparations<<" rax_prepared_reuses="<<stats.rax_prepared_reuses<<" rax_groups="<<stats.rax_groups<<" rax_max_group="<<stats.rax_max_group<<" rax_memo_projections="<<stats.rax_memo_projections<<" rax_fallbacks="<<stats.rax_fallbacks<<" grouped_projections="<<stats.grouped_projections<<" projection_chunks="<<stats.projection_chunks<<" aot_loads="<<stats.aot_loads<<" ptx_loads="<<stats.ptx_loads<<"\n";
             }
             require(!stats.payload_h2d&&!stats.payload_d2h,"session intermediate transfer");
             last_rax_projections=stats.rax_projections;last_rax_preparations=stats.rax_preparations;last_rax_reuses=stats.rax_prepared_reuses;
@@ -350,6 +372,10 @@ int main(int argc,char** argv){
         // Reset logical length. Old cache rows cannot be observed because the
         // dynamic attention kernel only reads [0,current_position].
         position=0;
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+        exec.enable_rax_operation_memo(true);
+        log_memo();
+#endif
         std::cerr<<"qwen_recurrent_ready=yes heads="<<heads<<" capacity="<<capacity<<" resident_bytes="<<total
                  <<" warm_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-warm_start).count()<<"\n";
         std::cout.write("RQT1",4).flush();
@@ -375,9 +401,19 @@ int main(int argc,char** argv){
 
         for(;;){
             char command=0;if(!std::cin.get(command)||command=='Q')break;
-            if(command=='R'){position=0;prefix=0;std::cout.put('K').flush();continue;}
+            if(command=='R'){
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                log_memo();
+#endif
+                position=0;prefix=0;std::cout.put('K').flush();continue;
+            }
             if(command=='M'){require(position>0,"empty session prefix");prefix=position;std::cout.put('K').flush();continue;}
-            if(command=='B'){require(prefix>0,"session prefix not initialized");position=prefix;std::cout.put('K').flush();continue;}
+            if(command=='B'){
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+                log_memo();
+#endif
+                require(prefix>0,"session prefix not initialized");position=prefix;std::cout.put('K').flush();continue;
+            }
             if(command=='T'){
                 require(heads==15&&vocab==2048&&predictor_tables.empty(),"predictor table configuration");
                 const uint64_t n=heads*vocab*d;
@@ -477,6 +513,9 @@ int main(int argc,char** argv){
             if(command=='S')std::cout.write(reinterpret_cast<const char*>(h.data()),d*4);
             std::cout.write(reinterpret_cast<const char*>(scores.data()),vocab*4).flush();
         }
+#ifdef ROOTS_TENSOR_RAX_RUNTIME
+        log_memo();
+#endif
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }
