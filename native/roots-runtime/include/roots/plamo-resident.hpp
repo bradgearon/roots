@@ -157,6 +157,12 @@ inline double select_fraction(const GgufDirectory& dir,const dma::VulkanDevice& 
     }
 }
 #endif
+// Embedded clients supply an app-private storage root and the loaded
+// library build identity; executables keep their existing defaults.
+struct ResidentOptions {
+    std::filesystem::path cache_directory;
+    std::string build_identity;
+};
 class Resident {
 #ifdef ROOTS_MOBILE_VULKAN
     std::unique_ptr<dma::VulkanDevice> device_;
@@ -169,6 +175,7 @@ class Resident {
     std::unique_ptr<roots::rax2::persist::Store> persistent_;
     uint64_t prompt_limit_=0,operation_limit_=0,queue_budget_=0,profile_cap_=0;
     uint64_t persisted_op_revision_=0,persisted_prompt_revision_=0;
+    size_t restored_operation_records_=0;
     std::vector<uint8_t> persisted_routes_;
     std::filesystem::path cache_root_,plan_path_;
     std::string model_id_,base_identity_;
@@ -184,15 +191,15 @@ class Resident {
     }
     static constexpr uint32_t profile_magic=0x33505852u;
     void initialize_identity(const std::filesystem::path& path,const GgufDirectory& dir,
-                             std::string_view selection,unsigned context,std::ostream& log){
+                             std::string_view selection,unsigned context,std::ostream& log,const ResidentOptions& options){
 #ifdef __linux__
         namespace cache=roots::rax2::resident_cache;
-        cache_root_=cache::directory(path);
+        cache_root_=cache::enabled()&&!options.cache_directory.empty()?options.cache_directory:cache::directory(path);
         if(cache_root_.empty())return;
         try{
             cache::private_directory(cache_root_);dir.check_source();
             model_id_=cache::content_id(path,cache_root_,log);dir.check_source();
-            auto binary_id=cache::content_id("/proc/self/exe",cache_root_,log);
+            auto binary_id=options.build_identity.empty()?cache::content_id("/proc/self/exe",cache_root_,log):options.build_identity;
             std::ostringstream config;
             config<<"ROOTS-DENSE-RAX-CACHE-3|"<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
             const char* exact=std::getenv("ROOTS_RAX_CPU_FP32");
@@ -216,7 +223,7 @@ class Resident {
             cache_root_.clear();plan_path_.clear();base_identity_.clear();
         }
 #else
-        (void)path;(void)dir;(void)selection;(void)context;(void)log;
+        (void)path;(void)dir;(void)selection;(void)context;(void)log;(void)options;
 #endif
     }
     void initialize_archive(const std::filesystem::path& path,unsigned context,unsigned batch,std::ostream& log){
@@ -254,6 +261,7 @@ class Resident {
                 [&](const auto& tokens,size_t count,const uint8_t* data,size_t n){
                     return session_->import_checkpoint(tokens,count,data,n);
                 });
+            restored_operation_records_=restored;
             persistent_->mark_profile_restored(routes_restored);
             if(routes_restored){
                 persisted_routes_=provider_->qualified_routes();
@@ -304,7 +312,7 @@ class Resident {
     }
 public:
     Resident(const std::filesystem::path& path,std::string_view selection,
-             uint64_t requested_budget,unsigned threads,unsigned context,std::ostream& log=std::clog){
+             uint64_t requested_budget,unsigned threads,unsigned context,std::ostream& log=std::clog,const ResidentOptions& options={}){
         const auto select=ep::parse(selection);
         workers_=worker_count(threads);
         ram_free_=available_ram();
@@ -327,7 +335,7 @@ public:
 #else
         if(select.device==ep::Device::gpu)throw std::runtime_error("Vulkan not built");
 #endif
-        initialize_identity(path,dir,selection,context,log);
+        initialize_identity(path,dir,selection,context,log,options);
 #ifdef ROOTS_MOBILE_VULKAN
         if(device_){
             if(select.device==ep::Device::gpu)fraction=1;
@@ -422,8 +430,8 @@ public:
         else if(disk)log<<"roots_rax_persistent_cache=no reason=memory_headroom"<<std::endl;
     }
     ~Resident(){save_memos();}
-    Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={}){
-        auto result=session_->complete(prompt,limit,progress);
+    Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={},const TextCallback& text_callback={}){
+        auto result=session_->complete(prompt,limit,progress,text_callback);
         save_memos();
         return result;
     }
@@ -432,5 +440,8 @@ public:
     const er::Pool& memory()const{return *pool_;}
     const er::Provider& execution()const{return *provider_;}
     unsigned workers()const{return workers_;}
+    bool persistent_cache_enabled()const{return persistent_&&!persistent_->failed();}
+    uint64_t restored_checkpoints()const{return persistent_?persistent_->kv_restored():0;}
+    size_t restored_operation_records()const{return restored_operation_records_;}
 };
 }
