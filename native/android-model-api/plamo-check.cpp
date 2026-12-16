@@ -143,7 +143,12 @@ static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vec
     resident.session().model().reset();auto warm=resident.session().model().step(1);
     check(cold==warm&&resident.execution().operation_memo().hits()>before&&resident.execution().cpu_rows()==rows_before,
           "exact projection memo bypass");
-    auto first=resident.complete("hello",2),second=resident.complete("hello",2);
+    std::string streamed;
+    auto first=resident.complete("hello",2,{},[&](std::string_view prefix){
+        check(prefix.starts_with(streamed),"stream prefix order");streamed=prefix;
+    });
+    check(streamed==first.text,"native streamed text parity");
+    auto second=resident.complete("hello",2);
     check(second.prefill_tokens_reused==second.prompt_tokens.size()&&first.tokens==second.tokens,
           "complete prompt checkpoint replay");
     auto extension=resident.complete("hello<|plamo:tag|>he",2);
