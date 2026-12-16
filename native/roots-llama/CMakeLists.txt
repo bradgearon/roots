@@ -454,7 +454,7 @@ endif()
 
 # User-facing native generator; reuse the proven scheduler/omission binding.
 if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
-  add_library(roots-rax-live-runtime STATIC ../rax-reference/rax-runtime.cu)
+  add_library(roots-rax-live-runtime STATIC ../../sdk/src/rax/rax-runtime.cu)
   set_target_properties(roots-rax-live-runtime PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_link_libraries(roots-rax-live-runtime PUBLIC CUDA::cudart)
   include("${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference/native-executable-cache.cmake")
@@ -502,7 +502,7 @@ endif()
 if(WIN32 AND ROOTS_LLAMA_RCT_PROBE AND ROOTS_LLAMA_LIVE_GRAPH AND ROOTS_LLAMA_CUDA)
   add_executable(rax-ingress-check
     ../rax-reference/rax-ingress-check.cpp
-    ../rax-reference/rax-runtime.cu
+    ../../sdk/src/rax/rax-runtime.cu
     ../rax-reference/rcp1-ingress.cu
     ../rax-reference/qk-ingress.cu)
   target_compile_features(rax-ingress-check PRIVATE cxx_std_20)
@@ -573,7 +573,7 @@ if(ROOTS_LLAMA_RAX_PROBE)
     # Compile numerical CUDA code once, independently from the host's
     # persistence/console/worker logic. Hash the actual linked library
     # for cache compatibility, including this normal in-tree build.
-    add_library(roots-rax-live-numerics STATIC ../rax-reference/rax-runtime.cu)
+    add_library(roots-rax-live-numerics STATIC ../../sdk/src/rax/rax-runtime.cu)
     set_target_properties(roots-rax-live-numerics PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     target_compile_definitions(roots-rax-live-numerics PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN ROOTS_LLAMA_LIVE_GRAPH ROOTS_LLAMA_WEIGHT_VMM)
     target_link_libraries(roots-rax-live-numerics PRIVATE CUDA::cuda_driver CUDA::cudart CUDA::nvrtc Threads::Threads)
