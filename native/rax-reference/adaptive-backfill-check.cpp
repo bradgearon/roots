@@ -58,6 +58,33 @@ int main()try{
             ++cases;
         }
     }
+    // A full Laguna-scale pool with an initially unranked placement must
+    // match a fresh warm load after a single request-boundary refresh.
+    {
+        constexpr std::size_t entries=78*256,capacity=7552;
+        std::vector<std::uint64_t> heat(entries,0);
+        std::vector<unsigned char> resident(entries,0);
+        Slots slots(entries,capacity);
+        for(std::size_t e=0;e<capacity;++e){slots.claim(e);resident[e]=1;}
+        std::vector<std::size_t> target;
+        for(std::size_t e=4096;e<4096+capacity;++e){target.push_back(e);heat[e]=100;}
+        const auto moves=reconcile_profile(target,heat,resident,capacity);
+        need(moves.incoming.size()==4096&&moves.outgoing.size()==4096&&moves.retained==capacity-4096);
+        for(auto e:moves.outgoing){need(resident[e]);resident[e]=0;slots.release(e);}
+        slots.check(resident);
+        for(auto e:moves.incoming){need(!resident[e]);slots.claim(e);resident[e]=1;}
+        slots.check(resident);
+        for(std::size_t e=0;e<entries;++e)need(bool(resident[e])==(e>=4096&&e<4096+capacity));
+        const auto again=reconcile_profile(target,heat,resident,capacity);
+        need(again.incoming.empty()&&again.outgoing.empty()&&again.retained==capacity);
+        // Partial profile should reuse free capacity before evicting.
+        const auto partial=reconcile_profile({2,3},{0,0,4,5,0},{1,0,0,0,0},3);
+        need(partial.incoming.size()==2&&partial.outgoing.empty());
+        // Shrink or growth uses the newly ranked target, not stale slots.
+        const auto changed=reconcile_profile({3,4},{1,1,2,8,9},{1,1,0,0,0},2);
+        need(changed.incoming.size()==2&&changed.outgoing.size()==2);
+        ++cases;
+    }
     // Multiple replacements of the same physical pool slots.
     Slots ledger(16,3);std::vector<unsigned char> resident(16);
     for(unsigned e=0;e<3;++e){ledger.claim(e);resident[e]=1;}

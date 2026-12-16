@@ -76,6 +76,44 @@ inline std::vector<Replacement> choose_interleaved(const std::vector<std::uint64
     }
     return out;
 }
+// Converge to the same hot set as a fresh process restoring the
+// profile, preserving copies that already belong to the target.
+struct ProfileMoves {
+    std::vector<std::size_t> incoming,outgoing;
+    std::size_t retained=0;
+};
+inline ProfileMoves reconcile_profile(const std::vector<std::size_t>& order,
+        const std::vector<std::uint64_t>& heat,const std::vector<unsigned char>& resident,
+        std::size_t capacity){
+    if(heat.size()!=resident.size()||capacity>resident.size()||order.size()>capacity)
+        throw std::invalid_argument("profile reconciliation geometry");
+    std::vector<unsigned char> wanted(resident.size(),0);
+    ProfileMoves out;
+    for(auto e:order){
+        if(e>=resident.size()||wanted[e]||!heat[e])throw std::invalid_argument("profile target identity");
+        wanted[e]=1;
+        if(resident[e])++out.retained;
+        else out.incoming.push_back(e);
+    }
+    std::vector<std::size_t> cold;
+    std::size_t used=0;
+    for(std::size_t e=0;e<resident.size();++e){
+        if(resident[e]>1)throw std::invalid_argument("profile resident flag");
+        if(resident[e]){
+            ++used;
+            if(!wanted[e])cold.push_back(e);
+        }
+    }
+    if(used>capacity)throw std::invalid_argument("profile pool extent");
+    const auto free=capacity-used;
+    const auto victims=out.incoming.size()>free?out.incoming.size()-free:0;
+    if(victims>cold.size())throw std::logic_error("profile replacement extent");
+    std::sort(cold.begin(),cold.end(),[&](auto a,auto b){
+        return heat[a]!=heat[b]?heat[a]<heat[b]:a>b;
+    });
+    out.outgoing.assign(cold.begin(),cold.begin()+victims);
+    return out;
+}
 // A claim is an allocated or in-flight slot, not proof that its
 // address has been published. The caller must retire the old table
 // before releasing a slot, and both copy lanes before publishing it.
