@@ -3,6 +3,7 @@
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
+#include "stock-projection-memo.h"
 #include "../computational-tensor/shared-projection-memo.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
@@ -101,6 +102,8 @@ class ResidentModel {
     std::unique_ptr<DenseRax> dense_rax_;
     using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
     std::unique_ptr<DenseMemo> dense_memo_;
+    std::unique_ptr<roots::rax2::stock_memo::Cache> stock_memo_;
+    std::string stock_memo_reason_="not_requested";
     std::filesystem::path dense_persist_directory_;
     bool dense_memo_retire_pending_=false;
     bool dense_exact_cache_requested()const{
@@ -1043,6 +1046,11 @@ private:
             DenseMemo* memo;
             ~MemoWindowEnd(){if(memo)memo->set_window(false);}
         } memo_window_end{dense_memo_.get()};
+        struct StockWindowEnd{
+            roots::rax2::stock_memo::Cache* memo;
+            ~StockWindowEnd(){if(memo)memo->set_window(false);}
+        } stock_window_end{stock_memo_.get()};
+        if(stock_memo_)stock_memo_->set_window(false);
         if(dense_memo_)dense_memo_->set_window(false);
         const bool full_dense_memo=dense_memo_&&dense_exact_cache_requested();
         auto feed=[&](Token token){
@@ -1052,6 +1060,9 @@ private:
                 dense_memo_->set_window(position>=input.size()-1&&
                     (full_dense_memo||position-(input.size()-1)<dense_memo_->window())&&
                     !roots::rax2::cognition::active);
+            if(stock_memo_)stock_memo_->set_window(position>=input.size()-1&&
+                position-(input.size()-1)<stock_memo_->window()&&
+                !roots::rax2::cognition::active);
             if(executor)executor->memo_prefill(position<input.size());
              grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
@@ -1144,7 +1155,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();kv_owner_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
+        context_.reset();kv_owner_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -1259,6 +1270,7 @@ private:
         kv_owner_.reset();
         live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
         if(dense_rax_)dense_rax_->reset_backend_stream();
+        if(stock_memo_)stock_memo_->reset_stream();
     }
     // Reuse the same bounded exact sequence-state memo as the routed
     // connector. Saving a full KV prefix avoids both CPU and GPU weights
@@ -1301,6 +1313,61 @@ private:
         if(memo_)memo_->clear();
         if(!memo_qualified_)memo_.reset();
         reset();
+    }
+    void qualify_stock_memo(const char* path){
+        const auto* opt=std::getenv("ROOTS_RAX_STOCK_MEMO");
+        if(!opt||std::string_view(opt)!="1")return;
+        if(dense_rax_||dense_memo_||dense_pager_||!dense_gpu_layers_||
+           roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled()){
+            stock_memo_reason_="ineligible_route";return;
+        }
+        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto budget=setting?policy::parse_memo_mib(setting):64*policy::mib;
+        if(!budget){stock_memo_reason_="explicit_zero_budget";return;}
+        dense_startup_phase("stock_operation_cache_qualification");
+        const auto sample=tokenize("Explain why a clock measures time.");
+        const auto n=unsigned(std::min<std::size_t>(32,capacity_>sample.size()?capacity_-sample.size():0));
+        if(n<4){stock_memo_reason_="context";return;}
+        std::vector<Token> positions;
+        std::vector<std::vector<float>> logits;
+        (void)generate(catalog_,nullptr,sample,n); // warm the unchanged stock graph
+        const auto reference=generate(catalog_,nullptr,sample,n,[&](std::size_t,Token t,const float* l){
+            positions.push_back(t);logits.emplace_back(l,l+nv_);
+        });
+        try{
+            recreate_dense_context();
+            stock_memo_=std::make_unique<roots::rax2::stock_memo::Cache>(path,budget);
+            context_=make_dense_context(capacity_);
+            (void)generate(catalog_,nullptr,sample,n); // capture, not timed
+            stock_memo_->clear();
+            bool exact=true;
+            double cold=0,warm=0;std::uint64_t hits=0,lookups=0;
+            for(unsigned pass=0;pass<2;++pass){
+                std::size_t seen=0;
+                const auto before=stock_memo_->stats();
+                const auto trial=generate(catalog_,nullptr,sample,n,[&](std::size_t pos,Token t,const float* l){
+                    if(pos>=positions.size()||positions[pos]!=t||std::memcmp(l,logits[pos].data(),nv_*sizeof(float)))exact=false;
+                    ++seen;
+                });
+                const auto after=stock_memo_->stats();
+                exact=exact&&seen==positions.size()&&trial.tokens==reference.tokens&&
+                    trial.stopped==reference.stopped&&trial.decoded_tokens==reference.decoded_tokens;
+                if(pass){warm=trial.decode_ms;hits=after.hits-before.hits;lookups=after.lookups-before.lookups;}
+                else cold=trial.decode_ms;
+            }
+            const bool speed=reference.decode_ms>0&&cold>0&&warm>0&&
+                cold<=reference.decode_ms*1.05&&warm<=reference.decode_ms*1.01&&warm<cold*0.99;
+            stock_memo_reason_=!exact?"logit_mismatch":!hits?"no_replay_hits":!speed?"minimum_cache_throughput":"qualified";
+            std::cout<<"rax_stock_memo_qualification="<<(exact&&hits&&speed?"exact":"disabled")
+                <<" reason="<<stock_memo_reason_<<" stock_ms="<<reference.decode_ms<<" cold_ms="<<cold
+                <<" warm_ms="<<warm<<" replay_hits="<<hits<<" replay_lookups="<<lookups<<std::endl;
+            if(exact&&hits&&speed){stock_memo_->clear();return;}
+            recreate_dense_context();stock_memo_.reset();context_=make_dense_context(capacity_);
+        }catch(const std::exception& e){
+            recreate_dense_context();stock_memo_.reset();context_=make_dense_context(capacity_);
+            stock_memo_reason_="exception";
+            std::cerr<<"rax_stock_memo_qualification=disabled reason="<<e.what()<<std::endl;
+        }
     }
     void enable_dense_persistence(){
 #ifdef _WIN32
@@ -1750,7 +1817,8 @@ private:
             need(control.tokens==stock.tokens&&control.stopped==stock.stopped&&qualification_values_>0,"stock control repeat qualification");
             dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":known_slow?"cached_minimum_throughput":"cpu_memory_fallback";
             std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route=stock_projection"<<std::endl;
-            qualify_dense_prefill();qualify_dense_prompt_memo();reset();qualified_=true;return;
+            qualify_dense_prefill();qualify_dense_prompt_memo();
+            qualify_stock_memo(path);reset();qualified_=true;return;
         }
         // The audit only needs three samples per projection. Separately
         // qualify sustained generation without retaining full vocabulary logits.
@@ -2079,6 +2147,7 @@ private:
             dense_memo_->admit();
         }
         enable_dense_persistence();
+        if(!dense_rax_)qualify_stock_memo(path);
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -2172,6 +2241,7 @@ public:
             live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
             context_=make_dense_context(capacity_);
         }
+        const auto stock_before=stock_memo_?stock_memo_->stats():roots::rax2::stock_memo::Cache::Stats{};
         const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;
         const auto sparse_before=dense_rax_?dense_rax_->sparse_stats():rt::SparseQ6Stats{};
@@ -2217,6 +2287,13 @@ public:
             // real request if fewer than 0.1% of lookups hit.
             if(catalog_.dense&&!dense_memo_->tensor_local()&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
                 dense_memo_retire_pending_=true;
+        }
+        if(stock_memo_){
+            const auto after=stock_memo_->stats(true);
+            result.dense_memo_telemetry=true;
+            result.dense_memo_lookups=after.lookups-stock_before.lookups;
+            result.dense_memo_hits=after.hits-stock_before.hits;
+            result.dense_memo_bytes=stock_memo_->bytes();result.dense_memo_used_bytes=after.used_bytes;
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
             const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
