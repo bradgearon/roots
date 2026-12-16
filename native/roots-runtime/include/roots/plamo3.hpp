@@ -121,7 +121,7 @@ public:
     Ref make(isa::dtype type,uint64_t rows,uint64_t cols,bool writable=true,bool vector=false,const std::string& endpoint={}){
         need(rows&&cols&&rows<=isa::max_work/cols,"PLaMo buffer geometry");
         auto n=isa::storage_bytes(type,rows*cols),aligned=(n+3)/4*4;
-        auto a=f_.allocate(endpoint.empty()?endpoint_:endpoint,aligned);
+        auto a=f_.allocate(endpoint.empty()?endpoint_:endpoint,endpoint.empty()?aligned:n);
         try{owned_.push_back(a);}catch(...){f_.release(a);throw;}
         bytes+=aligned;
         mixed::Binding b{a.registration_id,a,n,writable};
