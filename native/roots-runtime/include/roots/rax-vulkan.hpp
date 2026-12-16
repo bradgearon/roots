@@ -18,70 +18,6 @@ class VulkanDevice {
     uint32_t family_=0,heap_index_=0,api_version_=VK_API_VERSION_1_0;uint64_t heap_=0,range_=0;
     bool memory_budget_=false;
     uint32_t subgroup_size_=0;
-    void open_native_cache(const VulkanDevice& device,const VkPhysicalDeviceProperties& props){
-        constexpr size_t cap=16*1024*1024;
-        std::vector<unsigned char> data;
-        const char* enabled=std::getenv("ROOTS_RAX_NATIVE_CACHE");
-        if(!enabled||std::string_view(enabled)!="0"){
-            try{
-                std::filesystem::path dir;
-                if(const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE_DIR");p&&*p)dir=p;
-                else if(const auto* p=std::getenv("ROOTS_RAX_PERSIST_DIR");p&&*p)dir=std::filesystem::path(p)/"native";
-                if(!dir.empty()){
-                    roots::mobile::Sha256 key;
-                    key.add(roots_rax_projection_spv,sizeof(roots_rax_projection_spv));
-                    key.add(roots_rax_subgroup_spv,sizeof(roots_rax_subgroup_spv));
-                    key.add(roots_rax_gemm_spv,sizeof(roots_rax_gemm_spv));
-                    key.add(props.pipelineCacheUUID,VK_UUID_SIZE);key.add(&props.driverVersion,sizeof(props.driverVersion));
-                    auto subgroup=device.subgroup_size();key.add(&subgroup,sizeof(subgroup));
-                    native_cache_path_=dir/(key.finish()+".vkcache");
-                    std::ifstream f(native_cache_path_,std::ios::binary);
-                    char magic[8]{};uint64_t n=0;std::string digest(64,'0');
-                    if(f.read(magic,8)&&std::string_view(magic,8)=="RAXVK001"&&
-                       f.read(reinterpret_cast<char*>(&n),8)&&n>=sizeof(VkPipelineCacheHeaderVersionOne)&&n<=cap&&f.read(digest.data(),64)){
-                        data.resize(size_t(n));
-                        if(!f.read(reinterpret_cast<char*>(data.data()),std::streamsize(n))||f.peek()!=std::char_traits<char>::eof())data.clear();
-                        if(!data.empty()){
-                            roots::mobile::Sha256 h;h.add(data.data(),data.size());
-                            VkPipelineCacheHeaderVersionOne head{};std::memcpy(&head,data.data(),sizeof(head));
-                            if(h.finish()!=digest||head.headerSize<sizeof(head)||head.headerSize>data.size()||
-                               head.headerVersion!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE||head.vendorID!=props.vendorID||
-                               head.deviceID!=props.deviceID||std::memcmp(head.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE))data.clear();
-                        }
-                    }
-                }
-            }catch(const std::exception&){data.clear();native_cache_path_.clear();}
-        }
-        VkPipelineCacheCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-        pc.initialDataSize=data.size();pc.pInitialData=data.empty()?nullptr:data.data();
-        auto status=vkCreatePipelineCache(d_,&pc,nullptr,&native_cache_);
-        if(status!=VK_SUCCESS&&!data.empty()){
-            data.clear();pc.initialDataSize=0;pc.pInitialData=nullptr;
-            status=vkCreatePipelineCache(d_,&pc,nullptr,&native_cache_);
-        }
-        if(status!=VK_SUCCESS)native_cache_=VK_NULL_HANDLE;
-        if(native_cache_&&!data.empty())std::clog<<"roots_rax_native_executable=disk_hit bytes="<<data.size()<<std::endl;
-    }
-    void save_native_cache()noexcept{
-        if(!native_cache_||!native_cache_dirty_||native_cache_path_.empty())return;
-        try{
-            size_t n=0;if(vkGetPipelineCacheData(d_,native_cache_,&n,nullptr)!=VK_SUCCESS||
-               n<sizeof(VkPipelineCacheHeaderVersionOne)||n>16*1024*1024)return;
-            std::vector<unsigned char> data(n);
-            if(vkGetPipelineCacheData(d_,native_cache_,&n,data.data())!=VK_SUCCESS||!n)return;
-            data.resize(n);roots::mobile::Sha256 hash;hash.add(data.data(),data.size());auto digest=hash.finish();
-            std::error_code ec;std::filesystem::create_directories(native_cache_path_.parent_path(),ec);if(ec)return;
-            auto tmp=native_cache_path_;
-            tmp+=".tmp-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(reinterpret_cast<uintptr_t>(this));
-            std::ofstream f(tmp,std::ios::binary|std::ios::trunc);
-            const uint64_t size=data.size();f.write("RAXVK001",8);f.write(reinterpret_cast<const char*>(&size),8);
-            f.write(digest.data(),64);f.write(reinterpret_cast<const char*>(data.data()),std::streamsize(data.size()));f.close();
-            if(!f){std::filesystem::remove(tmp,ec);return;}
-            std::filesystem::rename(tmp,native_cache_path_,ec);
-            if(ec)std::filesystem::remove(tmp,ec);
-            else std::clog<<"roots_rax_native_executable=saved bytes="<<data.size()<<std::endl;
-        }catch(...){}
-    }
     void cleanup()noexcept{if(device_)vkDestroyDevice(device_,nullptr);if(instance_)vkDestroyInstance(instance_,nullptr);}
 public:
     VulkanDevice(){
@@ -189,6 +125,70 @@ class RaxVulkanExecutor {
     VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
     struct Push{uint32_t type,rows,cols,row0,wb,xb,yb,tokens;};
     struct Native{VkDescriptorBufferInfo desc;uint32_t delta;};
+    void open_native_cache(const VulkanDevice& device,const VkPhysicalDeviceProperties& props){
+        constexpr size_t cap=16*1024*1024;
+        std::vector<unsigned char> data;
+        const char* enabled=std::getenv("ROOTS_RAX_NATIVE_CACHE");
+        if(!enabled||std::string_view(enabled)!="0"){
+            try{
+                std::filesystem::path dir;
+                if(const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE_DIR");p&&*p)dir=p;
+                else if(const auto* p=std::getenv("ROOTS_RAX_PERSIST_DIR");p&&*p)dir=std::filesystem::path(p)/"native";
+                if(!dir.empty()){
+                    roots::mobile::Sha256 key;
+                    key.add(roots_rax_projection_spv,sizeof(roots_rax_projection_spv));
+                    key.add(roots_rax_subgroup_spv,sizeof(roots_rax_subgroup_spv));
+                    key.add(roots_rax_gemm_spv,sizeof(roots_rax_gemm_spv));
+                    key.add(props.pipelineCacheUUID,VK_UUID_SIZE);key.add(&props.driverVersion,sizeof(props.driverVersion));
+                    auto subgroup=device.subgroup_size();key.add(&subgroup,sizeof(subgroup));
+                    native_cache_path_=dir/(key.finish()+".vkcache");
+                    std::ifstream f(native_cache_path_,std::ios::binary);
+                    char magic[8]{};uint64_t n=0;std::string digest(64,'0');
+                    if(f.read(magic,8)&&std::string_view(magic,8)=="RAXVK001"&&
+                       f.read(reinterpret_cast<char*>(&n),8)&&n>=sizeof(VkPipelineCacheHeaderVersionOne)&&n<=cap&&f.read(digest.data(),64)){
+                        data.resize(size_t(n));
+                        if(!f.read(reinterpret_cast<char*>(data.data()),std::streamsize(n))||f.peek()!=std::char_traits<char>::eof())data.clear();
+                        if(!data.empty()){
+                            roots::mobile::Sha256 h;h.add(data.data(),data.size());
+                            VkPipelineCacheHeaderVersionOne head{};std::memcpy(&head,data.data(),sizeof(head));
+                            if(h.finish()!=digest||head.headerSize<sizeof(head)||head.headerSize>data.size()||
+                               head.headerVersion!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE||head.vendorID!=props.vendorID||
+                               head.deviceID!=props.deviceID||std::memcmp(head.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE))data.clear();
+                        }
+                    }
+                }
+            }catch(const std::exception&){data.clear();native_cache_path_.clear();}
+        }
+        VkPipelineCacheCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pc.initialDataSize=data.size();pc.pInitialData=data.empty()?nullptr:data.data();
+        auto status=vkCreatePipelineCache(d_,&pc,nullptr,&native_cache_);
+        if(status!=VK_SUCCESS&&!data.empty()){
+            data.clear();pc.initialDataSize=0;pc.pInitialData=nullptr;
+            status=vkCreatePipelineCache(d_,&pc,nullptr,&native_cache_);
+        }
+        if(status!=VK_SUCCESS)native_cache_=VK_NULL_HANDLE;
+        if(native_cache_&&!data.empty())std::clog<<"roots_rax_native_executable=disk_hit bytes="<<data.size()<<std::endl;
+    }
+    void save_native_cache()noexcept{
+        if(!native_cache_||!native_cache_dirty_||native_cache_path_.empty())return;
+        try{
+            size_t n=0;if(vkGetPipelineCacheData(d_,native_cache_,&n,nullptr)!=VK_SUCCESS||
+               n<sizeof(VkPipelineCacheHeaderVersionOne)||n>16*1024*1024)return;
+            std::vector<unsigned char> data(n);
+            if(vkGetPipelineCacheData(d_,native_cache_,&n,data.data())!=VK_SUCCESS||!n)return;
+            data.resize(n);roots::mobile::Sha256 hash;hash.add(data.data(),data.size());auto digest=hash.finish();
+            std::error_code ec;std::filesystem::create_directories(native_cache_path_.parent_path(),ec);if(ec)return;
+            auto tmp=native_cache_path_;
+            tmp+=".tmp-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(reinterpret_cast<uintptr_t>(this));
+            std::ofstream f(tmp,std::ios::binary|std::ios::trunc);
+            const uint64_t size=data.size();f.write("RAXVK001",8);f.write(reinterpret_cast<const char*>(&size),8);
+            f.write(digest.data(),64);f.write(reinterpret_cast<const char*>(data.data()),std::streamsize(data.size()));f.close();
+            if(!f){std::filesystem::remove(tmp,ec);return;}
+            std::filesystem::rename(tmp,native_cache_path_,ec);
+            if(ec)std::filesystem::remove(tmp,ec);
+            else std::clog<<"roots_rax_native_executable=saved bytes="<<data.size()<<std::endl;
+        }catch(...){}
+    }
     void cleanup()noexcept{
         if(fence_)vkDestroyFence(d_,fence_,nullptr);if(pool_)vkDestroyCommandPool(d_,pool_,nullptr);
         for(auto& [_,p]:pipelines_)vkDestroyPipeline(d_,p,nullptr);if(shader_)vkDestroyShaderModule(d_,shader_,nullptr);
