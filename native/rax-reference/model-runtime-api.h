@@ -1227,6 +1227,8 @@ private:
     void recreate_dense_context(){
         if(context_)llama_synchronize(context_.get());
         context_.reset();
+        kv_owner_.reset();
+        live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
         if(dense_rax_)dense_rax_->reset_backend_stream();
     }
     // Reuse the same bounded exact sequence-state memo as the routed
@@ -2218,7 +2220,7 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=no"<<std::endl;
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false){
         auto out=[&]{

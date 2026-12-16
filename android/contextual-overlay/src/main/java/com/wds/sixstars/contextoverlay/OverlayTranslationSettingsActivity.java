@@ -358,8 +358,8 @@ public final class OverlayTranslationSettingsActivity extends Activity {
         vulkan.setText(vulkanBuilt ? getString(R.string.roots_ui_vulkan_gpu_experimental_compare_latency_and) : getString(R.string.roots_ui_vulkan_gpu_not_included_in_this));
         vulkan.setTextColor(0xFFE5EFF4);
         vulkan.setEnabled(vulkanBuilt);
-        if(!vulkanBuilt && prefs.localVulkanEnabled()) prefs.setLocalVulkanEnabled(false);
-        vulkan.setChecked(prefs.localVulkanEnabled());
+        // A CPU-only APK must not overwrite the saved automatic preference.
+        vulkan.setChecked(vulkanBuilt&&prefs.localVulkanEnabled());
         vulkan.setOnCheckedChangeListener((button,checked)->prefs.setLocalVulkanEnabled(checked));
         content.addView(vulkan);
         content.addView(text(getString(R.string.roots_ui_cpu_thread_count_also_used_for), 13, 0xFFAAC8D4));
@@ -385,7 +385,7 @@ public final class OverlayTranslationSettingsActivity extends Activity {
             sample.setEnabled(false);
             long start=android.os.SystemClock.elapsedRealtime();
             String acceleration=prefs.desktopTranslationEnabled()?getString(R.string.roots_ui_automatic_paired_compute):
-                    getString(R.string.roots_ui_translation_threads,prefs.localVulkanEnabled()?getString(R.string.roots_ui_vulkan_requested):"CPU",prefs.localThreads());
+                    getString(R.string.roots_ui_translation_threads,prefs.localVulkanEnabled()?"RAX Auto":"RAX CPU",prefs.localThreadSetting()==0?prefs.localThreads():prefs.localThreadSetting());
             TranslationRuntime.provider(this).translate("Bonjour à tous!", "fr", prefs.targetLanguage(),
                 new TranslationProvider.Result(){
                 @Override public void partial(String text){runOnUiThread(()->{if(!isDestroyed())StreamText.reveal(preview,text);});}

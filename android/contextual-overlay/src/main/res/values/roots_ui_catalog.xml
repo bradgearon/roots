@@ -88,10 +88,10 @@
     <string name="roots_ui_inline_overlay_theme">"Inline overlay theme"</string>
     <string name="roots_ui_overlay_help">"Automatic mode places touch-through translated text over the original post body, without adding a card below it. Expansion controls open clipped translations. Likes, media, and post actions remain accessible. Longer translations are shortened to fit the original text area. Manual mode keeps the existing ⇄ controls."</string>
     <string name="roots_ui_local_inference_acceleration">"Local inference acceleration"</string>
-    <string name="roots_ui_vulkan_gpu_experimental_compare_latency_and">"Vulkan GPU (experimental; compare latency and output)"</string>
-    <string name="roots_ui_vulkan_gpu_not_included_in_this">"Vulkan GPU (not included in this APK)"</string>
+    <string name="roots_ui_vulkan_gpu_experimental_compare_latency_and">"RAX automatic CPU / Vulkan selection"</string>
+    <string name="roots_ui_vulkan_gpu_not_included_in_this">"RAX CPU (Vulkan not included in this APK)"</string>
     <string name="roots_ui_cpu_thread_count_also_used_for">"CPU thread count (also used for GPU fallback operations)"</string>
-    <string name="roots_ui_acceleration_help">"ARM-optimized CPU kernels are enabled in the standard ARM64 build. Use the same sample twice or three times per setting; exclude first model load, and check the output. GPU is opt-in because driver compatibility and speed vary."</string>
+    <string name="roots_ui_acceleration_help">"RAX measures CPU and Vulkan performance, keeps the fastest qualified device plan, and restores private computational caches across app restarts. Disable automatic GPU selection to use CPU only."</string>
     <string name="roots_ui_plamo_translation_connection_test">"PLaMo translation connection test"</string>
     <string name="roots_ui_sample_bonjour_a_tous">"Sample: Bonjour à tous!"</string>
     <string name="roots_ui_translating_with_plamo">"Translating with PLaMo…"</string>
@@ -164,7 +164,7 @@
     <string name="roots_ui_x_black">"X Black"</string>
     <string name="roots_ui_x_dim">"X Dim"</string>
     <string name="roots_ui_x_light">"X Light"</string>
-    <string name="roots_ui_auto_up_to_6">"Auto (up to 6)"</string>
+    <string name="roots_ui_auto_up_to_6">"Auto (hardware-selected)"</string>
     <string name="roots_ui_2_threads">"2 threads"</string>
     <string name="roots_ui_4_threads">"4 threads"</string>
     <string name="roots_ui_6_threads">"6 threads"</string>

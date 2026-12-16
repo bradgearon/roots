@@ -4,6 +4,9 @@ on:
     branches: ['feature/android-rct-rax-api']
     paths:
       - 'native/android-model-api/**'
+      - 'native/android-runtime/**'
+      - 'android/contextual-overlay/src/main/java/**'
+      - 'android/contextual-overlay/build.gradle.kts'
       - 'native/roots-runtime/**'
       - 'native/memory-fabric/**'
       - 'native/computational-tensor/**'
@@ -22,8 +25,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S native/android-model-api -B build/mobile-ref -G Ninja -DCMAKE_BUILD_TYPE=Release -DROOTS_MOBILE_HTTP=ON
-      - run: cmake --build build/mobile-ref --target roots-mobile-api roots-mobile-packed-check roots-mobile-dma-check roots-mobile-gguf-check roots-runtime-cli --parallel 2
+      - run: sudo apt-get update && sudo apt-get install -y glslc libvulkan-dev mesa-vulkan-drivers
+      - run: cmake -S native/android-model-api -B build/mobile-ref -G Ninja -DCMAKE_BUILD_TYPE=Release -DROOTS_MOBILE_HTTP=ON -DROOTS_MOBILE_VULKAN=ON
+      - run: cmake --build build/mobile-ref --target roots-mobile-api roots-mobile-packed-check roots-mobile-dma-check roots-mobile-gguf-check roots-mobile-plamo-check roots-runtime-cli --parallel 2
       - run: ctest --test-dir build/mobile-ref --output-on-failure
       - run: build/mobile-ref/roots-runtime/roots-runtime-cli runtime mixed
   android-arm64:
@@ -50,6 +54,8 @@ jobs:
           unzip -q build/ort.aar -d build/ort
           test -f build/ort/headers/onnxruntime_cxx_api.h
           test -f build/ort/jni/arm64-v8a/libonnxruntime.so
+      - name: Install native shader compiler
+        run: sudo apt-get update && sudo apt-get install -y glslc
       - name: Build Roots runtime and metadata only (no llama)
         shell: bash
         run: |
@@ -62,10 +68,20 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release -DROOTS_MOBILE_HTTP=ON \
             -DROOTS_MOBILE_GGUF=ON -DROOTS_MOBILE_VULKAN=ON "${ort_args[@]}"
-          cmake --build build/mobile-android --target roots-mobile-api roots-mobile-packed-check roots-mobile-dma-check roots-mobile-gguf-check roots-runtime-cli --parallel 2
+          cmake --build build/mobile-android --target roots-mobile-api roots-mobile-packed-check roots-mobile-dma-check roots-mobile-gguf-check roots-mobile-plamo-check roots-runtime-cli --parallel 2
           if grep -q "^build .*libllama" build/mobile-android/build.ninja; then echo "Unexpected llama build"; exit 1; fi
+          if [ "${{ matrix.profile }}" = core ]; then
+            cmake -S native/android-model-api/app -B build/mobile-jni -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared \
+              -DCMAKE_BUILD_TYPE=Release -DROOTS_APP_RAX_VULKAN=ON \
+              -DROOTS_MOBILE_GGML_DIR="$PWD/build/mobile-android/_deps/roots_ggml-src/ggml"
+            cmake --build build/mobile-jni --target roots_rax_translation --parallel 2
+            if grep -q "^build .*libllama" build/mobile-jni/build.ninja; then echo "Unexpected JNI llama build"; exit 1; fi
+          fi
           mkdir -p build/mobile-dist
-          cp build/mobile-android/roots-mobile-api build/mobile-android/roots-mobile-packed-check build/mobile-android/roots-mobile-dma-check build/mobile-android/roots-mobile-gguf-check build/mobile-android/roots-runtime/roots-runtime-cli build/mobile-dist/
+          if [ "${{ matrix.profile }}" = core ]; then cp build/mobile-jni/libroots_rax_translation.so build/mobile-dist/; fi
+          cp build/mobile-android/roots-mobile-api build/mobile-android/roots-mobile-packed-check build/mobile-android/roots-mobile-dma-check build/mobile-android/roots-mobile-gguf-check build/mobile-android/roots-mobile-plamo-check build/mobile-android/roots-runtime/roots-runtime-cli build/mobile-dist/
           if [ "${{ matrix.profile }}" = onnx ]; then cp build/ort/jni/arm64-v8a/libonnxruntime.so build/mobile-dist/; fi
           cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" build/mobile-dist/
       - uses: actions/upload-artifact@v4

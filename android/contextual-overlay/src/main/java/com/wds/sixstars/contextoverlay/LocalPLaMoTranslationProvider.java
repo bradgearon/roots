@@ -14,6 +14,11 @@ import java.security.MessageDigest;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.*;
 
 public final class LocalPLaMoTranslationProvider implements TranslationProvider {
@@ -24,9 +29,10 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
     private static long verifiedLength=-1, verifiedModified=-1;
     private static String loadedPath;
     private static boolean loadedVulkan;
+    private static int loadedThreads=-1;
     private static String loadedAcceleration="";
     public static boolean vulkanBuilt() {
-        try { return Native.vulkanBuilt(); } catch (LinkageError | RuntimeException e) { return false; }
+        try { return RootsRaxTranslationNative.vulkanBuilt(); } catch (LinkageError | RuntimeException e) { return false; }
     }
     private final Context app;
     private static final String TAG = "RootsPLaMo";
@@ -50,7 +56,7 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
             entry.put("elapsed_ms",Math.max(0,SystemClock.elapsedRealtime()-started));
             entry.put("detail",detail);
             if(queueMs>=0)entry.put("queue_ms",queueMs);
-            if(stats!=null&&stats.length==8){
+            if(stats!=null&&stats.length>=8){
                 entry.put("context_reused",stats[0]!=0);
                 entry.put("context_setup_ms",stats[1]);
                 entry.put("tokenize_ms",stats[2]);
@@ -59,6 +65,12 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
                 entry.put("prompt_tokens",stats[5]);
                 entry.put("sampled_tokens",stats[6]);
                 entry.put("threads",stats[7]);
+                if(stats.length>=9)entry.put("prefill_tokens_reused",stats[8]);
+                if(stats.length>=12){
+                    entry.put("operation_hits",stats[9]);
+                    entry.put("operation_lookups",stats[10]);
+                    entry.put("gpu_dispatches",stats[11]);
+                }
             }
             try(FileOutputStream stream=new FileOutputStream(log,true)){
                 stream.write((entry.toString()+"\n").getBytes(StandardCharsets.UTF_8));
@@ -102,7 +114,7 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
                     c.getSharedPreferences("roots_models",0).edit().putString("plamo_sha256",digest).apply();
                 }
                 if(file.isFile() && verify(c,file)){callback.completed("Model is installed.",null);return;}
-                if(loadedPath!=null) { Native.unload(); loadedPath=null; }
+                if(loadedPath!=null) { RootsRaxTranslationNative.unload(); loadedPath=null; }
                 verifiedLength=-1; verifiedModified=-1;
                 if(file.exists()&&!file.delete()) throw new IllegalStateException("Cannot replace model.");
                 stage="download_enqueue";
@@ -120,62 +132,140 @@ public final class LocalPLaMoTranslationProvider implements TranslationProvider 
         StringBuilder h=new StringBuilder();for(byte b:md.digest())h.append(String.format(java.util.Locale.ROOT,"%02x",b&255));
         return sha.equalsIgnoreCase(h.toString());
     }
+    // Bounded screen work, one native owner. Coalesce the requests
+    // arriving from the existing language/route classifier rather than
+    // constructing several independent model contexts and worker pools.
+    private static final int BATCH_WIDTH=4, MAX_PENDING=8;
+    private static final long COALESCE_MS=45;
+    private static final Object BATCH_LOCK=new Object();
+    private static final ArrayDeque<Job> pending=new ArrayDeque<>();
+    private static final ScheduledExecutorService TIMER=Executors.newSingleThreadScheduledExecutor(r->{
+        Thread t=new Thread(r,"RootsRaxBatchTimer");t.setDaemon(true);return t;
+    });
+    private static boolean drainScheduled;
+    private static final class Job {
+        final Context app;
+        final String text,source,target;
+        final Result callback;
+        final long submitted=SystemClock.elapsedRealtime();
+        final AtomicBoolean delivered=new AtomicBoolean();
+        Job(Context app,String text,String source,String target,Result callback){
+            this.app=app;this.text=text;this.source=source;this.target=target;this.callback=callback;
+        }
+        byte[] prompt(){
+            String sourceCode=TranslationLanguages.sourceCode(source);
+            return ("<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input"+
+                (!sourceCode.isEmpty()?"<|plamo:key|>lang<|plamo:val|>"+sourceCode:"")+
+                "<|plamo:msg|>"+text+"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>"+target+"<|plamo:msg|>")
+                .getBytes(StandardCharsets.UTF_8);
+        }
+        void finish(String value,String error){
+            if(!delivered.compareAndSet(false,true))return;
+            if(!new OverlayPreferences(app).enabled()){value=null;error="Translation permission is off.";}
+            try{callback.completed(value,error);}catch(RuntimeException ex){Log.w(TAG,"Translation result callback failed");}
+        }
+    }
     @Override public void translate(String text,String source,String target,Result callback) {
         if(callback==null)return;
         if(!new OverlayPreferences(app).enabled()){callback.completed(null,"Grant X text processing consent first.");return;}
-        if(text==null || text.trim().isEmpty() || text.length()>1200 || !TranslationLanguages.isModelLanguage(target) || text.contains("<|plamo:")){callback.completed(null,"Invalid translation request.");return;}
-        long submitted=SystemClock.elapsedRealtime();
-        try{WORK.execute(()->{
-            long started=SystemClock.elapsedRealtime();
-            long queueMs=started-submitted;
-            String stage="verify_model";
-            try {
-                OverlayPreferences preferences=new OverlayPreferences(app);
-                if(!preferences.enabled()){callback.completed(null,"Translation permission is off.");return;}
-                boolean useVulkan=preferences.localVulkanEnabled();
-                int threads=preferences.localThreads();
-                File file=model(app);
-                if(downloading(app,(DownloadManager)app.getSystemService(Context.DOWNLOAD_SERVICE))){callback.completed(null,"Local model download is still in progress.");return;}
-                if(!file.isFile()||file.length()!=verifiedLength||file.lastModified()!=verifiedModified){
-                    if(!verify(app,file)){callback.completed(null,"Download the local PLaMo model from Roots settings first.");return;}
-                    verifiedLength=file.length();verifiedModified=file.lastModified();
-                    if(loadedPath!=null){Native.unload();loadedPath=null;}
-                }
-                stage="native_library";
-                Native.ensure();
-                String revision=Native.revision();
-                String path=file.getAbsolutePath();
-                if(useVulkan&&!Native.vulkanBuilt())throw new IllegalStateException("Vulkan is not compiled into this APK; choose CPU in settings.");
-                String requestedBackend=useVulkan?"vulkan":"cpu";
-                if(!path.equals(loadedPath)||loadedVulkan!=useVulkan){
-                    stage="model_load";loadedPath=null;
-                    long loadStart=SystemClock.elapsedRealtime();
-                    trace(app,stage,"start",loadStart,"runtime="+revision+" requested_backend="+requestedBackend+" bytes="+file.length());
-                    Native.load(path,useVulkan);loadedPath=path;loadedVulkan=useVulkan;
-                    loadedAcceleration=Native.accelerationInfo();
-                    trace(app,stage,"ok",loadStart,"runtime="+revision+" "+loadedAcceleration);
-                }
-                String sourceCode=TranslationLanguages.sourceCode(source);
-                String prompt="<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input"+
-                    (!sourceCode.isEmpty()?"<|plamo:key|>lang<|plamo:val|>"+sourceCode:"")+
-                    "<|plamo:msg|>"+text+"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>"+target+"<|plamo:msg|>";
-                stage="inference";
-                callback.started();
-                long inferenceStart=SystemClock.elapsedRealtime();
-                trace(app,stage,"start",inferenceStart,"runtime="+revision+" requested_backend="+requestedBackend+" requested_threads="+threads,null,queueMs);
-                long[] stats=new long[8];
-                byte[] result=Native.generateStreaming(prompt.getBytes(StandardCharsets.UTF_8),stats,threads,bytes->{if(preferences.enabled())callback.partial(StreamText.translationPreview(bytes));});
-                if(result==null)throw new IllegalStateException("Native runtime returned no result buffer");
-                trace(app,stage,"ok",inferenceStart,"runtime="+revision+" "+loadedAcceleration+" result_bytes="+result.length,stats,queueMs);
-                String translated=new String(result,StandardCharsets.UTF_8).trim();
-                if(translated.isEmpty())callback.completed(null,"No translation returned.");else callback.completed(translated,null);
-            } catch(Exception|LinkageError ex){
-                // Native load/decode errors contain stage and return code, not source content.
-                trace(app,stage,"error",started,stage.equals("model_load")?explain(ex):ex.getClass().getSimpleName());
-                Log.w(TAG,"Local inference failed at "+stage+" ("+ex.getClass().getSimpleName()+")");
-                callback.completed(null,"Local inference unavailable at "+stage+": "+explain(ex));
+        if(text==null||text.trim().isEmpty()||text.length()>1200||!TranslationLanguages.isModelLanguage(target)||text.contains("<|plamo:")){
+            callback.completed(null,"Invalid translation request.");return;
+        }
+        Job job=new Job(app,text,source,target,callback);
+        boolean accepted=false;
+        synchronized(BATCH_LOCK){
+            if(pending.size()<MAX_PENDING){
+                pending.addLast(job);accepted=true;
+                if(!drainScheduled){drainScheduled=true;scheduleDrain();}
             }
-        });}catch(Exception busy){callback.completed(null,"Translation queue is busy.");}
+        }
+        if(!accepted)job.finish(null,"Translation queue is busy.");
+    }
+    private static void scheduleDrain(){
+        TIMER.schedule(()->{
+            try{WORK.execute(LocalPLaMoTranslationProvider::drain);}
+            catch(java.util.concurrent.RejectedExecutionException busy){
+                ArrayList<Job> rejected;
+                synchronized(BATCH_LOCK){rejected=new ArrayList<>(pending);pending.clear();drainScheduled=false;}
+                for(Job job:rejected)job.finish(null,"Translation queue is busy.");
+            }
+        },COALESCE_MS,TimeUnit.MILLISECONDS);
+    }
+    private static void drain(){
+        ArrayList<Job> jobs=new ArrayList<>();
+        synchronized(BATCH_LOCK){
+            while(jobs.size()<BATCH_WIDTH&&!pending.isEmpty())jobs.add(pending.removeFirst());
+        }
+        try{
+            jobs.removeIf(job->{
+                if(new OverlayPreferences(job.app).enabled())return false;
+                job.finish(null,"Translation permission is off.");return true;
+            });
+            if(!jobs.isEmpty())translateGroup(jobs);
+        }finally{
+            synchronized(BATCH_LOCK){
+                if(pending.isEmpty())drainScheduled=false;else scheduleDrain();
+            }
+        }
+    }
+    private static void translateGroup(ArrayList<Job> jobs){
+        Context app=jobs.get(0).app;
+        long started=SystemClock.elapsedRealtime();String stage="verify_model";
+        try{
+            OverlayPreferences preferences=new OverlayPreferences(app);
+            if(!preferences.enabled())throw new IllegalStateException("Translation permission is off.");
+            boolean useVulkan=preferences.localVulkanEnabled();
+            int threads=preferences.localThreadSetting();
+            File file=model(app);
+            if(downloading(app,(DownloadManager)app.getSystemService(Context.DOWNLOAD_SERVICE)))
+                throw new IllegalStateException("Local model download is still in progress.");
+            if(!file.isFile()||file.length()!=verifiedLength||file.lastModified()!=verifiedModified){
+                if(!verify(app,file))throw new IllegalStateException("Download the local PLaMo model from Roots settings first.");
+                verifiedLength=file.length();verifiedModified=file.lastModified();
+                if(loadedPath!=null){RootsRaxTranslationNative.unload();loadedPath=null;}
+            }
+            stage="native_library";RootsRaxTranslationNative.ensure();
+            String revision=RootsRaxTranslationNative.revision(),path=file.getAbsolutePath();
+            String requestedBackend=useVulkan?"gpu@auto+elastic+workers":"cpu@auto+elastic+workers";
+            if(!path.equals(loadedPath)||loadedVulkan!=useVulkan||loadedThreads!=threads){
+                stage="model_load";loadedPath=null;long loadStart=SystemClock.elapsedRealtime();
+                trace(app,stage,"start",loadStart,"runtime="+revision+" requested_backend="+requestedBackend+" bytes="+file.length());
+                File cache=new File(app.getNoBackupFilesDir(),"rax-translation");
+                RootsRaxTranslationNative.load(path,cache.getAbsolutePath(),useVulkan,threads);
+                loadedPath=path;loadedVulkan=useVulkan;loadedThreads=threads;
+                loadedAcceleration=RootsRaxTranslationNative.accelerationInfo();
+                trace(app,stage,"ok",loadStart,"runtime="+revision+" "+loadedAcceleration);
+            }
+            if(!preferences.enabled())throw new IllegalStateException("Translation permission is off.");
+            stage="inference";
+            final long inferenceStart=SystemClock.elapsedRealtime();
+            final int width=jobs.size();
+            byte[][] prompts=new byte[width][];
+            for(int i=0;i<width;i++){
+                Job job=jobs.get(i);prompts[i]=job.prompt();
+                try{job.callback.started();}catch(RuntimeException ignored){}
+                trace(app,stage,"start",inferenceStart,"runtime="+revision+" requested_backend="+requestedBackend+" screen_batch="+width,null,inferenceStart-job.submitted);
+            }
+            RootsRaxTranslationNative.generateBatch(prompts,new RootsRaxTranslationNative.BatchListener(){
+                @Override public void onPrefix(int index,byte[] bytes){
+                    Job job=jobs.get(index);
+                    if(!job.delivered.get()&&preferences.enabled())try{job.callback.partial(StreamText.translationPreview(bytes));}catch(RuntimeException ignored){}
+                }
+                @Override public void onComplete(int index,byte[] bytes,long[] stats){
+                    Job job=jobs.get(index);
+                    String text=new String(bytes,StandardCharsets.UTF_8).trim();
+                    trace(app,"inference","ok",inferenceStart,"runtime="+revision+" "+loadedAcceleration+" screen_batch="+width+" result_bytes="+bytes.length,stats,inferenceStart-job.submitted);
+                    job.finish(text.isEmpty()?null:text,text.isEmpty()?"No translation returned.":null);
+                }
+                @Override public void onError(int index,String message){jobs.get(index).finish(null,message);}
+            });
+            // A native error must never strand an admission slot.
+            for(Job job:jobs)if(!job.delivered.get())job.finish(null,"Native runtime returned no result.");
+        }catch(Exception|LinkageError ex){
+            trace(app,stage,"error",started,stage.equals("model_load")?explain(ex):ex.getClass().getSimpleName());
+            Log.w(TAG,"Local inference failed at "+stage+" ("+ex.getClass().getSimpleName()+")");
+            for(Job job:jobs)job.finish(null,"Local inference unavailable at "+stage+": "+explain(ex));
+        }
     }
     // Keep all JNI declarations here so the separate brain build validates its complete ABI.
     interface PrefixListener { void onPrefix(byte[] prefix); }

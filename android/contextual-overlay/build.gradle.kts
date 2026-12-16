@@ -24,6 +24,9 @@ val rootsSqliteDir = providers.gradleProperty("rootsSqliteAmalgamationDir")
     .orElse(providers.environmentVariable("ROOTS_SQLITE_DIR"))
 val rootsKleidiAI = providers.gradleProperty("rootsEnableKleidiAI").orElse("true")
 val rootsVulkan = providers.gradleProperty("rootsEnableVulkan").orElse("false")
+// RAX uses its own Vulkan 1.0 loader and dynamically resolves 1.1 features.
+// Keep this independent of the optional legacy GGML-Vulkan brain.
+val rootsRaxVulkan = providers.gradleProperty("rootsEnableRaxVulkan").orElse("true")
 val rootsVulkanSdk = providers.gradleProperty("rootsVulkanSdk")
 val rootsSpirvHeaders = providers.gradleProperty("rootsSpirvHeadersDir")
 val rootsVulkanHostToolchain = providers.gradleProperty("rootsVulkanHostToolchain")
@@ -121,6 +124,7 @@ android {
             cmake {
                 arguments += "-DROOTS_ENABLE_KLEIDIAI=${if (rootsKleidiAI.get().toBoolean()) "ON" else "OFF"}"
                 arguments += "-DROOTS_ENABLE_VULKAN=${if (rootsVulkan.get().toBoolean()) "ON" else "OFF"}"
+                arguments += "-DROOTS_APP_RAX_VULKAN=${if (rootsRaxVulkan.get().toBoolean()) "ON" else "OFF"}"
                 rootsVulkanSdk.orNull?.let { arguments += "-DROOTS_VULKAN_SDK=${file(it).absolutePath}" }
                 rootsSpirvHeaders.orNull?.let { arguments += "-DROOTS_SPIRV_HEADERS_DIR=${file(it).absolutePath}" }
                 rootsVulkanHostToolchain.orNull?.let { arguments += "-DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=${file(it).absolutePath}" }

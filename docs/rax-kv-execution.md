@@ -35,6 +35,9 @@ For a qualified feature map phi with exp(q dot k * scale) approximately phi(q)^T
 Use the existing persistent operation and routing infrastructure. Attention state memo keys must include model/layer/head, complete query and mask identity, page content version, scale/position/bias/softcap and numerical policy; verify full keys rather than trusting fingerprints or addresses. Store immutable summaries separately from query-dependent states; append invalidates only changed pages/ancestors. Bound storage by bytes and measured benefit, asynchronously checkpoint, and never block the token hot path on disk. Keep routing heat compatible only where safe; numerical records remain scoped to compatible execution. Quantized pages, selection, integral summaries and cross-device execution are follow-on work, not phase-one claims.
 
 
+See [Elastic streaming KV mesh](../native/rax-reference/KV-MESH.md). The opt-in `ROOTS_RAX_ATTENTION=mesh` policy runs supply/dequantization, QK shuffle reduction, and online integration concurrently on successive shared-memory tiles within a single CTA; adaptive independent CTA segments emit compact recursive states. This is the existing attention service, not a duplicate KV owner. Resident F16/F32/Q8_0 operands are borrowed directly. Stock and recursive policies remain available; full same-kernel RAX projection/memo publishers and remote DMA are follow-on work. Mesh numerical identity is isolated from both baseline policies.
+
+
 ## Anaiero KV mesh: distinct authority, shared data plane
 
 The Anaiero distributed-address / rebuildable-engram design motivates a separation of registration, payload recruitment, and post-activity stabilization. These are software analogies; IGFBP2, IGF2BP2 and Arc are not established biological pointer/cache implementations. Preserve distinct authority as in Anaiero's Reader, Retrieval Spirit, and Evaluator roles.
@@ -70,3 +73,9 @@ The small Gemma/fixed-resident path uses the same KV VMM owner as paged routed m
 ## Streaming mesh policy
 
 See [Elastic streaming KV mesh](../native/rax-reference/KV-MESH.md). The opt-in `ROOTS_RAX_ATTENTION=mesh` policy runs supply/dequantization, QK shuffle reduction, and online integration concurrently on successive shared-memory tiles within a single CTA; adaptive independent CTA segments emit compact recursive states. This is the existing attention service, not a duplicate KV owner. Resident F16/F32/Q8_0 operands are borrowed directly. Stock and recursive policies remain available; full same-kernel RAX projection/memo publishers and remote DMA are follow-on work. Mesh numerical identity is isolated from both baseline policies.
+
+## Cross-model live smoke
+
+The fixed-resident and paged connectors use a physical KV owner independent of projection admission. Recreating a fixed-resident context retires its owner and invalidates the retained sequence identity. Native console output reports projection memo admission, actual attention host submissions, mesh submissions where selected, and physical KV use separately.
+
+Run `python scripts/Compare-RaxKvModels.py --model <dense.gguf> --model <moe.gguf> --attention recursive --context 8192 --tokens 256` (or `--attention mesh`). The child-only control disables host prefix snapshots, projection memo and persistent routing to isolate attention. Requires elastic backing, second-turn resident prefix reuse, actual request-time host submissions and greedy token parity against a separate stock process. Optional `--min-relative-tps` gates throughput. Host submission counters are not CUDA graph replay counts; zero request-time counts are inconclusive and fail this smoke. Does not establish full logit parity, persistent attention memo hits, or compatibility with unsupported non-CUDA/recurrent layouts. Existing persistent files are not cleared. Use the separate operation memo replay qualification for projection caching.

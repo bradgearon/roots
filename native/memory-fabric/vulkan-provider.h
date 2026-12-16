@@ -44,7 +44,10 @@ public:
                 if(unmapped_local) {
                     if((f&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)&&!(f&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)&&
                        (props.memoryHeaps[props.memoryTypes[i].heapIndex].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)){type=i;break;}
-                } else if((f&flags)==flags){type=i;break;}
+                } else if((f&flags)==flags){
+                    if(type==props.memoryTypeCount)type=i;
+                    if(f&VK_MEMORY_PROPERTY_HOST_CACHED_BIT){type=i;break;}
+                }
             }
             if(type==props.memoryTypeCount) throw std::runtime_error(unmapped_local?
                 "no non-host-visible device-local Vulkan memory":"no coherent host-visible device-local Vulkan memory");
@@ -60,6 +63,7 @@ public:
     bool copy_from(allocation& src,bytes so,bytes dst,bytes n) override {
         check_range(size_,dst,n);return copy_&&copy_(src,so,*this,dst,n);
     }
+    bytes size() const noexcept {return size_;}
     VkBuffer buffer() const noexcept {return buffer_;}
     VkDevice device() const noexcept {return device_;}
     void* mapped_write(bytes o,bytes n) override {check_range(size_,o,n);return mapping_?static_cast<unsigned char*>(mapping_)+host_size(o):nullptr;}

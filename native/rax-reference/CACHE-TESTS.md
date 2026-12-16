@@ -67,3 +67,38 @@ native executable compilation. Actual KV graph integration and live scheduling
 are not exercised by this range replay. Use the fast component gate for the
 remaining synthetic edge cases. Report the `rax_actual_*` lines, including
 archive path, counts, exact parity, bytes read and timing.
+
+The real-data diagnostic also counts occupied index entries across all projections
+without scanning their payloads. It measures ordinary, warm memo and forced cold
+admission using 64 repeated submissions, three trials, median CUDA-event and wall
+microseconds per projection. Placement modes use exactly the same real expert
+bytes in VRAM, roughly 75% VRAM / 25% mapped host, and all mapped host. Cold timing
+includes an explicit sidecar reset to force the same recorded key to miss; it is
+not a production admission-rate or token-throughput benchmark. All placements
+are checked against the original recorded result.
+
+### Individual real-data assertions
+
+Each successful mechanism prints a `rax_cache_stage` line per real record.
+The hit bypass test removes all expert addresses and checks that poisoned
+quantization scratch is unchanged. Prepared activation reuse is independently
+verified, including its actual reuse flag. Capacity migration rehashes a real
+record into a different table and verifies actual device lookup. The partial
+bank independently checks cold population, repeated integer dots, ordered
+route changes, a deliberately perturbed real activation with a single signed
+code delta, then verifies that a top-tier hit leaves every bank byte unchanged.
+The pressure stage derives same-bucket/same-fingerprint variants from the real
+activation, checks numerical parity, warms all ways, rejects a new candidate,
+and checks that the retained exact records survive. These are controlled real-
+data perturbations, not a capture of the chronological token stream. Native
+executable selection and actual live graph/KV dispatch remain outside this test.
+
+The routing test restores the real profile, observes actual archived routes
+twice, verifies group hits, request-boundary heat and checkpoint parity,
+checks hottest-set refill selection, and reopens a temporary routing archive.
+The current profile stores heat/transitions, not group masks. A bounded
+read-only KV sample (up to 32 MiB) tests exact-prefix matching, mismatch
+rejection, required live tail and opaque state bytes through persistence
+and restart. If no suitable KV payload exists, this is reported as
+`not_available`, not a pass. This does not restore KV tensors into a model
+context or run actual attention; those still require a live graph test.

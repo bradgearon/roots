@@ -523,6 +523,23 @@ public:
     // Bounded, read-only samples of a single projection. Use the same
     // archive header and payload checks as legacy numerical recovery.
     struct SampleReport {std::uint64_t indexed=0,valid=0,rejected=0;};
+    // Count index entries without reading any operation payload.
+    // Indexed does not imply checksum-valid or numerically qualified.
+    struct IndexReport {std::uint64_t indexed=0,readable=0;};
+    IndexReport inventory(std::uint64_t first,std::uint64_t count){
+        IndexReport out;
+        if(!*this||first>=available_)return out;
+        const auto end=first+std::min(count,available_-first);
+        std::array<std::uint64_t,4096> index{};
+        for(auto at=first;at<end;){
+            const auto n=std::min<std::uint64_t>(index.size(),end-at);
+            if(!read(h_[6]+at*8,index.data(),std::size_t(n)*8))break;
+            out.readable+=n;
+            for(std::uint64_t j=0;j<n;++j)out.indexed+=index[j]!=0;
+            at+=n;
+        }
+        return out;
+    }
     template<class F> SampleReport sample(std::uint64_t first,std::uint64_t count,unsigned limit,F&& visit){
         SampleReport report;
         if(!*this||first>=available_||!limit)return report;
@@ -543,6 +560,45 @@ public:
             at+=n;
         }
         return report;
+    }
+    // Read one real KV payload from the current committed bank without
+    // opening the production archive for writes or loading model state.
+    struct KvSample {Bytes data;std::uint64_t indexed=0,rejected=0,oversize=0;bool bank_valid=false;};
+    KvSample sample_kv(std::size_t limit){
+        KvSample out;
+        if(!*this||!h_[4]||!limit||h_[4]>UINT64_MAX-sizeof(IndexedArchive::Bank))return out;
+        const auto cap=h_[4]+sizeof(IndexedArchive::Bank);
+        if(h_[10]<h_[8]||h_[11]<h_[10]||h_[12]<h_[11]||
+            cap>h_[11]-h_[10]||cap>h_[12]-h_[11]||h_[12]>std::uint64_t(INT64_MAX))return out;
+        IndexedArchive::Bank best{};unsigned bank=0;
+        for(unsigned b=0;b<2;++b){
+            IndexedArchive::Bank value{};
+            if(read(h_[10+b],value.data(),sizeof(value))&&value[0]==IndexedArchive::bank_magic&&
+                value[1]>best[1]&&value[2]==checksum(value.data(),sizeof(value)-8)){best=value;bank=b;}
+        }
+        if(!best[1])return out;
+        out.bank_valid=true;
+        std::uint64_t offset=sizeof(best);
+        while(offset<=cap&&cap-offset>=sizeof(IndexedArchive::Entry)){
+            IndexedArchive::Entry e{};const auto at=h_[10+bank]+offset;
+            if(!read(at,e.data(),sizeof(e))||e[0]!=IndexedArchive::kv_magic||e[1]!=best[1])break;
+            if(e[5]!=checksum(e.data(),sizeof(e)-8)||!e[3]||e[3]>IndexedArchive::max_payload||
+                e[3]>cap-offset-sizeof(e)){++out.rejected;break;}
+            ++out.indexed;
+            if(e[3]>limit)++out.oversize;
+            else if(out.data.empty()){
+                Bytes data(std::size_t(e[3]),0);
+                if(read(at+sizeof(e),data.data(),data.size())&&checksum(data.data(),data.size())==e[4]){
+                    std::uint64_t count=0,n=0;
+                    if(data.size()>=16){std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);}
+                    if(data.size()>=16&&count&&count<=(data.size()-16)/4&&n&&n==data.size()-16-count*4&&
+                        checksum(data.data()+16,std::size_t(count)*4)==e[2])out.data=std::move(data);
+                    else ++out.rejected;
+                }else ++out.rejected;
+            }
+            offset+=sizeof(e)+e[3];
+        }
+        return out;
     }
     template<class F> std::uint64_t visit(F&& validate){
         if(!*this)return 0;
@@ -595,7 +651,7 @@ class Store {
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;
-    std::size_t queued_=0;
+    std::size_t queued_=0,queue_budget_=queue_limit;
     bool stopping_=false;
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0},
@@ -613,7 +669,7 @@ class Store {
                 if(!dirty)return;
                 stage="flush";archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
-                kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();
+                kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
             for(;;){
                 Job job;
@@ -628,7 +684,12 @@ class Store {
                 index=job.index;bytes=job.data.size();
                 stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
                 if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
-                else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
+                else if(job.kind==Kind::kv){
+                    // Numerical route profile must be durable before a KV
+                    // checkpoint produced using that profile can be published.
+                    if(profile_saved_.load()!=profile_flushed_.load())flush();
+                    archive_->kv(job.index,job.data);++kv_saved_;
+                }
                 else{archive_->profile(job.data);++profile_saved_;}
                 dirty+=job.data.size();
                 bool idle=false;
@@ -645,20 +706,30 @@ class Store {
             cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes stage="<<stage<<" reason=unknown\n";
         }
     }
-    bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
-        if(!n||n>queue_limit)return false;
+    bool submit_owned(Kind kind,std::uint64_t index,Bytes data,bool wait){
+        const auto n=data.size();
+        if(!n||n>queue_budget_)return false;
         std::unique_lock lock(mutex_);
-        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_limit-queued_;});
-        if(failed_||stopping_||n>queue_limit-queued_)return false;
-        Job job{kind,index,Bytes(n)};
-        std::memcpy(job.data.data(),data,n);jobs_.push_back(std::move(job));queued_+=n;
+        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_budget_-queued_;});
+        if(failed_||stopping_||n>queue_budget_-queued_)return false;
+        jobs_.push_back({kind,index,std::move(data)});queued_+=n;
+        lock.unlock();cv_.notify_one();return true;
+    }
+    bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
+        if(!n||n>queue_budget_)return false;
+        std::unique_lock lock(mutex_);
+        if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_budget_-queued_;});
+        if(failed_||stopping_||n>queue_budget_-queued_)return false;
+        Bytes owned(n);std::memcpy(owned.data(),data,n);
+        jobs_.push_back({kind,index,std::move(owned)});queued_+=n;
         lock.unlock();cv_.notify_one();return true;
     }
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
           std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
-          const fs::path& explicit_archive={}):
-        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap){
+          const fs::path& explicit_archive={},std::size_t queue_budget=queue_limit):
+        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap),
+        queue_budget_(std::clamp<std::size_t>(queue_budget,32,queue_limit)){
         const std::uint16_t endian_probe=1;
         if(*reinterpret_cast<const std::uint8_t*>(&endian_probe)!=1)
             throw std::runtime_error("RAX archive v1 requires little endian");
@@ -700,15 +771,15 @@ public:
         return index<records_&&submit(Kind::operation,index,data,std::size_t(record_bytes_),wait);
     }
     bool kv(const std::vector<std::int32_t>& tokens,const std::uint8_t* data,std::size_t n,bool wait=false){
-        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_limit-16||
-            tokens.size()>(queue_limit-16-n)/4)return false;
+        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_budget_-16||
+            tokens.size()>(queue_budget_-16-n)/4)return false;
         const std::uint64_t count=tokens.size(),size=n;
         Bytes packed(16+tokens.size()*4+n);
         if(packed.size()+sizeof(IndexedArchive::Entry)>kv_cap_)return false;
         std::memcpy(packed.data(),&count,8);std::memcpy(packed.data()+8,&size,8);
         std::memcpy(packed.data()+16,tokens.data(),tokens.size()*4);
         std::memcpy(packed.data()+16+tokens.size()*4,data,n);
-        return submit(Kind::kv,checksum(tokens.data(),tokens.size()*4),packed.data(),packed.size(),wait);
+        return submit_owned(Kind::kv,checksum(tokens.data(),tokens.size()*4),std::move(packed),wait);
     }
     template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
         if(!kv_cap_)return;
@@ -725,6 +796,9 @@ public:
     bool profile(const Bytes& data,bool wait=false){
         return data.size()<=profile_cap_&&submit(Kind::profile,0,data.data(),data.size(),wait);
     }
+    bool profile(Bytes&& data,bool wait=false){
+        return data.size()<=profile_cap_&&submit_owned(Kind::profile,0,std::move(data),wait);
+    }
     Bytes restore_profile(std::size_t limit){return archive_->restore_profile(limit);}
     void mark_profile_restored(bool value){profile_restored_=value;}
     std::uint64_t op_restored()const{return op_restored_;}
@@ -736,6 +810,12 @@ public:
     std::uint64_t op_flushed()const{return op_flushed_.load();}
     std::uint64_t kv_flushed()const{return kv_flushed_.load();}
     std::uint64_t profile_flushed()const{return profile_flushed_.load();}
+    bool wait_profile_flushed(uint64_t target){
+        std::unique_lock lock(mutex_);
+        while(!failed_&&profile_flushed_.load()<target)
+            cv_.wait_for(lock,std::chrono::milliseconds(50));
+        return !failed_;
+    }
     std::uint64_t archive_bytes()const{return archive_bytes_.load();}
     std::uint64_t archive_bound()const{return archive_->bound();}
     bool packaged()const noexcept{return archive_->packaged();}

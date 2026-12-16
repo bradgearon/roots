@@ -4,6 +4,7 @@
 #include <roots/rax.hpp>
 #ifdef ROOTS_MOBILE_GGUF
 #include <roots/gguf.hpp>
+#include <roots/plamo-resident.hpp>
 #endif
 #ifdef ROOTS_MOBILE_ONNX
 #include "onnx-json.h"
@@ -22,6 +23,30 @@ namespace rt=roots::runtime;namespace mem=roots::memory;
 #ifdef ROOTS_MOBILE_GGUF
 // The API owns a registered model tensor and invokes the existing runtime.
 // No llama session, secondary tensor interpreter or dense weight expansion.
+class NativePlamo {
+    rt::plamo::Resident resident_;
+public:
+    NativePlamo(const fs::path& path,uint64_t budget,unsigned threads,unsigned ctx,const std::string& selection):
+        resident_(path,selection,budget,threads,ctx){}
+    const std::string& route()const{return resident_.route();}
+    uint64_t resident_bytes(){return resident_.session().model().resident_bytes();}
+    uint64_t kv_bytes(){return resident_.session().model().kv_bytes();}
+    uint64_t gpu_calls()const{return resident_.execution().gpu_calls();}
+    uint64_t qualified_shapes()const{return resident_.execution().qualified_cpu_shapes();}
+    uint64_t residual_calls()const{return resident_.execution().residual_calls();}
+    uint64_t cpu_rows()const{return resident_.execution().cpu_rows();}
+    uint64_t gpu_rows()const{return resident_.execution().gpu_rows();}
+    uint64_t overlap_calls()const{return resident_.execution().overlap_calls();}
+    unsigned batch_capacity(){return resident_.session().model().batch_capacity();}
+    uint64_t ram_weight_bytes()const{return resident_.memory().ram_used;}
+    uint64_t gpu_weight_bytes()const{return resident_.memory().gpu_used;}
+    rt::plamo::Completion complete(const std::string& p,unsigned n){return resident_.complete(p,n);}
+    uint64_t operation_hits()const{return resident_.execution().operation_memo().hits();}
+    uint64_t operation_lookups()const{return resident_.execution().operation_memo().lookups();}
+    uint64_t operation_memo_bytes()const{return resident_.execution().operation_memo().bytes();}
+    uint64_t prompt_memo_bytes(){return resident_.session().prompt_memo_bytes();}
+    std::vector<uint32_t> tokenize(const std::string& p){return resident_.session().tokenizer().encode(p);}
+};
 class NativeProjection {
     rt::GgufDirectory model_;
     rt::GgufDirectory::Tensor spec_;
@@ -62,19 +87,21 @@ static unsigned number(const char* s,unsigned low,unsigned high){
     require(n==std::string(s).size()&&v>=low&&v<=high,"numeric option bounds");return unsigned(v);
 }
 int main(int argc,char** argv)try{
-    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|rax|onnx|rct|rwm|rct-project|rax-q4k|rax-q4_0 PATH [--tensor NAME] [--id N] [--offset BYTES --rows N --cols N] [--provider auto|cpu|xnnpack] [--threads N] [--port N] [--packed-budget-mib N]");
+    if(argc<3)throw std::invalid_argument("usage: roots-mobile-api gguf|plamo|rax|onnx|rct|rwm|rct-project|rax-q4k|rax-q4_0 PATH [--tensor NAME] [--ctx N] [--selection gpu@auto+elastic+workers|cpu|vulkan] [--id N] [--offset BYTES --rows N --cols N] [--provider auto|cpu|xnnpack] [--threads N] [--port N] [--packed-budget-mib N]");
     const std::string format=argv[1],path=argv[2];
-    unsigned port=18083,threads=4,id=2048;bool gpu=false;std::string provider="auto",tensor;
+    unsigned port=18083,threads=4,id=2048,ctx=512;bool gpu=false,budget_given=false,threads_given=false;std::string provider="auto",tensor,selection="gpu@auto+elastic+workers";
     unsigned rows=0,cols=0;uint64_t offset=0,budget=512ull*1024*1024;
     for(int i=3;i<argc;++i){
-        std::string s=argv[i];if(s=="--gpu"){gpu=true;continue;}
+        std::string s=argv[i];if(s=="--gpu"){gpu=true;selection="vulkan";continue;}
         require(i+1<argc,"missing option value");
         if(s=="--port")port=number(argv[++i],1024,65535);
-        else if(s=="--threads")threads=number(argv[++i],1,32);
+        else if(s=="--threads"){threads=number(argv[++i],1,32);threads_given=true;}
         else if(s=="--tensor")tensor=argv[++i];
+        else if(s=="--ctx")ctx=number(argv[++i],8,8192);
+        else if(s=="--device"||s=="--selection"){selection=argv[++i];gpu=selection=="vulkan"||selection=="gpu";}
         else if(s=="--id")id=number(argv[++i],0,2047);
         else if(s=="--provider")provider=argv[++i];
-        else if(s=="--packed-budget-mib")budget=uint64_t(number(argv[++i],16,2048))*1024*1024;
+        else if(s=="--packed-budget-mib"){budget=uint64_t(number(argv[++i],16,8192))*1024*1024;budget_given=true;}
         else if(s=="--rows")rows=number(argv[++i],1,65536);
         else if(s=="--cols")cols=number(argv[++i],32,65536);
         else if(s=="--offset"){std::string v=argv[++i];require(!v.empty()&&v.find_first_not_of("0123456789")==std::string::npos,"offset must be decimal");offset=std::stoull(v);}
@@ -86,19 +113,23 @@ int main(int argc,char** argv)try{
     std::unique_ptr<PackedMatrix> rct;std::unique_ptr<RaxPackedMatrix> rax;
 #ifdef ROOTS_MOBILE_GGUF
     std::unique_ptr<NativeProjection> gguf;
+    std::unique_ptr<NativePlamo> plamo;
 #endif
     std::unique_ptr<RowWorkers> packed_workers;PackedWorkspace packed_scratch;
 #ifdef ROOTS_MOBILE_ONNX
     std::unique_ptr<OnnxSession> onnx;
 #endif
     std::string route;
-    if(format=="gguf"||format=="rax"){
+    if(format=="gguf"||format=="plamo"||format=="rax"){
 #ifdef ROOTS_MOBILE_GGUF
-        require(!gpu&&!tensor.empty(),"native GGUF requires --tensor NAME; GPU graph and full-model generation not yet qualified");
-        if(format=="gguf"){
+        if((format=="gguf"||format=="plamo")&&tensor.empty()){
+            plamo=std::make_unique<NativePlamo>(path,budget_given?budget:0,threads_given?threads:0,ctx,selection);route=plamo->route();
+        }else if(format=="gguf"){
+            require(!gpu&&!tensor.empty(),"single projection requires CPU and --tensor NAME");
             gguf=std::make_unique<NativeProjection>(path,tensor,budget,threads);
             route=gguf->uses_rax()?"roots-rax-cpu-fp32":"roots-assembly-cpu-reference";
         }else{
+            require(format=="rax"&&!gpu&&!tensor.empty(),"RAX int8 projection requires CPU and --tensor NAME");
             rt::GgufDirectory directory(path);auto t=directory.matrix(tensor);
             require(t.type==rt::isa::dtype::q4_0||t.type==rt::isa::dtype::q4_k,"RAX named matrix must be Q4_0 or Q4_K");
             require(t.bytes<=budget&&t.rows<=65536&&t.cols<=65536,"RAX named matrix budget");
@@ -138,13 +169,37 @@ int main(int argc,char** argv)try{
         json result={{"status","ok"},{"backend",route},{"format",format},{"llama",false},{"rct_full_generation",false},{"generation_supported",false},{"package_integrity_verified",false}};
 #ifdef ROOTS_MOBILE_GGUF
         if(gguf){result["architecture"]=gguf->architecture();result["packed_resident_bytes"]=gguf->bytes();}
+        if(plamo){result["architecture"]="plamo3";result["generation_supported"]=true;result["resident_bytes"]=plamo->resident_bytes();
+            result["kv_bytes"]=plamo->kv_bytes();result["batch_capacity"]=plamo->batch_capacity();
+            result["ram_weight_bytes"]=plamo->ram_weight_bytes();result["gpu_weight_bytes"]=plamo->gpu_weight_bytes();result["model_quality_qualified"]=false;}
 #endif
         send(res,result);
     });
     server.Get("/v1/models",[&](const httplib::Request& req,httplib::Response& res){if(!authorized(req,res))return;send(res,{{"object","list"},{"data",json::array({{{"id",model_id},{"object","model"},{"backend",route}}})}});});
     server.Post("/completion",[&](const httplib::Request& req,httplib::Response& res){
         if(!authorized(req,res))return;
-        send(res,{{"error","Native architecture graph and tokenizer not qualified for text generation; no llama fallback"}},501);
+        #ifdef ROOTS_MOBILE_GGUF
+        if(plamo){
+            try{
+                auto p=json::parse(req.body);
+                require(p.value("temperature",0.0)==0.0&&!p.value("stream",false),"native PLaMo supports nonstreaming greedy generation");
+                auto prompt=p.at("prompt").get<std::string>(),mode=p.value("prompt_mode",std::string("formatted"));
+                if(mode=="translation")prompt=rt::plamo::translation_prompt(prompt,p.at("target_lang").get<std::string>(),p.value("source_lang",std::string{}));
+                else require(mode=="raw"||mode=="formatted","PLaMo prompt mode raw, formatted or translation");
+                unsigned n=p.value("n_predict",128u);
+                std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock){send(res,{{"error","model busy"}},429);return;}
+                auto before=plamo->gpu_calls(),cpu_before=plamo->cpu_rows(),gpu_before=plamo->gpu_rows(),overlap_before=plamo->overlap_calls();
+                auto hits_before=plamo->operation_hits(),lookups_before=plamo->operation_lookups();auto r=plamo->complete(prompt,n);
+                send(res,{{"content",r.text},{"tokens_predicted",r.tokens.size()},{"tokens_evaluated",r.prompt_tokens.size()},
+                    {"tokens",r.tokens},{"prompt_tokens",r.prompt_tokens},{"stop",r.stopped},
+                    {"gpu_dispatches",plamo->gpu_calls()-before},{"cpu_rows",plamo->cpu_rows()-cpu_before},{"gpu_rows",plamo->gpu_rows()-gpu_before},{"overlap_calls",plamo->overlap_calls()-overlap_before},{"qualified_cpu_shapes",plamo->qualified_shapes()},{"cpu_residual_calls",plamo->residual_calls()},{"prefill_tokens_reused",r.prefill_tokens_reused},{"cache_restore_ms",r.cache_restore_ms},{"cache_save_ms",r.cache_save_ms},{"operation_memo_hits",plamo->operation_hits()-hits_before},{"operation_memo_lookups",plamo->operation_lookups()-lookups_before},{"operation_memo_bytes",plamo->operation_memo_bytes()},{"prompt_memo_bytes",plamo->prompt_memo_bytes()},{"backend",route},
+                    {"timings",{{"prompt_n",r.prompt_tokens.size()},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},
+                        {"predicted_ms",r.decode_ms},{"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
+            }catch(const std::exception& e){std::cerr<<"roots_mobile_completion_failed="<<e.what()<<"\n";send(res,{{"error",e.what()}},400);}
+            return;
+        }
+#endif
+        send(res,{{"error","selected native route does not expose generation"}},501);
     });
     server.Post("/tensor",[&](const httplib::Request& req,httplib::Response& res){
         if(!authorized(req,res))return;
@@ -188,6 +243,12 @@ int main(int argc,char** argv)try{
     });
     if(!server.bind_to_port("127.0.0.1",int(port)))throw std::runtime_error("loopback port bind failed");
     std::cout<<"roots_mobile_api_ready=yes port="<<port<<" format="<<format<<" backend="<<route
-        <<" llama=no generation_supported=no"<<std::endl;
+        <<" llama=no generation_supported="
+#ifdef ROOTS_MOBILE_GGUF
+        <<(plamo?"yes":"no")
+#else
+        <<"no"
+#endif
+        <<std::endl;
     return server.listen_after_bind()?0:1;
 }catch(const std::exception& e){std::cerr<<"roots-mobile-api: "<<e.what()<<"\n";return 1;}

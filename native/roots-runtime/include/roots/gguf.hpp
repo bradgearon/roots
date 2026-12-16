@@ -22,6 +22,12 @@ public:
         if(split>=0&&(gguf_get_kv_type(meta_.get(),split)!=GGUF_TYPE_UINT16||
                       gguf_get_val_u16(meta_.get(),split)!=1))throw std::invalid_argument("split GGUF requires native split reader");
     }
+    const gguf_context* metadata()const noexcept{return meta_.get();}
+    void check_source()const{source_.check();}
+    bool contains(const std::string& name)const{return gguf_find_tensor(meta_.get(),name.c_str())>=0;}
+    void read(const Tensor& t,uint64_t at,void* out,uint64_t n)const{
+        roots::memory::check_range(t.bytes,at,n);source_.read(t.offset+at,out,n);
+    }
     std::string architecture()const{
         const auto i=gguf_find_key(meta_.get(),"general.architecture");
         if(i<0||gguf_get_kv_type(meta_.get(),i)!=GGUF_TYPE_STRING)throw std::runtime_error("GGUF architecture");

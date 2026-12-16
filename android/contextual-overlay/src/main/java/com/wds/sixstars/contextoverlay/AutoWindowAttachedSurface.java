@@ -57,7 +57,10 @@ final class AutoWindowAttachedSurface {
     private XOverlayOrigin.Offset paintOrigin;
 
     private List<AutoOverlaySceneView.TextItem> latest = Collections.emptyList();
-    private long sceneEpoch;
+    // Geometry changes invalidate old frames; text-only changes merely queue
+    // a newer frame. Otherwise token arrivals can starve frame commits.
+    private long geometryEpoch;
+    private long geometryVersion=Long.MIN_VALUE;
     private boolean drawing;
     private boolean dirty;
     private boolean closed;
@@ -113,19 +116,25 @@ final class AutoWindowAttachedSurface {
         }
     }
 
-    void present(List<AutoOverlaySceneView.TextItem> source, AutoWindowTarget target) {
+    void present(List<AutoOverlaySceneView.TextItem> source, AutoWindowTarget target,long version) {
         if (closed || failed) return;
         if(!target.hasVerifiedOrigin()||target.bufferWidth()!=width||target.bufferHeight()!=height){fail();return;}
+        boolean changed=geometryVersion!=version||!java.util.Objects.equals(paintOrigin,target.origin);
         paintOrigin=target.origin;
-        present(source);
+        geometryVersion=version;
+        present(source,changed);
     }
 
     void present(List<AutoOverlaySceneView.TextItem> source) {
+        present(source,true);
+    }
+
+    private void present(List<AutoOverlaySceneView.TextItem> source,boolean geometryChanged) {
         if (closed || failed) return;
         latest = Collections.unmodifiableList(new ArrayList<>(source));
-        // Every new scene supersedes a render still being produced, but
-        // retain the last committed buffer until its replacement is ready.
-        ++sceneEpoch;
+        if(geometryChanged||latest.isEmpty())++geometryEpoch;
+        // Keep the last committed buffer during text-only updates. An
+        // in-flight prefix for unchanged geometry is still valid to show.
         if(latest.isEmpty()){
             // Hiding does not depend on acquiring a free hardware buffer.
             dirty=false;committedFrame=submittedFrame;cancelWatchdog();
@@ -153,7 +162,7 @@ final class AutoWindowAttachedSurface {
         drawing = true;
         slot.busy = true;
         final Slot frameSlot = slot;
-        final long frameEpoch=sceneEpoch;
+        final long frameEpoch=geometryEpoch;
 
         try {
             // Record on our main thread, execute GPU rendering on Android's
@@ -183,7 +192,7 @@ final class AutoWindowAttachedSurface {
     private void onRendered(Slot slot, RenderResult result,long frameEpoch) {
         drawing = false;
         android.hardware.SyncFence ready = result.getFence();
-        if (closed || frameEpoch!=sceneEpoch) {
+        if (closed || frameEpoch!=geometryEpoch) {
             // Never submit a frame for an invalidated geometry epoch. The
             // GPU may still be writing this never-presented buffer.
             // Await its render fence away from the main/UI thread before
@@ -231,7 +240,7 @@ final class AutoWindowAttachedSurface {
                         }));
                 // A render submitted before an uncertain-scroll hide must
                 // never make old text visible again.
-                transaction.setVisibility(surface,frameEpoch==sceneEpoch&&!latest.isEmpty());
+                transaction.setVisibility(surface,frameEpoch==geometryEpoch&&!latest.isEmpty());
                 long sequence=++submittedFrame;
                 transaction.addTransactionCommittedListener(command->main.post(command),()->{
                     if(closed||failed||sequence<=committedFrame)return;

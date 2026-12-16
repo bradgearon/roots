@@ -33,7 +33,7 @@ final class FastestComputeRouter implements TranslationProvider {
     private java.util.concurrent.ScheduledFuture<?> maintenance;
     private final AtomicBoolean discovering=new AtomicBoolean();
     private volatile long lanUnavailableUntil;
-    private final ThreadPoolExecutor routes=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(3));
+    private final ThreadPoolExecutor routes=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(8));
     private final Map<String,Estimate> timings=new HashMap<>();
     private final OnDeviceLanguageDetector localDetector=new OnDeviceLanguageDetector();
     private long detectorRetryAfter;
@@ -209,7 +209,7 @@ final class FastestComputeRouter implements TranslationProvider {
         return prefs.enabled()&&prefs.desktopTranslationEnabled()&&key.equals(OverlayTranslationKeyStore.read(app))&&
             (TranslationRoutePolicy.tunneled(base)?prefs.externalTranslationEnabled():base.equals(prefs.bridgeUrl()));
     }
-    private String localProfile(){return "local:"+(prefs.localVulkanEnabled()?"vulkan:":"cpu:")+prefs.localThreads();}
+    private String localProfile(){return "local:rax:"+(prefs.localVulkanEnabled()?"auto:":"cpu:")+prefs.localThreadSetting();}
     private static String bucket(String route,int chars){return route+":"+(chars<=40?0:chars<=160?1:chars<=400?2:3);}
     private synchronized void observe(String route,int chars,long ms){
         if(timings.size()>128)timings.clear();
@@ -278,7 +278,7 @@ final class FastestComputeRouter implements TranslationProvider {
             long start=SystemClock.elapsedRealtime();
             final String localReason=reason;
             InferenceHistory.Attempt attempt=InferenceHistory.get(app).begin(
-                phone.contains(":vulkan:")?"Phone · Vulkan":"Phone · CPU","PLaMo","Translation",localReason);
+                phone.contains(":auto:")?"Phone · RAX Auto":"Phone · RAX CPU","PLaMo","Translation",localReason);
             local.translate(text,effectiveSource,target,new Result(){
                 @Override public void started(){attempt.running("Running");if(!finished.get())callback.started();}
                 @Override public void partial(String prefix){if(!finished.get()&&prefs.enabled())callback.partial(prefix);}
