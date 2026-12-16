@@ -72,6 +72,30 @@ int main()try{
         need(!import_record(dest.data(),32,words,source.data(),nx,ni,at));
         source[0]^=1;need(!import_record(dest.data(),32,words,source.data(),nx,ni,at));
     }
+    {
+        // Reproduce the old working prefix followed by a much longer
+        // one-pass response, at exactly the user's 139-slot geometry.
+        constexpr unsigned slots=139;
+        std::vector<std::uint32_t> rank(slots),key(slots);
+        auto access=[&](unsigned k,unsigned pos){
+            const auto hash=mix(k,0);const auto b=bucket(hash,slots);const auto priority=prefix_priority(pos);
+            for(unsigned j=0;j<b.width;++j){const auto at=b.first+j;if(key[at]==k){priority_reward(rank.data(),at,priority);return true;}}
+            unsigned at=slots;
+            for(unsigned j=0;j<b.width;++j)if(!key[b.first+j]){at=b.first+j;break;}
+            if(at==slots)at=admission_slot(hash,b,rank.data(),priority,slots);
+            if(at<slots){key[at]=k;rank[at]=priority;}
+            return false;
+        };
+        for(unsigned i=0;i<4096;++i)need(!access(i+1,i));
+        unsigned retained=0;
+        for(unsigned i=0;i<64;++i)retained+=access(i+1,i);
+        need(retained>=48);
+        for(unsigned i=0;i<4096;++i)access(10000+i,i);
+        unsigned repeated=0;
+        for(unsigned i=0;i<64;++i)repeated+=access(i+1,i);
+        need(repeated>=retained);
+        std::cout<<"rax_scan_resistance=yes retained_prefix="<<retained<<"/64 after_intervening_request="<<repeated<<"/64\n";
+    }
     // Four independent keys in one bucket must coexist. A forced
     // fingerprint match must still reject an unequal exact key.
     {

@@ -102,6 +102,19 @@ int main()try{
     x[0]=0.125f;for(unsigned i=0;i<8;++i)run(true);
     // A new key in the same bucket must not displace the proven hot key.
     x[0]=1.5f;run(false);x[0]=0.125f;run(true);
+    // Exercise actual CUDA lookup/store with a saturated bucket.
+    // A long scan must not wipe the admitted early keys.
+    {
+        Pinned protected_records(4*record_bytes);
+        Buffer<std::uint32_t> priorities(4);ck(cudaMemset(priorities.p,0,priorities.bytes()));
+        view={protected_records.alias,4*record_bytes,4,priorities.p,memo::prefix_priority(0)};
+        for(unsigned i=0;i<4;++i){view.admission_priority=memo::prefix_priority(i);x[0]=float(i+1)*0.125f;run(false);}
+        for(unsigned i=4;i<132;++i){
+            view.admission_priority=memo::prefix_priority(i);x[0]=float(i+1)*0.125f;run(false);
+            need(state.get()[1]==4,"saturated scan must reject store, not lookup");
+        }
+        for(unsigned i=0;i<4;++i){view.admission_priority=memo::prefix_priority(i);x[0]=float(i+1)*0.125f;run(true);}
+    }
     view={records.alias,record_bytes,1};
     // Hierarchical partial dots: raw immutable experts, reordered routes,
     // changed activation scales, sparse and wide signed-code changes.

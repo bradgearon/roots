@@ -53,6 +53,8 @@ struct Completion {
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
     std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
     std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0,operation_memo_bypassed_nodes=0,routed_prepared_reuses=0;
+    std::uint64_t operation_memo_stores=0,operation_memo_admission_rejected=0,prefill_operation_hits=0,prefill_operation_lookups=0;
+    double request_setup_ms=0;
     std::uint64_t partial_memo_bytes=0,partial_memo_tensors=0,partial_memo_calls=0,
         partial_unchanged_pairs=0,partial_delta_pairs=0,partial_eligible_pairs=0,partial_reused_experts=0;
 };
@@ -994,6 +996,7 @@ private:
                 dense_memo_->set_window(position>=input.size()-1&&
                     position-(input.size()-1)<dense_memo_->window()&&
                     !roots::rax2::cognition::active);
+            if(executor)executor->memo_prefill(position<input.size());
              grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
@@ -1930,7 +1933,10 @@ private:
         const auto bypassed=executor.memo_bypassed_nodes(),prepared=executor.prepared_reuses();
         const auto partial_calls=executor.partial_calls();
         const auto partial_before=executor.partial_counters();
-        executor.begin_request();
+        const auto stores=executor.operation_stores(),rejected=executor.operation_admission_rejections();
+        const auto prefill_hits=executor.prefill_operation_hits(),prefill_lookups=executor.prefill_operation_lookups();
+        const auto setup=Clock::now();executor.begin_request();
+        const auto setup_ms=elapsed(setup);
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
         try{
@@ -1958,6 +1964,11 @@ private:
         out.expert_memo_slots=executor.memo_slots()-memo_slots;
         out.operation_memo_lookups=executor.operation_lookups()-op_lookups;
         out.operation_memo_hits=executor.operation_hits()-op_hits;
+        out.operation_memo_stores=executor.operation_stores()-stores;
+        out.operation_memo_admission_rejected=executor.operation_admission_rejections()-rejected;
+        out.prefill_operation_hits=executor.prefill_operation_hits()-prefill_hits;
+        out.prefill_operation_lookups=executor.prefill_operation_lookups()-prefill_lookups;
+        out.request_setup_ms=setup_ms;
         out.operation_memo_bypassed_nodes=executor.memo_bypassed_nodes()-bypassed;
         out.routed_prepared_reuses=executor.prepared_reuses()-prepared;
         const auto partial_after=executor.partial_counters();
@@ -1981,7 +1992,8 @@ private:
             "request expert accounting");
         if(epoch.operation_memo_slots)
             need(out.operation_memo_bypassed_nodes==0&&
-                out.operation_memo_lookups==out.expert_slots/epoch.active_experts(),
+                out.operation_memo_lookups==out.expert_slots/epoch.active_experts()&&
+                out.operation_memo_lookups==out.operation_memo_hits+out.operation_memo_stores+out.operation_memo_admission_rejected,
                 "enabled operation memo must cover every executed routed projection");
         return out;
     }

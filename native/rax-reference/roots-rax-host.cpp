@@ -95,6 +95,9 @@ void reply(const Completion& c){
         <<" expert_memo_slots="<<c.expert_memo_slots
         <<" operation_memo_lookups="<<c.operation_memo_lookups<<" operation_memo_hits="<<c.operation_memo_hits
         <<" operation_memo_bypassed_nodes="<<c.operation_memo_bypassed_nodes
+        <<" operation_memo_stores="<<c.operation_memo_stores<<" operation_memo_admission_rejected="<<c.operation_memo_admission_rejected
+        <<" prefill_operation_hits="<<c.prefill_operation_hits<<" prefill_operation_lookups="<<c.prefill_operation_lookups
+        <<" request_setup_ms="<<c.request_setup_ms
         <<" routed_prepared_reuses="<<c.routed_prepared_reuses
         <<" partial_memo_bytes="<<c.partial_memo_bytes<<" partial_memo_tensors="<<c.partial_memo_tensors
         <<" partial_memo_calls="<<c.partial_memo_calls<<" partial_unchanged_pairs="<<c.partial_unchanged_pairs
