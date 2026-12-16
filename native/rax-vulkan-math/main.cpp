@@ -543,8 +543,11 @@ static Oracle math_reference(const Sample& s,const Work& w){
     Oracle o;const auto& a=s.src[0];
     if(s.family==Family::tensor){
         const auto& p=w.projection;auto x=floats(w.payload[1]);std::vector<float> row(p.cols);
-        std::set<u32> indices{0,p.rows/4,p.rows/2,p.rows-1};
-        for(auto r:indices){
+        // The full output, not a four-row sample, qualifies packed
+        // arithmetic. Decode one row at a time to avoid a second dense
+        // weight allocation. FP64 accumulation is outside the timing.
+        o.indices.reserve(p.rows);o.values.reserve(p.rows);
+        for(u32 r=0;r<p.rows;++r){
             decode_row(a,w.payload[0],r,row.data());double sum=0;
             for(u32 i=0;i<p.cols;++i)sum+=double(row[i])*x[i];o.indices.push_back(r);o.values.push_back(float(sum));
         }
@@ -641,7 +644,9 @@ int main(int argc,char** argv)try{
             const auto result=candidate(gpu,shaders,s,candidate_work,repeats,variant);
             const auto error=compare(stock_out,result.output);
             const auto candidate_math=against(oracle,result.output);
-            const bool math_ok=!error.bad&&!candidate_math.bad&&candidate_math.rel<=std::max(1e-5,stock_math.rel+1e-4);
+            const bool math_ok=!error.bad&&!candidate_math.bad&&std::isfinite(candidate_math.rel)&&
+                std::isfinite(stock_math.rel)&&candidate_math.rel<=std::max(1e-5,stock_math.rel+1e-4)&&
+                oracle.values.size()==stock_out.size();
             // Compare wall submit-to-retirement timings, not a GPU-only
             // timestamp against the stock host API's elapsed time.
             const bool exact=error.exact==error.n&&!error.bad;
