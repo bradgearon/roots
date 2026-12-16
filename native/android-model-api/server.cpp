@@ -40,7 +40,11 @@ public:
     unsigned batch_capacity(){return resident_.session().model().batch_capacity();}
     uint64_t ram_weight_bytes()const{return resident_.memory().ram_used;}
     uint64_t gpu_weight_bytes()const{return resident_.memory().gpu_used;}
-    rt::plamo::Completion complete(const std::string& p,unsigned n){return resident_.session().complete(p,n);}
+    rt::plamo::Completion complete(const std::string& p,unsigned n){return resident_.complete(p,n);}
+    uint64_t operation_hits()const{return resident_.execution().operation_memo().hits();}
+    uint64_t operation_lookups()const{return resident_.execution().operation_memo().lookups();}
+    uint64_t operation_memo_bytes()const{return resident_.execution().operation_memo().bytes();}
+    uint64_t prompt_memo_bytes(){return resident_.session().prompt_memo_bytes();}
     std::vector<uint32_t> tokenize(const std::string& p){return resident_.session().tokenizer().encode(p);}
 };
 class NativeProjection {
@@ -184,10 +188,11 @@ int main(int argc,char** argv)try{
                 else require(mode=="raw"||mode=="formatted","PLaMo prompt mode raw, formatted or translation");
                 unsigned n=p.value("n_predict",128u);
                 std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock){send(res,{{"error","model busy"}},429);return;}
-                auto before=plamo->gpu_calls(),cpu_before=plamo->cpu_rows(),gpu_before=plamo->gpu_rows(),overlap_before=plamo->overlap_calls();auto r=plamo->complete(prompt,n);
+                auto before=plamo->gpu_calls(),cpu_before=plamo->cpu_rows(),gpu_before=plamo->gpu_rows(),overlap_before=plamo->overlap_calls();
+                auto hits_before=plamo->operation_hits(),lookups_before=plamo->operation_lookups();auto r=plamo->complete(prompt,n);
                 send(res,{{"content",r.text},{"tokens_predicted",r.tokens.size()},{"tokens_evaluated",r.prompt_tokens.size()},
                     {"tokens",r.tokens},{"prompt_tokens",r.prompt_tokens},{"stop",r.stopped},
-                    {"gpu_dispatches",plamo->gpu_calls()-before},{"cpu_rows",plamo->cpu_rows()-cpu_before},{"gpu_rows",plamo->gpu_rows()-gpu_before},{"overlap_calls",plamo->overlap_calls()-overlap_before},{"qualified_cpu_shapes",plamo->qualified_shapes()},{"cpu_residual_calls",plamo->residual_calls()},{"backend",route},
+                    {"gpu_dispatches",plamo->gpu_calls()-before},{"cpu_rows",plamo->cpu_rows()-cpu_before},{"gpu_rows",plamo->gpu_rows()-gpu_before},{"overlap_calls",plamo->overlap_calls()-overlap_before},{"qualified_cpu_shapes",plamo->qualified_shapes()},{"cpu_residual_calls",plamo->residual_calls()},{"prefill_tokens_reused",r.prefill_tokens_reused},{"cache_restore_ms",r.cache_restore_ms},{"cache_save_ms",r.cache_save_ms},{"operation_memo_hits",plamo->operation_hits()-hits_before},{"operation_memo_lookups",plamo->operation_lookups()-lookups_before},{"operation_memo_bytes",plamo->operation_memo_bytes()},{"prompt_memo_bytes",plamo->prompt_memo_bytes()},{"backend",route},
                     {"timings",{{"prompt_n",r.prompt_tokens.size()},{"prompt_ms",r.prefill_ms},{"predicted_n",r.decoded},
                         {"predicted_ms",r.decode_ms},{"predicted_per_second",r.decode_ms>0?1000*r.decoded/r.decode_ms:0}}}});
             }catch(const std::exception& e){std::cerr<<"roots_mobile_completion_failed="<<e.what()<<"\n";send(res,{{"error",e.what()}},400);}
