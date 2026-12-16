@@ -192,3 +192,15 @@ Readiness reports dense_memo_persistent, dense_memo_restored_records,
 dense_memo_queued_records and dense_memo_saved_records. A nonzero restored
 count on a fresh process is the persistence check. Live exact hits still
 depend on activation equality, and prefill can be independently batched.
+
+
+The retained dense window now grows by memory budget and observed reuse,
+rather than the old 32-slot cap. The existing archive's 4096-slot wire
+geometry is the upper bound per tensor; exact diagnostic mode attempts
+all eligible answer-producing operations, not only the first window.
+The scan-resistant admission policy favors previously reused records and
+ages priority at retired request boundaries. Hashes only select candidates:
+every hit still compares every input word. Stock batched prefill remains
+separate. Performance mode restricts the active answer window and measures
+the actual cache against uncached execution even when the projection-only
+candidate already won.

@@ -1022,12 +1022,13 @@ private:
             ~MemoWindowEnd(){if(memo)memo->set_window(false);}
         } memo_window_end{dense_memo_.get()};
         if(dense_memo_)dense_memo_->set_window(false);
+        const bool full_dense_memo=dense_memo_&&dense_exact_cache_requested();
         auto feed=[&](Token token){
             // Retain the answer-producing window, not early prompt work
             // the sequence KV cache skips. Prior token decode is synchronized.
             if(dense_memo_&&dense_memo_->tensor_local())
                 dense_memo_->set_window(position>=input.size()-1&&
-                    position-(input.size()-1)<dense_memo_->window()&&
+                    (full_dense_memo||position-(input.size()-1)<dense_memo_->window())&&
                     !roots::rax2::cognition::active);
             if(executor)executor->memo_prefill(position<input.size());
              grow_live_kv(executor,position+1);
@@ -1324,11 +1325,12 @@ private:
             // Near-neutral native routes may earn admission through real
             // exact cache reuse. Compare the same prompt and decode horizon
             // against stock, and bound cold overhead as well as warm cost.
-            const bool cache_win=!stock_control||(stock_control->tokens==reference.tokens&&
-                stock_control->decoded_tokens==replay_decoded&&stock_control->decode_ms>0&&
-                cold_ms>0&&cold_ms<=stock_control->decode_ms*1.05&&warm_ms>0&&
-                warm_ms<=stock_control->decode_ms*1.01&&
-                (warm_ms<cold_ms*0.99||warm_ms<=stock_control->decode_ms*0.99));
+            const auto& baseline=stock_control?*stock_control:reference;
+            const bool cache_win=baseline.tokens==reference.tokens&&
+                baseline.decoded_tokens==replay_decoded&&baseline.decode_ms>0&&
+                cold_ms>0&&cold_ms<=baseline.decode_ms*1.05&&warm_ms>0&&
+                warm_ms<=baseline.decode_ms*1.01&&
+                (warm_ms<cold_ms*0.99||warm_ms<=baseline.decode_ms*0.99);
             std::cout<<"rax_dense_memo_timing=yes native_uncached_ms="<<reference.decode_ms
                 <<" cold_ms="<<cold_ms<<" warm_ms="<<warm_ms<<" replay_hits="<<replay_hits
                 <<" memo_storage="<<(dense_memo_->gpu_resident()?"gpu":"mapped_ram");

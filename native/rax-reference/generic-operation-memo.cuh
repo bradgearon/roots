@@ -51,6 +51,14 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
         const auto hits=mask&~bad;
         selected=hits?first+unsigned(__ffs(int(hits))-1):
             empty<v.slots?empty:v.retain?v.slots:operation_memo::victim(hashes[0],{first,width});
+        if(v.priority_retention&&v.scores){
+            const auto priority=operation_memo::key_priority(fp);
+            if(hits)operation_memo::priority_reward(v.scores,selected,priority);
+            else{
+                if(empty==v.slots)selected=operation_memo::admission_slot(hashes[0],{first,width},v.scores,priority,v.slots);
+                if(selected<v.slots)v.scores[selected]=operation_memo::admitted_priority(priority);
+            }
+        }
         v.state[0]=hits!=0;v.state[1]=selected;
         if(v.device_local)v.state[2]=fp;
         ++v.counters[0];if(hits)++v.counters[1];
@@ -109,10 +117,19 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
     }
     __syncthreads();
     if(!tid){
-        if(hit)operation_memo::reward(v.scores,selected);
-        else if(empty<v.slots)selected=empty;
-        else selected=operation_memo::retained_victim(hashes[0],{0,v.slots},v.scores);
-        if(!hit&&v.scores)v.scores[selected]=1;
+        if(v.priority_retention&&v.scores){
+            const auto priority=operation_memo::key_priority(fp);
+            if(hit)operation_memo::priority_reward(v.scores,selected,priority);
+            else{
+                selected=empty<v.slots?empty:operation_memo::admission_slot(hashes[0],{0,v.slots},v.scores,priority,v.slots);
+                if(selected<v.slots)v.scores[selected]=operation_memo::admitted_priority(priority);
+            }
+        }else{
+            if(hit)operation_memo::reward(v.scores,selected);
+            else if(empty<v.slots)selected=empty;
+            else selected=operation_memo::retained_victim(hashes[0],{0,v.slots},v.scores);
+            if(!hit&&v.scores)v.scores[selected]=1;
+        }
         v.state[0]=hit;v.state[1]=selected;
         if(v.device_local)v.state[2]=fp;
         ++v.counters[0];if(hit)++v.counters[1];
@@ -157,7 +174,7 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
 inline cudaError_t lookup(View v,unsigned tensor,unsigned op,const float* x,unsigned nx,
                           float* y,unsigned ny,cudaStream_t stream){
     if(!v.eligible(nx,ny))return cudaErrorInvalidValue;
-    if(v.retain&&v.scores&&v.fingerprints)
+    if(v.retain&&v.scores&&v.fingerprints&&(!v.priority_retention||v.slots>32))
         find_adaptive_record<<<1,256,0,stream>>>(v,tensor,op,reinterpret_cast<const std::uint32_t*>(x),nx,
             reinterpret_cast<std::uint32_t*>(y),ny);
     else {
