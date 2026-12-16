@@ -86,6 +86,11 @@ struct wds_rootsmap_host_scope {
     std::future<bool> task;
     bool loaded=false, joined=false, shared_pending=false, shared_used=false;
     std::unordered_map<const ggml_tensor *,bool> publication;
+    // Gemma raw QKV ingress diagnostic. No live prefix substitution.
+    ggml_tensor* rax_ingress_embedding=nullptr;
+    std::vector<ggml_tensor*> rax_ingress_weights;
+    std::vector<int32_t> rax_ingress_tokens;
+    float rax_ingress_eps=0,rax_ingress_scale=1;
     std::vector<int32_t> early_prompt_tokens;
     std::vector<ggml_tensor*> early_qkv_weights;
     float early_qkv_eps=0;

@@ -4218,6 +4218,36 @@ Edit-Source 'src/models/mistral3.cpp' 'roots_mistral3_bias_mode_v2' {
     $s.Replace($anchor,($anchor+[char]10+'            a.qwen2_biases=false; // roots_mistral3_bias_mode_v2'))
 }
 
+# RAX raw Gemma QKV probe: actual first-layer weights and real token IDs.
+# The task is diagnostic, never substitutes the live Gemma graph.
+Edit-Source 'src/llama-model.cpp' 'roots_rax_gemma_ingress_v1' {
+    param($s)
+    Replace-One $s '    wds_rootsmap_host_scope roots_parallel_host_scope_v1(ml,roots_host_contexts,use_mlock);' @'
+    wds_rootsmap_host_scope roots_parallel_host_scope_v1(ml,roots_host_contexts,use_mlock);
+    // roots_rax_gemma_ingress_v1
+    if(arch==LLM_ARCH_GEMMA4 && roots_parallel_host_scope_v1.active() && hparams.n_layer()>0){
+        const char* prompt=std::getenv("ROOTS_VK_RAX_INGRESS_PROMPT");
+        if(prompt&&*prompt&&std::strlen(prompt)<=16384){
+            auto tokens=vocab.tokenize(std::string(prompt),true,true);
+            auto& l=layers[0];
+            if(!tokens.empty()&&tok_embd&&l.attn_norm&&l.wq&&l.wk&&l.wv&&!l.wqkv&&
+               !l.wq_b&&!l.wk_b&&!l.wv_b&&hparams.n_embd_inp()==hparams.n_embd&&
+               std::isfinite(hparams.f_norm_rms_eps)&&hparams.f_norm_rms_eps>0){
+                auto& scope=roots_parallel_host_scope_v1;
+                // First real token is a one-column decode-shaped Q6 operation.
+                scope.rax_ingress_tokens={tokens.front()};
+                scope.rax_ingress_embedding=tok_embd;
+                scope.rax_ingress_weights={l.attn_norm,l.wq,l.wk,l.wv};
+                scope.rax_ingress_eps=hparams.f_norm_rms_eps;
+                scope.rax_ingress_scale=std::sqrt(float(hparams.n_embd));
+                std::fprintf(stderr,"rax_vk_ingress_model arch=gemma4 token=%d weights=%zu raw_projection=yes\n",
+                    int(tokens.front()),scope.rax_ingress_weights.size());
+            }
+        }
+    }
+'@
+}
+
 # The MSVC unity and standalone source objects must agree on shared
 # early-layer structs. Stamp each direct consumer with the header hash;
 # a changed layout invalidates its translation unit even if incremental

@@ -653,11 +653,75 @@ struct raw_tensor_observer {
     size_t gpu_queued=0,gpu_finished=0;
     bool gpu_closed=false;
     std::future<void> gpu_worker;
+    // Independent RAX diagnostic; ready is published by the SAME acquire
+    // gate that owns the weight ranges. Never dereference an incomplete tail.
+    ggml_tensor* rax_embedding=nullptr;
+    std::vector<ggml_tensor*> rax_weights;
+    std::vector<int32_t> rax_tokens;
+    std::vector<size_t> rax_required;
+    ggml_backend_dev_t rax_device=nullptr;
+    float rax_eps=0,rax_scale=1;
+    size_t rax_pending_at_submit=0;
+    std::future<early_embedding_result> rax_task;
+    bool rax_joined=false;
+    early_embedding_result rax_result;
+    void queue_rax(){
+        if(!rax_embedding||!rax_device||rax_task.valid()||rax_joined||
+            !dependencies.ranges_pending()||!visible.ready(rax_required))return;
+        rax_pending_at_submit=dependencies.ranges_pending();
+        // The callback does not wait for the CPU embedding or Vulkan graph.
+        // Worker owns its own backend context on the SAME device; transfer
+        // and compute queue coordination remains with the backend.
+        rax_task=std::async(std::launch::async,[this]{
+            const auto begin=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-started).count();
+            auto x=roots_compute_embedding(rax_embedding,rax_tokens,started).values;
+            for(float& v:x)v*=rax_scale;
+            auto y=roots_compute_qkv(rax_weights,rax_eps,x,rax_tokens.size(),started,rax_device);
+            y.start_ms=begin;
+            y.end_ms=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-started).count();
+            return y;
+        });
+    }
+    void finish_rax() noexcept{
+        if(!rax_task.valid())return;
+        try{rax_result=rax_task.get();}
+        catch(const std::exception& ex){
+            std::fprintf(stderr,"rax_vk_ingress_failure reason=%s\n",ex.what());
+        }catch(...){std::fprintf(stderr,"rax_vk_ingress_failure reason=unknown\n");}
+        rax_joined=true;
+    }
+    void report_rax(double ingress_end,bool success){
+        finish_rax();
+        if(!rax_embedding)return;
+        if(!rax_joined){
+            std::fprintf(stderr,"rax_vk_ingress_admission=no reason=no_fully_visible_dependencies_before_end\n");
+            return;
+        }
+        // Compare the same immutable raw projection operands after ingress.
+        // This is overlap validation, not proof of full Gemma logits.
+        if(!success||rax_result.values.empty()){
+            std::fprintf(stderr,"rax_vk_ingress_result qualified=no reason=failed_or_empty\n");
+            return;
+        }
+        try{
+            auto x=roots_compute_embedding(rax_embedding,rax_tokens,started).values;
+            for(float& v:x)v*=rax_scale;
+            const auto late=roots_compute_qkv(rax_weights,rax_eps,x,rax_tokens.size(),started,rax_device);
+            bool exact=late.values==rax_result.values;
+            const bool overlap=rax_pending_at_submit&&rax_result.start_ms<ingress_end;
+            const bool retired=overlap&&rax_result.end_ms<=ingress_end;
+            std::fprintf(stderr,"rax_vk_ingress_result elements=%zu pending_at_submit=%zu start_ms=%.3f end_ms=%.3f ingress_end_ms=%.3f overlap=%d retired_before_end=%d exact_replay=%d live_reuse=no\n",
+                rax_result.values.size(),rax_pending_at_submit,rax_result.start_ms,rax_result.end_ms,
+                ingress_end,int(overlap),int(retired),int(exact));
+        }catch(const std::exception& ex){std::fprintf(stderr,"rax_vk_ingress_compare_failure reason=%s\n",ex.what());}
+    }
     static std::vector<bool> domains(size_t gpu,size_t host){
         std::vector<bool> v(gpu+host,true);std::fill(v.begin(),v.begin()+gpu,false);return v;
     }
     explicit raw_tensor_observer(size_t gpu,size_t host):dependencies(gpu+host),visible(domains(gpu,host)),gpu_ranges(gpu){}
-    ~raw_tensor_observer(){finish_gpu_worker();}
+    ~raw_tensor_observer(){finish_rax();finish_gpu_worker();}
     bool run_gpu_stage(size_t i,const std::shared_future<early_embedding_result>& previous){
         auto& stage=gpu_chain[i];
         const auto now=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();};
@@ -763,7 +827,7 @@ struct raw_tensor_observer {
             auto& self=*static_cast<raw_tensor_observer*>(opaque);
             // Reserved failure-drain notification from the backend. The
             // outer device lock must be released before this call.
-            if(id==SIZE_MAX){self.visible.fail();self.finish_gpu_worker();return true;}
+            if(id==SIZE_MAX){self.visible.fail();self.finish_rax();self.finish_gpu_worker();return true;}
             self.visible.publish_acquired(id,id>=self.gpu_ranges);
             const auto before=self.dependencies.ready();
             self.dependencies.publish(id);
@@ -834,6 +898,7 @@ struct raw_tensor_observer {
             // immediately preceding completed activation. Do not wait for
             // CPU work, and never jump a failed or unready stage.
             self.final_pending.erase(std::remove(self.final_pending.begin(),self.final_pending.end(),id),self.final_pending.end());
+            self.queue_rax();
             if(enabled("WDS_NVME_EARLY_GPU_WORKER"))self.queue_gpu(previous);
             else if(!self.gpu_chain.empty()&&previous.valid()&&
                (self.chain.empty()||self.chain.back().task.valid())&&
@@ -1717,17 +1782,20 @@ struct wds_vulkan_bar_loader::impl {
                         // staging slots; the ordinary transfer/acquire callback
                         // publishes their visibility. No separate tensor_set.
                         const size_t bulk_count=merged.size();
-                        if(enabled("WDS_NVME_STARTUP_INGRESS_LOGITS")&&enabled("WDS_NVME_EARLY_GPU_LAYER")&&
+                        const bool rax_ingress=!scope->rax_ingress_weights.empty();
+                        const bool logits_ingress=enabled("WDS_NVME_STARTUP_INGRESS_LOGITS")&&enabled("WDS_NVME_EARLY_GPU_LAYER");
+                        if((logits_ingress||rax_ingress)&&
                            _wgetenv(L"WDS_NVME_ROOTSMAP")&&*_wgetenv(L"WDS_NVME_ROOTSMAP")){
                             const auto& f=scope->early_first_logits;
                             for(const auto& r:pending){
                                 const auto& e=r.extent;
                                 const size_t bulk=e.valid&~(alignment-1);
                                 const size_t n=bulk>e.prefix?std::min(r.bytes,bulk-e.prefix):0;
-                                if(!n||n==r.bytes)continue;
-                                const bool required=r.tensor==f.norm_weight||r.tensor==f.output_weight||
+                                if(n==r.bytes||(!n&&!rax_ingress))continue;
+                                const bool required=(logits_ingress&&(r.tensor==f.norm_weight||r.tensor==f.output_weight||
                                     std::find(f.spec.qkv.begin(),f.spec.qkv.end(),r.tensor)!=f.spec.qkv.end()||
-                                    std::find(f.spec.layer.weights.begin(),f.spec.layer.weights.end(),r.tensor)!=f.spec.layer.weights.end();
+                                    std::find(f.spec.layer.weights.begin(),f.spec.layer.weights.end(),r.tensor)!=f.spec.layer.weights.end()))||
+                                    (rax_ingress&&std::find(scope->rax_ingress_weights.begin(),scope->rax_ingress_weights.end(),r.tensor)!=scope->rax_ingress_weights.end());
                                 if(!required)continue;
                                 const size_t tail=r.bytes-n;
                                 const uint64_t lo=e.gpu_start+e.prefix+n,hi=lo+tail;
@@ -1767,12 +1835,43 @@ struct wds_vulkan_bar_loader::impl {
                                 if(a<b){ids.push_back(i);covered+=b-a;}
                             }
                             if(covered!=n)throw std::runtime_error("tensor range coverage mismatch");
-                            if(enabled("WDS_NVME_EARLY_GPU_LAYER")&&n==r.bytes)
+                            if((enabled("WDS_NVME_EARLY_GPU_LAYER")||rax_ingress)&&n==r.bytes)
                                 gpu_dependencies.emplace(r.tensor,ids);
                             observer.dependencies.add(std::move(ids),n!=r.bytes);
                         }
                         for(size_t i=0;i<hosts.size();++i)
                             observer.dependencies.add({merged.size()+i},false);
+                        if(rax_ingress){
+                            auto host=std::find_if(scope->plan.begin(),scope->plan.end(),
+                                [&](const auto& x){return x.tensor==scope->rax_ingress_embedding;});
+                            bool eligible=host!=scope->plan.end();
+                            std::vector<size_t> required;
+                            ggml_backend_dev_t device=nullptr;
+                            if(eligible)required.push_back(merged.size()+size_t(host-scope->plan.begin()));
+                            for(auto* w:scope->rax_ingress_weights){
+                                auto it=gpu_dependencies.find(w);
+                                if(!w||!w->buffer||it==gpu_dependencies.end()||ggml_backend_buffer_is_host(w->buffer)){
+                                    std::fprintf(stderr,"rax_vk_ingress_weight_missing tensor=%s\n",w?ggml_get_name(w):"null");
+                                    eligible=false;break;
+                                }
+                                auto* dev=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+                                if(!dev||ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_GPU||(device&&device!=dev)){
+                                    eligible=false;break;
+                                }
+                                device=dev;required.insert(required.end(),it->second.begin(),it->second.end());
+                            }
+                            if(eligible&&device&&!required.empty()){
+                                std::sort(required.begin(),required.end());
+                                required.erase(std::unique(required.begin(),required.end()),required.end());
+                                observer.rax_embedding=scope->rax_ingress_embedding;
+                                observer.rax_weights=scope->rax_ingress_weights;
+                                observer.rax_tokens=scope->rax_ingress_tokens;
+                                observer.rax_device=device;observer.rax_required=std::move(required);
+                                observer.rax_eps=scope->rax_ingress_eps;observer.rax_scale=scope->rax_ingress_scale;
+                                std::fprintf(stderr,"rax_vk_ingress_admission=yes ranges=%zu backend=%s\n",
+                                    observer.rax_required.size(),ggml_backend_dev_name(device));
+                            }else std::fprintf(stderr,"rax_vk_ingress_admission=no reason=weight_or_host_dependency_unavailable\n");
+                        }
                         if(enabled("WDS_NVME_EARLY_EMBEDDING")){
                             observer.embedding_tokens=scope->early_prompt_tokens;
                             if(const char* value=std::getenv("WDS_NVME_EARLY_EMBEDDING_TOKEN")){
@@ -1934,6 +2033,7 @@ struct wds_vulkan_bar_loader::impl {
                         }
                         // Never join while the Vulkan ingress device lock is held.
                         observer.finish_gpu_worker();
+                        observer.report_rax(ingress_end,status==1);
                         if(observer.embedding_task.valid()){
                             const auto early=observer.embedding_task.get();
                             if(status==1){
