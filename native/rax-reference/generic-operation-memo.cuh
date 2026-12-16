@@ -52,8 +52,9 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
         selected=hits?first+unsigned(__ffs(int(hits))-1):
             empty<v.slots?empty:v.retain?v.slots:operation_memo::victim(hashes[0],{first,width});
         v.state[0]=hits!=0;v.state[1]=selected;
+        if(v.device_local)v.state[2]=fp;
         ++v.counters[0];if(hits)++v.counters[1];
-        __threadfence_system();
+        if(!v.device_local)__threadfence_system();
     }
     __syncthreads();
     if(mask&~bad){
@@ -113,8 +114,9 @@ static __global__ void find_adaptive_record(View v,unsigned tensor,unsigned op,
         else selected=operation_memo::retained_victim(hashes[0],{0,v.slots},v.scores);
         if(!hit&&v.scores)v.scores[selected]=1;
         v.state[0]=hit;v.state[1]=selected;
+        if(v.device_local)v.state[2]=fp;
         ++v.counters[0];if(hit)++v.counters[1];
-        __threadfence_system();
+        if(!v.device_local)__threadfence_system();
     }
     __syncthreads();
     if(hit){
@@ -128,8 +130,11 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
     const unsigned tid=threadIdx.x,k=v.state[1];
     __shared__ unsigned hashes[256];
     unsigned h=0;
-    for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
-    h=block_xor(h,hashes);
+    if(v.device_local)h=v.state[2];
+    else{
+        for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
+        h=block_xor(h,hashes);
+    }
     auto* r=v.records+std::size_t(k)*v.stride;
     if(!tid){r[0]=0;r[1]=tensor;r[2]=op;r[3]=nx;r[4]=ny;}
     __syncthreads();
@@ -137,11 +142,15 @@ static __global__ void save_record(View v,unsigned tensor,unsigned op,
     for(unsigned i=tid;i<ny;i+=256)r[header_words+nx+i]=y[i];
     // Padding never retains another tensor's older result.
     for(unsigned i=header_words+nx+ny+tid;i<v.stride;i+=256)r[i]=0;
-    __threadfence_system();__syncthreads();
+    if(!v.device_local)__threadfence_system();
+    __syncthreads();
     if(!tid){
-        h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
+        if(!v.device_local)h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
-        r[0]=h?h:1;__threadfence_system();v.dirty[k]=1;__threadfence_system();
+        r[0]=h?h:1;
+        if(!v.device_local)__threadfence_system();
+        v.dirty[k]=1;
+        if(!v.device_local)__threadfence_system();
         if(v.fingerprints)v.fingerprints[k]=h?h:1;
     }
 }

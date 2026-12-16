@@ -158,3 +158,37 @@ memo storage and repeat the same input and output horizon before novel
 prompts. The stock projection fallback remains intentional when the
 qualified path is slower; nonzero mesh submissions are not proof that
 the RAX projection route is admitted.
+
+
+## Persistent dense GPU operation cache
+
+The same exact tensor-local record ABI now has a persistent owner for
+qualified fixed-resident RAX models. Startup trials use an empty cache;
+only after all numerical checks and the final selected projection profile
+does the runtime restore checksum-verified records under a full model-byte,
+numerical-library, hardware and route identity. Records are restored
+directly into the selected GPU or mapped tier. Slot geometry remains
+bounded by the configured memory budget and existing retained window.
+GPU-local lookup/save carry the fingerprint in a third state word and
+avoid redundant hash reductions and system-scope fences on ordered
+device-only records. Mapped/RCT record behavior remains unchanged.
+
+Dirty records are snapshotted at retired request boundaries with a
+16 MiB/request transfer budget and a bounded nonblocking writer queue.
+On backpressure dirty records remain pending; shutdown drains the writer.
+Growth preserves pending dirty flags. No file access is inserted into
+a projection kernel or token decode. Archive compatibility remains
+conservative across numerical builds; incompatible records stay on disk,
+not silently imported. Actual novel-activation hit rate is not guaranteed.
+
+Default ROOTS_RAX_DENSE_MEMO_POLICY=performance retains the measured
+throughput requirement. For explicit full-logit-qualified diagnostic
+cache use set ROOTS_RAX_DENSE_MEMO_POLICY=exact and ROOTS_RAX_REQUALIFY=1.
+This can deliberately select a slower route to measure and populate the
+cache; it is not a speed claim. Never bypass full-logit equality or
+nonzero replay-hit validation.
+
+Readiness reports dense_memo_persistent, dense_memo_restored_records,
+dense_memo_queued_records and dense_memo_saved_records. A nonzero restored
+count on a fresh process is the persistence check. Live exact hits still
+depend on activation equality, and prefill can be independently batched.

@@ -102,6 +102,12 @@ class ResidentModel {
     using DenseMemo=runnable::BasicGeneralMemo<DenseProjectionOwner,DenseRax,false>;
     std::unique_ptr<DenseMemo> dense_memo_;
     bool dense_memo_retire_pending_=false;
+    bool dense_exact_cache_requested()const{
+        const auto* setting=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
+        if(!setting||std::string_view(setting)=="performance")return false;
+        need(std::string_view(setting)=="exact","ROOTS_RAX_DENSE_MEMO_POLICY must be performance or exact");
+        return true;
+    }
     bool dense_audit_=false;
     std::string dense_admission_reason_="not_evaluated";
     std::string dense_profile_="stock";
@@ -1183,7 +1189,7 @@ private:
             key.write(reinterpret_cast<const char*>(&gpu.uuid),sizeof(gpu.uuid));
             for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_NATIVE_PAIRS",
                     "ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_SPARSE_CACHE_MIB","ROOTS_RAX_OPERATION_MEMO_MIB",
-                    "ROOTS_RAX_DENSE_MEMO_STORAGE",
+                    "ROOTS_RAX_DENSE_MEMO_STORAGE","ROOTS_RAX_DENSE_MEMO_POLICY",
                     "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
                     "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
                 const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
@@ -1297,8 +1303,8 @@ private:
             std::map<std::string,unsigned> ids;
             for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i)
                 need(ids.emplace(gguf_get_tensor_name(meta.get(),i),0x80000000u+unsigned(i)).second,"dense memo tensor identity");
-            // RAM-only by default; no accidental sharing across model owners.
-            // Persistence requires a separately versioned full model identity.
+            // Qualify against an empty table; restore real user records
+            // only after the final startup trial, under its full identity.
             recreate_dense_context();
             dense_memo_=std::make_unique<DenseMemo>(dense_owner_,dense_rax_.get(),ids,
                 std::filesystem::path{},std::string{},catalog_.file_bytes,budget,0,capacity_,nv_);
@@ -1328,14 +1334,14 @@ private:
                 <<" memo_storage="<<(dense_memo_->gpu_resident()?"gpu":"mapped_ram");
             if(stock_control)std::cout<<" stock_ms="<<stock_control->decode_ms<<" cache_admission="<<(cache_win?"yes":"no");
             std::cout<<std::endl;
-            if(!exact||!replay_hits||!cache_win){
+            if(!exact||!replay_hits||(!cache_win&&!dense_exact_cache_requested())){
                 recreate_dense_context();dense_memo_.reset();
                 context_=make_dense_context(capacity_);
                 std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":!replay_hits?"no_replay_hits":"minimum_cache_throughput")<<std::endl;
                 return false;
             }
-            dense_memo_->admit();
             std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"
+                <<" performance_qualified="<<(cache_win?"yes":"no")
                 <<" predictions="<<predictions<<" records_per_tensor="<<dense_memo_->window()<<std::endl;
             return true;
         }catch(const std::exception& e){
@@ -1922,7 +1928,8 @@ private:
                 // rejecting a numerically valid, near-neutral dense candidate.
                 const bool native_win=admission::decode_wins(long_stock.decode_ms,sustained.decode_ms,long_stock.decoded_tokens,sustained.decoded_tokens);
                 const bool cache_candidate=!native_win&&catalog_.dense&&!dense_pager_&&!dense_rax_->hybrid_percent()&&
-                    long_stock.decode_ms>0&&sustained.decode_ms>0&&sustained.decode_ms<=long_stock.decode_ms*1.10&&
+                    long_stock.decode_ms>0&&sustained.decode_ms>0&&
+                    (dense_exact_cache_requested()||sustained.decode_ms<=long_stock.decode_ms*1.10)&&
                     long_stock.decoded_tokens>=4&&long_stock.decoded_tokens==sustained.decoded_tokens;
                 const bool cache_win=cache_candidate&&qualify_dense_memo(path,&long_input,&long_stock);
                 if(!roots::rax2::cognition::Trace::path()&&!native_win&&!cache_win){
@@ -1931,7 +1938,7 @@ private:
                         <<" reason=minimum_throughput"<<std::endl;
                     retry_without_glu();continue;
                 }
-                dense_profile_=admission::name(profile);dense_admission_reason_=cache_win?"cache_qualified":"admitted";admitted=true;
+                dense_profile_=admission::name(profile);dense_admission_reason_=cache_win?(dense_exact_cache_requested()?"explicit_exact_cache_trial":"cache_qualified"):"admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
                     <<" host_submissions="<<submissions<<" reason="<<dense_admission_reason_<<std::endl;
                 break;
@@ -1975,7 +1982,43 @@ private:
         qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
         // Any later startup prefill/KV trial must not occupy user records.
-        if(dense_memo_)dense_memo_->admit();
+        if(dense_memo_){
+            // Model bytes + exact projection/attention route + numerical
+            // library inventory, independent of process addresses and RAM
+            // versus VRAM placement. Preserve existing routed identities.
+            try{
+                namespace fs=std::filesystem;
+                const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+                const auto* local=std::getenv("LOCALAPPDATA");
+                fs::path root=dir&&*dir?fs::u8path(dir):
+                    (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"rax-cache";
+                std::ostringstream key;
+                int driver=0,version=0,device=0;cudaDeviceProp props{};
+                ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
+                ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+                key<<"dense-tensor-memo-v1|"<<dense_profile_<<"|"<<capacity_<<"|"<<threads_<<"|"<<batch_threads_
+                    <<"|"<<dense_gpu_layers_<<"|"<<dense_prefill_width_<<"|"<<driver<<"|"<<version
+                    <<"|"<<dense_rax_->backend_pairs_enabled()<<"|"<<dense_rax_->backend_glu_enabled()
+                    <<"|"<<dense_rax_->sparse_matrices()<<"|"<<dense_rax_->hybrid_percent();
+                key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+                for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
+                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION",
+                    "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT"}){
+                    const auto* value=std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
+                }
+                for(const auto& [name,words]:dense_rax_->memo_tensor_extents())key<<"|"<<name<<":"<<words;
+                std::string_view numerical_build;
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+                numerical_build=roots::rax2::persist::numerical_build_id;
+#endif
+                Source full_model(path,catalog_.file_bytes);
+                const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),numerical_build);
+                dense_memo_->configure_partition_archive(root/"dense",id);
+            }catch(const std::exception& e){
+                std::cerr<<"rax_dense_memo_persistence=unavailable reason="<<e.what()<<std::endl;
+            }
+            dense_memo_->admit();
+        }
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -2199,6 +2242,10 @@ public:
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
             <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
             <<" dense_memo_storage="<<(!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
+            <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->partition_persistent()?"yes":"no")
+            <<" dense_memo_restored_records="<<(dense_memo_?dense_memo_->partition_restored():0)
+            <<" dense_memo_queued_records="<<(dense_memo_?dense_memo_->partition_queued():0)
+            <<" dense_memo_saved_records="<<(dense_memo_?dense_memo_->partition_saved():0)
             <<" dense_memo_layout="<<(!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
             <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():0)
             <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)

@@ -75,6 +75,11 @@ int main()try{
     for(unsigned k=97;k<=large_slots;++k)call(adaptive,20,k,false);
     for(unsigned k=0;k<8;++k)call(adaptive,20,1,true);
     call(adaptive,20,129,false);call(adaptive,20,1,true);
+    // Same exact key/output bits with device-only state and no system fences.
+    std::uint32_t* local_state=nullptr;ok(cudaMalloc(&local_state,12));
+    auto local=adaptive;local.state=local_state;local.device_local=true;
+    call(local,20,1,true);call(local,20,0xabcdef01u,false);call(local,20,0xabcdef01u,true);
+    ok(cudaFree(local_state));
     ok(cudaFree(scores));ok(cudaFree(large_dir));ok(cudaFree(large_dirty));ok(cudaFree(large_rec));
     ok(cudaFree(enabled));ok(cudaFree(directory));
     cudaFree(counters);cudaFree(y);cudaFree(x);cudaFree(state);cudaFree(dirty);cudaFree(rec);
