@@ -76,3 +76,19 @@ bytes in VRAM, roughly 75% VRAM / 25% mapped host, and all mapped host. Cold tim
 includes an explicit sidecar reset to force the same recorded key to miss; it is
 not a production admission-rate or token-throughput benchmark. All placements
 are checked against the original recorded result.
+
+### Individual real-data assertions
+
+Each successful mechanism prints a `rax_cache_stage` line per real record.
+The hit bypass test removes all expert addresses and checks that poisoned
+quantization scratch is unchanged. Prepared activation reuse is independently
+verified, including its actual reuse flag. Capacity migration rehashes a real
+record into a different table and verifies actual device lookup. The partial
+bank independently checks cold population, repeated integer dots, ordered
+route changes, a deliberately perturbed real activation with a single signed
+code delta, then verifies that a top-tier hit leaves every bank byte unchanged.
+The pressure stage derives same-bucket/same-fingerprint variants from the real
+activation, checks numerical parity, warms all ways, rejects a new candidate,
+and checks that the retained exact records survive. These are controlled real-
+data perturbations, not a capture of the chronological token stream. Native
+executable selection and actual live graph/KV dispatch remain outside this test.
