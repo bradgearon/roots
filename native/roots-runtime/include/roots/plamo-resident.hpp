@@ -11,6 +11,9 @@
 #endif
 #include <fstream>
 #include <iostream>
+#ifdef __linux__
+#include <sched.h>
+#endif
 namespace roots::runtime::plamo {
 namespace ep=roots::rax2::elastic;
 namespace er=roots::runtime::elastic;
@@ -23,14 +26,18 @@ inline uint64_t available_ram(){
 }
 inline unsigned worker_count(unsigned requested){
     if(requested)return std::clamp(requested,1u,16u);
-    const unsigned cores=std::clamp(std::thread::hardware_concurrency(),1u,64u);
+    unsigned cores=std::clamp(std::thread::hardware_concurrency(),1u,64u);
 #ifdef __linux__
     // Prefer the number of fast cores, rather than waking every LITTLE core.
+    cpu_set_t allowed;CPU_ZERO(&allowed);const bool affinity=sched_getaffinity(0,sizeof(allowed),&allowed)==0;
     std::vector<uint64_t> capacity;
-    for(unsigned i=0;i<cores;++i){
+    const unsigned scan=affinity?CPU_SETSIZE:cores;
+    for(unsigned i=0;i<scan;++i){
+        if(affinity&&!CPU_ISSET(i,&allowed))continue;
         std::ifstream in("/sys/devices/system/cpu/cpu"+std::to_string(i)+"/cpu_capacity");
         uint64_t c=0;if(in>>c&&c)capacity.push_back(c);
     }
+    if(affinity)cores=std::clamp(unsigned(CPU_COUNT(&allowed)),1u,64u);
     if(!capacity.empty()){
         auto peak=*std::max_element(capacity.begin(),capacity.end());
         return std::clamp(unsigned(std::count_if(capacity.begin(),capacity.end(),
@@ -162,6 +169,8 @@ inline double select_fraction(const GgufDirectory& dir,const dma::VulkanDevice& 
 struct ResidentOptions {
     std::filesystem::path cache_directory;
     std::string build_identity;
+    unsigned max_batch=2048;
+    bool memo_decode_only=false;
 };
 class Resident {
 #ifdef ROOTS_MOBILE_VULKAN
@@ -201,7 +210,7 @@ class Resident {
             model_id_=cache::content_id(path,cache_root_,log);dir.check_source();
             auto binary_id=options.build_identity.empty()?cache::content_id("/proc/self/exe",cache_root_,log):options.build_identity;
             std::ostringstream config;
-            config<<"ROOTS-DENSE-RAX-CACHE-3|"<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
+            config<<"ROOTS-DENSE-RAX-CACHE-4|"<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
             const char* exact=std::getenv("ROOTS_RAX_CPU_FP32");
             const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");
             const char* shared=std::getenv("ROOTS_RAX_VK_SHARED_REDUCTION");
@@ -320,6 +329,7 @@ public:
         if(requested_budget)budget_=std::min(budget_,requested_budget);
         if(select.device==ep::Device::cpu&&!select.automatic_budget)budget_=std::min(budget_,select.cap);
         GgufDirectory dir(path);Config config(dir,context);MemoryProfile profile(dir,config);
+        profile.backend_limit=std::min(profile.backend_limit,std::clamp(options.max_batch,1u,2048u));
         double fraction=0;uint64_t range=0,scratch=0,merge=0;
         bool save_plan=false;
 #ifdef ROOTS_MOBILE_VULKAN
@@ -416,7 +426,7 @@ public:
         session_=std::make_unique<Session>(path,owner_,"ram",*provider_,context,batch,
             [this](isa::dtype type,uint64_t cols){return placement_->endpoint(type,cols);});
         if(prompt_limit_)session_->enable_prompt_memo(mem::host_size(prompt_limit_));
-        provider_->enable_operation_memo(mem::host_size(operation_limit_));
+        provider_->enable_operation_memo(mem::host_size(operation_limit_),options.memo_decode_only);
         if(pool_->gpu_used&&pool_->ram_used)route_="roots-rax-elastic-cpu-vulkan";
         if(!pool_->gpu_used)route_="roots-rax-cpu";
         log<<"roots_rax_resident_loaded=yes ram_weight_bytes="<<pool_->ram_used
@@ -432,7 +442,9 @@ public:
     ~Resident(){save_memos();}
     Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={},const TextCallback& text_callback={}){
         auto result=session_->complete(prompt,limit,progress,text_callback);
+        const auto persist_start=std::chrono::steady_clock::now();
         save_memos();
+        result.persist_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-persist_start).count();
         return result;
     }
     Session& session(){return *session_;}
