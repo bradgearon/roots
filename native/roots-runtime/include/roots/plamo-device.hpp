@@ -11,10 +11,11 @@ struct ProbeResult{
     std::array<std::vector<float>,2> output;
 };
 inline ProbeResult projection_probe(const GgufDirectory& model,const GgufDirectory::Tensor& spec,
-        memory::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider){
-    constexpr unsigned batch=32;
+        memory::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,
+        const std::string& weights_endpoint={},unsigned batch=32){
+    if(!batch||batch>2048)throw std::invalid_argument("probe batch");
     const uint64_t rows=spec.rows,cols=spec.cols;
-    auto w=f.allocate(endpoint,(spec.bytes+3)/4*4);
+    auto w=f.allocate(weights_endpoint.empty()?endpoint:weights_endpoint,weights_endpoint.empty()?(spec.bytes+3)/4*4:spec.bytes);
     auto x=f.allocate(endpoint,batch*cols*4),y=f.allocate(endpoint,batch*rows*4);
     model.load(f,w,spec.name);
     std::vector<float> input(batch*cols);
