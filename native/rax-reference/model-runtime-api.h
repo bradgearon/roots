@@ -46,6 +46,8 @@ struct Completion {
     bool ready_telemetry=false;
     std::uint64_t ready_group_lookups=0,ready_group_hits=0,ready_prefetch_bytes=0;
     unsigned prefill_tokens_reused=0,live_chat_reused=0;
+    bool kv_vmm=false;
+    roots_kv_vmm_stats kv_stats{};
     bool prompt_memo_enabled=false;
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
@@ -90,6 +92,8 @@ class ResidentModel {
     unsigned dense_gpu_layers_=0,dense_placement_epoch_=1;
     static constexpr std::uint64_t dense_workspace_=256*policy::mib;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
+    // The owner outlives all ggml KV buffer views and physical mappings.
+    std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
@@ -379,7 +383,24 @@ public:
         guard_stock(loaded_.model.get());
         const double guard_ms=elapsed(guard_start);
         const auto context_start=Clock::now();
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+        // Explicit opt-in during GPU validation; leave the proven fixed
+        // context path unchanged for ordinary existing deployments.
+        const auto* elastic_kv=std::getenv("ROOTS_RAX_KV_VMM");
+        if(elastic_kv&&std::string_view(elastic_kv)=="1"){
+            kv_owner_.reset(roots_kv_vmm_create());
+            need(bool(kv_owner_),"Roots KV owner allocation");
+        }
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
+        if(kv_owner_){
+            const auto initial=roots_kv_vmm_query(kv_owner_.get());
+            need(initial.buffers>0&&initial.fallback_buffers==0,
+                "Roots elastic KV unavailable for this GPU/cache layout; unset ROOTS_RAX_KV_VMM for stock allocation");
+            need(roots_kv_vmm_commit(kv_owner_.get(),256),"Roots initial KV physical commitment failed");
+            const auto stats=roots_kv_vmm_query(kv_owner_.get());
+            std::cout<<"rax_kv_owner=vmm reserved_bytes="<<stats.reserved_bytes
+                <<" committed_bytes="<<stats.committed_bytes<<" buffers="<<stats.buffers
+                <<" prepared_cells="<<stats.prepared_cells<<std::endl;
+        }
         const double context_ms=elapsed(context_start);
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
@@ -573,6 +594,42 @@ public:
     }
 
 private:
+    // Grow only at retired token boundaries, before the next graph can
+    // touch its new padded KV rows. Clean expert GPU copies yield first.
+    void grow_live_kv(Executor* executor,std::size_t token_count){
+        if(!kv_owner_)return;
+        const auto before=roots_kv_vmm_query(kv_owner_.get());
+        if(token_count<=before.prepared_cells)return;
+        const unsigned cells=unsigned((token_count+255)/256*256);
+        const auto required=roots_kv_vmm_required(kv_owner_.get(),cells);
+        if(required==SIZE_MAX)throw RequestError("KV commitment plan failed");
+        if(required){
+            const auto limits=policy::runtime_limits(limits_,rule_);
+            auto free=free_gpu();
+            const auto available=free>limits.floor?free-limits.floor:0;
+            if(required>available){
+                auto* mapped=dynamic_cast<MappedExecutor*>(executor);
+                if(mapped&&mapped->elastic_pool()){
+                    const auto one=catalog_.specs.front().expert_bytes;
+                    const auto pool=mapped->pool_bytes();
+                    const auto deficit=required-available;
+                    const auto slots=deficit/one+(deficit%one!=0);
+                    const auto target=slots>=pool/one?0:pool-slots*one;
+                    mapped->resize_pool(target);
+                    free=free_gpu();
+                }
+            }
+            if(free<limits.floor||required>free-limits.floor)
+                throw RequestError("insufficient VRAM for additional resident KV pages");
+        }
+        if(!roots_kv_vmm_commit(kv_owner_.get(),cells))
+            throw RequestError("Roots KV physical page commitment failed");
+        const auto after=roots_kv_vmm_query(kv_owner_.get());
+        std::cout<<"rax_kv_growth=yes prepared_cells="<<after.prepared_cells
+            <<" added_bytes="<<after.committed_bytes-before.committed_bytes
+            <<" committed_bytes="<<after.committed_bytes
+            <<" reserved_bytes="<<after.reserved_bytes<<std::endl;
+    }
     // One generation implementation is shared by HTTP requests and
     // the independent stock/mapped diagnostic. The observer receives
     // logits immediately after each actual decoded input token.
@@ -616,6 +673,7 @@ private:
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
         auto feed=[&](Token token){
+            grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
             if(auto* trace=roots::rax2::cognition::active;
@@ -1508,11 +1566,21 @@ private:
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         executor.begin_request();
         // Full query trace requires all prefill positions, not a restored KV prefix.
-        auto out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat);
+        Completion out;
+        try{
+            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat);
+        }catch(const RequestError&){
+            // Resource refusal occurs before a token begins. Retire the
+            // request so a subsequent smaller request remains possible.
+            executor.finish_request();
+            reset();
+            throw;
+        }
         const auto boundary=Clock::now();
         executor.finish_request();
         out.backfill_ms=elapsed(boundary);
         out.cache_telemetry=true;
+        if(kv_owner_){out.kv_vmm=true;out.kv_stats=roots_kv_vmm_query(kv_owner_.get());}
         out.expert_slots=executor.selected_slots()-slots;
         out.expert_gpu_slots=executor.gpu_slots()-hits;
         out.expert_upload_bytes=executor.upload_bytes()-uploads;
@@ -1831,7 +1899,12 @@ public:
         // The free-memory floor applies to the whole GPU, not just this
         // pool. If the core model alone cannot meet it, decline requests.
         const auto free=free_gpu();
+        const auto kv=roots_kv_vmm_query(kv_owner_.get());
         std::cout<<prefix<<" version=1 status="<<(free>=next.floor?"ready":"pressure")
+            <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
+            <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
+            <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
+            <<" kv_buffers="<<kv.buffers<<" kv_fallback_buffers="<<kv.fallback_buffers
             <<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()
             <<" ram_packed_bytes="<<backing_->stored_bytes()<<" ram_logical_bytes="<<catalog_.weight_bytes
