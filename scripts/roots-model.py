@@ -2044,7 +2044,10 @@ def run_resident(a):
                       f"  |  new prefill {telemetry.get('prefill_ms',0):.0f} ms"
                       f"  |  GPU expert hits {telemetry.get('expert_gpu_hit_rate',0)*100:.1f}%"
                       f"  |  operation memo {telemetry.get('operation_memo_hits',telemetry.get('dense_memo_hits',0))}"
-                      f"/{telemetry.get('operation_memo_lookups',telemetry.get('dense_memo_lookups',0))}\n",flush=True)
+                      f"/{telemetry.get('operation_memo_lookups',telemetry.get('dense_memo_lookups',0))}"
+                      + (f"  |  bypassed {telemetry['operation_memo_bypassed_nodes']:,}"
+                         f"  |  shared prep {telemetry.get('routed_prepared_reuses',0):,}"
+                         if 'operation_memo_bypassed_nodes' in telemetry else "")+"\n",flush=True)
                 if not result["stop"]:
                     reason="context capacity reached; relaunch with --context N" if not tokens else "explicit response limit reached; /tokens auto removes it"
                     print(" ["+reason+"]\n",flush=True)

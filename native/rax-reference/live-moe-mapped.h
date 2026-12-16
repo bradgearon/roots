@@ -25,7 +25,12 @@ class MappedExecutor final:public Executor {
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
     unsigned profile_checkpoint_tokens_=0;
     roots::rax2::operation_memo::RequestProbe memo_probe_;
-    bool token_operation_memo_=false;
+    bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
+    const ggml_tensor* prepared_input_=nullptr;
+    const void* prepared_data_=nullptr;
+    rt::Plan prepared_plan_{};
+    std::string_view prepared_block_;
+    std::uint64_t prepared_reuses_=0;
     std::uint64_t memo_bypassed_nodes_=0;
     roots::rax2::backfill::TemporalRoutes temporal_;
     std::vector<std::uint64_t> normalized_heat_;
@@ -341,11 +346,12 @@ public:
         need(!active_,"previous mapped token not retired");
         service_promotions(true);
         active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
+        prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
         // Qualification always exercises the exact memo. Real requests
         // reserve a bounded replay window; the remainder retains the
         // previously qualified uncached native execution path.
-        token_operation_memo_=operation_records_&&(!request_active_||
-            memo_probe_.enabled(roots::rax2::operation_memo::replay_window(catalog_.operation_memo_slots)));
+        token_operation_memo_=operation_records_&&(request_active_?
+            memo_probe_.enabled(roots::rax2::operation_memo::replay_window(catalog_.operation_memo_slots)):qualification_memo_);
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
@@ -412,6 +418,16 @@ public:
             need(!operation_records_&&!swap,"routed boundary capture requires unmodified actual execution");
             routed_capture.begin(t,ggml_backend_dev_buffer_type(ggml_backend_get_device(b)),stream,true,unsigned(p.matrix.route));
         }
+        // Reuse only the same immutable logical graph input for a
+        // sibling gate/up projection in this token, on the same stream.
+        // A fused kernel, memo hit or intervention invalidates scratch.
+        const auto block=std::string_view(spec.name).substr(0,spec.name.find(".ffn_"));
+        rt::RoutedPreparation prep;
+        const bool allow_preparation=prepared_reuse_enabled_&&!token_operation_memo_&&
+            !trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled()&&p.input_vectors==1;
+        prep.reuse=allow_preparation&&prepared_input_==t->src[1]&&prepared_data_==projection_input&&
+            prepared_block_==block&&rt::prepared_compatible(prepared_plan_,p.matrix);
+        prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
         if(token_operation_memo_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
@@ -428,12 +444,16 @@ public:
                 projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
                 packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),materialized_table_,experts*sizeof(rt::ExpertRegion),
-                materialized_weights_,slots*one_,packet+2*slots,stream));
+                materialized_weights_,slots*one_,packet+2*slots,stream,allow_preparation?&prep:nullptr));
         }else{
         ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
             projection_input,p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
-            packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),stream));
+            packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),stream,allow_preparation?&prep:nullptr));
+        }
+        if(allow_preparation&&prep.materialized){
+            prepared_input_=t->src[1];prepared_data_=projection_input;prepared_block_=block;prepared_plan_=p.matrix;
+            prepared_reuses_+=prep.reused;
         }
         if(trace){
             // Native executable identity is captured immediately after the
@@ -896,6 +916,11 @@ public:
     std::uint64_t operation_lookups()const noexcept{return operation_lookups_;}
     std::uint64_t operation_hits()const noexcept{return operation_hits_;}
     std::uint64_t memo_bypassed_nodes()const noexcept{return memo_bypassed_nodes_;}
+    std::uint64_t prepared_reuses()const noexcept{return prepared_reuses_;}
+    void set_qualification_paths(bool memo,bool prepared){
+        need(!active_&&!request_active_,"qualification path boundary");
+        qualification_memo_=memo;prepared_reuse_enabled_=prepared;
+    }
     std::uint64_t memo_slots()const noexcept{return memo_slots_;}
     std::uint64_t rcp_promotion_bytes()const noexcept{return rcp_promotion_bytes_;}
     std::uint64_t rcp_materialized_slots()const noexcept{return rcp_materialized_slots_;}

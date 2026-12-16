@@ -467,8 +467,10 @@ template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection
 }
 template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,const std::uint8_t* w,
         const ExpertRegion* table,const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
-        std::uint8_t* scratch,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr){
+        std::uint8_t* scratch,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr,
+        RoutedPreparation* preparation=nullptr){
     const auto& m=p.matrix;
+    if(preparation){preparation->materialized=false;preparation->reused=false;}
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     auto* executable=native_cache::find(p,INDIRECT,stream);
     // The fused native program owns preparation in shared memory. Only
@@ -479,10 +481,13 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     auto* q=reinterpret_cast<std::uint32_t*>(scratch+m.high_offset);
     auto* ds=reinterpret_cast<float2*>(scratch+m.scale_offset);
     auto* sums=reinterpret_cast<std::int16_t*>(ds+m.cols/32);
-    dim3 prep((m.cols+127)/128,p.input_vectors);
-    if(shared_policy(m.route))prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
-    else prepare_q8_1<true,false,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,nullptr,memo_hit);
-    auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+    if(!preparation||!preparation->reuse){
+        dim3 prep((m.cols+127)/128,p.input_vectors);
+        if(shared_policy(m.route))prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
+        else prepare_q8_1<true,false,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,nullptr,memo_hit);
+        auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
+    }
+    if(preparation){preparation->materialized=true;preparation->reused=preparation->reuse;}
     dim3 grid(m.rows,p.slots);
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream))
@@ -918,7 +923,9 @@ template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& 
         const std::int32_t* ids,std::size_t id_bytes,
         float* y,std::size_t output_bytes,
         std::uint32_t* status,std::size_t status_bytes,
-        void* scratch,std::size_t scratch_bytes,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr) noexcept {
+        void* scratch,std::size_t scratch_bytes,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr,
+        RoutedPreparation* preparation=nullptr) noexcept {
+    if(preparation&&(memo_hit||p.input_vectors!=1))return cudaErrorInvalidValue;
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||
        !(canonical==p)||input_bytes<p.input_bytes||
@@ -945,11 +952,11 @@ template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& 
     const auto* w=INDIRECT?nullptr:static_cast<const std::uint8_t*>(weights_or_table);
     const auto* table=INDIRECT?static_cast<const ExpertRegion*>(weights_or_table):nullptr;
     auto* s=static_cast<std::uint8_t*>(scratch);
-    if(m.type==6)return launch_routed<6,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
-    if(m.type==8)return launch_routed<8,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
-    if(m.type==14)return launch_routed<14,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
-    if(m.type==12)return launch_routed<12,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
-    if(m.type==13)return launch_routed<13,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit);
+    if(m.type==6)return launch_routed<6,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
+    if(m.type==8)return launch_routed<8,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
+    if(m.type==14)return launch_routed<14,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
+    if(m.type==12)return launch_routed<12,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
+    if(m.type==13)return launch_routed<13,INDIRECT>(p,w,table,x,ids,y,status,s,stream,memo_hit,preparation);
     return cudaErrorInvalidValue;
 }
 cudaError_t submit_routed(const RoutedPlan& p,
@@ -964,9 +971,9 @@ cudaError_t submit_routed_indirect(const RoutedPlan& p,
         const ExpertRegion* table,std::size_t table_bytes,
         const float* x,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
         float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
-        void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept {
+        void* scratch,std::size_t scratch_bytes,cudaStream_t stream,RoutedPreparation* preparation) noexcept {
     return submit_routed_impl<true>(p,table,table_bytes,x,input_bytes,ids,id_bytes,
-        y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream);
+        y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,nullptr,preparation);
 }
 namespace {
 __device__ bool ready_region(ExpertRegion r,std::size_t bytes){
@@ -1019,7 +1026,7 @@ cudaError_t submit_routed_indirect_compact(const RoutedPlan& p,const ExpertRegio
         const float* x,std::size_t input_bytes,const std::int32_t* ids,std::size_t id_bytes,
         float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
         void* scratch,std::size_t scratch_bytes,ExpertRegion* materialized,std::size_t materialized_table_bytes,
-        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream) noexcept{
+        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream,RoutedPreparation* preparation) noexcept{
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||!(p==canonical)||
        p.slots>max_routed_slots||m.expert_bytes%4||m.expert_bytes/4>0xffffffffu||
@@ -1041,7 +1048,7 @@ cudaError_t submit_routed_indirect_compact(const RoutedPlan& p,const ExpertRegio
         unsigned(m.expert_bytes/4),m.experts,error,nullptr);
     err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     return submit_routed_indirect(p,materialized,materialized_table_bytes,x,input_bytes,ids,id_bytes,y,output_bytes,
-        status,status_bytes,scratch,scratch_bytes,stream);
+        status,status_bytes,scratch,scratch_bytes,stream,preparation);
 }
 namespace {
 __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t* ids,

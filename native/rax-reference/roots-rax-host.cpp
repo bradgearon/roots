@@ -95,6 +95,7 @@ void reply(const Completion& c){
         <<" expert_memo_slots="<<c.expert_memo_slots
         <<" operation_memo_lookups="<<c.operation_memo_lookups<<" operation_memo_hits="<<c.operation_memo_hits
         <<" operation_memo_bypassed_nodes="<<c.operation_memo_bypassed_nodes
+        <<" routed_prepared_reuses="<<c.routed_prepared_reuses
         <<" expert_upload_bytes="<<c.expert_upload_bytes<<" expert_evictions="<<c.expert_evictions
         <<" expert_pool_bytes="<<c.expert_pool_bytes<<" expert_populated_bytes="<<c.expert_populated_bytes
         <<" backfill_ms="<<c.backfill_ms;
