@@ -92,6 +92,9 @@ public:
                 e.view.enabled=enabled_device_;e.view.retain=true;
                 at+=std::size_t(stride)*window_;slot+=window_;
             }
+            // The first stock graph may run on a nonblocking stream.
+            // Finish default-stream initialization before publishing pointers.
+            check(cudaDeviceSynchronize());
             previous_=roots_stock_memo_set(&hook_);installed_=true;
         }catch(...){if(enabled_host_)cudaFreeHost(enabled_host_);enabled_host_=nullptr;throw;}
     }
