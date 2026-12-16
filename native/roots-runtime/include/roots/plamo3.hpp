@@ -10,10 +10,13 @@
 #include <span>
 #include "../../../rax-reference/prompt-memo.h"
 #include <numbers>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 namespace roots::runtime {
 namespace plamo {
 namespace mem=roots::memory;
-inline void need(bool b,const std::string& m){if(!b)throw std::invalid_argument(m);}
+inline void need(bool b,std::string_view m){if(!b)throw std::invalid_argument(std::string(m));}
 class Metadata {
     const gguf_context* g_;
 public:
@@ -154,7 +157,19 @@ public:
         emit(isa::is_quantized(t)?isa::op::matmul_quantized:t==isa::dtype::f16?isa::op::matmul_f16_weight:isa::op::matmul_f32_t,dst,input,weight);flush();
     }
     void run(Runtime& rt,mem::fabric& f,mixed::TensorProvider& provider){
-        flush();rt.execute_mixed(f,p_,b_,{},&provider);
+        flush();
+        // This graph is generated locally in explicit program order. The
+        // mixed DAG planner is useful for independent mesh reads and moves,
+        // but rebuilding its hazard graph for every transformer token
+        // duplicates the provider's checked tensor lowering. Preserve
+        // serial order and the native provider's geometry/binding checks.
+        (void)rt;
+        for(const auto& op:p_){
+            const auto& t=std::get<mixed::Tensor>(op);
+            auto bindings=mixed::tensor_bindings(t,b_);
+            if(!provider.supports(t,bindings))throw std::invalid_argument("PLaMo ordered tensor provider");
+            provider.execute(f,t,bindings);
+        }
     }
 };
 class Model {
@@ -172,6 +187,9 @@ class Model {
     unsigned position_=0,maxheads_=0,maxff_=0,maxqkv_=0;
     unsigned batch_=1;
     uint64_t kv_bytes_=0;
+    bool reference_attention_=false;
+    std::vector<float> attention_scores_;
+    double attention_ms_=0;
     static std::string name(unsigned i,std::string_view s){return "blk."+std::to_string(i)+"."+std::string(s);}
     std::string norm_name(unsigned i,std::string_view s)const{
         auto n=name(i,s);if(dir_.contains(n))return n;return n+".weight";
@@ -200,6 +218,105 @@ class Model {
             embedding_.type==isa::dtype::f16?isa::read_f16(row.data(),j):isa::read_quantized(embedding_.type,row.data(),j);
         owner_.upload(mem::fabric::offset(hidden_.b.base,uint64_t(row_index)*c_.dim*4),x.data(),x.size()*4);
     }
+    // Keep Q/K normalization, RoPE, causal KV updates and GQA within
+    // one checked Fabric lease per layer. The arithmetic follows the
+    // existing tensor assembly reference: sequential FP32 reductions,
+    // explicit rounding, identical ring slots, no context-sized copies.
+    void attention(unsigned i,unsigned count){
+        auto& l=layer_[i];const unsigned h=c_.head,nq=c_.heads[i],nk=c_.kv[i],qw=nq*h,kw=nk*h,qkvw=qw+2*kw;
+        const auto rope=c_.local[i]?rope_local_:rope_global_;
+        const std::array<Ref,7> refs{f(qkv_,count,qkvw),l.q_norm,l.k_norm,
+            f(rope,count,maxheads_*h),l.keys,l.values,f(attn_,count,qw)};
+        std::vector<mem::fabric::native_binding> req;req.reserve(refs.size());
+        for(unsigned j=0;j<refs.size();++j){
+            const auto& r=refs[j];const bool write=j==0||j>=4;
+            need(!write||r.b.writable,"attention destination");
+            mem::check_range(r.b.extent,r.v.address.offset,r.v.address.bytes);
+            req.push_back({mem::fabric::offset(r.b.base,r.v.address.offset),r.v.address.bytes,write});
+        }
+        owner_.with_allocations(req,[&](const auto& spans){
+            std::array<unsigned char*,7> ptr{};
+            for(unsigned j=0;j<ptr.size();++j){
+                ptr[j]=static_cast<unsigned char*>(spans[j].data->direct_host_destination(spans[j].offset,spans[j].length));
+                need(ptr[j]!=nullptr,"attention RAM binding");
+            }
+            struct Finish{
+                const std::vector<mem::fabric::native_span>& spans;
+                ~Finish(){for(unsigned j:{0u,4u,5u,6u})spans[j].data->finish_mapped_write();}
+            } finish{spans};
+            using isa::read_f32;using isa::write_f32;using isa::rounded;
+            auto norm_rope=[&](unsigned char* row,const unsigned char* weight,const unsigned char* rotation){
+                float sum=0;
+                for(unsigned j=0;j<h;++j){auto x=read_f32(row,j);sum=rounded(sum+rounded(x*x));}
+                const float inv=rounded(1.f/std::sqrt(rounded(rounded(sum/float(h))+c_.eps)));
+                for(unsigned j=0;j<h;++j)write_f32(row,j,rounded(rounded(read_f32(row,j)*inv)*read_f32(weight,j)));
+                for(unsigned j=0;j<h/2;++j){
+                    const auto x=read_f32(row,j),y=read_f32(row,j+h/2);
+                    const auto a=read_f32(rotation,2*j),b=read_f32(rotation,2*j+1);
+                    write_f32(row,j,rounded(rounded(x*a)-rounded(y*b)));
+                    write_f32(row,j+h/2,rounded(rounded(x*b)+rounded(y*a)));
+                }
+            };
+            const float scale=1.f/std::sqrt(float(h));
+            for(unsigned token=0;token<count;++token){
+                auto* q=ptr[0]+uint64_t(token)*qkvw*4;
+                auto* k=q+uint64_t(qw)*4;auto* v=k+uint64_t(kw)*4;
+                const auto* rotation=ptr[3]+uint64_t(token)*maxheads_*h*4;
+                for(unsigned j=0;j<nq;++j)norm_rope(q+uint64_t(j)*h*4,ptr[1],rotation+uint64_t(j)*h*4);
+                for(unsigned j=0;j<nk;++j)norm_rope(k+uint64_t(j)*h*4,ptr[2],rotation+uint64_t(j)*h*4);
+                const unsigned pos=position_+token,slot=pos%l.ring,active=std::min(pos+1,l.ring),begin=(pos+1-active)%l.ring;
+                const size_t row_bytes=size_t(h)*4;
+                for(unsigned j=0;j<nk;++j){
+                    const uint64_t at=(uint64_t(j)*l.stride+slot)*row_bytes;
+                    std::memcpy(ptr[4]+at,k+j*row_bytes,row_bytes);
+                    std::memcpy(ptr[5]+at,v+j*row_bytes,row_bytes);
+                    if(l.stride==2*l.ring){
+                        std::memcpy(ptr[4]+at+uint64_t(l.ring)*row_bytes,k+j*row_bytes,row_bytes);
+                        std::memcpy(ptr[5]+at+uint64_t(l.ring)*row_bytes,v+j*row_bytes,row_bytes);
+                    }
+                }
+                attention_scores_.resize(active);
+                for(unsigned j=0;j<nq;++j){
+                    const uint64_t at=(uint64_t(j/(nq/nk))*l.stride+begin)*row_bytes;
+                    const auto* keys=ptr[4]+at;const auto* values=ptr[5]+at;
+                    const auto* query=q+j*row_bytes;
+                    auto* target=ptr[6]+(uint64_t(token)*qw+uint64_t(j)*h)*4;
+                    float mx=-std::numeric_limits<float>::infinity();
+                    for(unsigned z=0;z<active;++z){
+                        float acc=0;const auto* key=keys+z*row_bytes;
+                        for(unsigned u=0;u<h;++u)acc=std::fma(read_f32(query,u),read_f32(key,u),acc);
+                        const float score=rounded(acc*scale);attention_scores_[z]=score;mx=std::max(mx,score);
+                    }
+                    float total=0;
+                    // Evaluate each exp only once, retaining the original
+                    // FP32 reduction and division boundaries.
+                    for(auto& score:attention_scores_){score=std::exp(rounded(score-mx));total=rounded(total+score);}
+                    for(auto& score:attention_scores_)score=rounded(score/total);
+#ifdef __aarch64__
+                    // SIMD across independent output channels, not across
+                    // the reduction dimension. Each lane preserves the
+                    // original causal FMA order.
+                    unsigned u=0;
+                    for(;u+4<=h;u+=4){
+                        float32x4_t acc=vdupq_n_f32(0);
+                        for(unsigned z=0;z<active;++z){
+                            float32x4_t row;std::memcpy(&row,values+z*row_bytes+u*4,16);
+                            acc=vfmaq_n_f32(acc,row,attention_scores_[z]);
+                        }
+                        std::memcpy(target+u*4,&acc,16);
+                    }
+#else
+                    unsigned u=0;
+#endif
+                    for(;u<h;++u){
+                        float acc=0;
+                        for(unsigned z=0;z<active;++z)acc=std::fma(attention_scores_[z],read_f32(values+z*row_bytes,u),acc);
+                        write_f32(target,u,acc);
+                    }
+                }
+            }
+        });
+    }
     // Layer-major prefill: four weight projections for a whole token
     // batch. Attention still visits each token in causal order, preserving
     // the same per-layer ring and the same Roots assembly operations.
@@ -212,6 +329,9 @@ class Model {
         before.emit(isa::op::rmsnorm,norm,hidden,l.attn_norm,c_.eps);
         before.project(f(qkv_,count,qkvw),norm,l.qkv);
         before.run(runtime_,owner_,provider_);
+        auto attention_start=std::chrono::steady_clock::now();
+        if(!reference_attention_)attention(i,count);
+        else{
         for(unsigned token=0;token<count;++token){
             uint64_t qoffset=uint64_t(token)*qkvw,roffset=uint64_t(token)*maxheads_*h;
             auto q=f(qkv_,nq,h,qoffset),k=f(qkv_,nk,h,qoffset+qw),v=f(qkv_,nk,h,qoffset+qw+kw);
@@ -241,6 +361,8 @@ class Model {
             }
             s.run(runtime_,owner_,provider_);
         }
+        }
+        attention_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-attention_start).count();
         Stage after;
         after.project(out,f(attn_,count,qw),l.out);
         after.emit(isa::op::rmsnorm,out,out,l.post_attn,c_.eps);
@@ -261,8 +383,9 @@ class Model {
     }
 public:
     Model(const GgufDirectory& dir,mem::fabric& owner,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,size_t vocab,
-          unsigned batch_limit=32,std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={}):
+          unsigned batch_limit=32,std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={},bool reference_attention=false):
         dir_(dir),c_(dir,context),owner_(owner),provider_(provider),buffers_(owner,endpoint),weight_endpoint_(std::move(weight_endpoint)),embedding_(dir.matrix("token_embd.weight")){
+        reference_attention_=reference_attention;
         const auto d=c_.dim,h=c_.head;
         need(embedding_.cols==d&&embedding_.rows==vocab&&vocab<=262144,"PLaMo vocabulary/embedding geometry");
         if(dir_.contains("output.weight"))output_=weight("output.weight",vocab,d);
@@ -373,6 +496,7 @@ public:
     void reset(){position_=0;} // stale KV rows are never selected by the new sequence.
     using LayerProgress=std::function<void(unsigned,unsigned)>;
     unsigned batch_capacity()const{return batch_;}
+    double attention_ms()const{return attention_ms_;}
     std::vector<float> step(uint32_t token,bool logits=true,const LayerProgress& progress={}){
         return advance(std::span<const uint32_t>(&token,1),logits,progress);
     }
@@ -436,8 +560,8 @@ class Session {
     }
 public:
     Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,unsigned batch_limit=32,
-            std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={}):
-        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint)){}
+            std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={},bool reference_attention=false):
+        dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint),reference_attention){}
     Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
     void check_source()const{dir_.check_source();}
     void enable_prompt_memo(size_t bytes){
