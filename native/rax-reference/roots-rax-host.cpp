@@ -55,6 +55,9 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.dense_worker_telemetry)std::cout<<" worker_dma_bytes="<<c.worker_dma_bytes
+        <<" worker_prefetch_bytes="<<c.worker_prefetch_bytes<<" worker_evictions="<<c.worker_evictions
+        <<" worker_resident_bytes="<<c.worker_resident_bytes<<" worker_budget_bytes="<<c.worker_budget_bytes;
     if(!c.execution_route.empty())std::cout<<" execution_route="<<c.execution_route<<" rax_profile="<<c.rax_profile
         <<" rax_host_submissions="<<c.rax_host_submissions;
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
