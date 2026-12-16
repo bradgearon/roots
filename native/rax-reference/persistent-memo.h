@@ -447,7 +447,7 @@ class Store {
                 if(!dirty)return;
                 stage="flush";archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
-                kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();
+                kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
             for(;;){
                 Job job;
@@ -578,6 +578,12 @@ public:
     std::uint64_t op_flushed()const{return op_flushed_.load();}
     std::uint64_t kv_flushed()const{return kv_flushed_.load();}
     std::uint64_t profile_flushed()const{return profile_flushed_.load();}
+    bool wait_profile_flushed(uint64_t target){
+        std::unique_lock lock(mutex_);
+        while(!failed_&&profile_flushed_.load()<target)
+            cv_.wait_for(lock,std::chrono::milliseconds(50));
+        return !failed_;
+    }
     std::uint64_t archive_bytes()const{return archive_bytes_.load();}
     std::uint64_t archive_bound()const{return archive_->bound();}
     bool packaged()const noexcept{return archive_->packaged();}

@@ -358,3 +358,37 @@ total wall time, aggregate throughput, full prompt-cache hit count,
 operation hits/lookups and replay stability. A full prompt hit need not
 imply a full operation-cache hit; the bounded memo can evict earlier
 projections even while their KV checkpoints remain resident.
+
+#### Operation cache retention and independent CPU tokens
+
+The default 48 MiB resident operation LRU is now backed by up to
+512 MiB of persistent variable-size operation records, subject to
+available storage and memory headroom. RAM eviction no longer removes
+an exact record from the disk tier. The disk file grows as needed,
+uses bounded rotating 32 MiB banks, verifies the activation and output
+checksums and every input byte, and publishes its directory only after
+the qualified numerical route profile is durable. A profile seal rejects
+incompatible bank generations. If backing storage fails, the engine
+continues with the original RAM memo and profile persistence.
+
+`ROOTS_RAX_OPERATION_DISK_MIB` controls the disk tier (0 selects the
+original bounded RAM/profile behavior; values are rounded down to
+32 MiB banks and capped at 1024 MiB). Normal app execution does not
+need an environment setting.
+
+Contiguous CPU packed projections memoize each token separately, with
+distinct keys for FP32 and qualified residual SDOT arithmetic. Cache
+hits survive lane reordering and compatible batch size changes;
+only missing tokens are gathered and computed using the original
+batch's numerical route. Unknown routes must still be qualified first.
+GPU and mixed placement continue using whole-batch exact keys.
+Large prefill tiles remain subject to the existing memo admission
+policy. A warm decode pass may therefore admit additional records
+that were not produced in the first mixed prefill/decode pass.
+
+Run the ten-sentence batch suite with `--repeat 3` and then repeat the
+same command in a fresh process. Inspect `operation_disk_hits`,
+`operation_ram_evictions`, `operation_disk_entries`, `cpu_token_rows`
+and output parity. The hit denominator on the CPU now counts eligible
+individual token projections instead of full-batch operations.
+No cached final answer is substituted for projection execution.

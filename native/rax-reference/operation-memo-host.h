@@ -11,6 +11,9 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#ifdef __linux__
+#include "operation-memo-disk.h"
+#endif
 namespace roots::rax2::operation_memo {
 using Key=std::array<uint64_t,6>; // tensor ordinal, row byte offset, type, rows, cols, tokens
 class HostMemo {
@@ -19,7 +22,11 @@ class HostMemo {
     List records_;
     std::unordered_multimap<uint64_t,List::iterator> index_;
     size_t limit_=0,used_=0;
-    uint64_t lookups_=0,hits_=0,evictions_=0,revision_=0;
+    uint64_t lookups_=0,hits_=0,evictions_=0,revision_=0,disk_hits_=0;
+#ifdef __linux__
+    std::unique_ptr<DiskMemo> disk_;
+    void disable_disk()noexcept{disk_.reset();std::clog<<"roots_rax_operation_disk=disabled reason=io_or_memory_failure"<<std::endl;}
+#endif
     static constexpr size_t overhead=256,max_record=2*1024*1024;
     static bool geometry(const Key& k,size_t& nx,size_t& ny){
         if(!k[0]||!k[3]||!k[4]||!k[5]||k[3]>262144||k[4]>65536||k[5]>2048)return false;
@@ -49,18 +56,53 @@ public:
     bool eligible(const Key& key,size_t nx,size_t ny)const{
         size_t a=0,b=0;return geometry(key,a,b)&&a==nx&&b==ny&&nx+ny+overhead<=limit_;
     }
+    uint64_t disk_hits()const{return disk_hits_;}
+    size_t disk_entries()const{
+#ifdef __linux__
+        return disk_?disk_->entries():0;
+#else
+        return 0;
+#endif
+    }
+    uint64_t disk_capacity()const{
+#ifdef __linux__
+        return disk_?disk_->capacity():0;
+#else
+        return 0;
+#endif
+    }
+#ifdef __linux__
+    bool open_disk(const std::filesystem::path& path,uint64_t budget,bool restore,uint64_t route_seal)noexcept{
+        try{disk_=std::make_unique<DiskMemo>(path,budget,restore,route_seal);return true;}
+        catch(...){disable_disk();return false;}
+    }
+#endif
+    bool commit_disk(uint64_t route_seal)noexcept{
+#ifdef __linux__
+        if(disk_)try{disk_->commit(route_seal);return true;}catch(...){disable_disk();}
+#endif
+        return false;
+    }
     bool find(const Key& key,const unsigned char* x,size_t nx,unsigned char* y,size_t ny){
         if(!eligible(key,nx,ny))return false;
-        ++lookups_;auto [a,z]=index_.equal_range(fingerprint_key(key,x,nx));
+        ++lookups_;const auto hash=fingerprint_key(key,x,nx);auto [a,z]=index_.equal_range(hash);
         for(;a!=z;++a){
             auto it=a->second;
             if(it->key!=key||std::memcmp(it->bits.data(),x,nx))continue;
             std::memcpy(y,it->bits.data()+nx,ny);
             records_.splice(records_.begin(),records_,it);++hits_;return true;
         }
+        #ifdef __linux__
+        if(disk_)try{
+            if(disk_->find(hash,key,x,nx,y,ny)){
+                ++hits_;++disk_hits_;remember(key,x,nx,y,ny);return true;
+            }
+        }catch(...){disable_disk();}
+        #endif
         return false;
     }
-    bool save(const Key& key,const unsigned char* x,size_t nx,const unsigned char* y,size_t ny){
+private:
+    bool remember(const Key& key,const unsigned char* x,size_t nx,const unsigned char* y,size_t ny){
         if(!eligible(key,nx,ny))return false;
         auto hash=fingerprint_key(key,x,nx);
         auto [a,z]=index_.equal_range(hash);
@@ -78,6 +120,15 @@ public:
             catch(...){records_.pop_front();throw;}
             used_+=records_.front().bits.capacity()+overhead;++revision_;return true;
         }catch(const std::bad_alloc&){return false;}
+    }
+public:
+    bool save(const Key& key,const unsigned char* x,size_t nx,const unsigned char* y,size_t ny){
+        if(!eligible(key,nx,ny))return false;
+#ifdef __linux__
+        if(disk_)try{disk_->save(fingerprint_key(key,x,nx),key,x,nx,y,ny);}
+        catch(...){disable_disk();}
+#endif
+        return remember(key,x,nx,y,ny);
     }
     // Same model/profile identity is enforced by the enclosing RAX
     // IndexedArchive. Payloads contain neither device addresses nor text.
@@ -116,7 +167,7 @@ public:
         // Oldest first, so the hottest records survive a smaller budget.
         size_t restored=0;
         for(auto it=views.rbegin();it!=views.rend();++it)
-            restored+=save(it->key,in.data()+it->at,it->nx,in.data()+it->at+it->nx,it->ny);
+            restored+=remember(it->key,in.data()+it->at,it->nx,in.data()+it->at+it->nx,it->ny);
         return restored;
     }
 };

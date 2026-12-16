@@ -9,6 +9,7 @@
 #include <cfenv>
 #include <map>
 #include <tuple>
+#include <optional>
 #include <iostream>
 #if defined(__aarch64__) && defined(__linux__) && defined(__clang__)
 #include <sys/auxv.h>
@@ -239,10 +240,27 @@ public:
         routes_=routes;return true;
     }
     uint64_t residual_calls()const{return residual_calls_;}uint64_t qualified()const{return qualified_;}
-    void run(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
+    // A reduced set of independent token rows must retain the original
+    // numerical route; requalifying against its smaller batch could select
+    // a different approximation. A missing decision is not yet memoable.
+    std::optional<bool> qualified_route(const runtime::Plan& p,unsigned tokens)const{
+        if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144)return false;
+        unsigned bucket=1;while(bucket<tokens)bucket*=2;
+        auto it=routes_.find(std::make_tuple(p.type,p.rows,p.cols,bucket));
+        if(it!=routes_.end())return it->second;
+        if(routes_.size()>=route_profile::max_routes)return false;
+        return std::nullopt;
+    }
+    bool run_selected(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
+                      std::span<unsigned char> y,unsigned tokens,RowWorkers& workers,bool residual){
+        if(residual){if(!submit_residual(p,w,x,y,tokens,workspace_,workers))return false;++residual_calls_;}
+        else submit_fp32(p,w,x,y,tokens,workers);
+        return true;
+    }
+    bool run(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
              std::span<unsigned char> y,unsigned tokens,RowWorkers& workers){
         auto exact=[&]{submit_fp32(p,w,x,y,tokens,workers);};
-        if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144){exact();return;}
+        if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144){exact();return false;}
         // The exact same packed arithmetic is used at every length in a
         // power-of-two batch bucket (single-token decode is independent).
         // Qualify one full real shape per bucket instead of evaluating
@@ -251,10 +269,10 @@ public:
         auto key=std::make_tuple(p.type,p.rows,p.cols,bucket);auto it=routes_.find(key);
         auto fast=[&]{return submit_residual(p,w,x,y,tokens,workspace_,workers);};
         if(it!=routes_.end()){
-            if(it->second&&fast()){++residual_calls_;return;}
-            exact();return;
+            if(it->second&&fast()){++residual_calls_;return true;}
+            exact();return false;
         }
-        if(routes_.size()>=route_profile::max_routes){exact();return;}
+        if(routes_.size()>=route_profile::max_routes){exact();return false;}
         using clock=std::chrono::steady_clock;
         auto start=clock::now();exact();auto cpu=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         reference_.assign(y.begin(),y.end());start=clock::now();
@@ -273,6 +291,7 @@ public:
         std::clog<<"roots_rax_cpu_kernel="<<(use?"digit8_residual_sdot":"fp32")
                  <<" type="<<p.type<<" rows="<<p.rows<<" cols="<<p.cols<<" tokens="<<tokens
                  <<" reference_ms="<<cpu<<" candidate_ms="<<candidate<<" parity="<<(valid?"yes":"no")<<std::endl;
+        return use;
     }
 };
 }
