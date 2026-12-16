@@ -10,12 +10,17 @@ namespace roots::runtime::dma {
 class VulkanDevice {
     VkInstance instance_=VK_NULL_HANDLE;VkDevice device_=VK_NULL_HANDLE;
     VkPhysicalDevice physical_=VK_NULL_HANDLE;VkQueue queue_=VK_NULL_HANDLE;
-    uint32_t family_=0;uint64_t heap_=0;
+    uint32_t family_=0,heap_index_=0,api_version_=VK_API_VERSION_1_0;uint64_t heap_=0,range_=0;
+    bool memory_budget_=false;
     void cleanup()noexcept{if(device_)vkDestroyDevice(device_,nullptr);if(instance_)vkDestroyInstance(instance_,nullptr);}
 public:
     VulkanDevice(){
         try{
-            VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_0;
+            VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;
+            auto version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(nullptr,"vkEnumerateInstanceVersion"));
+            uint32_t loader=VK_API_VERSION_1_0;
+            if(version&&version(&loader)!=VK_SUCCESS)loader=VK_API_VERSION_1_0;
+            app.apiVersion=std::min(loader,uint32_t(VK_API_VERSION_1_1));api_version_=app.apiVersion;
             VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
             mem::vk_check(vkCreateInstance(&ci,nullptr,&instance_));
             uint32_t n=0;mem::vk_check(vkEnumeratePhysicalDevices(instance_,&n,nullptr));
@@ -23,17 +28,28 @@ public:
             for(auto p:ds){
                 VkPhysicalDeviceMemoryProperties mp{};vkGetPhysicalDeviceMemoryProperties(p,&mp);
                 constexpr auto flags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-                uint64_t heap=0;for(uint32_t i=0;i<mp.memoryTypeCount;++i)if((mp.memoryTypes[i].propertyFlags&flags)==flags)
-                    heap=std::max<uint64_t>(heap,mp.memoryHeaps[mp.memoryTypes[i].heapIndex].size);
+                uint64_t heap=0;uint32_t index=0;
+                for(uint32_t i=0;i<mp.memoryTypeCount;++i)if((mp.memoryTypes[i].propertyFlags&flags)==flags){
+                    auto h=mp.memoryTypes[i].heapIndex;
+                    if(mp.memoryHeaps[h].size>heap){heap=mp.memoryHeaps[h].size;index=h;}
+                }
                 VkPhysicalDeviceProperties prop{};vkGetPhysicalDeviceProperties(p,&prop);
                 if(!heap||heap<=heap_||prop.limits.maxComputeWorkGroupInvocations<64||prop.limits.maxComputeWorkGroupSize[0]<64)continue;
                 uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&count,nullptr);
                 std::vector<VkQueueFamilyProperties> qs(count);vkGetPhysicalDeviceQueueFamilyProperties(p,&count,qs.data());
                 for(uint32_t j=0;j<count;++j)if(qs[j].queueCount&&(qs[j].queueFlags&VK_QUEUE_COMPUTE_BIT)){
-                    physical_=p;family_=j;heap_=heap;break;
+                    physical_=p;family_=j;heap_=heap;heap_index_=index;range_=prop.limits.maxStorageBufferRange;break;
                 }
             }
             if(!physical_)throw std::runtime_error("no coherent device-local compute Vulkan memory");
+#ifdef VK_EXT_memory_budget
+            uint32_t ext_count=0;
+            if(api_version_>=VK_API_VERSION_1_1&&vkEnumerateDeviceExtensionProperties(physical_,nullptr,&ext_count,nullptr)==VK_SUCCESS){
+                std::vector<VkExtensionProperties> exts(ext_count);
+                if(vkEnumerateDeviceExtensionProperties(physical_,nullptr,&ext_count,exts.data())==VK_SUCCESS)
+                    for(auto& e:exts)if(std::string_view(e.extensionName)==VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)memory_budget_=true;
+            }
+#endif
             float priority=1;VkDeviceQueueCreateInfo q{};q.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;q.queueFamilyIndex=family_;q.queueCount=1;q.pQueuePriorities=&priority;
             VkDeviceCreateInfo dc{};dc.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&q;
             mem::vk_check(vkCreateDevice(physical_,&dc,nullptr,&device_));vkGetDeviceQueue(device_,family_,0,&queue_);
@@ -43,6 +59,30 @@ public:
     VulkanDevice(const VulkanDevice&)=delete;VulkanDevice& operator=(const VulkanDevice&)=delete;
     auto physical()const{return physical_;}auto device()const{return device_;}auto queue()const{return queue_;}
     uint32_t family()const{return family_;}uint64_t heap_bytes()const{return heap_;}
+    uint64_t storage_range()const{return range_;}
+    uint64_t available_bytes()const{
+#ifdef VK_EXT_memory_budget
+        if(memory_budget_){
+            auto query=reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+                vkGetInstanceProcAddr(instance_,"vkGetPhysicalDeviceMemoryProperties2"));
+            if(query){
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+                budget.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+                VkPhysicalDeviceMemoryProperties2 props{};
+                props.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;props.pNext=&budget;
+                query(physical_,&props);
+                if(budget.heapBudget[heap_index_])
+                    return std::min<uint64_t>(heap_,budget.heapBudget[heap_index_]>budget.heapUsage[heap_index_]?
+                        budget.heapBudget[heap_index_]-budget.heapUsage[heap_index_]:0);
+            }
+        }
+#endif
+        return heap_;
+    }
+    bool memory_budget_supported()const{return memory_budget_;}
+    std::shared_ptr<mem::provider> weight_provider()const{
+        return std::make_shared<mem::vulkan_provider>(physical_,device_);
+    }
     void map(mem::fabric& f,const std::string& endpoint,uint64_t budget)const{
         if(budget>heap_)throw std::length_error("Vulkan budget exceeds reported heap");
         map_vulkan(f,endpoint,physical_,device_,queue_,family_,budget);
