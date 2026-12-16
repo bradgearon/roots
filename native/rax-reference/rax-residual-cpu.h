@@ -190,6 +190,7 @@ public:
             if(it->second&&fast()){++residual_calls_;return;}
             exact();return;
         }
+        if(routes_.size()>=route_profile::max_routes){exact();return;}
         using clock=std::chrono::steady_clock;
         auto start=clock::now();exact();auto cpu=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         reference_.assign(y.begin(),y.end());start=clock::now();
