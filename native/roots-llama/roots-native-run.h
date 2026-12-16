@@ -320,7 +320,9 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     auto status=child.status("rax_api_ready");
     if(get(status,"token_streaming")!="yes")throw std::runtime_error("rebuild roots-rax-host for streaming");
     if(!o.tokens&&get(status,"automatic_prediction_budget")!="yes")throw std::runtime_error("rebuild roots-rax-host for automatic generation");
-    if(o.elastic&&get(status,"kv_owner")!="rax_vmm")throw std::runtime_error("elastic KV unavailable");
+    if(o.elastic&&get(status,"kv_owner")!="rax_vmm")throw std::runtime_error(
+        "elastic KV unavailable: model_route="+get(status,"model_route","unknown")+
+        " kv_owner="+get(status,"kv_owner","not_reported")+"; inspect the native host diagnostics");
     if(o.interactive&&o.mode==L"chat"&&(get(status,"chat_template_supported")!="yes"||get(status,"chat_history")!="yes"))
         throw std::runtime_error("native chat history or model chat template unavailable");
     const auto cap=unsigned(u64(status,"context_capacity"));
@@ -340,7 +342,9 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" Routing memo  |  restored "<<get(status,"persistent_profile_restored","no")<<"  |  persistence "<<get(status,"persistent_routing_cache",get(status,"persistent_cache","no").c_str())<<'\n';
     }else std::cout<<" "<<get(status,"model_route","resident")<<"  |  RAX projections "<<get(status,"rax_admitted","unknown")<<'\n';
     if(get(status,"kv_owner")=="rax_vmm")std::cout<<" KV / RAX VMM  |  "<<double(u64(status,"kv_committed_bytes"))/(1ull<<20)
-        <<" MiB physical  |  "<<double(u64(status,"kv_reserved_bytes"))/(1ull<<20)<<" MiB virtual\n";
+        <<" MiB physical  |  "<<double(u64(status,"kv_reserved_bytes"))/(1ull<<20)
+        <<" MiB virtual  |  "<<u64(status,"kv_prepared_cells")<<" cells committed\n";
+    std::cout<<" RAX attention  |  "<<get(status,"rax_attention_policy","not_reported")<<'\n';
     Fields last;std::vector<std::string> history;
     auto complete=[&](const std::string& prompt){
         std::vector<std::string> next=history;

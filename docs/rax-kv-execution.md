@@ -66,3 +66,7 @@ Activity trace fields are scoped to a page generation and include operation, act
 - Phase 2 reference: 72 index cases and 72 Q8 arithmetic cases passed; also covers generation rejection, physical relocation, activity decay, exact-versus-bounded selection, and a cold relevant page against a hot irrelevant one.
 - Q8 checks compare to expanded *quantized* operands, not to original model logits. No production approximate admission or performance claim.
 - Default live attention route is still stock. `ROOTS_RAX_ATTENTION=recursive` is an experimental phase-one route; all new mesh components are portable reference services, not yet wired into the native decode hot path.
+
+## Fixed-resident (dense) model lifecycle
+
+The small Gemma/fixed-resident path uses the same KV VMM owner as paged routed models. A fresh owner is created around each actual context allocation, including qualification and dense memo growth recreations. Metadata-only fitting and independent control contexts do not opt in. Existing stock/SWA cache layout and the pinned cache constructor still determine eligible device-local buffers; CPU or unsupported layouts are not advertised as elastic. Each owner starts with its own 256-cell commitment, grows before serial and batched decode, and is retired after its context. Dense readiness and completion report real KV ownership and byte/cell counters. Host serialized prefix snapshots remain disabled with elastic KV; exact projection memo is independent. Native GPU qualification on the intended small Gemma model is required.

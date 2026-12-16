@@ -111,6 +111,11 @@ class ResidentModel {
     static constexpr std::uint64_t dense_workspace_=256*policy::mib;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
     // The owner outlives all ggml KV buffer views and physical mappings.
+    // The request is immutable for the model lifetime, including context recreation.
+    const bool elastic_kv_requested_=[]{
+        const auto* setting=std::getenv("ROOTS_RAX_KV_VMM");
+        return setting&&std::string_view(setting)=="1";
+    }();
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
@@ -543,22 +548,14 @@ public:
         const auto context_start=Clock::now();
         // Explicit opt-in during GPU validation; leave the proven fixed
         // context path unchanged for ordinary existing deployments.
-        const auto* elastic_kv=std::getenv("ROOTS_RAX_KV_VMM");
-        if(elastic_kv&&std::string_view(elastic_kv)=="1"){
+        if(elastic_kv_requested_){
             need(!memo_,"elastic KV retains device state directly; set ROOTS_RAX_PROMPT_MEMO_MIB=0 to disable host snapshot memo");
             kv_owner_.reset(roots_kv_vmm_create());
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
         if(kv_owner_){
-            const auto initial=roots_kv_vmm_query(kv_owner_.get());
-            need(initial.buffers>0&&initial.fallback_buffers==0,
-                "Roots elastic KV unavailable for this GPU/cache layout; unset ROOTS_RAX_KV_VMM for stock allocation");
-            need(roots_kv_vmm_commit(kv_owner_.get(),256),"Roots initial KV physical commitment failed");
-            const auto stats=roots_kv_vmm_query(kv_owner_.get());
-            std::cout<<"rax_kv_owner=vmm reserved_bytes="<<stats.reserved_bytes
-                <<" committed_bytes="<<stats.committed_bytes<<" buffers="<<stats.buffers
-                <<" prepared_cells="<<stats.prepared_cells<<std::endl;
+            initialize_kv_owner(kv_owner_.get(),"paged_routed");
         }
         const double context_ms=elapsed(context_start);
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
@@ -906,6 +903,20 @@ public:
     }
 
 private:
+    static void initialize_kv_owner(roots_kv_vmm_owner* owner,const char* route){
+        const auto initial=roots_kv_vmm_query(owner);
+        if(!initial.buffers||initial.fallback_buffers){
+            std::cerr<<"rax_kv_owner=vmm_unavailable model_route="<<route
+                <<" reason="<<(!initial.buffers?"no_eligible_cuda_kv_buffers":"cuda_virtual_reservation_failed")
+                <<" buffers="<<initial.buffers<<" fallback_buffers="<<initial.fallback_buffers<<std::endl;
+            throw std::runtime_error("Roots elastic KV unavailable: no qualified CUDA KV backing; see rax_kv_owner diagnostic");
+        }
+        need(roots_kv_vmm_commit(owner,256),"Roots initial KV physical commitment failed");
+        const auto stats=roots_kv_vmm_query(owner);
+        std::cout<<"rax_kv_owner=vmm model_route="<<route
+            <<" reserved_bytes="<<stats.reserved_bytes<<" committed_bytes="<<stats.committed_bytes
+            <<" buffers="<<stats.buffers<<" prepared_cells="<<stats.prepared_cells<<std::endl;
+    }
     // Grow only at retired token boundaries, before the next graph can
     // touch its new padded KV rows. Clean expert GPU copies yield first.
     void grow_live_kv(Executor* executor,std::size_t token_count){
@@ -1046,6 +1057,7 @@ private:
             while(position+tail+1<input.size()){
                 const auto count=unsigned(std::min<std::size_t>(dense_prefill_width_,input.size()-position-tail));
                 if(count<2)break;
+                grow_live_kv(executor,position+count);
                 std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
                 auto previous=roots_live_graph_set(nullptr);
                 struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}} restore{previous};
@@ -1103,7 +1115,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
+        context_.reset();kv_owner_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -1120,13 +1132,32 @@ private:
         return roots::rax2::dense_placement::worker_pool_budget(free,resident,dense_worker_core_charge_,
             cap,limits.floor,dense_workspace_);
     }
-    Context make_dense_context(unsigned capacity){
+    Context make_dense_context(unsigned capacity,bool require_context=true){
+        // Every newly created context gets its own VMM owner. The previous
+        // context must be retired first; its prepared-cell watermark cannot
+        // be reused for a new reservation (including startup audits).
+        need(!context_,"retire dense context before recreating its KV owner");
+        kv_owner_.reset();
         auto cp=llama_context_default_params();
         cp.n_ctx=capacity;cp.n_batch=dense_prefill_width_;cp.n_ubatch=dense_prefill_width_;
         cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
         if(!dense_gpu_layers_)cp.offload_kqv=false;
-        Context result(llama_init_from_model(loaded_.model.get(),cp),llama_free);
-        need(bool(result)&&llama_get_memory(result.get()),"dense context allocation");
+        std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> owner(nullptr,roots_kv_vmm_destroy);
+        if(elastic_kv_requested_){
+            owner.reset(roots_kv_vmm_create());
+            need(bool(owner),"Roots dense KV owner allocation");
+        }
+        Context result(nullptr,llama_free);
+        {
+            roots_kv_vmm_owner_scope scope(owner.get());
+            result.reset(llama_init_from_model(loaded_.model.get(),cp));
+        }
+        if(!result||!llama_get_memory(result.get())){
+            if(require_context)throw std::runtime_error("dense context allocation");
+            return Context(nullptr,llama_free);
+        }
+        if(owner)initialize_kv_owner(owner.get(),"fixed_resident");
+        kv_owner_=std::move(owner);
         return result;
     }
     std::string rejected_dense_key(const char* path)const noexcept{
@@ -1201,7 +1232,9 @@ private:
     // connector. Saving a full KV prefix avoids both CPU and GPU weights
     // on replay; no answer tokens or logits are cached.
     void qualify_dense_prompt_memo(){
-        if(dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
+        // Elastic live KV is independent of serialized host prefix snapshots.
+        // Keep exact operation/routing memo admission unchanged.
+        if(kv_owner_||dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
         const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
         const auto cap=setting?policy::parse_memo_mib(setting):64*policy::mib;
@@ -1468,12 +1501,8 @@ private:
                 <<" cpu_mmap_requested="<<(mp.load_mode==LLAMA_LOAD_MODE_MMAP?"yes":"no")<<std::endl;
             loaded_.model.reset(llama_model_load_from_file(path,mp));
             if(loaded_.model){
-                auto cp=llama_context_default_params();
-                cp.n_ctx=capacity;cp.n_batch=dense_prefill_width_;cp.n_ubatch=dense_prefill_width_;
-                if(!dense_gpu_layers_)cp.offload_kqv=false;
-                cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
                 need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(loaded_.model.get())),"context exceeds model training context");
-                context_.reset(llama_init_from_model(loaded_.model.get(),cp));
+                context_=make_dense_context(capacity,false);
                 if(context_&&llama_get_memory(context_.get())){
                     const auto after=roots::rax2::dense_memory::sample(free_gpu());
                     dense_gpu_free_loaded_=after.cuda_free;
@@ -1492,7 +1521,7 @@ private:
             // Back off by the measured deficit rather than loading each layer count.
             const auto observed=roots::rax2::dense_memory::sample(free_gpu());
             const auto deficit=overhead>observed.available()?overhead-observed.available():driver_margin;
-            context_.reset();loaded_.model.reset();
+            context_.reset();kv_owner_.reset();loaded_.model.reset();
             auto reduced=dense_gpu_layers_;std::uint64_t reclaimed=0;
             // Deficit already includes all observed driver overhead. Do
             // not charge the full preflight allowance a second time.
@@ -2059,6 +2088,7 @@ public:
             trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_),dense_admission_reason_);
             return out;
         }();
+        if(kv_owner_){result.kv_vmm=true;result.kv_stats=roots_kv_vmm_query(kv_owner_.get());}
         result.execution_route=dense_rax_?"rax_projection":"stock_projection";
         result.rax_profile=dense_profile_;
         result.rax_host_submissions=dense_rax_?dense_rax_->launches()-before:0;
@@ -2136,8 +2166,13 @@ public:
         const auto free=mem.cuda_free;
         const bool ready=roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_charge(),
             std::min(limits.cap,requested_),mem.available(),limits.floor,dense_workspace_);
+        const auto kv=roots_kv_vmm_query(kv_owner_.get());
         std::cout<<prefix<<" version=1 status="<<(ready?"ready":"pressure")
             <<" rax_attention_policy="<<(roots_rax_attention_mesh_enabled()?"mesh":roots_rax_attention_enabled()?"recursive":"stock")
+            <<" kv_owner="<<(kv_owner_?"rax_vmm":"llama")
+            <<" kv_reserved_bytes="<<kv.reserved_bytes<<" kv_committed_bytes="<<kv.committed_bytes
+            <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
+            <<" kv_buffers="<<kv.buffers<<" kv_fallback_buffers="<<kv.fallback_buffers
             <<" model_route="<<catalog_.model_route()<<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
             <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
