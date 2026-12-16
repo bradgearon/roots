@@ -1950,7 +1950,15 @@ def run_resident(a):
     last=None
     history=[]
     try:
-        decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
+        def startup_progress(message):
+            # Native diagnostic records only, not qualification-generated text.
+            if message.startswith("rax_startup_phase="):
+                print(" ROOTS / "+message.split("=",1)[1].replace("_"," "),flush=True)
+            else:
+                values=dict(part.split("=",1) for part in message.split() if "=" in part)
+                print(f"   {values.get('stage','working')}  {values.get('completed','?')}/{values.get('total','?')} tokens",flush=True)
+        decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic,
+                           startup_progress=startup_progress if quiet else None)
         startup=time.monotonic()-start
         if elastic_kv:require(decoder.status_data.get("kv_owner")=="rax_vmm","elastic KV unavailable; rebuild the paged RAX host")
         log("roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000)))
