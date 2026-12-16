@@ -339,6 +339,7 @@ int unified(int argc,wchar_t** argv){
         return 0;
     }
     auto action=std::wstring(argv[1]);
+    if(action==L"--native-run-fixture")return native_run::fixture(argc,argv);
     if(action==L"--self-test-native-run")return native_run::self_test();
     if(action==L"run"){
         // Never send a raw GGUF run through the legacy Python planner.

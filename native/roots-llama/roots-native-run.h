@@ -24,6 +24,7 @@ struct Environment {
     std::map<std::wstring,std::wstring> old;
     void set(const wchar_t* key,const std::wstring& value){
         if(!old.count(key))old.emplace(key,env(key));
+        if(value.empty()&&env(key).empty())return;
         if(!SetEnvironmentVariableW(key,value.empty()?nullptr:value.c_str()))
             throw std::runtime_error("cannot set native runtime environment");
     }
@@ -405,6 +406,26 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     }
     return child.close();
 }
+// A GPU-independent native subprocess exercises the exact transport
+// used by the real host. It never invokes a shell or interpreter.
+static int fixture(int argc,wchar_t** argv){
+    if(argc!=7||std::wstring_view(argv[2])!=L"30"||std::wstring_view(argv[3])!=L"8192"||
+        std::wstring_view(argv[6])!=L"gpu@auto+elastic+workers"||env(L"ROOTS_NATIVE_FIXTURE")!=L"cpp-only")
+        return 2;
+    std::cout<<"rax_api_ready context_capacity=8192 token_streaming=yes automatic_prediction_budget=yes"<<std::endl;
+    std::string s;
+    while(std::getline(std::cin,s)){
+        if(s=="quit")return 0;
+        if(s=="status"){std::cout<<"rax_api_status context_capacity=8192 requests=1"<<std::endl;continue;}
+        if(s=="stream_chat 0 "+hex("say \"hello\"")){
+            std::cout<<"rax_api_delta content_hex=e697"<<std::endl;
+            std::cout<<"rax_api_delta content_hex=a5"<<std::endl;
+            std::cout<<"rax_api_result generated=1 content_hex=e697a5 stopped=yes"<<std::endl;continue;
+        }
+        std::cout<<"rax_api_error code=invalid_request"<<std::endl;
+    }
+    return 3;
+}
 static int self_test(){
     std::wstring args[]={L"roots",L"run",L"--model",L"R:\\a path\\model.gguf",L"--interactive",L"--elastic-kv",L"--operation-memo-mib=256"};
     wchar_t* argv[7];for(int i=0;i<7;++i)argv[i]=args[i].data();
@@ -414,6 +435,22 @@ static int self_test(){
     if(unhex(hex(s))!=s||history_json({"a","b","c"})!="[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"c\"}]"||
         json_string(s)!="\"a\\\"\\\\\\u000a\xe6\x97\xa5\""||get(fields("rax_api_result generated=17 stopped=yes"),"generated")!="17")
         throw std::runtime_error("native protocol regression");
-    std::cout<<"roots_native_run_self_test=yes cpp_only=yes argument_parity=yes history_wire=yes\n";return 0;
+    fs::path log_path;
+    {
+        Environment e;e.set(L"ROOTS_NATIVE_FIXTURE",L"cpp-only");
+        Options f;f.model=L"--native-run-fixture";f.context=8192;
+        Child child(module_path(),f,false);log_path=child.log_path;
+        if(u64(child.status("rax_api_ready"),"context_capacity")!=8192)throw std::runtime_error("native pipe startup regression");
+        child.send("stream_chat 0 "+hex("say \"hello\""));
+        std::string got;
+        const auto reply=child.receive("rax_api_result",[&](const std::string& chunk){got+=chunk;});
+        if(got!="\xe6\x97\xa5"||unhex(get(reply,"content_hex"))!=got||u64(reply,"generated")!=1)
+            throw std::runtime_error("native streaming pipe regression");
+        child.send("status");
+        if(u64(child.status("rax_api_status"),"requests")!=1)throw std::runtime_error("native status pipe regression");
+        if(child.close()!=0)throw std::runtime_error("native graceful shutdown regression");
+    }
+    std::error_code ignored;fs::remove(log_path,ignored);
+    std::cout<<"roots_native_run_self_test=yes cpp_only=yes argument_parity=yes history_wire=yes native_pipe=yes graceful_shutdown=yes\n";return 0;
 }
 } // namespace native_run
