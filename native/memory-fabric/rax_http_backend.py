@@ -19,12 +19,14 @@ def fields(line):
 
 
 class RaxDecoder:
-    def __init__(self, args, command=None, env=None, diagnostic_stream=None):
+    def __init__(self, args, command=None, env=None, diagnostic_stream=None, startup_progress=None):
         # RCT supplies its own command; raw GGUF resolves a prebuilt
         # resident host. Native RAX operation JIT remains inside that host.
         self.diagnostic_stream = diagnostic_stream
         def log(message):
             print(message, file=self.diagnostic_stream, flush=True)
+            if startup_progress is not None and not self.capacity and message.startswith("rax_startup_"):
+                startup_progress(message)
         self.log = log
         def host():
             if diagnostic_stream is None:
