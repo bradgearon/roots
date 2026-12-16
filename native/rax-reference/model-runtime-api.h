@@ -437,6 +437,34 @@ public:
         }
         return tokenize_formatted(rendered);
     }
+    std::vector<Token> tokenize_history(std::string_view json,unsigned requested)const{
+        if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
+            throw RequestError("chat history extent");
+        // Keep complete recent turns and reserve room for the next answer.
+        // This is a minimum available budget, not a generation ceiling.
+        const unsigned reserve=requested?requested:std::min(512u,capacity_/4);
+        for(unsigned dropped=0;;++dropped){
+            std::string rendered;
+            try{rendered=roots::rax2::chat::render_history(loaded_.model.get(),std::string(json),dropped);}
+            catch(const std::exception&){throw ChatTemplateError("embedded history render failed");}
+            if(rendered.empty())break;
+            try{
+                auto ids=tokenize_formatted(rendered);
+                if(ids.size()<capacity_&&reserve<=capacity_-ids.size())return ids;
+            }catch(const RequestError&){}
+        }
+        // If the latest prompt itself is large, do not impose the preferred
+        // answer reserve; use whatever context remains in automatic mode.
+        if(!requested){
+            for(unsigned dropped=0;;++dropped){
+                auto rendered=roots::rax2::chat::render_history(loaded_.model.get(),std::string(json),dropped);
+                if(rendered.empty())break;
+                try{auto ids=tokenize_formatted(rendered);if(ids.size()<capacity_)return ids;}
+                catch(const RequestError&){}
+            }
+        }
+        throw RequestError("chat history and prediction budget exceed context");
+    }
     std::vector<Token> tokenize_mode(std::string_view prompt,std::string_view mode)const{
         if(mode=="raw")return tokenize(prompt);
         if(mode=="chat")return tokenize_chat(prompt);
@@ -1059,7 +1087,7 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes"<<std::endl;
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         auto out=[&]{
@@ -1267,7 +1295,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format=Q4_K workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes"
             <<" production_enabled=no"<<std::endl;
     }
 };
