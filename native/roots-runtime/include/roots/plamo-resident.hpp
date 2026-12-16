@@ -287,7 +287,8 @@ class Resident {
                 [&](const auto& tokens,size_t count,const uint8_t* data,size_t n){
                     return session_->import_checkpoint(tokens,count,data,n);
                 });
-            if(operation_limit_&&operation_disk_limit_&&provider_->open_operation_disk(directory/"operations.rax",operation_disk_limit_,routes_restored)){
+            if(operation_limit_&&operation_disk_limit_&&provider_->open_operation_disk(directory/"operations.rax",operation_disk_limit_,routes_restored,
+                    [&]{const auto route=provider_->qualified_routes();return persist::checksum(route.data(),route.size());}())){
                 log<<"roots_rax_operation_disk=yes capacity_bytes="<<provider_->operation_memo().disk_capacity()
                    <<" indexed_records="<<provider_->operation_memo().disk_entries()<<std::endl;
                 restored+=provider_->operation_memo().disk_entries();
@@ -336,7 +337,7 @@ class Resident {
                 // they were computed under is durable. No large snapshot
                 // is copied just because the RAM LRU evicted a record.
                 if(!persistent_->wait_profile_flushed(profile_requested_))return;
-                if(provider_->commit_operation_disk())persisted_op_revision_=op_revision;
+                if(provider_->commit_operation_disk(roots::rax2::persist::checksum(persisted_routes_.data(),persisted_routes_.size())))persisted_op_revision_=op_revision;
             }
             if(prompt_dirty){
                 bool ok=true;
