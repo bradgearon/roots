@@ -265,8 +265,8 @@ static void operation_disk_fixture(const std::filesystem::path& source){
         check(memo.open_disk(path,cap,false,route),"open operation disk");
         for(unsigned i=0;i<96;++i){set(i);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"save operation disk fixture");}
         check(memo.evictions()>0&&memo.bytes()<=4096,"operation RAM eviction");
-        check(memo.drain_disk()&&memo.disk_entries()==96,"asynchronous operation directory");
-        set(0);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y&&memo.disk_hits()==1,"read through after eviction");
+        set(0);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y&&memo.disk_hits()==1,"read through queued or written record after eviction");
+        check(memo.drain_disk()&&memo.disk_entries()==96&&memo.disk_pending_bytes()==0,"asynchronous operation directory drained");
         check(memo.commit_disk(route)&&memo.drain_disk(),"operation disk publication");
         // An uncommitted record must not be restored as durable.
         set(120);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"uncommitted operation");
@@ -287,7 +287,7 @@ static void operation_disk_fixture(const std::filesystem::path& source){
 }
 #endif
 static void cpu_token_memo_fixture(const std::filesystem::path& path){
-    rt::plamo::ResidentOptions options;options.sequence_lanes=2;options.operation_disk_mib=0;
+    rt::plamo::ResidentOptions options;options.sequence_lanes=2;options.operation_disk_mib=0;options.memo_decode_only=true;
     rt::plamo::Resident resident(path,"cpu",32ull*1024*1024,2,64,std::cout,options);
     auto& model=resident.session().model();using Input=rt::plamo::Model::SequenceInput;
     const uint32_t a=8,b=11,c=13;
@@ -307,7 +307,16 @@ static void cpu_token_memo_fixture(const std::filesystem::path& path){
     const auto rows=exec.cpu_rows()-physical_rows;
     check(mixed[0]==seed[0]&&rows>0&&computed==rows,"CPU token memo computes only missing lane");
     model.reset(0);check(model.step(c)==mixed[1],"compacted miss logit bit parity");
-    std::cout<<"roots_rax_cpu_token_memo=yes reordered_batch_bypass=yes partial_miss_compaction=yes bit_parity=yes"<<std::endl;
+    // Mixed tile has three tokens but just two admitted decode lanes.
+    // Cache only the leading eligible decode row, including its logits.
+    model.reset(0);model.reset(1);
+    const uint32_t d=14;const std::array<uint32_t,2> prefill{15,16};
+    const std::array<Input,2> interleaved{{{0,{&d,1},true},{1,prefill,true}}};
+    const auto interleaved_result=model.advance_many(interleaved,{},1);
+    model.reset(0);const auto mixed_rows=exec.cpu_token_rows(),mixed_hits=exec.operation_memo().hits();
+    check(model.step(d)==interleaved_result[0]&&exec.cpu_token_rows()==mixed_rows&&
+          exec.operation_memo().hits()>mixed_hits,"mixed prefill decode row captured and reused on first replay");
+    std::cout<<"roots_rax_cpu_token_memo=yes reordered_batch_bypass=yes partial_miss_compaction=yes mixed_prefill_decode_capture=yes bit_parity=yes"<<std::endl;
 }
 static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
     namespace ep=roots::rax2::elastic;
@@ -577,6 +586,7 @@ int main(int argc,char** argv)try{
                 const auto pass_cpu=execution.cpu_rows(),pass_gpu=execution.gpu_calls();
                 const auto pass_hits=execution.operation_memo().hits(),pass_lookups=execution.operation_memo().lookups();
                 const auto pass_disk=execution.operation_memo().disk_hits(),pass_evictions=execution.operation_memo().evictions(),pass_token_rows=execution.cpu_token_rows();
+                const auto pass_pending_hits=execution.operation_memo().disk_pending_hits(),pass_writer_stalls=execution.operation_memo().disk_writer_stalls(),pass_i8mm=execution.i8mm_calls();
                 size_t generated=0,prompt_count=0,reused=0,exact=0,match=0,stopped=0;
                 double total_first=0;
                 std::vector<double> latencies;
@@ -649,6 +659,10 @@ int main(int argc,char** argv)try{
                          <<" operation_ram_evictions="<<execution.operation_memo().evictions()-pass_evictions
                          <<" operation_disk_entries="<<execution.operation_memo().disk_entries()
                          <<" operation_disk_capacity="<<execution.operation_memo().disk_capacity()
+                         <<" operation_writer_pending_bytes="<<execution.operation_memo().disk_pending_bytes()
+                         <<" operation_writer_stalls="<<execution.operation_memo().disk_writer_stalls()-pass_writer_stalls
+                         <<" operation_pending_hits="<<execution.operation_memo().disk_pending_hits()-pass_pending_hits
+                         <<" i8mm_calls="<<execution.i8mm_calls()-pass_i8mm
                          <<" cpu_token_rows="<<execution.cpu_token_rows()-pass_token_rows
                          <<" cpu_rows="<<execution.cpu_rows()-pass_cpu<<" gpu_dispatches="<<execution.gpu_calls()-pass_gpu
                          <<" stopped="<<stopped<<"/"<<sentences<<" replay_match="<<match<<"/"<<sentences
