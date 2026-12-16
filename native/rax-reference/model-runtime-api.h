@@ -736,7 +736,7 @@ private:
         // Raw dense cold decode showed zero hits across long identical
         // requests. Default to qualified whole-prefix KV reuse instead.
         // Explicit opt-in remains available, with real-demand admission.
-        const auto budget=setting?policy::parse_memo_mib(setting):0;
+        const auto budget=setting?policy::parse_memo_mib(setting):(catalog_.dense?0:256*policy::mib);
         if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=prefer_exact_kv_prefix"<<std::endl;return;}
         const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
         if(sample.size()+4>capacity_)return;
@@ -1297,6 +1297,11 @@ private:
                 // Do not consume VRAM beyond a small reserved scratch slice.
                 const auto* sparse_setting=std::getenv("ROOTS_RAX_SPARSE_CACHE_MIB");
                 const auto sparse_budget=sparse_setting?policy::parse_memo_mib(sparse_setting):32*policy::mib;
+                const auto sparse_reject_key=reject_key.empty()?std::string{}:reject_key+"|sparse-q6";
+                if(catalog_.dense&&!tested_sparse&&sparse_budget&&roots::rax2::dense_profile::rejected(sparse_reject_key)){
+                    tested_sparse=true;
+                    std::cout<<"rax_sparse_q6_qualification=disabled reason=cached_unprofitable_sparse_route"<<std::endl;
+                }
                 if(catalog_.dense&&!tested_sparse&&sparse_budget&&!dense_rax_->hybrid_percent()&&
                     !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
                     tested_sparse=true;
@@ -1327,7 +1332,10 @@ private:
                             <<" delta_words="<<counters.delta_words<<" reused_words="<<counters.reused_words
                             <<" recomputed_words="<<counters.recomputed_words
                             <<" control_decode_ms="<<control.decode_ms<<" sparse_decode_ms="<<candidate.decode_ms<<std::endl;
-                        if(!keep){fresh_context();dense_rax_->clear_sparse();}
+                        if(!keep){
+                            roots::rax2::dense_profile::remember(sparse_reject_key);
+                            fresh_context();dense_rax_->clear_sparse();
+                        }
                     }
                 }
                 // Exercise real graph replay and late-created JIT shapes
@@ -1493,7 +1501,7 @@ public:
             result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
             // Do not abandon on tiny prompts. Retire after a substantial
             // real request if fewer than 0.1% of lookups hit.
-            if(result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
+            if(catalog_.dense&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
                 dense_memo_retire_pending_=true;
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
