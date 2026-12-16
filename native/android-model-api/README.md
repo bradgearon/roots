@@ -149,17 +149,33 @@ Set `ROOTS_RAX_PROMPT_MEMO_MIB` or `ROOTS_RAX_OPERATION_MEMO_MIB` to 0
 for a cold benchmark. Use `--repeat 3` with `roots-mobile-plamo-check model`
 to compare cold and warm inference within one model owner.
 
-Cross-process persistence is opt-in with `ROOTS_RAX_PERSIST_DIR`. The
-archive is owner-local and may contain prompt-derived activations and
-KV state; use a private directory. Model and executable content hashes,
-context, batch, placement, driver and numerical settings identify the
-archive. Cross-process restore is restricted to fixed GPU residency or
-explicit FP32 CPU execution (`ROOTS_RAX_CPU_FP32=1`). It does not restore
-mixed-device or approximate CPU route state across launches.
-Vulkan native executable data uses the driver-specific pipeline cache
-under `ROOTS_RAX_NATIVE_CACHE_DIR` or the persistence directory's native
-subdirectory. No answer strings, raw device pointers or compiled model
-frontend are stored.
+Cross-process persistence is enabled by default in the resident owner
+and uses `<model>.rax-cache/` alongside the model. Set
+`ROOTS_RAX_PERSIST_DIR` to override this private local directory or
+`ROOTS_RAX_PERSIST=0` to disable numerical-state persistence.
+The archive may contain prompt-derived activations and KV state.
+Model and executable content identities, context, batch, exact ordered
+physical partition, driver and numerical settings scope the archive.
+Previously verified hashes are reused only while local device/inode,
+size, modification and change timestamps remain unchanged.
+Set `ROOTS_RAX_IDENTITY_CACHE=0` to rehash every launch.
+
+Adaptive CPU, Vulkan and mixed routes persist qualified per-shape
+kernel decisions together with operation records and KV checkpoints.
+The archive writer publishes the profile before its checkpoints and
+scales its queue to available memory. Unchanged warm requests do not
+rewrite the entire archive. Incompatible builds or layouts select a
+different archive rather than replaying incompatible numerical state.
+Automatic placement estimates all four layer projection families plus
+the terminal vocabulary projection, and reuses the saved device plan
+on subsequent launches when memory permits. Set
+`ROOTS_RAX_RETUNE=1` to measure again. Vulkan driver pipeline data
+defaults to the native subdirectory of the model cache.
+
+The portable test runs two separate processes against the same fixture
+to check default persistent prompt and operation restoration.
+No answer strings, raw device pointers or compiled model frontend
+are stored.
 
 The new cooperative Q4 prefill kernel is admitted per shape only after
 numeric comparison and measured improvement over the packed matvec
