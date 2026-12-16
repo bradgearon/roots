@@ -11,7 +11,10 @@ param(
     [string]$DeviceSerial,
     [string]$Glslc,
     [string]$Model,
-    [ValidateSet('cpu','auto','vulkan')][string]$ModelDevice = 'auto'
+    [Alias('Selection')][ValidatePattern('^(cpu|auto|vulkan|gpu|(?:cpu|auto|vulkan|gpu)@(?:auto|[0-9]{1,5})\+(?:elastic\+workers|workers\+elastic|workers|elastic))$')][string]$ModelDevice = 'gpu@auto+elastic+workers',
+    [ValidateRange(0,65536)][int]$ModelBudgetMiB = 0,
+    [ValidateRange(8,8192)][int]$ModelContext = 512,
+    [ValidateRange(0,16)][int]$ModelThreads = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -155,7 +158,7 @@ if ($Push) {
             $modelPath = (Resolve-Path $Model).Path
             & $adb -s $serial push $modelPath "$remote/plamo-model.gguf"
             if ($LASTEXITCODE -ne 0) { throw 'PLaMo model push failed.' }
-            & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check model plamo-model.gguf $ModelDevice"
+            & $adb -s $serial shell "cd $remote && LD_LIBRARY_PATH=. ./roots-mobile-plamo-check model plamo-model.gguf $ModelDevice --ctx $ModelContext --threads $ModelThreads --budget-mib $ModelBudgetMiB"
             if ($LASTEXITCODE -ne 0) { throw 'Real PLaMo translation test failed.' }
         }
     }

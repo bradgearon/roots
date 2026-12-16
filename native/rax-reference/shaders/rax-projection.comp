@@ -1,17 +1,33 @@
 #version 450
+#ifdef ROOTS_RAX_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 // Roots RAX shared packed layout. FP32 input, no expanded weight buffer.
-// One workgroup per output row. Parallel block reads and reduction.
+// One workgroup per output row and four prompt tokens. Each lane decodes
+// packed words once and reuses them across the activation tile.
 layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer W { uint w[]; };
 layout(set=0,binding=1,std430) readonly buffer X { float x[]; };
 layout(set=0,binding=2,std430) writeonly buffer Y { float y[]; };
-layout(push_constant) uniform Params { uint type; uint rows; uint cols; uint row0; uint wb; uint xb; uint yb; } p;
-shared float accum[64];
+layout(push_constant) uniform Params { uint type; uint rows; uint cols; uint row0; uint wb; uint xb; uint yb; uint tokens; } p;
+layout(constant_id=0) const uint TYPE=2u;
+layout(constant_id=1) const uint TILE=4u;
+shared vec4 accum[64];
 uint u8(uint at) { at+=p.wb;return (w[at>>2u]>>((at&3u)*8u))&255u; }
-float halfat(uint at) { return unpackHalf2x16(u8(at)|(u8(at+1u)<<8u)).x; }
+uint wordat(uint at) {
+    at+=p.wb;uint word=at>>2u,shift=(at&3u)*8u;
+    uint a=w[word];if(shift==0u)return a;
+    return (a>>shift)|(w[word+1u]<<(32u-shift));
+}
+float halfat(uint at) {
+    at+=p.wb;uint word=at>>2u,shift=(at&3u)*8u;
+    // All packed half fields are two-byte aligned.
+    return unpackHalf2x16(w[word]>>shift).x;
+}
 int signed8(uint v) {return int(v)-((v>=128u)?256:0);}
 float weight(uint row,uint k) {
-    uint type=p.type;
+    uint type=TYPE;
     if(type==0u) {
         uint at=p.wb+4u*(row*p.cols+k);
         return uintBitsToFloat(w[at>>2u]);
@@ -43,15 +59,88 @@ float weight(uint row,uint k) {
     if(type==13u)q|=((u8(b+16u+i%32u)>>g)&1u)<<4u;
     return halfat(b)*float(sc)*float(q)-halfat(b+2u)*float(mn);
 }
+vec4 lanes8(uint word,uint shift,uint mask){
+    return vec4(uvec4(word,word>>8u,word>>16u,word>>24u)>>shift & mask);
+}
+vec4 signed_bytes(uint word){
+    return vec4(ivec4(int(word<<24u)>>24,int(word<<16u)>>24,int(word<<8u)>>24,int(word)>>24));
+}
+vec4 act4(uint token,uint col){
+    uint at=p.xb+token*p.cols+col;
+    return vec4(x[at],x[at+1u],x[at+2u],x[at+3u]);
+}
+void add4(inout vec4 a,uint token,uint col,vec4 v){
+    for(uint t=0u;t<TILE;++t)if(token+t<p.tokens)
+        a[t]+=dot(act4(token+t,col),v);
+}
 void main(){
-    uint row=p.row0+gl_WorkGroupID.x,tok=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
-    float v=0.0;
-    for(uint k=lane;k<p.cols;k+=64u)
-        v=fma(x[p.xb+tok*p.cols+k],weight(row,k),v);
+#ifdef ROOTS_RAX_SUBGROUP
+    // One subgroup per row, several rows per workgroup. Like the GGML
+    // matvec kernels, reduce in registers instead of six shared barriers.
+    const uint width=gl_SubgroupSize;
+    uint row=p.row0+gl_WorkGroupID.x*(64u/width)+gl_SubgroupID;
+    uint lane=gl_SubgroupInvocationID;
+    if(row>=p.rows)return;
+#else
+    const uint width=64u;
+    uint row=p.row0+gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+#endif
+    uint tok=gl_WorkGroupID.y*TILE;
+    vec4 v=vec4(0.0);
+    if(TYPE==2u||TYPE==3u){
+        // Four bytes contain eight weights; each scale is decoded once.
+        // Contiguous packed words replace a scalar nibble read per MAC.
+        const uint stride=TYPE==2u?18u:20u;
+        const uint prefix=TYPE==2u?2u:4u;
+        uint blocks=p.cols/32u;
+        for(uint part=lane;part<blocks*4u;part+=width){
+            uint block=part/4u,j=part%4u;
+            uint base=(row*blocks+block)*stride,at=block*32u+j*4u;
+            uint word=wordat(base+prefix+j*4u);
+            float d=halfat(base);
+            float bias=TYPE==2u?-8.0*d:halfat(base+2u);
+            vec4 low=d*lanes8(word,0u,15u)+bias,high=d*lanes8(word,4u,15u)+bias;
+            add4(v,tok,at,low);add4(v,tok,at+16u,high);
+        }
+    }else if(TYPE==8u){
+        uint blocks=p.cols/32u;
+        for(uint part=lane;part<blocks*8u;part+=width){
+            uint block=part/8u,j=part%8u;
+            uint base=(row*blocks+block)*34u;
+            add4(v,tok,block*32u+j*4u,halfat(base)*signed_bytes(wordat(base+2u+j*4u)));
+        }
+    }else if(TYPE==12u||TYPE==13u){
+        const uint stride=TYPE==12u?144u:176u;
+        const uint prefix=TYPE==12u?16u:48u;
+        uint blocks=p.cols/256u;
+        for(uint part=lane;part<blocks*64u;part+=width){
+            uint block=part/64u,g=(part%64u)/8u,j=part%8u;
+            uint b=(row*blocks+block)*stride;
+            uint sc=g<4u?u8(b+4u+g)&63u:(u8(b+8u+g)&15u)|((u8(b+g)>>6u)<<4u);
+            uint mn=g<4u?u8(b+8u+g)&63u:(u8(b+8u+g)>>4u)|((u8(b+4u+g)>>6u)<<4u);
+            uint word=wordat(b+prefix+(g/2u)*32u+j*4u);
+            vec4 q=lanes8(word,(g%2u)*4u,15u);
+            if(TYPE==13u)q+=16.0*lanes8(wordat(b+16u+j*4u),g,1u);
+            add4(v,tok,block*256u+g*32u+j*4u,halfat(b)*float(sc)*q-halfat(b+2u)*float(mn));
+        }
+    }else{
+        for(uint k=lane;k<p.cols;k+=width){
+            float a=weight(row,k);
+            for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
+                v[t]=fma(x[p.xb+(tok+t)*p.cols+k],a,v[t]);
+        }
+    }
+#ifdef ROOTS_RAX_SUBGROUP
+    v=subgroupAdd(v);
+    if(subgroupElect())for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
+        y[p.yb+(tok+t)*p.rows+row]=v[t];
+#else
     accum[lane]=v;barrier();
     for(uint step=32u;step>0u;step>>=1u){
         if(lane<step)accum[lane]+=accum[lane+step];
         barrier();
     }
-    if(lane==0u)y[p.yb+tok*p.rows+row]=accum[0];
+    if(lane==0u)for(uint t=0u;t<TILE;++t)if(tok+t<p.tokens)
+        y[p.yb+(tok+t)*p.rows+row]=accum[0][t];
+#endif
 }

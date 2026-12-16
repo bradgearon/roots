@@ -44,7 +44,10 @@ public:
                 if(unmapped_local) {
                     if((f&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)&&!(f&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)&&
                        (props.memoryHeaps[props.memoryTypes[i].heapIndex].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)){type=i;break;}
-                } else if((f&flags)==flags){type=i;break;}
+                } else if((f&flags)==flags){
+                    if(type==props.memoryTypeCount)type=i;
+                    if(f&VK_MEMORY_PROPERTY_HOST_CACHED_BIT){type=i;break;}
+                }
             }
             if(type==props.memoryTypeCount) throw std::runtime_error(unmapped_local?
                 "no non-host-visible device-local Vulkan memory":"no coherent host-visible device-local Vulkan memory");
