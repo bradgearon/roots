@@ -1,0 +1,35 @@
+# Roots desktop and Programming Lotus
+
+- Build the native Roots runtime using the existing RAX build. The desktop finds
+  build/rax-live/Release/roots.exe, a packaged bin/roots.exe, or ROOTS_RUNTIME_EXE.
+- launch.cmd starts the tray. Double-click opens Programming Lotus. Close a window
+  without stopping the host. Exit Roots requests orderly shutdown through the
+  owned host's stdin. launch.cmd --foreground retains console diagnostics.
+- The default desktop translation owner is roots serve, using the existing
+  PLaMo GGUF at the configured AI root. It does not install or start a
+  separate llama-server. Translation is currently one serialized RAX owner.
+- Programming Lotus defaults to R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf.
+  ROOTS_LAGUNA_MODEL or the optional model picker overrides it. Enter a task
+  and optionally a project directory. A blank path proposes
+  Documents/Roots/Projects/<task-slug>, with a collision suffix.
+- The first use of a project requires a local workspace grant. The existing
+  journal, staged workspace, file revision checks and explicit review/apply
+  transaction remain authoritative. The programming runtime uses one Roots
+  model throughout understanding, architecture and implementation; no
+  FunctionGemma model switch. Existing run controls remain available.
+- Roots serve on this branch uses a loopback HTTP adapter over a native RAX
+  process; it is not an in-process .NET binding. The programming port is
+  private/authenticated (18084); translation retains its existing loopback
+  contract (8081). The model processes are owned by the host.
+- Existing cognitive/poetic numerical-state operations still rely on the
+  legacy native slot/token/append API. They have not been redirected to Roots
+  because the current Roots HTTP adapter does not implement that contract.
+  The new programming path uses RAX memoization rather than legacy KV export.
+- The OpenAI-compatible translation completion accepts output stop strings
+  by trimming the returned text. This is not an early native generation stop.
+- Windows acceptance: start the tray, verify no llama-server process is
+  created by the base host or the programming run, translate a Japanese
+  sentence, start a new local programming task with Laguna, verify a staged
+  file is created/reviewable, close/reopen the window, then exit the tray and
+  confirm all owned workers stop. Check logs and diagnostics if native
+  model admission or natural-stop generation fails.

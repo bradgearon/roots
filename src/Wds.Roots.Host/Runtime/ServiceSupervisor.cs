@@ -88,7 +88,7 @@ public sealed class ServiceSupervisor(string appRoot, string aiRoot, HttpClient 
     // Exact engine directory selected and successfully installed by this supervisor.
     internal string? ProvisionedLlmDirectory { get; private set; }
 
-    public async Task StartAsync(CancellationToken token)
+    public async Task StartAsync(CancellationToken token,bool modelOnly=false)
     {
         string path = Path.Combine(appRoot, manifestRelativePath);
         if (!File.Exists(path)) return;
@@ -105,7 +105,7 @@ public sealed class ServiceSupervisor(string appRoot, string aiRoot, HttpClient 
             if (forceLlmVerification)
                 Report("Previous local inference failure requested a full LLM engine/model integrity check.");
 
-            await EnsureComponentCoreAsync("llm", token, forceLlmVerification).ConfigureAwait(false);
+            await EnsureComponentCoreAsync("llm", token, forceLlmVerification,skipEngine:modelOnly).ConfigureAwait(false);
 
             // Clear only after both the selected LLM engine and enabled LLM model(s)
             // have completed provisioning/verification successfully. ASR and TTS are lazy.
@@ -180,7 +180,7 @@ public sealed class ServiceSupervisor(string appRoot, string aiRoot, HttpClient 
         await EnsureComponentCoreAsync(component, token, forceFullVerification: false).ConfigureAwait(false);
     }
 
-    private async Task EnsureComponentCoreAsync(string component, CancellationToken token, bool forceFullVerification)
+    private async Task EnsureComponentCoreAsync(string component, CancellationToken token, bool forceFullVerification,bool skipEngine=false)
     {
         RuntimeConfig config = _config ?? throw new InvalidOperationException("Runtime manifest has not been loaded.");
         AiHardwareProfile hardware = _hardware ?? throw new InvalidOperationException("AI hardware profile has not been detected.");
@@ -203,6 +203,7 @@ public sealed class ServiceSupervisor(string appRoot, string aiRoot, HttpClient 
                 await DownloadModelAsync(model, token, forceFullVerification && component.Equals("llm", StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
             }
 
+            if(skipEngine){Report("Using the installed Roots runtime; legacy LLM engine pack not required.");return;}
             IReadOnlyList<EnginePack> packs = EnginePackInstaller.SelectPacks(config, hardware, component);
             if (packs.Count == 0)
             {

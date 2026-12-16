@@ -183,12 +183,16 @@ def main():
         def do_GET(self):
             if not self.authorized():return
             if rax:
+                if self.path=="/v1/models":
+                    alias=os.environ.get("ROOTS_MODEL_ALIAS") or "roots-"+a.backend
+                    return self.reply(200,{"object":"list","data":[{"id":alias,"object":"model","owned_by":"roots"}]})
                 if self.path not in ("/health","/props"):return self.reply(404,{"error":"not found"})
                 try:
                     status=decoder.refresh()
                 except (RuntimeError,OSError,ValueError):
                     return self.reply(503,{"status":"failed","backend":a.backend,"instance":a.instance})
                 status["instance"]=a.instance
+                status["total_slots"]=1
                 return self.reply(200 if status["status"]=="ready" else 503,status)
             if self.path!="/health":return self.reply(404,{"error":"not found"})
             ok=decoder.proc.poll() is None
@@ -250,15 +254,31 @@ def main():
                 body=json.loads(self.rfile.read(n))
                 if not isinstance(body,dict):raise ValueError("JSON object required")
                 if "temperature" in body and body["temperature"]!=a.temperature:raise ValueError("temperature fixed at launch")
+                # PLaMo's existing OpenAI text-completion client supplies
+                # explicit output delimiters. Apply them to the returned text;
+                # do not claim early native cancellation or token-level stopping.
+                stops=body.get("stop")
+                if stops:
+                    if not compatible or body.get("stream",False):
+                        raise ValueError("stop strings are supported for non-streaming text completions only")
+                    if isinstance(stops,str):stops=[stops]
+                    if not isinstance(stops,list) or len(stops)>4 or any(not isinstance(x,str) or not x or len(x)>256 for x in stops):
+                        raise ValueError("invalid stop strings")
+                    body.pop("stop",None)
                 if body.get("stream",False):
                     if a.backend!="rax":raise ValueError("token streaming requires the resident RAX backend")
                     return self.stream_completion(body,compatible)
                 result=decoder.complete(body)
+                if stops:
+                    end=min((result["content"].find(x) for x in stops if x in result["content"]),default=-1)
+                    if end>=0:
+                        result["content"]=result["content"][:end]
+                        result["stop"]=True
             except (ValueError,TypeError) as e:return self.reply(400,{"error":str(e)})
             except (RuntimeError,OSError) as e:return self.reply(503,{"error":str(e)})
             if compatible:
                 prompt_tokens=result["tokens_evaluated"];completion_tokens=result["tokens_predicted"]
-                result={"object":"text_completion","model":"roots-"+a.backend,
+                result={"object":"text_completion","model":os.environ.get("ROOTS_MODEL_ALIAS") or "roots-"+a.backend,
                         "choices":[{"index":0,"text":result["content"],
                                     "finish_reason":"stop" if result["stop"] else "length"}],
                         "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,

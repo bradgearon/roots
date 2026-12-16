@@ -13,26 +13,13 @@ internal sealed class DevelopmentLotusWindow:Form
     readonly CancellationTokenSource lifetime=new();
     readonly System.Windows.Forms.Timer timer=new(){Interval=2000};
     readonly TextBox workspace=new(){Dock=DockStyle.Fill,PlaceholderText="Project directory"};
-    readonly TextBox label=new(){Dock=DockStyle.Fill,PlaceholderText="Workspace name",MaxLength=100};
-    readonly TextBox scope=new(){Dock=DockStyle.Fill,Text="src",PlaceholderText="Relative source scopes separated by semicolons"};
-    readonly TextBox peer=new(){Dock=DockStyle.Fill,PlaceholderText="Optional bound Android / private peer identity pin",MaxLength=64};
-    readonly TextBox validation=new(){Dock=DockStyle.Fill,PlaceholderText="Optional owner-configured validation profile ID",MaxLength=64};
-    readonly CheckBox implement=new(){Text="Allow staged implementation",Checked=true,AutoSize=true};
-    readonly CheckBox discover=new(){Text="Allow public documentation search",AutoSize=true};
-    readonly CheckBox thinking=new(){Text="Enable bounded Spark Low thinking",AutoSize=true};
-    readonly CheckBox retainCache=new(){Text="Retain verified understanding KV when interrupted",AutoSize=true};
-    readonly CheckBox parallel=new(){Text="Parallel independent private design workers",AutoSize=true};
-    readonly TextBox designGrants=new(){Dock=DockStyle.Fill,Multiline=true,ScrollBars=ScrollBars.Vertical,
-        PlaceholderText="Optional local-only design worker grants (JSON array)",MaxLength=16000};
     readonly TextBox objective=new(){Dock=DockStyle.Fill,Multiline=true,ScrollBars=ScrollBars.Vertical,MaxLength=4000};
     readonly ComboBox grants=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly ListBox runs=new(){Dock=DockStyle.Fill,IntegralHeight=false};
     readonly TextBox output=new(){Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false};
     readonly Label status=new(){AutoSize=true,MaximumSize=new Size(850,0)};
-    readonly TextBox spark=new(){Dock=DockStyle.Fill,PlaceholderText="Spark GGUF"};
-    readonly TextBox selector=new(){Dock=DockStyle.Fill,PlaceholderText="FunctionGemma GGUF"};
-    readonly TextBox engine=new(){Dock=DockStyle.Fill,PlaceholderText="Compatible llama-server.exe"};
-    readonly CheckBox gpu=new(){AutoSize=true,Text="GPU",Checked=true};
+    const string DefaultModel=@"R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf";
+    readonly TextBox model=new(){Dock=DockStyle.Fill,PlaceholderText="Local GGUF model"};
     bool busy,polling,updating,closed;
     Guid selectedRun,uncertainRun,uncertainGrant;
     string uncertainObjective="";
@@ -46,7 +33,7 @@ internal sealed class DevelopmentLotusWindow:Form
     }
     internal DevelopmentLotusWindow()
     {
-        Text="Roots · Development Lotuses";Size=new Size(1280,920);MinimumSize=new Size(850,670);Font=new Font("Segoe UI",10);
+        Text="Roots · Programming Lotus";Size=new Size(1100,760);MinimumSize=new Size(780,540);Font=new Font("Segoe UI",10);
         var split=new SplitContainer{Dock=DockStyle.Fill,Size=new Size(1200,850),SplitterDistance=350,FixedPanel=FixedPanel.Panel1};
         Controls.Add(split);
         var left=Column();var right=Column();
@@ -57,19 +44,18 @@ internal sealed class DevelopmentLotusWindow:Form
         Add(left,Button("Diagnostics",DiagnosticsAsync));
         Add(left,Button("Review / apply changes",ApplyAsync));
         Add(left,Button("Apply receipt",ApplyStatusAsync));
-        Add(right,Heading("Local intelligence mapping"));
-        Add(right,Picker(engine,"llama-server.exe|llama-server.exe"));
-        Add(right,Picker(spark,"GGUF model|*.gguf"));Add(right,Picker(selector,"GGUF model|*.gguf"));
-        Add(right,Bar(gpu,Button("Save model mappings",SaveModelsAsync)));
-        Add(right,Heading("Create persistent workspace grant"));
-        var browse=new Button{Text="Choose directory…",AutoSize=true};
+        Add(left,Heading("Workspace permissions"));Add(left,grants);
+        Add(left,Button("Revoke selected workspace",RevokeAsync));
+        Add(right,Heading("What would you like to build or change?"));
+        Add(right,objective,SizeType.Absolute,125);
+        objective.PlaceholderText="Describe your programming task";
+        Add(right,Heading("Project path (optional — generated from your task)"));
+        var browse=new Button{Text="Choose folder…",AutoSize=true};
         browse.Click+=(_,_)=>{using var dialog=new FolderBrowserDialog();if(dialog.ShowDialog(this)==DialogResult.OK)workspace.Text=dialog.SelectedPath;};
-        Add(right,Bar(browse));Add(right,workspace);Add(right,label);Add(right,scope);
-        Add(right,peer);Add(right,validation);Add(right,implement);Add(right,discover);Add(right,thinking);
-        Add(right,retainCache);Add(right,parallel);Add(right,designGrants,SizeType.Absolute,65);
-        Add(right,Bar(Button("Save grant",SaveGrantAsync),Button("Revoke selected grant",RevokeAsync)));
-        Add(right,Heading("Start from workspace grant"));
-        Add(right,grants);Add(right,objective,SizeType.Absolute,85);Add(right,Button("Start development",StartAsync));
+        Add(right,workspace);Add(right,Bar(browse));
+        Add(right,Heading("Model (Roots / RAX)"));Add(right,Picker(model,"GGUF model|*.gguf"));
+        Add(right,Button("Start programming",StartAsync));
+        Add(right,Heading("Changes are staged until you review and apply them."));
         Add(right,status);Add(right,output,SizeType.Percent,100);
         runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item){selectedRun=item.Job.Run;_ = Guard(RefreshAsync,true);}};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
@@ -131,40 +117,60 @@ internal sealed class DevelopmentLotusWindow:Form
     async Task LoadModelsAsync()
     {
         var mappings=await Get<IntelligenceMappings>("lotus/cognitive/intelligence-mappings");
-        var a=mappings.Resolve(IntelligenceNeeds.DevelopmentSpark);var b=mappings.Resolve(IntelligenceNeeds.DevelopmentSelector);
-        spark.Text=a?.ModelPath??"";selector.Text=b?.ModelPath??"";
-        engine.Text=a?.EnginePath??b?.EnginePath??"";gpu.Checked=a?.GpuLayers!=0;
+        var current=mappings.Resolve(IntelligenceNeeds.DevelopmentSpark);
+        model.Text=Environment.GetEnvironmentVariable("ROOTS_LAGUNA_MODEL")??
+            (RootsRuntimeExecutable.IsRoots(current?.EnginePath)?current?.ModelPath:null)??DefaultModel;
     }
-    async Task SaveModelsAsync()
+    async Task SaveModelAsync()
     {
-        if(!File.Exists(engine.Text)||!File.Exists(spark.Text)||!File.Exists(selector.Text))
-            throw new ArgumentException("Choose the engine and both local GGUF files.");
+        string executable=RootsRuntimeExecutable.Resolve();
+        string path=Path.GetFullPath(model.Text.Trim());
+        if(!File.Exists(path)||!Path.GetExtension(path).Equals(".gguf",StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Choose an existing local GGUF model.");
         var mappings=await Get<IntelligenceMappings>("lotus/cognitive/intelligence-mappings");
-        mappings.Models["development-spark"]=new(IntelligenceModelMapping.Native,engine.Text,spark.Text,gpu.Checked?99:0,0,
+        var selected=new IntelligenceModelMapping(IntelligenceModelMapping.Native,executable,path,99,0,
             CacheMode:IntelligenceCacheLayout.Exact);
-        mappings.Models["development-selector"]=new(IntelligenceModelMapping.Native,engine.Text,selector.Text,0,0,
-            CacheMode:IntelligenceCacheLayout.Exact);
-        mappings.Needs[IntelligenceNeeds.DevelopmentSpark]="development-spark";
-        mappings.Needs[IntelligenceNeeds.DevelopmentSelector]="development-selector";
+        if(mappings.Resolve(IntelligenceNeeds.DevelopmentSpark)==selected)return;
+        mappings.Models["development-roots"]=selected;
+        mappings.Needs[IntelligenceNeeds.DevelopmentSpark]="development-roots";
         await Post<IntelligenceMappings>("lotus/cognitive/intelligence-mappings",mappings);
-        status.Text="Saved local Spark and FunctionGemma model mappings.";
     }
     DevelopmentWorkspaceGrant SelectedGrant()=>((grants.SelectedItem as GrantItem)?.Grant)
-        ??throw new InvalidOperationException("Select a workspace grant.");
-    async Task SaveGrantAsync()
+        ??throw new InvalidOperationException("Select a workspace permission.");
+    static string DefaultWorkspace(string objective)
     {
-        var grant=new DevelopmentWorkspaceGrant(Guid.NewGuid(),label.Text.Trim(),workspace.Text.Trim(),
-            scope.Text.Split(';',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries),
-            string.IsNullOrWhiteSpace(peer.Text)?null:peer.Text.Trim(),implement.Checked,
-            string.IsNullOrWhiteSpace(validation.Text)?null:validation.Text.Trim(),discover.Checked,
-            new DevelopmentReasoningOptions(NativeThinking:thinking.Checked),RetainUnderstandingCache:retainCache.Checked,
-            OperationGrants:string.IsNullOrWhiteSpace(designGrants.Text)?null:
-                JsonSerializer.Deserialize<DevelopmentOperationGrant[]>(designGrants.Text,Json),ParallelDesigns:parallel.Checked);
+        var words=objective.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Take(7);
+        string slug=new string(string.Join("-",words).ToLowerInvariant()
+            .Select(c=>char.IsAsciiLetterOrDigit(c)||c=='-'?c:'-').Take(64).ToArray()).Trim('-');
+        if(slug.Length==0)slug="project";
+        string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Roots","Projects");
+        string candidate=Path.Combine(parent,slug);
+        for(int i=2;Directory.Exists(candidate)||File.Exists(candidate);i++)candidate=Path.Combine(parent,slug+"-"+i);
+        return candidate;
+    }
+    async Task<DevelopmentWorkspaceGrant> EnsureGrantAsync(string text)
+    {
+        string path=Path.TrimEndingDirectorySeparator(string.IsNullOrWhiteSpace(workspace.Text)?
+            DefaultWorkspace(text):Path.GetFullPath(workspace.Text.Trim()));
+        if(string.Equals(path,Path.GetPathRoot(path),StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Select a project folder, not a drive root.");
+        workspace.Text=path;
+        var existing=(await Get<DevelopmentWorkspaceGrant[]>(Prefix+"grants")).FirstOrDefault(g=>
+            g.Peer==null&&g.Implement&&g.Scope.SequenceEqual(new[]{"."})&&
+            !g.DiscoverDocumentation&&g.OperationGrants is not {Length:>0}&&
+            g.ValidationProfile==null&&g.Reasoning==null&&!g.RetainUnderstandingCache&&
+            string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(g.Workspace)),path,StringComparison.OrdinalIgnoreCase));
+        if(existing!=null)return existing;
+        if(MessageBox.Show(this,"Allow local programming within this project?\r\n\r\n"+path+
+            "\r\n\r\nFiles are staged. Applying changes requires a separate review.",
+            "Workspace permission",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)
+            throw new OperationCanceledException("Workspace permission not granted.");
+        Directory.CreateDirectory(path);
+        string name=Path.GetFileName(path);
+        if(name.Length>100)name=name[..100];
+        var grant=new DevelopmentWorkspaceGrant(Guid.NewGuid(),name,path,["."]);
         grant.Validate();
-        if(MessageBox.Show(this,"Authorize this workspace scope for "+(grant.Peer==null?"this desktop":grant.Peer)+
-            "? Implementation remains staged until owner approval.","Workspace grant",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
-        var saved=await Post<DevelopmentWorkspaceGrant>(Prefix+"grants",grant);
-        await RefreshAsync(saved.Id);
+        return await Post<DevelopmentWorkspaceGrant>(Prefix+"grants",grant);
     }
     async Task RevokeAsync()
     {
@@ -174,17 +180,22 @@ internal sealed class DevelopmentLotusWindow:Form
     }
     async Task StartAsync()
     {
-        var g=SelectedGrant();string text=objective.Text.Trim();
-        if(string.IsNullOrWhiteSpace(text))throw new ArgumentException("Enter a development assignment.");
-        if(uncertainRun!=Guid.Empty&&(uncertainGrant!=g.Id||uncertainObjective!=text))
-            throw new InvalidOperationException("An earlier start is unresolved. Restore its grant and objective before retrying.");
-        if(uncertainRun==Guid.Empty){
+        string text=objective.Text.Trim();
+        if(string.IsNullOrWhiteSpace(text))throw new ArgumentException("Enter a programming assignment.");
+        DevelopmentWorkspaceGrant g;
+        if(uncertainRun!=Guid.Empty){
+            g=(await Get<DevelopmentWorkspaceGrant[]>(Prefix+"grants")).Single(x=>x.Id==uncertainGrant);
+            if(uncertainObjective!=text||!string.Equals(g.Workspace,workspace.Text,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("An earlier start is unresolved. Restore its path and task before retrying.");
+        }else{
+            await SaveModelAsync();
+            g=await EnsureGrantAsync(text);
             uncertainRun=Guid.NewGuid();uncertainGrant=g.Id;uncertainObjective=text;
         }
         var job=await Post<DevelopmentJobView>(Prefix+"jobs",new DevelopmentGrantStart(g.Id,uncertainRun,text));
         if(job.Run!=uncertainRun||job.Grant!=g.Id)throw new IOException("Development start correlation.");
         selectedRun=job.Run;uncertainRun=Guid.Empty;uncertainGrant=Guid.Empty;uncertainObjective="";
-        await RefreshAsync();
+        await RefreshAsync(g.Id);
     }
     Guid SelectedRun()=>selectedRun==Guid.Empty?throw new InvalidOperationException("Select a development run."):selectedRun;
     async Task ControlAsync(string op)

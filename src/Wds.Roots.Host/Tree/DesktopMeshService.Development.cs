@@ -390,12 +390,15 @@ internal sealed partial class DesktopMeshService
             DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(windowsProfile,DevelopmentJson)):
             validationProfile==null?null:DevelopmentDigest(JsonSerializer.SerializeToUtf8Bytes(validationProfile,DevelopmentJson));
         var mappings=GetIntelligenceMappings();
-        diagnostics.Write("preflight","Resolving Spark mapping.");
+        diagnostics.Write("preflight","Resolving programming model mapping.");
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
-        diagnostics.Write("preflight","Resolving FunctionGemma mapping.");
-        var selector=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
-        if(string.Equals(spark.Settings.ModelPath,selector.Settings.ModelPath,StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Select distinct Spark and FunctionGemma model files.");
+        bool rootsProgramming=RootsRuntimeExecutable.IsRoots(spark.Settings.EnginePath);
+        if(rootsProgramming&&(request.OperationGrants is {Length:>0}||options.AdvisorPeer!=null||
+            options.NativeThinking||options.MeasureUncertainty||request.RetainUnderstandingCache))
+            throw new ArgumentException("Roots Programming Lotus currently supports local execution and RAX memoization; legacy remote design, token probes and exported KV are not available.");
+        var selector=rootsProgramming?spark:await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSelector,caller);
+        if(!rootsProgramming&&string.Equals(spark.Settings.ModelPath,selector.Settings.ModelPath,StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Select distinct legacy development model files.");
         PoeticLease lease;
         lock(_gate){
             if(_lifetime.IsCancellationRequested||residentCognitiveRunning||poeticPreparing||poeticActive!=null||developmentApplying||
@@ -450,6 +453,33 @@ internal sealed partial class DesktopMeshService
                 (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct),prior);
             runner.Diagnostics=diagnostics;
             diagnostics.Write("workspace",$"Workspace ready: {workspace.Count} files.");
+            if(rootsProgramming){
+                // RAX performs its own adaptive expert/VRAM admission. Keep the
+                // existing exclusive Lotus lease and yield the managed brain,
+                // but do not require the entire sparse model to fit in VRAM.
+                nativeSwitch=await BrainResidency.AcquireNativeSwitchAsync(lease.Token);
+                RequireCognitive(lease);
+                await using(var engine=await RootsServeProcess.StartProgrammingAsync(spark.Settings.EnginePath,
+                    spark.Settings.ModelPath,line=>diagnostics.Write("roots",line),lease.Token)){
+                    if(!runner.Understood)
+                        await runner.ExecuteAsync(DevelopmentOperations.Understand,engine.GenerateAsync,lease.Token);
+                    if(!runner.PlanSelected){
+                        // No separate FunctionGemma model: choose a conservative
+                        // host plan and let the same resident model perform the work.
+                        runner.SetPlan(request.Implement?
+                            [DevelopmentOperations.Architecture,DevelopmentOperations.Implement]:
+                            [DevelopmentOperations.Architecture]);
+                    }
+                    foreach(string stage in runner.Remaining){
+                        lease.Token.ThrowIfCancellationRequested();
+                        RequireCognitive(lease);
+                        await runner.ExecuteAsync(stage,engine.GenerateAsync,lease.Token);
+                    }
+                }
+                runner.Finish("Completed",runner.CompletionDetail);completed=true;
+                diagnostics.Write("runtime",runner.CompletionDetail);
+                return runner.Result();
+            }
             DevelopmentReasoningBackend ReasoningBackend(PoeticBackend engine)=>new(
                 options.MeasureUncertainty?engine.ProbeDevelopmentAsync:null,
                 options.NativeThinking?engine.ThinkDevelopmentAsync:null,
