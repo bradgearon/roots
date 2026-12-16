@@ -59,7 +59,7 @@ inline bool has_residual_dot()noexcept{
 template<unsigned Type,unsigned Tile>
 __attribute__((target("dotprod"),noinline))
 inline void residual_row(const runtime::Plan& p,const unsigned char* weights,
-        const DigitWorkspace& ws,unsigned token,unsigned count,float (&out)[Tile]){
+        const DigitWorkspace& ws,unsigned token,float (&out)[Tile]){
     constexpr unsigned gw=Type==14?16:32;
     constexpr unsigned block=Type>=12?256:32;
     constexpr unsigned stride=Type==2?18:Type==3?20:Type==8?34:Type==12?144:Type==13?176:210;
@@ -75,7 +75,8 @@ inline void residual_row(const runtime::Plan& p,const unsigned char* weights,
                 auto q=vld1q_u8(w+(Type==2?2:4));
                 q0=vreinterpretq_s8_u8(vandq_u8(q,vdupq_n_u8(15)));
                 q1=vreinterpretq_s8_u8(vshrq_n_u8(q,4));
-                bias=Type==2?-8*d:packed_half(w+2);
+                if constexpr(Type==2){q0=vsubq_s8(q0,vdupq_n_s8(8));q1=vsubq_s8(q1,vdupq_n_s8(8));}
+                else bias=packed_half(w+2);
             }else if constexpr(Type==8){
                 q0=vld1q_s8(reinterpret_cast<const int8_t*>(w+2));
                 q1=vld1q_s8(reinterpret_cast<const int8_t*>(w+18));
@@ -103,10 +104,10 @@ inline void residual_row(const runtime::Plan& p,const unsigned char* weights,
                 high=vandq_u8(vshlq_u8(high,vdupq_n_s8(-int(k*2))),vdupq_n_u8(3));
                 q0=vreinterpretq_s8_u8(vorrq_u8(low,vshlq_n_u8(high,4)));
                 int sc=int(w[192+g]);if(sc>=128)sc-=256;
-                scale=d*sc;bias=-32*scale;
+                scale=d*sc;q0=vsubq_s8(q0,vdupq_n_s8(32));
             }
             const auto gi=b*groups+g;
-            for(unsigned t=0;t<count;++t){
+            for(unsigned t=0;t<Tile;++t){
                 const auto group=size_t(token+t)*p.group_count+gi;
                 const auto at=group*gw;float s=ws.scale[group];
                 if(s==0)continue;
@@ -116,24 +117,33 @@ inline void residual_row(const runtime::Plan& p,const unsigned char* weights,
                     a=vdotq_s32(a,q1,vld1q_s8(ws.hi.data()+at+16));
                     z=vdotq_s32(z,q1,vld1q_s8(ws.lo.data()+at+16));
                 }
-                const float dot=float(vaddvq_s32(a))+float(vaddvq_s32(z))*(1.f/128.f);
-                const float sum=float(ws.hi_sum[group])+float(ws.lo_sum[group])*(1.f/128.f);
-                acc[t]=std::fma(s,std::fma(scale,dot,bias*sum),acc[t]);
+                // Both digit products are bounded signed integers. Fuse
+                // their radix before reducing, avoiding a second horizontal
+                // reduction. Center symmetric formats in the code lanes.
+                const float dot=float(vaddvq_s32(vaddq_s32(vshlq_n_s32(a,7),z)))*(1.f/128.f);
+                if constexpr(Type==2||Type==8||Type==14)acc[t]=std::fma(s,scale*dot,acc[t]);
+                else{
+                    const float sum=float(int(ws.hi_sum[group])*128+int(ws.lo_sum[group]))*(1.f/128.f);
+                    acc[t]=std::fma(s,std::fma(scale,dot,bias*sum),acc[t]);
+                }
             }
         }
     }
-    for(unsigned t=0;t<count;++t)out[t]=acc[t];
+    for(unsigned t=0;t<Tile;++t)out[t]=acc[t];
 }
 template<unsigned Type> inline void residual_rows(const runtime::Plan& p,
         const unsigned char* w,unsigned char* y,unsigned tokens,DigitWorkspace& ws,RowWorkers& workers){
     workers.rows(p.rows,[&](unsigned first,unsigned last){
         for(unsigned row=first;row<last;++row){
             const auto* weight=w+size_t(row)*p.expert_bytes/p.rows;
-            if(tokens==1){
-                float r[1];residual_row<Type,1>(p,weight,ws,0,1,r);tensor::write_f32(y,row,r[0]);
-            }else for(unsigned t=0;t<tokens;t+=4){
-                float r[4];auto n=std::min(4u,tokens-t);residual_row<Type,4>(p,weight,ws,t,n,r);
-                for(unsigned j=0;j<n;++j)tensor::write_f32(y,uint64_t(t+j)*p.rows+row,r[j]);
+            unsigned t=0;
+            for(;t+4<=tokens;t+=4){
+                float r[4];residual_row<Type,4>(p,weight,ws,t,r);
+                for(unsigned j=0;j<4;++j)tensor::write_f32(y,uint64_t(t+j)*p.rows+row,r[j]);
+            }
+            for(;t<tokens;++t){
+                float r[1];residual_row<Type,1>(p,weight,ws,t,r);
+                tensor::write_f32(y,uint64_t(t)*p.rows+row,r[0]);
             }
         }
     });
@@ -184,7 +194,12 @@ public:
              std::span<unsigned char> y,unsigned tokens,RowWorkers& workers){
         auto exact=[&]{submit_fp32(p,w,x,y,tokens,workers);};
         if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144){exact();return;}
-        auto key=std::make_tuple(p.type,p.rows,p.cols,tokens);auto it=routes_.find(key);
+        // The exact same packed arithmetic is used at every length in a
+        // power-of-two batch bucket (single-token decode is independent).
+        // Qualify one full real shape per bucket instead of evaluating
+        // every matrix twice whenever a sentence is one token longer.
+        unsigned bucket=1;while(bucket<tokens)bucket*=2;
+        auto key=std::make_tuple(p.type,p.rows,p.cols,bucket);auto it=routes_.find(key);
         auto fast=[&]{return submit_residual(p,w,x,y,tokens,workspace_,workers);};
         if(it!=routes_.end()){
             if(it->second&&fast()){++residual_calls_;return;}

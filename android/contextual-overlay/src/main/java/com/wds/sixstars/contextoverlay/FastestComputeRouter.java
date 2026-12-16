@@ -278,7 +278,7 @@ final class FastestComputeRouter implements TranslationProvider {
             long start=SystemClock.elapsedRealtime();
             final String localReason=reason;
             InferenceHistory.Attempt attempt=InferenceHistory.get(app).begin(
-                phone.contains(":vulkan:")?"Phone · Vulkan":"Phone · CPU","PLaMo","Translation",localReason);
+                phone.contains(":auto:")?"Phone · RAX Auto":"Phone · RAX CPU","PLaMo","Translation",localReason);
             local.translate(text,effectiveSource,target,new Result(){
                 @Override public void started(){attempt.running("Running");if(!finished.get())callback.started();}
                 @Override public void partial(String prefix){if(!finished.get()&&prefs.enabled())callback.partial(prefix);}
