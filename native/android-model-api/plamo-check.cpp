@@ -150,6 +150,42 @@ static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vec
     check(extension.prefill_tokens_reused>=first.prompt_tokens.size(),"longest exact shared prompt prefix");
     std::cout<<"roots_plamo_elastic_cpu=yes largest_batch=64 row_spill=yes prompt_memo=yes operation_memo=yes"<<std::endl;
 }
+#if defined(__linux__) && !defined(__ANDROID__)
+static void persistent_fixture(const std::filesystem::path& path){
+    auto dir=path;dir+=".cache-check";
+    struct Cleanup{
+        std::filesystem::path dir;
+        std::map<std::string,std::optional<std::string>> prior;
+        void set(const char* key,const std::string& value){
+            const char* old=std::getenv(key);prior[key]=old?std::optional<std::string>(old):std::nullopt;
+            if(setenv(key,value.c_str(),1)!=0)throw std::runtime_error("cache fixture environment");
+        }
+        ~Cleanup(){
+            for(auto& [k,v]:prior)if(v)setenv(k.c_str(),v->c_str(),1);else unsetenv(k.c_str());
+            std::error_code ec;std::filesystem::remove_all(dir,ec);
+        }
+    } cleanup{dir};
+    std::filesystem::remove_all(dir);
+    cleanup.set("ROOTS_RAX_CPU_FP32","1");cleanup.set("ROOTS_RAX_PERSIST_DIR",dir.string());
+    cleanup.set("ROOTS_RAX_PROMPT_MEMO_MIB","4");cleanup.set("ROOTS_RAX_OPERATION_MEMO_MIB","4");
+    std::vector<uint32_t> generated;std::vector<float> projection;
+    {
+        rt::plamo::Resident r(path,"cpu",256ull*1024*1024,2,64,std::cout);
+        auto first=r.complete("hello",2);generated=first.tokens;
+        check(first.prefill_tokens_reused==0,"fresh archive prompt");
+        r.session().model().reset();projection=r.session().model().step(1);
+    }
+    {
+        rt::plamo::Resident r(path,"cpu",256ull*1024*1024,2,64,std::cout);
+        auto warm=r.complete("hello",2);
+        check(warm.prefill_tokens_reused==warm.prompt_tokens.size()&&warm.tokens==generated,"persistent KV replay");
+        r.session().model().reset();const auto rows=r.execution().cpu_rows(),hits=r.execution().operation_memo().hits();
+        check(r.session().model().step(1)==projection&&r.execution().cpu_rows()==rows&&
+              r.execution().operation_memo().hits()>hits,"persistent projection memo");
+    }
+    std::cout<<"roots_rax_persistent_fixture=yes kv_restore=yes operation_restore=yes"<<std::endl;
+}
+#endif
 #ifdef ROOTS_MOBILE_VULKAN
 static void elastic_gpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref,const rt::dma::VulkanDevice& device){
     namespace er=rt::elastic;
@@ -196,6 +232,9 @@ int main(int argc,char** argv)try{
         struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;std::filesystem::remove(p,ec);}} cleanup{path};
         auto ref=cpu_fixture(path);
         elastic_cpu_fixture(path,ref);
+#if defined(__linux__) && !defined(__ANDROID__)
+        if(argc==3)persistent_fixture(path);
+#endif
         if(argc==4){
 #ifdef ROOTS_MOBILE_VULKAN
             if(std::string(argv[3])=="vulkan")return gpu_fixture(path,ref);
