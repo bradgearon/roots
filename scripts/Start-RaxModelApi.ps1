@@ -5,7 +5,7 @@ param(
     [ValidateSet('all','off','q6','plan')][string]$Rax='all',
     [string]$Selection,
     [ValidateRange(1,256)][int]$GpuLayers=20,
-    [ValidateRange(128,131072)][int]$ContextSize=512,
+    [ValidateRange(128,131072)][int]$ContextSize=4096,
     [ValidateRange(1,128)][int]$Threads=20,
     [ValidateRange(1,128)][int]$ThreadsBatch=24,
     [ValidateRange(1024,65535)][int]$Port=18083,
@@ -17,6 +17,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $rct=-not [string]::IsNullOrWhiteSpace($Plan)
+if($rct -and -not $PSBoundParameters.ContainsKey('ContextSize')){$ContextSize=512}
 if($rct -and $PSBoundParameters.ContainsKey('Model')){throw 'Choose -Plan for RCT or -Model for raw GGUF, not both.'}
 if(-not $rct -and [string]::IsNullOrWhiteSpace($Model)){throw 'Specify -Plan or -Model (or ROOTS_RAX_MODEL).'}
 if($rct -and $PSBoundParameters.ContainsKey('GpuLayers')){throw 'RCT worker mode owns logical GPU placement; omit -GpuLayers.'}
