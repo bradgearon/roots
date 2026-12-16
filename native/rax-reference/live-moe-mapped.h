@@ -725,6 +725,80 @@ public:
     std::uint64_t prefill_operation_hits()const noexcept{return prefill_operation_hits_;}
     std::uint64_t prefill_operation_lookups()const noexcept{return prefill_operation_lookups_;}
     std::uint64_t imported_operations()const noexcept{return imported_operations_;}
+    // One-time recovery across the old executable/numerical-build identity.
+    // Recompute each candidate with the *current* tensor, route and input.
+    // A checksum or a key match alone never authorizes a numerical hit.
+    void recover_legacy_operations(){
+        need(!active_&&!request_active_,"legacy operation recovery boundary");
+        if(!persistent_||!operation_host_||compact_entries_)return;
+        const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+        const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
+        const auto candidates=roots::rax2::persist::legacy_operation_archives(persistent_->archive_path(),
+            catalog_.file_bytes,count,stride);
+        if(candidates.empty())return;
+        const auto start=Clock::now();
+        struct Buffers{
+            float* output=nullptr;std::uint32_t* status=nullptr;
+            ~Buffers(){if(status)(void)cudaFree(status);if(output)(void)cudaFree(output);}
+        } buffers;
+        const auto& plan=catalog_.specs.front().ready_plan;
+        ck(cudaMalloc(reinterpret_cast<void**>(&buffers.output),plan.output_bytes));
+        ck(cudaMalloc(reinterpret_cast<void**>(&buffers.status),plan.status_bytes));
+        std::vector<std::uint32_t> result(plan.output_bytes/4),status(plan.status_bytes/4);
+        std::vector<std::uint32_t> record(stride/4);
+        std::uint64_t compared=0,rejected=0;
+        // No in-flight expert promotion may change table or physical slots.
+        (void)publish_pending(true);
+        for(const auto& path:candidates){
+            roots::rax2::persist::LegacyOperations old(path,catalog_.file_bytes,count,stride);
+            const auto accepted=old.visit([&](std::uint64_t index,const auto& data){
+                const auto layer=index/catalog_.operation_memo_slots;
+                const auto& p=catalog_.specs[layer].ready_plan;
+                need(p.input_bytes==plan.input_bytes&&p.output_bytes==plan.output_bytes&&
+                    p.id_bytes==plan.id_bytes,"legacy operation geometry");
+                const auto nx=unsigned(p.input_bytes/4),ni=unsigned(p.id_bytes/4);
+                std::memcpy(record.data(),data.data(),stride);
+                const auto* ids=record.data()+1+nx;
+                for(unsigned i=0;i<ni;++i)if(ids[i]>=p.matrix.experts)return false;
+                auto* dst=reinterpret_cast<std::uint32_t*>(operation_host_+layer*operation_layer_bytes_);
+                unsigned inserted=0;
+                if(!roots::rax2::operation_memo::import_record(dst,catalog_.operation_memo_slots,
+                    stride/4,record.data(),nx,ni,inserted))return false;
+                auto* host=dst+std::size_t(inserted)*stride/4;
+                const auto* device=operation_records_+layer*operation_layer_bytes_/4+std::size_t(inserted)*stride/4;
+                // Keep a candidate invalid until the independent computation
+                // is compared. Failure cannot leave an unqualified record.
+                host[0]=0;
+                ck(rt::submit_routed_indirect(p,tables_[active_table_]+layer*experts,experts*sizeof(rt::ExpertRegion),
+                    reinterpret_cast<const float*>(device+1),p.input_bytes,
+                    reinterpret_cast<const std::int32_t*>(device+1+nx),p.id_bytes,
+                    buffers.output,p.output_bytes,buffers.status,p.status_bytes,scratch_,catalog_.workspace_bytes(),transfer_));
+                ck(cudaStreamSynchronize(transfer_));
+                ck(cudaMemcpy(result.data(),buffers.output,p.output_bytes,cudaMemcpyDeviceToHost));
+                ck(cudaMemcpy(status.data(),buffers.status,p.status_bytes,cudaMemcpyDeviceToHost));
+                ++compared;
+                if(std::any_of(status.begin(),status.end(),[](auto s){return s!=0;})||
+                    std::memcmp(result.data(),record.data()+1+nx+ni,p.output_bytes)!=0){
+                    ++rejected;return false;
+                }
+                host[0]=record[0];
+                ++imported_operations_;
+                dirty_records_.insert(layer*std::size_t(catalog_.operation_memo_slots)+inserted);
+                return true;
+            });
+            std::cout<<"rax_legacy_operation_archive_verified=yes accepted="<<accepted<<" path="<<path<<std::endl;
+            // One successful old archive is sufficient to seed the
+            // bounded working set; do not validate redundant archives.
+            if(accepted)break;
+        }
+        seed_restored_priorities();
+        std::cout<<"rax_legacy_operation_recovery=yes compared="<<compared<<" rejected="<<rejected
+            <<" restored="<<imported_operations_<<" validation_ms="<<elapsed(start)
+            <<" exact_current_projection=yes source_retained=yes"<<std::endl;
+        // Commit verified results under the current identity once, before
+        // admitting real requests. Subsequent launches read normally.
+        if(imported_operations_)persist_operations(true);
+    }
     void import_operations(roots::rax2::persist::IndexedArchive& old,unsigned old_slots){
         need(!active_&&!request_active_&&operation_host_&&old_slots,"operation capacity import boundary");
         const auto& p=catalog_.specs.front().ready_plan;

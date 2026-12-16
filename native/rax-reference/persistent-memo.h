@@ -491,6 +491,76 @@ inline LegacyRouting recover_legacy_routing(const fs::path& root,std::uint64_t s
     return result;
 }
 
+// Legacy operation records are numerical candidates, not trusted
+// results. This reader NEVER writes an old archive or returns a hit.
+// The caller must independently execute and compare every candidate
+// against the current model's immutable projection before publication.
+class LegacyOperations {
+    std::ifstream file_;
+    IndexedArchive::Header h_{};
+    std::uint64_t available_=0;
+    bool valid_=false;
+    bool read(std::uint64_t offset,void* dst,std::size_t bytes){
+        if(offset>std::uint64_t(INT64_MAX)||bytes>std::uint64_t(INT64_MAX)-offset)return false;
+        file_.clear();file_.seekg(std::streamoff(offset));file_.read(static_cast<char*>(dst),std::streamsize(bytes));return bool(file_);
+    }
+public:
+    LegacyOperations(const fs::path& path,std::uint64_t source_bytes,std::uint64_t records,std::uint64_t stride):
+        file_(path,std::ios::binary){
+        if(!file_||!records||!stride||stride>IndexedArchive::max_payload||
+            !read(0,h_.data(),sizeof(h_))||h_[0]!=IndexedArchive::magic||h_[1]!=1||
+            h_[22]!=checksum(h_.data(),sizeof(h_)-8)||h_[13]!=source_bytes||
+            h_[2]!=records||h_[3]!=stride||h_[6]!=IndexedArchive::header_bytes||
+            h_[7]<h_[6]||records>(h_[7]-h_[6])/8||h_[8]<h_[7]||
+            records>(h_[8]-h_[7])/stride||h_[8]>h_[12])return;
+        file_.clear();file_.seekg(0,std::ios::end);const auto end=file_.tellg();
+        if(end<0)return;
+        const auto bytes=std::uint64_t(end);
+        available_=std::min(records,bytes>h_[6]?(bytes-h_[6])/8:0);
+        valid_=true;
+    }
+    explicit operator bool()const noexcept{return valid_&&available_!=0;}
+    template<class F> std::uint64_t visit(F&& validate){
+        if(!*this)return 0;
+        std::array<std::uint64_t,4096> index{};
+        Bytes data(std::size_t(h_[3]),0);std::uint64_t accepted=0;
+        for(std::uint64_t first=0;first<available_;){
+            const auto n=std::min<std::uint64_t>(index.size(),available_-first);
+            if(!read(h_[6]+first*8,index.data(),std::size_t(n)*8))break;
+            for(std::uint64_t i=0;i<n;++i)if(index[i]&&
+                read(h_[7]+(first+i)*h_[3],data.data(),data.size())&&
+                checksum(data.data(),data.size())==index[i]){
+                std::uint32_t valid=0;std::memcpy(&valid,data.data(),4);
+                if(valid&&validate(first+i,data))++accepted;
+            }
+            first+=n;
+        }
+        return accepted;
+    }
+};
+inline std::vector<fs::path> legacy_operation_archives(const fs::path& current,
+        std::uint64_t source_bytes,std::uint64_t records,std::uint64_t stride){
+    // v1/<identity>/model.rax or v1/<identity>/slots-N/model.rax.
+    // Prefer the older, proven prefix archives over the recent scan-
+    // polluted caches. Every record still requires numerical validation.
+    auto root=current.parent_path();
+    if(root.filename().string().rfind("slots-",0)==0)root=root.parent_path();
+    root=root.parent_path();
+    std::vector<std::pair<fs::file_time_type,fs::path>> paths;
+    std::error_code ec;
+    for(fs::recursive_directory_iterator i(root,fs::directory_options::skip_permission_denied,ec),end;!ec&&i!=end;i.increment(ec)){
+        if(i->path().filename()=="routing-v2"&&i->is_directory(ec)){i.disable_recursion_pending();continue;}
+        if(i->path()==current||i->path().filename()!="model.rax")continue;
+        std::error_code probe;if(!i->is_regular_file(probe)||probe)continue;
+        LegacyOperations candidate(i->path(),source_bytes,records,stride);
+        if(!candidate)continue;
+        const auto time=fs::last_write_time(i->path(),probe);
+        if(!probe)paths.emplace_back(time,i->path());
+    }
+    std::sort(paths.begin(),paths.end());
+    std::vector<fs::path> result;for(auto& p:paths)result.push_back(std::move(p.second));return result;
+}
+
 class Store {
     enum class Kind{operation,kv,profile};
     struct Job{Kind kind;std::uint64_t index;Bytes data;};
