@@ -36,3 +36,34 @@ First build time depends on the compiler and CUDA toolchain; subsequent runs exe
 ## Runtime linkage diagnostic
 
 A pool resize may recreate the MappedExecutor while keeping WorkerBacking's operation RAM. Each executor binding must rebuild the GPU-local directory from that retained RAM, not only when initially restoring from disk. The routed GPU fixture checks the same directory builder with replacement sidecars and exact CUDA replay. In the actual host log, compare `rax_operation_directory_rebuilt=yes phase=pool_bind indexed_records=...` across pool epochs. A nonempty retained table must not silently acquire an empty directory. This fixture does not construct a full model or qualify actual graph scheduling.
+
+## Actual model data: replay existing operation records
+
+Use this after a real request has produced an operation memo archive. Close
+the normal model process first so its archive is flushed. Build the native
+host (not the entire application) and use its model-free diagnostic mode:
+
+```powershell
+cmake --build build/rax-live --config Release --target roots-rax-host
+.\build\rax-live\Release\roots-rax-host.exe --verify-model-cache "R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf" 999
+```
+
+The last argument selects the same GPU suffix as the real run (999 means all
+layers). Optionally append the exact `model.rax` path printed by the live
+host. Without that path the diagnostic selects the newest populated archive
+with matching model byte count, projection catalog size and record geometry.
+That selection is a candidate heuristic, not a model content identity check:
+every sampled numeric record must match the current real projection bitwise.
+
+This uses recorded activations and expert IDs, and reads just the corresponding
+expert byte ranges from the GGUF, at full projection geometry. At most two
+records each from first, middle and last catalog projection are examined.
+For each: compare archived output against ordinary CUDA, verify original-slot
+lookup, regenerate cold, repeat warm, recreate directory, and write/reopen an
+isolated temporary archive. It reads the actual routing profile if available.
+The optional hierarchical bank is tested if its actual size fits 64 MiB.
+No model context, generation, full-model hash, production archive writes or
+native executable compilation. Actual KV graph integration and live scheduling
+are not exercised by this range replay. Use the fast component gate for the
+remaining synthetic edge cases. Report the `rax_actual_*` lines, including
+archive path, counts, exact parity, bytes read and timing.
