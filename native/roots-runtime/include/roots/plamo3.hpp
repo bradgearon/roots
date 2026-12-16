@@ -409,13 +409,14 @@ public:
         return result;
     }
 };
-struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0;};
+struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0,tokenize_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0;};
 struct CompletionProgress {
     const char* phase;
     size_t completed,total;
     unsigned layers_completed,layers_total;
 };
 using ProgressCallback=std::function<void(const CompletionProgress&)>;
+using TextCallback=std::function<void(std::string_view)>;
 class Session {
     GgufDirectory dir_;PlamoTokenizer tokenizer_;Model model_;
     using Memo=roots::rax2::prompt::MultiMemo;
@@ -466,14 +467,16 @@ public:
         if(!memo.prepare(ids,count,bytes,logits))return false;
         std::memcpy(memo.write_data(),data,bytes);return memo.commit(bytes);
     }
-    Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={}){
+    Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={},const TextCallback& text_callback={}){
         auto notify=[&](const char* phase,size_t done,size_t total,unsigned layer=0,unsigned layers=0){
             if(progress)progress({phase,done,total,layer,layers});
         };
-        notify("tokenizing",0,0);
+        using clock=std::chrono::steady_clock;
+        notify("tokenizing",0,0);auto tokenize_start=clock::now();
         Completion r;r.prompt_tokens=tokenizer_.encode(prompt,true,true);
+        r.tokenize_ms=std::chrono::duration<double,std::milli>(clock::now()-tokenize_start).count();
         need(limit&&limit<=1024&&!r.prompt_tokens.empty()&&r.prompt_tokens.size()<model_.config().context&&limit<=model_.config().context-r.prompt_tokens.size(),"completion context or token limit");
-        using clock=std::chrono::steady_clock;model_.reset();std::vector<float> logits;
+        model_.reset();std::vector<float> logits;
         auto start=clock::now();
         std::vector<int32_t> ids(r.prompt_tokens.begin(),r.prompt_tokens.end());
         size_t reused=0;
@@ -513,6 +516,8 @@ public:
             auto next=uint32_t(std::max_element(logits.begin(),logits.end())-logits.begin());
             if(tokenizer_.stop(next)){r.stopped=true;break;}
             r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
+            if(auto marker=r.text.find("<|plamo:");marker!=std::string::npos){r.text.resize(marker);r.stopped=true;break;}
+            if(text_callback)text_callback(r.text);
             notify("decode",r.tokens.size(),limit);
             if(i+1==limit)break;
             Model::LayerProgress layers;
