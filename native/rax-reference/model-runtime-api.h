@@ -14,6 +14,7 @@
 #include <sstream>
 #include <iomanip>
 #include <functional>
+#include <future>
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
 #include "rax-persistent-build-id.h"
 #endif
@@ -351,16 +352,51 @@ public:
             }
         }
         auto start=Clock::now();loaded_=load_omitted(path,catalog_,mp);
+        const double model_load_ms=elapsed(start);
+        // Model metadata and non-expert tensors must exist before creating
+        // a llama context. The independent immutable expert RAM backing
+        // can now be populated concurrently with the guard and KV setup.
+        // Keep llama graph creation on the owning decode thread; the RAM
+        // worker uses its own scoped CUDA primary-context binding.
+        const auto* serial_setting=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
+        const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
+        const auto overlap_start=Clock::now();
+        using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
+        auto preload=[this,path]()->BackingResult{
+            const auto begin=Clock::now();
+            auto backing=std::make_unique<WorkerBacking>(catalog_,source_,path);
+            return {std::move(backing),elapsed(begin)};
+        };
+        // The future is scoped to this constructor: on any failure its
+        // destructor joins the worker before the model/catalog unwind.
+        std::future<BackingResult> pending;
+        if(parallel)pending=std::async(std::launch::async,preload);
+        const auto guard_start=Clock::now();
         guard_stock(loaded_.model.get());
+        const double guard_ms=elapsed(guard_start);
+        const auto context_start=Clock::now();
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+        const double context_ms=elapsed(context_start);
         capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
         nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
+        const double load_ms=elapsed(start);
+        const auto join_start=Clock::now();
+        auto prepared=parallel?pending.get():preload();
+        const double join_ms=elapsed(join_start);
+        backing_=std::move(prepared.first);
+        const double overlap_ms=elapsed(overlap_start);
+        // Emit complete records on the owner after the worker joins so
+        // concurrent diagnostic writes cannot corrupt protocol records.
         std::cout<<"rax_api_model_loaded=yes omitted_bytes="<<loaded_.omission.omitted_bytes
             <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
-            <<" context_capacity="<<capacity_<<" load_ms="<<elapsed(start)
+            <<" context_capacity="<<capacity_<<" load_ms="<<load_ms
             <<" packed_format=Q4_K"<<std::endl;
+        std::cout<<"rax_parallel_startup="<<(parallel?"yes":"no")
+            <<" model_load_ms="<<model_load_ms<<" guard_ms="<<guard_ms
+            <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second
+            <<" backing_join_ms="<<join_ms<<" overlapped_phase_ms="<<overlap_ms
+            <<" total_before_qualification_ms="<<elapsed(start)<<std::endl;
         probe_chat_template();
-        backing_=std::make_unique<WorkerBacking>(catalog_,source_,path);
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive);
