@@ -3,6 +3,8 @@
 // backing chunks on existing RAM/Vulkan providers. The Roots ISA and
 // registered tensor views are unchanged. No dense weight expansion.
 #include "roots/rax.hpp"
+#include "../../../rax-reference/rax-residual-cpu.h"
+#include <cstdlib>
 #include "roots/projection.hpp"
 #include "../../../rax-reference/elastic-plan.h"
 #ifdef ROOTS_MOBILE_VULKAN
@@ -182,6 +184,8 @@ class Provider final:public mixed::TensorProvider {
     mem::fabric& owner_;
     mixed::MappedRamProvider reference_;
     mem::RowWorkers workers_;
+    roots::rax2::cpu::AdaptiveProjection cpu_kernel_;
+    bool accelerated_=true;
     std::vector<unsigned char> cpu_output_;
 #ifdef ROOTS_MOBILE_VULKAN
     std::unique_ptr<dma::RaxVulkanExecutor> gpu_;
@@ -221,8 +225,12 @@ class Provider final:public mixed::TensorProvider {
         if(!direct){cpu_output_.resize(out_bytes);out=cpu_output_.data();}
         rx::Plan p;
         if(type!=UINT32_MAX&&rx::prepare_plan(p,type,seg.rows,cols,1,rx::Route::fp32))
-            roots::rax2::cpu::submit_fp32(p,{weights,mem::host_size(seg.span.length)},
-                {input,size_t(tokens)*cols*4},{out,out_bytes},tokens,workers_);
+            {
+                std::span<const unsigned char> w(weights,mem::host_size(seg.span.length)),x(input,size_t(tokens)*cols*4);
+                std::span<unsigned char> y(out,out_bytes);
+                if(accelerated_)cpu_kernel_.run(p,w,x,y,tokens,workers_);
+                else roots::rax2::cpu::submit_fp32(p,w,x,y,tokens,workers_);
+            }
         else workers_.rows(seg.rows,[&](unsigned first,unsigned last){
             for(unsigned r=first;r<last;++r)for(unsigned t=0;t<tokens;++t){
                 float sum=0;
@@ -240,7 +248,9 @@ class Provider final:public mixed::TensorProvider {
         cpu_rows_+=seg.rows;cpu_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     }
 public:
-    explicit Provider(mem::fabric& owner,unsigned workers):owner_(owner),workers_(workers){}
+    explicit Provider(mem::fabric& owner,unsigned workers):owner_(owner),workers_(workers){
+        const auto* exact=std::getenv("ROOTS_RAX_CPU_FP32");accelerated_=!exact||std::string_view(exact)!="1";
+    }
 #ifdef ROOTS_MOBILE_VULKAN
     Provider(mem::fabric& owner,unsigned workers,const dma::VulkanDevice& device,
              std::string endpoint,uint64_t workspace,uint64_t range):
@@ -256,6 +266,8 @@ public:
     }
 #endif
     uint64_t calls()const{return calls_;}
+    uint64_t residual_calls()const{return cpu_kernel_.residual_calls();}
+    uint64_t qualified_cpu_shapes()const{return cpu_kernel_.qualified();}
     uint64_t cpu_rows()const{return cpu_rows_;}uint64_t gpu_rows()const{return gpu_rows_;}
     uint64_t gpu_calls()const{return gpu_calls_;}uint64_t overlap_calls()const{return overlap_calls_;}
     double cpu_ms()const{return cpu_ms_;}double gpu_ms()const{return gpu_ms_;}
