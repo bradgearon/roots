@@ -5,6 +5,7 @@
 #include "dense-model-owner.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
+#include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
 #include <optional>
 #include <sstream>
@@ -16,6 +17,7 @@
 
 namespace rax_page {
 namespace policy=roots::rax2::policy;
+namespace dense_connector=roots::rax2::dense_connector;
 struct RequestError:std::runtime_error{using std::runtime_error::runtime_error;};
 struct ChatTemplateError:RequestError{using RequestError::RequestError;};
 struct Completion {
@@ -24,6 +26,8 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false,cache_telemetry=false;
+    bool dense_worker_telemetry=false;
+    std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
     std::uint64_t rax_host_submissions=0;
     std::uint64_t expert_slots=0,expert_gpu_slots=0,expert_upload_bytes=0,expert_evictions=0,expert_pool_bytes=0,expert_populated_bytes=0;
@@ -59,6 +63,10 @@ class ResidentModel {
     Catalog catalog_;
     std::shared_ptr<Source> source_;
     LoadedModel loaded_;
+    std::unique_ptr<dense_connector::DensePager> dense_pager_;
+    dense_connector::DensePager::binding_guard dense_pager_binding_{dense_pager_};
+    std::uint64_t dense_worker_core_charge_=0;
+    bool dense_worker_mapped_=false;
     DenseProjectionOwner dense_owner_;
     std::unique_ptr<DenseRax> dense_rax_;
     bool dense_audit_=false;
@@ -137,7 +145,10 @@ class ResidentModel {
         return 0;
     }
     const float* decode(Hook& hook,Token token){
-        if(catalog_.fixed_resident())dense_owner_.decode(context_.get(),token,dense_audit_);
+        if(dense_pager_){
+            dense_connector::worker_decode(dense_owner_,*dense_pager_,dense_rax_.get(),dense_worker_mapped_&&!dense_audit_,
+                [&]{dense_owner_.decode(context_.get(),token,dense_audit_,true);});
+        }else if(catalog_.fixed_resident())dense_owner_.decode(context_.get(),token,dense_audit_);
         else hook.decode(context_.get(),token);
         auto* result=llama_get_logits_ith(context_.get(),-1);
         need(result!=nullptr,"native logits missing");return result;
@@ -496,7 +507,26 @@ private:
         out.decode_ms=elapsed(start);
         return out;
     }
-    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max()){
+    void retire_dense_model(){
+        if(context_)llama_synchronize(context_.get());
+        context_.reset();dense_rax_.reset();
+        if(dense_pager_)dense_pager_->restore_bindings();
+        dense_pager_.reset();loaded_.model.reset();
+        dense_worker_core_charge_=0;dense_worker_mapped_=false;
+        dense_owner_.failure=nullptr;dense_audit_=false;
+    }
+    std::uint64_t dense_charge()const{
+        return dense_pager_?policy::add_saturated(dense_worker_core_charge_,dense_pager_->backing()):dense_gpu_charge_;
+    }
+    std::uint64_t dense_worker_budget(std::uint64_t free,std::uint64_t resident)const{
+        const auto limits=policy::runtime_limits(limits_,rule_);
+        const auto cap=std::min(limits.cap,requested_);
+        const auto total=policy::add_saturated(free,resident);
+        const auto reserve=policy::add_saturated(limits.floor,dense_workspace_);
+        const auto pages=total>reserve?total-reserve:0;
+        return std::min(pages,cap>dense_worker_core_charge_?cap-dense_worker_core_charge_:0);
+    }
+    void initialize_dense(const char* path,llama_model_params mp,unsigned capacity,unsigned ceiling=std::numeric_limits<unsigned>::max(),bool try_workers=true){
         // Dense weights are used every token: fit a fixed CUDA suffix
         // within local memory policy, keep the other layers in CPU RAM.
         // Do not pretend this is an elastic MoE promotion pool.
@@ -626,6 +656,70 @@ private:
                     <<" selected_threads="<<threads_<<" stock_decode_ms="<<baseline.decode_ms<<" selected_decode_ms="<<best<<std::endl;
             }
         }
+        // Compare the shared elastic dense connector to the already
+        // qualified CPU/GPU placement. Full dense pages are not sparse experts.
+        // An explicit diagnostic force still requires greedy parity.
+        const auto* worker_mode=std::getenv("ROOTS_RAX_DENSE_WORKERS");
+        const std::string_view worker_setting=worker_mode?worker_mode:"auto";
+        need(worker_setting=="auto"||worker_setting=="0"||worker_setting=="force","ROOTS_RAX_DENSE_WORKERS must be auto, 0 or force");
+        const auto* stock_setting=std::getenv("ROOTS_RAX_FIXED_PROFILE");
+        if(try_workers&&catalog_.dense&&catalog_.elastic_workers&&catalog_.auto_budget&&dense_gpu_layers_<count&&
+                worker_setting!="0"&&!(stock_setting&&std::string_view(stock_setting)=="stock")&&
+                !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
+            const auto fixed_layers=dense_gpu_layers_;
+            bool retired=false,accepted=false;
+            try{
+                const auto names=dense_connector::dense_page_catalog(std::filesystem::u8path(path),loaded_.omission);
+                const auto sample=chat_template_ok_?tokenize_chat("Write a simple Python class that records event times."):tokenize("Write a simple Python class that records event times.");
+                if(sample.size()+16<=capacity_){
+                    (void)generate(catalog_,nullptr,sample,4);
+                    const auto baseline=generate(catalog_,nullptr,sample,16);
+                    if(baseline.decoded_tokens>=4){
+                        retire_dense_model();retired=true;
+                        const auto before=roots::rax2::dense_memory::sample(free_gpu());
+                        dense_gpu_free_before_=before.cuda_free;
+                        const auto initial=dense_worker_budget(before.available(),0);
+                        need(initial>1024*policy::mib,"dense worker initial budget");
+                        dense_pager_=dense_connector::make_pager(names,initial-1024*policy::mib);
+                        loaded_.model=dense_connector::open_worker_model(std::filesystem::u8path(path),*dense_pager_,mp);
+                        const auto core=roots::rax2::dense_memory::sample(free_gpu());
+                        dense_worker_core_charge_=before.cuda_free>core.cuda_free?before.cuda_free-core.cuda_free:1;
+                        dense_pager_->resize_rct_budget(dense_worker_budget(core.available(),0));
+                        dense_pager_->bind(loaded_.model.get(),256);
+                        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+                        vocab_=llama_model_get_vocab(loaded_.model.get());
+                        need(unsigned(llama_vocab_n_tokens(vocab_))==nv_,"dense worker vocabulary changed");
+                        const auto ready=roots::rax2::dense_memory::sample(free_gpu());
+                        dense_worker_core_charge_=before.cuda_free>ready.cuda_free?before.cuda_free-ready.cuda_free:1;
+                        dense_pager_->resize_rct_budget(std::min(dense_pager_->catalog_bytes(),dense_worker_budget(ready.available(),0)));
+                        dense_gpu_layers_=count;dense_kv_charge_=kv_per_block*count;
+                        dense_gpu_free_loaded_=ready.cuda_free;
+                        (void)generate(catalog_,nullptr,sample,4);
+                        const auto trial=generate(catalog_,nullptr,sample,16);
+                        const bool parity=trial.tokens==baseline.tokens&&trial.stopped==baseline.stopped&&trial.decoded_tokens==baseline.decoded_tokens;
+                        const bool faster=roots::rax2::fixed_admission::decode_wins(baseline.decode_ms,trial.decode_ms,baseline.decoded_tokens,trial.decoded_tokens);
+                        accepted=parity&&(faster||worker_setting=="force");
+                        std::cout<<"rax_dense_worker_trial=yes fixed_layers="<<fixed_layers<<" stock_decode_ms="<<baseline.decode_ms
+                            <<" worker_decode_ms="<<trial.decode_ms<<" token_parity="<<(parity?"yes":"no")
+                            <<" admitted="<<(accepted?"yes":"no")<<" forced="<<(worker_setting=="force"?"yes":"no")<<std::endl;
+                        if(accepted){
+                            const auto* mapped=std::getenv("ROOTS_RAX_DENSE_MAPPED_DIRECT");
+                            dense_worker_mapped_=mapped&&std::string_view(mapped)=="1";
+                            std::cout<<"rax_dense_worker_ready=yes catalog_bytes="<<dense_pager_->catalog_bytes()
+                                <<" pool_bytes="<<dense_pager_->budget()<<" resident_bytes="<<dense_pager_->backing()
+                                <<" mapped_alias_bytes="<<dense_pager_->rct_mapped_alias_bytes()
+                                <<" logical_gpu_layers="<<count<<" dma_prefetch=yes next_use=yes"<<std::endl;
+                        }
+                    }
+                }
+            }catch(const std::exception& e){
+                std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;
+            }
+            if(retired&&!accepted){
+                retire_dense_model();vocab_=nullptr;nv_=0;
+                initialize_dense(path,mp,capacity,ceiling,false);return;
+            }
+        }
         // The same RAX executor used by RCT: audit against stock first,
         // then use a fresh graph context and verify greedy token parity.
         const auto input=tokenize("Explain binary search.");
@@ -693,7 +787,7 @@ private:
             if(const char* diagnostic=std::getenv("ROOTS_RAX_FIXED_SHADOW");diagnostic&&std::string_view(diagnostic)=="1"){
                 fresh_context();
                 dense_rax_->set_admission_profile(admission::Profile::all);
-                dense_rax_->set_backend_shadow(true);dense_rax_->activate_backend();activated=true;
+                dense_rax_->set_backend_shadow(true);dense_rax_->activate_backend(true);activated=true;
                 const auto control=generate(catalog_,nullptr,input,predictions);
                 const bool parity=control.tokens==stock.tokens&&control.stopped==stock.stopped;
                 std::cout<<"rax_backend_shadow_summary=yes samples="<<dense_rax_->backend_shadow_samples()
@@ -706,7 +800,7 @@ private:
             // cannot establish stock activation arithmetic.
             fresh_context();
             dense_rax_->set_admission_profile(admission::Profile::all);
-            if(!activated){dense_rax_->activate_backend();activated=true;}
+            if(!activated){dense_rax_->activate_backend(true);activated=true;}
             if(dense_rax_->backend_glu_enabled()){
                 dense_rax_->set_backend_glu_audit(true);
                 const auto control=generate(catalog_,nullptr,input,predictions);
@@ -731,7 +825,7 @@ private:
                 };
                 const auto eligible=dense_rax_->admission_count();
                 if(!eligible)continue;
-                if(!activated){dense_rax_->activate_backend();activated=true;}
+                if(!activated){dense_rax_->activate_backend(true);activated=true;}
                 const auto before=dense_rax_->launches();
                 const auto native=generate(catalog_,nullptr,input,predictions);
                 const auto submissions=dense_rax_->launches()-before;
@@ -837,6 +931,7 @@ public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
         const auto before=dense_rax_?dense_rax_->launches():0;
+        if(dense_pager_)dense_pager_->reset_counts();
         auto result=[&]{
             if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},false,sink);
             roots::rax2::cognition::Trace trace(input.size());
@@ -851,13 +946,18 @@ public:
         result.execution_route=dense_rax_?"rax_projection":"stock_projection";
         result.rax_profile=dense_profile_;
         result.rax_host_submissions=dense_rax_?dense_rax_->launches()-before:0;
+        if(dense_pager_){
+            result.dense_worker_telemetry=true;result.worker_dma_bytes=dense_pager_->rct_dma_bytes();
+            result.worker_prefetch_bytes=dense_pager_->rct_prefetch_bytes();result.worker_evictions=dense_pager_->rct_evictions();
+            result.worker_resident_bytes=dense_pager_->backing();result.worker_budget_bytes=dense_pager_->budget();
+        }
         ++completed_;return result;
     }
     bool dense_pressure()const{
         const auto limits=policy::runtime_limits(limits_,rule_);
         if(!dense_gpu_layers_)return false;
         const auto mem=roots::rax2::dense_memory::sample(free_gpu());
-        return !roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_gpu_charge_,
+        return !roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_charge(),
             std::min(limits.cap,requested_),mem.available(),limits.floor,dense_workspace_);
     }
     // Replan only between independent requests. Retire graphs/hooks before
@@ -865,16 +965,25 @@ public:
     // A monotonically shrinking ceiling prevents WDDM pressure oscillation.
     bool dense_reconcile(const char* path,llama_model_params mp){
         bool changed=false;
+        if(dense_pager_){
+            try{
+                const auto mem=roots::rax2::dense_memory::sample(free_gpu());
+                const auto cap=std::min(dense_pager_->catalog_bytes(),dense_worker_budget(mem.available(),dense_pager_->backing()));
+                if(cap<dense_pager_->budget()||cap-dense_pager_->budget()>=32*policy::mib){
+                    dense_pager_->resize_rct_budget(cap);changed=true;
+                }
+                if(!dense_pressure())return changed;
+            }catch(const std::exception& e){std::cerr<<"rax_dense_worker_fallback=yes reason="<<e.what()<<std::endl;}
+        }
         while(catalog_.auto_budget&&dense_pressure()&&dense_gpu_layers_){
             const unsigned old=dense_gpu_layers_,ceiling=old-1;
             std::cout<<"rax_dense_replan=yes previous_gpu_layers="<<old
                 <<" max_gpu_layers="<<ceiling<<" reason=owner_memory_budget"<<std::endl;
-            llama_synchronize(context_.get());
-            context_.reset();dense_rax_.reset();loaded_.model.reset();
+            retire_dense_model();
             dense_owner_.failure=nullptr;dense_audit_=false;qualified_=false;
             dense_profile_="stock";dense_admission_reason_="not_evaluated";qualification_values_=0;
             vocab_=nullptr;nv_=0;++dense_placement_epoch_;
-            initialize_dense(path,mp,capacity_,ceiling);
+            initialize_dense(path,mp,capacity_,ceiling,false);
             changed=true;
         }
         return changed;
@@ -883,13 +992,13 @@ public:
         const auto limits=policy::runtime_limits(limits_,rule_);
         const auto mem=roots::rax2::dense_memory::sample(free_gpu());
         const auto free=mem.cuda_free;
-        const bool ready=roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_gpu_charge_,
+        const bool ready=roots::rax2::dense_placement::runtime_fits(dense_gpu_layers_,dense_charge(),
             std::min(limits.cap,requested_),mem.available(),limits.floor,dense_workspace_);
         std::cout<<prefix<<" version=1 status="<<(ready?"ready":"pressure")
             <<" model_route="<<catalog_.model_route()<<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" requests="<<completed_<<" exact_startup_logits="<<qualification_values_
             <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<catalog_.dense_layer_bytes.size()-dense_gpu_layers_
-            <<" gpu_weight_charge_bytes="<<dense_gpu_charge_<<" gpu_free_bytes="<<free
+            <<" gpu_weight_charge_bytes="<<dense_charge()<<" gpu_free_bytes="<<free
             <<" gpu_free_before_bytes="<<dense_gpu_free_before_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
             <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
             <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_gpu_layers_?dense_gpu_layers_+1:0)
@@ -910,7 +1019,12 @@ public:
             <<" dense_counter_scope=host_only"
             <<" rax_profile="<<dense_profile_<<" rax_admission_reason="<<dense_admission_reason_
             <<" routed_host_submissions="<<(dense_rax_?dense_rax_->routed_submissions():0)
-            <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
+            <<" elastic_pool="<<(dense_pager_?"yes":"no")<<" elastic_workers="<<(dense_pager_?"yes":"no")
+            <<" residency_mode="<<(dense_pager_?"dense_dma_next_use":"fixed_cpu_gpu")
+            <<" worker_catalog_bytes="<<(dense_pager_?dense_pager_->catalog_bytes():0)
+            <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
+            <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
+            <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja"<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
