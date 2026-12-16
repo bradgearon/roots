@@ -60,9 +60,7 @@ final class AutoWindowAttachedSurface {
     // Geometry changes invalidate old frames; text-only changes merely queue
     // a newer frame. Otherwise token arrivals can starve frame commits.
     private long geometryEpoch;
-    private long contentRevision;
     private long geometryVersion=Long.MIN_VALUE;
-    private long renderedRevision;
     private boolean drawing;
     private boolean dirty;
     private boolean closed;
@@ -134,15 +132,9 @@ final class AutoWindowAttachedSurface {
     private void present(List<AutoOverlaySceneView.TextItem> source,boolean geometryChanged) {
         if (closed || failed) return;
         latest = Collections.unmodifiableList(new ArrayList<>(source));
-        ++contentRevision;
         if(geometryChanged||latest.isEmpty())++geometryEpoch;
         // Keep the last committed buffer during text-only updates. An
         // in-flight prefix for unchanged geometry is still valid to show.
-        if(geometryChanged&&!latest.isEmpty()){
-            try(SurfaceControl.Transaction transaction=new SurfaceControl.Transaction()){
-                transaction.setVisibility(surface,false).setBuffer(surface,null).apply();
-            }catch(RuntimeException e){fail();return;}
-        }
         if(latest.isEmpty()){
             // Hiding does not depend on acquiring a free hardware buffer.
             dirty=false;committedFrame=submittedFrame;cancelWatchdog();
@@ -171,7 +163,6 @@ final class AutoWindowAttachedSurface {
         slot.busy = true;
         final Slot frameSlot = slot;
         final long frameEpoch=geometryEpoch;
-        final long revision=contentRevision;
 
         try {
             // Record on our main thread, execute GPU rendering on Android's
@@ -184,7 +175,7 @@ final class AutoWindowAttachedSurface {
             slot.renderer.setContentRoot(slot.node);
             slot.renderer.obtainRenderRequest().draw(
                     command -> main.post(command),
-                    result -> onRendered(frameSlot, result,frameEpoch,revision));
+                    result -> onRendered(frameSlot, result,frameEpoch));
         } catch (RuntimeException error) {
             drawing = false;
             slot.busy = false;
@@ -198,7 +189,7 @@ final class AutoWindowAttachedSurface {
         }
     }
 
-    private void onRendered(Slot slot, RenderResult result,long frameEpoch,long revision) {
+    private void onRendered(Slot slot, RenderResult result,long frameEpoch) {
         drawing = false;
         android.hardware.SyncFence ready = result.getFence();
         if (closed || frameEpoch!=geometryEpoch) {
@@ -250,7 +241,6 @@ final class AutoWindowAttachedSurface {
                 // A render submitted before an uncertain-scroll hide must
                 // never make old text visible again.
                 transaction.setVisibility(surface,frameEpoch==geometryEpoch&&!latest.isEmpty());
-                renderedRevision=revision;
                 long sequence=++submittedFrame;
                 transaction.addTransactionCommittedListener(command->main.post(command),()->{
                     if(closed||failed||sequence<=committedFrame)return;
