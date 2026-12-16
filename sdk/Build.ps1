@@ -3,6 +3,7 @@ param(
     [string]$LlamaSource,
     [ValidateSet('cpu','cuda','vulkan')][string]$Backend='cuda',
     [string]$Architectures='86;120',
+    [ValidateSet('full','compact')][string]$CudaProfile='full',
     [int]$Parallel=4,
     [switch]$TensorOnly,
     [switch]$SkipTests,
@@ -11,7 +12,7 @@ param(
     [string]$OrtRoot
 )
 $ErrorActionPreference='Stop'
-$ArgsList=@((Join-Path $PSScriptRoot 'Build.py'),'--backend',$Backend,'--cuda-architectures',$Architectures,'--parallel',"$Parallel")
+$ArgsList=@((Join-Path $PSScriptRoot 'Build.py'),'--backend',$Backend,'--cuda-architectures',$Architectures,'--cuda-profile',$CudaProfile,'--parallel',"$Parallel")
 if($LlamaSource){$ArgsList+=@('--llama-source',$LlamaSource)}
 if($TensorOnly){$ArgsList+='--tensor-only'}
 if($SkipTests){$ArgsList+='--skip-tests'}

@@ -2,5 +2,8 @@ Roots SDK @PROJECT_VERSION@
 Source revision: @SDK_REVISION@
 Platform: @CMAKE_SYSTEM_NAME@ @CMAKE_SYSTEM_PROCESSOR@
 Backend: @ROOTS_SDK_BACKEND@
+CUDA distribution profile: @ROOTS_SDK_CUDA_PROFILE@
+CUDA architectures: @CMAKE_CUDA_ARCHITECTURES@
+RAX shape-specialized executable cache compiled: @ROOTS_RAX_NATIVE_EXECUTABLE_CACHE@
 Model capability: @SDK_MODEL_CAPABILITY@
 CUDA mesh and native RAX require independent hardware qualification.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cross-platform build and staged distribution; no Python inference."""
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -22,10 +23,13 @@ def main():
     p.add_argument("--android-api", type=int, default=28)
     p.add_argument("--ort-root", type=Path)
     p.add_argument("--cuda-architectures", default="86;120")
+    p.add_argument("--cuda-profile", choices=("full", "compact"), default="full")
     p.add_argument("--parallel", type=int, default=4)
     p.add_argument("--skip-tests", action="store_true")
     p.add_argument("--generator")
     a = p.parse_args()
+    if a.cuda_profile == "compact" and a.backend != "cuda":
+        p.error("--cuda-profile compact requires --backend cuda")
     if a.parallel < 1:
         p.error("--parallel must be positive")
     system = platform.system().lower()
@@ -45,6 +49,8 @@ def main():
         if a.backend == "cuda" and system == "darwin":
             p.error("CUDA is unavailable on macOS")
     suffix = platform_id + "-" + a.backend + ("-tensor" if a.tensor_only else "")
+    if a.backend == "cuda" and a.cuda_profile == "compact":
+        suffix += "-compact"
     build = ROOT / "build" / ("roots-sdk-" + suffix)
     dist = ROOT / "dist" / ("roots-" + suffix)
     dist.parent.mkdir(parents=True, exist_ok=True)
@@ -61,7 +67,8 @@ def main():
     if a.llama_source:
         cmd += ["-DROOTS_LLAMA_SOURCE="+str(a.llama_source.resolve(strict=True))]
     if a.backend == "cuda":
-        cmd += ["-DCMAKE_CUDA_ARCHITECTURES="+a.cuda_architectures]
+        cmd += ["-DCMAKE_CUDA_ARCHITECTURES="+a.cuda_architectures,
+                "-DROOTS_SDK_CUDA_PROFILE="+a.cuda_profile]
     if a.ndk:
         toolchain = a.ndk.resolve(strict=True)/"build/cmake/android.toolchain.cmake"
         if not toolchain.is_file():
@@ -102,6 +109,22 @@ def main():
                 if system == "windows":
                     require("roots-rct")
                     call(cli, "--self-test-native-run")
+    # Inventory actual installed files rather than estimating from toolkit
+    # archive sizes. A remaining compiler DLL may be a transitive dependency.
+    inventory = [{"path":p.relative_to(stage).as_posix(),"bytes":p.stat().st_size}
+                 for p in sorted(stage.rglob("*")) if p.is_file()]
+    total = sum(f["bytes"] for f in inventory)
+    report = {"profile":a.cuda_profile if a.backend == "cuda" else a.backend,
+              "cuda_architectures":a.cuda_architectures if a.backend == "cuda" else None,
+              "total_bytes_excluding_report":total,"files":inventory}
+    (stage/"share/roots/package-size.json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
+    print("Package payload: %.2f MiB" % (total / 1048576))
+    for f in sorted(inventory,key=lambda f:f["bytes"],reverse=True)[:10]:
+        print("  %8.2f MiB  %s" % (f["bytes"]/1048576,f["path"]))
+    if a.backend=="cuda" and a.cuda_profile=="compact":
+        for f in inventory:
+            if Path(f["path"]).name.lower().startswith(("nvrtc","nvjitlink","libnvjitlink")):
+                print("Retained compiler dependency (not removed blindly):",f["path"])
     backup = dist.with_name(dist.name+".backup-"+str(os.getpid()))
     if dist.exists():
         if backup.exists():

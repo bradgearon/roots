@@ -3,6 +3,22 @@ project(RootsSDK VERSION 0.1.0 LANGUAGES C CXX)
 include(CTest)
 set(ROOTS_SDK_BACKEND "CPU" CACHE STRING "CPU, CUDA or Vulkan")
 set_property(CACHE ROOTS_SDK_BACKEND PROPERTY STRINGS CPU CUDA Vulkan)
+set(ROOTS_SDK_CUDA_PROFILE "full" CACHE STRING "full or compact CUDA distribution")
+set_property(CACHE ROOTS_SDK_CUDA_PROFILE PROPERTY STRINGS full compact)
+if(NOT ROOTS_SDK_CUDA_PROFILE MATCHES "^(full|compact)$")
+  message(FATAL_ERROR "ROOTS_SDK_CUDA_PROFILE must be full or compact")
+endif()
+if(ROOTS_SDK_CUDA_PROFILE STREQUAL "compact")
+  if(NOT ROOTS_SDK_BACKEND STREQUAL "CUDA")
+    message(FATAL_ERROR "compact is a CUDA distribution profile")
+  endif()
+  # AOT RAX execution is still available. Only shape-specialized runtime
+  # compilation and its executable cache are disabled. Numerical memo is separate.
+  set(ROOTS_RAX_NATIVE_EXECUTABLE_CACHE OFF CACHE BOOL "" FORCE)
+elseif(ROOTS_SDK_BACKEND STREQUAL "CUDA")
+  set(ROOTS_RAX_NATIVE_EXECUTABLE_CACHE ON CACHE BOOL "" FORCE)
+endif()
+
 option(ROOTS_SDK_MODEL_HOST "Build the desktop GGUF host (requires pinned llama source)" ON)
 set(ROOTS_LLAMA_SOURCE "" CACHE PATH "Clean pinned llama.cpp checkout (b11960)")
 set(ROOTS_MOBILE_ORT_ROOT "" CACHE PATH "Optional extracted Android ONNX Runtime AAR")
@@ -125,11 +141,20 @@ if(WIN32 AND SDK_CUDA)
     PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-" "^[Ee][Xx][Tt]-[Mm][Ss]-" "^[Nn][Vv][Cc][Uu][Dd][Aa]\\.dll$"
     POST_EXCLUDE_REGEXES ".*[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\].*" ".*[/\\\\][Ss][Yy][Ss][Ww][Oo][Ww]64[/\\\\].*"
     RUNTIME DESTINATION bin COMPONENT Runtime)
-  file(GLOB SDK_NVRTC "${CUDAToolkit_BIN_DIR}/nvrtc64_*.dll"
-    "${CUDAToolkit_BIN_DIR}/nvrtc-builtins64_*.dll"
-    "${CUDAToolkit_BIN_DIR}/nvJitLink_*.dll")
-  if(SDK_NVRTC)
-    install(FILES ${SDK_NVRTC} DESTINATION bin COMPONENT Runtime)
+  if(ROOTS_RAX_NATIVE_EXECUTABLE_CACHE)
+    # NVRTC dynamically loads a toolkit-matched builtins library. Keep
+    # this in full builds; compact installs only the PE dependency closure.
+    file(GLOB SDK_NVRTC "${CUDAToolkit_BIN_DIR}/nvrtc64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/nvrtc-builtins64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/nvJitLink_*.dll")
+    if(SDK_NVRTC)
+      install(FILES ${SDK_NVRTC} DESTINATION bin COMPONENT Runtime)
+    endif()
+  endif()
+  # If cuBLAS or another retained library imports NVRTC or nvJitLink,
+  # the dependency scanner above still installs it. Never delete imports.
+  if(EXISTS "${CUDAToolkit_LIBRARY_ROOT}/EULA.txt")
+    install(FILES "${CUDAToolkit_LIBRARY_ROOT}/EULA.txt" DESTINATION share/roots/licenses RENAME cuda-EULA.txt COMPONENT Runtime)
   endif()
 else()
   # Linux resolves system glibc, Vulkan loader, NVIDIA driver and matching
