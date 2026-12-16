@@ -119,7 +119,7 @@ def main():
     p.add_argument("--plan",type=pathlib.Path)
     p.add_argument("--selection",default="26-29@auto+workers")
     p.add_argument("--gpu-layers",type=int,default=20)
-    p.add_argument("--context",type=int,default=512)
+    p.add_argument("--context",type=int)
     p.add_argument("--threads",type=int,default=20)
     p.add_argument("--threads-batch",type=int,default=24)
     p.add_argument("--instance",default="standalone")
@@ -135,6 +135,7 @@ def main():
     p.add_argument("--gpu-embeddings",action="store_true")
     p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
+    if a.context is None:a.context=4096 if a.backend=="rax" else 512
     if a.gpu_greedy and a.temperature!=0:p.error("GPU greedy requires temperature 0")
     rax=a.backend in ("rax","rct")
     key=os.environ.get("ROOTS_RESIDENT_API_KEY","") if rax else ""
@@ -181,6 +182,52 @@ def main():
             ok=decoder.proc.poll() is None
             self.reply(200 if ok else 503,{"status":"ready" if ok else "failed",
                 "prompt_tokens":decoder.prompt_count,"predictions":decoder.predictions,"context_capacity":decoder.capacity,"reusable_position":bool(decoder.reusable)})
+        def stream_completion(self,body,compatible):
+            started=False
+            disconnected=False
+            def event(data):
+                nonlocal started,disconnected
+                if disconnected:return
+                try:
+                    if not started:
+                        self.send_response(200)
+                        self.send_header("Content-Type","text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control","no-cache")
+                        self.send_header("Connection","close")
+                        self.end_headers()
+                        self.close_connection=True
+                        started=True
+                    payload=data if isinstance(data,str) else json.dumps(data,ensure_ascii=True)
+                    self.wfile.write(("data: "+payload+"\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    # Drain this request so the shared native owner stays usable.
+                    disconnected=True
+                    self.close_connection=True
+            def delta(text):
+                if compatible:
+                    event({"object":"text_completion","model":"roots-"+a.backend,
+                           "choices":[{"index":0,"text":text,"finish_reason":None}]})
+                else:
+                    event({"content":text,"stop":False})
+            try:
+                result=decoder.complete(body,on_token=delta)
+            except (ValueError,TypeError,RuntimeError,OSError) as e:
+                if disconnected:return
+                if not started:
+                    return self.reply(400 if isinstance(e,(ValueError,TypeError)) else 503,{"error":str(e)})
+                event({"error":str(e)})
+                event("[DONE]")
+                return
+            if compatible:
+                pt=result["tokens_evaluated"];ct=result["tokens_predicted"]
+                event({"object":"text_completion","model":"roots-"+a.backend,
+                       "choices":[{"index":0,"text":"","finish_reason":"stop" if result["stop"] else "length"}],
+                       "usage":{"prompt_tokens":pt,"completion_tokens":ct,"total_tokens":pt+ct},
+                       "telemetry":result["telemetry"]})
+            else:
+                event(dict(result,content="",stop=True,stopped_on_eos=result["stop"]))
+            event("[DONE]")
         def do_POST(self):
             if not self.authorized():return
             compatible=rax and self.path=="/v1/completions"
@@ -191,6 +238,9 @@ def main():
                 body=json.loads(self.rfile.read(n))
                 if not isinstance(body,dict):raise ValueError("JSON object required")
                 if "temperature" in body and body["temperature"]!=a.temperature:raise ValueError("temperature fixed at launch")
+                if body.get("stream",False):
+                    if a.backend!="rax":raise ValueError("token streaming requires the resident RAX backend")
+                    return self.stream_completion(body,compatible)
                 result=decoder.complete(body)
             except (ValueError,TypeError) as e:return self.reply(400,{"error":str(e)})
             except (RuntimeError,OSError) as e:return self.reply(503,{"error":str(e)})
