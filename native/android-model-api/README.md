@@ -392,3 +392,39 @@ same command in a fresh process. Inspect `operation_disk_hits`,
 and output parity. The hit denominator on the CPU now counts eligible
 individual token projections instead of full-batch operations.
 No cached final answer is substituted for projection execution.
+
+#### Fresh translation acceleration and first-replay coverage
+
+The operation disk tier now uses a bounded asynchronous writer queue
+(up to 16 MiB, charged separately in the resident RAM budget). The
+producer copies immutable input/output records into the queue; exact
+lookups can see queued records even after host LRU eviction. A writer
+publishes records in order, after numerical route metadata is durable,
+and drains on orderly shutdown. Disk reads on RAM misses are still
+synchronous. A full queue applies backpressure rather than losing
+records; a changed route profile can still require a durability barrier.
+
+Resident CPU projection qualification fixes the numerical route per
+matrix family (type, rows and columns), independent of token batch
+size. The selected residual or FP32 arithmetic remains fixed for
+prefill and decode. The scheduler explicitly identifies decode token
+rows in mixed prefill/decode tiles, allowing their exact operations
+to be cached during the first encounter without recording all prompt
+prefill activations. This is intended to improve first-replay coverage;
+it does not guarantee a hit if exact activation bits differ or disk
+records have been evicted.
+
+On AArch64/Linux with SDOT and HWCAP2_I8MM, a paired-row SMMLA kernel
+uses the same residual digits and group accumulation order. It is
+selected only if the output is bit-for-bit identical to SDOT and the
+measured candidate is at least 5% faster. Qualification covers all
+six packed residual formats, odd output rows, and token tile remainders.
+`ROOTS_RAX_CPU_I8MM=0` selects the previous SDOT path for comparison.
+
+Look for `roots_rax_cpu_route_policy=stable_per_matrix_family`,
+`roots_rax_i8mm_kernel=selected` (or `sdot_fallback`), and the
+`operation_writer_pending_bytes`, `operation_writer_stalls`,
+`operation_pending_hits`, `i8mm_calls`, `operation_hits` and
+`cpu_token_rows` suite summary fields. The actual device determines
+whether I8MM is supported and profitable. A cold benchmark includes
+lazy qualification; compare the same corpus, route and context.
