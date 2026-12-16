@@ -122,6 +122,23 @@ int main()try{
         for(auto& v:x)v*=2;check_partial();
         x[0]+=0.125f;check_partial();x[1]=-x[1];check_partial();
         route={1,3};check_partial();route={1,1};check_partial();
+        // An exact top-tier hit must leave the lower-tier history
+        // untouched, while a top-tier miss may update it.
+        Pinned top_records(4*record_bytes);
+        rt::OperationMemoView top{top_records.alias,4*record_bytes,4};
+        auto cascade=[&](bool hit){
+            input.set(x.data());ids.set(route.data());
+            ck(rt::submit_routed(plan,weights.p,weights.bytes(),input.p,input.bytes(),ids.p,ids.bytes(),
+                reference.p,reference.bytes(),status.p,status.bytes(),workspace.p,workspace.bytes(),nullptr));
+            ck(rt::submit_routed_indirect_memo(plan,raw_regions.p,raw_regions.bytes(),input.p,input.bytes(),ids.p,ids.bytes(),
+                out.p,out.bytes(),status.p,status.bytes(),workspace.p,workspace.bytes(),top,state.p,
+                nullptr,0,nullptr,0,error.p,nullptr,{partial.p,bytes}));
+            ck(cudaDeviceSynchronize());
+            const auto a=reference.get(),b=out.get();
+            need(std::memcmp(a.data(),b.data(),out.bytes())==0&&state.get()[0]==unsigned(hit),"hierarchical cascade parity");
+        };
+        cascade(false);auto snapshot=partial.get();cascade(true);
+        need(partial.get()==snapshot,"exact hit leaves lower-tier cache unchanged");
         roots::rax2::hierarchical::Counters counts{};
         ck(cudaMemcpy(&counts,partial.p,sizeof(counts),cudaMemcpyDeviceToHost));
         need(counts.unchanged_pairs&&counts.reused_experts&&counts.eligible_pairs,"hierarchical actual reuse coverage");

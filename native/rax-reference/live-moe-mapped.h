@@ -448,7 +448,7 @@ public:
         auto* partial=partial_banks_.empty()?nullptr:&partial_banks_[i];
         const bool measure_partial=partial_trial_&&partial&&partial->view.data;
         const bool use_partial=partial&&partial->view.data&&(partial_trial_==2||partial->admitted)&&
-            !token_operation_memo_&&!compact_entries_&&!trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled();
+            !compact_entries_&&!trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled();
         if(measure_partial)ck(cudaEventRecord(partial->begin,stream));
         if(token_operation_memo_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
@@ -460,7 +460,9 @@ public:
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
                 packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),memo,packet+2*slots+1,
                 materialized_table_,compact_entries_?experts*sizeof(rt::ExpertRegion):0,
-                materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream));
+                materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream,
+                use_partial?partial->view:rt::RoutedPartialMemo{}));
+            if(use_partial)++partial_calls_; // dispatches; exact hits skip lower-tier math on device
         }else if(use_partial){
             ck(rt::submit_routed_indirect_partial(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,
@@ -657,6 +659,11 @@ public:
     // Only call at retired token/request boundaries. The worker owns
     // its copies; the next GPU token can overwrite live records safely.
     void clear_operations(){
+        // Whole-result qualification can itself visit the lower tiers.
+        // Clear synthetic partial records before real requests.
+        for(auto& bank:partial_banks_)if(bank.view.data)ck(cudaMemset(bank.view.data,0,bank.view.bytes));
+        if(partial_bytes_)ck(cudaDeviceSynchronize());
+        partial_calls_=0;
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
@@ -992,8 +999,10 @@ public:
     void begin_partial_trial(bool candidate){
         need(!active_&&!request_active_&&!partial_trial_,"partial trial boundary");
         partial_trial_=candidate?2:1;
-        if(candidate)for(auto& bank:partial_banks_)if(bank.view.data)
-            ck(cudaMemset(bank.view.data,0,bank.view.bytes));
+        if(candidate){
+            for(auto& bank:partial_banks_)if(bank.view.data)ck(cudaMemset(bank.view.data,0,bank.view.bytes));
+            ck(cudaDeviceSynchronize());
+        }
     }
     void end_partial_trial(){
         need(!active_&&!request_active_&&partial_trial_,"partial trial retirement");
@@ -1019,6 +1028,7 @@ public:
             // Never keep synthetic qualification activations in live cache.
             ck(cudaMemset(bank.view.data,0,bank.view.bytes));
         }
+        if(partial_bytes_)ck(cudaDeviceSynchronize());
         partial_calls_=0;
         std::cout<<"rax_hierarchical_qualification="<<(partial_tensors()?"admitted":"disabled")
             <<" retained_bytes="<<partial_bytes_<<" retained_tensors="<<partial_tensors()<<std::endl;

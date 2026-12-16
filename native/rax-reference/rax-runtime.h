@@ -198,5 +198,6 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& plan,
     float* output,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
     void* workspace,std::size_t workspace_bytes,OperationMemoView memo,std::uint32_t* state,
     ExpertRegion* materialized_table,std::size_t materialized_table_bytes,
-    void* materialized_weights,std::size_t materialized_bytes,std::uint32_t* error,cudaStream_t stream) noexcept;
+    void* materialized_weights,std::size_t materialized_bytes,std::uint32_t* error,cudaStream_t stream,
+    RoutedPartialMemo partial={}) noexcept;
 } // namespace roots::rax2::runtime
