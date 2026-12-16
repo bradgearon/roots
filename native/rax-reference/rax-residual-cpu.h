@@ -325,17 +325,23 @@ class AdaptiveProjection {
     uint64_t residual_calls_=0,qualified_=0;
     bool stable_=false;
     bool residual_fast(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
-                       std::span<unsigned char> y,unsigned tokens,RowWorkers& workers){
+                       std::span<unsigned char> y,unsigned tokens,RowWorkers& workers,double* measured=nullptr){
+        using clock=std::chrono::steady_clock;
         auto sdot=[&]{return submit_residual(p,w,x,y,tokens,workspace_,workers);};
-        if(!has_residual_i8mm()||p.rows<2)return sdot();
+        auto timed=[&](auto&& fn){
+            if(!measured)return fn();
+            const auto start=clock::now();const bool ok=fn();
+            *measured=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+            return ok;
+        };
+        if(!has_residual_i8mm()||p.rows<2)return timed(sdot);
         const auto key=std::make_tuple(p.type,p.rows,p.cols,tokens==1?1u:tokens<=4?4u:32u);
         auto found=i8mm_routes_.find(key);
         if(found!=i8mm_routes_.end()){
-            if(found->second&&submit_residual(p,w,x,y,tokens,workspace_,workers,true)){++i8mm_calls_;return true;}
-            return sdot();
+            if(found->second&&timed([&]{return submit_residual(p,w,x,y,tokens,workspace_,workers,true);})){++i8mm_calls_;return true;}
+            return timed(sdot);
         }
-        if(i8mm_routes_.size()>=route_profile::max_routes)return sdot();
-        using clock=std::chrono::steady_clock;
+        if(i8mm_routes_.size()>=route_profile::max_routes)return timed(sdot);
         auto start=clock::now();if(!sdot())return false;
         const auto sdot_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         i8mm_compare_.resize(y.size());start=clock::now();
@@ -343,6 +349,7 @@ class AdaptiveProjection {
         const auto candidate_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         const bool parity=ran&&!std::memcmp(y.data(),i8mm_compare_.data(),y.size());
         const bool use=parity&&candidate_ms<sdot_ms*.95;
+        if(measured)*measured=use?candidate_ms:sdot_ms;
         i8mm_routes_.emplace(key,use);
         if(use){std::memcpy(y.data(),i8mm_compare_.data(),y.size());++i8mm_calls_;}
         std::clog<<"roots_rax_i8mm_kernel="<<(use?"selected":"sdot_fallback")<<" type="<<p.type<<" rows="<<p.rows
@@ -402,7 +409,6 @@ public:
         // every matrix twice whenever a sentence is one token longer.
         const auto bucket=route_bucket(tokens);
         auto key=std::make_tuple(p.type,p.rows,p.cols,bucket);auto it=routes_.find(key);
-        auto fast=[&]{return submit_residual(p,w,x,y,tokens,workspace_,workers);};
         if(it!=routes_.end()){
             if(it->second&&residual_fast(p,w,x,y,tokens,workers)){++residual_calls_;return true;}
             exact();return false;
@@ -410,8 +416,8 @@ public:
         if(routes_.size()>=route_profile::max_routes){exact();return false;}
         using clock=std::chrono::steady_clock;
         auto start=clock::now();exact();auto cpu=std::chrono::duration<double,std::milli>(clock::now()-start).count();
-        reference_.assign(y.begin(),y.end());start=clock::now();
-        bool valid=fast();auto candidate=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        reference_.assign(y.begin(),y.end());
+        double candidate=0;bool valid=residual_fast(p,w,x,y,tokens,workers,&candidate);
         double energy=0,error=0,peak=0,maxerror=0;
         if(valid)for(size_t j=0;j<y.size()/4;++j){
             double a=tensor::read_f32(reference_.data(),j),b=tensor::read_f32(y.data(),j),d=a-b;
@@ -423,7 +429,7 @@ public:
         const bool use=valid&&candidate<cpu*.95;
         routes_.emplace(key,use);
         if(use)++residual_calls_;else std::memcpy(y.data(),reference_.data(),y.size());
-        std::clog<<"roots_rax_cpu_kernel="<<(use?"digit8_residual_sdot":"fp32")
+        std::clog<<"roots_rax_cpu_kernel="<<(use?"digit8_residual":"fp32")
                  <<" type="<<p.type<<" rows="<<p.rows<<" cols="<<p.cols<<" tokens="<<tokens
                  <<" reference_ms="<<cpu<<" candidate_ms="<<candidate<<" parity="<<(valid?"yes":"no")<<std::endl;
         return use;
