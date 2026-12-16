@@ -9,6 +9,7 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
     const std::uint32_t* x,unsigned nx,std::uint32_t* y,unsigned ny){
     __shared__ unsigned hashes[256],first,width,mask,bad,selected,fp,empty;
     const unsigned tid=threadIdx.x;
+    if(v.enabled&&!*v.enabled){if(!tid){v.state[0]=0;v.state[1]=v.slots;}return;}
     unsigned h=0;
     for(unsigned i=tid;i<nx;i+=256)h^=operation_memo::mix(x[i],i);
     hashes[tid]=h;__syncthreads();
@@ -19,7 +20,9 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
     if(!tid){
         h=hashes[0]^operation_memo::mix(tensor,nx)^operation_memo::mix(op,nx+1)^
             operation_memo::mix(ny,nx+2)^operation_memo::mix(nx,nx+3);
-        const auto b=operation_memo::bucket(h,v.slots);
+        // Retained partitions have at most 32 entries. Search the full
+        // tensor-local window, not an undersized hash bucket.
+        const auto b=v.retain?operation_memo::Bucket{0,v.slots}:operation_memo::bucket(h,v.slots);
         first=b.first;width=b.width;fp=h?h:1;mask=bad=0;empty=v.slots;
         for(unsigned w=0;w<width;++w){
             const auto* r=v.records+std::size_t(first+w)*v.stride;
@@ -37,7 +40,7 @@ static __global__ void find_record(View v,unsigned tensor,unsigned op,
     if(!tid){
         const auto hits=mask&~bad;
         selected=hits?first+unsigned(__ffs(int(hits))-1):
-            empty<v.slots?empty:operation_memo::victim(hashes[0],{first,width});
+            empty<v.slots?empty:v.retain?v.slots:operation_memo::victim(hashes[0],{first,width});
         v.state[0]=hits!=0;v.state[1]=selected;
         ++v.counters[0];if(hits)++v.counters[1];
         __threadfence_system();
