@@ -315,6 +315,7 @@ public:
         const auto key=std::make_tuple(type,rows,cols,tokens);
         auto it=gemm_routes_.find(key);
         if(it!=gemm_routes_.end())return dispatch(type,rows,cols,tokens,spans,it->second);
+        if(gemm_routes_.size()>=roots::rax2::route_profile::max_routes)return dispatch(type,rows,cols,tokens,spans,false);
         if(spans.size()!=3||spans[2].length!=uint64_t(rows)*tokens*4||
            spans[2].length>64ull*1024*1024)return dispatch(type,rows,cols,tokens,spans,false);
         using clock=std::chrono::steady_clock;
