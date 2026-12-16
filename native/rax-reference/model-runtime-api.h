@@ -6,6 +6,7 @@
 #include "../computational-tensor/shared-projection-memo.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
+#include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
 #include <optional>
@@ -654,6 +655,7 @@ private:
         unsigned max_blocks=std::min(ceiling,catalog_.auto_budget?count:std::min(count,requested_layers-1));
         const auto weight_cap=std::min(limits.cap,requested_);
         constexpr auto workspace=dense_workspace_;
+        const auto original_mp=mp;
         const auto padded_ctx=(std::uint64_t(capacity)+255)/256*256;
         need(catalog_.dense_kv_token_bytes<=UINT64_MAX/padded_ctx,"dense KV budget overflow");
         const auto kv_per_block=catalog_.dense_kv_token_bytes*padded_ctx;
@@ -661,10 +663,75 @@ private:
         const auto start=Clock::now();
         mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;
         mp.check_tensors=false;mp.use_extra_bufts=false;
-        // Use metadata-based sizing first. If WDDM or the actual graph/KV
-        // allocation is larger, retire the attempt and back off; no silent
-        // CPU-only load and no driver oversubscription.
+        // The pinned llama.cpp allocation simulator reserves graphs and KV
+        // with the exact requested context, without reading weight payloads.
+        // It is substantially more accurate than estimating weights alone.
+        // Search placement in metadata only; perform one real load.
+        struct BudgetEstimate {std::uint64_t model=0,kv=0,compute=0;};
+        auto estimate=[&](unsigned blocks){
+            auto probe=original_mp;
+            probe.no_alloc=true;probe.load_mode=LLAMA_LOAD_MODE_NONE;
+            probe.lazy_mode=LLAMA_LAZY_MODE_OFF;probe.check_tensors=false;probe.use_extra_bufts=false;
+            probe.n_gpu_layers=blocks?int(blocks+1):0;
+            static ggml_backend_dev_t cpu_only[]={nullptr};
+            if(!blocks)probe.devices=cpu_only;
+            std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(path,probe),llama_model_free);
+            need(bool(model),"metadata-only placement model");
+            auto cp=llama_context_default_params();
+            cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+            cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
+            if(!blocks)cp.offload_kqv=false;
+            Context ctx(llama_init_from_model(model.get(),cp),llama_free);
+            need(bool(ctx),"metadata-only placement context");
+            BudgetEstimate out;
+            for(const auto& [buft,mb]:ctx->memory_breakdown()){
+                if(ggml_backend_buft_is_host(buft))continue;
+                auto dev=ggml_backend_buft_get_device(buft);
+                if(!dev||dev!=ggml_backend_dev_by_name("CUDA0"))continue;
+                out.model=policy::add_saturated(out.model,mb.model);
+                out.kv=policy::add_saturated(out.kv,mb.context);
+                out.compute=policy::add_saturated(out.compute,mb.compute);
+            }
+            return out;
+        };
+        const auto mem_pre=roots::rax2::dense_memory::sample(free_gpu());
+        const auto overhead=policy::add_saturated(limits.floor,workspace);
+        // WDDM allocation granularity and driver bookkeeping are not part
+        // of the GGML graph estimator. Reserve a bounded additional margin.
+        const auto driver_margin=256*policy::mib;
+        const auto reserve=policy::add_saturated(overhead,driver_margin);
+        auto fits_estimate=[&](const BudgetEstimate& e){
+            const auto used=policy::add_saturated(e.model,policy::add_saturated(e.kv,e.compute));
+            return e.model<=weight_cap&&used<=mem_pre.available()&&
+                reserve<=mem_pre.available()-used;
+        };
+        if(max_blocks){
+            const auto coarse=roots::rax2::dense_placement::fit(catalog_.dense_layer_bytes,catalog_.dense_output_bytes,
+                kv_per_block,mem_pre.available(),limits.floor,workspace,weight_cap,max_blocks);
+            unsigned lo=0,hi=max_blocks;
+            // Start with the existing cheap upper estimate, then solve the
+            // exact no-allocation constraint by monotone metadata probes.
+            if(coarse.blocks)hi=coarse.blocks;
+            BudgetEstimate chosen{};
+            while(lo<hi){
+                const unsigned mid=lo+(hi-lo+1)/2;
+                const auto e=estimate(mid);
+                const bool fit=fits_estimate(e);
+                std::cout<<"rax_dense_preflight=yes metadata_only=yes gpu_layers="<<mid<<" context="<<capacity
+                    <<" model_bytes="<<e.model<<" kv_bytes="<<e.kv<<" graph_bytes="<<e.compute
+                    <<" driver_margin_bytes="<<driver_margin<<" available_bytes="<<mem_pre.available()
+                    <<" fits="<<(fit?"yes":"no")<<std::endl;
+                if(fit){lo=mid;chosen=e;}else hi=mid-1;
+            }
+            max_blocks=lo;
+            if(lo){chosen=estimate(lo);}
+            std::cout<<"rax_dense_preflight_selected=yes gpu_layers="<<lo<<" cpu_layers="<<count-lo
+                <<" context="<<capacity<<" predicted_model_bytes="<<chosen.model
+                <<" predicted_kv_bytes="<<chosen.kv<<" predicted_graph_bytes="<<chosen.compute<<std::endl;
+        }
+        unsigned allocation_attempts=0;
         for(;;){
+            ++allocation_attempts;
             const auto mem=roots::rax2::dense_memory::sample(free_gpu());
             const auto free=mem.cuda_free;
             const auto fit=roots::rax2::dense_placement::fit(catalog_.dense_layer_bytes,catalog_.dense_output_bytes,
@@ -719,11 +786,21 @@ private:
                         <<" required_free_bytes="<<policy::add_saturated(limits.floor,workspace)<<std::endl;
                 }
             }
-            need(catalog_.auto_budget&&dense_gpu_layers_>0,"dense model/context does not fit selected memory placement");
+            need(catalog_.auto_budget&&dense_gpu_layers_>0&&allocation_attempts<2,"dense model/context changed after metadata preflight; available GPU capacity no longer fits");
             std::cout<<"rax_dense_placement_retry=yes previous_gpu_layers="<<dense_gpu_layers_
                 <<" reason=model_or_context_budget"<<std::endl;
+            // Emergency only: another process may consume VRAM after preflight.
+            // Back off by the measured deficit rather than loading each layer count.
+            const auto observed=roots::rax2::dense_memory::sample(free_gpu());
+            const auto deficit=overhead>observed.available()?overhead-observed.available():driver_margin;
             context_.reset();loaded_.model.reset();
-            max_blocks=dense_gpu_layers_-1;
+            auto reduced=dense_gpu_layers_;std::uint64_t reclaimed=0;
+            while(reduced&&reclaimed<policy::add_saturated(deficit,driver_margin)){
+                reclaimed=policy::add_saturated(reclaimed,catalog_.dense_layer_bytes[count-reduced]);--reduced;
+            }
+            max_blocks=std::min(reduced,dense_gpu_layers_-1);
+            mp=original_mp;mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;
+            mp.check_tensors=false;mp.use_extra_bufts=false;
         }
         std::cout<<"rax_dense_fit_ready=yes gpu_layers="<<dense_gpu_layers_
             <<" cpu_layers="<<count-dense_gpu_layers_<<" gpu_free_after_load_bytes="<<dense_gpu_free_loaded_
