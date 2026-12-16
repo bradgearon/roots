@@ -24,6 +24,9 @@ class MappedExecutor final:public Executor {
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
     unsigned profile_checkpoint_tokens_=0,operation_checkpoint_tokens_=0;
+    std::uint64_t request_memo_position_=0,operation_stores_=0,operation_admission_rejections_=0;
+    std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
+    bool memo_prefill_=false;
      bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
     const void* prepared_data_=nullptr;
@@ -339,10 +342,10 @@ public:
                 const auto score_result=cudaMalloc(reinterpret_cast<void**>(&operation_scores_),score_bytes);
                 if(score_result==cudaErrorMemoryAllocation){
                     (void)cudaGetLastError();operation_scores_=nullptr;
-                    std::cerr<<"rax_operation_retention=basic reason=score_allocation_failed\n";
+                    throw std::runtime_error("cannot allocate small operation memo retention sidecar");
                 }else{
                     ck(score_result);ck(cudaMemset(operation_scores_,0,score_bytes));ck(cudaDeviceSynchronize());
-                    std::cout<<"rax_operation_retention=reuse_scored bytes="<<score_bytes<<std::endl;
+                    std::cout<<"rax_operation_retention=scan_resistant_prefix_priority bytes="<<score_bytes<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -365,6 +368,7 @@ public:
     }
     ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
+    void memo_prefill(bool value)override{memo_prefill_=value;}
     void begin_token()override{
         need(!active_,"previous mapped token not retired");
         service_promotions(true);
@@ -461,7 +465,8 @@ public:
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
-                operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr};
+                operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
+                request_active_?roots::rax2::operation_memo::prefix_priority(request_memo_position_):0};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
@@ -594,10 +599,18 @@ public:
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
             if(token_operation_memo_){
-                need(packet[2*slots+1]<=1&&packet[2*slots+2]<catalog_.operation_memo_slots,"operation memo audit");
+                const auto record=packet[2*slots+2];
+                need(packet[2*slots+1]<=1&&record<=catalog_.operation_memo_slots&&
+                    (!memo_hit||record<catalog_.operation_memo_slots),"operation memo audit");
                 ++operation_lookups_;operation_hits_+=memo_hit;
-                if(persistent_&&request_active_&&!memo_hit)
-                    dirty_records_.insert(i*std::size_t(catalog_.operation_memo_slots)+packet[2*slots+2]);
+                if(request_active_&&memo_prefill_){++prefill_operation_lookups_;prefill_operation_hits_+=memo_hit;}
+                if(request_active_&&!memo_hit){
+                    if(record==catalog_.operation_memo_slots)++operation_admission_rejections_;
+                    else{
+                        ++operation_stores_;
+                        if(persistent_)dirty_records_.insert(i*std::size_t(catalog_.operation_memo_slots)+record);
+                    }
+                }
             }
             for(std::size_t j=0;j<slots;++j){
                 need(packet[j]==0&&packet[slots+j]<experts,"mapped routed ID/status");
@@ -637,16 +650,18 @@ public:
         // while generation is in progress. Previously only request/exit
         // boundaries submitted these records, so an interrupted long
         // completion could preserve routing heat but lose exact records.
-        if(request_active_&&persistent_&&operation_host_&&
-            (++operation_checkpoint_tokens_>=32||dirty_records_.size()>=
-                std::max<std::size_t>(1,(8ull*1024*1024)/(operation_layer_bytes_/catalog_.operation_memo_slots)))){
+        if(request_active_)++request_memo_position_;
+        // Avoid copying megabytes of mapped cache records during
+        // latency-sensitive prefill. Persistence is not lookup admission.
+        if(request_active_&&!memo_prefill_&&persistent_&&operation_host_&&
+            !dirty_records_.empty()&&++operation_checkpoint_tokens_>=128){
             operation_checkpoint_tokens_=0;
             try{persist_operations(false,32ull*1024*1024);}
             catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
         }
         // The route memo exists from the first observed token. Periodic
         // small snapshots survive interruption without waiting for exit.
-        if(request_active_&&ready_&&routing_persistent_&&++profile_checkpoint_tokens_>=128){
+        if(request_active_&&!memo_prefill_&&ready_&&routing_persistent_&&++profile_checkpoint_tokens_>=128){
             profile_checkpoint_tokens_=0;
             try{(void)routing_persistent_->profile(ready_->profile(true));}
             catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_profile\n";}
@@ -687,9 +702,28 @@ public:
             ck(cudaDeviceSynchronize());
         }
     }
+    void seed_restored_priorities(){
+        if(!operation_host_||!operation_scores_)return;
+        const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+        const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
+        std::vector<std::uint32_t> scores(count);
+        // Restored compatible entries have unknown original positions.
+        // Give them a capacity-derived floor, not blanket immunity.
+        const auto priority=roots::rax2::operation_memo::prefix_priority(catalog_.operation_memo_slots);
+        for(std::size_t i=0;i<count;++i){
+            std::uint32_t valid=0;std::memcpy(&valid,operation_host_+i*stride,4);
+            if(valid)scores[i]=priority;
+        }
+        ck(cudaMemcpy(operation_scores_,scores.data(),count*4,cudaMemcpyHostToDevice));
+    }
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
+        seed_restored_priorities();
     }
+    std::uint64_t operation_stores()const noexcept{return operation_stores_;}
+    std::uint64_t operation_admission_rejections()const noexcept{return operation_admission_rejections_;}
+    std::uint64_t prefill_operation_hits()const noexcept{return prefill_operation_hits_;}
+    std::uint64_t prefill_operation_lookups()const noexcept{return prefill_operation_lookups_;}
     std::uint64_t imported_operations()const noexcept{return imported_operations_;}
     void import_operations(roots::rax2::persist::IndexedArchive& old,unsigned old_slots){
         need(!active_&&!request_active_&&operation_host_&&old_slots,"operation capacity import boundary");
@@ -710,6 +744,7 @@ public:
             }
             return true;
         });
+        seed_restored_priorities();
         std::cout<<"rax_operation_capacity_import=yes source_slots="<<old_slots
             <<" target_slots="<<catalog_.operation_memo_slots<<" compatible_records="<<scanned
             <<" imported_records="<<imported_operations_<<" source_retained=yes"<<std::endl;
@@ -798,7 +833,7 @@ public:
             ready_->begin();
         }
         request_active_=true;
-        operation_checkpoint_tokens_=0;
+        operation_checkpoint_tokens_=0;request_memo_position_=0;memo_prefill_=true;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);

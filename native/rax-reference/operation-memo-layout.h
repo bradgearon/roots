@@ -58,6 +58,27 @@ ROOTS_MEMO_HD inline unsigned retained_victim(std::uint32_t hash,Bucket b,std::u
 ROOTS_MEMO_HD inline void reward(std::uint32_t* scores,unsigned i){
     if(scores&&scores[i]<15)++scores[i];
 }
+// Scan-resistant admission: every operation is looked up. Prefer
+// early executed positions (the proven replayable working set) and
+// reward actually repeated keys. Later one-off keys can use empty
+// slots, but cannot evict a better candidate merely by arriving later.
+inline constexpr std::uint32_t repeat_bit=0x80000000u;
+ROOTS_MEMO_HD inline std::uint32_t prefix_priority(std::uint64_t position){
+    return 0x7fffffffu-std::uint32_t(position<0x7ffffffeu?position:0x7ffffffeu);
+}
+ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
+        const std::uint32_t* scores,std::uint32_t priority,unsigned count){
+    unsigned choice=victim(hash,b);
+    for(unsigned j=0;j<b.width;++j){
+        const auto at=b.first+j;if(scores[at]<scores[choice])choice=at;
+    }
+    return priority>scores[choice]?choice:count;
+}
+ROOTS_MEMO_HD inline void priority_reward(std::uint32_t* scores,unsigned index,std::uint32_t priority){
+    if(!scores)return;
+    const auto old=scores[index]&~repeat_bit;
+    scores[index]=repeat_bit|(old>priority?old:priority);
+}
 inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std::size_t output_words){
     // Canonical plans are much smaller. Bound the calculation even
     // for an untrusted standalone caller; zero means invalid.

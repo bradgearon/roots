@@ -335,6 +335,7 @@ static std::string key(const Spec& s,unsigned id){return s.name+":"+std::to_stri
 // exact graph validation. Token boundaries are explicit retirement points.
 struct Executor {
     virtual ~Executor()=default;
+     virtual void memo_prefill(bool){}
      virtual void begin_token(){}
     virtual void execute(const Spec&,ggml_backend_t,ggml_tensor*,const rt::RoutedPlan&)=0;
     virtual void finish_token(){}

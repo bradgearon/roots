@@ -374,6 +374,10 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<"  |  operation memo "<<u64(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits")
             <<"/"<<u64(result,result.count("operation_memo_lookups")?"operation_memo_lookups":"dense_memo_lookups")
             <<"  |  bypassed "<<u64(result,"operation_memo_bypassed_nodes")<<"  |  shared prep "<<u64(result,"routed_prepared_reuses")<<'\n';
+        if(result.count("operation_memo_stores"))std::cout<<" Memo retention  |  "<<u64(result,"operation_memo_stores")
+            <<" stored  |  "<<u64(result,"operation_memo_admission_rejected")<<" cold misses not admitted"
+            <<"  |  prefill hits "<<u64(result,"prefill_operation_hits")<<"/"<<u64(result,"prefill_operation_lookups")
+            <<"  |  setup "<<std::setprecision(0)<<real(result,"request_setup_ms")<<" ms\n";
         if(u64(result,"partial_memo_tensors"))std::cout<<" Partial memo  |  unchanged pairs "<<u64(result,"partial_unchanged_pairs")
             <<"  |  delta pairs "<<u64(result,"partial_delta_pairs")<<"  |  reused experts "<<u64(result,"partial_reused_experts")<<'\n';
         if(get(result,"stopped")!="yes")std::cout<<" [Response limit or context capacity reached.]\n";
