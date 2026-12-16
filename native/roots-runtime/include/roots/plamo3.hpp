@@ -638,6 +638,108 @@ public:
         if(!memo.prepare(ids,count,bytes,logits))return false;
         std::memcpy(memo.write_data(),data,bytes);return memo.commit(bytes);
     }
+    using BatchTextCallback=std::function<void(size_t,std::string_view)>;
+    using BatchDoneCallback=std::function<void(size_t,const Completion&)>;
+    // Independent greedy sequences, packed together at every projection.
+    // Do not join sentences into a single translation prompt: each has
+    // its own causal attention, EOS, prompt checkpoints and output.
+    std::vector<Completion> complete_many(std::span<const std::string> prompts,std::span<const unsigned> limits,
+            const BatchTextCallback& text_callback={},const BatchDoneCallback& done={}){
+        using clock=std::chrono::steady_clock;
+        const size_t n=prompts.size();
+        need(n&&n<=model_.sequence_capacity()&&n==limits.size()&&n<=model_.batch_capacity(),"completion batch size");
+        if(n==1){
+            auto result=complete(prompts[0],limits[0],{},[&](std::string_view text){if(text_callback)text_callback(0,text);});
+            if(done)done(0,result);
+            return {std::move(result)};
+        }
+        struct Lane{std::vector<int32_t> ids;std::vector<float> logits;size_t pos=0,header=0;uint32_t next=0;bool finished=false;};
+        std::vector<Lane> lanes(n);std::vector<Completion> results(n);
+        const auto started=clock::now();
+        auto ms=[](auto begin){return std::chrono::duration<double,std::milli>(clock::now()-begin).count();};
+        for(size_t i=0;i<n;++i){
+            auto& r=results[i];auto& l=lanes[i];auto start=clock::now();
+            r.prompt_tokens=tokenizer_.encode(prompts[i],true,true);r.tokenize_ms=ms(start);
+            need(limits[i]&&limits[i]<=1024&&!r.prompt_tokens.empty()&&r.prompt_tokens.size()<model_.config().context&&
+                 limits[i]<=model_.config().context-r.prompt_tokens.size(),"completion context or token limit");
+            l.ids.assign(r.prompt_tokens.begin(),r.prompt_tokens.end());model_.reset(unsigned(i));start=clock::now();
+            if(prefixes_){
+                constexpr std::string_view marker="<|plamo:tag|>input",msg="<|plamo:msg|>";
+                auto at=prompts[i].find(marker);
+                if(at!=std::string::npos)at=prompts[i].find(msg,at+marker.size());
+                if(at!=std::string::npos){
+                    auto h=tokenizer_.encode(std::string_view(prompts[i]).substr(0,at+msg.size()),true,true);
+                    if(h.size()<l.ids.size()&&std::equal(h.begin(),h.end(),r.prompt_tokens.begin()))l.header=h.size();
+                }
+                auto a=prefixes_->match(l.ids),b=complete_prompts_->match(l.ids,true);
+                auto* entry=b>=a?complete_prompts_->selected():prefixes_->selected();
+                auto count=std::max(a,b);
+                if(count&&entry&&model_.restore_checkpoint(unsigned(count),entry->data(),entry->state_size(),l.logits,unsigned(i))&&
+                   (count<l.ids.size()||!l.logits.empty())){
+                    l.pos=count;r.prefill_tokens_reused=unsigned(count);++prompt_hits_;
+                }else{model_.reset(unsigned(i));l.logits.clear();}
+            }
+            r.cache_restore_ms=ms(start);
+        }
+        std::vector<Model::SequenceInput> inputs;std::vector<size_t> indices;
+        // Fair-share the largest fitting workspace; a short prompt is
+        // never forced to wait for a long one to consume the entire tile.
+        for(;;){
+            inputs.clear();indices.clear();
+            size_t remaining=0;
+            for(size_t i=0;i<n;++i)if(lanes[i].pos<lanes[i].ids.size())++remaining;
+            if(!remaining)break;
+            size_t budget=model_.batch_capacity();
+            for(size_t i=0;i<n;++i){
+                auto& l=lanes[i];auto& r=results[i];if(l.pos==l.ids.size())continue;
+                const size_t count=std::min(l.ids.size()-l.pos,budget/remaining);
+                need(count>0,"completion batch workspace");
+                inputs.push_back({unsigned(i),std::span<const uint32_t>(r.prompt_tokens).subspan(l.pos,count),l.pos+count==l.ids.size()});
+                indices.push_back(i);budget-=count;--remaining;
+            }
+            auto out=model_.advance_many(inputs);
+            for(size_t j=0;j<inputs.size();++j){
+                auto i=indices[j];auto& l=lanes[i];auto& r=results[i];
+                const auto first=l.pos;l.pos+=inputs[j].tokens.size();l.logits=std::move(out[j]);
+                if(prefixes_){
+                    auto t=clock::now();
+                    for(size_t p=8;p<=l.pos&&p<l.ids.size();p*=2)if(p>first)capture(*prefixes_,l.ids,unsigned(p),nullptr,unsigned(i));
+                    if(l.header>first&&l.header<=l.pos&&(l.header<8||(l.header&(l.header-1))!=0))
+                        capture(*prefixes_,l.ids,unsigned(l.header),nullptr,unsigned(i));
+                    if(l.pos==l.ids.size())capture(*complete_prompts_,l.ids,unsigned(l.pos),&l.logits,unsigned(i));
+                    else capture(*prefixes_,l.ids,unsigned(l.pos),nullptr,unsigned(i));
+                    r.cache_save_ms+=ms(t);
+                }
+            }
+        }
+        for(auto& r:results)r.prefill_ms=ms(started);
+        const auto decode_start=clock::now();
+        auto finish=[&](size_t i){
+            auto& l=lanes[i];if(l.finished)return;l.finished=true;
+            results[i].decode_ms=ms(decode_start);
+            if(done)done(i,results[i]);
+        };
+        for(;;){
+            inputs.clear();indices.clear();
+            for(size_t i=0;i<n;++i){
+                auto& l=lanes[i];auto& r=results[i];if(l.finished)continue;
+                need(!l.logits.empty(),"missing sequence logits");
+                auto next=uint32_t(std::max_element(l.logits.begin(),l.logits.end())-l.logits.begin());
+                if(tokenizer_.stop(next)){r.stopped=true;finish(i);continue;}
+                r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
+                if(auto marker=r.text.find("<|plamo:");marker!=std::string::npos){r.text.resize(marker);r.stopped=true;finish(i);continue;}
+                if(text_callback)text_callback(i,r.text);
+                if(r.tokens.size()==limits[i]){finish(i);continue;}
+                l.next=next;
+                inputs.push_back({unsigned(i),std::span<const uint32_t>(&l.next,1),true});
+                indices.push_back(i);
+            }
+            if(inputs.empty())break;
+            auto out=model_.advance_many(inputs);
+            for(size_t j=0;j<inputs.size();++j){auto i=indices[j];lanes[i].logits=std::move(out[j]);++results[i].decoded;}
+        }
+        return results;
+    }
     Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={},const TextCallback& text_callback={}){
         auto notify=[&](const char* phase,size_t done,size_t total,unsigned layer=0,unsigned layers=0){
             if(progress)progress({phase,done,total,layer,layers});
