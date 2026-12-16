@@ -16,14 +16,14 @@ class RowWorkers {
     std::condition_variable work_,done_;
     std::function<void(unsigned,unsigned)> job_;
     std::atomic<unsigned> next_{0};
-    unsigned rows_=0,remaining_=0;
+    unsigned rows_=0,remaining_=0,chunk_=32;
     uint64_t epoch_=0;
     bool stopping_=false;
     std::exception_ptr error_;
     void run_rows(){
         try{
-            for(;;){const auto a=next_.fetch_add(32,std::memory_order_relaxed);if(a>=rows_)break;
-                job_(a,std::min(a+32,rows_));}
+            for(;;){const auto a=next_.fetch_add(chunk_,std::memory_order_relaxed);if(a>=rows_)break;
+                job_(a,std::min(a+chunk_,rows_));}
         }catch(...){std::lock_guard<std::mutex> l(lock_);if(!error_)error_=std::current_exception();}
     }
     void worker(){
@@ -52,6 +52,10 @@ public:
         if(!n)return;
         if(threads_.empty()||n<128){f(0,n);return;}
         {std::lock_guard<std::mutex> l(lock_);job_=std::forward<F>(f);rows_=n;next_=0;
+         // Large homogeneous packed projections do not need thousands of
+         // contended 32-row atomic claims. Keep enough chunks to balance
+         // heterogeneous ARM cores, but preserve contiguous weight reads.
+         chunk_=std::clamp(unsigned((n/((threads_.size()+1)*16)+31)/32*32),32u,256u);
          remaining_=unsigned(threads_.size());error_=nullptr;++epoch_;}
         work_.notify_all();run_rows();
         std::unique_lock<std::mutex> l(lock_);done_.wait(l,[&]{return !remaining_;});
