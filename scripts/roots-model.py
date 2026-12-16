@@ -1925,7 +1925,7 @@ def run_resident(a):
     a.threads_batch=a.threads_batch or 24
     a.exe=native_executable("roots-rax-host",a.host)
     tokens=0 if a.tokens is None else max(0,a.tokens)
-    require((a.tokens is None or a.tokens>=-1) and tokens<=a.context and 1<=a.gpu_layers<=256 and 128<=a.context<=131072 and
+    require((a.tokens is None or a.tokens>=-1) and tokens<=a.context and 1<=a.gpu_layers<=2147483647 and 128<=a.context<=131072 and
         1<=a.threads<=128 and 1<=a.threads_batch<=128,"resident model bounds")
     quiet=a.interactive and not getattr(a,"verbose",False)
     # Keep the native protocol and all diagnostics available, but out of the
@@ -1944,6 +1944,16 @@ def run_resident(a):
         print(" Loading model...",flush=True)
     start=time.monotonic()
     env=dict(os.environ)
+    # A legacy zero environment setting must not silently turn off
+    # the raw interactive memo. The CLI has an explicit opt-out.
+    budget=getattr(a,"operation_memo_mib",None)
+    if budget is not None:
+        require(budget>=0,"operation memo budget must be nonnegative")
+        env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(budget)
+    elif not env.get("ROOTS_RAX_PERSIST_ARCHIVE") and a.selection.endswith(("+ready","+elastic","+elastic+workers","+workers+elastic","+compact")):
+        if env.get("ROOTS_RAX_OPERATION_MEMO_MIB") in (None,"","0"):
+            env["ROOTS_RAX_OPERATION_MEMO_MIB"]="256"
+    log("roots_operation_memo_requested_mib="+env.get("ROOTS_RAX_OPERATION_MEMO_MIB","native_default"))
     if elastic_kv:env["ROOTS_RAX_KV_VMM"]="1"
     # Text instructions use the model’s embedded template, just like the chat API.
     # Preserve explicit raw/formatted requests for completion and diagnostics.
@@ -1965,6 +1975,12 @@ def run_resident(a):
                            startup_progress=startup_progress if quiet else None)
         startup=time.monotonic()-start
         if elastic_kv:require(decoder.status_data.get("kv_owner")=="rax_vmm","elastic KV unavailable; rebuild the paged RAX host")
+        status=decoder.status_data
+        if status.get("model_route")=="paged_routed" and env.get("ROOTS_RAX_OPERATION_MEMO_MIB") not in (None,"","0"):
+            require(status.get("operation_memo_bytes",0)>0 and status.get("operation_memo_slots_per_tensor",0)>0,
+                "requested RAX operation memo inactive; check native diagnostics "+diagnostic.name+" and rebuild "+str(a.exe))
+            require(status.get("operation_memo_qualified")=="yes",
+                "requested RAX operation memo is not qualified; rebuild "+str(a.exe))
         ready_record="roots_resident_ready="+json.dumps(dict(decoder.status_data,startup_ms=startup*1000))
         log(ready_record)
         if not quiet:print(ready_record,flush=True)
@@ -1987,6 +2003,11 @@ def run_resident(a):
                 print(f" {status.get('model_route','resident')}  |  RAX projections {status.get('rax_admitted','unknown')}")
             if status.get("kv_owner")=="rax_vmm":
                 print(f" KV / RAX VMM  |  {status['kv_committed_bytes']/2**20:.1f} MiB physical  |  {status['kv_reserved_bytes']/2**20:.1f} MiB virtual  |  {status['kv_prepared_cells']} cells committed")
+            if status.get("model_route")=="paged_routed":
+                memo_bytes=status.get("operation_memo_bytes",0)
+                restored=status.get("persistent_operation_records_restored",0)
+                print(f" Operation memo  |  {'enabled' if memo_bytes else 'disabled'}  |  {memo_bytes/2**20:.1f} MiB RAM  |  {restored:,} restored records")
+                print(f" Routing memo  |  restored {status.get('persistent_profile_restored','no')}  |  persistence {status.get('persistent_cache','no')}")
             print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
             request_start=time.monotonic()
@@ -2552,6 +2573,7 @@ def main(argv=None):
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
     r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
     r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
+    r.add_argument("--operation-memo-mib",type=int,help="Raw RAX exact operation memo budget in MiB (default 256 for ready routes; 0 explicitly disables)")
     r.add_argument("--map",type=Path,help="Use an existing ordinary RootsMap through authenticated direct ingress without rebuilding shards")
     t=sub.add_parser("qualify-stream")
     for name in ("engine","package","map"):t.add_argument("--"+name,type=Path,required=True)

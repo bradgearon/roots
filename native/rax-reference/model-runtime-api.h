@@ -2172,6 +2172,7 @@ public:
             <<" pool_retired_slots="<<executor.pool_retired_slots()
             <<" pool_preserved_slots="<<executor.pool_preserved_slots()
             <<" operation_memo_bytes="<<catalog_.operation_memo_bytes
+            <<" operation_memo_qualified="<<(qualified_&&catalog_.operation_memo_slots?"yes":"no")
             <<" operation_memo_slots_per_tensor="<<catalog_.operation_memo_slots
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()
