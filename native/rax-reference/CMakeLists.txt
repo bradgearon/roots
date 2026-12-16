@@ -86,10 +86,6 @@ if(Python3_Interpreter_FOUND)
 endif()
 if(ROOTS_RAX_CUDA)
   enable_language(CUDA)
-  add_executable(rax-kv-mesh-cuda-check kv-mesh-check.cu)
-  set_target_properties(rax-kv-mesh-cuda-check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-  add_test(NAME rax-kv-mesh COMMAND rax-kv-mesh-cuda-check)
-  set_tests_properties(rax-kv-mesh PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(rax-attention-evaluation-cuda attention-evaluation-check.cu)
   set_target_properties(rax-attention-evaluation-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   add_test(NAME rax-attention-evaluation-gpu COMMAND rax-attention-evaluation-cuda)
@@ -97,6 +93,8 @@ if(ROOTS_RAX_CUDA)
   set_target_properties(rax-kv-streaming-mesh-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   add_test(NAME rax-kv-streaming-mesh-gpu COMMAND rax-kv-streaming-mesh-cuda)
   set_tests_properties(rax-kv-streaming-mesh-gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  add_test(NAME rax-kv-mesh COMMAND rax-kv-streaming-mesh-cuda)
+  set_tests_properties(rax-kv-mesh PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(rax-reference-cuda gpu.cu)
   set_target_properties(rax-reference-cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   add_test(NAME rax-reference-gpu COMMAND rax-reference-cuda)
@@ -164,10 +162,10 @@ set_tests_properties(
   rax-kv-mesh-reference rax-kv-index-archive rax-attention-evaluation rax-ready-rcp rax-cache-storage
   PROPERTIES LABELS rax-cache-fast TIMEOUT 30)
 if(ROOTS_RAX_CUDA)
-  set_tests_properties(rax-ready-extensions-gpu rax-generic-memo rax-attention-evaluation-gpu
+  set_tests_properties(rax-ready-extensions-gpu rax-generic-memo rax-attention-evaluation-gpu rax-kv-mesh
     PROPERTIES LABELS rax-cache-fast TIMEOUT 60 RUN_SERIAL TRUE
     ENVIRONMENT "ROOTS_RAX_NATIVE_CACHE=0")
-  list(APPEND rax_cache_cpu_targets rax-ready-extensions-gpu rax-generic-memo-check rax-attention-evaluation-cuda rax-kv-mesh-cuda-check)
+  list(APPEND rax_cache_cpu_targets rax-ready-extensions-gpu rax-generic-memo-check rax-attention-evaluation-cuda rax-kv-streaming-mesh-cuda)
 endif()
 add_custom_target(rax-cache-fast
   COMMAND "${CMAKE_CTEST_COMMAND}" -C $<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Release> -L "^rax-cache-fast$" -V -j 4 -O "${CMAKE_CURRENT_BINARY_DIR}/rax-cache-report.log"

@@ -30,9 +30,17 @@ string(APPEND inventory "|dispatch=${digest}")
 # The resident host sequence ABI must also be bumped for a semantic
 # change to reset/capture/restore/decode state outside these dependencies.
 string(SHA256 id "${inventory}")
+# Dense exact records have their own dispatch identity. Do not re-key
+# routed records for host-only changes to dense projection code.
+set(dense_inventory "RAX-DENSE-NUMERICAL-BUILD-1|${id}")
+foreach(name ../computational-tensor/rax-live.h dense-model-owner.h fixed-admission.h hybrid-projection.h)
+  file(SHA256 "${CORE}/${name}" digest)
+  string(APPEND dense_inventory "|${name}=${digest}")
+endforeach()
+string(SHA256 dense_id "${dense_inventory}")
 get_filename_component(dir "${OUTPUT}" DIRECTORY)
 file(MAKE_DIRECTORY "${dir}")
-file(WRITE "${OUTPUT}.tmp" "#pragma once\nnamespace roots::rax2::persist { inline constexpr char numerical_build_id[] = \"${id}\"; }\n")
+file(WRITE "${OUTPUT}.tmp" "#pragma once\nnamespace roots::rax2::persist { inline constexpr char numerical_build_id[] = \"${id}\"; inline constexpr char dense_numerical_build_id[] = \"${dense_id}\"; }\n")
 configure_file("${OUTPUT}.tmp" "${OUTPUT}" COPYONLY)
 file(REMOVE "${OUTPUT}.tmp")
 message(STATUS "RAX numerical build identity: ${id}")

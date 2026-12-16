@@ -1390,11 +1390,11 @@ private:
             }
             std::string_view build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
-            build=roots::rax2::persist::numerical_build_id;
+            build=roots::rax2::persist::dense_numerical_build_id;
 #endif
-            // Include the host dispatch ABI as it is not completely covered
-            // by the linked numerical-library inventory.
-            key<<"|dense-dispatch-abi=1|"<<__DATE__<<'|'<<__TIME__;
+            // Generated identity covers dense dispatch and linked numerics.
+            // Builds without that inventory use the full executable hash.
+            key<<"|dense-dispatch-abi=1";
             const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),build);
             dense_memo_->enable_partition_persistence(dense_persist_directory_,id);
         }catch(const std::exception& e){
