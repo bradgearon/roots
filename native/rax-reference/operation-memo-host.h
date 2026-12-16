@@ -83,7 +83,7 @@ public:
     std::vector<uint8_t> profile(size_t cap)const{
         std::vector<uint8_t> out;const uint64_t magic=0x31504f584152ull; // RAXOP1
         if(cap<16)return out;
-        out.resize(16);std::memcpy(out.data(),&magic,8);
+        out.reserve(std::min(cap,used_+16));out.resize(16);std::memcpy(out.data(),&magic,8);
         uint64_t count=0;
         for(const auto& r:records_){
             auto n=sizeof(Key)+r.bits.size();
