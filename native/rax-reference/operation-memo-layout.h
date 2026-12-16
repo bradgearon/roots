@@ -70,5 +70,23 @@ inline unsigned replay_window(unsigned records){
     const auto half=records/2;
     return half? (half<128?half:128):1;
 }
+// Request-local admission: retain the exact memo and its records, but
+// stop issuing GPU lookup/store kernels when the workload has no reuse.
+// Reset on every new request so an independent replay can still hit.
+class RequestProbe {
+    unsigned quiet_=0,used_=0;
+    bool full_=false;
+public:
+    static constexpr unsigned no_hit_tokens=4;
+    void reset(bool full=false)noexcept{quiet_=used_=0;full_=full;}
+    bool enabled(unsigned window)const noexcept{
+        return used_<window&&(full_||quiet_<no_hit_tokens);
+    }
+    void observe(bool hit)noexcept{
+        if(used_!=UINT32_MAX)++used_;
+        if(hit)quiet_=0;
+        else if(quiet_!=UINT32_MAX)++quiet_;
+    }
+};
 #undef ROOTS_MEMO_HD
 } // namespace roots::rax2::operation_memo

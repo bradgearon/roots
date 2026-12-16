@@ -52,7 +52,7 @@ struct Completion {
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
     std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
-    std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0;
+    std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0,operation_memo_bypassed_nodes=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -1791,6 +1791,7 @@ private:
         const auto prefetched=executor.ready_prefetch_bytes();
         const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
+        const auto bypassed=executor.memo_bypassed_nodes();
         executor.begin_request();
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
@@ -1819,6 +1820,7 @@ private:
         out.expert_memo_slots=executor.memo_slots()-memo_slots;
         out.operation_memo_lookups=executor.operation_lookups()-op_lookups;
         out.operation_memo_hits=executor.operation_hits()-op_hits;
+        out.operation_memo_bypassed_nodes=executor.memo_bypassed_nodes()-bypassed;
         if(ready_){
             out.ready_telemetry=true;
             out.ready_group_lookups=ready_->lookups()-group_lookups;
@@ -2176,6 +2178,7 @@ public:
             <<" operation_memo_slots_per_tensor="<<catalog_.operation_memo_slots
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()
+            <<" operation_memo_bypassed_nodes="<<executor.memo_bypassed_nodes()
             <<" memo_slots="<<executor.memo_slots()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)

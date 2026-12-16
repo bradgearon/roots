@@ -22,6 +22,19 @@ int main()try{
     need(slots_for(256ull*1024*1024,257,words)>0);
     need(slots_for(256ull*1024*1024,SIZE_MAX,words)==0);
     need(slots_for(UINT64_MAX,1,SIZE_MAX)==0);
+    {
+        RequestProbe probe;
+        probe.reset();
+        for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
+        need(!probe.enabled(128));
+        probe.reset();
+        for(unsigned i=0;i<64;++i){need(probe.enabled(64));probe.observe(i%4==3);}
+        need(!probe.enabled(64));
+        probe.reset(true);
+        for(unsigned i=0;i<16;++i){need(probe.enabled(16));probe.observe(false);}
+        need(!probe.enabled(16));
+        probe.reset();need(probe.enabled(1));probe.observe(true);need(!probe.enabled(1));
+    }
     need(replay_window(0)==0&&replay_window(1)==1&&replay_window(100)==50&&replay_window(4096)==128);
     for(unsigned count:{1u,2u,3u,4u,5u,7u,158u,4096u,UINT32_MAX}){
         for(std::uint32_t h:{0u,1u,17u,UINT32_MAX}){
