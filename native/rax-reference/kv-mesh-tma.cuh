@@ -10,6 +10,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <cstddef>
+#include <cstdio>
 
 namespace roots::rax2::kv_mesh::tma {
 struct Plan {
@@ -20,6 +22,18 @@ struct Plan {
 struct Counters { unsigned long long bulk=0, guarded=0, mma=0, masked_rows=0; };
 struct MapStats { std::uint64_t hits=0,encodes=0; };
 namespace detail {
+// The driver type's alignment has varied between toolkit releases and
+// MSVC/NVCC disagree on some over-aligned by-value parameter layouts.
+// Use an explicit, fixed hardware ABI for the opaque bytes. Put this
+// grid-constant parameter FIRST so no preceding Params offsets enter
+// the descriptor address. No local copy and no device allocation.
+struct alignas(64) TensorMapPair {
+    alignas(64) unsigned char keys[128];
+    alignas(64) unsigned char values[128];
+};
+static_assert(sizeof(CUtensorMap)==128,"CUDA tensor map ABI");
+static_assert(alignof(TensorMapPair)==64&&sizeof(TensorMapPair)==256&&
+    offsetof(TensorMapPair,values)==128,"TMA descriptor parameter ABI");
 struct MapKey {
     const char* base=nullptr;
     std::uint64_t token_stride=0,head_stride=0;
@@ -145,7 +159,7 @@ __device__ __forceinline__ void mma_scores(const unsigned char* k,const __half* 
 // uncommitted VMM space. Never bulk-copy a tile containing such a row.
 // For a guarded tile the consumer reads only visible rows directly.
 template<int D,bool Quant,int Tile>
-__device__ __forceinline__ void supply(const Params& p,const CUtensorMap* km,const CUtensorMap* vm,
+__device__ __forceinline__ void supply(const Params& p,const void* km,const void* vm,
         bool khf,bool vhf,int head,int first,int end,unsigned char* k,unsigned char* v,
         Barrier& ready,int& bulk,Counters* counters){
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
@@ -158,6 +172,18 @@ __device__ __forceinline__ void supply(const Params& p,const CUtensorMap* km,con
     bulk=int(safe);
     if(counters)atomicAdd(safe?&counters->bulk:&counters->guarded,1ull);
     if(safe){
+        // Verify the actual device addresses, not just host alignof.
+        // Report the failing operand before a hardware misalignment
+        // fault poisons the context. Never silently turn DMA off.
+        const auto ka=reinterpret_cast<std::uintptr_t>(km),va=reinterpret_cast<std::uintptr_t>(vm);
+        const auto ks=__cvta_generic_to_shared(k),vs=__cvta_generic_to_shared(v);
+        const auto bs=__cvta_generic_to_shared(cuda::device::barrier_native_handle(ready));
+        if((ka|va)&63u || (ks|vs)&127u || bs&7u){
+            printf("rax_kv_tma_alignment_error key_map=%llx value_map=%llx key_shared=%llx value_shared=%llx barrier=%llx token=%d\n",
+                (unsigned long long)ka,(unsigned long long)va,(unsigned long long)ks,
+                (unsigned long long)vs,(unsigned long long)bs,first);
+            asm volatile("trap;");
+        }
         int kc[4]={0,0,khf?head:first,khf?first:head};
         int vc[4]={0,0,vhf?head:first,vhf?first:head};
         ptx::cp_async_bulk_tensor(ptx::space_shared,ptx::space_global,k,km,kc,
@@ -170,12 +196,13 @@ __device__ __forceinline__ void supply(const Params& p,const CUtensorMap* km,con
 #endif
 
 template<int D,bool Quant,int Tile,bool Mma=false>
-static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
-        const __grid_constant__ CUtensorMap vm,bool khf,bool vhf,int group,float* partial,Counters* counters){
+static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
+        bool khf,bool vhf,int group,float* partial,Counters* counters){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
-    __shared__ __align__(128) unsigned char keys[2][Tile*Row],values[2][Tile*Row];
+    __shared__ alignas(128) unsigned char keys[2][Tile*Row];
+    __shared__ alignas(128) unsigned char values[2][Tile*Row];
     __shared__ Barrier ready[2],retired[2],scored[2];
     __shared__ int bulk[2],first_visible,last_visible;
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
@@ -237,8 +264,8 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     }
     __syncthreads();
     if(threadIdx.x==0){
-        if(tiles>0)supply<D,Quant,Tile>(p,&km,&vm,khf,vhf,kh,begin,end,keys[0],values[0],ready[0],bulk[0],counters);
-        if(tiles>1)supply<D,Quant,Tile>(p,&km,&vm,khf,vhf,kh,begin+Tile,end,keys[1],values[1],ready[1],bulk[1],counters);
+        if(tiles>0)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin,end,keys[0],values[0],ready[0],bulk[0],counters);
+        if(tiles>1)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin+Tile,end,keys[1],values[1],ready[1],bulk[1],counters);
     }
     for(int t=0;t<tiles;++t){
         const int slot=t&1,phase=(t>>1)&1,first=begin+t*Tile;
@@ -317,7 +344,7 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
         if(threadIdx.x==0&&t+2<tiles){
             while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
                 cuda::device::barrier_native_handle(retired[slot]),phase)){}
-            supply<D,Quant,Tile>(p,&km,&vm,khf,vhf,kh,first+2*Tile,end,
+            supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,first+2*Tile,end,
                 keys[slot],values[slot],ready[slot],bulk[slot],counters);
         }
     }
@@ -348,13 +375,16 @@ static __global__ void evaluate(Params p,const __grid_constant__ CUtensorMap km,
     }
 #else
     // Host admission never selects this image on a pre-SM90 device.
-    (void)p;(void)km;(void)vm;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;
+    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;
     asm volatile("trap;");
 #endif
 }
 template<int D,bool Quant,int Tile,bool Mma=false>
 inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters){
-    evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(p,plan.keys,plan.values,
+    TensorMapPair maps{};
+    std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
+    std::memcpy(maps.values,&plan.values,sizeof(plan.values));
+    evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
         plan.key_head_first,plan.value_head_first,plan.group,partial,counters);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;

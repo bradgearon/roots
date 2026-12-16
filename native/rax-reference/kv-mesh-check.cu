@@ -286,6 +286,11 @@ int main(){
     int devices=0;auto status=cudaGetDeviceCount(&devices);
     if(status!=cudaSuccess||!devices){std::puts("CUDA device unavailable");return 77;}
     try{
+        // Qualify the actual hardware path before irregular mask tests.
+        // A contiguous short case must report bulk and MMA tiles > 0.
+        std::puts("rax_kv_tma_smoke_begin");std::fflush(stdout);
+        run(128,128,128,1,false,false,false,0,false,false,false,false,true);
+        std::puts("rax_kv_tma_smoke_pass");
         run(64,96,1,1,false,false,true,0);
         run(64,96,1,1,false,false,false,0);
         run(64,96,257,1,false,false,false,0);
