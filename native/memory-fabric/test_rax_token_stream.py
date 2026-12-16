@@ -57,6 +57,30 @@ class TokenStreamTests(unittest.TestCase):
         self.assertEqual(result["tokens_predicted"], 1500)
         self.assertTrue(result["stop"])
 
+    def test_history_uses_structured_native_chat(self):
+        import json
+        decoder = self.decoder()
+        decoder.status_data["chat_history"] = "yes"
+        messages = [
+            {"role": "user", "content": "Tell me about lions."},
+            {"role": "assistant", "content": "Lions live in prides."},
+            {"role": "user", "content": "Do they marry?"},
+        ]
+        def exchange(command, prefix, timeout=300, on_delta=None):
+            op, count, payload = command.split()
+            self.assertEqual(op, "stream_history")
+            self.assertEqual(count, "0")
+            self.assertEqual(json.loads(bytes.fromhex(payload)), messages)
+            on_delta(b"No.")
+            return dict(tokens="42",content_hex="4e6f2e",prompt_tokens="28",
+                        generated="1",decoded_tokens="0",prefill_ms="1",decode_ms="1",
+                        tokens_per_second="0",stopped="yes")
+        decoder._exchange = exchange
+        chunks = []
+        result = decoder.complete({"messages": messages, "prompt_mode": "chat"}, on_token=chunks.append)
+        self.assertEqual(chunks, ["No."])
+        self.assertEqual(result["telemetry"]["prompt_mode"], "chat")
+
     def test_explicit_budget_cannot_exceed_context(self):
         decoder = self.decoder()
         with self.assertRaisesRegex(ValueError, "prediction count"):
