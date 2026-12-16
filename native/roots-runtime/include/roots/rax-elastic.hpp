@@ -369,6 +369,7 @@ public:
     void seal_weights(){sealed_versions_.clear();}
     uint64_t calls()const{return calls_;}
     uint64_t residual_calls()const{return cpu_kernel_.residual_calls();}
+    uint64_t i8mm_calls()const{return cpu_kernel_.i8mm_calls();}
     uint64_t qualified_cpu_shapes()const{return cpu_kernel_.qualified();}
     uint64_t cpu_rows()const{return cpu_rows_;}uint64_t cpu_token_rows()const{return cpu_token_rows_;}uint64_t gpu_rows()const{return gpu_rows_;}
     uint64_t gpu_calls()const{return gpu_calls_;}uint64_t overlap_calls()const{return overlap_calls_;}
