@@ -53,6 +53,8 @@ struct Completion {
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
     std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
     std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0,operation_memo_bypassed_nodes=0,routed_prepared_reuses=0;
+    std::uint64_t partial_memo_bytes=0,partial_memo_tensors=0,partial_memo_calls=0,
+        partial_unchanged_pairs=0,partial_delta_pairs=0,partial_eligible_pairs=0,partial_reused_experts=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -317,6 +319,20 @@ class ResidentModel {
         executor.set_qualification_paths(true,admitted);
         std::cout<<"rax_routed_prepared_qualification="<<(admitted?"exact":"disabled")
             <<" reused_preparations="<<reuses<<" full_logits=yes"<<std::endl;
+        // Tier 3 is separately qualified against the exact ordinary
+        // path, with the top-tier whole-projection memo disabled.
+        if(executor.allocate_partial_candidates()){
+            executor.begin_partial_trial(false);
+            const bool baseline=compare(admitted);
+            executor.end_partial_trial();
+            need(baseline,"hierarchical baseline stock parity");
+            executor.begin_partial_trial(true);
+            const bool partial_exact=compare(admitted);
+            executor.end_partial_trial();
+            executor.admit_partial_candidates(partial_exact);
+            if(!partial_exact)need(compare(admitted),"hierarchical fallback stock parity");
+            executor.set_qualification_paths(true,admitted);
+        }
         if(catalog_.operation_memo_slots){
             // A one-token replay guarantees no intervening collision
             // within its layer-local record table. Verify the hit path
@@ -460,6 +476,13 @@ public:
                         <<" budget_policy="<<(setting?"explicit":"bounded_default")<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
+        }
+        if(const auto* setting=std::getenv("ROOTS_RAX_PARTIAL_MEMO_MIB")){
+            const auto budget=policy::parse_memo_mib(setting);
+            need(budget<=SIZE_MAX,"partial memo addressable extent");
+            if(!catalog_.compact&&!roots::rax2::cognition::Trace::path()&&
+                !roots::rax2::cognition::bridges::capture_enabled())
+                catalog_.partial_memo_budget=budget;
         }
          // Model metadata and non-expert tensors must exist before creating
         // a llama context. The independent immutable expert RAM backing
@@ -1808,6 +1831,8 @@ private:
         const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         const auto bypassed=executor.memo_bypassed_nodes(),prepared=executor.prepared_reuses();
+        const auto partial_calls=executor.partial_calls();
+        const auto partial_before=executor.partial_counters();
         executor.begin_request();
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
@@ -1838,6 +1863,13 @@ private:
         out.operation_memo_hits=executor.operation_hits()-op_hits;
         out.operation_memo_bypassed_nodes=executor.memo_bypassed_nodes()-bypassed;
         out.routed_prepared_reuses=executor.prepared_reuses()-prepared;
+        const auto partial_after=executor.partial_counters();
+        out.partial_memo_bytes=executor.partial_bytes();out.partial_memo_tensors=executor.partial_tensors();
+        out.partial_memo_calls=executor.partial_calls()-partial_calls;
+        out.partial_unchanged_pairs=partial_after.unchanged_pairs-partial_before.unchanged_pairs;
+        out.partial_delta_pairs=partial_after.delta_pairs-partial_before.delta_pairs;
+        out.partial_eligible_pairs=partial_after.eligible_pairs-partial_before.eligible_pairs;
+        out.partial_reused_experts=partial_after.reused_experts-partial_before.reused_experts;
         if(ready_){
             out.ready_telemetry=true;
             out.ready_group_lookups=ready_->lookups()-group_lookups;
@@ -2197,6 +2229,8 @@ public:
             <<" operation_memo_hits="<<executor.operation_hits()
             <<" operation_memo_bypassed_nodes="<<executor.memo_bypassed_nodes()
             <<" routed_prepared_reuses="<<executor.prepared_reuses()
+            <<" partial_memo_bytes="<<executor.partial_bytes()<<" partial_memo_tensors="<<executor.partial_tensors()
+            <<" partial_memo_calls="<<executor.partial_calls()
             <<" memo_slots="<<executor.memo_slots()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)

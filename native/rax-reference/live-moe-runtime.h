@@ -10,6 +10,7 @@
 #include "ready-groups.h"
 #include "ready-rcp.h"
 #include "operation-memo-layout.h"
+#include "hierarchical-memo.h"
 #include "persistent-memo.h"
 #include "cognition-trace.h"
 #include "cognition-topology.h"
@@ -66,7 +67,7 @@ struct Catalog {
     std::vector<std::uint64_t> dense_layer_bytes;
     std::uint64_t dense_output_bytes=0,dense_kv_token_bytes=0;
     unsigned reference_layers=0,operation_memo_slots=0;
-    std::uint64_t operation_memo_bytes=0;
+    std::uint64_t operation_memo_bytes=0,partial_memo_budget=0;
     unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
     unsigned active_experts()const noexcept{return specs.empty()?0:specs.front().ready_plan.slots;}
     std::size_t workspace_bytes()const noexcept{return specs.empty()?0:specs.front().ready_plan.workspace_bytes;}
@@ -82,6 +83,7 @@ struct Catalog {
         auto bytes=roots::rax2::policy::add_saturated(entries*2*sizeof(rt::ExpertRegion),
             std::uint64_t(specs.size())*packet*sizeof(std::uint32_t));
         bytes=roots::rax2::policy::add_saturated(bytes,workspace_bytes());
+        bytes=roots::rax2::policy::add_saturated(bytes,partial_memo_budget);
         if(compact){
             bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(experts())*sizeof(rt::ExpertRegion));
             bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(active_experts())*specs.front().expert_bytes);

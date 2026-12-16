@@ -203,6 +203,7 @@ class RaxDecoder:
                       "rcp_compressed_experts", "pool_segments", "pool_resizes", "pool_retired_slots", "pool_preserved_slots",
                       "operation_memo_bytes", "operation_memo_slots_per_tensor", "operation_memo_lookups", "operation_memo_hits", "memo_slots",
                       "operation_memo_bypassed_nodes", "routed_prepared_reuses",
+                      "partial_memo_bytes", "partial_memo_tensors", "partial_memo_calls",
                       "persistent_operation_records_restored", "persistent_operation_records_saved", "persistent_operation_records_dirty",
                       "persistent_kv_restored", "persistent_kv_saved", "persistent_profile_saved",
                       "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes", "persistent_package_source_offset",
@@ -379,7 +380,9 @@ class RaxDecoder:
                         raise ValueError("invalid operation memo accounting")
                     cache["operation_memo_hit_rate"] = (cache["operation_memo_hits"] / cache["operation_memo_lookups"]
                                                         if cache["operation_memo_lookups"] else 0.0)
-                for k in ("operation_memo_bypassed_nodes", "routed_prepared_reuses"):
+                for k in ("operation_memo_bypassed_nodes", "routed_prepared_reuses",
+                          "partial_memo_bytes", "partial_memo_tensors", "partial_memo_calls",
+                          "partial_unchanged_pairs", "partial_delta_pairs", "partial_eligible_pairs", "partial_reused_experts"):
                     if k in data:
                         cache[k] = int(data[k])
                 if (any(v < 0 for v in cache.values()) or
