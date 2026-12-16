@@ -586,7 +586,7 @@ public:
         return std::move(out.front());
     }
 };
-struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0,tokenize_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0,persist_ms=0;};
+struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0,tokenize_ms=0,first_token_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0,persist_ms=0;};
 struct CompletionProgress {
     const char* phase;
     size_t completed,total;
@@ -659,7 +659,7 @@ public:
             if(done)done(0,result);
             return {std::move(result)};
         }
-        struct Lane{std::vector<int32_t> ids;std::vector<float> logits;size_t pos=0,header=0;uint32_t next=0;bool finished=false;};
+        struct Lane{std::vector<int32_t> ids;std::vector<float> logits;size_t pos=0,header=0;uint32_t next=0;bool finished=false;clock::time_point decode_start{};};
         std::vector<Lane> lanes(n);std::vector<Completion> results(n);
         const auto started=clock::now();
         auto ms=[](auto begin){return std::chrono::duration<double,std::milli>(clock::now()-begin).count();};
@@ -687,26 +687,67 @@ public:
             }
             r.cache_restore_ms=ms(start);
         }
-        std::vector<Model::SequenceInput> inputs;std::vector<size_t> indices;
-        // Fair-share the largest fitting workspace; a short prompt is
-        // never forced to wait for a long one to consume the entire tile.
-        for(;;){
-            inputs.clear();indices.clear();
-            size_t remaining=0;
-            for(size_t i=0;i<n;++i)if(lanes[i].pos<lanes[i].ids.size())++remaining;
-            if(!remaining)break;
-            size_t budget=model_.batch_capacity();
-            for(size_t i=0;i<n;++i){
-                auto& l=lanes[i];auto& r=results[i];if(l.pos==l.ids.size())continue;
-                const size_t count=std::min(l.ids.size()-l.pos,budget/remaining);
-                need(count>0,"completion batch workspace");
-                inputs.push_back({unsigned(i),std::span<const uint32_t>(r.prompt_tokens).subspan(l.pos,count),l.pos+count==l.ids.size()});
-                indices.push_back(i);budget-=count;--remaining;
+        std::vector<Model::SequenceInput> inputs;
+        std::vector<size_t> indices,pending;
+        auto finish=[&](size_t i){
+            auto& l=lanes[i];if(l.finished)return;l.finished=true;
+            results[i].decode_ms=ms(l.decode_start);
+            if(done)done(i,results[i]);
+        };
+        auto ready=[&](size_t i){
+            auto& l=lanes[i];
+            if(l.decode_start==clock::time_point{}){
+                results[i].prefill_ms=ms(started);
+                l.decode_start=clock::now();
             }
+        };
+        // A large all-prefill barrier held every lane until the longest
+        // prompt was ready. Schedule short remaining prompts first, and
+        // pack a decode token from each ready lane into the same projection
+        // as a bounded slice of unfinished prefill. This is a latency policy,
+        // not a smaller allocation or context; each lane still uses its
+        // own positions, KV and greedy stopping conditions.
+        constexpr size_t first_prefill_budget=32,streaming_prefill_budget=16;
+        for(;;){
+            inputs.clear();indices.clear();pending.clear();
+            for(size_t i=0;i<n;++i){
+                auto& l=lanes[i];auto& r=results[i];if(l.finished)continue;
+                if(l.pos<l.ids.size()){pending.push_back(i);continue;}
+                ready(i);
+                need(!l.logits.empty(),"missing sequence logits");
+                auto next=uint32_t(std::max_element(l.logits.begin(),l.logits.end())-l.logits.begin());
+                if(tokenizer_.stop(next)){r.stopped=true;finish(i);continue;}
+                r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
+                if(auto marker=r.text.find("<|plamo:");marker!=std::string::npos){r.text.resize(marker);r.stopped=true;finish(i);continue;}
+                if(r.tokens.size()==1)r.first_token_ms=ms(started);
+                if(text_callback)text_callback(i,r.text);
+                if(r.tokens.size()==limits[i]){finish(i);continue;}
+                l.next=next;
+                inputs.push_back({unsigned(i),std::span<const uint32_t>(&l.next,1),true});
+                indices.push_back(i);
+            }
+            const size_t decode_count=inputs.size();
+            // Once only one unfinished prompt remains, with no other
+            // sequence decoding, there is no streaming lane to protect.
+            size_t budget=model_.batch_capacity()-decode_count;
+            if(decode_count)budget=std::min(budget,streaming_prefill_budget);
+            else if(pending.size()>1)budget=std::min(budget,first_prefill_budget);
+            std::stable_sort(pending.begin(),pending.end(),[&](size_t a,size_t b){
+                return lanes[a].ids.size()-lanes[a].pos<lanes[b].ids.size()-lanes[b].pos;
+            });
+            for(auto i:pending){
+                if(!budget)break;
+                auto& l=lanes[i];auto& r=results[i];
+                const size_t count=std::min(l.ids.size()-l.pos,budget);
+                inputs.push_back({unsigned(i),std::span<const uint32_t>(r.prompt_tokens).subspan(l.pos,count),l.pos+count==l.ids.size()});
+                indices.push_back(i);budget-=count;
+            }
+            if(inputs.empty())break;
             auto out=model_.advance_many(inputs);
             for(size_t j=0;j<inputs.size();++j){
-                auto i=indices[j];auto& l=lanes[i];auto& r=results[i];
-                const auto first=l.pos;l.pos+=inputs[j].tokens.size();l.logits=std::move(out[j]);
+                auto i=indices[j];auto& l=lanes[i];auto& r=results[i];l.logits=std::move(out[j]);
+                if(j<decode_count){++r.decoded;continue;}
+                const auto first=l.pos;l.pos+=inputs[j].tokens.size();
                 if(prefixes_){
                     auto t=clock::now();
                     for(size_t p=8;p<=l.pos&&p<l.ids.size();p*=2)if(p>first)capture(*prefixes_,l.ids,unsigned(p),nullptr,unsigned(i));
@@ -716,33 +757,8 @@ public:
                     else capture(*prefixes_,l.ids,unsigned(l.pos),nullptr,unsigned(i));
                     r.cache_save_ms+=ms(t);
                 }
+                if(l.pos==l.ids.size())ready(i);
             }
-        }
-        for(auto& r:results)r.prefill_ms=ms(started);
-        const auto decode_start=clock::now();
-        auto finish=[&](size_t i){
-            auto& l=lanes[i];if(l.finished)return;l.finished=true;
-            results[i].decode_ms=ms(decode_start);
-            if(done)done(i,results[i]);
-        };
-        for(;;){
-            inputs.clear();indices.clear();
-            for(size_t i=0;i<n;++i){
-                auto& l=lanes[i];auto& r=results[i];if(l.finished)continue;
-                need(!l.logits.empty(),"missing sequence logits");
-                auto next=uint32_t(std::max_element(l.logits.begin(),l.logits.end())-l.logits.begin());
-                if(tokenizer_.stop(next)){r.stopped=true;finish(i);continue;}
-                r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
-                if(auto marker=r.text.find("<|plamo:");marker!=std::string::npos){r.text.resize(marker);r.stopped=true;finish(i);continue;}
-                if(text_callback)text_callback(i,r.text);
-                if(r.tokens.size()==limits[i]){finish(i);continue;}
-                l.next=next;
-                inputs.push_back({unsigned(i),std::span<const uint32_t>(&l.next,1),true});
-                indices.push_back(i);
-            }
-            if(inputs.empty())break;
-            auto out=model_.advance_many(inputs);
-            for(size_t j=0;j<inputs.size();++j){auto i=indices[j];lanes[i].logits=std::move(out[j]);++results[i].decoded;}
         }
         return results;
     }
@@ -812,6 +828,7 @@ public:
             if(tokenizer_.stop(next)){r.stopped=true;break;}
             r.tokens.push_back(next);r.text+=tokenizer_.piece(next);
             if(auto marker=r.text.find("<|plamo:");marker!=std::string::npos){r.text.resize(marker);r.stopped=true;break;}
+            if(r.tokens.size()==1)r.first_token_ms=r.prefill_ms+std::chrono::duration<double,std::milli>(clock::now()-start).count();
             if(text_callback)text_callback(r.text);
             notify("decode",r.tokens.size(),limit);
             if(i+1==limit)break;
