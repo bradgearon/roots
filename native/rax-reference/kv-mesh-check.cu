@@ -21,7 +21,8 @@ struct Q8 { __half d;std::int8_t qs[32]; };
 static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
 
 static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap,
-                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false,bool contiguous=false,bool interleaved=false){
+                bool padded=false,bool projected=false,bool memo_value=false,bool timing=false,bool contiguous=false,bool interleaved=false,
+                bool residency=false){
     constexpr int heads=6,kv_heads=2;
     std::mt19937 rng(412u+unsigned(dk+dv+n));
     std::uniform_real_distribution<float> rnd(-2.f,2.f);
@@ -46,6 +47,15 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
             for(std::size_t i=0;i<raw.size();++i){h[i]=__float2half_rn(raw[i]);raw[i]=__half2float(h[i]);}
         }
     };
+    // Masked but physically backed F16 rows may contain arbitrary data.
+    // In the residency test, poison them to detect accidental NaN leakage
+    // through the MMA score or weighted value accumulation.
+    if(residency&&!quant&&!contiguous&&!padded&&!all_mask){
+        for(int h=0;h<kv_heads;++h)for(int t=0;t<n;t+=7){
+            for(int d=0;d<dk;++d)k[(std::size_t(h)*n+t)*dk+d]=NAN;
+            for(int d=0;d<dv;++d)v[(std::size_t(h)*n+t)*dv+d]=NAN;
+        }
+    }
     encode(k,kh,kq);encode(v,vh,vq);
     // Actual GGML KV views may interleave heads within each token row.
     // Keep the independent oracle head-major; reorder only device storage.
@@ -159,6 +169,12 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
     const auto map_before=tma::map_stats();
     const bool tma_ready=!projected&&tma::prepare(p,tma_plan);
     const bool mma_ready=tma_ready&&tma::prepare(p,mma_plan,true)&&mma_plan.mma;
+    if(residency){
+        const auto kbytes=quant?kq.size()*sizeof(Q8):kh.size()*sizeof(__half);
+        const auto vbytes=quant?vq.size()*sizeof(Q8):vh.size()*sizeof(__half);
+        tma_plan.key_residency=mma_plan.key_residency={nullptr,reinterpret_cast<std::uintptr_t>(p.k.data),kbytes,0};
+        tma_plan.value_residency=mma_plan.value_residency={nullptr,reinterpret_cast<std::uintptr_t>(p.v.data),vbytes,0};
+    }
     int device=0,major=0;check(cudaGetDevice(&device));
     check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
     if(major>=9&&contiguous&&!tma_ready)throw std::runtime_error("eligible TMA descriptor rejected");
@@ -172,21 +188,57 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         check(cudaDeviceSynchronize());compare("tma");
         tma::Counters actual{};
         check(cudaMemcpy(&actual,stats.p,sizeof(actual),cudaMemcpyDeviceToHost));
-        if(contiguous&&n/segments>=tma_plan.tile&&!actual.bulk)
+        if((contiguous||residency)&&n/segments>=tma_plan.tile&&!actual.bulk)
             throw std::runtime_error("TMA kernel did not execute bulk transfers");
+        if(residency&&!contiguous&&!actual.masked_bulk)
+            throw std::runtime_error("physically resident masked tiles did not use TMA");
         if(!actual.bulk&&!actual.guarded&&!actual.masked_rows)throw std::runtime_error("TMA tile execution not observed");
-        std::printf("rax_kv_tma_validation dk=%d tokens=%d tile=%d gqa=%d bulk_tiles=%llu guarded_tiles=%llu masked_rows=%llu map_hits=%llu\n",
+        std::printf("rax_kv_tma_validation dk=%d tokens=%d tile=%d gqa=%d bulk_tiles=%llu guarded_tiles=%llu masked_rows=%llu map_hits=%llu residency=%d masked_bulk_tiles=%llu\n",
             dk,n,tma_plan.tile,tma_plan.group,actual.bulk,actual.guarded,actual.masked_rows,
-            static_cast<unsigned long long>(tma::map_stats().hits-map_before.hits));
+            static_cast<unsigned long long>(tma::map_stats().hits-map_before.hits),int(residency),actual.masked_bulk);
         if(mma_ready){
             check(cudaMemset(stats.p,0,sizeof(tma::Counters)));
             check(tma::launch(p,mma_plan,scratch.p,nullptr,stats.p));
             check(cudaDeviceSynchronize());compare("tma-mma");
             check(cudaMemcpy(&actual,stats.p,sizeof(actual),cudaMemcpyDeviceToHost));
-            if(contiguous&&n/segments>=mma_plan.tile&&!actual.mma)
+            if((contiguous||residency)&&n/segments>=mma_plan.tile&&!actual.mma)
                 throw std::runtime_error("eligible MMA path did not execute");
             std::printf("rax_kv_tma_mma_validation dk=%d tokens=%d mma_tiles=%llu\n",dk,n,actual.mma);
         }
+    }
+    // Emulate a changing device residency proof on a fully allocated
+    // test payload. Only invisible rows are marked unavailable, so a
+    // correct guarded path can still consume every visible row. This
+    // specifically tests live bitmap replay, not physical CUDA VMM.
+    if(tma_ready&&residency&&dk==dv&&!quant&&!padded&&!contiguous&&segments==1){
+        const std::size_t row=std::size_t(dk)*sizeof(__half);
+        std::vector<unsigned char> bitmap(std::size_t(kv_heads)*n,1);
+        for(int h=0;h<kv_heads;++h)for(int t=0;t<n;t+=7)
+            bitmap[interleaved?std::size_t(t)*kv_heads+h:std::size_t(h)*n+t]=0;
+        Device<unsigned char> flags(bitmap.size());flags.upload(bitmap);
+        auto dynamic=tma_plan;
+        dynamic.key_residency.mapped=dynamic.value_residency.mapped=flags.p;
+        dynamic.key_residency.granularity=dynamic.value_residency.granularity=row;
+        Device<tma::Counters> stats(1);check(cudaMemset(stats.p,0,sizeof(tma::Counters)));
+        cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+        check(tma::launch(p,dynamic,scratch.p,stream,stats.p));
+        check(cudaStreamEndCapture(stream,&graph));
+        check(cudaGraphInstantiateWithFlags(&exec,graph,0));
+        auto replay=[&](){
+            check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("residency-replay");
+            tma::Counters counters{};
+            check(cudaMemcpy(&counters,stats.p,sizeof(counters),cudaMemcpyDeviceToHost));return counters;
+        };
+        const auto before=replay();
+        if(before.masked_bulk||!before.guarded)throw std::runtime_error("unavailable masked rows admitted to DMA");
+        std::fill(bitmap.begin(),bitmap.end(),1);flags.upload(bitmap);
+        const auto after=replay();
+        if(after.masked_bulk<=before.masked_bulk||after.bulk<=before.bulk)
+            throw std::runtime_error("captured graph did not observe new residency");
+        check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
+        std::puts("rax_kv_residency_replay=passed");
     }
     if(timing){
         // A/B on identical device operands and launch geometry. The timing
@@ -218,8 +270,8 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
             const float t1=measure(2),b1=measure(1);
             const float b2=measure(1),t2=measure(2);
             const float tma_us=(t1+t2)*0.5f,base_us=(b1+b2)*0.5f;
-            std::printf("rax_kv_tma_ab dk=%d tokens=%d quant=%d contiguous=%d tile_us=%.3f tma_us=%.3f speedup=%.4f\n",
-                dk,n,int(quant),int(contiguous),base_us,tma_us,base_us/tma_us);
+            std::printf("rax_kv_tma_ab dk=%d tokens=%d quant=%d contiguous=%d tile_us=%.3f tma_us=%.3f speedup=%.4f residency=%d\n",
+                dk,n,int(quant),int(contiguous),base_us,tma_us,base_us/tma_us,int(residency));
             if(mma_ready){
                 const float m1=measure(3),s1=measure(2);
                 const float s2=measure(2),m2=measure(3);
@@ -227,7 +279,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
                 std::printf("rax_kv_mma_ab dk=%d tokens=%d contiguous=%d tma_us=%.3f mma_us=%.3f speedup=%.4f\n",
                     dk,n,int(contiguous),s_us,m_us,s_us/m_us);
             }
-            if(contiguous){
+            if(contiguous||residency){
                 auto graph_measure=[&](int route){
                     cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
                     check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
@@ -250,8 +302,8 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
                     return elapsed*1000.f/repetitions;
                 };
                 const float tile_graph=graph_measure(1),tma_graph=graph_measure(2);
-                std::printf("rax_kv_tma_graph_ab dk=%d tokens=%d quant=%d interleaved=%d tile_us=%.3f tma_us=%.3f speedup=%.4f\n",
-                    dk,n,int(quant),int(interleaved),tile_graph,tma_graph,tile_graph/tma_graph);
+                std::printf("rax_kv_tma_graph_ab dk=%d tokens=%d quant=%d interleaved=%d tile_us=%.3f tma_us=%.3f speedup=%.4f residency=%d contiguous=%d\n",
+                    dk,n,int(quant),int(interleaved),tile_graph,tma_graph,tile_graph/tma_graph,int(residency),int(contiguous));
                 if(mma_ready){
                     const float mma_graph=graph_measure(3);
                     std::printf("rax_kv_mma_graph_ab dk=%d tokens=%d interleaved=%d tma_us=%.3f mma_us=%.3f speedup=%.4f\n",
@@ -291,6 +343,12 @@ int main(){
         std::puts("rax_kv_tma_smoke_begin");std::fflush(stdout);
         run(128,128,128,1,false,false,false,0,false,false,false,false,true);
         std::puts("rax_kv_tma_smoke_pass");
+        // Fully backed rows with irregular logical masks, including
+        // NaNs in masked K/V and graph replay after bitmap growth.
+        run(128,128,128,1,false,false,false,0,false,false,false,false,false,false,true);
+        run(128,128,8192,16,false,false,false,0,false,false,false,true,false,true,true);
+        run(256,256,8192,16,true,false,true,12,false,false,false,true,false,true,true);
+        run(512,512,8192,16,false,false,false,0,false,false,false,true,false,false,true);
         run(64,96,1,1,false,false,true,0);
         run(64,96,1,1,false,false,false,0);
         run(64,96,257,1,false,false,false,0);
