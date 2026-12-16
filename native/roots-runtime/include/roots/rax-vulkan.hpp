@@ -158,7 +158,7 @@ public:
         rx::Plan plan{};
         if(type>1&&!rx::prepare_plan(plan,type,rows,cols,1,rx::Route::fp32))return false;
         const uint64_t weights=type<=1?uint64_t(rows)*cols*(type==0?4:2):plan.weight_bytes;
-        if(spans.size()!=3||!rows||!cols||!tokens||(tokens+3u)/4u>limits_.maxComputeWorkGroupCount[1]||
+        if(spans.size()!=3||!rows||!cols||!tokens||(tokens+(tokens==1?0u:3u))/(tokens==1?1u:4u)>limits_.maxComputeWorkGroupCount[1]||
            spans[0].length!=weights||spans[1].length!=uint64_t(tokens)*cols*4||spans[2].length!=uint64_t(tokens)*rows*4)return false;
         auto w=resolve(spans[0]),x=resolve(spans[1]),y=resolve(spans[2]);if(!w||!x||!y||x->delta%4||y->delta%4)return false;
         auto alias=[](const Native& a,const Native& b){return a.desc.buffer==b.desc.buffer&&a.desc.offset<b.desc.offset+b.desc.range&&b.desc.offset<a.desc.offset+a.desc.range;};
@@ -217,7 +217,7 @@ public:
         auto s=quant?isa::quant_geometry(t.program,i):isa::f32_geometry(t.program,i);
         uint32_t type=UINT32_MAX;
         for(uint32_t id:{0u,1u,2u,3u,6u,7u,8u,12u,13u,14u})if(isa::ggml_dtype(id)==w.type)type=id;
-        if(type==UINT32_MAX||s.m>256||(!force_&&uint64_t(s.m)*s.n*s.k<262144)){fallback();return;}
+        if(type==UINT32_MAX||s.m>2048||(!force_&&uint64_t(s.m)*s.n*s.k<262144)){fallback();return;}
         auto wa=mixed::locate(b,w.address),xa=mixed::locate(b,x.address),ya=mixed::locate(b,y.address);
         if(wa.hardware_id!=endpoint_||xa.hardware_id!=endpoint_||ya.hardware_id!=endpoint_){fallback();return;}
         if(!mixed::binding(b,y.address.object).writable)throw std::invalid_argument("RAX output read-only");
