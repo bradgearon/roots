@@ -117,10 +117,12 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
-    std::cout<<" rax_attention_policy="<<(c.attention_recursive?"recursive":"stock")
+    std::cout<<" rax_attention_policy="<<(c.attention_mesh?"mesh":c.attention_recursive?"recursive":"stock")
         <<" rax_attention_host_submissions="<<c.attention_stats.submitted_nodes
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes
-        <<" rax_attention_submitted_pages="<<c.attention_stats.submitted_pages;
+        <<" rax_attention_submitted_pages="<<c.attention_stats.submitted_pages
+        <<" rax_kv_mesh_nodes="<<c.attention_stats.mesh_nodes
+        <<" rax_kv_mesh_segments="<<c.attention_stats.mesh_segments;
     if(c.kv_vmm)std::cout<<" kv_owner=rax_vmm"
         <<" kv_reserved_bytes="<<c.kv_stats.reserved_bytes
         <<" kv_committed_bytes="<<c.kv_stats.committed_bytes
