@@ -1005,6 +1005,13 @@ public:
     void finish_request(){
         need(request_active_&&!active_,"mapped request retirement");
         request_active_=false;
+        if(operation_scores_){
+            const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
+            std::vector<std::uint32_t> scores(count);
+            ck(cudaMemcpy(scores.data(),operation_scores_,count*4,cudaMemcpyDeviceToHost));
+            for(auto& score:scores)score=roots::rax2::operation_memo::retire_priority(score);
+            ck(cudaMemcpy(operation_scores_,scores.data(),count*4,cudaMemcpyHostToDevice));
+        }
         if(!catalog_.adaptive_backfill)return;
         if(ready_){
             ready_->finish();heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);

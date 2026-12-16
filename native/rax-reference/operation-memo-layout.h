@@ -63,8 +63,15 @@ ROOTS_MEMO_HD inline void reward(std::uint32_t* scores,unsigned i){
 // reward actually repeated keys. Later one-off keys can use empty
 // slots, but cannot evict a better candidate merely by arriving later.
 inline constexpr std::uint32_t repeat_bit=0x80000000u;
+inline constexpr std::uint32_t observed_bit=0x40000000u;
+inline constexpr std::uint32_t priority_mask=0x3fffffffu;
 ROOTS_MEMO_HD inline std::uint32_t prefix_priority(std::uint64_t position){
-    return 0x7fffffffu-std::uint32_t(position<0x7ffffffeu?position:0x7ffffffeu);
+    return priority_mask-std::uint32_t(position<priority_mask-1?position:priority_mask-1);
+}
+// Keep proven reuse protected through the next request, but do not
+// allow a table to become permanently locked by historical hits.
+inline std::uint32_t retire_priority(std::uint32_t score)noexcept{
+    return (score&priority_mask)|((score&observed_bit)?repeat_bit:0u);
 }
 ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
         const std::uint32_t* scores,std::uint32_t priority,unsigned count){
@@ -76,8 +83,8 @@ ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
 }
 ROOTS_MEMO_HD inline void priority_reward(std::uint32_t* scores,unsigned index,std::uint32_t priority){
     if(!scores)return;
-    const auto old=scores[index]&~repeat_bit;
-    scores[index]=repeat_bit|(old>priority?old:priority);
+    const auto old=scores[index]&priority_mask;
+    scores[index]=repeat_bit|observed_bit|(old>priority?old:priority);
 }
 inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std::size_t output_words){
     // Canonical plans are much smaller. Bound the calculation even

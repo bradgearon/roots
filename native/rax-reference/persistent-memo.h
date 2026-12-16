@@ -507,7 +507,7 @@ class LegacyOperations {
 public:
     LegacyOperations(const fs::path& path,std::uint64_t source_bytes,std::uint64_t records,std::uint64_t stride):
         file_(path,std::ios::binary){
-        if(!file_||!records||!stride||stride>IndexedArchive::max_payload||
+        if(!file_||!records||stride<4||stride>IndexedArchive::max_payload||
             !read(0,h_.data(),sizeof(h_))||h_[0]!=IndexedArchive::magic||h_[1]!=1||
             h_[22]!=checksum(h_.data(),sizeof(h_)-8)||h_[13]!=source_bytes||
             h_[2]!=records||h_[3]!=stride||h_[6]!=IndexedArchive::header_bytes||

@@ -90,7 +90,9 @@ int main()try{
         unsigned retained=0;
         for(unsigned i=0;i<64;++i)retained+=access(i+1,i);
         need(retained>=48);
+        for(auto& score:rank)score=retire_priority(score);
         for(unsigned i=0;i<4096;++i)access(10000+i,i);
+        for(auto& score:rank)score=retire_priority(score);
         unsigned repeated=0;
         for(unsigned i=0;i<64;++i)repeated+=access(i+1,i);
         need(repeated>=retained);
