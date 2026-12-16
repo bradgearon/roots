@@ -20,7 +20,7 @@ static void fixture(const std::filesystem::path& path){
     constexpr unsigned d=32,h=8,nq=4,nk=2,ff=32;
     string("general.architecture","plamo3");integer("plamo3.embedding_length",d);integer("plamo3.block_count",2);
     integer("plamo3.attention.head_count",nq);integer("plamo3.attention.head_count_kv",nk);integer("plamo3.feed_forward_length",ff);
-    integer("plamo3.attention.key_length",h);integer("plamo3.context_length",32);integer("plamo3.attention.sliding_window",2);
+    integer("plamo3.attention.key_length",h);integer("plamo3.context_length",128);integer("plamo3.attention.sliding_window",2);
     integer("plamo3.attention.sliding_window_pattern",2);scalar("plamo3.attention.layer_norm_rms_epsilon",1e-6f);
     scalar("plamo3.rope.freq_base",10000);scalar("plamo3.rope.freq_base_swa",1000);
     string("plamo3.rope.scaling.type","yarn");scalar("plamo3.rope.scaling.factor",2);integer("plamo3.rope.scaling.original_context_length",16);
@@ -105,7 +105,43 @@ static std::vector<std::vector<float>> cpu_fixture(const std::filesystem::path& 
     for(auto& v:result)check(*std::max_element(v.begin(),v.end())>*std::min_element(v.begin(),v.end()),"degenerate logits");
     std::cout<<"roots_plamo_fixture=yes native_graph=yes tokenizer=yes local_global_kv=yes cpu_rax_calls="<<cpu.rax_calls()<<"\n";return result;
 }
+static void check_logits(const std::vector<std::vector<float>>& a,const std::vector<std::vector<float>>& b){
+    check(a.size()==b.size(),"elastic logit positions");
+    for(size_t i=0;i<a.size();++i){
+        check(a[i].size()==b[i].size(),"elastic logit extent");
+        for(size_t j=0;j<a[i].size();++j)
+            check(std::isfinite(a[i][j])&&std::abs(a[i][j]-b[i][j])<=0.003+0.003*std::abs(b[i][j]),"elastic logit parity");
+    }
+}
+static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
+    namespace ep=roots::rax2::elastic;
+    const auto selection=ep::parse("gpu@auto+elastic+workers");
+    check(selection.automatic_budget&&selection.elastic&&selection.workers,"desktop selection");
+    auto plan=ep::partition(100,18,1800,720,256,1.0);
+    uint64_t rows=0,gpu=0;
+    for(auto p:plan){check(p.row==rows,"elastic row coverage");rows+=p.rows;if(p.gpu)gpu+=p.rows;}
+    check(rows==100&&gpu==40,"largest-fit spill partition");
+    rt::plamo::Resident resident(path,"cpu@auto+elastic+workers",32*ep::mib,4,64,std::cout);
+    check(resident.session().model().batch_capacity()==64,"largest-fit microbatch");
+    auto actual=inspect(resident.session());check_logits(actual,ref);
+    check(resident.execution().cpu_rows()>0&&resident.execution().gpu_rows()==0&&resident.memory().ram_used>0,"elastic RAM execution");
+    std::cout<<"roots_plamo_elastic_cpu=yes largest_batch=64 row_spill=yes"<<std::endl;
+}
 #ifdef ROOTS_MOBILE_VULKAN
+static void elastic_gpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref,const rt::dma::VulkanDevice& device){
+    namespace er=rt::elastic;
+    mem::fabric f;rt::dma::map_ram(f,"ram",16ull*1024*1024);device.map(f,"vk-scratch",1024*1024);
+    auto pool=std::make_shared<er::Pool>();pool->gpu=device.weight_provider();
+    pool->ram_cap=pool->gpu_cap=pool->total_cap=16ull*1024*1024;
+    pool->fraction=.5;pool->gpu_range=1024; // force multiple row chunks
+    er::Placement place(f,pool);er::Provider p(f,4,device,"vk-scratch",1024*1024,device.storage_range());
+    rt::plamo::Session session(path,f,"ram",p,64,64,[&](auto type,auto cols){return place.endpoint(type,cols);});
+    check_logits(inspect(session),ref);
+    check(pool->gpu_used&&pool->ram_used&&p.cpu_rows()&&p.gpu_rows()&&p.overlap_calls(),"actual CPU/GPU overlap");
+    std::cout<<"roots_plamo_elastic_split=yes overlap_calls="<<p.overlap_calls()
+             <<" cpu_rows="<<p.cpu_rows()<<" gpu_rows="<<p.gpu_rows()
+             <<" subgroup="<<device.subgroup_size()<<std::endl;
+}
 static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref){
     std::unique_ptr<rt::dma::VulkanDevice> d;
     try{d=std::make_unique<rt::dma::VulkanDevice>();}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 77;}
@@ -118,6 +154,7 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
         check(e<=0.003+0.003*std::abs(ref[i][j]),"PLaMo CPU/GPU logit parity");
     }
     std::cout<<"roots_plamo_vulkan_fixture=yes gpu_dispatches="<<gpu.gpu_calls()<<" peak_logit_error="<<peak<<"\n";
+    elastic_gpu_fixture(path,ref,*d);
     return 0;
 }
 #endif
@@ -128,6 +165,7 @@ int main(int argc,char** argv)try{
         auto path=std::filesystem::path(argv[2]);fixture(path);
         struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;std::filesystem::remove(p,ec);}} cleanup{path};
         auto ref=cpu_fixture(path);
+        elastic_cpu_fixture(path,ref);
         if(argc==4){
 #ifdef ROOTS_MOBILE_VULKAN
             if(std::string(argv[3])=="vulkan")return gpu_fixture(path,ref);
@@ -151,7 +189,7 @@ int main(int argc,char** argv)try{
         }
         rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout);
         auto& s=resident.session();auto& execution=resident.execution();
-        std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\\n"<<std::flush;
+        std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
         auto p=rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
         using clock=std::chrono::steady_clock;
         const auto started=clock::now();auto last=started;
