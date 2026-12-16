@@ -1,0 +1,27 @@
+# Vulkan-only real-model math replay
+
+This diagnostic uses the pinned GGML **Vulkan** backend as the stock baseline. CUDA is not configured, compiled, loaded, or required. A stock decode at three context lengths captures unaliased GPU-resident real model weights, activations, and post-position Q/K/V/masks from the GGUF, then releases the full model. Bounded operand snapshots are replayed through standalone stock Vulkan graphs and the native RAX GLSL/SPIR-V candidates. No synthetic weights, random activations, persistent memo, or full-model token-generation timing is used to rank the candidates.
+
+## Windows
+
+With Vulkan SDK (including glslc), CMake, Visual Studio, and a clean pinned b11960 upstream checkout:
+
+```powershell
+cmake -S native/rax-vulkan-math -B build/rax-vulkan-math -G "Visual Studio 17 2022" -A x64 -DROOTS_LLAMA_SOURCE=U:/llama-roots-stock
+cmake --build build/rax-vulkan-math --config Release --target roots-rax-vulkan-math --parallel 8
+.\build\rax-vulkan-math\Release\roots-rax-vulkan-math.exe $gemma 0 20 999
+```
+
+Arguments after GGUF: Vulkan device index, repeated operations per pass, GPU layer count. Run with a GGUF that fits the selected GPU. GPU name must uniquely identify the same physical device for stock and candidate. The context is 2048 tokens, with samples taken after stock prefixes of 64, 256, and 1024 tokens. Unsupported shapes and aliased inputs are skipped; missing any operation family or a failed sample exits nonzero.
+
+## Implementation and measurement
+
+- Tensor: reuse Roots' packed-weight subgroup projection shader, including Q6_K; one subgroup per output row. FP32 arithmetic is compared against stock and a double-precision sampled-row oracle.
+- Scalar: native subgroup RMS normalization with a workgroup reduction and shared scale.
+- KV mesh: native packed F16/F32/Q8_0 payload reads, GQA, masks, softcap and optional sinks; up to 128 rows per tile, stable unpruned partial states, separate bounded merge for multiple segments.
+- Device-local storage uses Vulkan transfer queues for upload when a dedicated family exists, with concurrent buffer sharing and an explicit semaphore handoff to compute. This is not proof of direct NVMe-to-VRAM or physical DMA engine overlap. No transfer or upload time is included in replay measurements.
+- Cooperative matrix extension presence is reported, not enabled. Cooperative matrices and integer-dot specializations are separate candidates requiring feature checks and qualification; neither is needed for subgroup execution.
+- Compare stock and candidate **submit-to-retirement wall time**. Candidate Vulkan GPU timestamps are supplementary, not compared against stock wall time. Both operate on resident data. Stock graph preparation and candidate pipeline creation are excluded. Candidate reuses a recorded command buffer; stock uses its ordinary graph API. Host-side copies at capture/replay boundaries are diagnostic only, not a claim of an integrated zero-copy decoder.
+- Report captured-stock versus replay-stock control, candidate/stock bit equality, relative L2 and a float64 arithmetic reference (all scalar/mesh outputs, four sampled projection rows). An isolated win is a math-accurate candidate with a consistent control and >3% lower wall latency. It does not establish bitwise parity or end-to-end model speed. Do not enable production routes from this result alone.
+
+The original CUDA engine remains untouched by this Vulkan diagnostic. Native Vulkan live-cache ownership, persistent operation memo and end-to-end execution still need separate integration/qualification. The new shaders and executable require build/run on an actual Vulkan SDK/GPU.

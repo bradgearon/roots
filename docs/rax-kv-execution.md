@@ -116,3 +116,7 @@ The two branches had separately implemented per-tensor persistence. Use the stre
 ### Parallel mesh math candidate
 
 The original mesh partitions every two rows across producer, scorer and accumulator warps, paying a CTA barrier each clock. The alternative `kv_mesh::launch_parallel` shares the work among all warps: up to 128 rows per tile, direct packed K/V reads, one block maximum/mass reduction, one numerator integration and one set of segment rescaling factors. It preserves exact unpruned attention semantics, masked VMM safety, GQA, supported F16/F32/Q8_0 formats and sinks. It changes floating point order; the existing production policy is unchanged. The CUDA mesh oracle runs both candidates over the same fixtures. The parallel candidate is reserved for the math replay probe until measured qualification.
+
+## Vulkan-first isolated mathematical replay
+
+See [Vulkan real-model math replay](../native/rax-vulkan-math/README.md). The independent Vulkan-only target compares original packed model tensors, RMS reductions, and post-position Q/K/V from stock Vulkan execution with RAX subgroup compute shaders. Transfer queues provide device-local uploads with explicit queue synchronization. Cooperative matrix availability is reported separately; it is not a dependency or an implemented fast path. The CUDA experiments remain available as historical controls but are not used by this target. No decoder-wide speed or quality claim follows from isolated math results.
