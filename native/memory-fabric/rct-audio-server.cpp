@@ -81,7 +81,7 @@ public:
         std::wstring cmd;
         for(auto& arg:args){if(!cmd.empty())cmd+=L' ';cmd+=quote(arg);}
         PROCESS_INFORMATION pi{};
-        checked(CreateProcessW(nullptr,cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_SUSPENDED,
+        checked(CreateProcessW(nullptr,cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_SUSPENDED|CREATE_NEW_PROCESS_GROUP,
                                nullptr,nullptr,&si.StartupInfo,&pi),"start resident Roots controller");
         process_.reset(pi.hProcess);thread.reset(pi.hThread);
         if(!AssignProcessToJobObject(job_.h,process_.h)){auto error=GetLastError();TerminateProcess(process_.h,1);SetLastError(error);checked(false,"assign audio process job");}
@@ -103,7 +103,8 @@ public:
     ~channel(){
         if(healthy_){try{write("Q",1);}catch(...){}}
         input_.reset();
-        if(process_.h)WaitForSingleObject(process_.h,3000);
+        if(process_.h&&WaitForSingleObject(process_.h,60000)==WAIT_TIMEOUT)
+            std::fprintf(stderr,"roots_audio_shutdown=timeout persistent_archive_may_have_pending_records=yes\n");
         job_.reset();
     }
     bool healthy()const{return healthy_.load();}
