@@ -597,31 +597,63 @@ public:
     std::vector<Token> tokenize_history(std::string_view json,unsigned requested){
         chat_render_candidate_.clear();
         auto history_tokens=[&](const std::string& rendered){
-            // For a proven identical rendered prefix and a real Gemma
-            // turn separator, tokenize only the new suffix. Never decode
-            // and re-tokenize already sampled BPE tokens; different valid
-            // segmentation of the same text would invalidate resident KV.
-            if(!catalog_.fixed_resident()&&!live_chat_rendered_.empty()&&
-                rendered.size()>live_chat_rendered_.size()&&
-                rendered.compare(0,live_chat_rendered_.size(),live_chat_rendered_)==0&&
-                !live_chat_all_tokens_.empty()){
-                const std::string_view suffix(rendered.data()+live_chat_rendered_.size(),
-                    rendered.size()-live_chat_rendered_.size());
-                if(suffix.starts_with("<turn|>")){
+            chat_render_candidate_.clear();
+            // Retain actual sampled IDs across a vocabulary-proven turn
+            // boundary, independent of architecture/template marker spelling.
+            // Re-tokenizing an already generated BPE string can change its
+            // segmentation and turn a long cached conversation into prefill.
+            if(!catalog_.fixed_resident()&&!live_chat_rendered_.empty()&&!live_chat_all_tokens_.empty()){
+                auto prefix=std::string_view(live_chat_rendered_);
+                const auto whitespace=[](char c){return c==' '||c=='\t'||c=='\r'||c=='\n';};
+                // Some embedded templates trim only terminal assistant
+                // whitespace. Preserve the already sampled bytes in live KV
+                // when the remaining suffix is a verified turn boundary.
+                auto matched=prefix.size();
+                while(matched&&whitespace(prefix[matched-1])&&
+                      (rendered.size()<=matched||rendered.compare(0,matched,prefix.data(),matched)!=0))--matched;
+                if(matched&&rendered.size()>matched&&rendered.compare(0,matched,prefix.data(),matched)==0){
+                    auto suffix=std::string_view(rendered).substr(matched);
                     std::vector<Token> tail(suffix.size()+64);
-                    const auto n=llama_tokenize(vocab_,suffix.data(),int(suffix.size()),
+                    const int n=llama_tokenize(vocab_,suffix.data(),int(suffix.size()),
                         tail.data(),int(tail.size()),false,true);
-                    char boundary[64]{};
-                    if(n>0&&std::size_t(n)<=tail.size()&&
-                        llama_token_to_piece(vocab_,tail.front(),boundary,sizeof(boundary),0,true)==7&&
-                        std::string_view(boundary,7)=="<turn|>"&&
-                        live_chat_all_tokens_.size()+std::size_t(n)<=capacity_){
-                        auto ids=live_chat_all_tokens_;
-                        ids.insert(ids.end(),tail.begin(),tail.begin()+n);
-                        return ids;
+                    if(n>0&&std::size_t(n)<=tail.size()&&live_chat_all_tokens_.size()+std::size_t(n)<=capacity_){
+                        // Permit literal whitespace before a control or
+                        // user-defined special token (e.g. Laguna, Gemma,
+                        // ChatML). Require its exact spelling in the suffix.
+                        std::size_t offset=0;bool boundary=false;
+                        for(int j=0;j<n&&!boundary;++j){
+                            char bytes[512]{};
+                            const auto k=llama_token_to_piece(vocab_,tail[j],bytes,sizeof(bytes),0,true);
+                            if(k<=0||std::size_t(k)>suffix.size()-offset||
+                               suffix.substr(offset,std::size_t(k))!=std::string_view(bytes,std::size_t(k)))break;
+                            const auto attr=llama_vocab_get_attr(vocab_,tail[j]);
+                            if((attr&(LLAMA_TOKEN_ATTR_CONTROL|LLAMA_TOKEN_ATTR_USER_DEFINED))||
+                               llama_vocab_is_eog(vocab_,tail[j])){boundary=true;break;}
+                            if(!std::all_of(bytes,bytes+k,whitespace))break;
+                            offset+=std::size_t(k);
+                        }
+                        if(boundary){
+                            // Verify the entire suffix decodes losslessly,
+                            // not merely that the first marker looks right.
+                            std::vector<char> decoded(suffix.size()+64);
+                            const auto k=llama_detokenize(vocab_,tail.data(),n,decoded.data(),int(decoded.size()),false,true);
+                            if(k>=0&&std::size_t(k)==suffix.size()&&
+                                std::string_view(decoded.data(),std::size_t(k))==suffix){
+                                auto ids=live_chat_all_tokens_;
+                                ids.insert(ids.end(),tail.begin(),tail.begin()+n);
+                                std::cout<<"rax_chat_suffix_reuse=yes previous_tokens="<<live_chat_all_tokens_.size()
+                                    <<" suffix_tokens="<<n<<" template_trimmed_bytes="<<prefix.size()-matched
+                                    <<" boundary=vocabulary_special"<<std::endl;
+                                // The canonical template text remains the
+                                // comparison identity; sampled IDs stay live.
+                                return ids;
+                            }
+                        }
                     }
                 }
             }
+            if(!live_chat_all_tokens_.empty())
+                std::cout<<"rax_chat_suffix_reuse=no reason=template_or_token_boundary_changed"<<std::endl;
             return tokenize_formatted(rendered);
         };
         if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
@@ -637,7 +669,7 @@ public:
             try{
                 auto ids=history_tokens(rendered);
                 if(ids.size()<capacity_&&reserve<=capacity_-ids.size()){
-                    chat_render_candidate_=std::move(rendered);return ids;
+                    if(chat_render_candidate_.empty())if(chat_render_candidate_.empty())chat_render_candidate_=std::move(rendered);return ids;
                 }
             }catch(const RequestError&){}
         }
@@ -680,29 +712,33 @@ private:
         const auto before=roots_kv_vmm_query(kv_owner_.get());
         if(token_count<=before.prepared_cells)return;
         const unsigned cells=unsigned((token_count+255)/256*256);
-        const auto required=roots_kv_vmm_required(kv_owner_.get(),cells);
-        if(required==SIZE_MAX)throw RequestError("KV commitment plan failed");
-        if(required){
-            const auto limits=policy::runtime_limits(limits_,rule_);
-            auto free=free_gpu();
-            const auto available=free>limits.floor?free-limits.floor:0;
-            if(required>available){
-                auto* mapped=dynamic_cast<MappedExecutor*>(executor);
-                if(mapped&&mapped->elastic_pool()){
-                    const auto one=catalog_.specs.front().expert_bytes;
-                    const auto pool=mapped->pool_bytes();
-                    const auto deficit=required-available;
-                    const auto slots=deficit/one+(deficit%one!=0);
-                    const auto target=slots>=pool/one?0:pool-slots*one;
-                    mapped->resize_pool(target);
-                    free=free_gpu();
-                }
+        const auto limits=policy::runtime_limits(limits_,rule_);
+        auto* mapped=dynamic_cast<MappedExecutor*>(executor);
+        bool committed=false;
+        // Windows allocation granularity, driver bookkeeping and free
+        // VRAM samples may move during KV page commitment. Reclaim clean
+        // expert copies with margin, retry only at a retired token boundary.
+        for(unsigned attempt=0;attempt<4;++attempt){
+            const auto required=roots_kv_vmm_required(kv_owner_.get(),cells);
+            if(required==SIZE_MAX)throw RequestError("KV commitment plan failed");
+            auto free=roots::rax2::dense_memory::sample(free_gpu()).available();
+            const auto margin=(64ull<<20)*(attempt+1);
+            const auto target_free=policy::add_saturated(limits.floor,policy::add_saturated(required,margin));
+            if(free<target_free&&mapped&&mapped->elastic_pool()){
+                const auto one=catalog_.specs.front().expert_bytes;
+                const auto pool=mapped->pool_bytes();
+                const auto deficit=target_free-free;
+                const auto slots=deficit/one+(deficit%one!=0);
+                const auto target=slots>=pool/one?0:pool-slots*one;
+                if(target<pool)mapped->resize_pool(target);
+                free=roots::rax2::dense_memory::sample(free_gpu()).available();
             }
             if(free<limits.floor||required>free-limits.floor)
                 throw RequestError("insufficient VRAM for additional resident KV pages");
+            if(roots_kv_vmm_commit(kv_owner_.get(),cells)){committed=true;break;}
+            if(!mapped||!mapped->elastic_pool()||!mapped->pool_bytes())break;
         }
-        if(!roots_kv_vmm_commit(kv_owner_.get(),cells))
-            throw RequestError("Roots KV physical page commitment failed");
+        if(!committed)throw RequestError("Roots KV physical page commitment failed");
         const auto after=roots_kv_vmm_query(kv_owner_.get());
         std::cout<<"rax_kv_growth=yes prepared_cells="<<after.prepared_cells
             <<" added_bytes="<<after.committed_bytes-before.committed_bytes

@@ -2019,6 +2019,11 @@ def run_resident(a):
                 log("roots_resident_generation="+json.dumps(telemetry))
                 first=f"  |  first {first_token/1000:.2f}s" if first_token is not None else ""
                 print(f"\n\n ROOTS  /  {telemetry['tokens_per_second']:.1f} tok/s  |  {result['tokens_predicted']} tokens{first}\n",flush=True)
+                print(f" KV reused {telemetry.get('prefill_tokens_reused',0)} / {result['tokens_evaluated']} prompt tokens"
+                      f"  |  new prefill {telemetry.get('prefill_ms',0):.0f} ms"
+                      f"  |  GPU expert hits {telemetry.get('expert_gpu_hit_rate',0)*100:.1f}%"
+                      f"  |  operation memo {telemetry.get('operation_memo_hits',telemetry.get('dense_memo_hits',0))}"
+                      f"/{telemetry.get('operation_memo_lookups',telemetry.get('dense_memo_lookups',0))}\n",flush=True)
                 if not result["stop"]:
                     reason="context capacity reached; relaunch with --context N" if not tokens else "explicit response limit reached; /tokens auto removes it"
                     print(" ["+reason+"]\n",flush=True)

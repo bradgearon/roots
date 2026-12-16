@@ -194,7 +194,7 @@ int main(int argc,char** argv)try{
                 n=prediction_budget(n,tokens.size(),model.context_capacity());
                 reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{}));
             }catch(const ChatTemplateError&){error("chat_template_unsupported");}
-            catch(const RequestError&){error("invalid_request");}
+            catch(const RequestError& e){std::cerr<<"rax_request_rejected=yes reason="<<e.what()<<std::endl;error("invalid_request");}
         }
         return 0;
     }
@@ -303,8 +303,12 @@ int main(int argc,char** argv)try{
                     }
                     n=prediction_budget(n,tokens.size(),model.context_capacity());
                     reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history"));
+                    // Publish the completed turn's learned expert memo
+                    // while the user reads the answer. A subsequent turn
+                    // sees the warmed cache without a model reload.
+                    executor.warm_ready_profile("post_request");
                 }catch(const ChatTemplateError&){error("chat_template_unsupported");}
-                catch(const RequestError&){error("invalid_request");}
+                catch(const RequestError& e){std::cerr<<"rax_request_rejected=yes reason="<<e.what()<<std::endl;error("invalid_request");}
                 // Device/graph/ownership errors terminate the child. No
                 // continued decode with unqualified or unbacked weights.
             }

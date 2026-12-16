@@ -113,9 +113,16 @@ public:
     // Version and geometry are part of the enclosing model identity.
     // Only heat and transition counts; no prompt tokens or addresses.
     std::size_t profile_bytes()const noexcept{return heat_.size()*8+transitions_.size()*4;}
-    std::vector<std::uint8_t> profile()const{
+    std::vector<std::uint8_t> profile(bool include_current=false)const{
         std::vector<std::uint8_t> out(profile_bytes());
-        std::memcpy(out.data(),heat_.data(),heat_.size()*8);
+        if(include_current&&active_){
+            // Snapshot the learned counts without ending the request,
+            // mutating its rank or resetting observations.
+            for(std::size_t i=0;i<heat_.size();++i){
+                const auto h=add(heat_[i]/2,current_[i]);
+                std::memcpy(out.data()+i*8,&h,8);
+            }
+        }else std::memcpy(out.data(),heat_.data(),heat_.size()*8);
         if(!transitions_.empty())std::memcpy(out.data()+heat_.size()*8,transitions_.data(),transitions_.size()*4);
         return out;
     }
