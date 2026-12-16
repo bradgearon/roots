@@ -102,6 +102,9 @@ class ResidentModel {
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
     std::unique_ptr<roots::rax2::persist::Store> persistent_;
+    std::filesystem::path operation_import_archive_;
+    std::string operation_family_identity_;
+    unsigned operation_import_slots_=0;
     bool memo_qualified_=false;
     std::uint64_t memo_hits_=0,memo_reused_tokens_=0;
     const llama_vocab* vocab_=nullptr;
@@ -459,21 +462,34 @@ public:
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
-                const auto slots=roots::rax2::operation_memo::slots_for(limit,catalog_.specs.size(),stride);
+                const auto* fixed_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_FIXED");
+                const bool fixed=(package&&*package)||(fixed_setting&&std::string_view(fixed_setting)=="1");
+                // Expert slabs have not been allocated yet. Reserve their
+                // full worst-case bytes, plus configurable OS headroom.
+                const auto memory=roots::rax2::dense_memory::sample(free_gpu());
+                const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
+                const auto reserve=policy::add_saturated(catalog_.weight_bytes,
+                    reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
+                const auto physical=std::min(memory.ram_available,memory.commit_available);
+                const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
+                const auto fit=roots::rax2::operation_memo::context_capacity(limit,available,
+                    catalog_.specs.size(),stride,capacity,fixed);
+                const auto slots=fit.slots;
+                catalog_.operation_memo_target_slots=fit.target_slots;
+                catalog_.operation_memo_pressure_limited=fit.pressure_limited;
                 if(!slots){
-                    // An optional memo must not prevent a valid larger
-                    // catalog from running. An explicit inadequate budget
-                    // remains an actionable configuration error.
-                    need(!setting,"operation memo budget cannot hold one record per projection");
-                    std::cout<<"rax_operation_memo_configured=no reason=insufficient_budget"
-                        <<" projections="<<catalog_.specs.size()<<" budget_bytes="<<limit<<std::endl;
+                    throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
                     catalog_.operation_memo_slots=slots;
                     catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
                     std::cout<<"rax_operation_memo_configured=yes slots_per_tensor="<<slots
                         <<" ram_bytes="<<catalog_.operation_memo_bytes
-                        <<" replay_window_tokens="<<roots::rax2::operation_memo::replay_window(slots)
-                        <<" budget_policy="<<(setting?"explicit":"bounded_default")<<std::endl;
+                        <<" target_slots_per_tensor="<<fit.target_slots
+                        <<" context_tokens="<<capacity<<" requested_bytes="<<limit
+                        <<" available_ram_after_experts="<<available
+                        <<" ram_pressure_limited="<<(fit.pressure_limited?"yes":"no")
+                        <<" budget_policy="<<(fixed?"fixed":"context_adaptive")
+                        <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
@@ -588,10 +604,43 @@ public:
                 // so it need not force a second full-model read on startup.
                 const auto hint_key=(!explicit_owner)?source_->routing_profile_identity():std::string{};
                 const bool hint_only=!records&&!memo_&&!hint_key.empty();
+                // A capacity family binds the exact same model bytes,
+                // numerical ABI, selected projections and execution settings.
+                // Capacity alone can change, so sibling archives may be
+                // rehashed without importing unqualified arithmetic.
+                const bool family=records&&!explicit_owner;
+                const auto family_key=family?make_key(0)+"|operation-capacity-family-v1|kv="+
+                    std::to_string(memo_?memo_->limit():0):key;
                 const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key,numerical_build):
-                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,key,numerical_build);
+                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,family_key,numerical_build);
+                auto cache_dir=dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{};
+                if(family){
+                    operation_family_identity_=id;
+                    const auto root=cache_dir;
+                    cache_dir/="slots-"+std::to_string(catalog_.operation_memo_slots);
+                    // Select the most recently written sibling of a
+                    // different capacity. The full archive header is
+                    // independently checked when actually importing.
+                    std::error_code ec;
+                    std::filesystem::file_time_type newest{};
+                    for(std::filesystem::directory_iterator it(root,ec),end;!ec&&it!=end;it.increment(ec)){
+                        const auto name=it->path().filename().string();
+                        if(!name.starts_with("slots-"))continue;
+                        unsigned old_slots=0;
+                        try{old_slots=decimal(std::string_view(name).substr(6),1,UINT32_MAX);}
+                        catch(const std::exception&){continue;}
+                        if(old_slots==catalog_.operation_memo_slots)continue;
+                        const auto candidate=it->path()/"model.rax";
+                        std::error_code probe;
+                        if(!std::filesystem::is_regular_file(candidate,probe)||probe)continue;
+                        const auto time=std::filesystem::last_write_time(candidate,probe);
+                        if(!probe&&(operation_import_archive_.empty()||time>newest)){
+                            newest=time;operation_import_archive_=candidate;operation_import_slots_=old_slots;
+                        }
+                    }
+                }
                 persistent_=std::make_unique<roots::rax2::persist::Store>(
-                    dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{},records,
+                    cache_dir,records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
@@ -611,7 +660,12 @@ public:
                     }
                     persistent_->mark_profile_restored(restored);
                 }
-                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
+                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")
+                    <<" numerical_build="<<(numerical_build.empty()?std::string_view("whole_host"):numerical_build)
+                    <<" memo_slots_per_tensor="<<catalog_.operation_memo_slots<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
+                // Keep the actual filesystem path readable even when it
+                // contains spaces. The protocol status uses the hex key.
+                std::cout<<"rax_persistent_archive_path "<<persistent_->archive_path()<<std::endl;
             }catch(const std::exception& e){
                 persistent_.reset();
                 if(explicit_owner)throw; // never silently discard a selected package
@@ -897,8 +951,7 @@ private:
                 dense_memo_->set_window(position>=input.size()-1&&
                     position-(input.size()-1)<dense_memo_->window()&&
                     !roots::rax2::cognition::active);
-            if(executor&&position==input.size()-1)executor->memo_answer_boundary();
-            grow_live_kv(executor,position+1);
+             grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
             if(auto* trace=roots::rax2::cognition::active;
@@ -1883,6 +1936,10 @@ private:
             out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
             out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*epoch.active_experts(),
             "request expert accounting");
+        if(epoch.operation_memo_slots)
+            need(out.operation_memo_bypassed_nodes==0&&
+                out.operation_memo_lookups==out.expert_slots/epoch.active_experts(),
+                "enabled operation memo must cover every executed routed projection");
         return out;
     }
 public:
@@ -2158,12 +2215,24 @@ public:
                 executor.clear_operations();
                 if(persistent_)try{
                     executor.restore_operations();
+                    if(!persistent_->op_restored()&&operation_import_slots_&&!operation_import_archive_.empty()){
+                        try{
+                            roots::rax2::persist::IndexedArchive old(operation_import_archive_,
+                                std::uint64_t(operation_import_slots_)*catalog_.specs.size(),
+                                catalog_.operation_memo_bytes/(std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size()),
+                                memo_?memo_->limit():0,ready_?ready_->profile_bytes():0,
+                                operation_family_identity_,catalog_.file_bytes);
+                            executor.import_operations(old,operation_import_slots_);
+                        }catch(const std::exception& e){
+                            std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
+                        }
+                    }
                     if(memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
                     });
-                }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore\n";}
+                }catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;}
             }
             fn(epoch,executor);
             if(persistent_)try{
@@ -2226,6 +2295,9 @@ public:
             <<" operation_memo_bytes="<<catalog_.operation_memo_bytes
             <<" operation_memo_qualified="<<(qualified_&&catalog_.operation_memo_slots?"yes":"no")
             <<" operation_memo_slots_per_tensor="<<catalog_.operation_memo_slots
+            <<" operation_memo_target_slots="<<catalog_.operation_memo_target_slots
+            <<" operation_memo_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
+            <<" operation_memo_policy="<<(catalog_.operation_memo_slots?"all_projections_all_tokens":"disabled")
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()
             <<" operation_memo_bypassed_nodes="<<executor.memo_bypassed_nodes()
@@ -2243,6 +2315,10 @@ public:
             <<" persistent_cache="<<(persistent_?"yes":"no")
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
+            <<" persistent_operation_records_imported="<<executor.imported_operations()
+            <<" persistent_operation_records_indexed="<<(persistent_?persistent_->operation_restore_report().indexed:0)
+            <<" persistent_operation_records_rejected="<<(persistent_?persistent_->operation_restore_report().rejected:0)
+            <<" persistent_operation_index_unreadable="<<(persistent_?persistent_->operation_restore_report().unreadable_index_words:0)
             <<" persistent_operation_records_saved="<<(persistent_?persistent_->op_saved():0)
             <<" persistent_archive_bytes="<<(persistent_?persistent_->archive_bytes():0)
             <<" persistent_archive_bound="<<(persistent_?persistent_->archive_bound():0)

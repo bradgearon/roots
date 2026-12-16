@@ -66,7 +66,8 @@ struct Catalog {
     const char* model_route()const noexcept{return routed_resident?"routed_resident":dense?"dense":"paged_routed";}
     std::vector<std::uint64_t> dense_layer_bytes;
     std::uint64_t dense_output_bytes=0,dense_kv_token_bytes=0;
-    unsigned reference_layers=0,operation_memo_slots=0;
+    unsigned reference_layers=0,operation_memo_slots=0,operation_memo_target_slots=0;
+    bool operation_memo_pressure_limited=false;
     std::uint64_t operation_memo_bytes=0,partial_memo_budget=0;
     unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
     unsigned active_experts()const noexcept{return specs.empty()?0:specs.front().ready_plan.slots;}
@@ -334,8 +335,7 @@ static std::string key(const Spec& s,unsigned id){return s.name+":"+std::to_stri
 // exact graph validation. Token boundaries are explicit retirement points.
 struct Executor {
     virtual ~Executor()=default;
-    virtual void memo_answer_boundary(){}
-    virtual void begin_token(){}
+     virtual void begin_token(){}
     virtual void execute(const Spec&,ggml_backend_t,ggml_tensor*,const rt::RoutedPlan&)=0;
     virtual void finish_token(){}
 };

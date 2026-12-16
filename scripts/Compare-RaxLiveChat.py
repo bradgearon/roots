@@ -21,11 +21,14 @@ def main():
     p.add_argument("--min-tps", type=float, default=0)
     p.add_argument("--memo-mib", type=int, default=256)
     p.add_argument("--disk-disabled", action="store_true", help="Prove live replay without persistent records")
+    p.add_argument("--fixed-memo", action="store_true", help="Test eviction under the exact requested small RAM budget")
     p.add_argument("--max-next-first-ms", type=float, default=3000)
     a = p.parse_args()
     a.log.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ROOTS_RAX_KV_VMM="1", ROOTS_RAX_PROMPT_MEMO_MIB="0",
                ROOTS_RAX_OPERATION_MEMO_MIB=str(a.memo_mib))
+    if a.fixed_memo:
+        env["ROOTS_RAX_OPERATION_MEMO_FIXED"]="1"
     if a.disk_disabled:
         env.pop("ROOTS_RAX_PERSIST_ARCHIVE", None)
         env["ROOTS_RAX_PERSIST_DIR"]="0"
@@ -40,6 +43,12 @@ def main():
             if a.disk_disabled:
                 assert decoder.status_data.get("persistent_operation_records_restored",0)==0, decoder.status_data
             assert decoder.status_data.get("operation_memo_bytes",0)>0, decoder.status_data
+            assert decoder.status_data.get("operation_memo_policy")=="all_projections_all_tokens",decoder.status_data
+            active=decoder.status_data["active_experts"]
+            def check_coverage(result):
+                t=result["telemetry"]
+                assert t.get("operation_memo_bypassed_nodes")==0,t
+                assert t["operation_memo_lookups"]*active==t["expert_slots"],t
             for prompt in ("Write a C# class that collects a series of times.",
                            "Write a calendar class that uses the preceding class."):
                 history.append(dict(role="user", content=prompt))
@@ -50,6 +59,7 @@ def main():
                         first.append((time.monotonic()-start)*1000)
                 result = decoder.complete(dict(messages=history, prompt_mode="chat",
                                                n_predict=a.tokens, temperature=0), on_token=token)
+                check_coverage(result)
                 history.append(dict(role="assistant", content=result["content"]))
                 telemetry = dict(result["telemetry"], first_token_ms=first[0] if first else None,
                                  tokens_evaluated=result["tokens_evaluated"])
@@ -62,6 +72,7 @@ def main():
                            n_predict=min(64, a.tokens), temperature=0)
             cold = decoder.complete(request)
             warm = decoder.complete(request)
+            check_coverage(cold);check_coverage(warm)
             assert cold["tokens"] == warm["tokens"], "operation memo replay changed tokens"
             metrics = warm["telemetry"]
             assert metrics.get("operation_memo_lookups", 0) > 0, "operation memo not active"
@@ -73,6 +84,7 @@ def main():
             decoder.complete(dict(prompt="Explain why the sky appears blue.", prompt_mode="chat",
                                   n_predict=min(16,a.tokens), temperature=0))
             again=decoder.complete(request)
+            check_coverage(again)
             retained=again["telemetry"]
             assert cold["tokens"]==again["tokens"], "intervening request changed replay tokens"
             assert retained.get("operation_memo_hits",0)>0, "live memo lost prior request after intervening work"

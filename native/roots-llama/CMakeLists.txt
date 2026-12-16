@@ -559,15 +559,21 @@ if(ROOTS_LLAMA_RAX_PROBE)
     # standalone build updates the archive. Never compile its .cu again.
     target_link_libraries(rax-live-probe PRIVATE "${ROOTS_LLAMA_RAX_RUNTIME_LIB}")
     target_link_libraries(roots-rax-host PRIVATE "${ROOTS_LLAMA_RAX_RUNTIME_LIB}")
+    set(rax_numerical_runtime "${ROOTS_LLAMA_RAX_RUNTIME_LIB}")
     message(STATUS "RAX probe: reusing prebuilt runtime: ${ROOTS_LLAMA_RAX_RUNTIME_LIB}")
   else()
     enable_language(CUDA)
-    target_sources(rax-live-probe PRIVATE ../rax-reference/rax-runtime.cu)
-    set_target_properties(rax-live-probe PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
-    target_sources(roots-rax-host PRIVATE ../rax-reference/rax-runtime.cu)
-    set_target_properties(roots-rax-host PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
-    roots_rax_native_cache(rax-live-probe)
-    roots_rax_native_cache(roots-rax-host)
+    # Compile numerical CUDA code once, independently from the host's
+    # persistence/console/worker logic. Hash the actual linked library
+    # for cache compatibility, including this normal in-tree build.
+    add_library(roots-rax-live-numerics STATIC ../rax-reference/rax-runtime.cu)
+    set_target_properties(roots-rax-live-numerics PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    target_compile_definitions(roots-rax-live-numerics PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN ROOTS_LLAMA_LIVE_GRAPH ROOTS_LLAMA_WEIGHT_VMM)
+    target_link_libraries(roots-rax-live-numerics PRIVATE CUDA::cuda_driver CUDA::cudart CUDA::nvrtc Threads::Threads)
+    roots_rax_native_cache(roots-rax-live-numerics)
+    target_link_libraries(rax-live-probe PRIVATE roots-rax-live-numerics)
+    target_link_libraries(roots-rax-host PRIVATE roots-rax-live-numerics)
+    set(rax_numerical_runtime "$<TARGET_FILE:roots-rax-live-numerics>")
   endif()
   # A prebuilt static runtime may contain the native cache implementation.
   target_link_libraries(rax-live-probe PRIVATE CUDA::nvrtc)
@@ -582,20 +588,23 @@ if(ROOTS_LLAMA_RAX_PROBE)
   if(WIN32)
     target_link_libraries(roots-rax-host PRIVATE dxgi)
   endif()
-  # Only the separately built arithmetic library route admits stable
-  # cache identity. Hash the actual linked numerical archives at build
-  # time, so a stale external CUDA library cannot inherit a new source ID.
-  if(ROOTS_LLAMA_RAX_RUNTIME_LIB AND WIN32 AND TARGET ggml-base AND TARGET ggml-cpu AND TARGET ggml-cuda)
+  # Hash actual linked numerical archives in both local and prebuilt
+  # routes. Host executable timestamps and storage edits are not an
+  # arithmetic change and must not orphan previously stored operations.
+  if(WIN32 AND TARGET ggml-base AND TARGET ggml-cpu AND TARGET ggml-cuda)
     set(rax_identity_dir "${CMAKE_CURRENT_BINARY_DIR}/rax-identity/$<CONFIG>")
     add_custom_target(rax-persistent-build-identity
       COMMAND "${CMAKE_COMMAND}"
         "-DOUTPUT=${rax_identity_dir}/rax-persistent-build-id.h"
         "-DCORE=${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference"
-        "-DLIBRARIES=$<TARGET_FILE:llama>|$<TARGET_FILE:ggml>|$<TARGET_FILE:ggml-base>|$<TARGET_FILE:ggml-cpu>|$<TARGET_FILE:ggml-cuda>|${ROOTS_LLAMA_RAX_RUNTIME_LIB}"
+        "-DLIBRARIES=$<TARGET_FILE:llama>|$<TARGET_FILE:ggml>|$<TARGET_FILE:ggml-base>|$<TARGET_FILE:ggml-cpu>|$<TARGET_FILE:ggml-cuda>|${rax_numerical_runtime}"
         "-DBUILD_SETTINGS=${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}|$<CONFIG>|${CMAKE_CUDA_ARCHITECTURES}|${CUDAToolkit_VERSION}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference/persistent-build-id.cmake"
       VERBATIM)
     add_dependencies(rax-persistent-build-identity llama ggml ggml-base ggml-cpu ggml-cuda)
+    if(TARGET roots-rax-live-numerics)
+      add_dependencies(rax-persistent-build-identity roots-rax-live-numerics)
+    endif()
     add_dependencies(roots-rax-host rax-persistent-build-identity)
     target_include_directories(roots-rax-host PRIVATE "${rax_identity_dir}")
     target_compile_definitions(roots-rax-host PRIVATE ROOTS_RAX_STABLE_MEMO_ID=1)

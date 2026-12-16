@@ -76,37 +76,62 @@ inline unsigned slots_for(std::uint64_t budget,std::size_t layers,std::size_t wo
     const auto n=budget/(std::uint64_t(words)*4)/layers;
     return unsigned(n>max_records?max_records:n);
 }
-// Keep a replayable prefix instead of allowing an arbitrarily long
-// completion to evict every record before the next request. Half the
-// table leaves space for collisions and more than one useful prefix.
-inline unsigned replay_window(unsigned records){
-    if(!records)return 0;
-    const auto half=records/2;
-    return half? (half<128?half:128):1;
-}
-// Bound lookup/store traffic by attempted tokens, not elapsed tokens.
-// A quiet stretch is not proof of no future reuse. Sample again after
-// a cooldown and at the prefill/decode boundary, retaining live records.
-class RequestProbe {
-    unsigned quiet_=0,used_=0,cooldown_=0;
-    bool full_=false;
-public:
-    static constexpr unsigned no_hit_tokens=4,probe_interval=32;
-    void reset(bool full=false)noexcept{quiet_=used_=cooldown_=0;full_=full;}
-    bool enabled(unsigned window)const noexcept{
-        return used_<window&&(full_||!cooldown_);
-    }
-    void observe(bool hit)noexcept{
-        if(used_!=UINT32_MAX)++used_;
-        if(hit)quiet_=0;
-        else if(!full_&&++quiet_>=no_hit_tokens){
-            quiet_=0;cooldown_=probe_interval;
-        }
-    }
-    void skipped()noexcept{if(cooldown_)--cooldown_;}
-    // Reopen the probe at the answer-producing token, without
-    // resetting the total request budget or evicting any records.
-    void answer_boundary()noexcept{quiet_=cooldown_=0;}
+// Budget planning is independent of lookup admission. The table always
+// participates in every routed operation, including long responses.
+// Prefer enough entries for an entire context and a second context of
+// collision/previous-request slack if physical memory permits. Capacity
+// classes grow by powers of two to avoid tiny free-memory variations
+// selecting a different persistent archive on every launch.
+struct CapacityPlan {
+    unsigned slots=0,target_slots=0;
+    bool pressure_limited=false;
 };
+inline CapacityPlan context_capacity(std::uint64_t requested,std::uint64_t available,
+        std::size_t projections,std::size_t words,unsigned context,bool fixed=false)noexcept{
+    const auto minimum=slots_for(requested,projections,words);
+    const auto maximum=slots_for(available,projections,words);
+    if(!minimum)return {};
+    if(fixed)return {minimum,minimum,false};
+    const auto target=std::uint64_t(context)*2;
+    const auto desired=unsigned(target>max_records?max_records:target);
+    CapacityPlan result{minimum,minimum>desired?minimum:desired,false};
+    if(maximum<minimum){result.pressure_limited=true;return result;}
+    while(result.slots<result.target_slots){
+        const auto next=std::uint64_t(result.slots)*2;
+        const auto step=unsigned(next>result.target_slots?result.target_slots:next);
+        if(step>maximum)break;
+        result.slots=step;
+    }
+    result.pressure_limited=result.slots<result.target_slots;
+    return result;
+}
+// Rehash a checksum-verified operation when an otherwise identical
+// model/ABI changes capacity. Never overwrite a record already in the
+// destination table; the old archive is retained for other capacities.
+inline bool import_record(std::uint32_t* table,unsigned count,std::size_t stride,
+        const std::uint32_t* record,unsigned nx,unsigned ni,unsigned& inserted)noexcept{
+    if(!table||!record||!count||!nx||!ni||stride<=std::size_t(nx)+ni||!record[0])return false;
+    const auto* x=record+1;const auto* ids=x+nx;
+    if(record[0]!=fingerprint(x,nx,ids,ni))return false;
+    std::uint32_t hash=0;
+    for(unsigned j=0;j<nx+ni;++j)hash^=mix(key_word(x,nx,ids,j),j);
+    const auto b=bucket(hash,count);
+    unsigned free=count;
+    for(unsigned j=0;j<b.width;++j){
+        const auto at=b.first+j;auto* dst=table+std::size_t(at)*stride;
+        if(!dst[0]){if(free==count)free=at;continue;}
+        if(dst[0]!=record[0])continue;
+        bool equal=true;
+        for(unsigned k=0;k<nx+ni;++k)if(!equal_word(dst,x,nx,ids,k)){equal=false;break;}
+        if(equal)return false;
+    }
+    if(free==count)return false;
+    auto* dst=table+std::size_t(free)*stride;
+    for(std::size_t j=0;j<stride;++j)dst[j]=record[j];
+    inserted=free;return true;
+}
+inline bool use_exact_memo(bool allocated,bool request_active,bool qualification_enabled)noexcept{
+    return allocated&&(request_active||qualification_enabled);
+}
 #undef ROOTS_MEMO_HD
 } // namespace roots::rax2::operation_memo

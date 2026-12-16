@@ -353,7 +353,11 @@ public:
         file_.write(h_[7]+i*h_[3],data.data(),data.size());
         file_.write(h_[6]+i*8,&hash,8);
     }
-    template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor){
+    struct RestoreReport {
+        std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
+    };
+    template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
+        if(report)*report={};
         if(!h_[2])return 0;
         constexpr std::size_t block=4096;
         std::array<std::uint64_t,block> index{};
@@ -362,23 +366,28 @@ public:
         for(std::uint64_t first=0;first<h_[2];){
             const auto count=std::min<std::uint64_t>(block,h_[2]-first);
             index.fill(0);
-            if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8))break;
+            if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
+                if(report)report->unreadable_index_words=h_[2]-first;
+                break;
+            }
             for(std::uint64_t i=0;i<count;++i)if(index[i]){
+                if(report)++report->indexed;
                 const auto n=first+i;
                 if(file_.read(h_[7]+n*h_[3],data.data(),data.size())&&checksum(data.data(),data.size())==index[i]){
                     std::uint32_t valid=0;if(data.size()>=4)std::memcpy(&valid,data.data(),4);
-                    if(valid){if(!visitor(n,data))return restored;++restored;}
+                    if(valid){if(!visitor(n,data))return restored;++restored;continue;}
                 }
+                if(report)++report->rejected;
             }
             first+=count;
         }
         return restored;
     }
-    std::uint64_t restore_operations(void* dst){
+    std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
         if(!dst)return 0;
         return visit_operations([&](std::uint64_t n,const Bytes& data){
             std::memcpy(static_cast<std::uint8_t*>(dst)+n*h_[3],data.data(),data.size());return true;
-        });
+        },report);
     }
     void kv(std::uint64_t key,const Bytes& data){
         if(!generation_||sizeof(Entry)+data.size()>h_[4])throw std::invalid_argument("RAX KV budget");
@@ -436,6 +445,7 @@ class Store {
     std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0},
         op_flushed_{0},kv_flushed_{0},profile_flushed_{0},archive_bytes_{0},flushes_{0},kv_index_entries_{0};
     std::uint64_t op_restored_=0,kv_restored_=0;
+    IndexedArchive::RestoreReport op_restore_report_{};
     bool profile_restored_=false;
     std::thread worker_;
     void run()noexcept{
@@ -531,7 +541,17 @@ public:
     }
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
     // Startup only; no producer submissions until restoration returns.
-    void restore_operations(void* dst){op_restored_=archive_->restore_operations(dst);}
+    void restore_operations(void* dst){
+        op_restored_=archive_->restore_operations(dst,&op_restore_report_);
+        std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
+            <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed
+            <<" rejected_records="<<op_restore_report_.rejected
+            <<" unreadable_index_words="<<op_restore_report_.unreadable_index_words
+            <<" record_capacity="<<records_<<" record_bytes="<<record_bytes_
+            <<" archive_bytes="<<archive_->size()<<std::endl;
+    }
+    const fs::path& archive_path()const noexcept{return path_;}
+    const IndexedArchive::RestoreReport& operation_restore_report()const noexcept{return op_restore_report_;}
     template<class Visitor> void visit_operations(Visitor&& visitor){
         op_restored_=archive_->visit_operations(visitor);
     }
