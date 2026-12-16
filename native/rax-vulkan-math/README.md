@@ -41,3 +41,13 @@ Run `scripts/Apply-LlamaVulkanRax.ps1` against a separate pinned b11960 worktree
 ### Real weight ingress diagnostic (Windows BAR loader)
 
 Set ROOTS_VK_RAX_INGRESS_PROMPT to a real text prompt when running the patched Windows NVMe mixed-publication engine. For Gemma4, the loader registers token embedding, layer-zero RMS weight and separate Q/K/V matrices, then builds a one-token raw embedding-scale → RMS → norm-weight multiply → Q/K/V graph from those original allocations. The existing acquire observer starts an asynchronous task only when all its exact ranges (including supported tails) are visible and other ranges are outstanding. It never waits in the publication callback. On failure or completion, join before weight owners are freed; compare the same GPU graph after loading. Logs include admission/rejection, pending ranges, actual start/end, ingress end and exact replay equality. This is diagnostic only: no Gemma layer/KV/logit substitution, no claim of final output parity, and no full-model duplicate. The mixed path requires the existing eligible RootsMap/source, device-local and early acquire settings; unsupported ranges fall back. Enable the independent RAX graph flags to exercise those kernels in this worker.
+
+## Full live-graph qualification
+
+```powershell
+.\scripts\Test-RaxVulkanLive.ps1 -Model $gemma -Upstream U:/llama-roots-stock -Steps 64 -Context 2048
+```
+
+The script creates a separate pinned worktree and build folder; stock, projection, scalar, mesh, combined and two 512-dimensional segment sweeps are separate processes. No evaluation callback, operand capture or one-op replay. Each run uses real token IDs and full model graphs; candidate input tokens are teacher-forced to the stock greedy sequence and every logit is compared. The measured decode interval is decode plus backend synchronization, not console, disk reference writes or argmax; load, ready, prefill and first-logits times are separate. Full-logit bit equality and greedy agreement are printed; a loose 1e-3 per-step L2 diagnostic gate is not production admission. The baseline and each variant must have nonzero relevant node counters before claiming a speedup. Repeat runs for thermal/cache variability.
+
+For the actual loader/compute overlap, use `-StreamLoader -RootsMap <existing validated model RootsMap>` (Windows). This applies the repository's full existing loader patch to the same dedicated worktree and runs additional paired ingress-stock and ingress-rax cases. Verify mode intentionally remains enabled for this experimental storage path. The ordinary Vulkan benchmark does not claim NVMe publication overlap. No model file is changed.

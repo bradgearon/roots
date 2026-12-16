@@ -58,3 +58,8 @@ target_compile_features(roots-rax-vulkan-layout-check PRIVATE cxx_std_20)
 target_compile_definitions(roots-rax-vulkan-layout-check PRIVATE NOMINMAX)
 enable_testing()
 add_test(NAME roots-rax-vulkan-layout-check COMMAND roots-rax-vulkan-layout-check)
+
+add_executable(roots-rax-vulkan-live live.cpp)
+target_compile_features(roots-rax-vulkan-live PRIVATE cxx_std_20)
+target_compile_definitions(roots-rax-vulkan-live PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(roots-rax-vulkan-live PRIVATE llama ggml ggml-vulkan Vulkan::Vulkan)
