@@ -134,7 +134,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
         if(model.empty()||directory.empty()||threads<0||threads>16)throw std::invalid_argument("Invalid native RAX load settings");
         resident.reset();used=false;
         AndroidLogBuffer buffer;std::ostream log(&buffer);
-        plamo::ResidentOptions options{directory,build_identity()};
+        // 512 is a workload cap, not a context limit. Long inputs still
+        // prefill in the largest fitting chunks without a 2048-token arena.
+        plamo::ResidentOptions options{directory,build_identity(),512,true};
         // Retain the old translation contract: up to 3000 prompt tokens
         // plus 512 output tokens. No fixed 512-token CLI smoke-test limit.
         unsigned context=4096;
@@ -174,17 +176,21 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_wds_sixstars_contextoverlay_Roo
             callback=e->GetMethodID(cls,"onPrefix","([B)V");e->DeleteLocalRef(cls);
             if(!callback||e->ExceptionCheck())return nullptr;
         }
-        size_t sent=0;auto last=Clock::now();
+        size_t sent=0;auto last=Clock::now();double callback_ms=0;
         auto emit=[&](std::string_view text,bool final){
             if(!callback||text.size()<=sent||(!final&&sent&&Clock::now()-last<std::chrono::milliseconds(40)))return;
+            const auto callback_start=Clock::now();
             auto payload=bytes(e,text);
             if(!payload||e->ExceptionCheck())throw std::runtime_error("RAX stream allocation");
             e->CallVoidMethod(listener,callback,payload);e->DeleteLocalRef(payload);
             if(e->ExceptionCheck())throw std::runtime_error("RAX stream callback");
             sent=text.size();last=Clock::now();
+            callback_ms+=std::chrono::duration<double,std::milli>(last-callback_start).count();
         };
         const auto& exec=resident->execution();
         const auto hits=exec.operation_memo().hits(),lookups=exec.operation_memo().lookups(),gpu=exec.gpu_calls(),cpu=exec.cpu_rows();
+        const auto cpu_ms=exec.cpu_ms(),gpu_ms=exec.gpu_ms(),attn_ms=resident->session().model().attention_ms();
+        const auto residual=exec.residual_calls(),qualified=exec.qualified_cpu_shapes();
         auto r=resident->complete(prompt,limit,{},[&](std::string_view text){emit(text,false);});
         emit(r.text,true);
         jlong stats[12]={used?1:0,0,jlong(std::lround(validation_ms+r.tokenize_ms)),jlong(std::lround(r.prefill_ms)),
@@ -197,6 +203,9 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_wds_sixstars_contextoverlay_Roo
         __android_log_print(ANDROID_LOG_INFO,tag,"completion backend=%s prompt_tokens=%lld reused=%lld operation_hits=%lld/%lld gpu_dispatches=%lld cpu_rows=%llu prefill_ms=%.3f decode_ms=%.3f",
             resident->route().c_str(),(long long)stats[5],(long long)stats[8],(long long)stats[9],(long long)stats[10],(long long)stats[11],
             (unsigned long long)(exec.cpu_rows()-cpu),r.prefill_ms,r.decode_ms);
+        __android_log_print(ANDROID_LOG_INFO,tag,"profile generated_tokens=%zu projection_cpu_ms=%.3f projection_gpu_ms=%.3f attention_ms=%.3f persistence_enqueue_ms=%.3f callback_ms=%.3f residual_calls=%llu new_qualified_shapes=%llu context=%u batch=%u",
+            r.tokens.size(),exec.cpu_ms()-cpu_ms,exec.gpu_ms()-gpu_ms,resident->session().model().attention_ms()-attn_ms,r.persist_ms,callback_ms,
+            (unsigned long long)(exec.residual_calls()-residual),(unsigned long long)(exec.qualified_cpu_shapes()-qualified),resident->session().model().config().context,resident->session().model().batch_capacity());
         return bytes(e,r.text);
     }catch(const std::exception& ex){fail(e,ex);return nullptr;}catch(...){fail_unknown(e);return nullptr;}
 }
