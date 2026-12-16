@@ -114,6 +114,18 @@ static std::vector<std::vector<float>> cpu_fixture(const std::filesystem::path& 
     mem::fabric f;rt::dma::map_ram(f,"ram",32ull*1024*1024);rt::MixedRaxCpuProvider cpu(4);
     rt::plamo::Session session(path,f,"ram",cpu,16);
     auto result=inspect(session);check(cpu.rax_calls()>0,"PLaMo did not dispatch RAX");
+    {
+        mem::fabric old_f;rt::dma::map_ram(old_f,"ram",32ull*1024*1024);rt::MixedRaxCpuProvider old_cpu(4);
+        rt::plamo::Session old(path,old_f,"ram",old_cpu,16,32,{},true);
+        auto ref=inspect(old);
+        check(result.size()==ref.size(),"fused attention positions");
+        for(size_t i=0;i<ref.size();++i){
+            check(ref[i].size()==result[i].size(),"fused attention extent");
+            for(size_t j=0;j<ref[i].size();++j)
+                check(std::abs(ref[i][j]-result[i][j])<=0.0001f+0.0001f*std::abs(ref[i][j]),"fused attention vs assembly");
+        }
+        std::cout<<"roots_plamo_fused_attention=yes assembly_parity=yes"<<std::endl;
+    }
     for(auto& v:result)check(*std::max_element(v.begin(),v.end())>*std::min_element(v.begin(),v.end()),"degenerate logits");
     std::cout<<"roots_plamo_fixture=yes native_graph=yes tokenizer=yes local_global_kv=yes cpu_rax_calls="<<cpu.rax_calls()<<"\n";return result;
 }
