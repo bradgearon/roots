@@ -1,55 +1,131 @@
 cmake_minimum_required(VERSION 3.24)
 project(RootsSDK VERSION 0.1.0 LANGUAGES C CXX)
-if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "The first distributable native host is Windows x64. Portable contracts remain in native/roots-runtime and native/rax-reference.")
-endif()
-set(ROOTS_LLAMA_SOURCE "" CACHE PATH "Clean pinned llama.cpp checkout (b11960)")
-set(CMAKE_CUDA_ARCHITECTURES "86;120" CACHE STRING "CUDA architectures for the package")
-enable_language(CUDA)
-find_package(CUDAToolkit REQUIRED)
 include(CTest)
-set(ROOTS_LLAMA_CUDA ON CACHE BOOL "" FORCE)
-set(ROOTS_LLAMA_VMM ON CACHE BOOL "" FORCE)
-set(ROOTS_LLAMA_LIVE_GRAPH ON CACHE BOOL "" FORCE)
-set(ROOTS_LLAMA_RAX_PROBE ON CACHE BOOL "" FORCE)
-set(ROOTS_LLAMA_RCT_PROBE ON CACHE BOOL "" FORCE)
-set(ROOTS_RUNTIME_TESTS "${BUILD_TESTING}" CACHE BOOL "" FORCE)
-set(ROOTS_RAX_CUDA ON CACHE BOOL "" FORCE)
+set(ROOTS_SDK_BACKEND "CPU" CACHE STRING "CPU, CUDA or Vulkan")
+set_property(CACHE ROOTS_SDK_BACKEND PROPERTY STRINGS CPU CUDA Vulkan)
+option(ROOTS_SDK_MODEL_HOST "Build the desktop GGUF host (requires pinned llama source)" ON)
+set(ROOTS_LLAMA_SOURCE "" CACHE PATH "Clean pinned llama.cpp checkout (b11960)")
+set(ROOTS_MOBILE_ORT_ROOT "" CACHE PATH "Optional extracted Android ONNX Runtime AAR")
+if(NOT ROOTS_SDK_BACKEND MATCHES "^(CPU|CUDA|Vulkan)$")
+  message(FATAL_ERROR "ROOTS_SDK_BACKEND must be CPU, CUDA or Vulkan")
+endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "Roots SDK currently requires a 64-bit target")
+endif()
+if(ROOTS_SDK_BACKEND STREQUAL "CUDA")
+  if(ANDROID OR APPLE)
+    message(FATAL_ERROR "CUDA SDK requires Windows or Linux; select CPU or Vulkan")
+  endif()
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "86;120" CACHE STRING "CUDA architectures")
+  endif()
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  set(SDK_CUDA ON)
+else()
+  set(SDK_CUDA OFF)
+endif()
 set(ROOTS_REPO "${CMAKE_CURRENT_LIST_DIR}/..")
-# Keep the existing qualified compilation graph. No copies of numeric kernels.
-add_subdirectory("${ROOTS_REPO}/native/roots-llama" llama EXCLUDE_FROM_ALL)
+set(ROOTS_RUNTIME_TESTS "${BUILD_TESTING}" CACHE BOOL "" FORCE)
+set(ROOTS_RAX_CUDA "${SDK_CUDA}" CACHE BOOL "" FORCE)
 add_subdirectory("${ROOTS_REPO}/native/roots-runtime" runtime EXCLUDE_FROM_ALL)
-set(SDK_PROGRAMS roots roots-rax-host roots-rct roots-runtime-cli)
+set(SDK_PROGRAMS roots-runtime-cli)
+set(SDK_MODEL_CAPABILITY "tensor-runtime")
+if(ANDROID)
+  # Android uses the standalone native adapter and the NDK Vulkan loader.
+  # Never configure a second GGML inference backend in this profile.
+  set(ROOTS_MOBILE_HTTP ON CACHE BOOL "" FORCE)
+  set(ROOTS_MOBILE_VULKAN OFF CACHE BOOL "" FORCE)
+  if(ROOTS_SDK_BACKEND STREQUAL "Vulkan")
+    set(ROOTS_MOBILE_VULKAN ON CACHE BOOL "" FORCE)
+  endif()
+  if(ROOTS_LLAMA_SOURCE)
+    set(ROOTS_MOBILE_GGML_DIR "${ROOTS_LLAMA_SOURCE}/ggml" CACHE PATH "" FORCE)
+  endif()
+  add_subdirectory("${ROOTS_REPO}/native/android-model-api" mobile EXCLUDE_FROM_ALL)
+  list(APPEND SDK_PROGRAMS roots-mobile-api roots-mobile-packed-check roots-mobile-dma-check)
+  if(TARGET roots-mobile-gguf-check)
+    list(APPEND SDK_PROGRAMS roots-mobile-gguf-check)
+  endif()
+  if(TARGET roots-mobile-ort)
+    install(FILES "$<TARGET_FILE:roots-mobile-ort>" DESTINATION bin COMPONENT Runtime)
+  endif()
+  set(SDK_MODEL_CAPABILITY "mobile-projection-onnx-optional; no full GGUF generation")
+elseif(ROOTS_SDK_MODEL_HOST)
+  set(ROOTS_LLAMA_CUDA "${SDK_CUDA}" CACHE BOOL "" FORCE)
+  set(ROOTS_LLAMA_VMM "${SDK_CUDA}" CACHE BOOL "" FORCE)
+  set(ROOTS_LLAMA_LIVE_GRAPH "${SDK_CUDA}" CACHE BOOL "" FORCE)
+  set(ROOTS_LLAMA_RAX_PROBE "${SDK_CUDA}" CACHE BOOL "" FORCE)
+  set(ROOTS_LLAMA_RCT_PROBE OFF CACHE BOOL "" FORCE)
+  set(ROOTS_LLAMA_VULKAN OFF CACHE BOOL "" FORCE)
+  if(ROOTS_SDK_BACKEND STREQUAL "Vulkan")
+    set(ROOTS_LLAMA_VULKAN ON CACHE BOOL "" FORCE)
+  endif()
+  if(WIN32 AND SDK_CUDA)
+    set(ROOTS_LLAMA_RCT_PROBE ON CACHE BOOL "" FORCE)
+  endif()
+  add_subdirectory("${ROOTS_REPO}/native/roots-llama" llama EXCLUDE_FROM_ALL)
+  list(APPEND SDK_PROGRAMS roots-llama)
+  set(SDK_MODEL_CAPABILITY "stock GGUF generation")
+  if(SDK_CUDA)
+    list(APPEND SDK_PROGRAMS roots-rax-host)
+    set(SDK_MODEL_CAPABILITY "resident CUDA RAX; experimental mesh")
+    if(TARGET roots-rct)
+      list(APPEND SDK_PROGRAMS roots-rct)
+    endif()
+  endif()
+  if(WIN32 AND SDK_CUDA)
+    list(APPEND SDK_PROGRAMS roots)
+  else()
+    # Platform-neutral stock/tensor dispatcher; POSIX CUDA adds retained RAX.
+    add_executable(roots-sdk-cli apps/cli/portable-main.cpp)
+    target_compile_features(roots-sdk-cli PRIVATE cxx_std_17)
+    target_compile_definitions(roots-sdk-cli PRIVATE ROOTS_SDK_BACKEND_NAME="${ROOTS_SDK_BACKEND}")
+    if(SDK_CUDA)
+      target_compile_definitions(roots-sdk-cli PRIVATE ROOTS_SDK_RETAINED_CUDA=1)
+    endif()
+    set_target_properties(roots-sdk-cli PROPERTIES OUTPUT_NAME roots)
+    list(APPEND SDK_PROGRAMS roots-sdk-cli)
+  endif()
+endif()
 add_custom_target(roots-sdk DEPENDS ${SDK_PROGRAMS})
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT ANDROID)
   add_subdirectory("${ROOTS_REPO}/native/rax-reference" qualification EXCLUDE_FROM_ALL)
   add_custom_target(roots-sdk-checks DEPENDS roots-sdk
     roots-runtime-check roots-mixed-check roots-intent-check roots-tiering-check
     rax-operation-memo-check rax-persistent-memo-check rax-hierarchical-memo-check
-    rax-attention-evaluation-check rax-kv-mesh-check rax-kv-metadata-check
-    rax-attention-evaluation-cuda rax-kv-streaming-mesh-cuda rax-kv-transfer-cuda)
+    rax-attention-evaluation-check rax-kv-mesh-check rax-kv-metadata-check)
+  if(SDK_CUDA)
+    add_dependencies(roots-sdk-checks rax-attention-evaluation-cuda rax-kv-streaming-mesh-cuda rax-kv-transfer-cuda)
+  endif()
 endif()
 # Explicit installation set. No probe binaries or source-tree shortcuts.
-install(TARGETS ${SDK_PROGRAMS} RUNTIME_DEPENDENCY_SET roots-sdk-deps
-  RUNTIME DESTINATION bin COMPONENT Runtime)
-install(RUNTIME_DEPENDENCY_SET roots-sdk-deps
-  DIRECTORIES "${CUDAToolkit_BIN_DIR}"
-  PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-" "^[Ee][Xx][Tt]-[Mm][Ss]-" "^[Nn][Vv][Cc][Uu][Dd][Aa]\\.dll$"
-  POST_EXCLUDE_REGEXES ".*[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\].*" ".*[/\\\\][Ss][Yy][Ss][Ww][Oo][Ww]64[/\\\\].*"
-  RUNTIME DESTINATION bin COMPONENT Runtime)
-# NVRTC loads these companion libraries dynamically; the PE dependency scan
-# cannot see them. Only install the matching toolkit's redistribution DLLs.
-file(GLOB SDK_NVRTC "${CUDAToolkit_BIN_DIR}/nvrtc64_*.dll"
-  "${CUDAToolkit_BIN_DIR}/nvrtc-builtins64_*.dll"
-  "${CUDAToolkit_BIN_DIR}/nvJitLink_*.dll")
-if(SDK_NVRTC)
-  install(FILES ${SDK_NVRTC} DESTINATION bin COMPONENT Runtime)
+if(WIN32 AND SDK_CUDA)
+  install(TARGETS ${SDK_PROGRAMS} RUNTIME_DEPENDENCY_SET roots-sdk-deps
+    RUNTIME DESTINATION bin COMPONENT Runtime)
+  install(RUNTIME_DEPENDENCY_SET roots-sdk-deps
+    DIRECTORIES "${CUDAToolkit_BIN_DIR}"
+    PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-" "^[Ee][Xx][Tt]-[Mm][Ss]-" "^[Nn][Vv][Cc][Uu][Dd][Aa]\\.dll$"
+    POST_EXCLUDE_REGEXES ".*[/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\].*" ".*[/\\\\][Ss][Yy][Ss][Ww][Oo][Ww]64[/\\\\].*"
+    RUNTIME DESTINATION bin COMPONENT Runtime)
+  file(GLOB SDK_NVRTC "${CUDAToolkit_BIN_DIR}/nvrtc64_*.dll"
+    "${CUDAToolkit_BIN_DIR}/nvrtc-builtins64_*.dll"
+    "${CUDAToolkit_BIN_DIR}/nvJitLink_*.dll")
+  if(SDK_NVRTC)
+    install(FILES ${SDK_NVRTC} DESTINATION bin COMPONENT Runtime)
+  endif()
+else()
+  # Linux resolves system glibc, Vulkan loader, NVIDIA driver and matching
+  # CUDA toolkit through the system loader. Android uses NDK/system libs.
+  install(TARGETS ${SDK_PROGRAMS} RUNTIME DESTINATION bin COMPONENT Runtime)
 endif()
-install(FILES apps/http/roots-serve.py
-  "${ROOTS_REPO}/native/memory-fabric/serve-gemma-native.py"
-  "${ROOTS_REPO}/native/memory-fabric/rax_http_backend.py"
-  "${ROOTS_REPO}/native/memory-fabric/rax_host_build.py"
-  DESTINATION share/roots/http COMPONENT Runtime)
+if(TARGET roots-rax-host)
+  install(FILES apps/http/roots-serve.py
+    "${ROOTS_REPO}/native/memory-fabric/serve-gemma-native.py"
+    "${ROOTS_REPO}/native/memory-fabric/rax_http_backend.py"
+    "${ROOTS_REPO}/native/memory-fabric/rax_host_build.py"
+    DESTINATION share/roots/http COMPONENT Runtime)
+endif()
 install(FILES README.md INTEGRATION.md DESTINATION . COMPONENT Runtime)
 install(FILES "${ROOTS_REPO}/LICENSE" DESTINATION share/roots/licenses COMPONENT Runtime)
 if(EXISTS "${ROOTS_LLAMA_SOURCE}/LICENSE")

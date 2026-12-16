@@ -63,7 +63,7 @@ void help(){
              <<"roots-llama run (--map model.rootsmap | --model original.gguf) --prompt TEXT [options]\n"
              <<"roots-llama verify --map model.rootsmap --model original.gguf --prompt TEXT [options]\n"
              <<"roots-llama interleave (--model A.gguf|--map A.rootsmap) (--model-b B.gguf|--map-b B.rootsmap) [--model-b ORIGINAL.gguf --map-read-mib N --map-parallel 0|1 --map-pipeline 0|1 --map-workers 0|1 --map-queue-depth N --map-io-chunk-kib N] --prompt TEXT [--gpu-layers N --gpu-layers-b N --slice N --trace FILE --stream-layer-b N --stream-cache-b-mib N --stream-direct-b 0|1 --stream-park-b 0|1 --shared-vmm-mib N --stream-layer-a N --shared-prefetch 0|1 --shared-partial 0|1 --shared-retain 0|1 --retain-limit-mib N --page-b ffn|model|weights --page-first-b N --page-count-b N --page-budget-b-mib N --page-policy-b lru|next-use --global-page-mib N --global-window 0|1 --page-auto-b 0|1 --page-resident-only-b 0|1 --page-resident-lean-b 0|1 --page-fit-b 0|1 --page-fit-headroom-mib N --page-qwen2-b 0|1 --page-pack-b 0|1 --page-batch-b 0|1 --page-resident-fast-b 0|1 --page-evict-batch-b 0|1 --page-pool-b 0|1 --page-dma-b 0|1 --page-prefetch-b 0|1 --page-window-b-mib N --page-pin-b-mib N --native-pair-b 0|1 --native-ffn-b 0|1 --native-ffn-down-b generic|warp|vector|stock --native-ffn-gate-b block|warp4|auto --native-ffn-profile-b 0|1 --native-stream-b 0|1]\n"
-             <<"Options: --device CUDA0|CPU --gpu-layers -1..256 --context 256..32768\n"
+             <<"Options: --device CUDA0|Vulkan0|CPU --gpu-layers -1..256 --context 256..32768\n"
              <<"         --tokens 1..1024 --repeat 1..20 --threads 1..128 --threads-batch 1..128 --quiet 0|1\n";
 }
 options parse(int argc,char** argv){
@@ -129,14 +129,14 @@ options parse(int argc,char** argv){
     }else if(o.command=="interleave"){
         if(o.prompt.empty()||o.prompt.size()>65536||(o.map.empty()==o.model.empty())||(o.map_b.empty()&&o.model_b.empty())||(!o.map_b.empty()&&!o.model_b.empty()&&o.page_mode_b!="weights"))
             throw std::invalid_argument("interleave requires two sources and a nonempty raw prompt");
-        if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
+        if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0&&o.device.rfind("Vulkan",0)!=0)throw std::invalid_argument("only native CUDA, Vulkan or CPU");
         if(o.device!="CPU"&&o.layers<0)throw std::invalid_argument("interleave requires explicit --gpu-layers for capacity control");
     }else if(o.command=="run"||o.command=="verify"){
         if(o.prompt.empty()||o.prompt.size()>65536||
            (o.command=="run"&&(o.map.empty()==o.model.empty()))||
            (o.command=="verify"&&(o.map.empty()||o.model.empty())))
             throw std::invalid_argument("supply source(s) and nonempty raw prompt");
-        if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0)throw std::invalid_argument("only native CUDA or CPU");
+        if(o.device!="CPU"&&o.device.rfind("CUDA",0)!=0&&o.device.rfind("Vulkan",0)!=0)throw std::invalid_argument("only native CUDA, Vulkan or CPU");
     }else throw std::invalid_argument("unknown command");
     if(o.map_io_chunk_kib%4||uint64_t(o.map_queue_depth)*o.map_io_chunk_kib>256*1024||(o.map_queue_depth>1&&!o.map_workers))throw std::invalid_argument("map queue requires persistent workers and bounded 4 KiB-aligned IO chunks");
     if(o.map_workers&&(!o.map_parallel||(o.map.empty()&&o.map_b.empty())))throw std::invalid_argument("map workers require parallel map reads");
@@ -249,7 +249,7 @@ std::vector<sequence> run(const options& o,bool mapped){
     if(o.device!="CPU"){
         devices[0]=ggml_backend_dev_by_name(o.device.c_str());
         if(!devices[0]||ggml_backend_dev_type(devices[0])!=GGML_BACKEND_DEVICE_TYPE_GPU)
-            throw std::runtime_error("requested native CUDA device unavailable");
+            throw std::runtime_error("requested native GPU device unavailable");
     }
     std::unique_ptr<mapped_model_source> source;
     auto start=clock_type::now();
@@ -354,7 +354,7 @@ public:
         if(opt_.device!="CPU"){
             devices[0]=ggml_backend_dev_by_name(opt_.device.c_str());
             if(!devices[0]||ggml_backend_dev_type(devices[0])!=GGML_BACKEND_DEVICE_TYPE_GPU)
-                throw std::runtime_error("requested native CUDA device unavailable");
+                throw std::runtime_error("requested native GPU device unavailable");
         }
         auto begin=clock_type::now();
         if(stream_.enabled())stream_.configure(mp,devices[0]);

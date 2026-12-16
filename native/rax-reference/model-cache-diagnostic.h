@@ -50,10 +50,7 @@ inline Candidate candidate(const fs::path& path,const Catalog& catalog,std::size
 }
 inline fs::path root_directory(){
     if(const auto* env=std::getenv("ROOTS_RAX_PERSIST_DIR");env&&*env&&std::string_view(env)!="0")return fs::u8path(env);
-#ifdef _WIN32
-    if(const auto* env=std::getenv("LOCALAPPDATA"))return fs::u8path(env)/"Roots"/"RaxModelCache"/"v1";
-#endif
-    return {};
+    return ps::default_model_directory();
 }
 inline std::vector<std::size_t> layers(const Catalog& catalog){
     std::vector<std::size_t> result{0,catalog.specs.size()/2,catalog.specs.size()-1};

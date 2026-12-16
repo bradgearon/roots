@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include "../../../native/android-model-api/sha256.h"
 #endif
 
 namespace roots::rax2::persist {
@@ -97,7 +98,41 @@ inline std::string identity(const fixture::Source& source,std::uint64_t size,con
     fixture::Source binary(fs::path(exe),bytes);h.source(binary,bytes);
     return h.finish();
 }
+#else
+class Sha {
+    roots::mobile::Sha256 hash_;
+public:
+    void add(const void* p,std::size_t n){hash_.add(p,n);}
+    void source(const fixture::Source& source,std::uint64_t size){
+        Bytes buf(8*1024*1024);
+        for(std::uint64_t off=0;off<size;){auto n=std::min<std::uint64_t>(buf.size(),size-off);
+            source.read(off,buf.data(),n);add(buf.data(),std::size_t(n));off+=n;}
+    }
+    std::string finish(){return hash_.finish();}
+};
+inline std::string routing_identity(std::string_view file_key,std::string_view config,std::string_view build){
+    Sha h;constexpr std::string_view kind="RAX_ROUTING_HINT_ONLY_V1";
+    h.add(kind.data(),kind.size());h.add(file_key.data(),file_key.size());
+    h.add(config.data(),config.size());h.add(build.data(),build.size());return h.finish();
+}
+inline std::string identity(const fixture::Source& source,std::uint64_t size,const std::string& config,
+                            std::string_view numerical_build={}){
+    if(numerical_build.empty())throw std::runtime_error("persistent numerical build identity required on this platform");
+    Sha h;h.add(config.data(),config.size());h.source(source,size);
+    h.add(numerical_build.data(),numerical_build.size());return h.finish();
+}
+
 #endif
+
+inline fs::path default_model_directory(){
+#ifdef _WIN32
+    if(const auto* p=std::getenv("LOCALAPPDATA");p&&*p)return fs::path(p)/"Roots"/"RaxModelCache"/"v1";
+#else
+    if(const auto* p=std::getenv("XDG_CACHE_HOME");p&&*p)return fs::path(p)/"roots"/"rax-model"/"v1";
+    if(const auto* p=std::getenv("HOME");p&&*p)return fs::path(p)/".cache"/"roots"/"rax-model"/"v1";
+#endif
+    return {};
+}
 
 // One seekable, versioned archive. The Windows handle denies other
 // writers, while allowing read-only inspection. No external lock file.

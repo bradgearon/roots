@@ -589,15 +589,13 @@ public:
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ROOTS_RAX_STABLE_MEMO_ID)
         const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
         const char* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
         std::string default_dir;
         if(!dir&&(!explicit_archive||!*explicit_archive)){
-            if(const auto* local=std::getenv("LOCALAPPDATA")){
-                default_dir=(std::filesystem::path(local)/"Roots"/"RaxModelCache"/"v1").string();
-                dir=default_dir.c_str();
-            }
+            default_dir=roots::rax2::persist::default_model_directory().string();
+            if(!default_dir.empty())dir=default_dir.c_str();
         }
         if(dir&&std::string_view(dir)=="0")dir=nullptr;
         const bool explicit_owner=explicit_archive&&*explicit_archive;
@@ -1993,9 +1991,8 @@ private:
             try{
                 namespace fs=std::filesystem;
                 const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-                const auto* local=std::getenv("LOCALAPPDATA");
-                fs::path root=dir&&*dir?fs::u8path(dir):
-                    (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"RaxModelCache"/"v1";
+                fs::path root=dir&&*dir?fs::u8path(dir):roots::rax2::persist::default_model_directory();
+                if(root.empty())throw std::runtime_error("no per-user RAX cache directory");
                 std::ostringstream key;
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
                 ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
