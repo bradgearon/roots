@@ -672,7 +672,18 @@ private:
             out.prefill_tokens_reused=unsigned(position);
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
+        struct MemoWindowEnd{
+            DenseMemo* memo;
+            ~MemoWindowEnd(){if(memo)memo->set_window(false);}
+        } memo_window_end{dense_memo_.get()};
+        if(dense_memo_)dense_memo_->set_window(false);
         auto feed=[&](Token token){
+            // Retain the answer-producing window, not early prompt work
+            // the sequence KV cache skips. Prior token decode is synchronized.
+            if(dense_memo_&&dense_memo_->tensor_local())
+                dense_memo_->set_window(position>=input.size()-1&&
+                    position-(input.size()-1)<dense_memo_->window()&&
+                    !roots::rax2::cognition::active);
             grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
@@ -884,15 +895,15 @@ private:
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
         const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
-        // Raw dense cold decode showed zero hits across long identical
-        // requests. Default to qualified whole-prefix KV reuse instead.
-        // Explicit opt-in remains available, with real-demand admission.
-        const auto budget=setting?policy::parse_memo_mib(setting):(catalog_.dense?0:256*policy::mib);
-        if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=prefer_exact_kv_prefix"<<std::endl;return;}
+        // Routed-style independent tensor records, bounded initial window.
+        // Grow only on real exact reuse.
+        const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
+        if(!budget){std::cout<<"rax_dense_operation_memo=disabled reason=explicit_zero_budget"<<std::endl;return;}
         const auto sample=chat_template_ok_?tokenize_chat("Describe a clock in one sentence."):tokenize("Describe a clock in one sentence.");
-        if(sample.size()+4>capacity_)return;
+        const unsigned predictions=unsigned(std::min<std::size_t>(16,capacity_>sample.size()?capacity_-sample.size():0));
+        if(predictions<4)return;
         std::vector<Token> positions;std::vector<std::vector<float>> logits;
-        const auto reference=generate(catalog_,nullptr,sample,4,[&](std::size_t,Token t,const float* l){
+        const auto reference=generate(catalog_,nullptr,sample,predictions,[&](std::size_t,Token t,const float* l){
             positions.push_back(t);logits.emplace_back(l,l+nv_);
         });
         try{
@@ -911,7 +922,7 @@ private:
             bool exact=true;std::uint64_t replay_hits=0;
             for(unsigned pass=0;pass<2;++pass){
                 std::size_t count=0;const auto before=dense_memo_->hits();
-                const auto trial=generate(catalog_,nullptr,sample,4,[&](std::size_t pos,Token t,const float* l){
+                const auto trial=generate(catalog_,nullptr,sample,predictions,[&](std::size_t pos,Token t,const float* l){
                     if(pos>=positions.size()||positions[pos]!=t||std::memcmp(l,logits[pos].data(),nv_*sizeof(float)))exact=false;
                     ++count;
                 });
@@ -925,7 +936,8 @@ private:
                 return;
             }
             dense_memo_->admit();
-            std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"<<std::endl;
+            std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"
+                <<" predictions="<<predictions<<" records_per_tensor="<<dense_memo_->window()<<std::endl;
         }catch(const std::exception& e){
             recreate_dense_context();dense_memo_.reset();
             context_=make_dense_context(capacity_);
@@ -1552,8 +1564,9 @@ private:
         }
         // Memo hits must never replace hybrid arithmetic with a different route.
         if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
+        qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
-        qualify_dense_prefill();qualify_dense_prompt_memo();reset();qualified_=true;
+        reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
                                const Observer& observe={},const TokenSink& sink={},bool retain_chat=false){
@@ -1618,6 +1631,7 @@ public:
         }
         if(dense_memo_&&dense_memo_->growth_due()){
             recreate_dense_context();dense_memo_->grow();
+            live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
             context_=make_dense_context(capacity_);
         }
         const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
@@ -1662,7 +1676,7 @@ public:
             result.dense_memo_bytes=dense_memo_->bytes();result.dense_memo_used_bytes=dense_memo_->used_bytes();
             // Do not abandon on tiny prompts. Retire after a substantial
             // real request if fewer than 0.1% of lookups hit.
-            if(catalog_.dense&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
+            if(catalog_.dense&&!dense_memo_->tensor_local()&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
                 dense_memo_retire_pending_=true;
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
@@ -1742,6 +1756,8 @@ public:
             <<" dense_hybrid_percent="<<(dense_rax_?dense_rax_->hybrid_percent():0)
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
             <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
+            <<" dense_memo_layout="<<(dense_memo_&&dense_memo_->tensor_local()?"tensor_local_retained":"global")
+            <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():0)
             <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)
             <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
