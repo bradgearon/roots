@@ -645,14 +645,14 @@
     {
       "id": "roots_ui_vulkan_gpu_experimental_compare_latency_and",
       "section": "settings",
-      "english": "Vulkan GPU (experimental; compare latency and output)",
+      "english": "RAX automatic CPU / Vulkan selection",
       "formatted": true,
       "stale_locales": []
     },
     {
       "id": "roots_ui_vulkan_gpu_not_included_in_this",
       "section": "settings",
-      "english": "Vulkan GPU (not included in this APK)",
+      "english": "RAX CPU (Vulkan not included in this APK)",
       "formatted": true,
       "stale_locales": []
     },
@@ -666,7 +666,7 @@
     {
       "id": "roots_ui_acceleration_help",
       "section": "settings",
-      "english": "ARM-optimized CPU kernels are enabled in the standard ARM64 build. Use the same sample twice or three times per setting; exclude first model load, and check the output. GPU is opt-in because driver compatibility and speed vary.",
+      "english": "RAX measures CPU and Vulkan performance, keeps the fastest qualified device plan, and restores private computational caches across app restarts. Disable automatic GPU selection to use CPU only.",
       "formatted": true,
       "stale_locales": []
     },
@@ -1177,7 +1177,7 @@
     {
       "id": "roots_ui_auto_up_to_6",
       "section": "settings",
-      "english": "Auto (up to 6)",
+      "english": "Auto (hardware-selected)",
       "formatted": true,
       "stale_locales": []
     },
