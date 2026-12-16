@@ -66,7 +66,10 @@ cudaError_t submit_materialized(const Plan& plan, unsigned expert,
 // Exact sparse temporal Q6_K projection. Cache the prepared activation
 // blocks and each row's ordered FMA operands, not a rounded output delta.
 // Cache is per immutable tensor and stream, zero-initialized by owner.
-struct SparseQ6Stats {std::uint64_t changed=0,reused=0,exceptional=0;};
+struct SparseQ6Stats {
+    std::uint64_t changed=0,reused=0,exceptional=0;
+    std::uint64_t delta_words=0,reused_words=0,recomputed_words=0;
+};
 std::size_t sparse_q6_cache_bytes(const Plan& p) noexcept;
 cudaError_t submit_sparse_q6(const Plan& p,const void* weights,std::size_t weight_bytes,
     const float* input,std::size_t input_bytes,float* output,std::size_t output_bytes,
