@@ -25,7 +25,7 @@ class RaxDecoder:
         self.diagnostic_stream = diagnostic_stream
         def log(message):
             print(message, file=self.diagnostic_stream, flush=True)
-            if startup_progress is not None and not self.capacity and message.startswith("rax_startup_"):
+            if startup_progress is not None and message.startswith("rax_startup_") and not getattr(self,"capacity",0):
                 startup_progress(message)
         self.log = log
         def host():
