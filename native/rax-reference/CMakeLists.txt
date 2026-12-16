@@ -53,6 +53,13 @@ add_executable(rax-attention-evaluation-check attention-evaluation-check.cpp)
 add_test(NAME rax-attention-evaluation COMMAND rax-attention-evaluation-check)
 add_executable(rax-kv-mesh-check kv-mesh-check.cpp)
 add_test(NAME rax-kv-mesh-reference COMMAND rax-kv-mesh-check)
+add_executable(rax-kv-index-archive-check kv-index-archive-check.cpp)
+target_compile_features(rax-kv-index-archive-check PRIVATE cxx_std_20)
+target_link_libraries(rax-kv-index-archive-check PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(rax-kv-index-archive-check PRIVATE bcrypt)
+endif()
+add_test(NAME rax-kv-index-archive COMMAND rax-kv-index-archive-check)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME rax-cognition-analyzer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/rax-cognition-probe.py" --self-test)
@@ -79,9 +86,9 @@ if(Python3_Interpreter_FOUND)
 endif()
 if(ROOTS_RAX_CUDA)
   enable_language(CUDA)
-  add_executable(rax-kv-mesh-check kv-mesh-check.cu)
-  set_target_properties(rax-kv-mesh-check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-  add_test(NAME rax-kv-mesh COMMAND rax-kv-mesh-check)
+  add_executable(rax-kv-mesh-cuda-check kv-mesh-check.cu)
+  set_target_properties(rax-kv-mesh-cuda-check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  add_test(NAME rax-kv-mesh COMMAND rax-kv-mesh-cuda-check)
   set_tests_properties(rax-kv-mesh PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(rax-attention-evaluation-cuda attention-evaluation-check.cu)
   set_target_properties(rax-attention-evaluation-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -148,19 +155,19 @@ set(rax_cache_cpu_targets
   rax-operation-memo-check rax-persistent-memo-check rax-prompt-memo-check
   rax-ready-groups-check rax-adaptive-backfill-check rax-residency-policy-check
   rax-elastic-ledger-check rax-hierarchical-memo-check rax-sparse-packed-delta-check
-  rax-kv-mesh-check rax-attention-evaluation-check rax-ready-rcp-check
+  rax-kv-mesh-check rax-kv-index-archive-check rax-attention-evaluation-check rax-ready-rcp-check
   rax-cache-storage-check)
 set_tests_properties(
   rax-operation-memo rax-persistent-memo rax-prompt-memo
   rax-ready-groups rax-adaptive-backfill rax-residency-policy
   rax-elastic-ledger rax-hierarchical-memo rax-sparse-packed-delta
-  rax-kv-mesh-reference rax-attention-evaluation rax-ready-rcp rax-cache-storage
+  rax-kv-mesh-reference rax-kv-index-archive rax-attention-evaluation rax-ready-rcp rax-cache-storage
   PROPERTIES LABELS rax-cache-fast TIMEOUT 30)
 if(ROOTS_RAX_CUDA)
   set_tests_properties(rax-ready-extensions-gpu rax-generic-memo rax-attention-evaluation-gpu
     PROPERTIES LABELS rax-cache-fast TIMEOUT 60 RUN_SERIAL TRUE
     ENVIRONMENT "ROOTS_RAX_NATIVE_CACHE=0")
-  list(APPEND rax_cache_cpu_targets rax-ready-extensions-gpu rax-generic-memo-check rax-attention-evaluation-cuda)
+  list(APPEND rax_cache_cpu_targets rax-ready-extensions-gpu rax-generic-memo-check rax-attention-evaluation-cuda rax-kv-mesh-cuda-check)
 endif()
 add_custom_target(rax-cache-fast
   COMMAND "${CMAKE_CTEST_COMMAND}" -C $<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Release> -L "^rax-cache-fast$" -V -j 4 -O "${CMAKE_CURRENT_BINARY_DIR}/rax-cache-report.log"
