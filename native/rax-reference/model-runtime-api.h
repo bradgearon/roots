@@ -6,6 +6,7 @@
 #include "../computational-tensor/shared-projection-memo.h"
 #include "dense-placement.h"
 #include "dense-memory.h"
+#include "dense-negative-profile.h"
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
@@ -25,7 +26,7 @@ struct ChatTemplateError:RequestError{using RequestError::RequestError;};
 struct Completion {
     std::vector<Token> tokens;
     std::string content;
-    unsigned prompt_tokens=0,decoded_tokens=0;
+    unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false,cache_telemetry=false;
     bool dense_worker_telemetry=false,dense_memo_telemetry=false;
@@ -97,7 +98,8 @@ class ResidentModel {
     const llama_vocab* vocab_=nullptr;
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
-    unsigned dense_requested_threads_=0;
+    unsigned dense_requested_threads_=0,dense_prefill_width_=1;
+    bool dense_prefill_qualified_=false;
     const std::uint64_t requested_;
     const policy::Limits limits_;
     const std::filesystem::path rule_;
@@ -503,7 +505,7 @@ private:
     using Observer=std::function<void(std::size_t,Token,const float*)>;
     using TokenSink=std::function<void(std::string_view)>;
     Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
-                        const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false){
+                        const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false,bool batch_prefill=false){
         validate(input,n);
         const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
         std::size_t position=0;
@@ -548,6 +550,26 @@ private:
             ++position;
             return result;
         };
+        // Keep the final prompt token on the ordinary single-token graph;
+        // only the earlier prompt is evaluated as a matrix batch. Audits,
+        // cognition and expert paging still see every original token.
+        if(batch_prefill&&catalog_.dense&&!dense_pager_&&!dense_audit_&&
+            !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&dense_prefill_width_>1){
+            // A checkpoint is captured at the penultimate token on the
+            // serial graph; leave that token live when storing a prefix.
+            const std::size_t tail=use_memo&&memo_qualified_?2:1;
+            while(position+tail+1<input.size()){
+                const auto count=unsigned(std::min<std::size_t>(dense_prefill_width_,input.size()-position-tail));
+                if(count<2)break;
+                std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
+                auto previous=roots_live_graph_set(nullptr);
+                struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}} restore{previous};
+                const auto code=llama_decode(context_.get(),llama_batch_get_one(batch.data(),int(batch.size())));
+                llama_synchronize(context_.get());
+                need(code==0,"dense batch prefill failed");
+                position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
+            }
+        }
         while(position<input.size()){
             logits=feed(input[position]);
             if(use_memo&&memo_qualified_&&position==input.size()-1&&position>out.prefill_tokens_reused){
@@ -580,6 +602,8 @@ private:
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
+        dense_prefill_width_=1;dense_prefill_qualified_=false;
+        memo_.reset();memo_qualified_=false;live_chat_prefix_.clear();
         dense_owner_.failure=nullptr;dense_audit_=false;
     }
     std::uint64_t dense_charge()const{
@@ -591,10 +615,118 @@ private:
         return roots::rax2::dense_placement::worker_pool_budget(free,resident,dense_worker_core_charge_,
             cap,limits.floor,dense_workspace_);
     }
+    Context make_dense_context(unsigned capacity){
+        auto cp=llama_context_default_params();
+        cp.n_ctx=capacity;cp.n_batch=dense_prefill_width_;cp.n_ubatch=dense_prefill_width_;
+        cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
+        if(!dense_gpu_layers_)cp.offload_kqv=false;
+        Context result(llama_init_from_model(loaded_.model.get(),cp),llama_free);
+        need(bool(result)&&llama_get_memory(result.get()),"dense context allocation");
+        return result;
+    }
+    std::string rejected_dense_key(const char* path)const noexcept{
+        try{
+            if(dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
+                roots::rax2::cognition::bridges::capture_enabled())return {};
+            for(const auto* name:{"ROOTS_RAX_REQUALIFY","ROOTS_RAX_FIXED_SEARCH_PROFILES",
+                    "ROOTS_RAX_FIXED_SHADOW","ROOTS_RAX_FIXED_VERIFY_PROMPT","ROOTS_RAX_FIXED_VERIFY_TOKENS"})
+                if(const auto* v=std::getenv(name);v&&*v&&std::string_view(v)!="0")return {};
+            const auto file=std::filesystem::u8path(path);
+            const auto canonical=std::filesystem::weakly_canonical(file).u8string();
+            cudaDeviceProp gpu{};int driver=0;
+            if(cudaGetDeviceProperties(&gpu,0)!=cudaSuccess||cudaDriverGetVersion(&driver)!=cudaSuccess)return {};
+            std::ostringstream key;
+            key<<"dense-reject-v2|"<<__DATE__<<"|"<<__TIME__<<"|";
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+            key<<roots::rax2::persist::numerical_build_id<<"|";
+#endif
+            key.write(reinterpret_cast<const char*>(canonical.data()),canonical.size());
+            key<<"|"<<std::filesystem::file_size(file)<<"|"<<std::filesystem::last_write_time(file).time_since_epoch().count()
+                <<"|"<<driver<<"|"<<capacity_<<"|"<<dense_gpu_layers_<<"|"<<dense_prefill_width_
+                <<"|"<<threads_<<"|"<<batch_threads_<<"|"<<requested_;
+            key.write(reinterpret_cast<const char*>(&gpu.uuid),sizeof(gpu.uuid));
+            for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_NATIVE_PAIRS",
+                    "ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_SPARSE_CACHE_MIB","ROOTS_RAX_OPERATION_MEMO_MIB",
+                    "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
+                    "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
+                const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
+            }
+            return key.str();
+        }catch(...){return {};}
+    }
+    void qualify_dense_prefill(){
+        if(dense_prefill_width_<=1||dense_pager_||!catalog_.dense||
+            roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled())return;
+        const std::array<const char*,2> prompts{
+            "Write a short Python class that records timestamped measurements and returns their average.",
+            "Explain why a database index can make a query faster, with a concrete example."};
+        bool parity=true;double stock_ms=0,batch_ms=0;unsigned batched=0;
+        try{
+            for(const auto* prompt:prompts){
+                const auto ids=chat_template_ok_?tokenize_chat(prompt):tokenize(prompt);
+                if(ids.size()+8>capacity_)continue;
+                const auto control=generate(catalog_,nullptr,ids,8);
+                const auto candidate=generate(catalog_,nullptr,ids,8,{},false,{},false,true);
+                parity=parity&&control.tokens==candidate.tokens&&control.stopped==candidate.stopped&&control.decoded_tokens==candidate.decoded_tokens;
+                stock_ms+=control.prefill_ms;batch_ms+=candidate.prefill_ms;
+                batched+=candidate.prefill_batch_tokens;
+                if(!parity)break;
+            }
+        }catch(const std::exception& e){
+            std::cerr<<"rax_dense_prefill_candidate_failed=yes reason="<<e.what()<<std::endl;
+            parity=false;
+        }
+        dense_prefill_qualified_=parity&&batched>0&&batch_ms>0&&batch_ms<stock_ms*0.95;
+        std::cout<<"rax_dense_prefill_qualification="<<(dense_prefill_qualified_?"admitted":"disabled")
+            <<" batch_width="<<dense_prefill_width_<<" token_parity="<<(parity?"yes":"no")
+            <<" batched_tokens="<<batched<<" serial_prefill_ms="<<stock_ms<<" batch_prefill_ms="<<batch_ms<<std::endl;
+        if(!dense_prefill_qualified_){
+            recreate_dense_context();dense_prefill_width_=1;context_=make_dense_context(capacity_);
+        }
+    }
     void recreate_dense_context(){
         if(context_)llama_synchronize(context_.get());
         context_.reset();
         if(dense_rax_)dense_rax_->reset_backend_stream();
+    }
+    // Reuse the same bounded exact sequence-state memo as the routed
+    // connector. Saving a full KV prefix avoids both CPU and GPU weights
+    // on replay; no answer tokens or logits are cached.
+    void qualify_dense_prompt_memo(){
+        if(dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
+            roots::rax2::cognition::bridges::capture_enabled())return;
+        const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
+        const auto cap=setting?policy::parse_memo_mib(setting):64*policy::mib;
+        if(!cap||cap>SIZE_MAX)return;
+        const auto ids=chat_template_ok_?tokenize_chat("Write a short description of the purpose of a time series."):
+            tokenize("Write a short description of the purpose of a time series.");
+        if(ids.size()<4||ids.size()+4>capacity_)return;
+        try{
+            memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(cap));
+            memo_qualified_=true;
+            std::vector<std::vector<float>> expected;
+            std::vector<Token> tokens;
+            const auto cold=generate(catalog_,nullptr,ids,4,[&](std::size_t i,Token t,const float* l){
+                if(i+1>=ids.size()){tokens.push_back(t);expected.emplace_back(l,l+nv_);}
+            },true,{},false,dense_prefill_qualified_);
+            std::size_t compared=0;bool exact=true;
+            const auto replay=generate(catalog_,nullptr,ids,4,[&](std::size_t i,Token t,const float* l){
+                if(i+1<ids.size())return;
+                if(compared>=tokens.size()||tokens[compared]!=t||
+                    std::memcmp(l,expected[compared].data(),nv_*sizeof(float)))exact=false;
+                ++compared;
+            },true,{},false,dense_prefill_qualified_);
+            memo_qualified_=memo_qualified_&&exact&&compared==expected.size()&&compared>0&&
+                replay.prefill_tokens_reused==ids.size()-1&&cold.tokens==replay.tokens&&cold.stopped==replay.stopped;
+            std::cout<<"rax_dense_prompt_memo_qualification="<<(memo_qualified_?"exact":"disabled")
+                <<" full_logits="<<(exact?"exact":"mismatch")<<" restored_prefix_tokens="<<replay.prefill_tokens_reused
+                <<" compared_logits="<<compared*std::uint64_t(nv_)<<" cap_bytes="<<cap<<std::endl;
+        }catch(const std::exception& e){
+            memo_qualified_=false;std::cerr<<"rax_dense_prompt_memo_qualification=disabled reason="<<e.what()<<std::endl;
+        }
+        if(memo_)memo_->clear();
+        if(!memo_qualified_)memo_.reset();
+        reset();
     }
     void qualify_dense_memo(const char* path){
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
@@ -620,7 +752,7 @@ private:
             recreate_dense_context();
             dense_memo_=std::make_unique<DenseMemo>(dense_owner_,dense_rax_.get(),ids,
                 std::filesystem::path{},std::string{},catalog_.file_bytes,budget,0,capacity_,nv_);
-            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            context_=make_dense_context(capacity_);
             bool exact=true;std::uint64_t replay_hits=0;
             for(unsigned pass=0;pass<2;++pass){
                 std::size_t count=0;const auto before=dense_memo_->hits();
@@ -633,7 +765,7 @@ private:
             }
             if(!exact||!replay_hits){
                 recreate_dense_context();dense_memo_.reset();
-                context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+                context_=make_dense_context(capacity_);
                 std::cout<<"rax_dense_memo_qualification=disabled reason="<<(!exact?"logit_mismatch":"no_replay_hits")<<std::endl;
                 return;
             }
@@ -641,7 +773,7 @@ private:
             std::cout<<"rax_dense_memo_qualification=exact replay_hits="<<replay_hits<<" full_logits=yes"<<std::endl;
         }catch(const std::exception& e){
             recreate_dense_context();dense_memo_.reset();
-            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            context_=make_dense_context(capacity_);
             std::cerr<<"rax_dense_memo_qualification=disabled reason="<<e.what()<<std::endl;
         }
     }
@@ -670,7 +802,7 @@ private:
         // It is substantially more accurate than estimating weights alone.
         // Search placement in metadata only; perform one real load.
         struct BudgetEstimate {std::uint64_t model=0,kv=0,compute=0;};
-        auto estimate=[&](unsigned blocks){
+        auto estimate=[&](unsigned blocks,unsigned batch_width=1){
             auto probe=original_mp;
             probe.no_alloc=true;probe.load_mode=LLAMA_LOAD_MODE_NONE;
             probe.lazy_mode=LLAMA_LAZY_MODE_OFF;probe.check_tensors=false;probe.use_extra_bufts=false;
@@ -680,7 +812,7 @@ private:
             std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(path,probe),llama_model_free);
             need(bool(model),"metadata-only placement model");
             auto cp=llama_context_default_params();
-            cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+            cp.n_ctx=capacity;cp.n_batch=batch_width;cp.n_ubatch=batch_width;
             cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
             if(!blocks)cp.offload_kqv=false;
             Context ctx(llama_init_from_model(model.get(),cp),llama_free);
@@ -738,9 +870,23 @@ private:
                 if(fit){lo=mid;chosen=e;}else hi=mid-1;
             }
             max_blocks=lo;
+            dense_prefill_width_=1;
+            const auto* batch_setting=std::getenv("ROOTS_RAX_DENSE_PREFILL_WIDTH");
+            const auto desired=batch_setting?arg_uint(batch_setting,1,128):32u;
+            if(lo&&catalog_.dense&&!roots::rax2::cognition::Trace::path()&&
+                !roots::rax2::cognition::bridges::capture_enabled()){
+                // Preserve decode residency. Choose the largest batch that
+                // fits at the already-selected GPU placement, never trade
+                // off a GPU layer simply to make prompt evaluation faster.
+                for(unsigned width=std::min(desired,capacity);width>1;width/=2){
+                    const auto trial=estimate(lo,width);
+                    if(fits_estimate(trial)){dense_prefill_width_=width;chosen=trial;break;}
+                }
+            }
             std::cout<<"rax_dense_preflight_selected=yes gpu_layers="<<lo<<" cpu_layers="<<count-lo
                 <<" context="<<capacity<<" predicted_model_bytes="<<chosen.model
-                <<" predicted_kv_bytes="<<chosen.kv<<" predicted_graph_bytes="<<chosen.compute<<std::endl;
+                <<" predicted_kv_bytes="<<chosen.kv<<" predicted_graph_bytes="<<chosen.compute
+                <<" prefill_width="<<dense_prefill_width_<<std::endl;
         }
         unsigned allocation_attempts=0;
         for(;;){
@@ -783,7 +929,7 @@ private:
             loaded_.model.reset(llama_model_load_from_file(path,mp));
             if(loaded_.model){
                 auto cp=llama_context_default_params();
-                cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+                cp.n_ctx=capacity;cp.n_batch=dense_prefill_width_;cp.n_ubatch=dense_prefill_width_;
                 if(!dense_gpu_layers_)cp.offload_kqv=false;
                 cp.n_threads=int(threads_);cp.n_threads_batch=int(batch_threads_);
                 need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(loaded_.model.get())),"context exceeds model training context");
@@ -811,7 +957,7 @@ private:
             while(reduced&&reclaimed<policy::add_saturated(deficit,driver_margin)){
                 reclaimed=policy::add_saturated(reclaimed,catalog_.dense_layer_bytes[count-reduced]);--reduced;
             }
-            max_blocks=std::min(reduced,dense_gpu_layers_-1);
+            max_blocks=std::min(reduced,dense_gpu_layers_-1);dense_prefill_width_=1;
             mp=original_mp;mp.load_mode=LLAMA_LOAD_MODE_NONE;mp.lazy_mode=LLAMA_LAZY_MODE_OFF;
             mp.check_tensors=false;mp.use_extra_bufts=false;
         }
@@ -904,7 +1050,7 @@ private:
                         dense_worker_core_charge_=before.cuda_free>core.cuda_free?before.cuda_free-core.cuda_free:1;
                         dense_pager_->resize_rct_budget(dense_worker_budget(core.available(),0));
                         dense_pager_->bind(loaded_.model.get(),256);
-                        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+                        context_=make_dense_context(capacity);
                         vocab_=llama_model_get_vocab(loaded_.model.get());
                         need(unsigned(llama_vocab_n_tokens(vocab_))==nv_,"dense worker vocabulary changed");
                         const auto ready=roots::rax2::dense_memory::sample(free_gpu());
@@ -954,16 +1100,18 @@ private:
         const char* requested_profile=std::getenv("ROOTS_RAX_FIXED_PROFILE");
         const std::string_view requested_mode=requested_profile?requested_profile:"auto";
         need(requested_mode=="auto"||requested_mode=="stock","ROOTS_RAX_FIXED_PROFILE must be auto or stock");
-        if(requested_mode=="stock"||!dense_gpu_layers_){
+        const auto reject_key=rejected_dense_key(path);
+        const bool known_slow=requested_mode=="auto"&&roots::rax2::dense_profile::rejected(reject_key);
+        if(requested_mode=="stock"||!dense_gpu_layers_||known_slow){
             const auto control=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
                 need(p<ref.inputs.size()&&t==ref.inputs[p],"stock control position");
                 for(unsigned j=0;j<nv_;++j)
                     qualification_values_+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
             });
             need(control.tokens==stock.tokens&&control.stopped==stock.stopped&&qualification_values_>0,"stock control repeat qualification");
-            dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":"cpu_memory_fallback";
+            dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":known_slow?"cached_minimum_throughput":"cpu_memory_fallback";
             std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route=stock_projection"<<std::endl;
-            reset();qualified_=true;return;
+            qualify_dense_prefill();qualify_dense_prompt_memo();reset();qualified_=true;return;
         }
         // The audit only needs three samples per projection. Separately
         // qualify sustained generation without retaining full vocabulary logits.
@@ -972,7 +1120,7 @@ private:
         const auto long_input=verify_prompt?tokenize_mode(verify_prompt,verify_mode?verify_mode:"chat"):
             tokenize("Explain the nature of love in detail.");
         const char* verify_count=std::getenv("ROOTS_RAX_FIXED_VERIFY_TOKENS");
-        const unsigned requested_verify=verify_count?arg_uint(verify_count,4,1024):64;
+        const unsigned requested_verify=verify_count?arg_uint(verify_count,4,1024):(catalog_.dense&&!dense_pager_?24u:64u);
         need(long_input.size()<capacity_,"fixed verification prompt exceeds context");
         const unsigned long_predictions=std::min(requested_verify,unsigned(capacity_-long_input.size()));
         const auto long_stock=generate(catalog_,nullptr,long_input,long_predictions);
@@ -992,13 +1140,13 @@ private:
         auto fresh_context=[&](){
             llama_synchronize(context_.get());context_.reset();
             if(dense_rax_)dense_rax_->reset_backend_stream();
-            context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+            context_=make_dense_context(capacity);
         };
         auto fallback=[&](const char* why){
             if(dense_admission_reason_=="not_evaluated"||dense_admission_reason_=="admitted")dense_admission_reason_=why;
             dense_profile_="stock";
             llama_synchronize(context_.get());context_.reset();dense_rax_.reset();
-            context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_);
+            context_=make_dense_context(capacity);
             std::cout<<"rax_dense_admitted=no reason="<<why<<" route=stock_projection"<<std::endl;
         };
         if(!shadow_parity)fallback("shadow_token_parity");
@@ -1232,8 +1380,9 @@ private:
             }
         }
         // Memo hits must never replace hybrid arithmetic with a different route.
+        if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
-        reset();qualified_=true;
+        qualify_dense_prefill();qualify_dense_prompt_memo();reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
                                const Observer& observe={},const TokenSink& sink={},bool retain_chat=false){
@@ -1281,7 +1430,7 @@ public:
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
         if(dense_memo_&&dense_memo_->growth_due()){
             recreate_dense_context();dense_memo_->grow();
-            context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);
+            context_=make_dense_context(capacity_);
         }
         const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;
@@ -1291,10 +1440,10 @@ public:
         const auto* delta_setting=std::getenv("ROOTS_RAX_ACTIVATION_DELTA");
         const bool measure_delta=dense_rax_&&delta_setting&&std::string_view(delta_setting)=="1"&&!roots::rax2::cognition::Trace::path();
         struct ClearDelta{DenseRax* r;~ClearDelta(){if(r)r->set_delta_tracker(nullptr);}} clear{measure_delta?dense_rax_.get():nullptr};
-        if(measure_delta){recreate_dense_context();dense_rax_->set_delta_tracker(&delta);context_=make_context(loaded_.model.get(),capacity_,threads_,batch_threads_);}
+        if(measure_delta){recreate_dense_context();dense_rax_->set_delta_tracker(&delta);context_=make_dense_context(capacity_);}
         if(dense_pager_)dense_pager_->reset_counts();
         auto result=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},false,sink);
+            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},memo_qualified_&&!measure_delta,sink,!measure_delta,dense_prefill_qualified_&&!measure_delta);
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
@@ -1386,6 +1535,9 @@ public:
             <<" estimated_kv_bytes="<<dense_kv_charge_<<" gpu_auto_fit="<<(catalog_.auto_budget?"yes":"no")
             <<" gpu_output="<<(dense_gpu_layers_?"yes":"no")<<" loader_gpu_layers="<<(dense_pager_?256:dense_gpu_layers_?dense_gpu_layers_+1:0)
             <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
+            <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
+            <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
+            <<" dense_prefill_width="<<(dense_prefill_qualified_?dense_prefill_width_:1)
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_
             <<" dense_runtime_reserve_bytes="<<dense_workspace_
             <<" dxgi_local_valid="<<(mem.local_valid?"yes":"no")<<" dxgi_local_budget_bytes="<<mem.local_budget
