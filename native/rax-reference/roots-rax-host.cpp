@@ -64,6 +64,10 @@ void reply(const Completion& c){
     if(c.dense_memo_telemetry)std::cout<<" dense_memo_lookups="<<c.dense_memo_lookups<<" dense_memo_hits="<<c.dense_memo_hits
         <<" dense_memo_bytes="<<c.dense_memo_bytes<<" dense_memo_used_bytes="<<c.dense_memo_used_bytes;
     if(c.hybrid_calls)std::cout<<" hybrid_calls="<<c.hybrid_calls<<" hybrid_cpu_rows="<<c.hybrid_cpu_rows;
+    if(c.sparse_cache_bytes)std::cout<<" sparse_cache_bytes="<<c.sparse_cache_bytes
+        <<" sparse_changed_blocks="<<c.sparse_changed_blocks<<" sparse_reused_blocks="<<c.sparse_reused_blocks
+        <<" sparse_exceptional_blocks="<<c.sparse_exceptional_blocks<<" sparse_delta_words="<<c.sparse_delta_words
+        <<" sparse_reused_words="<<c.sparse_reused_words<<" sparse_recomputed_words="<<c.sparse_recomputed_words;
     if(c.delta_pairs)std::cout<<" delta_pairs="<<c.delta_pairs<<" delta_coordinates="<<c.delta_coordinates
         <<" delta_changed="<<c.delta_changed<<" delta_blocks="<<c.delta_blocks<<" delta_changed_blocks="<<c.delta_changed_blocks
         <<" delta_exact_pairs="<<c.delta_exact_pairs<<" delta_sparse_pairs="<<c.delta_sparse_pairs
