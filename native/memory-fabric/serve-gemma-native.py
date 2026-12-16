@@ -135,7 +135,7 @@ def main():
     p.add_argument("--gpu-embeddings",action="store_true")
     p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
-    if a.context is None:a.context=4096 if a.backend=="rax" else 512
+    if a.context is None:a.context=2048 if a.backend=="rax" else 512
     if a.gpu_greedy and a.temperature!=0:p.error("GPU greedy requires temperature 0")
     rax=a.backend in ("rax","rct")
     key=os.environ.get("ROOTS_RESIDENT_API_KEY","") if rax else ""
