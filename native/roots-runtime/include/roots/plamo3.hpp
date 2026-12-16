@@ -420,15 +420,16 @@ class Session {
     GgufDirectory dir_;PlamoTokenizer tokenizer_;Model model_;
     using Memo=roots::rax2::prompt::MultiMemo;
     std::unique_ptr<Memo> prefixes_,complete_prompts_;
-    uint64_t prompt_hits_=0;
+    uint64_t prompt_hits_=0,checkpoint_revision_=0;
     std::function<void(const roots::rax2::prompt::Memo&)> persist_;
     void capture(Memo& memo,const std::vector<int32_t>& ids,unsigned pos,const std::vector<float>* logits=nullptr){
         if(!model_.checkpoint_possible(pos))return;
         try{
             const auto bytes=model_.checkpoint_bytes(pos,logits!=nullptr);
             if(memo.prepare(ids,pos,bytes,logits!=nullptr)){
-                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits))&&persist_)
-                    persist_(*memo.selected());
+                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits))){
+                    ++checkpoint_revision_;if(persist_)persist_(*memo.selected());
+                }
             }
         }catch(const std::bad_alloc&){memo.clear();}
     }
@@ -443,6 +444,19 @@ public:
         complete_prompts_=std::make_unique<Memo>(bytes-bytes/3);
     }
     uint64_t prompt_hits()const{return prompt_hits_;}
+    uint64_t checkpoint_revision()const{return checkpoint_revision_;}
+    template<class F> void visit_checkpoints(F&& fn)const{
+        if(!prefixes_)return;
+        std::vector<const roots::rax2::prompt::Memo*> entries;
+        prefixes_->visit([&](const auto& x){entries.push_back(&x);});
+        complete_prompts_->visit([&](const auto& x){entries.push_back(&x);});
+        // Complete prompts have priority over partial prefixes when the
+        // archive compacts. Write older entries before newer entries.
+        const size_t split=prefixes_->entry_count();
+        std::reverse(entries.begin(),entries.begin()+split);
+        std::reverse(entries.begin()+split,entries.end());
+        for(auto* x:entries)fn(*x);
+    }
     size_t prompt_memo_bytes()const{return prefixes_?prefixes_->bytes()+complete_prompts_->bytes():0;}
     void on_checkpoint(std::function<void(const roots::rax2::prompt::Memo&)> f){persist_=std::move(f);}
     bool import_checkpoint(const std::vector<int32_t>& ids,size_t count,const unsigned char* data,size_t bytes){
