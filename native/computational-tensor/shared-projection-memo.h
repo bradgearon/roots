@@ -43,10 +43,6 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     roots_live_graph_hook stock_;
     Projection* rax_;
     std::unique_ptr<Store> store_;
-    std::unique_ptr<roots::rax2::projection::ProjectionArchive> partition_archive_;
-    std::filesystem::path partition_directory_;
-    std::uint64_t partition_restored_=0;
-    std::size_t partition_flush_cursor_=0;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> kv_;
     Pinned records_,dirty_,counters_,enabled_;
     struct Slice{std::string name;std::size_t word_offset,slot_offset;unsigned words,slots;};
@@ -145,47 +141,6 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
             views.emplace(s.name,v);
         }
         rax_->attach_tensor_memo(views,&stream_,identities_);
-    }
-    std::filesystem::path partition_path(const Slice& s)const{
-        return partition_directory_/(std::to_string(identities_.at(s.name))+"-"+std::to_string(s.words)+".rax");
-    }
-    bool partition_record_valid(const Slice& s,const std::uint32_t* r)const{
-        const auto n=roots::rax2::generic_memo::extent(r[3],r[4]);
-        return r[0]&&r[1]==identities_.at(s.name)&&n==s.words;
-    }
-    void flush_partitions(bool drain=false){
-        if(!partition_archive_||!admitted_||slices_.empty())return;
-        auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
-        auto* records=static_cast<const std::uint32_t*>(records_.host);
-        std::size_t remaining=8ull*1024*1024;
-        const auto count=slices_.size();
-        for(std::size_t pass=0;pass<count;++pass){
-            const auto index=partition_flush_cursor_;
-            const auto& s=slices_[index];
-            roots::rax2::projection::ProjectionArchive::Batch batch;
-            batch.path=partition_path(s);batch.words=s.words;
-            const auto stride=std::size_t(s.words)*4;
-            for(unsigned j=0;j<s.slots;++j)if(dirty[s.slot_offset+j]){
-                const auto* r=records+s.word_offset+std::size_t(j)*s.words;
-                if(!partition_record_valid(s,r)){dirty[s.slot_offset+j]=0;continue;}
-                if(!drain&&stride>remaining)break;
-                batch.slots.push_back(j);
-                const auto* raw=reinterpret_cast<const std::uint8_t*>(r);
-                batch.records.insert(batch.records.end(),raw,raw+stride);
-                if(!drain)remaining-=stride;
-            }
-            if(!batch.slots.empty()){
-                const auto submitted=batch.slots;
-                if(drain)partition_archive_->submit(std::move(batch));
-                else if(!partition_archive_->try_submit(std::move(batch)))return;
-                for(auto j:submitted)dirty[s.slot_offset+j]=0;
-            }
-            bool pending=false;
-            for(unsigned j=0;j<s.slots;++j)pending=pending||dirty[s.slot_offset+j]!=0;
-            if(pending&&!drain)return;
-            partition_flush_cursor_=(index+1)%count;
-            if(!drain&&!remaining)return;
-        }
     }
     void clear_partitions(){
         if(!partitioned_)return;
@@ -294,6 +249,17 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
             throw std::runtime_error("restore tensor memo retention");
         std::cerr<<"rax_dense_memo_restore=yes restored_records="<<partition_restored_
             <<" storage="<<(partition_gpu_?"gpu":"mapped_ram")<<'\n';
+    }
+    // Persistence failure must not disable qualified in-memory arithmetic.
+    // Never publish partially restored metadata to a live graph.
+    void restore_partition_archive(){
+        if(!partition_archive_||partition_archive_failed_)return;
+        try{restore_partitions();}
+        catch(const std::exception& e){
+            partition_archive_failed_=true;partition_restored_=0;
+            std::cerr<<"rax_dense_memo_persistence=failed reason="<<e.what()<<'\n';
+            clear_partitions();
+        }
     }
     void checkpoint_partitions(bool drain){
         if(!partition_archive_||!admitted_||partition_archive_failed_||!slots_||slices_.empty())return;
@@ -492,54 +458,37 @@ public:
             dirty[i]=0;if(!drain)budget-=stride_;
         }
     }
+    // Single archive owner for both legacy and streaming-mesh callers.
+    // Startup only: callers have retired qualification work before binding.
     void configure_partition_archive(const std::filesystem::path& dir,const std::string& identity){
         if(!partitioned_||dir.empty()||partition_archive_)return;
-        partition_dir_=dir/identity;std::filesystem::create_directories(partition_dir_);
-        partition_archive_=std::make_unique<roots::rax2::projection::ProjectionArchive>(identity);
+        auto path=dir/identity;
+        std::filesystem::create_directories(path);
+        auto archive=std::make_unique<roots::rax2::projection::ProjectionArchive>(identity);
+        partition_dir_=std::move(path);
+        partition_archive_=std::move(archive);
         std::cerr<<"rax_dense_memo_persistence=enabled directory="<<partition_dir_.string()<<'\n';
+        // Older hosts admitted the in-memory cache before attaching disk.
+        // Discard their synthetic qualification records, then restore once.
+        if(admitted_){
+            clear_partitions();restore_partition_archive();
+            refresh_usage();last_misses_=lookups()-hits();last_hits_=hits();
+        }
+    }
+    void enable_partition_persistence(const std::filesystem::path& dir,const std::string& identity){
+        configure_partition_archive(dir,identity);
     }
     void admit(){
         if(admitted_)return;
         // Synthetic startup qualification is not user cache demand.
         // Discard its dirty records without persisting or growing them.
-        if(partitioned_){clear_partitions();restore_partitions();}
+        if(partitioned_){clear_partitions();restore_partition_archive();}
         else if(slots_){
             auto* dirty=static_cast<std::uint32_t*>(dirty_.host);
             for(std::size_t i=0;i<slots_;++i)if(dirty[i]){record_at(records_,i)[0]=0;dirty[i]=0;}
         }
         admitted_=true;refresh_usage();last_misses_=lookups()-hits();last_hits_=hits();
     }
-    // Restore only after independent cold/warm qualification and after
-    // synthetic startup records are discarded. The live mapped allocation
-    // and graph-visible addresses are unchanged.
-    void enable_partition_persistence(const std::filesystem::path& dir,const std::string& identity){
-        if(!partitioned_||!admitted_||partition_archive_||dir.empty())return;
-        partition_directory_=dir/identity;
-        std::filesystem::create_directories(partition_directory_);
-        auto archive=std::make_unique<roots::rax2::projection::ProjectionArchive>(identity);
-        std::vector<std::uint32_t> directory(slots_,0);
-        auto* records=static_cast<std::uint32_t*>(records_.host);
-        for(const auto& s:slices_){
-            archive->restore(partition_path(s),s.words,[&](std::uint64_t i,const roots::rax2::persist::Bytes& data){
-                if(i>=s.slots)return false;
-                if(data.size()!=std::size_t(s.words)*4)return true;
-                // Avoid treating a byte-vector's address as aligned words.
-                auto* r=records+s.word_offset+std::size_t(i)*s.words;
-                std::memcpy(r,data.data(),data.size());
-                if(!partition_record_valid(s,r)){std::memset(r,0,data.size());return true;}
-                directory[s.slot_offset+std::size_t(i)]=r[0];++partition_restored_;return true;
-            });
-        }
-        if(cudaMemcpy(fingerprints_,directory.data(),slots_*4,cudaMemcpyHostToDevice)!=cudaSuccess)
-            throw std::runtime_error("restore dense tensor memo directory");
-        partition_archive_=std::move(archive);
-        refresh_usage();
-        std::cerr<<"rax_dense_memo_persistence=yes restored="<<partition_restored_
-            <<" path="<<partition_directory_.string()<<"\n";
-    }
-    bool persistent_partitions()const noexcept{return bool(partition_archive_);}
-    std::uint64_t persistent_restored()const noexcept{return partition_restored_;}
-    std::uint64_t persistent_saved()const noexcept{return partition_archive_?partition_archive_->saved():0;}
     void note_request(){
         if(!admitted_||!slots_)return;
         refresh_usage();
@@ -549,9 +498,6 @@ public:
         if(partitioned_){
             checkpoint_partitions(false);
             if(!delta&&!hit_delta)return;
-            // Preserve one full cold request for a subsequent exact replay.
-            // After two consecutive unrelated/unproductive windows, recycle
-            // the retained records at the synchronized request boundary.
             // Age admission priority without clearing exact records.
             // One compact transfer at the retired request boundary.
             std::vector<std::uint32_t> scores(slots_);
@@ -560,17 +506,6 @@ public:
             for(auto& score:scores)score=roots::rax2::operation_memo::retire_priority(score);
             if(cudaMemcpy(scores_,scores.data(),slots_*4,cudaMemcpyHostToDevice)!=cudaSuccess)
                 throw std::runtime_error("age tensor memo retention");
-            if(partition_archive_){
-                // Persistent records must not be erased wholesale after
-                // unrelated requests. Backpressure retains dirty slots.
-                // Retained tables currently fill rather than evict; a
-                // future policy can replace low-priority records individually.
-                try{flush_partitions(false);}catch(const std::exception& e){
-                    std::cerr<<"rax_dense_memo_checkpoint_deferred=yes reason="<<e.what()<<std::endl;
-                }
-                miss_requests_=0;
-            }else if(hit_delta)miss_requests_=0;
-            else if(++miss_requests_>=2){clear_partitions();miss_requests_=0;}
             const auto row_bytes=window_?partition_bytes_/window_:0;
             const auto* mode=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
             const bool exact_mode=mode&&std::string_view(mode)=="exact";
@@ -628,9 +563,6 @@ public:
                             throw std::runtime_error("grow GPU tensor memo payload");
                     }else std::memcpy(static_cast<std::uint32_t*>(records.host)+w,
                         static_cast<const std::uint32_t*>(records_.host)+old.word_offset,bytes);
-                    std::memcpy(static_cast<std::uint32_t*>(dirty.host)+k,
-                        static_cast<const std::uint32_t*>(dirty_.host)+old.slot_offset,
-                        std::size_t(old.slots)*4);
                     s.word_offset=w;s.slot_offset=k;s.slots=next;w+=std::size_t(s.words)*next;k+=next;
                 }
                 if(cudaMalloc(reinterpret_cast<void**>(&next_fingerprints),k*sizeof(std::uint32_t))!=cudaSuccess)
@@ -777,6 +709,11 @@ public:
     std::uint64_t partition_restored()const noexcept{return partition_restored_;}
     std::uint64_t partition_queued()const noexcept{return partition_queued_;}
     std::uint64_t partition_saved()const noexcept{return partition_archive_?partition_archive_->saved():0;}
+    // Legacy Windows callers use these names. They are views of the same
+    // state, not a second persistence implementation.
+    bool persistent_partitions()const noexcept{return partition_persistent();}
+    std::uint64_t persistent_restored()const noexcept{return partition_restored();}
+    std::uint64_t persistent_saved()const noexcept{return partition_saved();}
     std::uint64_t skipped()const{return skipped_;}
     std::uint64_t copy_bytes()const{return 0;}
     std::size_t bytes()const{return partitioned_?partition_bytes_:slots_*stride_;}
