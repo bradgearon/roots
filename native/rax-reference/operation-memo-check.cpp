@@ -27,6 +27,12 @@ int main()try{
         probe.reset();
         for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
         need(!probe.enabled(128));
+        for(unsigned i=0;i<RequestProbe::probe_interval;++i){
+            need(!probe.enabled(128));probe.skipped();
+        }
+        need(probe.enabled(128));probe.observe(true);
+        for(unsigned i=0;i<4;++i){need(probe.enabled(128));probe.observe(false);}
+        need(!probe.enabled(128));probe.answer_boundary();need(probe.enabled(128));
         probe.reset();
         for(unsigned i=0;i<64;++i){need(probe.enabled(64));probe.observe(i%4==3);}
         need(!probe.enabled(64));

@@ -2080,7 +2080,7 @@ def run_resident(a):
                     continue
                 if cmd=="/clear":
                     history.clear();last=None
-                    print(" Conversation cleared.",flush=True)
+                    print(" Conversation cleared. Model, expert residency and operation memo remain loaded.",flush=True)
                     continue
                 if cmd=="/stats":
                     print(json.dumps(last["telemetry"],indent=2) if last else " No generation yet.",flush=True)

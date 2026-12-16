@@ -897,6 +897,7 @@ private:
                 dense_memo_->set_window(position>=input.size()-1&&
                     position-(input.size()-1)<dense_memo_->window()&&
                     !roots::rax2::cognition::active);
+            if(executor&&position==input.size()-1)executor->memo_answer_boundary();
             grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);

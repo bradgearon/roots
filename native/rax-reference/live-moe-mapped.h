@@ -627,7 +627,7 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         if(request_active_&&operation_records_){
             if(token_operation_memo_)memo_probe_.observe(token_memo_hit);
-            else memo_bypassed_nodes_+=catalog_.specs.size();
+            else{memo_bypassed_nodes_+=catalog_.specs.size();memo_probe_.skipped();}
         }
         // The route memo exists from the first observed token. Periodic
         // small snapshots survive interruption without waiting for exit.
@@ -957,6 +957,10 @@ public:
     std::uint64_t operation_lookups()const noexcept{return operation_lookups_;}
     std::uint64_t operation_hits()const noexcept{return operation_hits_;}
     std::uint64_t memo_bypassed_nodes()const noexcept{return memo_bypassed_nodes_;}
+    void memo_answer_boundary(){
+        need(!active_&&request_active_,"operation memo answer boundary");
+        memo_probe_.answer_boundary();
+    }
     std::uint64_t prepared_reuses()const noexcept{return prepared_reuses_;}
     std::uint64_t partial_bytes()const noexcept{return partial_bytes_;}
     std::uint64_t partial_calls()const noexcept{return partial_calls_;}

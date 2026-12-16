@@ -70,23 +70,29 @@ inline unsigned replay_window(unsigned records){
     const auto half=records/2;
     return half? (half<128?half:128):1;
 }
-// Request-local admission: retain the exact memo and its records, but
-// stop issuing GPU lookup/store kernels when the workload has no reuse.
-// Reset on every new request so an independent replay can still hit.
+// Bound lookup/store traffic by attempted tokens, not elapsed tokens.
+// A quiet stretch is not proof of no future reuse. Sample again after
+// a cooldown and at the prefill/decode boundary, retaining live records.
 class RequestProbe {
-    unsigned quiet_=0,used_=0;
+    unsigned quiet_=0,used_=0,cooldown_=0;
     bool full_=false;
 public:
-    static constexpr unsigned no_hit_tokens=4;
-    void reset(bool full=false)noexcept{quiet_=used_=0;full_=full;}
+    static constexpr unsigned no_hit_tokens=4,probe_interval=32;
+    void reset(bool full=false)noexcept{quiet_=used_=cooldown_=0;full_=full;}
     bool enabled(unsigned window)const noexcept{
-        return used_<window&&(full_||quiet_<no_hit_tokens);
+        return used_<window&&(full_||!cooldown_);
     }
     void observe(bool hit)noexcept{
         if(used_!=UINT32_MAX)++used_;
         if(hit)quiet_=0;
-        else if(quiet_!=UINT32_MAX)++quiet_;
+        else if(!full_&&++quiet_>=no_hit_tokens){
+            quiet_=0;cooldown_=probe_interval;
+        }
     }
+    void skipped()noexcept{if(cooldown_)--cooldown_;}
+    // Reopen the probe at the answer-producing token, without
+    // resetting the total request budget or evicting any records.
+    void answer_boundary()noexcept{quiet_=cooldown_=0;}
 };
 #undef ROOTS_MEMO_HD
 } // namespace roots::rax2::operation_memo
