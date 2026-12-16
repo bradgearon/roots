@@ -48,7 +48,8 @@ inline unsigned worker_count(unsigned requested){
     return std::min(fallback,cores);
 }
 struct MemoryProfile{
-    uint64_t weights=0,fixed_ram=0,per_token=0,max_cols=0,max_rows=0,max_elements=0,vocab=0;
+    uint64_t weights=0,fixed_ram=0,per_token=0,max_cols=0,max_rows=0,max_elements=0,vocab=0,kv_bytes=0;
+    unsigned lanes=1;
     unsigned backend_limit=2048;
     explicit MemoryProfile(const GgufDirectory& dir,const Config& c){
         auto emb=dir.matrix("token_embd.weight");vocab=emb.rows;
@@ -69,22 +70,27 @@ struct MemoryProfile{
             fixed_ram+=uint64_t(4*c.dim+2*h)*4;
             auto ring=c.local[i]?std::min(c.window,c.context):c.context;
             auto stride=ring<c.context?2*ring:ring;
-            fixed_ram+=uint64_t(nk)*stride*h*8;
+            const auto kv=uint64_t(nk)*stride*h*8;
+            fixed_ram+=kv;kv_bytes+=kv;
         }
         per_token=(3ull*c.dim+maxqkv+3*maxheads*c.head+3*maxff)*4;
         const uint64_t largest=std::max({uint64_t(c.dim),maxqkv,maxheads*c.head,2*maxff});
         backend_limit=unsigned(std::min<uint64_t>({2048,isa::max_work/largest,
             isa::max_program_work/std::max<uint64_t>(1,max_elements)}));
     }
+    void sequence_capacity(unsigned n){
+        fixed_ram-=(kv_bytes+vocab*4)*(lanes-1);
+        lanes=n;fixed_ram+=(kv_bytes+vocab*4)*(lanes-1);
+    }
     uint64_t gpu_scratch(unsigned batch,uint64_t range)const{
         const auto x=std::min(range,max_cols*batch*4);
-        const auto y=std::min(range,std::max(max_rows*batch,vocab)*4);
+        const auto y=std::min(range,std::max(max_rows*batch,vocab*lanes)*4);
         return x+y;
     }
     uint64_t cpu_merge(unsigned batch,bool gpu)const{
         // CPU candidate/reference output and two-digit activation workspace;
         // the split path additionally needs a contiguous row-chunk result.
-        return std::max(max_rows*batch,vocab)*4*(gpu?2:1)+max_cols*batch*3;
+        return std::max(max_rows*batch,vocab*lanes)*4*(gpu?2:1)+max_cols*batch*3;
     }
     unsigned fit(unsigned context,uint64_t budget,bool gpu,uint64_t gpu_free,uint64_t range)const{
         // Reserve scratch and KV before assigning packed weights. Leave a
@@ -179,6 +185,7 @@ struct ResidentOptions {
     std::string build_identity;
     unsigned max_batch=2048;
     bool memo_decode_only=false;
+    unsigned sequence_lanes=1;
 };
 class Resident {
 #ifdef ROOTS_MOBILE_VULKAN
@@ -218,7 +225,7 @@ class Resident {
             model_id_=cache::content_id(path,cache_root_,log);dir.check_source();
             auto binary_id=options.build_identity.empty()?cache::content_id("/proc/self/exe",cache_root_,log):options.build_identity;
             std::ostringstream config;
-            config<<"ROOTS-DENSE-RAX-CACHE-4|"<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
+            config<<"ROOTS-DENSE-RAX-CACHE-5|"<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<options.sequence_lanes<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
             const char* exact=std::getenv("ROOTS_RAX_CPU_FP32");
             const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");
             const char* shared=std::getenv("ROOTS_RAX_VK_SHARED_REDUCTION");
@@ -252,7 +259,7 @@ class Resident {
             namespace cache=roots::rax2::resident_cache;
             auto bytes=std::filesystem::file_size(path);
             std::ostringstream config;
-            config<<base_identity_<<'|'<<route_<<'|'<<batch<<'|'<<prompt_limit_<<'|'<<operation_limit_
+            config<<base_identity_<<'|'<<route_<<'|'<<batch<<'|'<<session_->model().sequence_capacity()<<'|'<<prompt_limit_<<'|'<<operation_limit_
                   <<'|'<<profile_cap_<<'|'<<pool_->gpu_range;
             for(auto part:pool_->layout)config<<'|'<<part;
             auto id=cache::digest(config.str());
@@ -337,6 +344,9 @@ public:
         if(select.device==ep::Device::cpu&&!select.automatic_budget)budget_=std::min(budget_,select.cap);
         GgufDirectory dir(path);Config config(dir,context);MemoryProfile profile(dir,config);
         profile.backend_limit=std::min(profile.backend_limit,std::clamp(options.max_batch,1u,2048u));
+        profile.sequence_capacity(std::clamp(options.sequence_lanes,1u,8u));
+        while(profile.lanes>1&&profile.fit(context,budget_,false,0,0)<profile.lanes)
+            profile.sequence_capacity(profile.lanes-1);
         double fraction=0;uint64_t range=0,scratch=0,merge=0;
         bool save_plan=false;
         roots::rax2::route_profile::Routes probed_cpu_routes;
@@ -377,6 +387,10 @@ public:
         }
 #endif
         auto batch=profile.fit(context,budget_,fraction>0,gpu_free_,range);
+        while(profile.lanes>1&&batch<profile.lanes){
+            profile.sequence_capacity(profile.lanes-1);
+            batch=profile.fit(context,budget_,fraction>0,gpu_free_,range);
+        }
 #ifdef ROOTS_MOBILE_VULKAN
         if(!batch&&device_&&select.elastic){
             log<<"roots_rax_elastic_spill=cpu reason=workspace_budget"<<std::endl;
@@ -434,10 +448,10 @@ public:
         placement_=std::make_unique<er::Placement>(owner_,pool_);
         log<<"roots_rax_resident_plan=yes selection="<<selection<<" workers="<<workers_
            <<" ram_available="<<ram_free_<<" gpu_available="<<gpu_free_<<" budget="<<budget_
-           <<" batch_capacity="<<batch<<" gpu_weight_cap="<<pool_->gpu_cap
+           <<" batch_capacity="<<batch<<" sequence_lanes="<<profile.lanes<<" gpu_weight_cap="<<pool_->gpu_cap
            <<" packed_bytes="<<profile.weights<<" workspace_bytes="<<ram_runtime+scratch+merge<<std::endl;
         session_=std::make_unique<Session>(path,owner_,"ram",*provider_,context,batch,
-            [this](isa::dtype type,uint64_t cols){return placement_->endpoint(type,cols);});
+            [this](isa::dtype type,uint64_t cols){return placement_->endpoint(type,cols);},false,profile.lanes);
         if(prompt_limit_)session_->enable_prompt_memo(mem::host_size(prompt_limit_));
         provider_->enable_operation_memo(mem::host_size(operation_limit_),options.memo_decode_only);
         if(pool_->gpu_used&&pool_->ram_used)route_="roots-rax-elastic-cpu-vulkan";
@@ -459,6 +473,14 @@ public:
         save_memos();
         result.persist_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-persist_start).count();
         return result;
+    }
+    std::vector<Completion> complete_many(std::span<const std::string> prompts,std::span<const unsigned> limits,
+            const Session::BatchTextCallback& text_callback={},const Session::BatchDoneCallback& done={}){
+        auto results=session_->complete_many(prompts,limits,text_callback,done);
+        const auto start=std::chrono::steady_clock::now();save_memos();
+        const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        for(auto& result:results)result.persist_ms=elapsed;
+        return results;
     }
     Session& session(){return *session_;}
     const std::string& route()const{return route_;}
