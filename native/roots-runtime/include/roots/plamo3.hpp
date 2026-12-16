@@ -552,7 +552,7 @@ class Session {
         try{
             const auto bytes=model_.checkpoint_bytes(pos,logits!=nullptr);
             if(memo.prepare(ids,pos,bytes,logits!=nullptr)){
-                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits))){
+                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits),checkpoint_revision_+1)){
                     ++checkpoint_revision_;if(persist_)persist_(*memo.selected());
                 }
             }
@@ -570,14 +570,14 @@ public:
     }
     uint64_t prompt_hits()const{return prompt_hits_;}
     uint64_t checkpoint_revision()const{return checkpoint_revision_;}
-    template<class F> void visit_checkpoints(F&& fn)const{
+    template<class F> void visit_checkpoints(F&& fn,uint64_t after=0)const{
         if(!prefixes_)return;
         std::vector<const roots::rax2::prompt::Memo*> entries;
-        prefixes_->visit([&](const auto& x){entries.push_back(&x);});
-        complete_prompts_->visit([&](const auto& x){entries.push_back(&x);});
+        prefixes_->visit([&](const auto& x){if(x.revision()>after)entries.push_back(&x);});
+        const size_t split=entries.size();
+        complete_prompts_->visit([&](const auto& x){if(x.revision()>after)entries.push_back(&x);});
         // Complete prompts have priority over partial prefixes when the
         // archive compacts. Write older entries before newer entries.
-        const size_t split=prefixes_->entry_count();
         std::reverse(entries.begin(),entries.begin()+split);
         std::reverse(entries.begin()+split,entries.end());
         for(auto* x:entries)fn(*x);
