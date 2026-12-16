@@ -51,7 +51,7 @@ internal sealed partial class DesktopMeshService
 
     async Task<PoeticPrepared> PrepareDevelopmentModelAsync(IntelligenceMappings mappings,string need,CancellationToken ct)
     {
-        var mapping=mappings.Resolve(need);
+        var mapping=need==IntelligenceNeeds.DevelopmentSpark?ProgrammingModel.Resolve(mappings):mappings.Resolve(need);
         if(mapping==null||mapping.Backend!=IntelligenceModelMapping.Native||string.IsNullOrWhiteSpace(mapping.ModelPath))
             throw new ArgumentException("Configure an explicit local model for "+need+".");
         // Numerical cache export is deliberately exact here. Do not

@@ -27,7 +27,7 @@ if(args.Contains("--tray-owned")){
 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 using var readiness = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
 {
-    Timeout = TimeSpan.FromSeconds(3), MaxResponseContentBufferSize = 64 * 1024
+    Timeout = TimeSpan.FromSeconds(20), MaxResponseContentBufferSize = 256 * 1024
 };
 bool external = args.Contains("--external-model");
 bool lan = !args.Contains("--local-only");
@@ -58,6 +58,16 @@ try
     RuntimePort.EnsureAvailable(8224, includeIPv6: true);
     if (lan) RuntimePort.EnsureAvailable(8223, allAddresses: true);
 
+    // The admin API must be reachable independently of translation model
+    // provisioning, native health probes and optional model workers.
+    roots = DesktopRootsHost.TryOpen(root,lan);
+    if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
+    astroProfile=astroProfile with {BackendSlots=1,ContextSize=8192};
+    gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots, astroProfile);
+    await gateway.StartAsync(quit.Token);
+    Console.WriteLine("Roots local administration ready: "+LotusNodeInstance.AdminBase);
+
+    try{
     if (!external)
     {
         string executable=RootsRuntimeExecutable.Resolve(root);
@@ -117,10 +127,14 @@ try
         Console.WriteLine("PLaMo inference slot diagnostics unavailable: "+ex.GetType().Name);
     }
     raxEngine = await RaxModelApi.StartConfiguredAsync(root, readiness, quit.Token);
-    roots = DesktopRootsHost.TryOpen(root,lan);
-    if (roots != null) Console.WriteLine($"Roots Tree DLL owner: host PID {Environment.ProcessId}.");
-    gateway = new LocalTranslationGateway(8223, PLaMoReadiness.BaseUrl + "/v1/completions", lan, roots, astroProfile);
-    await gateway.StartAsync(quit.Token);
+    }catch(Exception error) when(!quit.IsCancellationRequested){
+        // Keep the local programming/control API alive even if translation
+        // cannot load. Its independent inference endpoint reports failure.
+        Console.Error.WriteLine("Roots model startup failed; desktop administration remains available: "+error.Message);
+        RootsDailyLog.Write("Host","Model startup failed",error);
+        if(engine!=null){await engine.DisposeAsync();engine=null;}
+        if(raxEngine!=null){await raxEngine.DisposeAsync();raxEngine=null;}
+    }
     Task shutdown = Task.Delay(Timeout.Infinite, quit.Token);
     var ownedExitTasks = new List<Task> { shutdown };
     if (engine != null) ownedExitTasks.Add(engine.ExitTask);
@@ -132,8 +146,13 @@ try
         await Task.WhenAny(ownedExitTasks);
         if (!quit.IsCancellationRequested)
         {
-            if (engine != null) await engine.ThrowIfExitedAsync();
-            if (raxEngine != null) await raxEngine.ThrowIfExitedAsync();
+            try{
+                if (engine != null) await engine.ThrowIfExitedAsync();
+                if (raxEngine != null) await raxEngine.ThrowIfExitedAsync();
+            }catch(Exception error){
+                Console.Error.WriteLine("Roots model exited; desktop administration remains available: "+error.Message);
+                RootsDailyLog.Write("Host","Model exited",error);
+            }
         }
     }
     await shutdown;

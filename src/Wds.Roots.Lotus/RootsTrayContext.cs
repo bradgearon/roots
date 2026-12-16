@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Wds.Roots.Api.Lotus;
 
 namespace Wds.Roots.Lotus;
 
@@ -12,7 +13,8 @@ internal sealed class RootsTrayContext:ApplicationContext
     readonly string[] args;
     readonly string repository=Directory.GetCurrentDirectory();
     Process? host;
-    bool quitting;
+    bool quitting,checking;
+    readonly HttpClient admin=new(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(2)};
     DevelopmentLotusWindow? programming;
     CognitiveLotusWindow? cognitive;
     PoeticLotusWindow? poetic;
@@ -31,7 +33,7 @@ internal sealed class RootsTrayContext:ApplicationContext
         menu.Items.Add("Exit Roots",null,async(_,_)=>await QuitAsync());
         tray=new NotifyIcon{Icon=SystemIcons.Application,Text="Roots · starting",ContextMenuStrip=menu,Visible=true};
         tray.DoubleClick+=(_,_)=>OpenProgramming();
-        timer.Tick+=(_,_)=>UpdateStatus();
+        timer.Tick+=async(_,_)=>await UpdateStatusAsync();
         timer.Start();
         StartHost();
     }
@@ -70,18 +72,32 @@ internal sealed class RootsTrayContext:ApplicationContext
                 if(!p.Start())throw new IOException("Could not start Roots.");
                 host=p;p.BeginOutputReadLine();p.BeginErrorReadLine();
             }catch{p.Dispose();host=null;throw;}
-            UpdateStatus();
+            _=UpdateStatusAsync();
         }catch(Exception e){
             status.Text="Host start failed";tray.Text="Roots · start failed";Log(e.ToString());
             tray.ShowBalloonTip(5000,"Roots",e.Message,ToolTipIcon.Error);
         }
     }
-    void UpdateStatus()
+    async Task UpdateStatusAsync()
     {
-        if(quitting)return;
-        bool running=host is {HasExited:false};
-        status.Text=running?"Host running · PID "+host!.Id:"Host stopped";
-        tray.Text=running?"Roots · host running":"Roots · host stopped";
+        if(quitting||checking)return;
+        checking=true;
+        try{
+            bool running=host is {HasExited:false};
+            bool ready=false;
+            if(File.Exists(LotusNodeInstance.TokenPath)){
+                try{
+                    using var request=new HttpRequestMessage(HttpMethod.Get,LotusNodeInstance.AdminBase+"lotus/development/catalog");
+                    request.Headers.Add("X-SixStars-Token",File.ReadAllText(LotusNodeInstance.TokenPath).Trim());
+                    using var response=await admin.SendAsync(request);
+                    ready=response.IsSuccessStatusCode;
+                }catch(HttpRequestException){}catch(OperationCanceledException){}catch(IOException){}
+            }
+            if(quitting)return;
+            status.Text=ready?(running?"Local host connected · PID "+host!.Id:"Local host connected (existing)"):
+                running?"Host starting · local API not ready":"Host stopped · not connected";
+            tray.Text=ready?"Roots · connected":running?"Roots · connecting":"Roots · disconnected";
+        }finally{checking=false;}
     }
     void OpenProgramming()
     {
@@ -115,7 +131,7 @@ internal sealed class RootsTrayContext:ApplicationContext
     }
     protected override void ExitThreadCore()
     {
-        timer.Dispose();tray.Visible=false;tray.ContextMenuStrip?.Dispose();tray.Dispose();
+        timer.Dispose();admin.Dispose();tray.Visible=false;tray.ContextMenuStrip?.Dispose();tray.Dispose();
         host?.Dispose();base.ExitThreadCore();
     }
 }
