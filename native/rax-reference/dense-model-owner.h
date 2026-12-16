@@ -34,11 +34,11 @@ struct DenseProjectionOwner {
             auto& owner=*static_cast<DenseProjectionOwner*>(u);
             try{owner.bridge.after(b,n,count);return true;}
             catch(...){owner.failure=std::current_exception();return false;}}};
-    void decode(llama_context* ctx,Token token,bool audit){
+    void decode(llama_context* ctx,Token token,bool audit,bool worker_hook=false){
         failure=nullptr;
         const bool native=roots::rax2::cognition::bridges::native_capture(false)&&!audit;
         roots::rax2::cognition::bridges::NativeCaptureScope capture(native);
-        auto prev=roots_live_graph_set(audit?&hook:
+        auto prev=roots_live_graph_set((audit||worker_hook)?&hook:
             roots::rax2::cognition::bridges::capture_enabled()&&!native?&bridge_hook:nullptr);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
         const auto result=llama_decode(ctx,llama_batch_get_one(&token,1));
