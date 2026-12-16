@@ -1919,7 +1919,7 @@ def run_resident(a):
     require(a.selection is None or isinstance(a.selection,str),"resident selection")
     a.selection=a.selection or "gpu@auto+elastic+workers"
     a.gpu_layers=a.gpu_layers or 30
-    a.context=a.context or 4096
+    a.context=a.context or 2048
     a.threads=a.threads or 20
     a.threads_batch=a.threads_batch or 24
     a.exe=native_executable("roots-rax-host",a.host)
@@ -1946,6 +1946,7 @@ def run_resident(a):
     else:env.pop("ROOTS_RAX_SKIP_CHAT_PROBE",None)
     decoder=None
     last=None
+    history=[]
     try:
         decoder=RaxDecoder(a,env=env,diagnostic_stream=diagnostic)
         startup=time.monotonic()-start
@@ -1957,6 +1958,7 @@ def run_resident(a):
         if a.interactive and a.prompt_mode=="chat":
             require(decoder.status_data.get("chat_template_supported")=="yes",
                 "embedded chat template unavailable; check native diagnostics and rebuild the RAX host if outdated")
+            require(decoder.status_data.get("chat_history")=="yes","rebuild roots-rax-host to enable interactive conversation history")
         if quiet:
             print(f" Ready in {startup:.1f}s  |  {decoder.capacity:,} context  |  {a.prompt_mode} mode")
             print(" /help for commands  |  /quit to exit\n",flush=True)
@@ -1967,8 +1969,17 @@ def run_resident(a):
                 print(content,end="",flush=True)
             streaming=not a.benchmark
             if a.interactive:print("\n ROOTS  /  generating...\n",flush=True)
-            result=decoder.complete(dict(prompt=prompt,prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0),
-                on_token=emit if streaming else None)
+            request=dict(prompt_mode=a.prompt_mode,n_predict=tokens,temperature=0)
+            if a.interactive and a.prompt_mode=="chat":
+                messages=history+[dict(role="user",content=prompt)]
+                # Bound the wire payload, independently of the native context fitting.
+                while len(messages)>1 and len(json.dumps(messages,ensure_ascii=False,separators=(",",":")).encode("utf-8"))>65536:
+                    messages=messages[2:]
+                request["messages"]=messages
+            else:request["prompt"]=prompt
+            result=decoder.complete(request,on_token=emit if streaming else None)
+            if "messages" in request:
+                history[:]=messages+[dict(role="assistant",content=result["content"])]
             telemetry=dict(result["telemetry"],tokens_predicted=result["tokens_predicted"],
                 tokens_evaluated=result["tokens_evaluated"])
             if quiet:
@@ -1988,7 +1999,11 @@ def run_resident(a):
                 cmd=line.strip()
                 if cmd in ("/quit","/exit"):break
                 if cmd=="/help":
-                    print(" /stats  last generation metrics\n /log    native diagnostic log\n /tokens auto|N  automatic or explicit response budget\n /quit   exit\n Prompts are independent; no conversation history is retained.",flush=True)
+                    print(" /stats  last generation metrics\n /log    native diagnostic log\n /tokens auto|N  automatic or explicit response budget\n /clear  start a new conversation\n /quit   exit\n Chat mode retains recent complete turns within the model context.",flush=True)
+                    continue
+                if cmd=="/clear":
+                    history.clear();last=None
+                    print(" Conversation cleared.",flush=True)
                     continue
                 if cmd=="/stats":
                     print(json.dumps(last["telemetry"],indent=2) if last else " No generation yet.",flush=True)
