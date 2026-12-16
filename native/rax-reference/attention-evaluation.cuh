@@ -4,6 +4,7 @@
 #include "attention-evaluation.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <math_constants.h>
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
@@ -16,13 +17,13 @@ struct Plan {
     std::size_t query_head_stride=0,key_token_stride=0,key_head_stride=0;
     std::size_t value_token_stride=0,value_head_stride=0,mask_head_stride=0;
     float scale=1,softcap=0;
-    int pages() const noexcept {return tokens>0?1+(tokens-1)/int(page_tokens):0;}
-    std::size_t state_stride() const noexcept {return std::size_t(value_dims)+2;}
+    __host__ __device__ int pages() const noexcept {return tokens>0?1+(tokens-1)/int(page_tokens):0;}
+    __host__ __device__ std::size_t state_stride() const noexcept {return std::size_t(value_dims)+2;}
     std::size_t workspace_floats() const noexcept {
         if(tokens<=0||query_heads<=0||value_dims<=0)return 0;
         const auto count=std::size_t(pages())*std::size_t(query_heads);
         const auto width=state_stride();
-        return count<=std::numeric_limits<std::size_t>::max()/sizeof(float)/width?count*width:0;
+        return count<=(std::numeric_limits<std::size_t>::max)()/sizeof(float)/width?count*width:0;
     }
     bool valid() const noexcept {
         if(tokens<=0||query_heads<=0||query_heads>65535||key_heads<=0||
