@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <span>
+#include "../../../rax-reference/prompt-memo.h"
 #include <numbers>
 namespace roots::runtime {
 namespace plamo {
@@ -297,6 +298,78 @@ public:
     const Config& config()const{return c_;}
     uint64_t resident_bytes()const{return buffers_.bytes;}uint64_t kv_bytes()const{return kv_bytes_;}
     unsigned position()const{return position_;}
+    // Compact full sequence state: only valid rows, in chronological
+    // order per layer/head. No stale KV from earlier requests, pointers,
+    // sampled answer bodies, or context-sized zero padding.
+    bool checkpoint_possible(unsigned pos)const{
+        if(!pos||pos>position_)return false;
+        for(auto& l:layer_){
+            unsigned first=pos>l.ring?pos-l.ring:0;
+            unsigned oldest=position_>l.ring?position_-l.ring:0;
+            if(first<oldest)return false;
+        }
+        return true;
+    }
+    size_t checkpoint_bytes(unsigned pos,bool logits)const{
+        if(!pos||pos>c_.context)return 0;
+        uint64_t bytes=8+(logits?embedding_.rows*4:0);
+        for(unsigned i=0;i<c_.layers;++i)
+            bytes+=uint64_t(std::min(pos,layer_[i].ring))*c_.kv[i]*c_.head*8;
+        return mem::host_size(bytes);
+    }
+    bool checkpoint_valid(unsigned pos,const unsigned char* state,size_t bytes,bool* logits=nullptr)const{
+        if(!state||bytes<8)return false;
+        uint32_t header[2];std::memcpy(header,state,8);
+        if(header[0]!=pos||header[1]>1||checkpoint_bytes(pos,header[1]!=0)!=bytes)return false;
+        if(logits)*logits=header[1]!=0;
+        return true;
+    }
+    size_t save_checkpoint(unsigned pos,unsigned char* state,size_t bytes,const std::vector<float>* logits=nullptr){
+        if(!checkpoint_possible(pos)||bytes!=checkpoint_bytes(pos,logits!=nullptr)||
+           !state||(logits&&(pos!=position_||logits->size()!=embedding_.rows)))return 0;
+        uint32_t header[2]{pos,logits?1u:0u};std::memcpy(state,header,8);
+        size_t at=8;const uint64_t row_bytes=uint64_t(c_.head)*4;
+        for(unsigned i=0;i<c_.layers;++i){
+            const auto& l=layer_[i];const unsigned active=std::min(pos,l.ring),first=(pos-active)%l.ring;
+            for(const auto* ref:{&l.keys,&l.values})for(unsigned j=0;j<c_.kv[i];++j){
+                const uint64_t base=uint64_t(j)*l.stride;
+                const unsigned n=std::min(active,l.ring-first);
+                owner_.download(mem::fabric::offset(ref->b.base,(base+first)*row_bytes),state+at,mem::host_size(n*row_bytes));at+=n*row_bytes;
+                if(active>n){
+                    owner_.download(mem::fabric::offset(ref->b.base,base*row_bytes),state+at,mem::host_size((active-n)*row_bytes));at+=(active-n)*row_bytes;
+                }
+            }
+        }
+        if(logits){std::memcpy(state+at,logits->data(),logits->size()*4);at+=logits->size()*4;}
+        return at;
+    }
+    bool restore_checkpoint(unsigned pos,const unsigned char* state,size_t bytes,std::vector<float>& logits){
+        bool has_logits=false;
+        if(!checkpoint_valid(pos,state,bytes,&has_logits))return false;
+        // Validate the terminal logit payload before altering any live KV.
+        logits.clear();
+        if(has_logits){
+            logits.resize(embedding_.rows);std::memcpy(logits.data(),state+bytes-logits.size()*4,logits.size()*4);
+            if(std::any_of(logits.begin(),logits.end(),[](float x){return !std::isfinite(x);}))return false;
+        }
+        size_t at=8;const uint64_t row_bytes=uint64_t(c_.head)*4;
+        for(unsigned i=0;i<c_.layers;++i){
+            const auto& l=layer_[i];const unsigned active=std::min(pos,l.ring),first=(pos-active)%l.ring;
+            for(const auto* ref:{&l.keys,&l.values})for(unsigned j=0;j<c_.kv[i];++j){
+                const uint64_t base=uint64_t(j)*l.stride;
+                auto upload=[&](unsigned slot,unsigned n){
+                    if(!n)return;
+                    auto count=mem::host_size(n*row_bytes);
+                    owner_.upload(mem::fabric::offset(ref->b.base,(base+slot)*row_bytes),state+at,count);
+                    if(l.stride==2*l.ring)owner_.upload(mem::fabric::offset(ref->b.base,(base+slot+l.ring)*row_bytes),state+at,count);
+                    at+=count;
+                };
+                const auto n=std::min(active,l.ring-first);upload(first,n);upload(0,active-n);
+            }
+        }
+        position_=pos;
+        return at+(has_logits?logits.size()*4:0)==bytes;
+    }
     void reset(){position_=0;} // stale KV rows are never selected by the new sequence.
     using LayerProgress=std::function<void(unsigned,unsigned)>;
     unsigned batch_capacity()const{return batch_;}
@@ -336,7 +409,7 @@ public:
         return result;
     }
 };
-struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0;unsigned decoded=0;bool stopped=false;};
+struct Completion{std::string text;std::vector<uint32_t> prompt_tokens,tokens;double prefill_ms=0,decode_ms=0;unsigned decoded=0,prefill_tokens_reused=0;bool stopped=false;double cache_restore_ms=0,cache_save_ms=0;};
 struct CompletionProgress {
     const char* phase;
     size_t completed,total;
@@ -345,11 +418,39 @@ struct CompletionProgress {
 using ProgressCallback=std::function<void(const CompletionProgress&)>;
 class Session {
     GgufDirectory dir_;PlamoTokenizer tokenizer_;Model model_;
+    using Memo=roots::rax2::prompt::MultiMemo;
+    std::unique_ptr<Memo> prefixes_,complete_prompts_;
+    uint64_t prompt_hits_=0;
+    std::function<void(const roots::rax2::prompt::Memo&)> persist_;
+    void capture(Memo& memo,const std::vector<int32_t>& ids,unsigned pos,const std::vector<float>* logits=nullptr){
+        if(!model_.checkpoint_possible(pos))return;
+        try{
+            const auto bytes=model_.checkpoint_bytes(pos,logits!=nullptr);
+            if(memo.prepare(ids,pos,bytes,logits!=nullptr)){
+                if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits))&&persist_)
+                    persist_(*memo.selected());
+            }
+        }catch(const std::bad_alloc&){memo.clear();}
+    }
 public:
     Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,unsigned batch_limit=32,
             std::function<std::string(isa::dtype,uint64_t)> weight_endpoint={}):
         dir_(path),tokenizer_(dir_),model_(dir_,f,endpoint,provider,context,tokenizer_.size(),batch_limit,std::move(weight_endpoint)){}
     Model& model(){return model_;}const PlamoTokenizer& tokenizer()const{return tokenizer_;}
+    void enable_prompt_memo(size_t bytes){
+        prefixes_=std::make_unique<Memo>(bytes/3);
+        complete_prompts_=std::make_unique<Memo>(bytes-bytes/3);
+    }
+    uint64_t prompt_hits()const{return prompt_hits_;}
+    size_t prompt_memo_bytes()const{return prefixes_?prefixes_->bytes()+complete_prompts_->bytes():0;}
+    void on_checkpoint(std::function<void(const roots::rax2::prompt::Memo&)> f){persist_=std::move(f);}
+    bool import_checkpoint(const std::vector<int32_t>& ids,size_t count,const unsigned char* data,size_t bytes){
+        bool logits=false;
+        if(!prefixes_||count>UINT32_MAX||!model_.checkpoint_valid(unsigned(count),data,bytes,&logits))return false;
+        auto& memo=logits?*complete_prompts_:*prefixes_;
+        if(!memo.prepare(ids,count,bytes,logits))return false;
+        std::memcpy(memo.write_data(),data,bytes);return memo.commit(bytes);
+    }
     Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={}){
         auto notify=[&](const char* phase,size_t done,size_t total,unsigned layer=0,unsigned layers=0){
             if(progress)progress({phase,done,total,layer,layers});
@@ -359,13 +460,36 @@ public:
         need(limit&&limit<=1024&&!r.prompt_tokens.empty()&&r.prompt_tokens.size()<model_.config().context&&limit<=model_.config().context-r.prompt_tokens.size(),"completion context or token limit");
         using clock=std::chrono::steady_clock;model_.reset();std::vector<float> logits;
         auto start=clock::now();
-        notify("prefill",0,r.prompt_tokens.size());
-        for(size_t i=0;i<r.prompt_tokens.size();){
+        std::vector<int32_t> ids(r.prompt_tokens.begin(),r.prompt_tokens.end());
+        size_t reused=0;
+        if(prefixes_){
+            const auto n=prefixes_->match(ids),m=complete_prompts_->match(ids,true);
+            auto* selected=m>=n?complete_prompts_->selected():prefixes_->selected();
+            const auto count=std::max(n,m);
+            if(count&&selected&&model_.restore_checkpoint(unsigned(count),selected->data(),selected->state_size(),logits)&&
+               (count<ids.size()||!logits.empty())){
+                reused=count;r.prefill_tokens_reused=unsigned(count);++prompt_hits_;
+            }else{model_.reset();logits.clear();}
+        }
+        r.cache_restore_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        notify("prefill",reused,r.prompt_tokens.size());
+        for(size_t i=reused;i<r.prompt_tokens.size();){
             auto n=std::min<size_t>(model_.batch_capacity(),r.prompt_tokens.size()-i);
             Model::LayerProgress layers;
             if(progress)layers=[&](unsigned done,unsigned total){notify("prefill",i,r.prompt_tokens.size(),done,total);};
             logits=model_.advance(std::span<const uint32_t>(r.prompt_tokens).subspan(i,n),i+n==r.prompt_tokens.size(),layers);
-            i+=n;notify("prefill",i,r.prompt_tokens.size());
+            const auto first=i;i+=n;
+            if(prefixes_){
+                auto began=clock::now();
+                // Take geometric checkpoints from already-computed KV,
+                // with no extra prompt split or repeated model execution.
+                for(size_t pos=8;pos<=i&&pos<ids.size();pos*=2)
+                    if(pos>first)capture(*prefixes_,ids,unsigned(pos));
+                if(i==ids.size())capture(*complete_prompts_,ids,unsigned(i),&logits);
+                else capture(*prefixes_,ids,unsigned(i));
+                r.cache_save_ms+=std::chrono::duration<double,std::milli>(clock::now()-began).count();
+            }
+            notify("prefill",i,r.prompt_tokens.size());
         }
         r.prefill_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         start=clock::now();
