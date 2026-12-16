@@ -52,7 +52,7 @@ struct Completion {
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
     std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
-    std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0;
+    std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0,operation_memo_bypassed_nodes=0,routed_prepared_reuses=0;
 };
 struct VerificationPass {
     Completion completion;
@@ -289,18 +289,34 @@ class ResidentModel {
             <<" restored_prefix_tokens="<<restored<<" full_sequence_state=yes"<<std::endl;
     }
     void qualify(const Catalog& epoch,MappedExecutor& executor){
-        for(const auto& q:teachers_){
-            reset();Hook hook(epoch,&executor);
-            for(std::size_t i=0;i<q.inputs.size();++i){
-                const auto* logits=decode(hook,q.inputs[i]);(void)top_finite(logits,nv_);
-                for(unsigned j=0;j<nv_;++j){
-                    need(std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(q.logits[i][j]),
-                        "resident API failed independent same-placement stock projection parity");
-                    ++qualification_values_;
+        // First qualify the ordinary execution route without the exact
+        // result memo masking any shared-preparation operation.
+        const auto* setting=std::getenv("ROOTS_RAX_ROUTED_PREPARED_REUSE");
+        const bool candidate=!(setting&&std::string_view(setting)=="0");
+        const auto before=executor.prepared_reuses();
+        auto compare=[&](bool reuse){
+            executor.set_qualification_paths(false,reuse);
+            qualification_values_=0;
+            for(const auto& q:teachers_){
+                reset();Hook hook(epoch,&executor);
+                for(std::size_t i=0;i<q.inputs.size();++i){
+                    const auto* logits=decode(hook,q.inputs[i]);(void)top_finite(logits,nv_);
+                    for(unsigned j=0;j<nv_;++j){
+                        if(std::bit_cast<std::uint32_t>(logits[j])!=std::bit_cast<std::uint32_t>(q.logits[i][j]))return false;
+                        ++qualification_values_;
+                    }
                 }
             }
-        }
-        need(qualification_values_>0,"empty native qualification");
+            return qualification_values_>0;
+        };
+        bool exact=compare(candidate);
+        const auto reuses=executor.prepared_reuses()-before;
+        const bool admitted=candidate&&exact&&reuses;
+        if(!exact&&candidate)exact=compare(false);
+        need(exact,"resident API failed independent same-placement stock projection parity");
+        executor.set_qualification_paths(true,admitted);
+        std::cout<<"rax_routed_prepared_qualification="<<(admitted?"exact":"disabled")
+            <<" reused_preparations="<<reuses<<" full_logits=yes"<<std::endl;
         if(catalog_.operation_memo_slots){
             // A one-token replay guarantees no intervening collision
             // within its layer-local record table. Verify the hit path
@@ -1791,6 +1807,7 @@ private:
         const auto prefetched=executor.ready_prefetch_bytes();
         const auto rcp_bytes=executor.rcp_promotion_bytes(),rcp_slots=executor.rcp_materialized_slots();
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
+        const auto bypassed=executor.memo_bypassed_nodes(),prepared=executor.prepared_reuses();
         executor.begin_request();
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
@@ -1819,6 +1836,8 @@ private:
         out.expert_memo_slots=executor.memo_slots()-memo_slots;
         out.operation_memo_lookups=executor.operation_lookups()-op_lookups;
         out.operation_memo_hits=executor.operation_hits()-op_hits;
+        out.operation_memo_bypassed_nodes=executor.memo_bypassed_nodes()-bypassed;
+        out.routed_prepared_reuses=executor.prepared_reuses()-prepared;
         if(ready_){
             out.ready_telemetry=true;
             out.ready_group_lookups=ready_->lookups()-group_lookups;
@@ -2176,6 +2195,8 @@ public:
             <<" operation_memo_slots_per_tensor="<<catalog_.operation_memo_slots
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()
+            <<" operation_memo_bypassed_nodes="<<executor.memo_bypassed_nodes()
+            <<" routed_prepared_reuses="<<executor.prepared_reuses()
             <<" memo_slots="<<executor.memo_slots()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)

@@ -202,6 +202,7 @@ class RaxDecoder:
                       "prompt_memo_hits", "prompt_memo_reused_tokens", "prompt_memo_entries", "prompt_memo_evictions", "ram_logical_bytes",
                       "rcp_compressed_experts", "pool_segments", "pool_resizes", "pool_retired_slots", "pool_preserved_slots",
                       "operation_memo_bytes", "operation_memo_slots_per_tensor", "operation_memo_lookups", "operation_memo_hits", "memo_slots",
+                      "operation_memo_bypassed_nodes", "routed_prepared_reuses",
                       "persistent_operation_records_restored", "persistent_operation_records_saved", "persistent_operation_records_dirty",
                       "persistent_kv_restored", "persistent_kv_saved", "persistent_profile_saved",
                       "persistent_archive_bytes", "persistent_archive_bound", "persistent_archive_flushes", "persistent_package_source_offset",
@@ -378,6 +379,9 @@ class RaxDecoder:
                         raise ValueError("invalid operation memo accounting")
                     cache["operation_memo_hit_rate"] = (cache["operation_memo_hits"] / cache["operation_memo_lookups"]
                                                         if cache["operation_memo_lookups"] else 0.0)
+                for k in ("operation_memo_bypassed_nodes", "routed_prepared_reuses"):
+                    if k in data:
+                        cache[k] = int(data[k])
                 if (any(v < 0 for v in cache.values()) or
                     cache["expert_slots"] != cache["expert_gpu_slots"] + cache["expert_mapped_slots"] + cache.get("expert_memo_slots", 0) or
                     cache["expert_populated_bytes"] > cache["expert_pool_bytes"]):

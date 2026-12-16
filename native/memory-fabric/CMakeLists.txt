@@ -387,15 +387,19 @@ endif()
 
 # Optional RAX2 qualification and live Qwen execution. The default
 # numerical policy remains native FP32 until an explicit route is selected.
-set(ROOTS_RAX_REFERENCE_SOURCE "" CACHE PATH "Path to the RAX2 native/rax-reference directory")
-if(ROOTS_RAX_REFERENCE_SOURCE AND ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
+set(ROOTS_RAX_REFERENCE_SOURCE "" CACHE PATH "Legacy opt-in to integrated RAX2 audio runtime")
+option(ROOTS_MEMORY_FABRIC_RAX "Link the integrated RAX runtime into native tensor audio workers" OFF)
+if((ROOTS_MEMORY_FABRIC_RAX OR ROOTS_RAX_REFERENCE_SOURCE) AND ROOTS_MEMORY_FABRIC_CUDA_DRIVER)
   enable_language(CUDA)
-  if(NOT EXISTS "${ROOTS_RAX_REFERENCE_SOURCE}/rax-runtime.cu")
-    message(FATAL_ERROR "RAX2 source checkout required")
+  # Build the same implementation/header revision as roots-rax-host. A
+  # separate older worktree can have an incompatible memo view ABI.
+  set(roots_rax_integrated "${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference")
+  if(ROOTS_RAX_REFERENCE_SOURCE)
+    message(STATUS "RAX audio uses integrated runtime at ${roots_rax_integrated}; legacy source option enables it")
   endif()
-  add_library(roots-qwen-rax-runtime STATIC "${ROOTS_RAX_REFERENCE_SOURCE}/rax-runtime.cu")
+  add_library(roots-qwen-rax-runtime STATIC "${roots_rax_integrated}/rax-runtime.cu")
   set_target_properties(roots-qwen-rax-runtime PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
-  target_include_directories(roots-qwen-rax-runtime PUBLIC "${ROOTS_RAX_REFERENCE_SOURCE}")
+  target_include_directories(roots-qwen-rax-runtime PUBLIC "${roots_rax_integrated}")
   if(TARGET roots-qwen-native-recurrent)
     target_compile_features(roots-qwen-native-recurrent PRIVATE cxx_std_20)
     target_compile_definitions(roots-qwen-native-recurrent PRIVATE ROOTS_TENSOR_RAX_RUNTIME=1)

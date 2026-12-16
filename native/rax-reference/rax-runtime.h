@@ -146,13 +146,18 @@ struct alignas(8) ExpertRegion {
     std::uint64_t address{},length{};
 };
 static_assert(sizeof(ExpertRegion)==16&&alignof(ExpertRegion)==8);
+// Caller may reuse a materialized, unchanged input on the same ordered
+// stream. A fused launch does not promise that scratch was populated.
+struct RoutedPreparation {
+    bool reuse=false,materialized=false,reused=false;
+};
 cudaError_t submit_routed_indirect(const RoutedPlan& plan,
     const ExpertRegion* table,std::size_t table_bytes,
     const float* input,std::size_t input_bytes,
     const std::int32_t* ids,std::size_t id_bytes,
     float* output,std::size_t output_bytes,
     std::uint32_t* status,std::size_t status_bytes,
-    void* workspace,std::size_t workspace_bytes,cudaStream_t stream) noexcept;
+    void* workspace,std::size_t workspace_bytes,cudaStream_t stream,RoutedPreparation* preparation=nullptr) noexcept;
 // Optional lossless RCT-ready RCP1 source materialization. Same raw
 // arithmetic as submit_routed_indirect, no new quantization. Owner
 // validates packed bytes on CPU before publication. error is an
@@ -165,7 +170,7 @@ cudaError_t submit_routed_indirect_compact(const RoutedPlan& plan,
     float* output,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
     void* workspace,std::size_t workspace_bytes,ExpertRegion* materialized_table,
     std::size_t materialized_table_bytes,void* materialized_weights,std::size_t materialized_bytes,
-    std::uint32_t* error,cudaStream_t stream) noexcept;
+    std::uint32_t* error,cudaStream_t stream,RoutedPreparation* preparation=nullptr) noexcept;
 // Optional exact routed-result memo. Records belong to one immutable
 // model tensor and one canonical operation geometry. Caller initializes
 // them to zero; no sharing across models/layers or concurrent streams.

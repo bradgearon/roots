@@ -29,6 +29,19 @@ int main()try{
         need(choose_interleaved({0,0},{0,1},{1,0},{0,0},8,true).empty());
         need(choose_interleaved({0,0},{0,8},{1,0},{1,0},8,false).empty());
     }
+    {
+        const auto normalized=normalize_history({1000000,500000,0});
+        need(normalized[0]<=128&&normalized[1]<=64&&normalized[1]>0&&normalized[2]==0);
+        auto changed=choose_interleaved(normalized,{0,0,5},{1,1,0},{0,0,0},1,true);
+        need(changed.size()==1&&changed[0].incoming==2);
+        TemporalRoutes temporal(8192);
+        temporal.observe(8191,1);temporal.observe(8191,1);
+        need(temporal.bonus(8191,1)==0);
+        temporal.observe(8191,2);need(temporal.bonus(8191,2)==1);
+        temporal.observe(8191,3);need(temporal.bonus(8191,3)==2);
+        need(temporal.bonus(8191,4)==0);
+        temporal.observe(8191,5);need(temporal.bonus(8191,5)==0);
+    }
     std::uint64_t cases=0,moves=0;
     // Enumerate every four-expert heat vector (0..4), every residency
     // mask, and several limits. Validate order, gain, uniqueness and

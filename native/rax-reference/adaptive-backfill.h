@@ -25,10 +25,12 @@ inline std::vector<Replacement> choose(const std::vector<std::uint64_t>& heat,
         if(resident[i])cold.push_back(i);
         else if(heat[i])hot.push_back(i);
     }
-    std::sort(hot.begin(),hot.end(),[&](auto a,auto b){return heat[a]!=heat[b]?heat[a]>heat[b]:a<b;});
-    std::sort(cold.begin(),cold.end(),[&](auto a,auto b){return heat[a]!=heat[b]?heat[a]<heat[b]:a<b;});
+    const auto count=std::min({limit,hot.size(),cold.size()});
+    // Only the leading candidates can enter a bounded DMA batch.
+    std::partial_sort(hot.begin(),hot.begin()+count,hot.end(),[&](auto a,auto b){return heat[a]!=heat[b]?heat[a]>heat[b]:a<b;});
+    std::partial_sort(cold.begin(),cold.begin()+count,cold.end(),[&](auto a,auto b){return heat[a]!=heat[b]?heat[a]<heat[b]:a<b;});
     std::vector<Replacement> result;
-    for(std::size_t i=0;i<std::min({limit,hot.size(),cold.size()});++i){
+    for(std::size_t i=0;i<count;++i){
         const auto h=hot[i],c=cold[i];
         if(heat[h]<heat[c]||heat[h]-heat[c]<min_gain)break;
         result.push_back({h,c});
@@ -76,6 +78,37 @@ inline std::vector<Replacement> choose_interleaved(const std::vector<std::uint64
     }
     return out;
 }
+// A long previous response must not pin the cache against an entirely
+// different working set. Normalize historical demand to a bounded
+// prior before mixing it with recent real execution counts.
+inline std::vector<std::uint64_t> normalize_history(const std::vector<std::uint64_t>& heat){
+    if(heat.empty())return {};
+    const auto peak=*std::max_element(heat.begin(),heat.end());
+    const auto divisor=std::max<std::uint64_t>(1,peak/128+(peak%128!=0));
+    std::vector<std::uint64_t> out(heat.size());
+    for(std::size_t i=0;i<heat.size();++i)out[i]=heat[i]/divisor;
+    return out;
+}
+// Linear-memory temporal predictor: only a route observed in consecutive
+// retired tokens can earn a speculative next-token bonus. This is not
+// a substitute for the model router and cannot select execution IDs.
+class TemporalRoutes {
+    std::vector<std::uint64_t> stamp_;
+    std::vector<unsigned char> streak_;
+public:
+    explicit TemporalRoutes(std::size_t count):stamp_(count),streak_(count){}
+    void observe(std::size_t e,std::uint64_t token){
+        if(!token||e>=stamp_.size())throw std::invalid_argument("temporal route extent");
+        if(stamp_[e]==token)return;
+        streak_[e]=stamp_[e]&&stamp_[e]==token-1?
+            static_cast<unsigned char>(std::min<unsigned>(4,streak_[e]+1)):1;
+        stamp_[e]=token;
+    }
+    unsigned bonus(std::size_t e,std::uint64_t token)const noexcept{
+        return e<stamp_.size()&&token&&stamp_[e]==token&&streak_[e]>=2?
+            std::min<unsigned>(2,streak_[e]-1):0;
+    }
+};
 // Converge to the same hot set as a fresh process restoring the
 // profile, preserving copies that already belong to the target.
 struct ProfileMoves {
