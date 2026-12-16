@@ -622,6 +622,9 @@ def main(argv=None):
     if args[:1]==["diagnose-cognition"]:
         from roots_cognition_diagnose import main as diagnose_main
         return diagnose_main(args[1:],globals())
+    if args[:1]==["refine-cognition"]:
+        from roots_cognition_refine import main as refine_main
+        return refine_main(args[1:],globals())
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=P,nargs="?");p.add_argument("--out",type=P)
     p.add_argument("--skills",default="comparison",help="comma separated: "+",".join(SKILLS))

@@ -125,3 +125,49 @@ def self_test():
 
 
 if __name__=="__main__":self_test()
+
+
+def matched_comparison(n,seed,excluded=()):
+    """Fresh comparison pairs with matched value distributions in both splits.
+
+    Original development used magnitude and wording changes together.
+    This set balances sign/magnitude/orientation and includes both familiar
+    and unseen phrasings in validation. Labels exist only in the curriculum.
+    """
+    if not 8<=n<=32 or n%8:raise ValueError("matched curriculum needs 8, 16, 24 or 32 pairs per split")
+    used={tuple(x["operand_key"]) for x in excluded if x.get("skill")=="comparison"}
+    prompts={x["prompt"] for x in excluded}
+    familiar=(("Which value is greater?","Which value is less?"),
+              ("Select the maximum.","Select the minimum."),
+              ("Which number is larger?","Which number is smaller?"))
+    novel=(("Choose the greater of the two.","Choose the lesser of the two."),
+           ("Which number lies farther right on a number line?","Which number lies farther left on a number line."))
+    result=[]
+    for split in ("discovery","validation"):
+        rng=random.Random(f"{seed}:matched-v2:{split}")
+        for i in range(n):
+            category=i%4
+            # The same four categories occur in each orientation.
+            a_is_greater=(i//4)%2==0
+            for _ in range(1000):
+                lo,hi=sorted(rng.sample(range(1,5000),2))
+                if category==1:lo,hi=-hi,-lo
+                elif category==2:lo,hi=lo/10,hi/10
+                elif category==3:lo=-lo
+                key=operand_key("comparison",(lo,hi))
+                if key not in used:break
+            else:raise ValueError("fresh operand inventory exhausted")
+            used.add(key)
+            a,b=(hi,lo) if a_is_greater else (lo,hi)
+            use_novel=split=="validation" and (i//8+i%2)%2==1
+            q=(novel if use_novel else familiar)[rng.randrange(len(novel if use_novel else familiar))]
+            first="A" if a_is_greater else "B"
+            for op,question in enumerate(q):
+                prompt=f"A={a}; B={b}. {question} Answer A or B only."
+                if prompt in prompts:raise ValueError("reused prompt")
+                prompts.add(prompt)
+                result.append(dict(id=f"comparison-{split}-{i}-{op}",skill="comparison",split=split,
+                    pair=i,op=op,expected=first if op==0 else ("B" if first=="A" else "A"),
+                    operand_key=key,curriculum="matched-v2",category=category,
+                    wording="novel" if use_novel else "familiar",prompt=prompt))
+    return result

@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 from roots_cognition_adapter import (np,need,fp32,text_features,fit,apply,route_labels,
     select_ids,target_records,route_recall,sse,ratio,feature_scale,combine,score,full_pairs,
-    store_maps,read_maps,TEXT_DIM)
+    store_maps,read_maps,TEXT_DIM,TEXT_FEATURES,text_feature_dim)
+from roots_cognition_curriculum import matched_comparison
 from roots_cognition_library import (SCHEMA,read_json,check_program,extent,qualified_batch,add_build_args,file_sha)
 from roots_cognition_mixed import iter_run,candidates
 from roots_cognition_routed import validate_item
@@ -138,6 +139,10 @@ def learn(argv,api):
     p.add_argument("--source-id");p.add_argument("--target-id")
     p.add_argument("--skill",choices=api["SKILLS"],default="comparison")
     p.add_argument("--pairs",type=int,default=8);p.add_argument("--seed",type=int,default=20261229)
+    p.add_argument("--curriculum",choices=("original","matched-v2"),default="original")
+    p.add_argument("--exclude-curriculum",type=P,action="append",default=[],
+        help="prior development curricula; no operand pair or prompt may be reused")
+    p.add_argument("--text-features",choices=TEXT_FEATURES,default="bag-v1")
     p.add_argument("--reuse-spark-run",type=P);p.add_argument("--reuse-gemma-run",type=P)
     p.add_argument("--gpu-layers",type=int,default=256);p.add_argument("--context",type=int,default=512)
     p.add_argument("--threads",type=int,default=20);p.add_argument("--threads-batch",type=int,default=24)
@@ -155,6 +160,7 @@ def learn(argv,api):
     out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);need(not any(out.iterdir()),"use fresh learning directory")
     report=dict(schema="roots.rax.learned-cognition-report.v1",stage="capture",
         source=contract(source),target=contract(target),skill=a.skill,seed=a.seed,pairs=a.pairs,
+        curriculum=a.curriculum,text_features=a.text_features,excluded_curricula=[str(x) for x in a.exclude_curriculum],
         qualified_cross_model_adapter=False,qualified_bounded_text=False,admitted_cognitive_programs=0,
         limitations=["Sparse target inventory; router predicts only installed experts.",
             "Learned CPU FP32 adapters surround existing native RAX programs.",
@@ -163,7 +169,19 @@ def learn(argv,api):
     save()
     try:
         host=a.host_exe.resolve(strict=True) if a.host_exe else api["build"](a)[0]
-        env=runtime_env(root);cases=api["cases"](a.skill,a.pairs,a.seed)
+        env=runtime_env(root)
+        excluded=[]
+        for path in a.exclude_curriculum:
+            prior=read_json(path)
+            need(isinstance(prior,list) and len(prior)<=128,"excluded curriculum extent")
+            excluded.extend(prior)
+        if a.curriculum=="matched-v2":
+            need(a.skill=="comparison","matched-v2 currently supports comparison")
+            cases=matched_comparison(a.pairs,a.seed,excluded)
+        else:cases=api["cases"](a.skill,a.pairs,a.seed)
+        need(not {tuple(c["operand_key"]) for c in cases}&{tuple(c["operand_key"]) for c in excluded}
+            and not {c["prompt"] for c in cases}&{c["prompt"] for c in excluded},
+            "curriculum overlaps prior development; use a fresh seed or matched-v2")
         need(len(cases)==4*a.pairs and len({c["id"] for c in cases})==len(cases),"curriculum extent")
         train=[i for i,c in enumerate(cases) if c["split"]=="discovery"]
         test=[i for i,c in enumerate(cases) if c["split"]=="validation"]
@@ -207,7 +225,7 @@ def learn(argv,api):
         R=route_labels([get(dst,i)["ids"] for i in train_valid],allowed)
         adapter=fit(X,Y);router=fit(X,R)
         permuted=fit(X,np.roll(Y,1,axis=0))
-        text=text_features([c["prompt"] for c in cases])
+        text=text_features([c["prompt"] for c in cases],a.text_features)
         encoder=fit(text[train_valid],np.stack([fp32(get(src,i)["input"]) for i in train_valid]))
         # Cross-model activation evaluation uses real standalone Spark outputs.
         # No target activation or teacher IDs are fed into the predicted path.
@@ -251,10 +269,20 @@ def learn(argv,api):
         text_only=fit(text[train_valid],labels)
         source_only=fit(sx[train_valid],labels)
         encoded_only=fit(encoded[train_valid],labels)
+        # Independent Gemma-only control with the same text features,
+        # training examples, installed experts and target computation.
+        direct_encoder=fit(text[train_valid],Y)
+        direct_router=fit(text[train_valid],R)
+        direct_ids=select_ids(apply(direct_router,text),allowed,slots)
+        direct_y,_=execute(host,root,target,target_records(apply(direct_encoder,text),direct_ids),
+            out/"text-target-only",env)
+        direct_features=direct_y.reshape(len(cases),slots,-1).mean(axis=1)
+        direct_readout=fit(direct_features[train_valid],labels)
         held=[cases[i] for i in test]
         evaluations=dict(composed=score(apply(readout,features[test]),held),
             text_only=score(apply(text_only,text[test]),held),
             source_only=score(apply(source_only,sx[test]),held),
+            target_only=score(apply(direct_readout,direct_features[test]),held),
             encoder_only=score(apply(encoded_only,encoded[test]),held),
             shuffled_target=score(apply(readout,combine(sx[test],np.roll(gy[test],1,axis=0),slots,scales)),held))
         best=max(v["complete_correct_pairs"] for name,v in evaluations.items() if name!="composed")
@@ -263,12 +291,15 @@ def learn(argv,api):
         text_ok=bool(adapter_ok and composed["accuracy"]>=0.8 and
             composed["complete_correct_pairs"]>=best+2 and composed["correct"]>=best_count+2)
         report.update(text_evaluation=evaluations,qualified_bounded_text=text_ok,
+            text_encoder_relative_error_to_mean=ratio(sse(encoded[test_valid],np.stack([fp32(get(src,i)["input"]) for i in test_valid])),
+                sse(np.stack([fp32(get(src,i)["input"]) for i in train_valid]).mean(axis=0),
+                    np.stack([fp32(get(src,i)["input"]) for i in test_valid]))),
             admitted_cognitive_programs=int(text_ok),heldout_ids=[cases[i]["id"] for i in test],
             heldout_teacher_inputs_used_by_text=False,stage="publish");save()
         maps=dict(encoder=encoder,adapter=adapter,router=router,readout=readout)
         weights=out/"learned.npz";store_maps(weights,maps,scales)
         manifest=dict(schema="roots.rax.learned-cognition.v1",catalog=str(a.catalog),
-            source=contract(source),target=contract(target),skill=a.skill,
+            source=contract(source),target=contract(target),skill=a.skill,text_features=a.text_features,
             weights=weights.name,weights_sha256=file_sha(weights),weights_bytes=weights.stat().st_size,
             map_dimensions={name:[len(m["mean"]),len(m["bias"])] for name,m in maps.items()},
             qualified_cross_model_adapter=adapter_ok,qualified_bounded_text=text_ok,
@@ -297,7 +328,8 @@ def load_program(a):
         check_program(root,found[0]);return found[0]
     source,target=find("source"),find("target")
     n,h,k,y,slots,allowed=dimensions(source,target)
-    expected=dict(encoder=[TEXT_DIM,n],adapter=[h,k],router=[h,len(allowed)],readout=[h+y//slots,1])
+    expected=dict(encoder=[text_feature_dim(manifest.get("text_features","bag-v1")),n],
+        adapter=[h,k],router=[h,len(allowed)],readout=[h+y//slots,1])
     need(manifest["map_dimensions"]==expected,"learned program dimension mismatch")
     base=a.program.resolve().parent;weights=(base/manifest["weights"]).resolve(strict=True)
     need(weights.parent==base and weights.stat().st_size==manifest["weights_bytes"]<=CAP and
@@ -334,7 +366,7 @@ def ask(argv,api):
     need(m["qualified_bounded_text"] or a.experimental,"text candidate not admitted; use --experimental to inspect")
     out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);need(not any(out.iterdir()),"use fresh invocation directory")
     host=a.host_exe.resolve(strict=True) if a.host_exe else api["build"](a)[0];env=runtime_env(root)
-    x=apply(maps["encoder"],text_features([a.prompt]))
+    x=apply(maps["encoder"],text_features([a.prompt],m.get("text_features","bag-v1")))
     sx,_=execute(host,root,source,x.tobytes(),out/"source",env)
     ids=select_ids(apply(maps["router"],sx),allowed,slots)
     y,_=execute(host,root,target,target_records(apply(maps["adapter"],sx),ids),out/"target",env)
@@ -362,6 +394,14 @@ def self_test():
         restored,scales=read_maps(path,{"map_dimensions":{k:[2,1] for k in maps}})
         assert np.array_equal(apply(restored["adapter"],x),apply(maps["adapter"],x))
         assert scales.tolist()==[1.,2.]
+    previous=matched_comparison(8,5)
+    fresh=matched_comparison(16,5,previous)
+    assert len(fresh)==64 and not {tuple(c["operand_key"]) for c in previous}&{tuple(c["operand_key"]) for c in fresh}
+    for split in ("discovery","validation"):
+        subset=[c for c in fresh if c["split"]==split]
+        assert len(subset)==32 and sum(c["expected"]=="A" for c in subset)==16
+        assert all(sum(c["category"]==cat and c["op"]==0 and c["expected"]=="A" for c in subset)==2
+                   for cat in range(4))
     print("roots_cognition_learning_self_test=yes")
 
 if __name__=="__main__":self_test()
