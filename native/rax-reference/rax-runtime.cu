@@ -649,8 +649,11 @@ __global__ void q6_delta_mask(const std::uint32_t* q,const float2* ds,
         roots::rax2::sparse_delta::Word{0,2};
     old_q[qi]=value;delta_q[qi]=delta.packed;modes[qi]=static_cast<unsigned char>(delta.mode);
     const bool bad=__syncthreads_or(i<8&&ds[b*8+i].x<0.0f);
-    const unsigned unchanged=__syncthreads_count(delta.mode==0);
-    const unsigned updates=__syncthreads_count(delta.mode==1);
+    // A wide difference recomputes its entire two-word integer dot.
+    // Account both words, not merely the one whose delta overflowed.
+    const bool recompute=delta.mode==2||modes[qi^1u]==2;
+    const unsigned unchanged=__syncthreads_count(delta.mode==0&&!recompute);
+    const unsigned updates=__syncthreads_count(delta.mode==1&&!recompute);
     if(!i){
         mask[b]=bad?2:!was_valid?3:unchanged==64?0:1;valid[b]=!bad;
         atomicAdd(counts+(bad?2:unchanged==64?1:0),1ull);
