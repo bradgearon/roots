@@ -48,13 +48,21 @@ def run(args, model, label, stock=False, gemma=False):
     def records(prefix):
         return [fields(line) for line in output.splitlines() if line.startswith(prefix + " ")]
     ready, status, results = records("rax_api_ready"), records("rax_api_status"), records("rax_api_result")
+    adapters = records("rax_model_adapter=yes")
+    # The paged status protocol predates model_route; recover the actual route
+    # from the metadata admission record instead of assuming it from a name.
+    route = (ready[-1].get("model_route") if ready else None) or (adapters[-1].get("model_route") if adapters else None)
+    if not route and ready and "pool_bytes" in ready[-1]:
+        route = "paged_routed"
     if not ready or not status or len(results) != len(PROMPTS):
         raise RuntimeError(f"{label}: incomplete native API run; inspect {path}")
     if any(r.get("status") != "ready" for r in (ready[-1], status[-1])):
         raise RuntimeError(f"{label}: model not ready; inspect {path}")
     if any(int(r.get("decoded_tokens", "0")) <= 0 for r in results):
         raise RuntimeError(f"{label}: no decoded tokens; inspect {path}")
-    if not gemma and ready[-1].get("model_route") not in ("routed_resident", "paged_routed"):
+    if stock and (route != "routed_resident" or status[-1].get("rax_admitted") != "no"):
+        raise RuntimeError(f"{label}: stock control did not disable the resident RAX hook; inspect {path}")
+    if not gemma and route not in ("routed_resident", "paged_routed"):
         raise RuntimeError(f"{label}: Laguna did not select a routed model adapter")
     if not gemma and "architecture=laguna" not in output:
         raise RuntimeError(f"{label}: expected a Laguna architecture GGUF")
@@ -62,7 +70,7 @@ def run(args, model, label, stock=False, gemma=False):
     gpu_slots = sum(int(r.get("expert_gpu_slots", "0")) for r in results)
     memo_slots = sum(int(r.get("expert_memo_slots", "0")) for r in results)
     summary = dict(
-        label=label, route=ready[-1].get("model_route"),
+        label=label, route=route,
         gpu_layers=status[-1].get("gpu_layers"), cpu_layers=status[-1].get("cpu_layers"),
         profile=status[-1].get("rax_profile"), admitted=status[-1].get("rax_admitted"),
         routed_kernel=status[-1].get("routed_kernel"),
