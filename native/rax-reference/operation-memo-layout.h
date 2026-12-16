@@ -52,9 +52,19 @@ inline std::size_t record_words(std::size_t input_words,std::size_t id_words,std
     return 1+input_words+id_words+output_words;
 }
 inline unsigned slots_for(std::uint64_t budget,std::size_t layers,std::size_t words){
-    if(!layers||layers>32||!words||words>(1u<<26))return 0;
+    // Match the routed catalog's supported projection count, rather
+    // than the original 32-projection Gemma fixture.
+    if(!layers||layers>256||!words||words>(1u<<26))return 0;
     const auto n=budget/(std::uint64_t(layers)*words*4);
     return unsigned(n>max_records?max_records:n);
+}
+// Keep a replayable prefix instead of allowing an arbitrarily long
+// completion to evict every record before the next request. Half the
+// table leaves space for collisions and more than one useful prefix.
+inline unsigned replay_window(unsigned records){
+    if(!records)return 0;
+    const auto half=records/2;
+    return half? (half<128?half:128):1;
 }
 #undef ROOTS_MEMO_HD
 } // namespace roots::rax2::operation_memo

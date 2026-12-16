@@ -24,6 +24,8 @@ class MappedExecutor final:public Executor {
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
     unsigned profile_checkpoint_tokens_=0;
+    unsigned request_memo_tokens_=0;
+    bool token_operation_memo_=false;
     // Online workers learn only from retired, actually executed routes.
     // Bound swaps per request and never wait for a pending weight copy.
     std::vector<std::uint64_t> recent_;
@@ -329,6 +331,11 @@ public:
         need(!active_,"previous mapped token not retired");
         service_promotions(true);
         active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
+        // Qualification always exercises the exact memo. Real requests
+        // reserve a bounded replay window; the remainder retains the
+        // previously qualified uncached native execution path.
+        token_operation_memo_=operation_records_&&(!request_active_||
+            request_memo_tokens_<roots::rax2::operation_memo::replay_window(catalog_.operation_memo_slots));
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
@@ -395,7 +402,7 @@ public:
             need(!operation_records_&&!swap,"routed boundary capture requires unmodified actual execution");
             routed_capture.begin(t,ggml_backend_dev_buffer_type(ggml_backend_get_device(b)),stream,true,unsigned(p.matrix.route));
         }
-        if(operation_records_){
+        if(token_operation_memo_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
             need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
@@ -442,7 +449,7 @@ public:
             }
             const auto index=trace->events.size();
             trace->add(p.matrix.type,p.matrix.rows,p.matrix.cols,unsigned(p.matrix.route),
-                spec.name.c_str(),t->src[1]->name,t->name,executable,operation_records_!=nullptr,
+                spec.name.c_str(),t->src[1]->name,t->name,executable,token_operation_memo_,
                 sampled,x,y,trace->tensor(t->src[1]),trace->tensor(t));
             if(trace->events.size()>index){
                 cognition_events_[i]=index;
@@ -511,9 +518,9 @@ public:
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
         for(std::size_t i=0;i<catalog_.specs.size();++i){
             const auto* packet=host_audit_+i*packet_words;
-            if(compact_entries_||operation_records_)need(packet[2*slots]==0,"ready routed materialization error");
-            const bool memo_hit=operation_records_&&packet[2*slots+1]!=0;
-            if(operation_records_){
+            if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
+            const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
+            if(token_operation_memo_){
                 need(packet[2*slots+1]<=1&&packet[2*slots+2]<catalog_.operation_memo_slots,"operation memo audit");
                 ++operation_lookups_;operation_hits_+=memo_hit;
                 if(persistent_&&request_active_&&!memo_hit)
@@ -548,6 +555,7 @@ public:
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
         ++token_count_;active_=false;compute_=nullptr;
+        if(request_active_&&request_memo_tokens_!=UINT32_MAX)++request_memo_tokens_;
         // The route memo exists from the first observed token. Periodic
         // small snapshots survive interruption without waiting for exit.
         if(request_active_&&ready_&&persistent_&&++profile_checkpoint_tokens_>=128){
@@ -569,6 +577,11 @@ public:
     }
     // Only call at retired token/request boundaries. The worker owns
     // its copies; the next GPU token can overwrite live records safely.
+    void clear_operations(){
+        need(!active_&&!request_active_,"operation memo reset boundary");
+        if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
+        dirty_records_.clear();
+    }
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
     }
@@ -656,7 +669,7 @@ public:
             else service_promotions(false);
             ready_->begin();
         }
-        request_active_=true;
+        request_active_=true;request_memo_tokens_=0;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=0;recent_gpu_=recent_host_=0;
             profile_checkpoint_tokens_=0;

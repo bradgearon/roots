@@ -413,8 +413,15 @@ public:
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
             if(limit)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
         }
-        if(const char* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB")){
-            const auto limit=policy::parse_memo_mib(setting);
+        {
+            const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+            const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+            const bool automatic=catalog_.ready_memo&&!(package&&*package)&&
+                !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
+            // Match the proven resident runtime's bounded 256 MiB default.
+            // Explicit zero remains a diagnostic off switch; package
+            // owners keep their original explicitly specified geometry.
+            const auto limit=setting?policy::parse_memo_mib(setting):(automatic?256*policy::mib:0);
             need(limit<=SIZE_MAX,"operation memo addressable extent");
             if(limit){
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
@@ -424,7 +431,11 @@ public:
                 need(slots>0,"operation memo budget cannot hold one record per tensor");
                 catalog_.operation_memo_slots=slots;
                 catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
-            }
+                std::cout<<"rax_operation_memo_configured=yes slots_per_tensor="<<slots
+                    <<" ram_bytes="<<catalog_.operation_memo_bytes
+                    <<" replay_window_tokens="<<roots::rax2::operation_memo::replay_window(slots)
+                    <<" budget_policy="<<(setting?"explicit":"bounded_default")<<std::endl;
+            }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
          // Model metadata and non-expert tensors must exist before creating
         // a llama context. The independent immutable expert RAM backing
@@ -508,17 +519,19 @@ public:
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
                 ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
                 ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
-                std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<capacity_<<'|'<<threads_<<'|'<<batch_threads_
-                    <<'|'<<mp.n_gpu_layers<<'|'<<catalog_.operation_memo_slots<<'|'<<driver<<'|'<<version
-                    <<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
-                key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
-                for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
-                    const auto* value=std::getenv(env);key<<'|'<<env<<'='<<(value?value:"default");
-                }
-                for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
-                // This version covers the host-side sequence state and
-                // exact tensor invocation ABI, not persistence or scheduling.
-                key<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
+                auto make_key=[&](unsigned slots){
+                    std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<capacity_<<'|'<<threads_<<'|'<<batch_threads_
+                        <<'|'<<mp.n_gpu_layers<<'|'<<slots<<'|'<<driver<<'|'<<version
+                        <<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
+                    key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+                    for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
+                        const auto* value=std::getenv(env);key<<'|'<<env<<'='<<(value?value:"default");
+                    }
+                    for(const auto& spec:catalog_.specs)key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
+                    key<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
+                    return key.str();
+                };
+                const auto key=make_key(catalog_.operation_memo_slots);
                 std::string_view numerical_build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
                 numerical_build=roots::rax2::persist::numerical_build_id;
@@ -526,16 +539,31 @@ public:
                 const auto records=std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size();
                 // Routing heat affects admission order only, never arithmetic,
                 // so it need not force a second full-model read on startup.
-                const auto hint_key=(!records&&!memo_&&!explicit_owner)?source_->routing_profile_identity():std::string{};
-                const bool hint_only=!hint_key.empty();
-                const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key.str(),numerical_build):
-                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),numerical_build);
+                const auto hint_key=(!explicit_owner)?source_->routing_profile_identity():std::string{};
+                const bool hint_only=!records&&!memo_&&!hint_key.empty();
+                const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key,numerical_build):
+                    roots::rax2::persist::identity(*source_,catalog_.file_bytes,key,numerical_build);
                 persistent_=std::make_unique<roots::rax2::persist::Store>(
                     dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{},records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
-                if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
+                if(ready_){
+                    bool restored=ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes()));
+                    // Enabling exact records changes the archive geometry.
+                    // Import existing hint-only routing heat when available
+                    // rather than throwing away the previous hot set.
+                    if(!restored&&records&&dir&&*dir&&!hint_key.empty()&&!explicit_owner){
+                        const auto old_id=roots::rax2::persist::routing_identity(hint_key,make_key(0),numerical_build);
+                        const auto old_path=std::filesystem::path(dir)/old_id/"model.rax";
+                        if(std::filesystem::is_regular_file(old_path))try{
+                            roots::rax2::persist::IndexedArchive old(old_path,0,0,0,ready_->profile_bytes(),old_id,catalog_.file_bytes);
+                            restored=ready_->restore_profile(old.restore_profile(ready_->profile_bytes()));
+                            std::cout<<"rax_routing_profile_migrated="<<(restored?"yes":"no")<<std::endl;
+                        }catch(const std::exception& e){std::cerr<<"rax_routing_profile_migration_failed="<<e.what()<<std::endl;}
+                    }
+                    persistent_->mark_profile_restored(restored);
+                }
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
             }catch(const std::exception& e){
                 persistent_.reset();
@@ -2064,6 +2092,9 @@ public:
             if(!qualified_){
                 executor.warm_ready_profile();
                 qualify(epoch,executor);
+                // Qualification uses synthetic inputs. Clear its records
+                // before admitting real traffic or restoring user records.
+                executor.clear_operations();
                 if(persistent_)try{
                     executor.restore_operations();
                     if(memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){

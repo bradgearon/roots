@@ -11,6 +11,15 @@ int main()try{
     need(words==15&&slots_for(30*words*4*128,30,words)==128&&slots_for(0,30,words)==0);
     need(!record_words(0,ni,ny)&&!record_words(nx,1025,ny));
     need(slots_for(30ull*words*4*8192,30,words)==8192);
+    for(unsigned projections:{78u,128u,256u}){
+        const auto stride=record_words(2048,8,8*512);
+        const auto budget=256ull*1024*1024;
+        const auto slots=slots_for(budget,projections,stride);
+        need(slots>0&&std::uint64_t(slots)*projections*stride*4<=budget);
+        need(replay_window(slots)>0&&replay_window(slots)<=slots);
+    }
+    need(!slots_for(256ull*1024*1024,257,words));
+    need(replay_window(0)==0&&replay_window(1)==1&&replay_window(100)==50&&replay_window(4096)==128);
     for(unsigned count:{1u,2u,3u,4u,5u,7u,158u,4096u,UINT32_MAX}){
         for(std::uint32_t h:{0u,1u,17u,UINT32_MAX}){
             const auto b=bucket(h,count);

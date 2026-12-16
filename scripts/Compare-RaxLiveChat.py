@@ -46,6 +46,18 @@ def main():
                                  tokens_evaluated=result["tokens_evaluated"])
                 results.append(telemetry)
                 print(json.dumps(telemetry), flush=True)
+            # A live continuation legitimately has new activations and may
+            # not hit the exact operation cache. Replaying an independent
+            # identical request must hit without exiting or restoring disk.
+            request = dict(prompt="Write a C++ class with an integer counter.", prompt_mode="chat",
+                           n_predict=min(64, a.tokens), temperature=0)
+            cold = decoder.complete(request)
+            warm = decoder.complete(request)
+            assert cold["tokens"] == warm["tokens"], "operation memo replay changed tokens"
+            metrics = warm["telemetry"]
+            assert metrics.get("operation_memo_lookups", 0) > 0, "operation memo not active"
+            assert metrics.get("operation_memo_hits", 0) > 0, "no live operation memo replay hits"
+            print(json.dumps(dict(operation_memo_replay=metrics, same_process=True, token_parity=True)), flush=True)
         finally:
             decoder.close()
     log_text = a.log.read_text(encoding="utf-8", errors="replace")
