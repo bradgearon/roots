@@ -97,11 +97,11 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         tail.value_memo=memo_device.p;
     }
     Device<float> scratch(mesh::scratch_floats(p));
-    auto compare=[&](){
+    // Read the output of the caller's launch only. Relaunching here would
+    // overwrite the projected-tail, legacy or graph-replay result before
+    // the oracle can validate it.
+    auto compare=[&](const char* evaluator){
     std::vector<float> result(heads*dv);
-    for(bool parallel:{false,true}){
-    check(parallel?mesh::launch_parallel(p,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
-    check(cudaDeviceSynchronize());
     check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
     double worst=0;
     for(int h=0;h<heads;++h){
@@ -132,11 +132,14 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         }
     }
     std::printf("kv_mesh_check evaluator=%s dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
-        parallel?"parallel":"pipeline",dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
-    }
+        evaluator,dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
     };
+    if(!projected){
+        check(mesh::launch_legacy(p,scratch.p,nullptr));
+        check(cudaDeviceSynchronize());compare("legacy");
+    }
     check(projected?mesh::launch_projected(p,tail,scratch.p,nullptr):mesh::launch(p,scratch.p,nullptr));
-    check(cudaDeviceSynchronize());compare();
+    check(cudaDeviceSynchronize());compare(projected?"projected":"tile");
     if(projected)std::printf("rax_kv_mesh_live_projection_tile=validated memo_value=%d\n",int(memo_value));
     if(timing){
         // A/B on identical device operands and launch geometry. The timing
@@ -145,7 +148,7 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         auto measure=[&](bool legacy){
             auto launch=[&](){check(legacy?mesh::launch_legacy(p,scratch.p,nullptr):
                 mesh::launch(p,scratch.p,nullptr));};
-            launch();check(cudaDeviceSynchronize());compare();
+            launch();check(cudaDeviceSynchronize());compare(legacy?"legacy":"tile");
             for(int i=0;i<5;++i)launch();
             check(cudaDeviceSynchronize());
             cudaEvent_t start=nullptr,stop=nullptr;
@@ -175,14 +178,14 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         check(mesh::launch(p,scratch.p,stream));
         check(cudaStreamEndCapture(stream,&graph));
         check(cudaGraphInstantiateWithFlags(&exec,graph,0));
-        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-replay");
         for(int i=0;i<n;++i)mask[i]=__float2half_rn(i<n/2||i%11==0?
             -INFINITY:float(i%3)*-0.25f);
         dm.upload(mask);
-        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-replay");
         for(auto& value:mask)value=__float2half_rn(-INFINITY);
         dm.upload(mask);
-        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare();
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));compare("graph-replay");
         check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
         std::puts("rax_kv_mesh_graph_replay=mask_changed_exact_span");
     }
