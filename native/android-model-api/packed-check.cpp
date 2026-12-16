@@ -1,4 +1,5 @@
 #include "rax-packed.h"
+#include "../rax-reference/rax-residual-cpu.h"
 #include "sha256.h"
 #include <random>
 #include <iostream>
@@ -61,6 +62,8 @@ static void reference_check(){
     namespace cpu=roots::rax2::cpu;
     namespace rx=roots::rax2::runtime;
     namespace t=roots::memory::compute::tensor;
+    unsigned residual_tests=0;
+    cpu::DigitWorkspace digits;
     for(unsigned type:{2u,3u,8u,12u,13u,14u}){
         const unsigned rows=193,cols=512,block=type>=12?256:32,
             stride=type==14?210:type==13?176:type==12?144:type==8?34:type==3?20:18,tokens=5;
@@ -76,6 +79,11 @@ static void reference_check(){
         for(auto& v:x)v=float(int(rng()%201)-100)/100.f;
         cpu::submit_fp32(p,raw,{reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
             {reinterpret_cast<unsigned char*>(y.data()),y.size()*4},tokens,workers);
+        std::vector<float> fast(y.size());
+        const bool accelerated=cpu::submit_residual(p,raw,
+            {reinterpret_cast<const unsigned char*>(x.data()),x.size()*4},
+            {reinterpret_cast<unsigned char*>(fast.data()),fast.size()*4},tokens,digits,workers);
+        if(accelerated)++residual_tests;
         const auto dtype=t::ggml_dtype(type);
         for(unsigned i=0;i<tokens;++i)for(unsigned r=0;r<rows;++r){
             double expected=0,scale=0;
@@ -84,8 +92,11 @@ static void reference_check(){
                 expected+=product;scale+=std::abs(product);
             }
             require(std::isfinite(y[i*rows+r])&&std::abs(y[i*rows+r]-expected)<=0.0001+0.00001*scale,"RAX FP32 packed SIMD parity");
+            if(accelerated)require(std::isfinite(fast[i*rows+r])&&std::abs(fast[i*rows+r]-expected)<=0.001+0.0003*scale,"RAX residual SDOT parity");
         }
     }
+    require(!cpu::has_residual_dot()||residual_tests==6,"residual dot format coverage");
+    std::cout<<"rax_residual_sdot_supported="<<(cpu::has_residual_dot()?"yes":"no")<<" verified_formats="<<residual_tests<<"\n";
     std::cout<<"rax_fp32_packed_parity=yes types=q4_0,q4_1,q4_k,q5_k,q6_k,q8_0 tokens=5\n";
     std::cout<<"rax_q4k_q4_0_parity=yes kernel="<<RaxPackedMatrix::kernel()<<"\n";
     std::cout<<"rct_packed_parallel_parity=yes sha256_known_answer=yes scratch_bytes="<<scratch.scratch_bytes()<<"\n";
