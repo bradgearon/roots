@@ -1,0 +1,203 @@
+#pragma once
+// CPU counterpart to the desktop RAX digit8_residual route. Quantize an
+// activation group once, reuse both digits across all packed output rows.
+// Based on the RAX Plan contract and GGML's block-wise integer dot strategy.
+// No expanded weight array or new model runtime.
+#include "rax-packed-cpu.h"
+#include <chrono>
+#include <map>
+#include <tuple>
+#include <iostream>
+#if defined(__aarch64__) && defined(__linux__) && defined(__clang__)
+#include <sys/auxv.h>
+#define ROOTS_RAX_ARM_DOT 1
+#endif
+namespace roots::rax2::cpu {
+struct DigitWorkspace{
+    std::vector<int8_t> hi,lo;
+    std::vector<float> scale;
+    std::vector<int16_t> hi_sum,lo_sum;
+    bool prepare(const runtime::Plan& p,std::span<const unsigned char> x,unsigned tokens){
+        if(p.route!=runtime::Route::digit8_residual||x.size()!=uint64_t(tokens)*p.cols*4)return false;
+        const auto count=size_t(tokens)*p.cols,groups=size_t(tokens)*p.group_count;
+        hi.resize(count);lo.resize(count);scale.resize(groups);hi_sum.resize(groups);lo_sum.resize(groups);
+        const unsigned g=p.group_width;
+        for(size_t i=0;i<groups;++i){
+            const auto at=i*g;
+            float max=0;
+            for(unsigned j=0;j<g;++j){
+                float v=tensor::read_f32(x.data(),at+j);
+                if(!std::isfinite(v))return false;
+                max=std::max(max,std::abs(v));
+            }
+            float s=max*(1.f/127.f),small=s*(1.f/128.f);
+            if(max>0&&(!s||!small||!std::isfinite(1.f/s)||!std::isfinite(1.f/small)))return false;
+            scale[i]=s;int sh=0,sl=0;
+            const float inv=s?1.f/s:0,inv_small=small?1.f/small:0;
+            for(unsigned j=0;j<g;++j){
+                float v=tensor::read_f32(x.data(),at+j);
+                int q=s?int(std::nearbyint(std::clamp(v*inv,-127.f,127.f))):0;
+                int r=s?int(std::nearbyint(std::clamp(std::fma(-float(q),s,v)*inv_small,-127.f,127.f))):0;
+                hi[at+j]=int8_t(q);lo[at+j]=int8_t(r);sh+=q;sl+=r;
+            }
+            hi_sum[i]=int16_t(sh);lo_sum[i]=int16_t(sl);
+        }
+        return true;
+    }
+};
+inline bool has_residual_dot()noexcept{
+#ifdef ROOTS_RAX_ARM_DOT
+    // Linux/AArch64 HWCAP_ASIMDDP, including Android. Do not execute
+    // dotprod instructions on a CPU that did not advertise the feature.
+    return (getauxval(AT_HWCAP)&(1ul<<20))!=0;
+#else
+    return false;
+#endif
+}
+#ifdef ROOTS_RAX_ARM_DOT
+template<unsigned Type,unsigned Tile>
+__attribute__((target("dotprod"),noinline))
+inline void residual_row(const runtime::Plan& p,const unsigned char* weights,
+        const DigitWorkspace& ws,unsigned token,unsigned count,float (&out)[Tile]){
+    constexpr unsigned gw=Type==14?16:32;
+    constexpr unsigned block=Type>=12?256:32;
+    constexpr unsigned stride=Type==2?18:Type==3?20:Type==8?34:Type==12?144:Type==13?176:210;
+    constexpr unsigned groups=block/gw;
+    float acc[Tile]{};
+    for(unsigned b=0;b<p.cols/block;++b){
+        const auto* w=weights+size_t(b)*stride;
+        const float d=Type==14?packed_half(w+208):packed_half(w);
+        for(unsigned g=0;g<groups;++g){
+            float scale=d,bias=0;
+            int8x16_t q0=vdupq_n_s8(0),q1=vdupq_n_s8(0);
+            if constexpr(Type==2||Type==3){
+                auto q=vld1q_u8(w+(Type==2?2:4));
+                q0=vreinterpretq_s8_u8(vandq_u8(q,vdupq_n_u8(15)));
+                q1=vreinterpretq_s8_u8(vshrq_n_u8(q,4));
+                bias=Type==2?-8*d:packed_half(w+2);
+            }else if constexpr(Type==8){
+                q0=vld1q_s8(reinterpret_cast<const int8_t*>(w+2));
+                q1=vld1q_s8(reinterpret_cast<const int8_t*>(w+18));
+            }else if constexpr(Type==12||Type==13){
+                const auto* s=w+4;
+                unsigned sc=g<4?s[g]&63:(s[g+4]&15)|((s[g-4]>>6)<<4);
+                unsigned mn=g<4?s[g+4]&63:(s[g+4]>>4)|((s[g]>>6)<<4);
+                scale=d*sc;bias=-packed_half(w+2)*mn;
+                auto a=vld1q_u8(w+(Type==12?16:48)+(g/2)*32);
+                auto z=vld1q_u8(w+(Type==12?16:48)+(g/2)*32+16);
+                a=g%2?vshrq_n_u8(a,4):vandq_u8(a,vdupq_n_u8(15));
+                z=g%2?vshrq_n_u8(z,4):vandq_u8(z,vdupq_n_u8(15));
+                if constexpr(Type==13){
+                    auto ah=vshlq_u8(vld1q_u8(w+16),vdupq_n_s8(-int(g)));
+                    auto zh=vshlq_u8(vld1q_u8(w+32),vdupq_n_s8(-int(g)));
+                    a=vorrq_u8(a,vshlq_n_u8(vandq_u8(ah,vdupq_n_u8(1)),4));
+                    z=vorrq_u8(z,vshlq_n_u8(vandq_u8(zh,vdupq_n_u8(1)),4));
+                }
+                q0=vreinterpretq_s8_u8(a);q1=vreinterpretq_s8_u8(z);
+            }else if constexpr(Type==14){
+                const unsigned h=g/8,k=(g%8)/2,j=g%2;
+                auto low=vld1q_u8(w+h*64+(k%2)*32+j*16);
+                low=k<2?vandq_u8(low,vdupq_n_u8(15)):vshrq_n_u8(low,4);
+                auto high=vld1q_u8(w+128+h*32+j*16);
+                high=vandq_u8(vshlq_u8(high,vdupq_n_s8(-int(k*2))),vdupq_n_u8(3));
+                q0=vreinterpretq_s8_u8(vorrq_u8(low,vshlq_n_u8(high,4)));
+                int sc=int(w[192+g]);if(sc>=128)sc-=256;
+                scale=d*sc;bias=-32*scale;
+            }
+            const auto gi=b*groups+g;
+            for(unsigned t=0;t<count;++t){
+                const auto group=size_t(token+t)*p.group_count+gi;
+                const auto at=group*gw;float s=ws.scale[group];
+                if(s==0)continue;
+                auto a=vdotq_s32(vdupq_n_s32(0),q0,vld1q_s8(ws.hi.data()+at));
+                auto z=vdotq_s32(vdupq_n_s32(0),q0,vld1q_s8(ws.lo.data()+at));
+                if constexpr(gw==32){
+                    a=vdotq_s32(a,q1,vld1q_s8(ws.hi.data()+at+16));
+                    z=vdotq_s32(z,q1,vld1q_s8(ws.lo.data()+at+16));
+                }
+                const float dot=float(vaddvq_s32(a))+float(vaddvq_s32(z))*(1.f/128.f);
+                const float sum=float(ws.hi_sum[group])+float(ws.lo_sum[group])*(1.f/128.f);
+                acc[t]=std::fma(s,std::fma(scale,dot,bias*sum),acc[t]);
+            }
+        }
+    }
+    for(unsigned t=0;t<count;++t)out[t]=acc[t];
+}
+template<unsigned Type> inline void residual_rows(const runtime::Plan& p,
+        const unsigned char* w,unsigned char* y,unsigned tokens,DigitWorkspace& ws,RowWorkers& workers){
+    workers.rows(p.rows,[&](unsigned first,unsigned last){
+        for(unsigned row=first;row<last;++row){
+            const auto* weight=w+size_t(row)*p.expert_bytes/p.rows;
+            if(tokens==1){
+                float r[1];residual_row<Type,1>(p,weight,ws,0,1,r);tensor::write_f32(y,row,r[0]);
+            }else for(unsigned t=0;t<tokens;t+=4){
+                float r[4];auto n=std::min(4u,tokens-t);residual_row<Type,4>(p,weight,ws,t,n,r);
+                for(unsigned j=0;j<n;++j)tensor::write_f32(y,uint64_t(t+j)*p.rows+row,r[j]);
+            }
+        }
+    });
+}
+#endif
+inline bool submit_residual(const runtime::Plan& plan,std::span<const unsigned char> w,
+        std::span<const unsigned char> x,std::span<unsigned char> y,unsigned tokens,
+        DigitWorkspace& workspace,RowWorkers& workers){
+#ifdef ROOTS_RAX_ARM_DOT
+    if(!has_residual_dot())return false;
+    runtime::Plan p;
+    if(!runtime::prepare_plan(p,plan.type,plan.rows,plan.cols,1,runtime::Route::digit8_residual)||
+       w.size()!=p.weight_bytes||!tokens||tokens>2048||y.size()!=uint64_t(tokens)*p.rows*4)return false;
+    if(p.type!=2&&p.type!=3&&p.type!=8&&p.type!=12&&p.type!=13&&p.type!=14)return false;
+    if(!workspace.prepare(p,x,tokens))return false;
+    switch(p.type){
+        case 2:residual_rows<2>(p,w.data(),y.data(),tokens,workspace,workers);break;
+        case 3:residual_rows<3>(p,w.data(),y.data(),tokens,workspace,workers);break;
+        case 8:residual_rows<8>(p,w.data(),y.data(),tokens,workspace,workers);break;
+        case 12:residual_rows<12>(p,w.data(),y.data(),tokens,workspace,workers);break;
+        case 13:residual_rows<13>(p,w.data(),y.data(),tokens,workspace,workers);break;
+        case 14:residual_rows<14>(p,w.data(),y.data(),tokens,workspace,workers);break;
+    }
+    return true;
+#else
+    (void)plan;(void)w;(void)x;(void)y;(void)tokens;(void)workspace;(void)workers;return false;
+#endif
+}
+// Owner-local measured route. Residual activation coding is approximate;
+// admit only after an FP32 comparison and a measured latency improvement.
+class AdaptiveProjection {
+    DigitWorkspace workspace_;
+    std::vector<unsigned char> reference_;
+    std::map<std::tuple<unsigned,unsigned,unsigned,unsigned>,bool> routes_;
+    uint64_t residual_calls_=0,qualified_=0;
+public:
+    uint64_t residual_calls()const{return residual_calls_;}uint64_t qualified()const{return qualified_;}
+    void run(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
+             std::span<unsigned char> y,unsigned tokens,RowWorkers& workers){
+        auto exact=[&]{submit_fp32(p,w,x,y,tokens,workers);};
+        if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144){exact();return;}
+        auto key=std::make_tuple(p.type,p.rows,p.cols,tokens);auto it=routes_.find(key);
+        auto fast=[&]{return submit_residual(p,w,x,y,tokens,workspace_,workers);};
+        if(it!=routes_.end()){
+            if(it->second&&fast()){++residual_calls_;return;}
+            exact();return;
+        }
+        using clock=std::chrono::steady_clock;
+        auto start=clock::now();exact();auto cpu=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        reference_.assign(y.begin(),y.end());start=clock::now();
+        bool valid=fast();auto candidate=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        double energy=0,error=0,peak=0,maxerror=0;
+        if(valid)for(size_t j=0;j<y.size()/4;++j){
+            double a=tensor::read_f32(reference_.data(),j),b=tensor::read_f32(y.data(),j),d=a-b;
+            if(!std::isfinite(a)||!std::isfinite(b)){valid=false;break;}
+            energy+=a*a;error+=d*d;peak=std::max(peak,std::abs(a));maxerror=std::max(maxerror,std::abs(d));
+        }
+        valid=valid&&maxerror<=0.0001+0.00025*peak&&error<=1e-8*energy+1e-10*(y.size()/4);
+        if(valid)++qualified_;
+        const bool use=valid&&candidate<cpu*.95;
+        routes_.emplace(key,use);
+        if(use)++residual_calls_;else std::memcpy(y.data(),reference_.data(),y.size());
+        std::clog<<"roots_rax_cpu_kernel="<<(use?"digit8_residual_sdot":"fp32")
+                 <<" type="<<p.type<<" rows="<<p.rows<<" cols="<<p.cols<<" tokens="<<tokens
+                 <<" reference_ms="<<cpu<<" candidate_ms="<<candidate<<" parity="<<(valid?"yes":"no")<<std::endl;
+    }
+};
+}
