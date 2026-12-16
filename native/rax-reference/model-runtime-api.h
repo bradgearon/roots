@@ -2003,7 +2003,11 @@ private:
                 // compare quantized blocks and reuse cached FMA operands.
                 // Do not consume VRAM beyond a small reserved scratch slice.
                 const auto* sparse_setting=std::getenv("ROOTS_RAX_SPARSE_CACHE_MIB");
-                const auto sparse_budget=sparse_setting?policy::parse_memo_mib(sparse_setting):32*policy::mib;
+                // Exact persistent replay must not change archive identity
+                // because a noisy optional sparse timing trial won by 1 ms.
+                // Keep sparse experimentation available through explicit opt-in.
+                const auto sparse_budget=sparse_setting?policy::parse_memo_mib(sparse_setting):
+                    dense_exact_cache_requested()?0:32*policy::mib;
                 const auto sparse_reject_key=reject_key.empty()?std::string{}:reject_key+"|sparse-q6";
                 if(catalog_.dense&&!tested_sparse&&sparse_budget&&roots::rax2::dense_profile::rejected(sparse_reject_key)){
                     tested_sparse=true;
@@ -2248,11 +2252,14 @@ public:
             live_chat_prefix_.clear();context_=make_dense_context(capacity_);
             std::cout<<"rax_dense_operation_memo=disabled reason=no_real_request_reuse"<<std::endl;
         }
+        validate(input,n);
+        if(dense_memo_)dense_memo_->reserve_request(n);
         if(dense_memo_&&dense_memo_->growth_due()){
             recreate_dense_context();dense_memo_->grow();
             live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
             context_=make_dense_context(capacity_);
         }
+        if(dense_memo_)dense_memo_->finish_initial_restore();
         const auto stock_before=stock_memo_?stock_memo_->stats():roots::rax2::stock_memo::Cache::Stats{};
         const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;

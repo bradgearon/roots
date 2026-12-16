@@ -80,6 +80,8 @@ def env_for(a, route, archive, trace=False):
         ROOTS_RAX_OPERATION_MEMO_MIB=str(a.memo_mib if memo else 0),
         ROOTS_RAX_DENSE_MEMO_POLICY="exact" if memo else "performance",
         ROOTS_RAX_DENSE_MEMO_STORAGE="gpu",
+        ROOTS_RAX_DENSE_MEMO_GROWTH="elastic" if memo else "fixed",
+        ROOTS_RAX_SPARSE_CACHE_MIB="0",
         ROOTS_RAX_PROMPT_MEMO_MIB="0",
         ROOTS_RAX_REQUALIFY="1",
         ROOTS_RAX_FIXED_VERIFY_PROMPT=a.prompt,
@@ -224,7 +226,7 @@ def main():
     p.add_argument("--threads", type=int, default=20)
     p.add_argument("--threads-batch", type=int, default=24)
     p.add_argument("--prefill-width", type=int, default=32)
-    p.add_argument("--memo-mib", type=int, default=256)
+    p.add_argument("--memo-mib", type=int, default=256, help="Initial dense memo allocation in MiB; exact route grows with demand and physical headroom")
     p.add_argument("--selection", default="gpu@auto+elastic+workers")
     p.add_argument("--prompt-mode", choices=("raw", "chat", "formatted"), default="chat")
     p.add_argument("--prompt", default="Explain how a mechanical clock works, step by step, in a detailed technical explanation.")
@@ -243,7 +245,7 @@ def main():
     if not (128 <= a.context <= 131072 and 4 <= a.tokens < a.context and
             1 <= a.repeat <= 20 and 1 <= a.gpu_layers <= 256 and
             1 <= a.threads <= 128 and 1 <= a.threads_batch <= 128 and
-            1 <= a.prefill_width <= 128 and 1 <= a.memo_mib <= 8192):
+            1 <= a.prefill_width <= 128 and a.memo_mib >= 1):
         p.error("invalid benchmark bounds")
     a.gguf = a.model.resolve(strict=True)
     a.exe = a.host.resolve(strict=True)

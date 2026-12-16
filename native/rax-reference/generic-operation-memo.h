@@ -28,6 +28,7 @@ struct View {
     // Ordered kernels publish to device memory, not a concurrent host reader.
     bool device_local=false;
     bool priority_retention=false;
+    bool preserve_on_full=false; // elastic reference mode: never evict a learned key
     bool eligible(std::size_t nx,std::size_t ny)const noexcept{
         const auto n=extent(nx,ny);
         return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;

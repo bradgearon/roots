@@ -94,6 +94,15 @@ int main()try{
     call(small,22,1,true);
     for(unsigned k=9;k<100;++k)call(small,22,k,false);
     call(small,22,1,true);
+    // Elastic reference mode never overwrites a learned key when full.
+    for(auto elastic:{small,priority}){
+        elastic.preserve_on_full=true;
+        ok(cudaMemset(large_rec,0,elastic.slots*stride*4));
+        ok(cudaMemset(large_dir,0,elastic.slots*4));ok(cudaMemset(scores,0,elastic.slots*4));
+        for(unsigned key=1;key<=elastic.slots;++key)call(elastic,23,key,false);
+        for(unsigned key=elastic.slots+1;key<=elastic.slots+32;++key)call(elastic,23,key,false);
+        for(unsigned key=1;key<=elastic.slots;++key)call(elastic,23,key,true);
+    }
     ok(cudaFree(local_state));
     ok(cudaFree(scores));ok(cudaFree(large_dir));ok(cudaFree(large_dirty));ok(cudaFree(large_rec));
     ok(cudaFree(enabled));ok(cudaFree(directory));
