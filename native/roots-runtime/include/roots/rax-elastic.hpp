@@ -21,7 +21,7 @@ inline uint32_t ggml_type(isa::dtype t){
 }
 struct Pool {
     std::shared_ptr<mem::provider> ram=std::make_shared<mem::ram_provider>(),gpu;
-    uint64_t ram_cap=0,gpu_cap=0,ram_used=0,gpu_used=0,gpu_range=0;
+    uint64_t ram_cap=0,gpu_cap=0,ram_used=0,gpu_used=0,gpu_range=0,total_cap=UINT64_MAX;
     double fraction=0;
     bool spill=true;
     uint64_t allocations=0,spills=0;
@@ -55,7 +55,7 @@ private:
             auto& used=c.gpu?p.gpu_used:p.ram_used;
             auto& backing=c.gpu?p.gpu:p.ram;
             auto limit=c.gpu?p.gpu_cap:p.ram_cap;
-            if(!backing||charged>limit-used)throw std::length_error("RAX physical placement budget");
+            if(!backing||charged>limit-used||charged>p.total_cap-p.ram_used-p.gpu_used)throw std::length_error("RAX physical placement budget");
             auto data=backing->allocate(charged);
             if(!data)throw std::runtime_error("RAX physical allocation");
             parts_.push_back({c.row*row_,n,charged,c.gpu,std::move(data)});
@@ -180,7 +180,7 @@ public:
 };
 class Provider final:public mixed::TensorProvider {
     mem::fabric& owner_;
-    MixedRaxCpuProvider reference_;
+    mixed::MappedRamProvider reference_;
     mem::RowWorkers workers_;
     std::vector<unsigned char> cpu_output_;
 #ifdef ROOTS_MOBILE_VULKAN
@@ -240,7 +240,7 @@ class Provider final:public mixed::TensorProvider {
         cpu_rows_+=seg.rows;cpu_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     }
 public:
-    explicit Provider(mem::fabric& owner,unsigned workers):owner_(owner),reference_(workers),workers_(workers){}
+    explicit Provider(mem::fabric& owner,unsigned workers):owner_(owner),workers_(workers){}
 #ifdef ROOTS_MOBILE_VULKAN
     Provider(mem::fabric& owner,unsigned workers,const dma::VulkanDevice& device,
              std::string endpoint,uint64_t workspace,uint64_t range):
@@ -284,7 +284,7 @@ public:
 #ifdef ROOTS_MOBILE_VULKAN
         bool gpu_ready=false;
         uint32_t gpu_chunk=0;
-        if(gpu_&&type!=UINT32_MAX&&x.address.bytes<=gpu_range_&&x.address.bytes<gpu_workspace_){
+        if(gpu_&&bindings[0].base.hardware_id.starts_with("rax-weights-mixed-")&&type!=UINT32_MAX&&x.address.bytes<=gpu_range_&&x.address.bytes<gpu_workspace_){
             // Size to the largest allowed output tile, not an arbitrary
             // fixed row count. Keep only one input and one output workspace.
             const auto input=std::max(gx_bytes_,x.address.bytes);
