@@ -38,7 +38,7 @@ static void run(int count,int dk,int dv,float softcap,int mask_heads,bool all_ma
     for(int i=0;i<p.value_heads*count*vs;++i)v.ptr[i]=__float2half(std::sin(i*0.071f));
     for(int h=0;h<mask_heads;++h)for(int i=0;i<count;++i){
         const bool omit=all_masked||(i+1<count&&(i/int(a::page_tokens)==1||((i+h)%7==0)));
-        mask.ptr[h*ms+i]=__float2half(omit?-CUDART_INF_F:float((i+h)%5)*-0.125f);
+        mask.ptr[h*ms+i]=__float2half(omit?-std::numeric_limits<float>::infinity():float((i+h)%5)*-0.125f);
     }
     Stream stream;
     const a::Operands operands{q.ptr,k.ptr,v.ptr,mask.ptr,out.ptr};
@@ -78,7 +78,7 @@ static void run(int count,int dk,int dv,float softcap,int mask_heads,bool all_ma
     check(cudaStreamBeginCapture(stream.stream,cudaStreamCaptureModeThreadLocal));
     check(a::submit(p,operands,scratch.ptr,p.workspace_floats(),stream.stream));
     check(cudaStreamEndCapture(stream.stream,&graph));
-    check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    check(cudaGraphInstantiate(&exec,graph,0));
     for(int i=0;i<p.query_heads*qs;++i)q.ptr[i]=-q.ptr[i]+0.125f;
     check(cudaGraphLaunch(exec,stream.stream));validate();
     check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));
