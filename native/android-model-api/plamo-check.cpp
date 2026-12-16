@@ -264,9 +264,10 @@ static void operation_disk_fixture(const std::filesystem::path& source){
         om::HostMemo memo;memo.limit(4096);
         check(memo.open_disk(path,cap,false,route),"open operation disk");
         for(unsigned i=0;i<96;++i){set(i);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"save operation disk fixture");}
-        check(memo.evictions()>0&&memo.disk_entries()==96&&memo.bytes()<=4096,"operation RAM eviction");
+        check(memo.evictions()>0&&memo.bytes()<=4096,"operation RAM eviction");
+        check(memo.drain_disk()&&memo.disk_entries()==96,"asynchronous operation directory");
         set(0);check(memo.find(key,x.data(),x.size(),out.data(),out.size())&&out==y&&memo.disk_hits()==1,"read through after eviction");
-        check(memo.commit_disk(route),"operation disk publication");
+        check(memo.commit_disk(route)&&memo.drain_disk(),"operation disk publication");
         // An uncommitted record must not be restored as durable.
         set(120);check(memo.save(key,x.data(),x.size(),y.data(),y.size()),"uncommitted operation");
     }
