@@ -49,3 +49,9 @@ target_link_libraries(roots-rax-vulkan-math PRIVATE llama ggml ggml-vulkan Vulka
 add_custom_command(TARGET roots-rax-vulkan-math POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${shader_outputs} "$<TARGET_FILE_DIR:roots-rax-vulkan-math>"
   VERBATIM)
+
+add_executable(roots-rax-vulkan-layout-check math-layout-check.cpp)
+target_compile_features(roots-rax-vulkan-layout-check PRIVATE cxx_std_20)
+target_compile_definitions(roots-rax-vulkan-layout-check PRIVATE NOMINMAX)
+enable_testing()
+add_test(NAME roots-rax-vulkan-layout-check COMMAND roots-rax-vulkan-layout-check)

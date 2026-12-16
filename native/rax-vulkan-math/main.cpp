@@ -5,6 +5,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-vulkan.h"
+#include "mask-compaction.h"
 #include "../memory-fabric/vulkan-transfer-queue.h"
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -392,29 +393,14 @@ static Work make_work(const Sample& s){
 static Work compact_mesh(const Work& original){
     Work w=original;
     const auto old=original.mesh.tokens;
-    std::vector<u32> keep;keep.reserve(old);
-    for(u32 t=0;t<old;++t){
-        bool live=false;
-        for(u32 h=0;h<w.mesh.mh;++h)
-            live=live||load<std::uint16_t>(original.payload[3],2*(std::size_t(h)*old+t))!=0xfc00u;
-        if(live)keep.push_back(t);
-    }
-    // Keep one masked row if everything is masked, preserving sink/NaN behavior.
-    if(keep.empty())keep.push_back(0);
-    auto compact=[&](unsigned binding,u32 heads,u32 stride){
-        auto& dst=w.payload[binding];dst.clear();dst.reserve(std::size_t(heads)*keep.size()*stride);
-        const auto& src=original.payload[binding];
-        for(u32 h=0;h<heads;++h)for(auto t:keep){
-            const auto at=(std::size_t(h)*old+t)*stride;
-            need(at<=src.size()&&stride<=src.size()-at,"compact mesh payload extent");
-            dst.insert(dst.end(),src.begin()+at,src.begin()+at+stride);
-        }
-    };
-    compact(1,w.mesh.kh,w.mesh.krow);compact(2,w.mesh.vh,w.mesh.vrow);compact(3,w.mesh.mh,2);
+    const auto keep=roots::vulkan_math::retained_rows(original.payload[3],old,w.mesh.mh);
+    w.payload[1]=roots::vulkan_math::copy_rows(original.payload[1],old,w.mesh.kh,w.mesh.krow,keep);
+    w.payload[2]=roots::vulkan_math::copy_rows(original.payload[2],old,w.mesh.vh,w.mesh.vrow,keep);
+    w.payload[3]=roots::vulkan_math::copy_rows(original.payload[3],old,w.mesh.mh,2,keep);
     w.mesh.tokens=u32(keep.size());return w;
 }
 static void mesh_segments(Work& w,u32 count){
-    w.mesh.segments=std::max(1u,std::min(w.mesh.tokens,count));
+    w.mesh.segments=std::max(1u,std::min({w.mesh.tokens,count,128u}));
     w.scratch=w.mesh.segments>1?std::size_t(w.mesh.heads)*w.mesh.segments*(w.mesh.dv+2u)*4:0;
 }
 static bool grouped_eligible(const Work& w,const Vulkan& g){
@@ -424,10 +410,11 @@ static bool grouped_eligible(const Work& w,const Vulkan& g){
         p.dk<=512&&p.dv<=512&&p.tokens<=8192&&
         g.props.limits.maxComputeSharedMemorySize>=16*1024&&g.subgroup>=2;
 }
-enum class Variant{original,compact,grouped,q6_reuse};
+enum class Variant{original,compact,grouped,grouped_native,q6_reuse};
 static const char* variant_name(Variant v){
     switch(v){case Variant::original:return "original";case Variant::compact:return "compact";
-        case Variant::grouped:return "grouped";case Variant::q6_reuse:return "q6_packed_reuse";}
+        case Variant::grouped:return "grouped_compact";case Variant::grouped_native:return "grouped_native";
+        case Variant::q6_reuse:return "q6_packed_reuse";}
     return "unknown";
 }
 struct Timing{double wall=0,gpu=0,batch_wall=0;std::vector<float> output;};
@@ -461,7 +448,9 @@ static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const 
     // All writes are handed off using a semaphore, including on distinct
     // transfer/compute queue families. Buffer sharing is concurrent.
     const bool tensor=s.family==Family::tensor,mesh=s.family==Family::attention;
-    const bool grouped=variant==Variant::grouped;
+    const bool grouped=variant==Variant::grouped||variant==Variant::grouped_native;
+    if(grouped)need(w.mesh.segments>0&&w.mesh.segments<=128&&
+        (w.mesh.tokens+w.mesh.segments-1)/w.mesh.segments<=64,"grouped mesh tile extent");
     Program p(g,shaders,tensor?(variant==Variant::q6_reuse?"projection-q6-reuse.spv":"projection.spv"):
         mesh?(grouped?"mesh-grouped.spv":"mesh.spv"):"scalar.spv",
         mesh&&w.mesh.segments>1?(variant==Variant::original?"merge.spv":"merge-parallel.spv"):nullptr,
@@ -494,8 +483,9 @@ static Timing candidate(Vulkan& g,const fs::path& shaders,const Sample& s,const 
     // Wall time remains one operation per submission, no query bookkeeping.
     compute.begin();record_operation();compute.end();compute.run(ready.p);compute.run();
     std::vector<double> wall,gpu,batch_wall;
-    for(unsigned pass=0;pass<3;++pass)for(unsigned i=0;i<repeats;++i){
-        const auto start=Clock::now();compute.run();wall.push_back(std::chrono::duration<double,std::micro>(Clock::now()-start).count());
+    for(unsigned pass=0;pass<3;++pass){
+        const auto start=Clock::now();for(unsigned i=0;i<repeats;++i)compute.run();
+        wall.push_back(std::chrono::duration<double,std::micro>(Clock::now()-start).count()/repeats);
     }
     // Fresh command recording and a timestamp interval spanning a batch,
     // not one resubmitted timestamp pair per operation. Barriers preserve
@@ -646,7 +636,8 @@ int main(int argc,char** argv)try{
             const auto oracle=math_reference(s,work);const auto stock_math=against(oracle,stock_out);
             const bool control_ok=!control.bad&&control.rel<=1e-5;
             bool won=false;double best=std::numeric_limits<double>::infinity();std::string best_name="stock";
-            auto run=[&](const Work& candidate_work,Variant variant){
+            u32 best_segments=0;double best_preparation=0;
+            auto run=[&](const Work& candidate_work,Variant variant,double preparation_us=0.0){try{
             const auto result=candidate(gpu,shaders,s,candidate_work,repeats,variant);
             const auto error=compare(stock_out,result.output);
             const auto candidate_math=against(oracle,result.output);
@@ -655,36 +646,52 @@ int main(int argc,char** argv)try{
             // timestamp against the stock host API's elapsed time.
             const bool exact=error.exact==error.n&&!error.bad;
             const bool faster=stock_us>result.wall*1.03;
-            if(control_ok&&math_ok&&faster){won=true;if(result.wall<best){best=result.wall;best_name=variant_name(variant);}}
+            if(control_ok&&math_ok&&faster){
+                won=true;if(result.wall<best){best=result.wall;best_name=variant_name(variant);
+                    best_segments=candidate_work.mesh.segments;best_preparation=preparation_us;}
+            }
             std::cout<<"rax_vk_math family="<<label(s.family)<<" variant="<<variant_name(variant)<<" tensor="<<(s.family==Family::tensor?s.src[0].name:s.name)
                 <<" prefix="<<s.prefix<<" shape="<<s.src[0].ne[0]<<'x'<<s.src[0].ne[1]<<'x'<<s.src[0].ne[2]
                 <<" stock_wall_us="<<stock_us<<" rax_wall_us="<<result.wall<<" rax_batch_wall_us="<<result.batch_wall
                 <<" rax_gpu_us="<<result.gpu<<" gpu_timestamp_available="<<(result.gpu>0?"yes":"no")
                 <<" physical_kv_rows="<<work.mesh.tokens<<" evaluated_kv_rows="<<candidate_work.mesh.tokens<<" segments="<<candidate_work.mesh.segments
+                <<" preparation_us="<<preparation_us<<" preparation_included_in_wall=no"
+                <<" including_preparation_speedup="<<stock_us/(result.wall+preparation_us)
+                <<" preparation_break_even_replays="<<(stock_us>result.wall?std::max(1.0,std::ceil(preparation_us/(stock_us-result.wall))):0.0)
                 <<" wall_speedup="<<stock_us/result.wall<<" control_rel_l2="<<control.rel<<" control_ok="<<(control_ok?"yes":"no")
                 <<" exact_vs_stock="<<error.exact<<'/'<<error.n<<" relative_l2="<<error.rel<<" max_abs="<<error.max<<" nonfinite_mismatch="<<error.bad
                 <<" math_samples="<<oracle.values.size()<<" stock_vs_math_l2="<<stock_math.rel<<" rax_vs_math_l2="<<candidate_math.rel
                 <<" math_ok="<<(math_ok?"yes":"no")<<" faster="<<(faster?"yes":"no")<<" bitwise="<<(exact?"yes":"no")
                 <<" isolated_win="<<(control_ok&&math_ok&&faster?"yes":"no")<<std::endl;
-            };
+            }catch(const std::exception& e){
+                ++failures;std::cerr<<"rax_vk_variant_failed family="<<label(s.family)<<" variant="<<variant_name(variant)
+                    <<" segments="<<candidate_work.mesh.segments<<" reason="<<e.what()<<std::endl;
+            }};
             run(work,Variant::original);
             if(s.family==Family::tensor&&work.projection.type==GGML_TYPE_Q6_K)run(work,Variant::q6_reuse);
             if(s.family==Family::attention){
+                if(grouped_eligible(work,gpu)){
+                    auto native=work;mesh_segments(native,std::max(32u,(native.mesh.tokens+63u)/64u));
+                    run(native,Variant::grouped_native);
+                }
+                const auto prepare_start=Clock::now();
                 auto compact=compact_mesh(work);
+                const auto prepare_us=std::chrono::duration<double,std::micro>(Clock::now()-prepare_start).count();
                 mesh_segments(compact,(compact.mesh.tokens+31u)/32u);
-                run(compact,Variant::compact);
+                run(compact,Variant::compact,prepare_us);
                 if(grouped_eligible(compact,gpu)){
                     // Sweep occupancy and tile width without changing
                     // the captured input or the mathematical reference.
                     const auto sparse=std::min(128u,std::max(1u,(compact.mesh.tokens+63u)/64u));
                     const auto wide=std::min(128u,std::max(sparse,32u));
-                    mesh_segments(compact,sparse);run(compact,Variant::grouped);
-                    if(wide!=sparse){mesh_segments(compact,wide);run(compact,Variant::grouped);}
+                    mesh_segments(compact,sparse);run(compact,Variant::grouped,prepare_us);
+                    if(wide!=sparse){mesh_segments(compact,wide);run(compact,Variant::grouped,prepare_us);}
                 }
             }
             const unsigned f=unsigned(s.family);++compared[f];wins[f]+=won;
             std::cout<<"rax_vk_selected family="<<label(s.family)<<" name="<<s.name<<" prefix="<<s.prefix
-                <<" variant="<<best_name<<" isolated_win="<<(won?"yes":"no")<<std::endl;
+                <<" variant="<<best_name<<" segments="<<best_segments<<" preparation_us="<<best_preparation
+                <<" isolated_win="<<(won?"yes":"no")<<std::endl;
         }catch(const std::exception& e){++failures;std::cerr<<"rax_vk_math_sample_failed family="<<label(s.family)<<" reason="<<e.what()<<std::endl;}
     }
     std::cout<<"rax_vk_math_summary tensor="<<compared[0]<<" scalar="<<compared[1]<<" mesh="<<compared[2]

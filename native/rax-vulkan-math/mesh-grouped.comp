@@ -15,7 +15,8 @@ layout(push_constant) uniform P {
     uint dk;uint dv;uint tokens;uint heads;uint kh;uint vh;uint mh;uint segments;
     uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;
 } p;
-shared vec4 queries[512],weights[64],reduction[128],maximum,denominator,invalid;
+shared vec4 queries[512],biases[64],weights[64],reduction[128],maximum,denominator,invalid;
+shared uint active_subgroups[128];
 float neginf(){return uintBitsToFloat(0xff800000u);}
 float nan_value(){return uintBitsToFloat(0x7fc00000u);}
 float mask_at(uint h,uint t){
@@ -26,6 +27,33 @@ void main(){
     uint kv=gl_WorkGroupID.x,seg=gl_WorkGroupID.y,lane=gl_LocalInvocationID.x;
     uint group=p.heads/p.kh,first_head=kv*group;
     uint begin=p.tokens*seg/p.segments,end=p.tokens*(seg+1u)/p.segments,count=end-begin;
+    vec4 local_bias=vec4(neginf());
+    if(lane<count){
+        for(uint j=0u;j<group;++j)local_bias[j]=mask_at(first_head+j,begin+lane);
+        biases[lane]=local_bias;
+    }
+    uint live=subgroupMax(any(notEqual(local_bias,vec4(neginf())))?1u:0u);
+    if(subgroupElect())active_subgroups[gl_SubgroupID]=live;
+    barrier();
+    uint active_rows=0u;
+    for(uint i=0u;i<gl_NumSubgroups;++i)active_rows|=active_subgroups[i];
+    // Uniform exit for fully masked segments. No query, key, or value
+    // reads, and no CPU compaction is required on this native route.
+    if(active_rows==0u){
+        for(uint j=0u;j<group;++j){
+            uint h=first_head+j;
+            if(p.segments==1u){
+                float sink=p.has_sink!=0u?sinks[h]:neginf();
+                float result=!isnan(sink)&&!isinf(sink)?0.0:nan_value();
+                for(uint d=lane;d<p.dv;d+=128u)output_values[h*p.dv+d]=result;
+            }else{
+                uint base=(h*p.segments+seg)*(p.dv+2u);
+                if(lane==0u){partial[base]=neginf();partial[base+1u]=0.0;}
+                for(uint d=lane;d<p.dv;d+=128u)partial[base+2u+d]=0.0;
+            }
+        }
+        return;
+    }
     for(uint d=lane;d<p.dk;d+=128u){
         vec4 v=vec4(0.0);
         for(uint j=0u;j<group;++j)v[j]=q[(first_head+j)*p.dk+d];
@@ -33,8 +61,7 @@ void main(){
     }
     barrier();
     for(uint i=gl_SubgroupID;i<count;i+=gl_NumSubgroups){
-        vec4 bias=vec4(neginf());
-        for(uint j=0u;j<group;++j)bias[j]=mask_at(first_head+j,begin+i);
+        vec4 bias=biases[i];
         vec4 score=vec4(neginf());
         // Branch is uniform within the subgroup. A row masked for every
         // member of this group never touches K or V.
