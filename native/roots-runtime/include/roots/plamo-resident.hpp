@@ -177,13 +177,14 @@ class Resident {
             namespace fs=std::filesystem;
             auto bytes=fs::file_size(path);
             log<<"roots_rax_cache_identity=verifying_model_and_binary"<<std::endl;
-            auto model_id=roots::mobile::sha256_file(path,bytes);
+            session_->check_source();auto model_id=roots::mobile::sha256_file(path,bytes);session_->check_source();
             auto exe=fs::path("/proc/self/exe");
             auto binary_id=roots::mobile::sha256_file(exe,fs::file_size(exe));
             std::ostringstream config;
             config<<"ROOTS-DENSE-RAX-CACHE-1|"<<model_id<<'|'<<binary_id<<'|'<<selection<<'|'<<route_
                   <<'|'<<context<<'|'<<batch<<'|'<<workers_<<'|'<<pool_->gpu_used<<'|'<<pool_->ram_used
                   <<'|'<<prompt_limit_<<'|'<<operation_limit_<<'|'<<pool_->gpu_range;
+            const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");config<<'|'<<(gemm?gemm:"auto");
 #ifdef ROOTS_MOBILE_VULKAN
             if(device_){
                 VkPhysicalDeviceProperties p{};vkGetPhysicalDeviceProperties(device_->physical(),&p);
