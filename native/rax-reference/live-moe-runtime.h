@@ -599,6 +599,9 @@ static Context make_context(llama_model* model,unsigned capacity,unsigned thread
     need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(model)),"context exceeds model training context");
     auto cp=llama_context_default_params();
     cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+    // The paged RAX route keeps attention KV on the owning layer device.
+    // Expert-weight paging is independent; do not stage KV through host RAM.
+    cp.offload_kqv=true;
     cp.n_threads=int(threads);cp.n_threads_batch=int(batch_threads);
     Context ctx(llama_init_from_model(model,cp),llama_free);
     need(bool(ctx)&&llama_get_memory(ctx.get()),"resident context allocation");
