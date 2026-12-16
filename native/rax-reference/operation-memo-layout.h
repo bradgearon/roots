@@ -76,17 +76,34 @@ inline unsigned slots_for(std::uint64_t budget,std::size_t layers,std::size_t wo
     const auto n=budget/(std::uint64_t(words)*4)/layers;
     return unsigned(n>max_records?max_records:n);
 }
-// The owner specifies an actual RAM budget, not a minimum. Context length
-// affects KV, not the size of the exact-operation table. Full tables
-// continue to accept and look up operations using the retention policy.
+// Budget planning is independent of lookup admission. The table always
+// participates in every routed operation, including long responses.
+// Prefer enough entries for an entire context and a second context of
+// collision/previous-request slack if physical memory permits. Capacity
+// classes grow by powers of two to avoid tiny free-memory variations
+// selecting a different persistent archive on every launch.
 struct CapacityPlan {
     unsigned slots=0,target_slots=0;
     bool pressure_limited=false;
 };
 inline CapacityPlan context_capacity(std::uint64_t requested,std::uint64_t available,
-        std::size_t projections,std::size_t words,unsigned /*context*/,bool /*fixed*/=true)noexcept{
-    const auto slots=slots_for(requested,projections,words);
-    return {slots,slots,slots>slots_for(available,projections,words)};
+        std::size_t projections,std::size_t words,unsigned context,bool fixed=false)noexcept{
+    const auto minimum=slots_for(requested,projections,words);
+    const auto maximum=slots_for(available,projections,words);
+    if(!minimum)return {};
+    if(fixed)return {minimum,minimum,false};
+    const auto target=std::uint64_t(context)*2;
+    const auto desired=unsigned(target>max_records?max_records:target);
+    CapacityPlan result{minimum,minimum>desired?minimum:desired,false};
+    if(maximum<minimum){result.pressure_limited=true;return result;}
+    while(result.slots<result.target_slots){
+        const auto next=std::uint64_t(result.slots)*2;
+        const auto step=unsigned(next>result.target_slots?result.target_slots:next);
+        if(step>maximum)break;
+        result.slots=step;
+    }
+    result.pressure_limited=result.slots<result.target_slots;
+    return result;
 }
 // Rehash a checksum-verified operation when an otherwise identical
 // model/ABI changes capacity. Never overwrite a record already in the

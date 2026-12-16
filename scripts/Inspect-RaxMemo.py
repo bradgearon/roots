@@ -26,15 +26,17 @@ def inspect(path, verify=False):
             raise ValueError("invalid record geometry")
         indexed = valid = rejected = 0
         size = path.stat().st_size
-        unreadable = 0
-        # Read bounded chunks of the index; optional full checksum pass
-        # is intentionally explicit because a 2 GiB cache can be large.
-        for start in range(0, records, 4096):
-            count = min(4096, records - start)
+        # A header-only sparse archive has an empty, unallocated index.
+        present = max(0, size - index)
+        available = min(records, present // 8)
+        unreadable = int(available < records and present % 8 != 0)
+        # Read only complete index words that physically exist.
+        for start in range(0, available, 4096):
+            count = min(4096, available - start)
             f.seek(index + start * 8)
             block = f.read(count * 8)
             if len(block) < count * 8:
-                unreadable = records - start
+                unreadable += available - start
                 break
             for i, expected in enumerate(struct.unpack(f"<{count}Q", block)):
                 if not expected:

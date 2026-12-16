@@ -479,7 +479,8 @@ public:
                     catalog_.specs.size(),stride,capacity,true);
                 const auto slots=fit.slots;
                 catalog_.operation_memo_target_slots=fit.target_slots;
-                catalog_.operation_memo_pressure_limited=fit.pressure_limited;
+                catalog_.operation_memo_pressure_limited=memory.ram_valid&&
+                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>available;
                 if(!slots){
                     throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
@@ -490,7 +491,7 @@ public:
                         <<" target_slots_per_tensor="<<fit.target_slots
                         <<" context_tokens="<<capacity<<" requested_bytes="<<limit
                         <<" available_ram_after_experts="<<available
-                        <<" ram_pressure_limited="<<(fit.pressure_limited?"yes":"no")
+                        <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
                         <<" budget_policy=fixed_owner_bytes"
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
