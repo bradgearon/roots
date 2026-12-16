@@ -45,7 +45,8 @@ static int vulkan(){
     // Packed-word paths plus partial final token tile and scalar fallback.
     for(auto type:{rt::isa::dtype::q4_0,rt::isa::dtype::q4_1,rt::isa::dtype::q4_k,
                    rt::isa::dtype::q5_k,rt::isa::dtype::q8_0,rt::isa::dtype::q6_k}){
-        constexpr unsigned rows=193,cols=256,tokens=5;
+        constexpr unsigned rows=193,cols=256;
+        const unsigned tokens=(type==rt::isa::dtype::q4_0||type==rt::isa::dtype::q4_1)?13u:5u;
         auto bytes=rt::isa::storage_bytes(type,rows*cols);
         std::vector<uint8_t> raw(bytes);auto fmt=rt::isa::format_of(type);
         for(size_t j=0;j<bytes;++j)raw[j]=uint8_t((j*37+11)%251);
@@ -67,7 +68,7 @@ static int vulkan(){
         for(auto a:{w,x,y})owner.release(a);
     }
     check(provider.gpu_calls()==7);
-    std::cout<<"roots_rax_vulkan=yes gpu_compute=yes dispatches="<<provider.gpu_calls()<<" q4_0_q4_1_q4k_q5k_q8_q6_batch5_parity=yes\n";
+    std::cout<<"roots_rax_vulkan=yes gpu_compute=yes dispatches="<<provider.gpu_calls()<<" q4_0_q4_1_q4k_q5k_q8_q6_batch_parity=yes gemm_candidate_tokens=13\n";
     return 0;
 }
 #endif

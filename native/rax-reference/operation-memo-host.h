@@ -1,0 +1,118 @@
+#pragma once
+// Variable-sized, lazy host counterpart to the shared desktop generic
+// operation memo. Exact immutable tensor/operation identity and every
+// activation bit must match. A sampled fingerprint is only an index.
+#include "operation-memo-layout.h"
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <list>
+#include <unordered_map>
+#include <vector>
+#include <algorithm>
+#include <limits>
+namespace roots::rax2::operation_memo {
+using Key=std::array<uint64_t,6>; // tensor ordinal, row byte offset, type, rows, cols, tokens
+class HostMemo {
+    struct Record{Key key;uint64_t hash;std::vector<unsigned char> bits;};
+    using List=std::list<Record>;
+    List records_;
+    std::unordered_multimap<uint64_t,List::iterator> index_;
+    size_t limit_=0,used_=0;
+    uint64_t lookups_=0,hits_=0,evictions_=0;
+    static constexpr size_t overhead=256,max_record=2*1024*1024;
+    static bool geometry(const Key& k,size_t& nx,size_t& ny){
+        if(!k[0]||!k[3]||!k[4]||!k[5]||k[3]>262144||k[4]>65536||k[5]>2048)return false;
+        nx=size_t(k[4]*k[5]*4);ny=size_t(k[3]*k[5]*4);
+        return nx<=max_record&&ny<=max_record-nx;
+    }
+    static uint64_t fingerprint_key(const Key& k,const unsigned char* input,size_t nx){
+        uint64_t h=14695981039346656037ull;
+        for(auto v:k){h^=v;h*=1099511628211ull;}
+        for(unsigned i=0;i<8&&i<nx/4;++i){
+            size_t at=i*(nx/4/8);uint32_t word;std::memcpy(&word,input+at*4,4);
+            h^=mix(word,i);h*=1099511628211ull;
+        }
+        return h;
+    }
+    void evict(){
+        auto it=std::prev(records_.end());auto [a,z]=index_.equal_range(it->hash);
+        for(;a!=z;++a)if(a->second==it){index_.erase(a);break;}
+        used_-=it->bits.capacity()+overhead;records_.erase(it);++evictions_;
+    }
+public:
+    void limit(size_t bytes){limit_=bytes;while(used_>limit_)evict();}
+    size_t bytes()const{return used_;}
+    size_t entries()const{return records_.size();}
+    uint64_t lookups()const{return lookups_;}uint64_t hits()const{return hits_;}uint64_t evictions()const{return evictions_;}
+    bool eligible(const Key& key,size_t nx,size_t ny)const{
+        size_t a=0,b=0;return geometry(key,a,b)&&a==nx&&b==ny&&nx+ny+overhead<=limit_;
+    }
+    bool find(const Key& key,const unsigned char* x,size_t nx,unsigned char* y,size_t ny){
+        if(!eligible(key,nx,ny))return false;
+        ++lookups_;auto [a,z]=index_.equal_range(fingerprint_key(key,x,nx));
+        for(;a!=z;++a){
+            auto it=a->second;
+            if(it->key!=key||std::memcmp(it->bits.data(),x,nx))continue;
+            std::memcpy(y,it->bits.data()+nx,ny);
+            records_.splice(records_.begin(),records_,it);++hits_;return true;
+        }
+        return false;
+    }
+    bool save(const Key& key,const unsigned char* x,size_t nx,const unsigned char* y,size_t ny){
+        if(!eligible(key,nx,ny))return false;
+        auto hash=fingerprint_key(key,x,nx);
+        auto [a,z]=index_.equal_range(hash);
+        for(;a!=z;++a)if(a->second->key==key&&!std::memcmp(a->second->bits.data(),x,nx)){
+            records_.splice(records_.begin(),records_,a->second);return true;
+        }
+        const auto charge=nx+ny+overhead;
+        while(used_>limit_-charge)evict();
+        try{
+            Record rec{key,hash,std::vector<unsigned char>(nx+ny)};
+            if(rec.bits.capacity()+overhead>limit_-used_)return false;
+            std::memcpy(rec.bits.data(),x,nx);std::memcpy(rec.bits.data()+nx,y,ny);
+            records_.push_front(std::move(rec));
+            try{index_.emplace(hash,records_.begin());}
+            catch(...){records_.pop_front();throw;}
+            used_+=records_.front().bits.capacity()+overhead;return true;
+        }catch(const std::bad_alloc&){return false;}
+    }
+    // Same model/profile identity is enforced by the enclosing RAX
+    // IndexedArchive. Payloads contain neither device addresses nor text.
+    std::vector<uint8_t> profile(size_t cap)const{
+        std::vector<uint8_t> out;const uint64_t magic=0x31504f584152ull; // RAXOP1
+        if(cap<16)return out;
+        out.reserve(std::min(cap,used_+16));out.resize(16);std::memcpy(out.data(),&magic,8);
+        uint64_t count=0;
+        for(const auto& r:records_){
+            auto n=sizeof(Key)+r.bits.size();
+            if(n>cap-out.size())break;
+            auto at=out.size();out.resize(at+n);std::memcpy(out.data()+at,r.key.data(),sizeof(Key));
+            std::memcpy(out.data()+at+sizeof(Key),r.bits.data(),r.bits.size());++count;
+        }
+        std::memcpy(out.data()+8,&count,8);return out;
+    }
+    size_t restore(const std::vector<uint8_t>& in,uint64_t tensors){
+        if(in.size()<16)return 0;
+        uint64_t magic=0,count=0;std::memcpy(&magic,in.data(),8);std::memcpy(&count,in.data()+8,8);
+        if(magic!=0x31504f584152ull||count>(in.size()-16)/(sizeof(Key)+8))return 0;
+        size_t at=16;
+        struct RecordView{Key key;size_t at,nx,ny;};
+        std::vector<RecordView> views;
+        for(uint64_t i=0;i<count;++i){
+            if(sizeof(Key)>in.size()-at)return 0;
+            Key key;std::memcpy(key.data(),in.data()+at,sizeof(Key));at+=sizeof(Key);
+            size_t nx=0,ny=0;
+            if(key[0]>tensors||!geometry(key,nx,ny)||nx+ny>in.size()-at)return 0;
+            views.push_back({key,at,nx,ny});at+=nx+ny;
+        }
+        if(at!=in.size())return 0;
+        // Oldest first, so the hottest records survive a smaller budget.
+        size_t restored=0;
+        for(auto it=views.rbegin();it!=views.rend();++it)
+            restored+=save(it->key,in.data()+it->at,it->nx,in.data()+it->at+it->nx,it->ny);
+        return restored;
+    }
+};
+}

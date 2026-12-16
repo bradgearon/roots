@@ -84,7 +84,19 @@ static std::vector<std::vector<float>> inspect(rt::plamo::Session& session){
     parity(model.advance(std::span<const uint32_t>(prompt).subspan(3)),result.back());
     model.reset();model.advance(std::span<const uint32_t>(prompt).first(5),false);
     parity(model.step(prompt.back()),result.back());
-    std::cout<<"roots_plamo_batch_parity=yes tokens=6 local_ring_wrap=yes"<<std::endl;
+    // Restore compact ring state across a wrap and verify exactly the
+    // same next-token logits, including both mirrored local KV spans.
+    model.reset();model.advance(prompt,false);
+    std::vector<unsigned char> snapshot(model.checkpoint_bytes(6,false));
+    check(model.save_checkpoint(6,snapshot.data(),snapshot.size())==snapshot.size(),"compact KV checkpoint");
+    check(!model.checkpoint_possible(5),"overwritten local KV history");
+    auto expected=model.step(8);
+    model.reset();model.step(12);
+    std::vector<float> terminal;
+    check(model.restore_checkpoint(6,snapshot.data(),snapshot.size(),terminal)&&terminal.empty(),"compact KV restore");
+    check(model.step(8)==expected,"KV checkpoint continuation");
+    check(!model.restore_checkpoint(5,snapshot.data(),snapshot.size(),terminal),"wrong checkpoint position");
+    std::cout<<"roots_plamo_batch_parity=yes tokens=6 local_ring_wrap=yes checkpoint_restore=yes"<<std::endl;
     bool tokenizing=false,prefill=false,decode=false,finished=false;unsigned layers=0;
     auto completion=session.complete("hello",2,[&](const rt::plamo::CompletionProgress& p){
         auto phase=std::string_view(p.phase);
@@ -125,8 +137,55 @@ static void elastic_cpu_fixture(const std::filesystem::path& path,const std::vec
     check(resident.session().model().batch_capacity()==64,"largest-fit microbatch");
     auto actual=inspect(resident.session());check_logits(actual,ref);
     check(resident.execution().cpu_rows()>0&&resident.execution().gpu_rows()==0&&resident.memory().ram_used>0,"elastic RAM execution");
-    std::cout<<"roots_plamo_elastic_cpu=yes largest_batch=64 row_spill=yes"<<std::endl;
+    resident.session().model().reset();
+    auto cold=resident.session().model().step(1);
+    auto before=resident.execution().operation_memo().hits(),rows_before=resident.execution().cpu_rows();
+    resident.session().model().reset();auto warm=resident.session().model().step(1);
+    check(cold==warm&&resident.execution().operation_memo().hits()>before&&resident.execution().cpu_rows()==rows_before,
+          "exact projection memo bypass");
+    auto first=resident.complete("hello",2),second=resident.complete("hello",2);
+    check(second.prefill_tokens_reused==second.prompt_tokens.size()&&first.tokens==second.tokens,
+          "complete prompt checkpoint replay");
+    auto extension=resident.complete("hello<|plamo:tag|>he",2);
+    check(extension.prefill_tokens_reused>=first.prompt_tokens.size(),"longest exact shared prompt prefix");
+    std::cout<<"roots_plamo_elastic_cpu=yes largest_batch=64 row_spill=yes prompt_memo=yes operation_memo=yes"<<std::endl;
 }
+#if defined(__linux__) && !defined(__ANDROID__)
+static void persistent_fixture(const std::filesystem::path& path){
+    auto dir=path;dir+=".cache-check";
+    struct Cleanup{
+        std::filesystem::path dir;
+        std::map<std::string,std::optional<std::string>> prior;
+        void set(const char* key,const std::string& value){
+            const char* old=std::getenv(key);prior[key]=old?std::optional<std::string>(old):std::nullopt;
+            if(setenv(key,value.c_str(),1)!=0)throw std::runtime_error("cache fixture environment");
+        }
+        ~Cleanup(){
+            for(auto& [k,v]:prior)if(v)setenv(k.c_str(),v->c_str(),1);else unsetenv(k.c_str());
+            std::error_code ec;std::filesystem::remove_all(dir,ec);
+        }
+    } cleanup{dir};
+    std::filesystem::remove_all(dir);
+    cleanup.set("ROOTS_RAX_CPU_FP32","1");cleanup.set("ROOTS_RAX_PERSIST_DIR",dir.string());
+    cleanup.set("ROOTS_RAX_PROMPT_MEMO_MIB","4");cleanup.set("ROOTS_RAX_OPERATION_MEMO_MIB","4");
+    std::vector<uint32_t> generated;std::vector<float> projection;
+    {
+        rt::plamo::Resident r(path,"cpu",256ull*1024*1024,2,64,std::cout);
+        auto first=r.complete("hello",2);generated=first.tokens;
+        check(first.prefill_tokens_reused==0,"fresh archive prompt");
+        r.session().model().reset();projection=r.session().model().step(1);
+    }
+    {
+        rt::plamo::Resident r(path,"cpu",256ull*1024*1024,2,64,std::cout);
+        auto warm=r.complete("hello",2);
+        check(warm.prefill_tokens_reused==warm.prompt_tokens.size()&&warm.tokens==generated,"persistent KV replay");
+        r.session().model().reset();const auto rows=r.execution().cpu_rows(),hits=r.execution().operation_memo().hits();
+        check(r.session().model().step(1)==projection&&r.execution().cpu_rows()==rows&&
+              r.execution().operation_memo().hits()>hits,"persistent projection memo");
+    }
+    std::cout<<"roots_rax_persistent_fixture=yes kv_restore=yes operation_restore=yes"<<std::endl;
+}
+#endif
 #ifdef ROOTS_MOBILE_VULKAN
 static void elastic_gpu_fixture(const std::filesystem::path& path,const std::vector<std::vector<float>>& ref,const rt::dma::VulkanDevice& device){
     namespace er=rt::elastic;
@@ -135,9 +194,16 @@ static void elastic_gpu_fixture(const std::filesystem::path& path,const std::vec
     pool->ram_cap=pool->gpu_cap=pool->total_cap=16ull*1024*1024;
     pool->fraction=.5;pool->gpu_range=1024; // force multiple row chunks
     er::Placement place(f,pool);er::Provider p(f,4,device,"vk-scratch",1024*1024,device.storage_range());
+    p.enable_operation_memo(4*1024*1024);
     rt::plamo::Session session(path,f,"ram",p,64,64,[&](auto type,auto cols){return place.endpoint(type,cols);});
     check_logits(inspect(session),ref);
     check(pool->gpu_used&&pool->ram_used&&p.cpu_rows()&&p.gpu_rows()&&p.overlap_calls(),"actual CPU/GPU overlap");
+    session.model().reset();auto cold=session.model().step(1);
+    const auto gpu_before=p.gpu_calls(),cpu_before=p.cpu_rows(),memo_before=p.operation_memo().hits();
+    session.model().reset();auto warm=session.model().step(1);
+    check(cold==warm&&p.gpu_calls()==gpu_before&&p.cpu_rows()==cpu_before&&p.operation_memo().hits()>memo_before,
+          "GPU/CPU memo hit bypass");
+    std::cout<<"roots_rax_elastic_memo=yes gpu_dispatches_avoided=yes"<<std::endl;
     std::cout<<"roots_plamo_elastic_split=yes overlap_calls="<<p.overlap_calls()
              <<" cpu_rows="<<p.cpu_rows()<<" gpu_rows="<<p.gpu_rows()
              <<" subgroup="<<device.subgroup_size()<<std::endl;
@@ -159,13 +225,16 @@ static int gpu_fixture(const std::filesystem::path& path,const std::vector<std::
 }
 #endif
 int main(int argc,char** argv)try{
-    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N]");
+    if(argc<2)throw std::invalid_argument("usage: roots-mobile-plamo-check fixture FILE [vulkan] | model FILE [gpu@auto+elastic+workers|cpu|vulkan] [--ctx N --threads N --budget-mib N --repeat N]");
     std::string mode=argv[1];
     if(mode=="fixture"&&(argc==3||argc==4)){
         auto path=std::filesystem::path(argv[2]);fixture(path);
         struct Delete{std::filesystem::path p;~Delete(){std::error_code ec;std::filesystem::remove(p,ec);}} cleanup{path};
         auto ref=cpu_fixture(path);
         elastic_cpu_fixture(path,ref);
+#if defined(__linux__) && !defined(__ANDROID__)
+        if(argc==3)persistent_fixture(path);
+#endif
         if(argc==4){
 #ifdef ROOTS_MOBILE_VULKAN
             if(std::string(argv[3])=="vulkan")return gpu_fixture(path,ref);
@@ -174,7 +243,7 @@ int main(int argc,char** argv)try{
         }return 0;
     }
     if(mode=="model"&&argc>=3){
-        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0;uint64_t budget=0;
+        std::string selection="gpu@auto+elastic+workers";unsigned context=512,threads=0,repeat=1;uint64_t budget=0;
         int index=3;
         if(index<argc&&!std::string_view(argv[index]).starts_with("--"))selection=argv[index++];
         for(;index<argc;index+=2){
@@ -185,6 +254,7 @@ int main(int argc,char** argv)try{
             if(option=="--ctx"){check(n>=8&&n<=8192,"context bound");context=unsigned(n);}
             else if(option=="--threads"){check(n<=16,"worker bound");threads=unsigned(n);}
             else if(option=="--budget-mib"){check(n<=65536,"memory bound");budget=n*1024*1024;}
+            else if(option=="--repeat"){check(n>=1&&n<=20,"repeat bound");repeat=unsigned(n);}
             else throw std::invalid_argument("unknown RAX option");
         }
         rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout);
@@ -192,11 +262,15 @@ int main(int argc,char** argv)try{
         std::cout<<"roots_plamo_model_loaded=yes resident_bytes="<<s.model().resident_bytes()<<" kv_bytes="<<s.model().kv_bytes()<<"\n"<<std::flush;
         auto p=rt::plamo::translation_prompt("会議は来週の月曜日に変更されました。","en","ja");
         using clock=std::chrono::steady_clock;
+        std::string first_translation;
+        for(unsigned run=1;run<=repeat;++run){
         const auto started=clock::now();auto last=started;
         std::string previous;size_t previous_count=0;
         std::cout<<"roots_plamo_test_started=yes selection="<<selection<<" route="<<resident.route()
                  <<" batch_capacity="<<s.model().batch_capacity()<<" max_output_tokens=48"<<std::endl;
-        auto r=s.complete(p,48,[&](const rt::plamo::CompletionProgress& e){
+        const auto gpu_before=execution.gpu_calls(),cpu_before=execution.cpu_rows(),lookups_before=execution.operation_memo().lookups(),hits_before=execution.operation_memo().hits();
+        std::cout<<"roots_plamo_run="<<run<<"/"<<repeat<<std::endl;
+        auto r=resident.complete(p,48,[&](const rt::plamo::CompletionProgress& e){
             const auto now=clock::now();
             const auto phase=std::string_view(e.phase);
             const bool changed=phase!=previous;
@@ -211,12 +285,20 @@ int main(int argc,char** argv)try{
                      <<" gpu_rows="<<execution.gpu_rows()<<" overlap_calls="<<execution.overlap_calls();
             std::cout<<std::endl;
         });
-        std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" prefill_tps="<<(r.prefill_ms>0?1000*r.prompt_tokens.size()/r.prefill_ms:0)<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<"\n";
+        std::cout<<"translation="<<r.text<<"\nprompt_tokens="<<r.prompt_tokens.size()<<" generated_tokens="<<r.tokens.size()<<" prefill_ms="<<r.prefill_ms<<" decode_ms="<<r.decode_ms<<" prefill_tps="<<(r.prefill_ms>0?1000*r.prompt_tokens.size()/r.prefill_ms:0)<<" tps="<<(r.decode_ms>0?1000*r.decoded/r.decode_ms:0)<<" prefill_tokens_reused="<<r.prefill_tokens_reused<<" cache_restore_ms="<<r.cache_restore_ms<<" cache_save_ms="<<r.cache_save_ms<<"\n";
         std::cout<<"gpu_dispatches="<<execution.gpu_calls()<<" cpu_rows="<<execution.cpu_rows()
                  <<" gpu_rows="<<execution.gpu_rows()<<" overlap_calls="<<execution.overlap_calls()
                  <<" cpu_ms="<<execution.cpu_ms()<<" gpu_ms="<<execution.gpu_ms()
                  <<" residual_calls="<<execution.residual_calls()<<" qualified_cpu_shapes="<<execution.qualified_cpu_shapes()<<std::endl;
+        std::cout<<"roots_rax_cache_run=yes gpu_dispatches="<<execution.gpu_calls()-gpu_before
+                 <<" cpu_rows="<<execution.cpu_rows()-cpu_before
+                 <<" operation_lookups="<<execution.operation_memo().lookups()-lookups_before
+                 <<" operation_hits="<<execution.operation_memo().hits()-hits_before
+                 <<" operation_memo_bytes="<<execution.operation_memo().bytes()
+                 <<" prompt_memo_bytes="<<s.prompt_memo_bytes()<<" prompt_hits="<<s.prompt_hits()<<std::endl;
         check(!r.text.empty(),"empty real-model translation");
+        if(run==1)first_translation=r.text;else check(first_translation==r.text,"cached translation changed");
+        }
         return 0;
     }
     throw std::invalid_argument("invalid PLaMo test invocation");

@@ -26,14 +26,14 @@ public:
         std::vector<std::int32_t>().swap(prefix_);
         std::vector<std::uint8_t>().swap(state_);
     }
-    std::size_t match(const std::vector<std::int32_t>& input)const noexcept{
+    std::size_t match(const std::vector<std::int32_t>& input,bool allow_equal=false)const noexcept{
         // Always leave at least one live input token to regenerate logits.
-        return valid_&&prefix_.size()<input.size()&&
+        return valid_&&(allow_equal?prefix_.size()<=input.size():prefix_.size()<input.size())&&
             std::equal(prefix_.begin(),prefix_.end(),input.begin())?prefix_.size():0;
     }
-    bool prepare(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes){
+    bool prepare(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes,bool allow_equal=false){
         clear();
-        if(!count||count>=input.size()||count>limit_/sizeof(std::int32_t)||!bytes||
+        if(!count||(allow_equal?count>input.size():count>=input.size())||count>limit_/sizeof(std::int32_t)||!bytes||
             bytes>limit_-count*sizeof(std::int32_t))return false;
         prefix_.assign(input.begin(),input.begin()+count);
         state_.resize(bytes);
@@ -81,11 +81,11 @@ public:
         for(const auto& entry:entries_)if(entry.prefix_size())fn(entry);
     }
     void clear()noexcept{selected_=nullptr;pending_=false;entries_.clear();}
-    std::size_t match(const std::vector<std::int32_t>& input)noexcept{
+    std::size_t match(const std::vector<std::int32_t>& input,bool allow_equal=false)noexcept{
         abandon();
         auto best=entries_.end();std::size_t count=0;
         for(auto i=entries_.begin();i!=entries_.end();++i){
-            const auto n=i->match(input);if(n>count){count=n;best=i;}
+            const auto n=i->match(input,allow_equal);if(n>count){count=n;best=i;}
         }
         if(best!=entries_.end()){
             entries_.splice(entries_.begin(),entries_,best);
@@ -93,9 +93,9 @@ public:
         }
         return count;
     }
-    bool prepare(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes){
+    bool prepare(const std::vector<std::int32_t>& input,std::size_t count,std::size_t bytes,bool allow_equal=false){
         abandon();
-        if(!count||count>=input.size()||count>limit_/sizeof(std::int32_t)||!bytes||
+        if(!count||(allow_equal?count>input.size():count>=input.size())||count>limit_/sizeof(std::int32_t)||!bytes||
             bytes>limit_-count*sizeof(std::int32_t))return false;
         const auto required=bytes+count*sizeof(std::int32_t);
         // Reserve before allocating, rather than exceeding the payload
@@ -104,7 +104,7 @@ public:
         const auto available=limit_-allocated();
         entries_.emplace_front(available);
         pending_=true;selected_=&entries_.front();
-        if(!selected_->prepare(input,count,bytes)){abandon();return false;}
+        if(!selected_->prepare(input,count,bytes,allow_equal)){abandon();return false;}
         return true;
     }
     std::uint8_t* write_data()noexcept{return pending_?selected_->write_data():nullptr;}

@@ -3,6 +3,8 @@
 // Roots retains the model graph, tokenization, packed weights and fabric.
 #include "roots/plamo3.hpp"
 #include "roots/rax-elastic.hpp"
+#include "../../../rax-reference/persistent-memo.h"
+#include "../../../rax-reference/portable-sha256.h"
 #ifdef ROOTS_MOBILE_VULKAN
 #include "roots/plamo-device.hpp"
 #endif
@@ -147,9 +149,75 @@ class Resident {
     std::unique_ptr<er::Placement> placement_;
     std::unique_ptr<er::Provider> provider_;
     std::unique_ptr<Session> session_;
+    std::unique_ptr<roots::rax2::persist::Store> persistent_;
+    uint64_t prompt_limit_=0,operation_limit_=0;
     std::string route_="roots-rax-cpu";
     uint64_t budget_=0,ram_free_=0,gpu_free_=0;
     unsigned workers_=0;
+    static uint64_t cache_limit(const char* name,uint64_t fallback){
+        const auto* v=std::getenv(name);if(!v)return fallback;
+        uint64_t n=0;if(!*v)throw std::invalid_argument("empty RAX cache budget");
+        for(;*v;++v){if(*v<'0'||*v>'9'||(n=n*10+unsigned(*v-'0'))>65536)
+            throw std::invalid_argument("RAX cache budget MiB");}
+        return n*ep::mib;
+    }
+    void initialize_archive(const std::filesystem::path& path,std::string_view selection,unsigned context,unsigned batch,
+                            const char* cache_dir,std::ostream& log){
+#ifdef __linux__
+        if(!cache_dir||!*cache_dir||(!prompt_limit_&&!operation_limit_))return;
+        // Only a fixed, fully resident GPU route or explicitly exact CPU
+        // route can restore cross-process numerical results. Mixed/elastic
+        // timing decisions and residual approximation are request-local.
+        bool stable=pool_->gpu_used&&!pool_->ram_used;
+        const auto* exact=std::getenv("ROOTS_RAX_CPU_FP32");
+        stable|=!pool_->gpu_used&&exact&&std::string_view(exact)=="1";
+        if(!stable){log<<"roots_rax_persistent_cache=no reason=unstable_numeric_route"<<std::endl;return;}
+        try{
+            namespace persist=roots::rax2::persist;
+            namespace fs=std::filesystem;
+            auto bytes=fs::file_size(path);
+            log<<"roots_rax_cache_identity=verifying_model_and_binary"<<std::endl;
+            session_->check_source();auto model_id=roots::mobile::sha256_file(path,bytes);session_->check_source();
+            auto exe=fs::path("/proc/self/exe");
+            auto binary_id=roots::mobile::sha256_file(exe,fs::file_size(exe));
+            std::ostringstream config;
+            config<<"ROOTS-DENSE-RAX-CACHE-1|"<<model_id<<'|'<<binary_id<<'|'<<selection<<'|'<<route_
+                  <<'|'<<context<<'|'<<batch<<'|'<<workers_<<'|'<<pool_->gpu_used<<'|'<<pool_->ram_used
+                  <<'|'<<prompt_limit_<<'|'<<operation_limit_<<'|'<<pool_->gpu_range;
+            const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");config<<'|'<<(gemm?gemm:"auto");
+#ifdef ROOTS_MOBILE_VULKAN
+            if(device_){
+                VkPhysicalDeviceProperties p{};vkGetPhysicalDeviceProperties(device_->physical(),&p);
+                config<<'|'<<p.vendorID<<'|'<<p.deviceID<<'|'<<p.driverVersion<<'|'<<device_->subgroup_size();
+                config.write(reinterpret_cast<const char*>(p.pipelineCacheUUID),VK_UUID_SIZE);
+            }
+#endif
+            auto key=config.str();roots::mobile::Sha256 hash;hash.add(key.data(),key.size());auto id=hash.finish();
+            // Reuse the desktop indexed archive and asynchronous writer.
+            // Dense operations use a compact profile blob rather than
+            // reserving fixed-size MoE expert records.
+            auto op_cap=std::min<uint64_t>(operation_limit_,persist::IndexedArchive::max_payload);
+            persistent_=std::make_unique<persist::Store>(fs::path(cache_dir)/id,0,0,prompt_limit_,op_cap,id,bytes);
+            if(prompt_limit_)persistent_->restore_kv(context,unsigned(session_->tokenizer().size()),
+                [&](const auto& tokens,size_t count,const uint8_t* data,size_t n){
+                    return session_->import_checkpoint(tokens,count,data,n);
+                });
+            size_t restored=0;
+            if(op_cap)restored=provider_->restore_operation_memo(persistent_->restore_profile(op_cap),pool_->allocations);
+            persistent_->mark_profile_restored(restored!=0);
+            session_->on_checkpoint([this](const roots::rax2::prompt::Memo& entry){
+                if(persistent_)try{(void)persistent_->kv(entry.prefix(),entry.data(),entry.state_size());}
+                catch(const std::bad_alloc&){}
+            });
+            log<<"roots_rax_persistent_cache=yes model_key="<<id
+               <<" kv_restored="<<persistent_->kv_restored()<<" operation_records_restored="<<restored<<std::endl;
+        }catch(const std::exception& e){
+            persistent_.reset();log<<"roots_rax_persistent_cache=no reason="<<e.what()<<std::endl;
+        }
+#else
+        (void)path;(void)selection;(void)context;(void)batch;(void)cache_dir;(void)log;
+#endif
+    }
 public:
     Resident(const std::filesystem::path& path,std::string_view selection,
              uint64_t requested_budget,unsigned threads,unsigned context,std::ostream& log=std::clog){
@@ -189,7 +257,24 @@ public:
         if(fraction>0)scratch=profile.gpu_scratch(batch,range);
         merge=profile.cpu_merge(batch,fraction>0);
         const auto ram_runtime=profile.fixed_ram+profile.per_token*batch;
-        const auto weight_budget=budget_-ram_runtime-scratch-merge;
+        // Give caches only the space left after model, maximum-fit batch,
+        // KV and native workspaces. Limits are accounting ceilings, not
+        // allocations. No large memo table is zero-filled at startup.
+        const auto spare=budget_-profile.weights-ram_runtime-scratch-merge-4*ep::mib;
+        const auto* cache_dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+        const bool disk=cache_dir&&*cache_dir;
+        // The shared asynchronous archive may hold a 64 MiB write queue
+        // and a compact profile copy. Reserve that transient space only
+        // if persistence is requested and fits.
+        const auto disk_reserve=disk&&spare>=128*ep::mib?128*ep::mib:0;
+        const auto available=spare-disk_reserve;
+        prompt_limit_=std::min(cache_limit("ROOTS_RAX_PROMPT_MEMO_MIB",32*ep::mib),available/3);
+        operation_limit_=std::min(cache_limit("ROOTS_RAX_OPERATION_MEMO_MIB",48*ep::mib),available-prompt_limit_);
+        if(disk_reserve){
+            prompt_limit_=std::min<uint64_t>(prompt_limit_,32*ep::mib);
+            operation_limit_=std::min<uint64_t>(operation_limit_,48*ep::mib);
+        }
+        const auto weight_budget=budget_-ram_runtime-scratch-merge-prompt_limit_-operation_limit_-disk_reserve;
         pool_=std::make_shared<er::Pool>();
         pool_->ram_cap=weight_budget;pool_->total_cap=weight_budget;
         pool_->fraction=fraction;pool_->spill=select.elastic;
@@ -214,10 +299,34 @@ public:
            <<" packed_bytes="<<profile.weights<<" workspace_bytes="<<ram_runtime+scratch+merge<<std::endl;
         session_=std::make_unique<Session>(path,owner_,"ram",*provider_,context,batch,
             [this](isa::dtype type,uint64_t cols){return placement_->endpoint(type,cols);});
+        if(prompt_limit_)session_->enable_prompt_memo(mem::host_size(prompt_limit_));
+        provider_->enable_operation_memo(mem::host_size(operation_limit_));
         if(pool_->gpu_used&&pool_->ram_used)route_="roots-rax-elastic-cpu-vulkan";
         if(!pool_->gpu_used)route_="roots-rax-cpu";
         log<<"roots_rax_resident_loaded=yes ram_weight_bytes="<<pool_->ram_used
            <<" gpu_weight_bytes="<<pool_->gpu_used<<" spills="<<pool_->spills<<" route="<<route_<<std::endl;
+        log<<"roots_rax_memo_limits=yes prompt_limit_bytes="<<prompt_limit_
+           <<" operation_limit_bytes="<<operation_limit_<<" allocated_bytes=0"<<std::endl;
+        if(disk_reserve)initialize_archive(path,selection,context,batch,cache_dir,log);
+        else if(disk)log<<"roots_rax_persistent_cache=no reason=memory_headroom"<<std::endl;
+    }
+    ~Resident(){
+        // Store drains its own worker on clean destruction. Nothing is
+        // persisted unless the owner explicitly configured the directory.
+        if(persistent_&&operation_limit_)try{
+            auto cap=std::min<uint64_t>(operation_limit_,roots::rax2::persist::IndexedArchive::max_payload);
+            auto data=provider_->operation_memo().profile(mem::host_size(cap));
+            if(!data.empty())(void)persistent_->profile(data,true);
+        }catch(const std::exception& e){std::clog<<"roots_rax_cache_save_failed="<<e.what()<<std::endl;}
+    }
+    Completion complete(const std::string& prompt,unsigned limit,const ProgressCallback& progress={}){
+        auto result=session_->complete(prompt,limit,progress);
+        if(persistent_&&operation_limit_)try{
+            auto cap=std::min<uint64_t>(operation_limit_,roots::rax2::persist::IndexedArchive::max_payload);
+            auto data=provider_->operation_memo().profile(mem::host_size(cap));
+            if(!data.empty())(void)persistent_->profile(data);
+        }catch(const std::exception&){}
+        return result;
     }
     Session& session(){return *session_;}
     const std::string& route()const{return route_;}
