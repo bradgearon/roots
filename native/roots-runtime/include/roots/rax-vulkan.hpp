@@ -5,6 +5,7 @@
 #include "roots/rax.hpp"
 #include "roots-rax-projection-spv.h"
 #include "roots-rax-subgroup-spv.h"
+#include "roots-rax-gemm-spv.h"
 #include <cstdlib>
 #include <chrono>
 #include <iostream>
@@ -111,7 +112,10 @@ public:
 class RaxVulkanExecutor {
     VkDevice d_;VkQueue q_;VkPhysicalDeviceLimits limits_{};
     uint32_t rows_per_group_=1;
-    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;std::map<std::pair<uint32_t,uint32_t>,VkPipeline> pipelines_;VkShaderModule shader_=VK_NULL_HANDLE;
+    VkDescriptorSetLayout layout_=VK_NULL_HANDLE;VkPipelineLayout pl_=VK_NULL_HANDLE;std::map<std::pair<uint32_t,uint32_t>,VkPipeline> pipelines_;VkShaderModule shader_=VK_NULL_HANDLE,gemm_shader_=VK_NULL_HANDLE;
+    bool gemm_available_=false;
+    std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>,bool> gemm_routes_;
+    uint64_t gemm_calls_=0;
     VkDescriptorPool descriptors_=VK_NULL_HANDLE;VkDescriptorSet set_=VK_NULL_HANDLE;
     VkCommandPool pool_=VK_NULL_HANDLE;VkCommandBuffer cmd_=VK_NULL_HANDLE;VkFence fence_=VK_NULL_HANDLE;
     struct Push{uint32_t type,rows,cols,row0,wb,xb,yb,tokens;};
@@ -119,6 +123,7 @@ class RaxVulkanExecutor {
     void cleanup()noexcept{
         if(fence_)vkDestroyFence(d_,fence_,nullptr);if(pool_)vkDestroyCommandPool(d_,pool_,nullptr);
         for(auto& [_,p]:pipelines_)vkDestroyPipeline(d_,p,nullptr);if(shader_)vkDestroyShaderModule(d_,shader_,nullptr);
+        if(gemm_shader_)vkDestroyShaderModule(d_,gemm_shader_,nullptr);
         if(pl_)vkDestroyPipelineLayout(d_,pl_,nullptr);
         if(descriptors_)vkDestroyDescriptorPool(d_,descriptors_,nullptr);if(layout_)vkDestroyDescriptorSetLayout(d_,layout_,nullptr);
     }
@@ -130,7 +135,7 @@ class RaxVulkanExecutor {
         VkSpecializationInfo spec{2,entries,sizeof(values),values};
         VkComputePipelineCreateInfo pc{};pc.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;pc.layout=pl_;
         pc.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;pc.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
-        pc.stage.module=shader_;pc.stage.pName="main";pc.stage.pSpecializationInfo=&spec;
+        pc.stage.module=tile==8u?gemm_shader_:shader_;pc.stage.pName="main";pc.stage.pSpecializationInfo=&spec;
         VkPipeline result=VK_NULL_HANDLE;
         auto status=vkCreateComputePipelines(d_,VK_NULL_HANDLE,1,&pc,nullptr,&result);
         if(status!=VK_SUCCESS){if(result)vkDestroyPipeline(d_,result,nullptr);mem::vk_check(status);}
@@ -162,6 +167,11 @@ public:
             VkShaderModuleCreateInfo sc{};sc.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;sc.codeSize=device.subgroup_size()?sizeof(roots_rax_subgroup_spv):sizeof(roots_rax_projection_spv);
             sc.pCode=device.subgroup_size()?roots_rax_subgroup_spv:roots_rax_projection_spv;
             mem::vk_check(vkCreateShaderModule(d_,&sc,nullptr,&shader_));
+            if(limits_.maxComputeSharedMemorySize>=9*1024){
+                sc.codeSize=sizeof(roots_rax_gemm_spv);sc.pCode=roots_rax_gemm_spv;
+                gemm_available_=vkCreateShaderModule(d_,&sc,nullptr,&gemm_shader_)==VK_SUCCESS;
+            }
+            const auto* gemm=std::getenv("ROOTS_RAX_VK_GEMM");if(gemm&&std::string_view(gemm)=="0")gemm_available_=false;
             VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};VkDescriptorPoolCreateInfo dp{};dp.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&ps;
             mem::vk_check(vkCreateDescriptorPool(d_,&dp,nullptr,&descriptors_));
             VkDescriptorSetAllocateInfo da{};da.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;da.descriptorPool=descriptors_;da.descriptorSetCount=1;da.pSetLayouts=&layout_;
@@ -176,7 +186,9 @@ public:
     ~RaxVulkanExecutor(){cleanup();}
     RaxVulkanExecutor(const RaxVulkanExecutor&)=delete;
     void prepare(uint32_t type,uint32_t tokens){(void)pipeline(type,tokens==1?1u:4u);}
-    bool submit(uint32_t type,uint32_t rows,uint32_t cols,uint32_t tokens,const std::vector<mem::fabric::native_span>& spans){
+    uint64_t gemm_calls()const{return gemm_calls_;}
+private:
+    bool dispatch(uint32_t type,uint32_t rows,uint32_t cols,uint32_t tokens,const std::vector<mem::fabric::native_span>& spans,bool gemm){
         namespace rx=roots::rax2::runtime;
         rx::Plan plan{};
         if(type>1&&!rx::prepare_plan(plan,type,rows,cols,1,rx::Route::fp32))return false;
@@ -188,7 +200,8 @@ public:
         if(alias(*y,*w)||alias(*y,*x))return false;
         VkDescriptorBufferInfo info[3]{w->desc,x->desc,y->desc};VkWriteDescriptorSet writes[3]{};
         for(unsigned j=0;j<3;++j){writes[j].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[j].dstSet=set_;writes[j].dstBinding=j;writes[j].descriptorCount=1;writes[j].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[j].pBufferInfo=&info[j];}
-        const unsigned tile=tokens==1?1u:4u;
+        const unsigned tile=gemm?8u:tokens==1?1u:4u;
+        const unsigned rows_per_group=gemm?8u:rows_per_group_;
         auto selected=pipeline(type,tile);
         vkUpdateDescriptorSets(d_,3,writes,0,nullptr);
         mem::vk_check(vkResetFences(d_,1,&fence_));mem::vk_check(vkResetCommandBuffer(cmd_,0));
@@ -199,15 +212,62 @@ public:
         Push p{type,rows,cols,0,w->delta,x->delta/4,y->delta/4,tokens};
         for(uint32_t row=0;row<rows;){
             p.row0=row;
-            const auto count=uint32_t(std::min<uint64_t>(rows-row,uint64_t(limits_.maxComputeWorkGroupCount[0])*rows_per_group_));
+            const auto count=uint32_t(std::min<uint64_t>(rows-row,uint64_t(limits_.maxComputeWorkGroupCount[0])*rows_per_group));
             vkCmdPushConstants(cmd_,pl_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);
-            vkCmdDispatch(cmd_,(count+rows_per_group_-1)/rows_per_group_,(tokens+tile-1u)/tile,1);row+=count;
+            vkCmdDispatch(cmd_,(count+rows_per_group-1)/rows_per_group,(tokens+tile-1u)/tile,1);row+=count;
         }
         barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         mem::vk_check(vkEndCommandBuffer(cmd_));VkSubmitInfo si{};si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&cmd_;
         mem::vk_check(vkQueueSubmit(q_,1,&si,fence_));
         auto status=vkWaitForFences(d_,1,&fence_,VK_TRUE,UINT64_MAX);if(status!=VK_SUCCESS){(void)vkDeviceWaitIdle(d_);mem::vk_check(status);}
+        if(gemm)++gemm_calls_;
+        return true;
+    }
+public:
+    bool submit(uint32_t type,uint32_t rows,uint32_t cols,uint32_t tokens,const std::vector<mem::fabric::native_span>& spans){
+        // The tiled kernel is a qualified alternate route, never an
+        // unconditional replacement. Keep measurements local to this
+        // device and shape and compare the actual output before admission.
+        if(!gemm_available_||(type!=2&&type!=3)||tokens<8||rows<64||cols<128)
+            return dispatch(type,rows,cols,tokens,spans,false);
+        const auto key=std::make_tuple(type,rows,cols,tokens);
+        auto it=gemm_routes_.find(key);
+        if(it!=gemm_routes_.end())return dispatch(type,rows,cols,tokens,spans,it->second);
+        if(spans.size()!=3||spans[2].length!=uint64_t(rows)*tokens*4||
+           spans[2].length>64ull*1024*1024)return dispatch(type,rows,cols,tokens,spans,false);
+        using clock=std::chrono::steady_clock;
+        // Compile before timing; no driver pipeline creation in the
+        // measured candidate interval.
+        (void)pipeline(type,4u);
+        try{(void)pipeline(type,8u);}catch(const std::exception&){
+            gemm_routes_.emplace(key,false);return dispatch(type,rows,cols,tokens,spans,false);
+        }
+        std::vector<float> ref,candidate;
+        try{ref.resize(size_t(rows)*tokens);candidate.resize(ref.size());}
+        catch(const std::bad_alloc&){return dispatch(type,rows,cols,tokens,spans,false);}
+        auto start=clock::now();
+        if(!dispatch(type,rows,cols,tokens,spans,false))return false;
+        auto base=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        spans[2].data->read(spans[2].offset,ref.data(),ref.size()*4);
+        start=clock::now();
+        if(!dispatch(type,rows,cols,tokens,spans,true)){gemm_routes_.emplace(key,false);return true;}
+        auto tiled=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+        spans[2].data->read(spans[2].offset,candidate.data(),candidate.size()*4);
+        double peak=0,error=0,energy=0,residual=0;bool valid=true;
+        for(size_t i=0;i<ref.size();++i){
+            if(!std::isfinite(ref[i])||!std::isfinite(candidate[i])){valid=false;break;}
+            const double a=ref[i],d=a-candidate[i];
+            peak=std::max(peak,std::abs(a));error=std::max(error,std::abs(d));energy+=a*a;residual+=d*d;
+        }
+        valid=valid&&error<=0.0005+0.001*peak&&residual<=0.000001*energy+1e-8*ref.size();
+        const bool use=valid&&tiled<base*.95;
+        gemm_routes_.emplace(key,use);
+        if(!use)spans[2].data->write(spans[2].offset,ref.data(),ref.size()*4);
+        std::clog<<"roots_rax_vk_kernel="<<(use?"tiled_q4_gemm":"packed_matvec")
+                 <<" rows="<<rows<<" cols="<<cols<<" tokens="<<tokens
+                 <<" reference_ms="<<base<<" candidate_ms="<<tiled
+                 <<" parity="<<(valid?"yes":"no")<<std::endl;
         return true;
     }
 };
