@@ -492,6 +492,10 @@ class RaxDecoder:
                 self.proc.stdin.write("quit\n")
                 self.proc.stdin.flush()
                 self.proc.wait(timeout=300 if self.persistent_requested else 5)
+            except KeyboardInterrupt:
+                # First Ctrl+C requests a graceful quit. A second Ctrl+C
+                # cancels the wait, without emitting a Python traceback.
+                self._abort()
             except (OSError, subprocess.TimeoutExpired):
                 self._abort()
         # Windows can report EINVAL/BrokenPipe while closing a pipe

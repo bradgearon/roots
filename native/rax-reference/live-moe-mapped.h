@@ -22,7 +22,8 @@ class MappedExecutor final:public Executor {
     std::vector<std::uint64_t> demand_,heat_,request_demand_;
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
-    bool request_active_=false,rebalance_due_=false;
+    bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
+    unsigned profile_checkpoint_tokens_=0;
     // Online workers learn only from retired, actually executed routes.
     // Bound swaps per request and never wait for a pending weight copy.
     std::vector<std::uint64_t> recent_;
@@ -30,7 +31,10 @@ class MappedExecutor final:public Executor {
     std::uint64_t recent_gpu_=0,recent_host_=0,async_demotions_=0,demotion_waits_=0;
     unsigned worker_tokens_=0,worker_swaps_=0;
     std::uint64_t worker_batches_=0,worker_replacements_=0;
-    static constexpr unsigned worker_interval_=16,worker_batch_=8,worker_request_cap_=64;
+    static constexpr unsigned worker_interval_=16,worker_batch_=16;
+    unsigned worker_request_cap()const noexcept{
+        return unsigned(std::max<std::size_t>(64,std::min<std::size_t>(512,capacity_/8)));
+    }
     static constexpr std::size_t worker_dma_batch_=32;
     std::uint64_t evictions_=0,rebalance_batches_=0;
     double rebalance_ms_=0;
@@ -171,13 +175,13 @@ class MappedExecutor final:public Executor {
         need(used_+queued_.size()<capacity_&&!resident_[index]&&hosts_[index],"mapped queued admission");
         requested_[index]=1;queued_.push_back(index);
     }
-    void submit_queued(){
-        need(!active_,"mapped promotion submission during token");
+    void submit_queued(bool profile_boundary=false){
+        need(!active_&&(!profile_boundary||!request_active_),"mapped promotion submission during token");
         if(!pending_.empty()||queued_.empty())return;
         // Both previous compute and previous DMA have retired for the
         // inactive table. Never overwrite an occupied expert slot.
-        if(catalog_.workers)std::stable_sort(queued_.begin(),queued_.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
-        if(catalog_.elastic_workers&&queued_.size()>worker_dma_batch_){
+        if(catalog_.workers&&!profile_boundary)std::stable_sort(queued_.begin(),queued_.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
+        if(catalog_.elastic_workers&&!profile_boundary&&queued_.size()>worker_dma_batch_){
             // Publish smaller batches so the next tokens can access
             // completed promotions instead of waiting for a large upload.
             pending_.assign(queued_.begin(),queued_.begin()+worker_dma_batch_);
@@ -544,6 +548,13 @@ public:
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
         ++token_count_;active_=false;compute_=nullptr;
+        // The route memo exists from the first observed token. Periodic
+        // small snapshots survive interruption without waiting for exit.
+        if(request_active_&&ready_&&persistent_&&++profile_checkpoint_tokens_>=128){
+            profile_checkpoint_tokens_=0;
+            try{(void)persistent_->profile(ready_->profile(true));}
+            catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_profile\n";}
+        }
         service_promotions(false);
         if(catalog_.elastic_workers&&request_active_){
             if(worker_tokens_<worker_interval_)++worker_tokens_;
@@ -585,28 +596,70 @@ public:
         }
         if(admitted)submit_queued();
     }
-    // Restore learned placement before measuring inference. Previously a
-    // restart admitted only 64 entries at a time while tokens were decoding.
-    void warm_ready_profile(){
+    // Apply the live learned profile exactly as at startup. Do not wait
+    // for a disk reload or limit a retired request boundary to 32 swaps.
+    // Preserve the existing GPU copies in the target; move only the delta.
+    void warm_ready_profile(const char* phase="startup"){
         need(!active_&&!request_active_,"mapped warm profile boundary");
-        if(!ready_||refill_order_.empty()||!capacity_)return;
-        const auto start=Clock::now();const auto before=used_;
-        for(;;){
-            if(!pending_.empty())publish_pending(true);
-            if(!queued_.empty()){submit_queued();continue;}
-            ready_refill();
-            if(pending_.empty()&&queued_.empty())break;
+        if(!ready_||!profile_refresh_due_||refill_order_.empty()||!capacity_)return;
+        const auto start=Clock::now();
+        // Retire already submitted DMA before changing the address table.
+        (void)publish_pending(true);
+        // Old unsubmitted demand hints no longer outrank the final profile.
+        for(auto e:queued_){
+            need(!resident_[e],"profile queued resident");
+            requested_[e]=0;prefetch_intent_[e]=0;
         }
-        std::cout<<"rax_expert_profile_warm=yes promoted_experts="<<used_-before
+        queued_.clear();
+        slots_ledger_.check(resident_);
+        const auto moves=roots::rax2::backfill::reconcile_profile(refill_order_,heat_,resident_,capacity_);
+        if(!moves.outgoing.empty()){
+            for(auto e:moves.outgoing){
+                need(resident_[e]&&requested_[e],"profile victim identity");
+                host_table_[e]=ram_table_[e];
+            }
+            // No token can access an old address after this publication.
+            // Retire demotion before reusing any released physical slot.
+            const auto next=1-active_table_;
+            ck(cudaMemcpyAsync(tables_[next],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
+            ck(cudaStreamSynchronize(transfer_));
+            table_upload_bytes_+=table_bytes_;active_table_=next;
+            for(auto e:moves.outgoing){
+                resident_[e]=requested_[e]=0;
+                slots_ledger_.release(e);--used_;++evictions_;ready_->retire(1);
+                predicted_[e]=0;prefetch_intent_[e]=0;
+            }
+        }
+        for(auto e:moves.incoming){
+            need(!resident_[e]&&!requested_[e],"profile admission identity");
+            enqueue(e);prefetch_intent_[e]=1;
+        }
+        need(queued_.size()==moves.incoming.size(),"profile admission coverage");
+        // At a retired boundary use one bulk, dual-lane publication.
+        // Online token promotions still use the bounded asynchronous path.
+        submit_queued(true);
+        (void)publish_pending(true);
+        slots_ledger_.check(resident_);
+        for(auto e:refill_order_)need(resident_[e],"profile target not resident");
+        rebalance_due_=false;profile_refresh_due_=false;
+        std::cout<<"rax_expert_profile_warm=yes phase="<<phase
+            <<" promoted_experts="<<moves.incoming.size()
+            <<" evicted_experts="<<moves.outgoing.size()
+            <<" retained_experts="<<moves.retained
             <<" gpu_resident_experts="<<used_<<" profile_candidates="<<refill_order_.size()
             <<" warm_ms="<<elapsed(start)<<std::endl;
     }
     void begin_request(){
         need(!active_&&!request_active_,"mapped request boundary");
-        if(ready_){service_promotions(false);ready_refill();ready_->begin();}
+        if(ready_){
+            if(profile_refresh_due_&&!refill_order_.empty())warm_ready_profile("request");
+            else service_promotions(false);
+            ready_->begin();
+        }
         request_active_=true;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=0;recent_gpu_=recent_host_=0;
+            profile_checkpoint_tokens_=0;
             std::fill(recent_.begin(),recent_.end(),0);
             std::fill(protected_slots_.begin(),protected_slots_.end(),0);
         }
@@ -615,7 +668,7 @@ public:
     void rebalance(bool online=false){
         if(!catalog_.adaptive_backfill)return;
         if(online){
-            if(!catalog_.elastic_workers||!request_active_||worker_swaps_>=worker_request_cap_)return;
+            if(!catalog_.elastic_workers||!request_active_||worker_swaps_>=worker_request_cap())return;
         }else if(!rebalance_due_||request_active_)return;
         need(!active_,"mapped rebalance during token");
         // Do not wait on an outstanding bulk transfer or touch its
@@ -627,7 +680,7 @@ public:
         // When mapped misses dominate, use a larger but bounded batch;
         // when residency is already good, avoid perturbing the hot set.
         unsigned batch=worker_batch_;
-        if(recent_host_>recent_gpu_)batch=16;
+        if(recent_host_>recent_gpu_/2)batch=32;
         else if(recent_host_<recent_gpu_/8)batch=4;
         auto ranked_recent=recent_;
         std::vector<std::uint64_t> predicted;
@@ -640,7 +693,7 @@ public:
         }
         const auto changes=catalog_.elastic_workers?
             roots::rax2::backfill::choose_interleaved(heat_,ranked_recent,resident_,protected_slots_,
-                online?std::min(batch,worker_request_cap_-worker_swaps_):32u,online):
+                online?std::min(batch,worker_request_cap()-worker_swaps_):32u,online):
             roots::rax2::backfill::choose(heat_,resident_);
         if(changes.empty())return;
         slots_ledger_.check(resident_);
@@ -699,11 +752,16 @@ public:
         if(!catalog_.adaptive_backfill)return;
         if(ready_){
             ready_->finish();heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
+            profile_refresh_due_=true;
         }else for(std::size_t i=0;i<entries_;++i)
             heat_[i]=roots::rax2::backfill::update_heat(heat_[i],request_demand_[i]);
-        rebalance_due_=true;
+        // The learned ready profile is available immediately. Apply it
+        // at the next request, after any GPU budget resize, rather than
+        // spending a tiny replacement batch here and deferring the rest
+        // until process restart. Non-ready modes keep legacy scheduling.
+        rebalance_due_=!ready_;
         service_promotions(false);
-        rebalance();
+        if(!ready_)rebalance();
     }
     // Fill otherwise unused capacity during idle service calls only
     // when the entire catalog fits. A capped append-only pool must
@@ -777,7 +835,10 @@ public:
         slots_ledger_.check(resident_);
         ++resize_count_;resize_preserved_+=std::min(old_used,used_);
         // The active ready-group accumulator is finalized at finish_request.
-        if(ready_&&!request_active_)refill_order_=ready_->refill_order(capacity_);
+        if(ready_){
+            profile_refresh_due_=true;
+            if(!request_active_)refill_order_=ready_->refill_order(capacity_);
+        }
         std::cout<<"rax_elastic_resize=yes old_pool_bytes="<<previous*one_
             <<" target_bytes="<<bytes<<" actual_pool_bytes="<<capacity_*one_
             <<" preserved_experts="<<std::min(old_used,used_)
