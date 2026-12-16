@@ -556,15 +556,34 @@ def service(a):
     for flag,value in (("--threads",a.threads),("--threads-batch",a.threads_batch)):
         if value is not None:
             require(1<=value<=128,"thread bounds");common.extend([flag,str(value)])
-    if a.raw:
-        require(a.model and not a.plan and not a.map,"raw service requires a GGUF model path, no plan/map")
-        source=Path(a.model).resolve(strict=True)
-        require(source.suffix.lower()==".gguf","raw service requires GGUF")
+    explicit_model=getattr(a,"raw_model",None)
+    require(not (explicit_model and a.model),"choose --model or a positional model, not both")
+    raw=bool(a.raw or explicit_model or (a.model and Path(a.model).suffix.casefold()==".gguf"))
+    if raw:
+        require((explicit_model or a.model) and not a.plan and not a.map,"raw service requires a GGUF model path, no plan/map")
+        require(a.rax in ("plan","all"),"raw RAX requires --rax plan or all")
+        require(not a.full_audit,"--full-audit applies to compiled RCT plans")
+        source=Path(explicit_model or a.model).resolve(strict=True)
+        require(source.is_file() and source.suffix.lower()==".gguf","raw service requires GGUF")
         engine=native_executable("roots-rax-host",a.host)
+        elastic=getattr(a,"elastic_kv",False)
+        context=a.context if a.context is not None else (8192 if elastic else 2048)
+        layers=a.gpu_layers if a.gpu_layers is not None else 30
+        require(128<=context<=131072 and 1<=layers<=2147483647,"resident model bounds")
+        mode=getattr(a,"prompt_mode",None) or ("chat" if explicit_model else "raw")
         cmd=[sys.executable,str(ROOT/"native/memory-fabric/serve-gemma-native.py"),"--backend","rax",
             "--exe",str(engine),"--gguf",str(source),"--port",str(a.port),"--selection",a.selection or "gpu@auto+elastic+workers",
-            "--gpu-layers",str(a.gpu_layers or 30),"--context",str(a.context or 2048),*common]
+            "--gpu-layers",str(layers),"--context",str(context),"--prompt-mode",mode,*common]
+        if elastic:cmd.append("--elastic-kv")
+        if getattr(a,"verbose",False):cmd.append("--verbose")
+        for name,flag in (("operation_memo_mib","--operation-memo-mib"),("partial_memo_mib","--partial-memo-mib"),
+                          ("attention","--attention"),("tokens","--tokens")):
+            value=getattr(a,name,None)
+            if value is not None:cmd.extend([flag,str(value)])
     else:
+        require(not getattr(a,"elastic_kv",False) and all(getattr(a,name,None) is None for name in
+            ("operation_memo_mib","partial_memo_mib","attention","tokens","prompt_mode")),
+            "these runtime options require a raw GGUF; use serve --model MODEL.gguf")
         require(a.gpu_layers is None,"RCT plan owns placement")
         require(not (a.model and a.plan),"choose model name or explicit plan")
         plan=a.plan.resolve(strict=True) if a.plan else resolve_model_plan(a.cache,a.model,native_offsets=True)
@@ -1960,6 +1979,7 @@ def run_resident(a):
         env["ROOTS_RAX_PARTIAL_MEMO_MIB"]=str(partial)
     log("roots_partial_memo_requested_mib="+env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0"))
     if elastic_kv:env["ROOTS_RAX_KV_VMM"]="1"
+    if getattr(a,"attention",None):env["ROOTS_RAX_ATTENTION"]=a.attention
     # Text instructions use the model’s embedded template, just like the chat API.
     # Preserve explicit raw/formatted requests for completion and diagnostics.
     if a.prompt_mode is None:a.prompt_mode="chat"
@@ -2516,8 +2536,9 @@ def main(argv=None):
     check=sub.add_parser("check",help="Compare a published RCT model with its original weights without recompiling")
     check.add_argument("model");check.add_argument("--cache",type=Path,default=model_cache());check.add_argument("--host",type=Path)
     check.add_argument("--full",action="store_true",help="Use the larger held-out decoder suite")
-    serve=sub.add_parser("serve",help="Serve a named compiled model without recompilation")
-    serve.add_argument("model",nargs="?")
+    serve=sub.add_parser("serve",help="Serve a raw GGUF or named compiled model without recompilation")
+    serve.add_argument("model",nargs="?",help="Compiled model name or raw GGUF (legacy positional syntax)")
+    serve.add_argument("--model",dest="raw_model",type=Path,help="Raw GGUF; same native RAX owner and defaults as run")
     serve.add_argument("--plan",type=Path)
     serve.add_argument("--cache",type=Path,default=model_cache())
     serve.add_argument("--host",type=Path)
@@ -2526,6 +2547,13 @@ def main(argv=None):
     serve.add_argument("--raw",action="store_true",help="Explicitly serve a raw GGUF through RAX")
     serve.add_argument("--port",type=int,default=18083)
     serve.add_argument("--context",type=int)
+    serve.add_argument("--elastic-kv",action="store_true",help="RAX-owned GPU KV pages; default context 8192")
+    serve.add_argument("--operation-memo-mib",type=int)
+    serve.add_argument("--partial-memo-mib",type=int)
+    serve.add_argument("--attention",choices=("stock","recursive","mesh"),help="Native attention policy; mesh requires a mesh-enabled build")
+    serve.add_argument("--tokens",help="Default request prediction budget: N, auto or -1; requests may override")
+    serve.add_argument("--prompt-mode",choices=("raw","chat","formatted"),help="Default text prompt mode (run-style --model defaults to chat)")
+    serve.add_argument("--verbose","-v",action="store_true",help="Show native runtime counters without logging prompt or response content")
     serve.add_argument("--threads",type=int)
     serve.add_argument("--threads-batch",type=int)
     serve.add_argument("--gpu-layers",type=int)
@@ -2596,7 +2624,8 @@ def main(argv=None):
     r.add_argument("--rax",choices=("plan","off","all","q6"),default="plan",help="Use saved route or explicitly request audited RAX backend")
     r.add_argument("--benchmark",type=int,choices=range(1,21),metavar="1..20",help="Retained model benchmark repetitions")
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
-    r.add_argument("--verbose",action="store_true",help="Show full native diagnostics in interactive resident mode")
+    r.add_argument("--verbose","-v",action="store_true",help="Show full native diagnostics in interactive resident mode")
+    r.add_argument("--attention",choices=("stock","recursive","mesh"),help="Native attention policy")
     r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
     r.add_argument("--operation-memo-mib",type=int,help="Raw paged RAX exact memo RAM budget in MiB (default 256; 0 disables; no context-based expansion)")
     r.add_argument("--partial-memo-mib",type=int,help="Experimental hierarchical exact partial-dot VRAM budget; admit only bitwise-exact faster routed projections (default off)")
