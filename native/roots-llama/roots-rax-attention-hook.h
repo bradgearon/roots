@@ -6,9 +6,11 @@
 // Counts are host submissions (captured graphs may execute many times).
 struct roots_rax_attention_stats {
     std::uint64_t submitted_nodes=0, fallback_nodes=0, submitted_pages=0;
+    std::uint64_t mesh_nodes=0, mesh_segments=0;
 };
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept;
 extern "C" bool roots_rax_attention_enabled() noexcept;
+extern "C" bool roots_rax_attention_mesh_enabled() noexcept;
 extern "C" roots_rax_attention_stats roots_rax_attention_query() noexcept;
 
 class roots_rax_attention_scope {

@@ -1,0 +1,115 @@
+#include "kv-mesh.cuh"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace mesh=roots::rax2::kv_mesh;
+static void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
+template<class T> struct Device {
+    T* p=nullptr;
+    explicit Device(std::size_t n){if(n)check(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));}
+    ~Device(){if(p)cudaFree(p);}
+    void upload(const std::vector<T>& v){if(!v.empty())check(cudaMemcpy(p,v.data(),v.size()*sizeof(T),cudaMemcpyHostToDevice));}
+    Device(const Device&)=delete;
+    Device& operator=(const Device&)=delete;
+};
+struct Q8 { __half d;std::int8_t qs[32]; };
+static_assert(sizeof(Q8)==mesh::q8_block_bytes,"quant ABI");
+
+static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool with_sink,float softcap){
+    constexpr int heads=6,kv_heads=2;
+    std::mt19937 rng(412u+unsigned(dk+dv+n));
+    std::uniform_real_distribution<float> rnd(-2.f,2.f);
+    std::vector<float> q(heads*dk),k(kv_heads*n*dk),v(kv_heads*n*dv),sinks(heads);
+    for(auto& x:q)x=rnd(rng)*3.f;
+    for(auto& x:k)x=rnd(rng);
+    for(auto& x:v)x=rnd(rng);
+    for(auto& x:sinks)x=rnd(rng);
+    std::vector<__half> kh(k.size()),vh(v.size()),mask(n);
+    std::vector<Q8> kq(quant?k.size()/32:0),vq(quant?v.size()/32:0);
+    auto encode=[&](std::vector<float>& raw,std::vector<__half>& h,std::vector<Q8>& q8){
+        if(quant){
+            for(std::size_t i=0;i<q8.size();++i){
+                q8[i].d=__float2half_rn(0.03125f);
+                for(int j=0;j<32;++j){
+                    auto& x=raw[i*32+j];
+                    q8[i].qs[j]=std::int8_t(std::nearbyint(x*32.f));
+                    x=0.03125f*q8[i].qs[j];
+                }
+            }
+        }else{
+            for(std::size_t i=0;i<raw.size();++i){h[i]=__float2half_rn(raw[i]);raw[i]=__half2float(h[i]);}
+        }
+    };
+    encode(k,kh,kq);encode(v,vh,vq);
+    for(int i=0;i<n;++i)mask[i]=__float2half_rn(all_mask||i%7==0?
+        -INFINITY:float(i%5)*-0.125f);
+    Device<float> dq(q.size()),ds(with_sink?sinks.size():0),out(heads*dv);
+    Device<__half> dkh(quant?0:kh.size()),dvh(quant?0:vh.size()),dm(mask.size());
+    Device<Q8> dkq(kq.size()),dvq(vq.size());
+    dq.upload(q);dm.upload(mask);if(with_sink)ds.upload(sinks);
+    if(quant){dkq.upload(kq);dvq.upload(vq);}else{dkh.upload(kh);dvh.upload(vh);}
+    mesh::Params p{};
+    p.query=reinterpret_cast<const char*>(dq.p);
+    p.mask=reinterpret_cast<const char*>(dm.p);p.sinks=ds.p;p.output=out.p;
+    auto make_view=[&](const void* ptr,int d){
+        const std::size_t row=quant?std::size_t(d/32)*sizeof(Q8):std::size_t(d)*sizeof(__half);
+        return mesh::View{static_cast<const char*>(ptr),row,row*n,quant?mesh::Format::q8_0:mesh::Format::f16};
+    };
+    p.k=make_view(quant?static_cast<const void*>(dkq.p):dkh.p,dk);
+    p.v=make_view(quant?static_cast<const void*>(dvq.p):dvh.p,dv);
+    p.query_head_stride=dk*sizeof(float);p.output_head_stride=dv*sizeof(float);
+    p.dk=dk;p.dv=dv;p.tokens=n;p.heads=heads;p.key_heads=kv_heads;p.value_heads=kv_heads;p.mask_heads=1;
+    p.segments=segments;p.scale=1.0f/std::sqrt(float(dk));p.softcap=softcap;
+    Device<float> scratch(mesh::scratch_floats(p));
+    check(mesh::launch(p,scratch.p,nullptr));check(cudaDeviceSynchronize());
+    std::vector<float> result(heads*dv);
+    check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
+    double worst=0;
+    for(int h=0;h<heads;++h){
+        const int kvh=h/(heads/kv_heads);
+        std::vector<double> scores(n,-INFINITY);
+        double m=with_sink?sinks[h]:-INFINITY;
+        for(int t=0;t<n;++t){
+            float bias=__half2float(mask[t]);if(bias==-INFINITY)continue;
+            double dot=0;for(int j=0;j<dk;++j)
+                dot+=double(q[h*dk+j])*k[(kvh*n+t)*dk+j];
+            double s=dot*p.scale;if(softcap>0)s=softcap*std::tanh(s/softcap);
+            scores[t]=s+bias;m=std::max(m,scores[t]);
+        }
+        double mass=with_sink?std::exp(sinks[h]-m):0;
+        std::vector<double> acc(dv,0);
+        for(int t=0;t<n;++t){
+            if(scores[t]==-INFINITY)continue;
+            double w=std::exp(scores[t]-m);mass+=w;
+            for(int j=0;j<dv;++j)acc[j]+=w*v[(kvh*n+t)*dv+j];
+        }
+        for(int j=0;j<dv;++j){
+            if(mass==0){if(!std::isnan(result[h*dv+j]))throw std::runtime_error("empty attention must be NaN");continue;}
+            const double expected=acc[j]/mass;
+            const double diff=std::abs(result[h*dv+j]-expected);
+            if(!std::isfinite(result[h*dv+j])||diff>2e-4)
+                throw std::runtime_error("streaming attention parity");
+            worst=std::max(worst,diff);
+        }
+    }
+    std::printf("kv_mesh_check dk=%d dv=%d tokens=%d segments=%d quant=%d all_mask=%d sink=%d max_error=%.8g\n",
+        dk,dv,n,segments,int(quant),int(all_mask),int(with_sink),worst);
+}
+int main(){
+    int devices=0;auto status=cudaGetDeviceCount(&devices);
+    if(status!=cudaSuccess||!devices){std::puts("CUDA device unavailable");return 77;}
+    try{
+        run(64,96,1,1,false,false,true,0);
+        run(64,96,257,1,false,false,false,0);
+        run(128,128,257,5,true,false,false,0);
+        run(256,256,1025,8,false,false,true,12);
+        run(512,512,259,4,true,false,true,8);
+        run(128,64,257,5,false,true,false,0);
+        run(128,64,257,5,false,true,true,0);
+        std::puts("rax_kv_mesh_qualification=passed");return 0;
+    }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
+}

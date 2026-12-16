@@ -1,0 +1,99 @@
+# Elastic streaming KV mesh
+
+Status: experimental CUDA decode policy in the existing RAX Attention Evaluation service; stock remains the default.
+The mesh is an execution layer over the current KV VMM owner and RAX
+projection/memo services, not a parallel cache or new model graph.
+
+## Three simultaneous movements
+
+1. **Supply:** one warp reads resident K/V tiles by address, applies the
+   existing storage representation (F16/F32/Q8_0) and publishes a tile in
+   shared memory. Masked/padded cells are not read. The same address can
+   refer to data emitted by admitted RAX projection operations.
+2. **Discern:** two warps calculate Q·K for the preceding tile, using
+   shuffle reductions, scaling, optional logit softcap and mask bias.
+3. **Integrate:** one warp consumes the earlier scores and V tile, retaining
+   the online softmax state (max, mass, weighted numerator) in registers.
+   Each new maximum emits a correction for the retained numerator and mass.
+
+At clock t, the roles work on tiles t, t-1 and t-2 in a single live CTA.
+Three shared slots and a block-scoped barrier provide bounded backpressure
+and publish/retire ownership. No CPU launches a separate kernel for each
+tile, and no global spin wait depends on a CTA that might not be scheduled.
+A short history returns directly; longer histories divide into independent
+CTA segments and merge their compact (m,l,o) states on the same stream.
+Segment count is adaptive to history, head geometry, SM count and scratch
+budget. The limit on simultaneous segments does not truncate context.
+
+For two nonempty states A and B, M=max(A.m,B.m),
+a=exp(A.m-M), b=exp(B.m-M), L=a*A.l+b*B.l,
+O=a*A.o+b*B.o. Empty states are identities. The result is O/L.
+All visible tokens are evaluated; this is the same mathematical attention,
+not a pruning policy or a promise of bitwise equality to stock kernels.
+All-masked rows have undefined normalized attention and return NaN (or zero value with an optional finite sink), consistent with the recursive service.
+
+## Existing architecture and boundaries
+
+- The existing RAX attention hook in the pinned CUDA graph dispatcher admits
+  the mesh policy after verifying device-local buffers, dimensions and precision. Unsupported input layouts, prefill, ALiBi and unsupported
+  quantizations fall through to stock. No changes to the clean llama checkout.
+- Existing KV VMM ownership and commitment remain responsible for physical
+  pages. No second KV pool, fixed cache-entry cap, disk read, or full score
+  matrix is introduced. Scratch is bounded and uses the stock CUDA allocator.
+- RAX-generated Q/K/V are consumed in-place after graph dependencies publish
+  them. Resident Q8_0 payloads are decoded inside the producer warp. This
+  increment does not yet co-schedule upstream projection kernels or perform
+  cross-GPU/CPU DMA or live page faults inside the same kernel. It also does
+  not replace the independent routing or exact operation memo implementation.
+- The existing stock and recursive exact persistent archive keys are unchanged.
+  Mesh mode has its own numerical route identity.
+  Recompiling the numerical backend can conservatively invalidate exact
+  records under the existing library-hash policy. Routing heat is unaffected
+  by the new route key. Do not import incompatible exact records to hide this.
+- The mesh is explicit opt-in until native numerical parity and real model
+  throughput are qualified; it is not an unconditional speed claim.
+
+## Build and qualification
+
+Use the existing configured live build (with CUDA, VMM and RAX enabled):
+
+    cmake --build build/rax-live --config Release --target roots-rax-host
+
+PowerShell, before running the existing Roots command:
+
+    $env:ROOTS_RAX_ATTENTION = "mesh"
+    .\roots run --model <model.gguf> --interactive --elastic-kv --context 8192
+
+Completion telemetry reports rax_attention_policy=mesh, rax_kv_mesh_nodes,
+rax_kv_mesh_segments, and rax_attention_fallback_nodes. These are host submissions,
+not actual CUDA graph replay execution counts. Set ROOTS_RAX_ATTENTION to stock
+or recursive for the corresponding baseline; unset it for stock.
+
+Standalone CUDA qualification:
+
+    cmake -S native/rax-reference -B build/rax-mesh-check -DROOTS_RAX_CUDA=ON
+    cmake --build build/rax-mesh-check --config Release --target rax-kv-mesh-check
+    ctest --test-dir build/rax-mesh-check -C Release -R "^rax-kv-mesh$" --output-on-failure
+
+The test compares against independent double-precision dense attention for
+F16 and Q8_0, mixed query/value widths, GQA, odd histories, segmented and
+single-CTA accumulation, softcap, finite bias, masked tiles and sinks.
+It reports a skip without CUDA hardware, not a pass.
+
+Before default promotion, compare stock vs mesh with the same exact model,
+context, prompt, tokens and GPU placement. Measure logits, output/token
+parity, first-token and inter-token latency, tokens/s, VRAM, memory traffic,
+memo restore/hit rates, and CUDA graph replay (including context growth).
+Use separate qualified numerical archives and include repeated warm turns.
+
+## Next integration
+
+The tile source interface is the next extension point: existing RAX memo
+hits or recomputation publish tile identities and readiness; the quantizer
+provides native-format tiles; the KV indexer resolves their resident or
+leased addresses. Integrate those publishers only with lifetime fences,
+generation-stamped references and bounded nonblocking credit channels.
+Page/prefetch feedback can steer placement and retention, but never change
+exact attention scores or token causality. For cross-device pages use
+supported peer/transfer events rather than sharing raw pointers across
+address spaces. Keep persistence and migration out of the tile hot path.

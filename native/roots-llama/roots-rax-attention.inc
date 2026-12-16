@@ -2,6 +2,8 @@
 // definitions. Keep graph admission separate from RAX projection hooks.
 #include "roots-rax-attention-hook.h"
 #include "../rax-reference/attention-evaluation.cuh"
+#include "../rax-reference/kv-mesh.cuh"
+#include <cstdlib>
 #include <climits>
 #include <cstring>
 
@@ -13,13 +15,92 @@ extern "C" bool roots_rax_attention_set(bool recursive) noexcept {
     return old;
 }
 extern "C" bool roots_rax_attention_enabled() noexcept {return roots_attention_recursive;}
+extern "C" bool roots_rax_attention_mesh_enabled() noexcept {
+    static const bool requested=[](){const auto* s=std::getenv("ROOTS_RAX_ATTENTION");return s&&std::strcmp(s,"mesh")==0;}();
+    return roots_attention_recursive&&requested;
+}
 extern "C" roots_rax_attention_stats roots_rax_attention_query() noexcept {return roots_attention_stats;}
+
+// Shared attention service: the mesh borrows the same graph-owned operands,
+// with native-format tile supply instead of a second cache or dispatcher.
+static bool roots_mesh_view(const ggml_tensor* t,roots::rax2::kv_mesh::View& out) {
+    namespace mesh=roots::rax2::kv_mesh;
+    if(!t||!t->data||t->nb[0]!=ggml_type_size(t->type))return false;
+    mesh::Format f;
+    switch(t->type){
+        case GGML_TYPE_F16:f=mesh::Format::f16;break;
+        case GGML_TYPE_F32:f=mesh::Format::f32;break;
+        case GGML_TYPE_Q8_0:
+            static_assert(sizeof(block_q8_0)==mesh::q8_block_bytes,"Q8_0 storage ABI");
+            if(t->ne[0]%32)return false;
+            f=mesh::Format::q8_0;break;
+        default:return false;
+    }
+    const auto align=f==mesh::Format::f32?4u:2u;
+    const auto row=ggml_row_size(t->type,t->ne[0]);
+    if(t->nb[1]<row||(t->ne[2]>1&&t->nb[2]<row)||
+       reinterpret_cast<std::uintptr_t>(t->data)%align||t->nb[1]%align||t->nb[2]%align)return false;
+    out={static_cast<const char*>(t->data),t->nb[1],t->nb[2],f};
+    return true;
+}
+static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst) {
+    namespace mesh=roots::rax2::kv_mesh;
+    auto* q=dst->src[0];auto* k=dst->src[1];auto* v=dst->src[2];auto* mask=dst->src[3];auto* sinks=dst->src[4];
+    if(!q||!k||!v||!mask||q->type!=GGML_TYPE_F32||
+       mask->type!=GGML_TYPE_F16||dst->type!=GGML_TYPE_F32||
+       q->ne[1]!=1||q->ne[3]!=1||k->ne[3]!=1||v->ne[3]!=1||mask->ne[3]!=1||
+       mask->ne[1]<1||k->ne[1]!=v->ne[1]||mask->ne[0]!=k->ne[1]||
+       q->ne[0]!=k->ne[0]||dst->ne[0]!=v->ne[0]||dst->ne[1]!=q->ne[2]||
+       dst->ne[2]!=1||dst->ne[3]!=1||!ggml_is_contiguous(dst)||
+       q->nb[0]!=sizeof(float)||mask->nb[0]!=sizeof(__half))return 0;
+    const auto bt=ggml_backend_cuda_buffer_type(ctx.device);
+    for(const auto* t:{static_cast<const ggml_tensor*>(q),static_cast<const ggml_tensor*>(k),
+                       static_cast<const ggml_tensor*>(v),static_cast<const ggml_tensor*>(mask),
+                       static_cast<const ggml_tensor*>(dst),static_cast<const ggml_tensor*>(sinks)}){
+        if(!t)continue;
+        if(!t->data||!t->buffer||ggml_backend_buffer_get_type(t->buffer)!=bt)return 0;
+        for(int i=0;i<4;++i)if(t->ne[i]<=0||t->ne[i]>INT_MAX)return 0;
+    }
+    if(q->ne[0]>512||v->ne[0]>512||q->ne[2]>65535||k->ne[1]>INT_MAX-4||
+       q->ne[2]%k->ne[2]||q->ne[2]%v->ne[2]||q->ne[2]%mask->ne[2]||
+       q->nb[2]%sizeof(float)||q->nb[2]<std::size_t(q->ne[0])*sizeof(float)||
+       mask->nb[2]%sizeof(__half)||(mask->ne[2]>1&&mask->nb[2]<std::size_t(k->ne[1])*sizeof(__half))||
+       reinterpret_cast<std::uintptr_t>(q->data)%sizeof(float)||
+       reinterpret_cast<std::uintptr_t>(mask->data)%sizeof(__half)||
+       (sinks&&(sinks->type!=GGML_TYPE_F32||sinks->ne[0]!=q->ne[2]||
+           ggml_nelements(sinks)!=q->ne[2]||!ggml_is_contiguous(sinks))))return 0;
+    float params[3]{};
+    std::memcpy(params,dst->op_params,sizeof(params));
+    const auto precision=ggml_flash_attn_ext_get_prec(dst);
+    if(params[1]!=0||!std::isfinite(params[0])||!std::isfinite(params[2])||params[2]<0||
+       (precision!=GGML_PREC_DEFAULT&&precision!=GGML_PREC_F32))return 0;
+    mesh::Params p{};
+    if(!roots_mesh_view(k,p.k)||!roots_mesh_view(v,p.v))return 0;
+    p.query=static_cast<const char*>(q->data);p.mask=static_cast<const char*>(mask->data);
+    p.sinks=sinks?static_cast<const float*>(sinks->data):nullptr;
+    p.output=static_cast<float*>(dst->data);
+    p.query_head_stride=q->nb[2];p.output_head_stride=dst->nb[1];p.mask_head_stride=mask->nb[2];
+    p.dk=int(q->ne[0]);p.dv=int(v->ne[0]);p.tokens=int(k->ne[1]);p.heads=int(q->ne[2]);
+    p.key_heads=int(k->ne[2]);p.value_heads=int(v->ne[2]);p.mask_heads=int(mask->ne[2]);
+    p.scale=params[0];p.softcap=params[2];
+    p.segments=mesh::segment_count(p.tokens,p.heads,p.dv,ggml_cuda_info().devices[ctx.device].nsm);
+    const auto count=mesh::scratch_floats(p);
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool());
+    if(count)scratch.alloc(count);
+    CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
+    ++roots_attention_stats.submitted_nodes;
+    roots_attention_stats.submitted_pages+=std::uint64_t(1+(p.tokens-1)/int(roots::rax2::attention::page_tokens))*p.heads;
+    ++roots_attention_stats.mesh_nodes;
+    roots_attention_stats.mesh_segments+=std::uint64_t(p.segments)*p.heads;
+    return 1;
+}
 
 // 0 means not admitted, 1 means submitted. CUDA launch errors are fatal,
 // never a reason to execute the same node twice.
 static int roots_rax_attention_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst) {
     namespace attention=roots::rax2::attention;
     const auto fallback=[](){++roots_attention_stats.fallback_nodes;return 0;};
+    if(roots_rax_attention_mesh_enabled())return roots_rax_mesh_submit(ctx,dst)?1:fallback();
     auto* q=dst->src[0];auto* k=dst->src[1];auto* v=dst->src[2];auto* mask=dst->src[3];
     if(!q||!k||!v||!mask||dst->src[4]||q->type!=GGML_TYPE_F32||
        k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||mask->type!=GGML_TYPE_F16||
