@@ -130,9 +130,24 @@ int main()try{
         priorities.set(metadata.data());directory.set(metadata.data()+count);
         view.records=restored.alias;
         for(unsigned i=0;i<count;++i){x[0]=float(i+1)*0.125f;run(true);}
+        // Simulate a GPU pool epoch replacement: RAM records survive,
+        // sidecars are newly allocated. Rebuild with the exact same
+        // helper that the MappedExecutor constructor invokes.
+        {
+            Buffer<std::uint32_t> rebound(count*2);
+            std::fill(metadata.begin(),metadata.end(),0);
+            const auto retained=memo::restore_metadata(
+                reinterpret_cast<const std::uint8_t*>(restored.host),count,record_bytes,metadata.data());
+            need(retained==count,"pool rebind retained record count");
+            rebound.set(metadata.data());
+            view.reuse_scores=rebound.p;view.fingerprints=rebound.p+count;
+            for(unsigned i=0;i<count;++i){x[0]=float(i+1)*0.125f;run(true);}
+            view.reuse_scores=priorities.p;view.fingerprints=directory.p;
+            priorities.set(metadata.data());directory.set(metadata.data()+count);
+        }
         const auto slot=state.get()[1];restored.host[slot*record_bytes/4]=0;
         run(false); // stale directory must not authorize an invalid record
-        std::cout<<"rax_routed_directory=validated exact_collision_rejected=yes restored_hits=4/4 scan_rejected=32\n";
+        std::cout<<"rax_routed_directory=validated exact_collision_rejected=yes restored_hits=4/4 rebound_hits=4/4 scan_rejected=32\n";
     }
     view={records.alias,record_bytes,1};
     // Hierarchical partial dots: raw immutable experts, reordered routes,

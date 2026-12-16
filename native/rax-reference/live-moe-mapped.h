@@ -346,7 +346,11 @@ public:
                 }else{
                     ck(score_result);
                     operation_fingerprints_=operation_scores_+score_bytes/4;
-                    ck(cudaMemset(operation_scores_,0,score_bytes*2));ck(cudaDeviceSynchronize());
+                    // The RAM slab belongs to WorkerBacking, not this GPU
+                    // pool epoch. A new directory must index its retained
+                    // records before any token executes, including after
+                    // a resize which does not repeat model qualification.
+                    seed_restored_priorities("pool_bind");
                     std::cout<<"rax_operation_retention=scan_resistant_key_priority directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
@@ -704,7 +708,7 @@ public:
             ck(cudaDeviceSynchronize());
         }
     }
-    void seed_restored_priorities(){
+    void seed_restored_priorities(const char* phase="restore"){
         if(!operation_host_||!operation_scores_)return;
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
@@ -712,8 +716,10 @@ public:
         // Rebuild the device-local index from checksum-verified exact
         // records. Admission rank is independent of process, capacity
         // and token position; no new persistent format is needed.
-        roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
+        const auto populated=roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
         ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
+        std::cout<<"rax_operation_directory_rebuilt=yes phase="<<phase
+            <<" indexed_records="<<populated<<" capacity="<<count<<std::endl;
     }
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
