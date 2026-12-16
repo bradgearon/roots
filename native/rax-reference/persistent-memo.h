@@ -520,6 +520,30 @@ public:
         valid_=true;
     }
     explicit operator bool()const noexcept{return valid_&&available_!=0;}
+    // Bounded, read-only samples of a single projection. Use the same
+    // archive header and payload checks as legacy numerical recovery.
+    struct SampleReport {std::uint64_t indexed=0,valid=0,rejected=0;};
+    template<class F> SampleReport sample(std::uint64_t first,std::uint64_t count,unsigned limit,F&& visit){
+        SampleReport report;
+        if(!*this||first>=available_||!limit)return report;
+        const auto end=first+std::min(count,available_-first);
+        std::array<std::uint64_t,4096> index{};
+        Bytes data(std::size_t(h_[3]),0);
+        for(auto at=first;at<end&&report.indexed<limit;){
+            const auto n=std::min<std::uint64_t>(index.size(),end-at);
+            if(!read(h_[6]+at*8,index.data(),std::size_t(n)*8))break;
+            for(std::uint64_t i=0;i<n&&report.indexed<limit;++i)if(index[i]){
+                ++report.indexed;
+                if(!read(h_[7]+(at+i)*h_[3],data.data(),data.size())||
+                    checksum(data.data(),data.size())!=index[i]){++report.rejected;continue;}
+                std::uint32_t fp=0;std::memcpy(&fp,data.data(),4);
+                if(!fp){++report.rejected;continue;}
+                ++report.valid;visit(at+i,data);
+            }
+            at+=n;
+        }
+        return report;
+    }
     template<class F> std::uint64_t visit(F&& validate){
         if(!*this)return 0;
         std::array<std::uint64_t,4096> index{};

@@ -117,9 +117,16 @@ def main():
     p.add_argument("--map",type=pathlib.Path)
     p.add_argument("--rax",choices=("all","off","q6","plan"),default="all")
     p.add_argument("--plan",type=pathlib.Path)
-    p.add_argument("--selection",default="26-29@auto+workers")
-    p.add_argument("--gpu-layers",type=int,default=20)
+    p.add_argument("--selection")
+    p.add_argument("--gpu-layers",type=int)
     p.add_argument("--context",type=int)
+    p.add_argument("--elastic-kv",action="store_true")
+    p.add_argument("--operation-memo-mib",type=int)
+    p.add_argument("--partial-memo-mib",type=int)
+    p.add_argument("--attention",choices=("stock","recursive","mesh"))
+    p.add_argument("--tokens")
+    p.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="raw")
+    p.add_argument("--verbose","-v",action="store_true")
     p.add_argument("--threads",type=int,default=20)
     p.add_argument("--threads-batch",type=int,default=24)
     p.add_argument("--instance",default="standalone")
@@ -135,7 +142,9 @@ def main():
     p.add_argument("--gpu-embeddings",action="store_true")
     p.add_argument("--gpu-greedy",action="store_true")
     a=p.parse_args()
-    if a.context is None:a.context=2048 if a.backend=="rax" else 512
+    if a.context is None:a.context=(8192 if a.elastic_kv else 2048) if a.backend=="rax" else 512
+    if a.selection is None:a.selection="gpu@auto+elastic+workers" if a.backend=="rax" else "26-29@auto+workers"
+    if a.gpu_layers is None:a.gpu_layers=30 if a.backend=="rax" else 20
     if a.gpu_greedy and a.temperature!=0:p.error("GPU greedy requires temperature 0")
     rax=a.backend in ("rax","rct")
     key=os.environ.get("ROOTS_RESIDENT_API_KEY","") if rax else ""
@@ -146,7 +155,10 @@ def main():
             from rax_http_backend import RctDecoder as ResidentDecoder
         else:
             if not a.gguf or a.plan or a.tokenizer or a.map:p.error("RAX requires raw --gguf and owns its native tokenizer and runtime")
-            from rax_http_backend import RaxDecoder as ResidentDecoder
+            from rax_http_backend import RaxDecoder as ResidentDecoder, raw_rax_environment
+            try:
+                launch_env=raw_rax_environment(a,os.environ)
+            except ValueError as e:p.error(str(e))
     else:
         if not a.plan or not a.gguf:p.error("--plan and --gguf are required for the native plan backend")
     decoder=None
@@ -255,9 +267,11 @@ def main():
             self.reply(200,result)
     try:
         with LoopbackServer(("127.0.0.1",a.port),Handler) as server:
-            decoder=ResidentDecoder(a) if rax else Decoder(a)
+            decoder=ResidentDecoder(a,env=launch_env) if a.backend=="rax" else ResidentDecoder(a) if rax else Decoder(a)
             if rax:
                 print(f"Roots native model API: http://127.0.0.1:{a.port} backend={a.backend} context={decoder.capacity}",flush=True)
+                if a.backend=="rax":
+                    print("rax_service_ready="+json.dumps(decoder.status_data,sort_keys=True),flush=True)
                 # Recheck local owner policy even without incoming HTTP
                 # requests. The single native owner serializes requests
                 # and resize/idle operations; no per-token HTTP calls.
