@@ -478,14 +478,19 @@ class Store {
             cv_.notify_all();std::cerr<<"rax_persistent_cache_error=yes action=disable_writes stage="<<stage<<" reason=unknown\n";
         }
     }
-    bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
+    bool submit_owned(Kind kind,std::uint64_t index,Bytes data,bool wait){
+        const auto n=data.size();
         if(!n||n>queue_budget_)return false;
         std::unique_lock lock(mutex_);
         if(wait)cv_.wait(lock,[&]{return failed_||stopping_||n<=queue_budget_-queued_;});
         if(failed_||stopping_||n>queue_budget_-queued_)return false;
-        Job job{kind,index,Bytes(n)};
-        std::memcpy(job.data.data(),data,n);jobs_.push_back(std::move(job));queued_+=n;
+        jobs_.push_back({kind,index,std::move(data)});queued_+=n;
         lock.unlock();cv_.notify_one();return true;
+    }
+    bool submit(Kind kind,std::uint64_t index,const void* data,std::size_t n,bool wait){
+        if(!n||n>queue_budget_)return false;
+        Bytes owned(n);std::memcpy(owned.data(),data,n);
+        return submit_owned(kind,index,std::move(owned),wait);
     }
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
@@ -532,7 +537,7 @@ public:
         std::memcpy(packed.data(),&count,8);std::memcpy(packed.data()+8,&size,8);
         std::memcpy(packed.data()+16,tokens.data(),tokens.size()*4);
         std::memcpy(packed.data()+16+tokens.size()*4,data,n);
-        return submit(Kind::kv,checksum(tokens.data(),tokens.size()*4),packed.data(),packed.size(),wait);
+        return submit_owned(Kind::kv,checksum(tokens.data(),tokens.size()*4),std::move(packed),wait);
     }
     template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
         if(!kv_cap_)return;
@@ -548,6 +553,9 @@ public:
     }
     bool profile(const Bytes& data,bool wait=false){
         return data.size()<=profile_cap_&&submit(Kind::profile,0,data.data(),data.size(),wait);
+    }
+    bool profile(Bytes&& data,bool wait=false){
+        return data.size()<=profile_cap_&&submit_owned(Kind::profile,0,std::move(data),wait);
     }
     Bytes restore_profile(std::size_t limit){return archive_->restore_profile(limit);}
     void mark_profile_restored(bool value){profile_restored_=value;}
