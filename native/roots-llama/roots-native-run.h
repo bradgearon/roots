@@ -43,7 +43,7 @@ static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const cha
 struct Options {
     fs::path model,host;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
-    std::wstring memo,partial;
+    std::wstring memo,partial,attention;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false;
 };
@@ -51,7 +51,7 @@ static void help(){
     std::cout<<"roots run --model MODEL.gguf [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
-        <<"  --operation-memo-mib N --partial-memo-mib N --verbose\n"
+        <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
 static Options parse(int argc,wchar_t** argv){
@@ -83,10 +83,11 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--tokens"){const auto v=value();o.tokens=v==L"auto"||v==L"-1"?0:unsigned(integer(v,131072,"tokens"));}
         else if(key==L"--operation-memo-mib"){o.memo=value();integer(o.memo,UINT64_MAX/(1ull<<20),"operation memo MiB");o.has_memo=true;}
         else if(key==L"--partial-memo-mib"){o.partial=value();integer(o.partial,UINT64_MAX/(1ull<<20),"partial memo MiB");o.has_partial=true;}
+        else if(key==L"--attention"){o.attention=value();if(o.attention!=L"stock"&&o.attention!=L"recursive"&&o.attention!=L"mesh")throw std::runtime_error("invalid attention policy");}
         else if(key==L"--rax"){auto v=value();if(v!=L"plan"&&v!=L"all")throw std::runtime_error("raw RAX requires --rax plan or all");}
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
-        else if(!assigned&&key==L"--verbose")o.verbose=true;
+        else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
     if(o.model.empty())throw std::runtime_error("--model GGUF is required");
@@ -311,6 +312,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     }
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
+    if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
     settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
     ConsoleCP cp;
     std::cout<<"\n ROOTS / RAX  |  "<<utf8(o.model.stem().wstring())<<"\n Loading model (native C++)...\n"<<std::flush;
@@ -323,6 +325,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.elastic&&get(status,"kv_owner")!="rax_vmm")throw std::runtime_error(
         "elastic KV unavailable: model_route="+get(status,"model_route","unknown")+
         " kv_owner="+get(status,"kv_owner","not_reported")+"; inspect the native host diagnostics");
+    if(!o.attention.empty()&&get(status,"rax_attention_policy")!=utf8(o.attention))
+        throw std::runtime_error("requested attention policy is not active; rebuild roots-rax-host");
     if(o.interactive&&o.mode==L"chat"&&(get(status,"chat_template_supported")!="yes"||get(status,"chat_history")!="yes"))
         throw std::runtime_error("native chat history or model chat template unavailable");
     const auto cap=unsigned(u64(status,"context_capacity"));

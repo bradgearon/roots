@@ -18,11 +18,60 @@ def fields(line):
     return dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
 
 
+KV_COUNTERS=("kv_reserved_bytes","kv_committed_bytes","kv_prepared_cells","kv_growth_events","kv_buffers","kv_fallback_buffers")
+ATTENTION_COUNTERS=("rax_attention_host_submissions","rax_attention_fallback_nodes","rax_attention_submitted_pages",
+                    "rax_kv_mesh_nodes","rax_kv_mesh_segments")
+
+def raw_rax_environment(args, inherited):
+    """Match native run defaults; explicit zero budgets remain opt-outs."""
+    env=dict(inherited)
+    if not (128<=args.context<=131072 and 1<=args.gpu_layers<=2147483647 and
+            1<=args.threads<=128 and 1<=args.threads_batch<=128 and args.selection):
+        raise ValueError("resident model bounds")
+    budget=getattr(args,"operation_memo_mib",None)
+    if budget is not None:
+        if not 0<=budget<=(2**64-1)//(1<<20):raise ValueError("invalid operation memo MiB")
+        env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(budget)
+    elif not env.get("ROOTS_RAX_PERSIST_ARCHIVE") and args.selection.endswith(
+            ("+ready","+elastic","+elastic+workers","+workers+elastic","+compact")):
+        if env.get("ROOTS_RAX_OPERATION_MEMO_MIB") in (None,"","0"):
+            env["ROOTS_RAX_OPERATION_MEMO_MIB"]="256"
+    partial=getattr(args,"partial_memo_mib",None)
+    if partial is not None:
+        if not 0<=partial<=(2**64-1)//(1<<20):raise ValueError("invalid partial memo MiB")
+        env["ROOTS_RAX_PARTIAL_MEMO_MIB"]=str(partial)
+    if getattr(args,"elastic_kv",False):env["ROOTS_RAX_KV_VMM"]="1"
+    if getattr(args,"attention",None):env["ROOTS_RAX_ATTENTION"]=args.attention
+    # HTTP can receive chat requests even when the default text mode is raw.
+    env.pop("ROOTS_RAX_SKIP_CHAT_PROBE",None)
+    parse_prediction_budget(getattr(args,"tokens",None),args.context)
+    return env
+
+def parse_prediction_budget(value,capacity):
+    if value is None or value=="auto" or value=="-1":return 0
+    if not isinstance(value,(str,int)) or isinstance(value,bool):raise ValueError("prediction count")
+    if isinstance(value,str) and (not value or not value.isascii() or not value.isdecimal()):raise ValueError("prediction count")
+    count=int(value)
+    if not -1<=count<=capacity:raise ValueError("prediction count")
+    return max(0,count)
+
+def kv_status(record,values):
+    for key in KV_COUNTERS:
+        if key in record:values[key]=int(record[key])
+    if record.get("kv_owner")=="rax_vmm":
+        if (not all(k in values for k in KV_COUNTERS) or any(values[k]<0 for k in KV_COUNTERS) or
+                not values["kv_buffers"] or values["kv_fallback_buffers"] or
+                not 0<values["kv_committed_bytes"]<=values["kv_reserved_bytes"]):
+            raise ValueError("invalid physical KV ownership")
+
 class RaxDecoder:
     def __init__(self, args, command=None, env=None, diagnostic_stream=None, startup_progress=None):
         # RCT supplies its own command; raw GGUF resolves a prebuilt
         # resident host. Native RAX operation JIT remains inside that host.
         self.diagnostic_stream = diagnostic_stream
+        self.verbose=bool(getattr(args,"verbose",False))
+        self.default_mode=getattr(args,"prompt_mode",None) or "raw"
+        self.default_tokens=getattr(args,"tokens",None)
         def log(message):
             print(message, file=self.diagnostic_stream, flush=True)
             if startup_progress is not None and message.startswith("rax_startup_") and not getattr(self,"capacity",0):
@@ -46,6 +95,9 @@ class RaxDecoder:
                 "ROOTS_RAX_PERSIST_DIR" not in env and not env.get("ROOTS_RAX_PERSIST_ARCHIVE")
                 and env.get("LOCALAPPDATA")):
             env["ROOTS_RAX_PERSIST_DIR"] = os.path.join(env["LOCALAPPDATA"], "Roots", "RaxModelCache", "v1")
+        self.requested_elastic=command is None and env.get("ROOTS_RAX_KV_VMM")=="1"
+        self.requested_attention=env.get("ROOTS_RAX_ATTENTION") if command is None else None
+        self.requested_memo=command is None and env.get("ROOTS_RAX_OPERATION_MEMO_MIB") not in (None,"","0")
         self.persistent_requested = bool(
             (env.get("ROOTS_RAX_PERSIST_DIR") not in (None, "", "0")) or env.get("ROOTS_RAX_PERSIST_ARCHIVE"))
         # Ctrl+C belongs to the parent. The child should retire its
@@ -75,6 +127,10 @@ class RaxDecoder:
                     if line.startswith(("rax_api_ready ", "rax_api_status ",
                                         "rax_api_result ", "rax_api_error ", "rax_api_replanned ", "rax_api_delta ")):
                         self.last_native_record = line.split(" ", 1)[0]
+                        if self.verbose and not line.startswith("rax_api_delta "):
+                            # Expose counters, not generated text, token IDs or encoded content.
+                            self.log(" ".join(part for part in line.split() if
+                                not part.startswith(("content_hex=","tokens=","prompt_hex="))))
                         self.lines.put(line)
                     else:
                         self.last_native_record = line.split(" ", 1)[0][:128]
@@ -87,6 +143,14 @@ class RaxDecoder:
         threading.Thread(target=reader, daemon=True).start()
         try:
             self._status(self._receive("rax_api_ready", 600))
+            parse_prediction_budget(self.default_tokens,self.capacity)
+            if self.requested_elastic and self.status_data.get("kv_owner")!="rax_vmm":
+                raise RuntimeError("elastic KV unavailable; rebuild the native RAX host and inspect its diagnostics")
+            if self.requested_attention and self.status_data.get("rax_attention_policy")!=self.requested_attention:
+                raise RuntimeError("requested attention policy is not active; rebuild the native RAX host")
+            if self.requested_memo and self.status_data.get("model_route")=="paged_routed":
+                if not self.status_data.get("operation_memo_bytes") or self.status_data.get("operation_memo_qualified")!="yes":
+                    raise RuntimeError("requested exact operation memo is not qualified")
         except BaseException:
             self.close()
             raise
@@ -230,8 +294,7 @@ class RaxDecoder:
                 not 0 < values["expert_count"] <= 2147483647 or
                 record.get("packed_format") not in ("Q4_K", "Q5_K")):
                 raise ValueError("inconsistent native residency status")
-            if record.get("kv_owner")=="rax_vmm" and (not values.get("kv_buffers") or values.get("kv_fallback_buffers") or not 0<values["kv_committed_bytes"]<=values["kv_reserved_bytes"]):
-                raise ValueError("invalid physical KV ownership")
+            kv_status(record,values)
             if self.capacity and (self.capacity != values["context_capacity"] or
                                   self.vocab != values["vocab"]):
                 raise ValueError("native model identity changed")
@@ -259,6 +322,7 @@ class RaxDecoder:
                       "dense_sparse_matrices", "dense_sparse_cache_bytes", "dense_hybrid_percent"):
                 if k in record:
                     values[k] = int(record[k])
+            kv_status(record,values)
             gpu = values["gpu_layers"]
             elastic = record.get("elastic_pool") == "yes"
             if elastic and (record.get("model_route") != "dense" or record.get("elastic_workers") != "yes" or
@@ -320,12 +384,14 @@ class RaxDecoder:
                 raise ValueError("unsupported option: " + key)
         if body.get("n", 1) != 1 or body.get("echo", False):
             raise ValueError("one completion without prompt echo is supported")
-        count = body.get("n_predict", body.get("max_tokens", 0))
+        count = body.get("n_predict", body.get("max_tokens", parse_prediction_budget(self.default_tokens,self.capacity)))
         if type(count) is not int or not -1 <= count <= self.capacity:
             raise ValueError("prediction count")
         count = max(0, count) # zero or -1 means remaining context
         prompt = body.get("prompt")
-        mode = body.get("prompt_mode", "raw")
+        # Token IDs remain raw; a messages array is inherently chat.
+        default_mode="chat" if body.get("messages") is not None else "raw" if isinstance(prompt,list) else self.default_mode
+        mode = body.get("prompt_mode", default_mode)
         if mode not in ("raw", "chat", "formatted"):
             raise ValueError("prompt_mode must be raw, chat or formatted")
         if body.get("messages") is not None:
@@ -440,6 +506,17 @@ class RaxDecoder:
                     not 0<kv["kv_committed_bytes"]<=kv["kv_reserved_bytes"]):
                     raise ValueError("invalid physical KV telemetry")
                 cache.update(kv,kv_owner="rax_vmm")
+            if "rax_attention_policy" in data:
+                policy=data["rax_attention_policy"]
+                if policy not in ("stock","recursive","mesh") or (
+                        "rax_attention_policy" in self.status_data and policy!=self.status_data["rax_attention_policy"]):
+                    raise ValueError("invalid native attention policy")
+                counters={k:int(data[k]) for k in ATTENTION_COUNTERS if k in data}
+                if (any(v<0 for v in counters.values()) or
+                        counters.get("rax_kv_mesh_nodes",0)>counters.get("rax_attention_host_submissions",0) or
+                        (policy!="mesh" and (counters.get("rax_kv_mesh_nodes",0) or counters.get("rax_kv_mesh_segments",0)))):
+                    raise ValueError("invalid native attention accounting")
+                cache.update(counters,rax_attention_policy=policy)
             # The transport can be RAX even when stock owns every projection.
             if self.status_data.get("model_route") in ("dense", "routed_resident"):
                 admitted = self.status_data.get("rax_admitted") == "yes"

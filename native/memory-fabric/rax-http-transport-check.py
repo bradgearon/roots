@@ -7,7 +7,8 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from rax_http_backend import RaxDecoder
+from rax_http_backend import RaxDecoder, raw_rax_environment, parse_prediction_budget
+from types import SimpleNamespace
 
 READY = (
     "rax_api_ready version=1 status=ready context_capacity=512 vocab=1000 "
@@ -25,6 +26,57 @@ RESULT = (
 class RaxTransportCheck(unittest.TestCase):
     def decoder(self, source):
         return RaxDecoder(None, command=[sys.executable, "-u", "-c", source])
+
+    def test_run_serve_runtime_settings(self):
+        args=SimpleNamespace(context=8192,gpu_layers=30,threads=20,threads_batch=24,
+            selection="gpu@auto+elastic+workers",elastic_kv=True,attention="mesh",
+            operation_memo_mib=None,partial_memo_mib=32,tokens="auto")
+        env=raw_rax_environment(args,{"ROOTS_RAX_OPERATION_MEMO_MIB":"0"})
+        self.assertEqual(env["ROOTS_RAX_KV_VMM"],"1")
+        self.assertEqual(env["ROOTS_RAX_ATTENTION"],"mesh")
+        self.assertEqual(env["ROOTS_RAX_OPERATION_MEMO_MIB"],"256")
+        self.assertEqual(env["ROOTS_RAX_PARTIAL_MEMO_MIB"],"32")
+        args.operation_memo_mib=0
+        self.assertEqual(raw_rax_environment(args,{})["ROOTS_RAX_OPERATION_MEMO_MIB"],"0")
+        self.assertEqual(parse_prediction_budget("auto",8192),0)
+        self.assertEqual(parse_prediction_budget("512",8192),512)
+        args.tokens="8193"
+        with self.assertRaises(ValueError):raw_rax_environment(args,{})
+
+    def test_dense_elastic_mesh_telemetry_and_defaults(self):
+        kv=(" kv_owner=rax_vmm kv_reserved_bytes=1000 kv_committed_bytes=100"
+            " kv_prepared_cells=256 kv_growth_events=1 kv_buffers=2 kv_fallback_buffers=0")
+        ready=("rax_api_ready version=1 status=ready model_route=dense "
+               "context_capacity=512 vocab=1000 requests=0 exact_startup_logits=1000 "
+               "gpu_layers=26 cpu_layers=14 gpu_weight_charge_bytes=12000 "
+               "gpu_free_bytes=1000 floor_bytes=500 effective_cap_bytes=20000 dense_host_submissions=30 "
+               "rax_admitted=yes elastic_pool=no rax_attention_policy=mesh"+kv)
+        result=(RESULT+kv+" rax_attention_policy=mesh rax_attention_host_submissions=7"
+                " rax_attention_fallback_nodes=1 rax_attention_submitted_pages=14"
+                " rax_kv_mesh_nodes=7 rax_kv_mesh_segments=21")
+        code=f"""
+import sys
+print({ready!r})
+for line in sys.stdin:
+    if line.strip()=="chat 2 78":
+        print({result!r})
+    else:
+        break
+"""
+        args=SimpleNamespace(prompt_mode="chat",tokens="2",verbose=True)
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            decoder=RaxDecoder(args,command=[sys.executable,"-u","-c",code])
+            try:
+                self.assertEqual(decoder.status_data["kv_committed_bytes"],100)
+                telemetry=decoder.complete({"prompt":"x"})["telemetry"]
+                self.assertEqual(telemetry["rax_attention_policy"],"mesh")
+                self.assertEqual(telemetry["rax_kv_mesh_nodes"],7)
+                self.assertEqual(telemetry["kv_owner"],"rax_vmm")
+            finally:decoder.close()
+        self.assertIn("rax_kv_mesh_nodes=7",out.getvalue())
+        self.assertNotIn("content_hex=",out.getvalue())
+        self.assertNotIn("tokens=10,11",out.getvalue())
 
     def test_live_and_exit(self):
         code = f"""
