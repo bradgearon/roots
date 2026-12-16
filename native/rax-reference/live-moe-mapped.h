@@ -271,7 +271,7 @@ public:
             if(catalog_.workers){ck(cudaStreamCreateWithFlags(&lane_,cudaStreamNonBlocking));ck(cudaEventCreateWithFlags(&lane_ready_,cudaEventDisableTiming));}
             for(auto& table:tables_)ck(cudaMalloc(reinterpret_cast<void**>(&table),table_bytes_));
             ck(cudaMalloc(reinterpret_cast<void**>(&audit_),audit_bytes_));
-            ck(cudaMalloc(&scratch_,moe_workspace_cap));
+            ck(cudaMalloc(&scratch_,catalog_.workspace_bytes()));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),table_bytes_));
             if(catalog_.elastic_workers){
                 ck(cudaMallocHost(reinterpret_cast<void**>(&demotion_staging_),table_bytes_));
@@ -410,20 +410,20 @@ public:
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
-                packet,p.status_bytes,scratch_,moe_workspace_cap,memo,packet+2*slots+1,
+                packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),memo,packet+2*slots+1,
                 materialized_table_,compact_entries_?experts*sizeof(rt::ExpertRegion):0,
                 materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream));
         }else if(compact_entries_){
             ck(rt::submit_routed_indirect_compact(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
-                packet,p.status_bytes,scratch_,moe_workspace_cap,materialized_table_,experts*sizeof(rt::ExpertRegion),
+                packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),materialized_table_,experts*sizeof(rt::ExpertRegion),
                 materialized_weights_,slots*one_,packet+2*slots,stream));
         }else{
         ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
             projection_input,p.input_bytes,
             static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
-            packet,p.status_bytes,scratch_,moe_workspace_cap,stream));
+            packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),stream));
         }
         if(trace){
             // Native executable identity is captured immediately after the

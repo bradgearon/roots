@@ -45,7 +45,7 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
     s.cols=unsigned(ne[0]);s.rows=unsigned(ne[1]);s.experts=unsigned(ne[2]);
     rt::RoutedPlan p;
     need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,roots::rax2::routed_connector::route_slots(meta),1,rt::Route::q8_1_shared),"catalog plan");
-    need(p.workspace_bytes<=moe_workspace_cap&&p.output_bytes<=moe_output_cap&&p.slots<=moe_status_cap,"routed catalog workspace extent");
+    need(p.workspace_bytes&&p.output_bytes&&p.status_bytes,"routed catalog workspace extent");
     s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;s.ready_plan=p;
     auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
     need(base<=s.file_bytes&&off<=s.file_bytes-base,"GGUF offset");
@@ -69,6 +69,25 @@ struct Catalog {
     std::uint64_t operation_memo_bytes=0;
     unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
     unsigned active_experts()const noexcept{return specs.empty()?0:specs.front().ready_plan.slots;}
+    std::size_t workspace_bytes()const noexcept{return specs.empty()?0:specs.front().ready_plan.workspace_bytes;}
+    std::uint64_t mapped_overhead()const{
+        if(specs.empty())return 0;
+        // Account for two device address tables, the token audit,
+        // and optional materialized weights before admitting the pool.
+        const auto entries=std::uint64_t(specs.size())*experts();
+        const auto packet=2ull*active_experts()+3;
+        need(entries<=UINT64_MAX/(2*sizeof(rt::ExpertRegion))&&
+             specs.size()<=UINT64_MAX/packet/sizeof(std::uint32_t),
+             "routed device metadata extent");
+        auto bytes=roots::rax2::policy::add_saturated(entries*2*sizeof(rt::ExpertRegion),
+            std::uint64_t(specs.size())*packet*sizeof(std::uint32_t));
+        bytes=roots::rax2::policy::add_saturated(bytes,workspace_bytes());
+        if(compact){
+            bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(experts())*sizeof(rt::ExpertRegion));
+            bytes=roots::rax2::policy::add_saturated(bytes,std::uint64_t(active_experts())*specs.front().expert_bytes);
+        }
+        return bytes;
+    }
     const char* packed_format()const noexcept{return specs.empty()?"none":specs.front().type==GGML_TYPE_Q4_K?"Q4_K":"Q5_K";}
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
@@ -172,7 +191,6 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 rt::RoutedPlan trial;
                 if(!rt::prepare_routed(trial,unsigned(gguf_get_tensor_type(meta.get(),index)),unsigned(ne[1]),unsigned(ne[0]),
                         unsigned(ne[2]),roots::rax2::routed_connector::route_slots(meta.get()),1,rt::Route::q8_1_shared)||
-                    trial.workspace_bytes>moe_workspace_cap||trial.output_bytes>moe_output_cap||
                     trial.matrix.expert_bytes%4||trial.matrix.expert_bytes>out.budget/trial.slots)continue;
                 auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
                 auto& group=groups[{spec.type,spec.rows,spec.cols,spec.experts,spec.ready_plan.slots}];
@@ -291,8 +309,10 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     const auto expert_count=std::size_t(out.experts());
     // All per-expert metadata and pointers must be addressable.
     need(expert_count&&out.specs.size()<=SIZE_MAX/expert_count/sizeof(rt::ExpertRegion)&&
-        out.specs.size()<=std::vector<rt::ExpertRegion>().max_size()/expert_count,
-        "routed catalog exceeds addressable expert table");
+        out.specs.size()<=std::vector<rt::ExpertRegion>().max_size()/expert_count&&
+        out.specs.size()<=SIZE_MAX/(2ull*out.active_experts()+3)/sizeof(std::uint32_t),
+        "routed catalog exceeds addressable expert table or audit extent");
+    (void)out.mapped_overhead();
     std::cout<<"rax_expert_geometry=yes experts="<<out.experts()<<" active_experts="<<out.active_experts()
         <<" rows="<<out.specs.front().rows<<" cols="<<out.specs.front().cols<<" format="<<out.packed_format()<<std::endl;
     if(out.workers)out.budget=std::min(out.budget,out.weight_bytes);
@@ -359,7 +379,7 @@ public:
         mem::native_cuda_context::scope scope(*context_);
         try{
             ck(cudaMalloc(reinterpret_cast<void**>(&table_),catalog_.experts()*sizeof(rt::ExpertRegion)));
-            ck(cudaMalloc(&scratch_,moe_workspace_cap));
+            ck(cudaMalloc(&scratch_,catalog_.workspace_bytes()));
             ck(cudaMalloc(reinterpret_cast<void**>(&status_),catalog_.active_experts()*sizeof(std::uint32_t)));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),catalog_.experts()*sizeof(rt::ExpertRegion)));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_status_),catalog_.active_experts()*sizeof(std::uint32_t)));
@@ -428,7 +448,7 @@ public:
                     ck(cudaMemcpyAsync(table_,host_table_,tb,cudaMemcpyHostToDevice,stream));
                     ck(rt::submit_routed_indirect(p,table_,tb,static_cast<const float*>(t->src[1]->data),p.input_bytes,
                         static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
-                        status_,p.status_bytes,scratch_,moe_workspace_cap,stream));
+                        status_,p.status_bytes,scratch_,catalog_.workspace_bytes(),stream));
                     ck(cudaMemsetAsync(table_,0,tb,stream));
                     ck(cudaMemcpyAsync(host_status_,status_,p.status_bytes,cudaMemcpyDeviceToHost,stream));
                     ck(cudaStreamSynchronize(stream));
@@ -531,7 +551,7 @@ class Hook{
         need(w&&x&&ids&&!w->view_src&&w->type==spec.type&&w->ne[0]==spec.cols&&
             w->ne[1]==spec.rows&&w->ne[2]==spec.experts&&w->ne[3]==1,"paged weight geometry");
         if(!cache_){
-            rt::RoutedPlan p;need(!moe_eligibility(b,t,p),"stock control routed layout");
+            rt::RoutedPlan p;need(!moe_eligibility(b,t,p,false),"stock control routed layout");
             need(p.slots==spec.ready_plan.slots&&p.input_vectors==1,"stock qualified route shape");
             return p;
         }
@@ -556,7 +576,7 @@ class Hook{
             p.matrix.route==rt::Route::q8_1_shared,"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
             ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&
-            ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=moe_workspace_cap,"paged exact extents");
+            ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact extents");
         need(!tensor_overlap(x,t)&&!tensor_overlap(ids,t),"paged output aliases inputs");
         return p;
     }

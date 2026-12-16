@@ -50,7 +50,9 @@ public:
         // Avoid an unbounded quadratic predictor for large expert banks.
         // This is a memory budget for an optional quadratic predictor,
         // not an architecture limit. Division prevents overflow.
-        constexpr std::size_t transition_budget=64ull*1024*1024/sizeof(std::uint32_t);
+        constexpr std::size_t profile_budget=64ull*1024*1024;
+        const auto heat_bytes=heat_.size()*sizeof(std::uint64_t);
+        const auto transition_budget=heat_bytes<profile_budget?(profile_budget-heat_bytes)/sizeof(std::uint32_t):0;
         if(layers>1&&(experts>transition_budget/experts/(layers-1)))predictive_=false;
         observed_.reserve(slots);
         for(auto& layer:groups_)layer.reserve(group_limit);

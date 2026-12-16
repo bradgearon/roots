@@ -748,7 +748,8 @@ public:
     policy::Plan plan(std::uint64_t current_pool=0)const{
         auto limits=policy::runtime_limits(limits_,rule_);
         return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.weight_bytes,
-            catalog_.specs.front().expert_bytes,requested_,limits,current_pool?0:overhead_);
+            catalog_.specs.front().expert_bytes,requested_,limits,current_pool?0:
+                std::max(overhead_,policy::add_saturated(catalog_.mapped_overhead(),16*policy::mib)));
     }
 
 private:
