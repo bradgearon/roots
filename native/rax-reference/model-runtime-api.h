@@ -2280,6 +2280,11 @@ public:
                             std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
                         }
                     }
+                    if(!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
+                        !(std::getenv("ROOTS_RAX_PERSIST_ARCHIVE")&&*std::getenv("ROOTS_RAX_PERSIST_ARCHIVE"))){
+                        try{executor.recover_legacy_operations();}
+                        catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
+                    }
                     if(memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;

@@ -51,6 +51,16 @@ int main()try{
         need(restored_profile.predict()[128+40]>0&&restored_profile.predict()[128+39]==0);
         restored_profile.finish();
     }
+    // A legacy archive is only a read-only candidate stream. Geometry
+    // mismatch is rejected; the caller decides numerical admission.
+    {
+        persist::LegacyOperations old(dir/"model.rax",0,slots,stride);
+        need(bool(old));std::uint64_t compared=0;
+        need(old.visit([&](auto index,const auto& bytes){
+            ++compared;return index==5&&std::equal(bytes.begin(),bytes.end(),two.begin());
+        })==1&&compared==2);
+        persist::LegacyOperations wrong(dir/"model.rax",1,slots,stride);need(!wrong);
+    }
     // Simulate a torn write: corrupt payload while preserving header.
     {
         std::fstream f(dir/"model.rax",std::ios::binary|std::ios::in|std::ios::out);
