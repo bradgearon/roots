@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 using namespace roots::rax2::operation_memo;
 static void need(bool ok){if(!ok)throw std::runtime_error("operation memo regression");}
 int main()try{
@@ -73,30 +74,44 @@ int main()try{
         source[0]^=1;need(!import_record(dest.data(),32,words,source.data(),nx,ni,at));
     }
     {
-        // Reproduce the old working prefix followed by a much longer
-        // one-pass response, at exactly the user's 139-slot geometry.
+        // Repeated long responses must retain decode candidates beyond
+        // the initial prefix, even across alternating requests and a
+        // restart. Use the exact production retention helpers.
         constexpr unsigned slots=139;
         std::vector<std::uint32_t> rank(slots),key(slots);
-        auto access=[&](unsigned k,unsigned pos){
-            const auto hash=mix(k,0);const auto b=bucket(hash,slots);const auto priority=prefix_priority(pos);
-            for(unsigned j=0;j<b.width;++j){const auto at=b.first+j;if(key[at]==k){priority_reward(rank.data(),at,priority);return true;}}
+        auto access=[&](unsigned k){
+            const auto hash=mix(k,0);const auto b=bucket(hash,slots);
+            const auto priority=key_priority(hash);
+            for(unsigned j=0;j<b.width;++j){
+                const auto at=b.first+j;
+                if(key[at]==k){priority_reward(rank.data(),at,priority);return true;}
+            }
             unsigned at=slots;
             for(unsigned j=0;j<b.width;++j)if(!key[b.first+j]){at=b.first+j;break;}
             if(at==slots)at=admission_slot(hash,b,rank.data(),priority,slots);
-            if(at<slots){key[at]=k;rank[at]=priority;}
+            if(at<slots){key[at]=k;rank[at]=admitted_priority(priority);}
             return false;
         };
-        for(unsigned i=0;i<4096;++i)need(!access(i+1,i));
-        unsigned retained=0;
-        for(unsigned i=0;i<64;++i)retained+=access(i+1,i);
-        need(retained>=48);
-        for(auto& score:rank)score=retire_priority(score);
-        for(unsigned i=0;i<4096;++i)access(10000+i,i);
-        for(auto& score:rank)score=retire_priority(score);
-        unsigned repeated=0;
-        for(unsigned i=0;i<64;++i)repeated+=access(i+1,i);
-        need(repeated>=retained);
-        std::cout<<"rax_scan_resistance=yes retained_prefix="<<retained<<"/64 after_intervening_request="<<repeated<<"/64\n";
+        auto run=[&](unsigned base,unsigned length){
+            unsigned hits=0,late=0;
+            for(unsigned i=0;i<length;++i)if(access(base+i+1)){++hits;if(i>=64)++late;}
+            for(auto& score:rank)score=retire_priority(score);
+            return std::pair<unsigned,unsigned>{hits,late};
+        };
+        need(run(0,1288).first==0&&run(10000,1986).first==0);
+        const auto a=run(0,1288),b=run(10000,1986);
+        need(a.second>=30&&b.second>=30);
+        // Simulate exact record restore: score directory is reconstructed
+        // from stable fingerprints, not request position or RAM capacity.
+        for(unsigned i=0;i<slots;++i)rank[i]=key[i]?key_priority(mix(key[i],0)):0;
+        const auto ar=run(0,1288),br=run(10000,1986);
+        need(ar.second>=30&&br.second>=30);
+        auto score=retire_priority(admitted_priority(key_priority(17)));
+        need(score!=0);
+        for(unsigned i=0;i<4;++i)score=retire_priority(score);
+        need(score==0);
+        std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
+            <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";
     }
     // Four independent keys in one bucket must coexist. A forced
     // fingerprint match must still reject an unequal exact key.

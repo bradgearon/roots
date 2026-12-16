@@ -193,9 +193,12 @@ struct OperationMemoView{
     unsigned slots=0;
     // Optional zero-initialized per-slot device-local retention scores.
     std::uint32_t* reuse_scores=nullptr;
-    // Zero selects the original unconditional admission (qualification
-    // and low-level callers). A real retained request supplies a rank.
+    // Nonzero enables key-based scan-resistant admission. Zero keeps
+    // unconditional admission for qualification and low-level callers.
     std::uint32_t admission_priority=0;
+    // Optional GPU-local directory, derived from the exact record header.
+    // It only filters candidates; the complete key is still verified.
+    std::uint32_t* fingerprints=nullptr;
 };
 cudaError_t submit_routed_indirect_memo(const RoutedPlan& plan,
     const ExpertRegion* table,std::size_t table_bytes,
