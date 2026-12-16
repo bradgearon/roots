@@ -423,7 +423,7 @@ public:
         throw RequestError("unknown prompt mode");
     }
     void validate(const std::vector<Token>& tokens,unsigned n)const{
-        if(!n||n>1024||tokens.empty()||tokens.size()>capacity_||n>capacity_-tokens.size())
+        if(!n||tokens.empty()||tokens.size()>capacity_||n>capacity_-tokens.size())
             throw RequestError("prompt and prediction count exceed context");
         for(auto t:tokens)if(t<0||unsigned(t)>=nv_)throw RequestError("invalid token ID");
     }
@@ -438,8 +438,9 @@ private:
     // the independent stock/mapped diagnostic. The observer receives
     // logits immediately after each actual decoded input token.
     using Observer=std::function<void(std::size_t,Token,const float*)>;
+    using TokenSink=std::function<void(std::string_view)>;
     Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
-                        const Observer& observe={},bool use_memo=false){
+                        const Observer& observe={},bool use_memo=false,const TokenSink& sink={}){
         validate(input,n);
         reset();Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
         std::size_t position=0;
@@ -487,7 +488,9 @@ private:
         for(unsigned i=0;i<n;++i){
             auto next=Token(top_finite(logits,nv_));
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
-            out.tokens.push_back(next);out.content+=piece(next);
+            out.tokens.push_back(next);
+            const auto text=piece(next);out.content+=text;
+            if(sink&&!text.empty())sink(text);
             if(i+1<n){logits=feed(next);++out.decoded_tokens;}
         }
         out.decode_ms=elapsed(start);
@@ -790,7 +793,7 @@ private:
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
-                               const Observer& observe={}){
+                               const Observer& observe={},const TokenSink& sink={}){
         validate(input,n);
         const auto slots=executor.selected_slots(),hits=executor.gpu_slots();
         const auto uploads=executor.upload_bytes(),evictions=executor.evictions();
@@ -800,7 +803,7 @@ private:
         const auto memo_slots=executor.memo_slots(),op_lookups=executor.operation_lookups(),op_hits=executor.operation_hits();
         executor.begin_request();
         // Full query trace requires all prefill positions, not a restored KV prefix.
-        auto out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr);
+        auto out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink);
         const auto boundary=Clock::now();
         executor.finish_request();
         out.backfill_ms=elapsed(boundary);
@@ -831,17 +834,17 @@ private:
         return out;
     }
 public:
-    Completion complete_dense(const std::vector<Token>& input,unsigned n){
+    Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
         const auto before=dense_rax_?dense_rax_->launches():0;
         auto result=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n);
+            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},false,sink);
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
             if(trace.intervention.enabled()&&!trace.intervention.scan&&!trace.intervention.input_swap)
                 throw RequestError("fixed-resident cognition supports scan and input plans");
-            auto out=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n);}();
+            auto out=[&]{roots::rax2::cognition::Scope scope(trace);return generate(catalog_,nullptr,input,n,{},false,sink);}();
             trace.write(cognition_model_,dense_rax_?dense_rax_->launches()-before:0,bool(dense_rax_),dense_admission_reason_);
             return out;
         }();
@@ -910,9 +913,9 @@ public:
             <<" elastic_pool=no routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja"<<std::endl;
     }
-    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n){
+    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={}){
         auto out=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n);
+            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink);
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
@@ -931,7 +934,7 @@ public:
                 }
             }
             const auto before=executor.selected_slots();
-            auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n);}();
+            auto result=[&]{roots::rax2::cognition::Scope scope(trace);return generate_mapped(epoch,executor,input,n,{},sink);}();
             // Each mapped projection selects eight experts, independently
             // of how those experts are placed or whether memoization hit.
             const auto calls=(executor.selected_slots()-before)/8;
