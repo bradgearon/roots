@@ -376,7 +376,7 @@ int main(int argc,char** argv)try{
             else throw std::invalid_argument("unknown RAX option");
         }
         rt::plamo::ResidentOptions options;
-        if(app_profile){options.max_batch=512;options.memo_decode_only=true;options.sequence_lanes=4;}
+        if(app_profile){options.max_batch=512;options.memo_decode_only=true;options.sequence_lanes=4;options.prompt_memo_mib=64;}
         if(screen)options.sequence_lanes=screen;
         rt::plamo::Resident resident(argv[2],selection,budget,threads,context,std::cout,options);
         auto& s=resident.session();auto& execution=resident.execution();
