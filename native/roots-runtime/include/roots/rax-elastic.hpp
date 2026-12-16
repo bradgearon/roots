@@ -339,9 +339,9 @@ public:
     }
     const roots::rax2::operation_memo::HostMemo& operation_memo()const{return memo_;}
 #ifdef __linux__
-    bool open_operation_disk(const std::filesystem::path& path,uint64_t bytes,bool restore){return memo_.open_disk(path,bytes,restore);}
+    bool open_operation_disk(const std::filesystem::path& path,uint64_t bytes,bool restore,uint64_t route_seal){return memo_.open_disk(path,bytes,restore,route_seal);}
 #endif
-    bool commit_operation_disk(){return memo_.commit_disk();}
+    bool commit_operation_disk(uint64_t route_seal){return memo_.commit_disk(route_seal);}
     size_t restore_operation_memo(const std::vector<uint8_t>& profile,uint64_t tensors){return memo_.restore(profile,tensors);}
     std::vector<uint8_t> qualified_routes()const{
         namespace rp=roots::rax2::route_profile;
