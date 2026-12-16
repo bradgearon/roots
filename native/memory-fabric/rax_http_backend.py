@@ -426,6 +426,8 @@ class RaxDecoder:
                         metrics["worker_dma_wait_ms"] = float(data["worker_dma_wait_ms"])
                 for group in (("dense_memo_lookups", "dense_memo_hits", "dense_memo_bytes", "dense_memo_used_bytes"),
                               ("hybrid_calls", "hybrid_cpu_rows"),
+                              ("sparse_cache_bytes", "sparse_changed_blocks", "sparse_reused_blocks", "sparse_exceptional_blocks",
+                               "sparse_delta_words", "sparse_reused_words", "sparse_recomputed_words"),
                               ("delta_pairs", "delta_coordinates", "delta_changed", "delta_blocks", "delta_changed_blocks", "delta_exact_pairs", "delta_sparse_pairs")):
                     if any(k in data for k in group):
                         values = {k: int(data[k]) for k in group}
