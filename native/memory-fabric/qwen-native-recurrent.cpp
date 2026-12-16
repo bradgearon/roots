@@ -281,20 +281,53 @@ int main(int argc,char** argv){
         const bool memo_route=opts.rax_projection==t::rax_projection_policy::q8_1_ordered||
             std::any_of(opts.rax_shape_rules.begin(),opts.rax_shape_rules.end(),
                 [](const auto& rule){return rule.policy==t::rax_projection_policy::q8_1_ordered;});
-        size_t memo_mib=memo_route?64:0;
+        size_t memo_mib=memo_route?256:0;
         if(const auto* value=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB")){
             const std::string raw(value);size_t used=0;const auto n=std::stoull(raw,&used);
             require(!raw.empty()&&raw.front()!='-'&&used==raw.size()&&n<=SIZE_MAX/(1024ull*1024),"RAX operation memo budget");
             memo_mib=memo_route?size_t(n):0;
         }
-        exec.configure_rax_operation_memo(memo_mib*1024ull*1024);
+        if(memo_mib){
+            namespace rp=roots::rax2::persist;
+            std::string identity;
+            if(const char* key=std::getenv("ROOTS_RAX_AUDIO_IDENTITY"))identity=key;
+#ifdef _WIN32
+            if(identity.empty()){
+                const auto plan_path=std::filesystem::u8path(argv[2]);
+                const auto plan_bytes=std::filesystem::file_size(plan_path);
+                roots::rax2::fixture::Source plan_source(plan_path,plan_bytes),model_source(model,size);
+                rp::Sha hash;hash.source(plan_source,plan_bytes);
+                identity=rp::identity(model_source,size,"RAX_AUDIO_PROJECTION_V2|"+hash.finish());
+            }
+#endif
+            require(!identity.empty(),"RAX audio model/plan/build identity required");
+            int driver=0,runtime=0,device=0;cudaDeviceProp props{};
+            require(cudaDriverGetVersion(&driver)==cudaSuccess&&cudaRuntimeGetVersion(&runtime)==cudaSuccess&&
+                    cudaGetDevice(&device)==cudaSuccess&&cudaGetDeviceProperties(&props,device)==cudaSuccess,
+                    "RAX audio device identity");
+            std::filesystem::path directory=std::filesystem::u8path(argv[2]).parent_path()/"rax-operation-cache";
+            if(const char* local=std::getenv("LOCALAPPDATA"))
+                directory=std::filesystem::u8path(local)/"Roots"/"RaxModelCache"/"v1";
+            if(const char* root=std::getenv("ROOTS_RAX_PERSIST_DIR");root&&*root&&std::string_view(root)!="0")
+                directory=std::filesystem::u8path(root);
+            directory/="audio-projection-v2";directory/=identity;
+            directory/=("cuda-"+std::to_string(driver)+"-"+std::to_string(runtime)+"-"+
+                         std::to_string(props.major)+"-"+std::to_string(props.minor));
+            unsigned initial=16;
+            if(const char* value=std::getenv("ROOTS_RAX_OPERATION_MEMO_SLOTS")){
+                const std::string raw(value);size_t used=0;auto n=std::stoul(raw,&used);
+                require(used==raw.size()&&n>=16&&n<=4096,"RAX audio initial memo slots");initial=unsigned(n);
+            }
+            exec.configure_rax_operation_memo(memo_mib*1024ull*1024,directory,identity,initial);
+        }
         // Capture the cache-aware graphs with the live flag off so dummy
         // warmup vectors never consume slots.
         auto log_memo=[&]{
             if(!memo_mib)return;
             const auto s=exec.rax_operation_memo_stats();
             std::cerr<<"roots_audio_operation_memo=yes heads="<<heads<<" bytes="<<s.bytes
-                     <<" tensors="<<s.tensors<<" lookups="<<s.lookups<<" hits="<<s.hits<<"\n";
+                     <<" tensors="<<s.tensors<<" lookups="<<s.lookups<<" hits="<<s.hits
+                     <<" slots="<<s.slots<<" restored="<<s.restored<<" saved="<<s.saved<<"\n";
         };
 #endif
         std::cerr<<"qwen_rax_policy="<<t::rax_projection_name(opts.rax_projection)<<" heads="<<heads
@@ -380,7 +413,7 @@ int main(int argc,char** argv){
 #endif
         std::cerr<<"qwen_recurrent_ready=yes heads="<<heads<<" capacity="<<capacity<<" resident_bytes="<<total
                  <<" warm_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-warm_start).count()<<"\n";
-        std::cerr<<"qwen_operation_telemetry=v1\n";
+        std::cerr<<"qwen_operation_telemetry=v2\n";
         std::cout.write("RQT1",4).flush();
         std::vector<float> value(d),h(d),scores(vocab);
         // Optional native predictor controller: keep projected embedding
@@ -407,12 +440,14 @@ int main(int argc,char** argv){
             // Read-only telemetry snapshot; never writes to the GPU graph or KV.
             // Fixed little-endian u64 wire fields, including explicit build/budget.
             if(command=='I'){
-                std::array<uint64_t,9> counters{};
+                std::array<uint64_t,12> counters{};
 #ifdef ROOTS_TENSOR_RAX_RUNTIME
+                exec.checkpoint_rax_operation_memo();
                 const auto memo=exec.rax_operation_memo_stats();
                 counters[0]=1;counters[1]=memo_mib*1024ull*1024;
                 counters[2]=memo.bytes;counters[3]=memo.tensors;
                 counters[4]=memo.lookups;counters[5]=memo.hits;
+                counters[9]=memo.slots;counters[10]=memo.restored;counters[11]=memo.saved;
 #endif
                 counters[6]=total_rax_projections;counters[7]=total_memo_projections;
                 counters[8]=total_rax_fallbacks;
