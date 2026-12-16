@@ -3,6 +3,7 @@
 // qualified RAX CUDA library. All work retires before releasing leases.
 #pragma once
 #include "live-runtime-common.h"
+#include "../roots-llama/roots-kv-vmm.h"
 #include "fixture-source.h"
 #include "residency-policy.h"
 #include "adaptive-backfill.h"
@@ -595,7 +596,7 @@ static LoadedModel load_omitted(const char* path,const Catalog& catalog,llama_mo
         state.omitted_bytes==catalog.weight_bytes&&state.skipped_bytes==catalog.weight_bytes,"rank-three omission coverage");
     return out;
 }
-static Context make_context(llama_model* model,unsigned capacity,unsigned threads,unsigned batch_threads){
+static Context make_context(llama_model* model,unsigned capacity,unsigned threads,unsigned batch_threads,roots_kv_vmm_owner* kv_owner=nullptr){
     need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(model)),"context exceeds model training context");
     auto cp=llama_context_default_params();
     cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
@@ -603,6 +604,7 @@ static Context make_context(llama_model* model,unsigned capacity,unsigned thread
     // Expert-weight paging is independent; do not stage KV through host RAM.
     cp.offload_kqv=true;
     cp.n_threads=int(threads);cp.n_threads_batch=int(batch_threads);
+    roots_kv_vmm_owner_scope kv_scope(kv_owner);
     Context ctx(llama_init_from_model(model,cp),llama_free);
     need(bool(ctx)&&llama_get_memory(ctx.get()),"resident context allocation");
     return ctx;
