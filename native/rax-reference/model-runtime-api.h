@@ -90,6 +90,7 @@ class ResidentModel {
     std::string dense_profile_="stock";
     std::string cognition_model_;
     unsigned dense_gpu_layers_=0,dense_placement_epoch_=1;
+    unsigned paged_gpu_layers_=0,paged_model_layers_=0;
     static constexpr std::uint64_t dense_workspace_=256*policy::mib;
     std::uint64_t dense_gpu_charge_=0,dense_gpu_free_before_=0,dense_gpu_free_loaded_=0,dense_kv_charge_=0;
     // The owner outlives all ggml KV buffer views and physical mappings.
@@ -346,6 +347,67 @@ public:
             }
             return;
         }
+        // @auto may use all transformer layers when omission frees enough
+        // space. The old 30-layer suffix otherwise leaves ten Laguna blocks
+        // on CPU even though their large routed weights can be paged.
+        auto original_catalog=catalog_;
+        const auto original_mp=mp;
+        bool expanded_placement=false;
+        const auto* expand=std::getenv("ROOTS_RAX_PAGED_ALL_GPU");
+        if(catalog_.auto_budget&&catalog_.elastic_workers&&(!expand||std::string_view(expand)!="0")){
+            std::unique_ptr<gguf_context,decltype(&gguf_free)> metadata(
+                gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+            if(metadata){
+                const auto layers=roots::model::describe(metadata.get()).blocks;
+                if(layers&&layers<256&&unsigned(mp.n_gpu_layers)<layers+1){
+                    auto candidate=inspect_catalog(path,selection,layers+1,true);
+                    if(!candidate.fixed_resident()&&candidate.weight_bytes>=catalog_.weight_bytes){
+                        std::set<std::string> omitted;
+                        for(const auto& spec:candidate.specs)omitted.insert(spec.name);
+                        std::uint64_t core=0;
+                        for(int64_t i=0;i<gguf_get_n_tensors(metadata.get());++i)
+                            if(!omitted.count(gguf_get_tensor_name(metadata.get(),i)))
+                                core=policy::add_saturated(core,gguf_get_tensor_size(metadata.get(),i));
+                        const auto limits=policy::runtime_limits(limits_,rule_);
+                        const auto free=roots::rax2::dense_memory::sample(free_gpu()).available();
+                        // Conservative allowance for loader padding, KV and graphs;
+                        // preserve a useful expert pool, not merely a loadable model.
+                        const auto reserve=policy::add_saturated(limits.floor,512*policy::mib+
+                            std::uint64_t(capacity)*256*1024);
+                        const auto min_pool=std::max<std::uint64_t>(1024*policy::mib,candidate.weight_bytes/4);
+                        const auto required=policy::add_saturated(core,policy::add_saturated(reserve,min_pool));
+                        const bool fit=required<=free&&min_pool<=std::min(limits.cap,requested_);
+                        std::cout<<"rax_paged_placement_preflight=yes gpu_layers="<<layers
+                            <<" core_bytes="<<core<<" reserve_bytes="<<reserve<<" min_pool_bytes="<<min_pool
+                            <<" available_bytes="<<free<<" fits="<<(fit?"yes":"no")<<std::endl;
+                        if(fit){catalog_=std::move(candidate);mp.n_gpu_layers=int(layers+1);expanded_placement=true;}
+                    }
+                }
+            }
+        }
+        // The actual loader remains authoritative; if expanded placement
+        // fails, release it and keep the original suffix. No omitted weights
+        // may be used outside the exact chosen catalog.
+        auto start=Clock::now();
+        try{
+            loaded_=load_omitted(path,catalog_,mp);
+            if(expanded_placement){
+                const auto free=roots::rax2::dense_memory::sample(free_gpu()).available();
+                const auto floor=policy::runtime_limits(limits_,rule_).floor;
+                need(free>=policy::add_saturated(floor,1024*policy::mib),"expanded paged placement left insufficient pool headroom");
+            }
+        }catch(const std::exception& e){
+            if(!expanded_placement)throw;
+            loaded_=LoadedModel{};
+            catalog_=std::move(original_catalog);mp=original_mp;
+            std::cout<<"rax_paged_placement_retry=yes reason="<<e.what()<<std::endl;
+            loaded_=load_omitted(path,catalog_,mp);
+        }
+        paged_model_layers_=unsigned(llama_model_n_layer(loaded_.model.get()));
+        paged_gpu_layers_=std::min(paged_model_layers_,unsigned(mp.n_gpu_layers));
+        std::cout<<"rax_paged_placement=yes gpu_layers="<<paged_gpu_layers_
+            <<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
+        const double model_load_ms=elapsed(start);
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -364,9 +426,7 @@ public:
                 catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
             }
         }
-        auto start=Clock::now();loaded_=load_omitted(path,catalog_,mp);
-        const double model_load_ms=elapsed(start);
-        // Model metadata and non-expert tensors must exist before creating
+         // Model metadata and non-expert tensors must exist before creating
         // a llama context. The independent immutable expert RAM backing
         // can now be populated concurrently with the guard and KV setup.
         // Keep llama graph creation on the owning decode thread; the RAM
@@ -434,6 +494,14 @@ public:
 #ifdef _WIN32
         const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
         const char* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        std::string default_dir;
+        if(!dir&&(!explicit_archive||!*explicit_archive)){
+            if(const auto* local=std::getenv("LOCALAPPDATA")){
+                default_dir=(std::filesystem::path(local)/"Roots"/"RaxModelCache"/"v1").string();
+                dir=default_dir.c_str();
+            }
+        }
+        if(dir&&std::string_view(dir)=="0")dir=nullptr;
         const bool explicit_owner=explicit_archive&&*explicit_archive;
         if((dir&&*dir)||explicit_owner){
             try{
@@ -464,10 +532,10 @@ public:
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
                 if(ready_)persistent_->mark_profile_restored(ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes())));
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(numerical_build.empty()?"whole_host":"numerical_build")<<std::endl;
-            }catch(const std::exception&){
+            }catch(const std::exception& e){
                 persistent_.reset();
                 if(explicit_owner)throw; // never silently discard a selected package
-                std::cerr<<"rax_persistent_cache=no reason=initialization_failed\n";
+                std::cerr<<"rax_persistent_cache=no reason=initialization_failed detail="<<e.what()<<std::endl;
             }
         }
 #endif
@@ -1942,6 +2010,7 @@ public:
             MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get());
             ++epochs_;
             if(!qualified_){
+                executor.warm_ready_profile();
                 qualify(epoch,executor);
                 if(persistent_)try{
                     executor.restore_operations();
@@ -1980,6 +2049,7 @@ public:
             <<" kv_buffers="<<kv.buffers<<" kv_fallback_buffers="<<kv.fallback_buffers
             <<" context_capacity="<<capacity_<<" vocab="<<nv_
             <<" model_route=paged_routed expert_count="<<catalog_.experts()<<" active_experts="<<catalog_.active_experts()
+            <<" gpu_layers="<<paged_gpu_layers_<<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()
             <<" ram_packed_bytes="<<backing_->stored_bytes()<<" ram_logical_bytes="<<catalog_.weight_bytes
             <<" rcp_compressed_experts="<<backing_->compressed_experts()

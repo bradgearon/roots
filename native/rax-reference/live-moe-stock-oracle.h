@@ -11,6 +11,7 @@ class StockKernelExecutor final:public Executor{
     ggml_cgraph* graph_=nullptr;
     ggml_tensor weight_{},out_{};
     std::uint64_t nodes_=0,uploaded_=0;
+    bool full_upload_=false;
     void cleanup()noexcept{
         if(backend_){ggml_backend_synchronize(backend_);ggml_backend_free(backend_);backend_=nullptr;}
         if(weights_){ggml_backend_buffer_free(weights_);weights_=nullptr;}
@@ -37,6 +38,8 @@ class StockKernelExecutor final:public Executor{
 public:
     StockKernelExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans):catalog_(catalog){
+        const auto* full=std::getenv("ROOTS_RAX_FULL_STOCK_ORACLE");
+        full_upload_=catalog.compact||(full&&std::string_view(full)=="1");
         need(spans.size()>=catalog.specs.size()*catalog.experts(),"oracle source coverage");
         for(std::size_t i=0;i<catalog.specs.size();++i){
             const auto& spec=catalog.specs[i];
@@ -68,7 +71,7 @@ public:
     }
     ~StockKernelExecutor()override{cleanup();}
     StockKernelExecutor(const StockKernelExecutor&)=delete;StockKernelExecutor& operator=(const StockKernelExecutor&)=delete;
-    void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan&)override{
+    void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& plan)override{
         need(cuda0(b)&&t&&t->src[0]&&roots_rct_omitted(t->src[0]),"oracle source");
         std::size_t i=0;while(i<catalog_.specs.size() && &catalog_.specs[i]!=&spec)++i;
         need(i<slabs_.size(),"oracle tensor identity");
@@ -82,7 +85,9 @@ public:
         need(weight_.type==original->type&&ggml_are_same_shape(&weight_,original)&&
             ggml_are_same_stride(&weight_,original)&&ggml_nbytes(&weight_)==spec.weight_bytes&&
             ggml_nbytes(original)==spec.weight_bytes,"oracle original weight layout");
-        // Full original tensor, no compact remapping or RAX arithmetic.
+        // Retain original tensor dimensions and original router IDs. Only
+        // the expert slices selected by MUL_MAT_ID need to be initialized.
+        // Full upload remains available as a separate diagnostic control.
         const void* raw=slabs_[i];
         if(!raw){
             need(catalog_.compact&&encoded_.size()==catalog_.specs.size()*catalog_.experts(),"oracle compact source coverage");
@@ -94,16 +99,32 @@ public:
             }
             raw=expanded_.data();
         }
-        ggml_backend_tensor_set(&weight_,raw,0,mem::host_size(spec.weight_bytes));
+        if(full_upload_){
+            ggml_backend_tensor_set(&weight_,raw,0,mem::host_size(spec.weight_bytes));
+            uploaded_+=spec.weight_bytes;
+        }else{
+            std::vector<std::int32_t> ids(plan.slots);
+            ggml_backend_tensor_get(t->src[2],ids.data(),0,plan.id_bytes);
+            std::sort(ids.begin(),ids.end());
+            ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+            for(auto id:ids){
+                need(id>=0&&unsigned(id)<spec.experts,"oracle selected expert ID");
+                const auto offset=std::uint64_t(id)*spec.expert_bytes;
+                ggml_backend_tensor_set(&weight_,static_cast<const std::uint8_t*>(raw)+offset,
+                    mem::host_size(offset),mem::host_size(spec.expert_bytes));
+                uploaded_+=spec.expert_bytes;
+            }
+        }
         out_=*t;out_.src[0]=&weight_;
         need(!roots_rct_omitted(out_.src[0])&&ggml_backend_supports_op(backend_,&out_),"oracle stock operation");
         need(ggml_backend_graph_compute(backend_,graph_)==GGML_STATUS_SUCCESS,"oracle stock projection failed");
-        ++nodes_;uploaded_+=spec.weight_bytes;
+        ++nodes_;
     }
     void report()const{
         need(nodes_>0,"oracle projection coverage");
         std::cout<<"rax_moe_stock_oracle=yes native_stock_nodes="<<nodes_
             <<" uploaded_reference_bytes="<<uploaded_<<" ordinary_ggml_kernel=yes"
+            <<" upload_mode="<<(full_upload_?"full_tensor":"selected_expert_slices")
             <<" full_stock_model_at_candidate_placement=no"<<std::endl;
     }
 };

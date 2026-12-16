@@ -283,7 +283,9 @@ inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
         return false;
     }
     last_executable=e.entry?e.entry->name.c_str():nullptr;
-    if(++e.launches==1||e.launches%1024==0){
+    const auto launches=++e.launches;
+    static const bool trace_dispatch=[] {const auto* p=std::getenv("ROOTS_RAX_NATIVE_TRACE_DISPATCH");return p&&std::string_view(p)=="1";}();
+    if(launches==1||(trace_dispatch&&launches%1024==0)){
         const bool tiled=fused&&e.shape.dense&&e.shape.type==8;
         std::fprintf(stderr,"rax_native_dispatch=yes rows=%u cols=%u launches=%llu fused=%s preparation_launches=%u route=%s type=%u variant=%s\n",
             e.shape.rows,e.shape.cols,static_cast<unsigned long long>(e.launches),fused&&!tiled?"yes":"no",fused&&!tiled?0u:1u,e.shape.dense?"dense":"routed",e.shape.type,
