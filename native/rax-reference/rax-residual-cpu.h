@@ -229,7 +229,13 @@ class AdaptiveProjection {
     std::vector<unsigned char> reference_;
     std::map<std::tuple<unsigned,unsigned,unsigned,unsigned>,bool> routes_;
     uint64_t residual_calls_=0,qualified_=0;
+    bool stable_=false;
+    unsigned route_bucket(unsigned tokens)const{unsigned bucket=1;if(!stable_)while(bucket<tokens)bucket*=2;return bucket;}
+    bool candidate_shape(const runtime::Plan& p,unsigned tokens)const{
+        return has_residual_dot()&&uint64_t(p.rows)*p.cols*(stable_?1:tokens)>=262144;
+    }
 public:
+    void stable_routes(bool enabled){if(stable_!=enabled){stable_=enabled;routes_.clear();}}
     const route_profile::Routes& routes()const{return routes_;}
     bool restore_routes(const route_profile::Routes& routes){
         for(auto& [k,fast]:routes){
@@ -237,15 +243,23 @@ public:
             auto [type,rows,cols,tokens]=k;
             if(fast&&(!has_residual_dot()||(type!=2&&type!=3&&type!=8&&type!=12&&type!=13&&type!=14)))return false;
         }
-        routes_=routes;return true;
+        if(!stable_)routes_=routes;
+        else{
+            // Probe profiles can contain several batch buckets. Prefer
+            // the first (single-token) measurement for each family; never
+            // change its numerical route just because the batch changes.
+            routes_.clear();
+            for(auto& [k,fast]:routes){auto [type,rows,cols,tokens]=k;routes_.try_emplace(std::make_tuple(type,rows,cols,1),fast);}
+        }
+        return true;
     }
     uint64_t residual_calls()const{return residual_calls_;}uint64_t qualified()const{return qualified_;}
     // A reduced set of independent token rows must retain the original
     // numerical route; requalifying against its smaller batch could select
     // a different approximation. A missing decision is not yet memoable.
     std::optional<bool> qualified_route(const runtime::Plan& p,unsigned tokens)const{
-        if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144)return false;
-        unsigned bucket=1;while(bucket<tokens)bucket*=2;
+        if(!candidate_shape(p,tokens))return false;
+        const auto bucket=route_bucket(tokens);
         auto it=routes_.find(std::make_tuple(p.type,p.rows,p.cols,bucket));
         if(it!=routes_.end())return it->second;
         if(routes_.size()>=route_profile::max_routes)return false;
@@ -260,12 +274,12 @@ public:
     bool run(const runtime::Plan& p,std::span<const unsigned char> w,std::span<const unsigned char> x,
              std::span<unsigned char> y,unsigned tokens,RowWorkers& workers){
         auto exact=[&]{submit_fp32(p,w,x,y,tokens,workers);};
-        if(!has_residual_dot()||uint64_t(p.rows)*p.cols*tokens<262144){exact();return false;}
+        if(!candidate_shape(p,tokens)){exact();return false;}
         // The exact same packed arithmetic is used at every length in a
         // power-of-two batch bucket (single-token decode is independent).
         // Qualify one full real shape per bucket instead of evaluating
         // every matrix twice whenever a sentence is one token longer.
-        unsigned bucket=1;while(bucket<tokens)bucket*=2;
+        const auto bucket=route_bucket(tokens);
         auto key=std::make_tuple(p.type,p.rows,p.cols,bucket);auto it=routes_.find(key);
         auto fast=[&]{return submit_residual(p,w,x,y,tokens,workspace_,workers);};
         if(it!=routes_.end()){
