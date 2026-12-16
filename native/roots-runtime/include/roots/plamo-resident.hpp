@@ -186,6 +186,7 @@ struct ResidentOptions {
     unsigned max_batch=2048;
     bool memo_decode_only=false;
     unsigned sequence_lanes=1;
+    unsigned prompt_memo_mib=32;
 };
 class Resident {
 #ifdef ROOTS_MOBILE_VULKAN
@@ -225,7 +226,7 @@ class Resident {
             model_id_=cache::content_id(path,cache_root_,log);dir.check_source();
             auto binary_id=options.build_identity.empty()?cache::content_id("/proc/self/exe",cache_root_,log):options.build_identity;
             std::ostringstream config;
-            config<<"ROOTS-DENSE-RAX-CACHE-5|"<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<options.sequence_lanes<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
+            config<<"ROOTS-DENSE-RAX-CACHE-6|"<<options.prompt_memo_mib<<'|'<<options.max_batch<<'|'<<options.memo_decode_only<<'|'<<options.sequence_lanes<<'|'<<model_id_<<'|'<<binary_id<<'|'<<selection<<'|'<<context<<'|'<<workers_;
             const char* exact=std::getenv("ROOTS_RAX_CPU_FP32");
             const char* gemm=std::getenv("ROOTS_RAX_VK_GEMM");
             const char* shared=std::getenv("ROOTS_RAX_VK_SHARED_REDUCTION");
@@ -414,7 +415,7 @@ public:
         const auto disk_reserve=desired>=3*(route_reserve+256*1024)?desired:0;
         queue_budget_=disk_reserve/3;
         const auto available=spare-disk_reserve;
-        prompt_limit_=std::min(cache_limit("ROOTS_RAX_PROMPT_MEMO_MIB",32*ep::mib),available/3);
+        prompt_limit_=std::min(cache_limit("ROOTS_RAX_PROMPT_MEMO_MIB",uint64_t(std::clamp(options.prompt_memo_mib,1u,64u))*ep::mib),available/3);
         operation_limit_=std::min(cache_limit("ROOTS_RAX_OPERATION_MEMO_MIB",48*ep::mib),available-prompt_limit_);
         if(queue_budget_){
             prompt_limit_=std::min<uint64_t>(prompt_limit_,queue_budget_-256);
@@ -453,7 +454,7 @@ public:
         session_=std::make_unique<Session>(path,owner_,"ram",*provider_,context,batch,
             [this](isa::dtype type,uint64_t cols){return placement_->endpoint(type,cols);},false,profile.lanes);
         if(prompt_limit_)session_->enable_prompt_memo(mem::host_size(prompt_limit_));
-        provider_->enable_operation_memo(mem::host_size(operation_limit_),options.memo_decode_only);
+        provider_->enable_operation_memo(mem::host_size(operation_limit_),options.memo_decode_only,profile.lanes);
         if(pool_->gpu_used&&pool_->ram_used)route_="roots-rax-elastic-cpu-vulkan";
         if(!pool_->gpu_used)route_="roots-rax-cpu";
         log<<"roots_rax_resident_loaded=yes ram_weight_bytes="<<pool_->ram_used

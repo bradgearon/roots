@@ -139,7 +139,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
         AndroidLogBuffer buffer;std::ostream log(&buffer);
         // 512 is a workload cap, not a context limit. Long inputs still
         // prefill in the largest fitting chunks without a 2048-token arena.
-        plamo::ResidentOptions options{directory,build_identity(),512,true,4};
+        plamo::ResidentOptions options{directory,build_identity(),512,true,4,64};
         // Retain the old translation contract: up to 3000 prompt tokens
         // plus 512 output tokens. No fixed 512-token CLI smoke-test limit.
         unsigned context=4096;
@@ -276,8 +276,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
                 if(!e->ExceptionCheck())e->CallVoidMethod(listener,done,jint(ids[base+lane]),payload,timings);
                 e->DeleteLocalRef(timings);e->DeleteLocalRef(payload);
                 if(e->ExceptionCheck())throw std::runtime_error("RAX batch completion callback");
-                __android_log_print(ANDROID_LOG_INFO,tag,"sequence_complete lane=%zu prompt_tokens=%zu reused=%u generated_tokens=%zu prefill_ms=%.3f decode_ms=%.3f first_token_ms=%.3f streamed_prefixes=%zu",
-                    lane,result.prompt_tokens.size(),result.prefill_tokens_reused,result.tokens.size(),result.prefill_ms,result.decode_ms,result.first_token_ms,prefix_count[lane]);
+                __android_log_print(ANDROID_LOG_INFO,tag,"sequence_complete lane=%zu prompt_tokens=%zu reused=%u generated_tokens=%zu prefill_ms=%.3f decode_ms=%.3f first_token_ms=%.3f streamed_prefixes=%zu computed_prefill_tokens=%zu cache_restore_ms=%.3f cache_save_ms=%.3f",
+                    lane,result.prompt_tokens.size(),result.prefill_tokens_reused,result.tokens.size(),result.prefill_ms,result.decode_ms,result.first_token_ms,prefix_count[lane],result.prompt_tokens.size()-result.prefill_tokens_reused,result.cache_restore_ms,result.cache_save_ms);
             };
             auto results=resident->complete_many(std::span<const std::string>(prompts).subspan(base,count),
                 std::span<const unsigned>(limits).subspan(base,count),emit,finish);
@@ -285,8 +285,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_wds_sixstars_contextoverlay_RootsRaxT
             for(const auto& x:results){generated+=x.tokens.size();reused+=x.prefill_tokens_reused;prompt_count+=x.prompt_tokens.size();}
             const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
             used=true;
-            __android_log_print(ANDROID_LOG_INFO,tag,"screen_batch sequences=%zu backend=%s prompt_tokens=%zu reused=%zu generated_tokens=%zu elapsed_ms=%.3f aggregate_tokens_per_second=%.3f operation_hits=%llu/%llu cpu_rows=%llu gpu_dispatches=%llu projection_cpu_ms=%.3f projection_gpu_ms=%.3f attention_ms=%.3f persistence_enqueue_ms=%.3f",
-                count,resident->route().c_str(),prompt_count,reused,generated,elapsed,elapsed>0?1000*generated/elapsed:0,
+            __android_log_print(ANDROID_LOG_INFO,tag,"screen_batch sequences=%zu backend=%s prompt_tokens=%zu reused=%zu computed_prefill_tokens=%zu generated_tokens=%zu elapsed_ms=%.3f aggregate_tokens_per_second=%.3f operation_hits=%llu/%llu cpu_rows=%llu gpu_dispatches=%llu projection_cpu_ms=%.3f projection_gpu_ms=%.3f attention_ms=%.3f persistence_enqueue_ms=%.3f",
+                count,resident->route().c_str(),prompt_count,reused,prompt_count-reused,generated,elapsed,elapsed>0?1000*generated/elapsed:0,
                 (unsigned long long)(exec.operation_memo().hits()-hits),(unsigned long long)(exec.operation_memo().lookups()-lookups),
                 (unsigned long long)(exec.cpu_rows()-cpu),(unsigned long long)(exec.gpu_calls()-gpu),exec.cpu_ms()-cpu_ms,
                 exec.gpu_ms()-gpu_ms,resident->session().model().attention_ms()-attention,results.front().persist_ms);

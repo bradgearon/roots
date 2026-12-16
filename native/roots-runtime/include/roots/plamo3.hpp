@@ -483,19 +483,29 @@ public:
         if(logits){std::memcpy(state+at,logits->data(),logits->size()*4);at+=logits->size()*4;}
         return at;
     }
-    bool restore_checkpoint(unsigned pos,const unsigned char* state,size_t bytes,std::vector<float>& logits,unsigned lane=0){
+    // A saved KV state can be sliced to an earlier exact prefix only
+    // while every required row is still retained in every layer.
+    bool reusable_checkpoint(unsigned stored,unsigned pos)const noexcept{
+        if(!pos||pos>stored||stored>c_.context)return false;
+        for(auto& l:layer_)
+            if(pos<stored&&stored>l.ring)return false;
+        return true;
+    }
+    bool restore_checkpoint_prefix(unsigned stored,unsigned pos,const unsigned char* state,size_t bytes,std::vector<float>& logits,unsigned lane=0){
         if(lane>=positions_.size())return false;
         bool has_logits=false;
-        if(!checkpoint_valid(pos,state,bytes,&has_logits))return false;
+        if(!reusable_checkpoint(stored,pos)||!checkpoint_valid(stored,state,bytes,&has_logits))return false;
+        const bool terminal=has_logits&&stored==pos;
         // Validate the terminal logit payload before altering any live KV.
         logits.clear();
-        if(has_logits){
+        if(terminal){
             logits.resize(embedding_.rows);std::memcpy(logits.data(),state+bytes-logits.size()*4,logits.size()*4);
             if(std::any_of(logits.begin(),logits.end(),[](float x){return !std::isfinite(x);}))return false;
         }
         size_t at=8;const uint64_t row_bytes=uint64_t(c_.head)*4;
         for(unsigned i=0;i<c_.layers;++i){
             const auto& l=layer_[i];const unsigned active=std::min(pos,l.ring),first=(pos-active)%l.ring;
+            const unsigned saved=std::min(stored,l.ring);
             for(const auto* ref:{&key_ref(l,lane),&value_ref(l,lane)})for(unsigned j=0;j<c_.kv[i];++j){
                 const uint64_t base=uint64_t(j)*l.stride;
                 auto upload=[&](unsigned slot,unsigned n){
@@ -506,10 +516,14 @@ public:
                     at+=count;
                 };
                 const auto n=std::min(active,l.ring-first);upload(first,n);upload(0,active-n);
+                at+=mem::host_size(uint64_t(saved-active)*row_bytes);
             }
         }
         positions_[lane]=pos;
-        return at+(has_logits?logits.size()*4:0)==bytes;
+        return at+(has_logits?embedding_.rows*4:0)==bytes;
+    }
+    bool restore_checkpoint(unsigned pos,const unsigned char* state,size_t bytes,std::vector<float>& logits,unsigned lane=0){
+        return restore_checkpoint_prefix(pos,pos,state,bytes,logits,lane);
     }
     void reset(unsigned lane=0){positions_.at(lane)=0;} // stale KV rows are never selected by the new sequence.
     using LayerProgress=std::function<void(unsigned,unsigned)>;
@@ -604,12 +618,30 @@ class Session {
         if(!model_.checkpoint_possible(pos,lane))return;
         try{
             const auto bytes=model_.checkpoint_bytes(pos,logits!=nullptr);
+            if(memo.touch_exact(ids,pos,bytes))return;
             if(memo.prepare(ids,pos,bytes,logits!=nullptr)){
                 if(memo.commit(model_.save_checkpoint(pos,memo.write_data(),bytes,logits,lane),checkpoint_revision_+1)){
                     ++checkpoint_revision_;if(persist_)persist_(*memo.selected());
                 }
             }
         }catch(const std::bad_alloc&){memo.clear();}
+    }
+    size_t restore_longest(const std::vector<int32_t>& ids,std::vector<float>& logits,unsigned lane,size_t already=0){
+        if(!prefixes_)return 0;
+        auto usable=[&](size_t stored,size_t pos){return model_.reusable_checkpoint(unsigned(stored),unsigned(pos));};
+        auto a=prefixes_->match_shared(ids,false,usable);
+        auto b=complete_prompts_->match_shared(ids,true,usable);
+        auto* entry=b>=a?complete_prompts_->selected():prefixes_->selected();
+        auto count=std::max(a,b);
+        if(count<=already||!entry)return 0;
+        if(model_.restore_checkpoint_prefix(unsigned(entry->prefix_size()),unsigned(count),entry->data(),entry->state_size(),logits,lane)&&
+            (count<ids.size()||!logits.empty())){++prompt_hits_;return count;}
+        return 0;
+    }
+    static size_t common_prefix(const std::vector<int32_t>& a,const std::vector<int32_t>& b){
+        size_t i=0,end=std::min(a.size(),b.size());
+        while(i<end&&a[i]==b[i])++i;
+        return i;
     }
 public:
     Session(const std::filesystem::path& path,mem::fabric& f,const std::string& endpoint,mixed::TensorProvider& provider,unsigned context,unsigned batch_limit=32,
@@ -677,13 +709,9 @@ public:
                     auto h=tokenizer_.encode(std::string_view(prompts[i]).substr(0,at+msg.size()),true,true);
                     if(h.size()<l.ids.size()&&std::equal(h.begin(),h.end(),r.prompt_tokens.begin()))l.header=h.size();
                 }
-                auto a=prefixes_->match(l.ids),b=complete_prompts_->match(l.ids,true);
-                auto* entry=b>=a?complete_prompts_->selected():prefixes_->selected();
-                auto count=std::max(a,b);
-                if(count&&entry&&model_.restore_checkpoint(unsigned(count),entry->data(),entry->state_size(),l.logits,unsigned(i))&&
-                   (count<l.ids.size()||!l.logits.empty())){
-                    l.pos=count;r.prefill_tokens_reused=unsigned(count);++prompt_hits_;
-                }else{model_.reset(unsigned(i));l.logits.clear();}
+                auto count=restore_longest(l.ids,l.logits,unsigned(i));
+                if(count){l.pos=count;r.prefill_tokens_reused=unsigned(count);}
+                else{model_.reset(unsigned(i));l.logits.clear();}
             }
             r.cache_restore_ms=ms(start);
         }
@@ -712,7 +740,18 @@ public:
             inputs.clear();indices.clear();pending.clear();
             for(size_t i=0;i<n;++i){
                 auto& l=lanes[i];auto& r=results[i];if(l.finished)continue;
-                if(l.pos<l.ids.size()){pending.push_back(i);continue;}
+                if(l.pos<l.ids.size()){
+                    // A neighbor may have created a new reusable checkpoint
+                    // during the preceding packed projection. Restore it
+                    // before allocating more work to this lane.
+                    if(prefixes_){
+                        auto t=clock::now();
+                        auto count=restore_longest(l.ids,l.logits,unsigned(i),l.pos);
+                        if(count>l.pos){r.prefill_tokens_reused+=unsigned(count-l.pos);l.pos=count;}
+                        r.cache_restore_ms+=ms(t);
+                    }
+                    if(l.pos<l.ids.size()){pending.push_back(i);continue;}
+                }
                 ready(i);
                 need(!l.logits.empty(),"missing sequence logits");
                 auto next=uint32_t(std::max_element(l.logits.begin(),l.logits.end())-l.logits.begin());
@@ -739,6 +778,22 @@ public:
                 if(!budget)break;
                 auto& l=lanes[i];auto& r=results[i];
                 const size_t count=std::min(l.ids.size()-l.pos,budget);
+                // If another scheduled prompt will produce a usable shared
+                // prefix, defer this lane instead of projecting those rows
+                // twice. The next iteration can restore its checkpoint.
+                bool shared=false;
+                if(prefixes_)for(size_t j=decode_count;j<inputs.size();++j){
+                    auto& lead=lanes[indices[j]];
+                    const auto end=lead.pos+inputs[j].tokens.size();
+                    auto common=std::min(common_prefix(l.ids,lead.ids),end);
+                    if(common==l.ids.size()&&!(common==lead.ids.size()&&end==common))--common;
+                    if(common>l.pos&&common-l.pos>=4&&model_.reusable_checkpoint(unsigned(end),unsigned(common))){
+                        const auto bytes=model_.checkpoint_bytes(unsigned(end),end==lead.ids.size());
+                        const auto cap=end==lead.ids.size()?complete_prompts_->limit():prefixes_->limit();
+                        if(bytes+end*sizeof(int32_t)<=cap){shared=true;break;}
+                    }
+                }
+                if(shared)continue;
                 inputs.push_back({unsigned(i),std::span<const uint32_t>(r.prompt_tokens).subspan(l.pos,count),l.pos+count==l.ids.size()});
                 indices.push_back(i);budget-=count;
             }
@@ -790,13 +845,9 @@ public:
         }
         size_t reused=0;
         if(prefixes_){
-            const auto n=prefixes_->match(ids),m=complete_prompts_->match(ids,true);
-            auto* selected=m>=n?complete_prompts_->selected():prefixes_->selected();
-            const auto count=std::max(n,m);
-            if(count&&selected&&model_.restore_checkpoint(unsigned(count),selected->data(),selected->state_size(),logits)&&
-               (count<ids.size()||!logits.empty())){
-                reused=count;r.prefill_tokens_reused=unsigned(count);++prompt_hits_;
-            }else{model_.reset();logits.clear();}
+            reused=restore_longest(ids,logits,0);
+            if(reused)r.prefill_tokens_reused=unsigned(reused);
+            else{model_.reset();logits.clear();}
         }
         r.cache_restore_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
         notify("prefill",reused,r.prompt_tokens.size());
