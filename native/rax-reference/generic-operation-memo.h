@@ -22,6 +22,8 @@ struct View {
     bool retain=false;
     // Device-local directory: avoid PCIe reads for ordinary misses.
     std::uint32_t* fingerprints=nullptr;
+    // Optional device-local, decaying reuse scores for adaptive tensor tables.
+    std::uint32_t* scores=nullptr;
     bool eligible(std::size_t nx,std::size_t ny)const noexcept{
         const auto n=extent(nx,ny);
         return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;
