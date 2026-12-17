@@ -51,7 +51,9 @@ internal sealed partial class DesktopMeshService
 
     async Task<PoeticPrepared> PrepareDevelopmentModelAsync(IntelligenceMappings mappings,string need,CancellationToken ct)
     {
-        var mapping=need==IntelligenceNeeds.DevelopmentSpark?ProgrammingModel.Resolve(mappings):mappings.Resolve(need);
+        if(need==IntelligenceNeeds.DevelopmentSpark)
+            return ProgrammingModel.Resolve(mappings).LeaseMetadata();
+        var mapping=mappings.Resolve(need);
         if(mapping==null||mapping.Backend!=IntelligenceModelMapping.Native||string.IsNullOrWhiteSpace(mapping.ModelPath))
             throw new ArgumentException("Configure an explicit local model for "+need+".");
         // Numerical cache export is deliberately exact here. Do not
@@ -392,7 +394,9 @@ internal sealed partial class DesktopMeshService
         var mappings=GetIntelligenceMappings();
         diagnostics.Write("preflight","Resolving programming model mapping.");
         var spark=await PrepareDevelopmentModelAsync(mappings,IntelligenceNeeds.DevelopmentSpark,caller);
-        bool rootsProgramming=RootsRuntimeExecutable.IsRoots(spark.Settings.EnginePath);
+        bool rootsProgramming=RootsRaxPipeProcess.IsHost(spark.Settings.EnginePath);
+        if(rootsProgramming)diagnostics.Write("preflight","Direct native RAX provider: "+spark.Settings.EnginePath+
+            " · model "+spark.Settings.ModelPath+" · no legacy provider validation.");
         if(rootsProgramming&&(request.OperationGrants is {Length:>0}||options.AdvisorPeer!=null||
             options.NativeThinking||request.Reasoning?.MeasureUncertainty==true||request.RetainUnderstandingCache))
             throw new ArgumentException("Roots Programming Lotus currently supports local execution and RAX memoization; legacy remote design, token probes and exported KV are not available.");
