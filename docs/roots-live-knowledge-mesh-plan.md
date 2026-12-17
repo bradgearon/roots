@@ -141,28 +141,111 @@ and correctness separately. Compare stock, unchanged mesh, same-route
 cold/warm/restart and service-delayed runs on actual GGUF, not fixtures alone.
 No claim of twofold or 400 t/s until measured.
 
-## Implementation status
+## Implementation status (phases 1–3 increments)
 
-Phase 1 implemented in the fixed-resident C++ owner and trusted local
-RaxDecoder parent: opt-in ROOTS_RAX_LIVE_KNOWLEDGE=1, request-scoped inbox,
-literal evidence ingestion at retired token boundaries, actual token history,
-bounded reserve, publication receipts, and completion accounting. Local
-providers call complete_live(body, reserve_tokens, retrieve, on_token=None);
-retrieve receives a publish(source, content) function. A successful publish
-means sent; only the returned receipt proves consumption. Token callbacks are
-provisional. The provider may perform authorized local/remote retrieval but
-the native host does not grant network permission or expose a public endpoint.
+### Phase 1 — native live ingestion
 
-Build rax-live-knowledge-check and roots-rax-host. The test
-tests/rax-live-knowledge-check.py uses a real GGUF and a loopback HTTP service
-that returns evidence only after generated tokens have been streamed. It
-checks publication at a nonzero generation boundary and same-route baseline
-prefix parity; later tokens must differ. Portable C++ test compiled and executed successfully using GCC C++20,
-with exact Git blob matches for live-knowledge.h (4a7a96b),
-live-knowledge-check.cpp (5168abf), and portable-sha256.h (6409daf).
-Result: rax_live_knowledge_check=passed scope=yes ordering=yes dedup=yes
-retirement=yes. Actual native CUDA build and GGUF test are not yet run.
-Phases 2–8 remain open: canonical
-page-write binding, Lotus/Axon service wiring and model-issued intent,
-precomputed cross-context fusion, correction/fork replay, cold-tier lookup,
-Arc integration and distributed attention.
+One shared ResidentModel::generate path accepts request-scoped external
+text across dense, routed_resident and paged_routed GGUF owners. Paged
+MoE accounting includes every additional evidence token's expert work;
+the private transport retains the inbox across an expert-pool resize.
+Ordinary commands do not start the reader unless live mode is enabled.
+The opt-in is ROOTS_RAX_LIVE_KNOWLEDGE=1. The owner appends literal tokens
+only at retired boundaries, preserving exact fed order and returning
+content-digest/position receipts. External text remains untrusted.
+Local providers use complete_live(body, reserve_tokens, retrieve, on_token).
+Provider publication is asynchronous; a receipt, not a queued result,
+proves that the model consumed it. Output already streamed is provisional.
+
+### Phase 2 — actual slot index and portable relocation leases
+
+The pinned b11960 llama cache get_n_kv hook runs after actual apply_ubatch,
+not speculative prepare or init_full. The CUDA VMM owner registers real
+K/V layer tensors and physical cells, records logical positions, assigns
+fresh generations before writes, and retires pending rows only after
+successful synchronized decode. It resolves only retired, mapped native
+row spans for the current generation. Sequence clear/edit/shift/restore
+invalidates the affected cache group conservatively (including speculative
+SWA purges); this can lose index coverage, never authorize stale bytes.
+Owner destruction invalidates the native tensor pointers. The row API
+is owner-local; no network pointers. Index is opt-in via ROOTS_RAX_KV_INDEX=1
+or live knowledge. It is limited to existing eligible contiguous,
+single-stream, nontransposed CUDA VMM K/V groups. Native index records are
+aggregate layer rows, not sealed per-head canonical content digests.
+
+The existing kv-live-cache Service now also owns a ReferenceDirectory
+for verified sealed pages: independent content generation and location
+version; compare-and-swap relocation; backing leases that keep old
+storage alive; generation tombstones; content/policy validation through
+existing Service::bind. A relocation is allowed only after the owner
+verifies the new backing against the same canonical content/positions.
+This is a portable reference contract, not yet a native DMA migration
+implementation. Connecting actual retired rows to canonical per-head
+content/dependency digests, live backing leases, restore reindexing,
+device snapshots, physical relocation and GPU attention/RAX consumers
+remains open. Do not substitute a logical row observation for a content
+digest or export a raw tensor pointer. No new authoritative KV allocator.
+
+### Phase 3 — explicit service/Axon relay
+
+The Python loopback RAX adapter now offers authenticated, opt-in
+/roots/live-knowledge/open, /complete, /publish and /cancel under
+/roots/live-knowledge. Requires ROOTS_RAX_LIVE_KNOWLEDGE=1 and an explicitly
+configured nonempty ROOTS_RESIDENT_API_KEY; normal no-key inference is
+unchanged. No browser Origin/Referer, remote URI, path or pointer accepted.
+One native model owner remains serialized; a bounded concurrent HTTP
+ingress queues source-labelled evidence during its execution. Open returns
+a scoped random request identifier; complete accepts request, reserve_tokens
+and completion; publish accepts request, source and content; cancel closes
+only ingress, not the already-running native generation. Deadline, byte
+and event bounds, request retirement and late rejection are enforced.
+A provider may use any explicitly authorized service or Internet client
+and publish retrieved text; the native model does not obtain credentials
+or arbitrary network access.
+
+The Roots host's existing Cognitive Lotus route now exposes an explicitly
+local authenticated /lotus/cognitive/live-knowledge relay taking request,
+address, after. It uses existing OpenCognitiveAsync, private Axon capability
+and TLS/journal correlation to read an authorized page of events; forwards
+only Output events, UTF-8 bounded and source-labelled, to the configured
+local RAX broker (ROOTS_RAX_PORT, default 18083). Rechecks private scope
+before sending, no arbitrary destination. Return queued count/cursor,
+not consumption. Actual remote two-peer qualification and model-originated
+retrieval intent/capability scheduler remain open. The existing Cognitive
+journal is authoritative, not the transient broker.
+
+### Qualification and cross-model matrix
+
+Portable tests run locally on exact committed Git blobs:
+- rax-live-knowledge-check: passed previously (ordering, dedup, retirement).
+- rax-kv-row-directory-check: GCC C++17 pass (staged, retired, stale, reset).
+  Exact blob hashes 5aa089e / 0160da5.
+- rax-live-knowledge-broker-check.py: Python pass (scope, concurrency,
+  close and late rejection). Exact blob hashes 52c5414 / f8f4606.
+
+Build and run rax-kv-index-archive-check for canonical relocation,
+backing lease, mutation rejection, tombstone and persistence tests;
+roots-rax-host --verify-kv-vmm additionally checks actual row addresses,
+pending/stale/unmapped rejection. These new CUDA and archive checks have
+not been executed here; neither has the .NET host build.
+
+Run tests/rax-live-knowledge-check.py for each actual GGUF with --model,
+--host, --context, --selection and --expect-route dense|routed_resident|
+paged_routed. It runs an actual loopback evidence service after streamed
+tokens begin, verifies same-route prefix parity, changed continuation,
+receipt digest, and isolation of a fresh ordinary request. --require-index
+additionally requires real CUDA VMM row counters; it must fail on an
+unsupported layout instead of silently reporting success. Model names
+are not route identifiers: selection and memory placement determine the
+admitted route. Do not use a dense run to claim paged coverage.
+Separate tests still required for Android/CPU/Vulkan and packaged RCT;
+portable directory and broker contracts can be shared, but their native
+generation/cache adapters do not implement these live hooks today.
+The Python loopback adapter is the qualified target of the new HTTP
+surface, not every alternative HTTP implementation.
+
+Phases 2 and 3 are partial implementations with the gates above still
+open. Phases 4–8 remain work items: direct cross-context representation
+reuse, correction/fork replay, cold-tier lookup, persistent live Arc/RAX
+binding, distributed attention and finer-grained publication. No real
+model throughput or all-model qualification claim until those tests run.

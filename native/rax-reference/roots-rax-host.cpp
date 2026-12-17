@@ -139,6 +139,30 @@ int verify_kv_vmm(){
         !new_k&&!new_v&&grown.committed_bytes>first.committed_bytes&&
         grown.reserved_bytes==first.reserved_bytes&&grown.growth_events>first.growth_events,
         "KV test stable addresses and exact retained/zero-initialized data");
+    // Physical index diagnostic uses actual mapped CUDA rows, not a
+    // synthetic address table. Resolution is only at owner retirement.
+    roots_kv_vmm_index_layer(ctx.get(),2,k,v);
+    roots_kv_vmm_index_stage(ctx.get(),k,0,5);
+    roots_kv_vmm_row_location row{};
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row),"pending row must not resolve");
+    ck(cudaDeviceSynchronize());roots_kv_vmm_index_retire(owner.get());
+    need(roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row)&&
+        row.position==5&&row.key_address==reinterpret_cast<std::uintptr_t>(ptr)&&
+        row.value_address==reinterpret_cast<std::uintptr_t>(ptr_v)&&row.key_bytes==k->nb[1]&&
+        row.value_bytes==v->nb[1],"physical row location");
+    const auto generation=row.generation;
+    roots_kv_vmm_index_stage(ctx.get(),k,0,6);
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,generation,&row),"stale row");
+    ck(cudaDeviceSynchronize());roots_kv_vmm_index_retire(owner.get());
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,generation,&row)&&
+        roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row)&&row.position==6,
+        "new row generation");
+    roots_kv_vmm_index_stage(ctx.get(),k,8191,7);
+    roots_kv_vmm_index_retire(owner.get());
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,8191,0,&row),"unmapped row must not resolve");
+    roots_kv_vmm_index_invalidate(ctx.get(),k);
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row),"invalidated group");
+    std::cout<<"rax_kv_vmm_index_check=passed actual_addresses=yes stale_rejected=yes pending_rejected=yes unmapped_rejected=yes"<<std::endl;
     buffer.reset();
     const auto freed=roots_kv_vmm_query(owner.get());
     need(!freed.buffers&&!freed.committed_bytes&&!freed.reserved_bytes,"KV test physical retirement");
