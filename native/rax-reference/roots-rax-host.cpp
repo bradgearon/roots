@@ -212,6 +212,7 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.full_memo_scope)std::cout<<" rax_full_memo_scope=yes";
     if(c.knowledge_reserved){
         std::cout<<" knowledge_request="<<c.knowledge_request<<" knowledge_reserved="<<c.knowledge_reserved
             <<" knowledge_tokens="<<c.knowledge_tokens<<" knowledge_events="<<c.knowledge_events

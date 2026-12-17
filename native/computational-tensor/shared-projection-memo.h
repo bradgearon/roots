@@ -609,6 +609,7 @@ public:
     void finish_initial_restore()noexcept{restore_tail_pending_=false;requested_window_=0;}
     bool growth_due()const noexcept{return admitted_&&grow_requested_&&(partitioned_?window_<partition_max:slots_<max_slots_);}
     bool tensor_local()const noexcept{return partitioned_;}
+    std::size_t tensor_count()const noexcept{return slices_.size();}
     unsigned window()const noexcept{return window_;}
     void set_window(bool active)noexcept{
         if(partitioned_){*static_cast<std::uint32_t*>(enabled_.host)=active?1u:0u;std::atomic_thread_fence(std::memory_order_seq_cst);}
