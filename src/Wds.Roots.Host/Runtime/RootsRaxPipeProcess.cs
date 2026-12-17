@@ -73,9 +73,13 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         start.Environment["ROOTS_RAX_PROMPT_MEMO_MIB"]="0";
         start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
         string? Env(string name)=>start.Environment.TryGetValue(name,out var value)?value:null;
-        if(string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
-            (string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))||Env("ROOTS_RAX_OPERATION_MEMO_MIB")=="0"))
-            start.Environment["ROOTS_RAX_OPERATION_MEMO_MIB"]="256";
+        // No artificial 256 MiB ceiling for the default programming route.
+        // The native owner selects a capacity from measured RAM headroom.
+        // Explicit owner budgets, including zero, remain authoritative.
+        bool adaptiveMemo=string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
+            string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))&&
+            Env("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")!="0";
+        if(adaptiveMemo)start.Environment["ROOTS_RAX_OPERATION_MEMO_ADAPTIVE"]="1";
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
         var process=new Process{StartInfo=start};
@@ -106,7 +110,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             if(Get(status,"live_chat_kv")!="yes")
                 throw new IOException("Native live-chat KV reuse is unavailable for this programming model.");
             string memo=Env("ROOTS_RAX_OPERATION_MEMO_MIB")??"";
-            if(Get(status,"model_route")=="paged_routed"&&memo!=""&&memo!="0"&&
+            if(Get(status,"model_route")=="paged_routed"&&(adaptiveMemo||memo!=""&&memo!="0")&&
                 (Get(status,"operation_memo_qualified")!="yes"||Number(status,"operation_memo_bytes")<=0))
                 throw new IOException("Requested RAX operation memo was not qualified.");
             log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}");

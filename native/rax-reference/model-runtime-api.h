@@ -484,31 +484,36 @@ public:
             const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
             const bool automatic=catalog_.ready_memo&&!(package&&*package)&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
-            // Match the proven resident runtime's bounded 256 MiB default.
-            // Explicit zero remains a diagnostic off switch; package
-            // owners keep their original explicitly specified geometry.
+            // Keep existing CLI/package owners stable. The local programming
+            // owner may explicitly request measured adaptive capacity.
+            // An explicit byte budget, including zero, always wins.
+            const auto* adaptive_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE");
+            const bool adaptive=!setting&&automatic&&adaptive_setting&&std::string_view(adaptive_setting)=="1";
             const auto limit=setting?policy::parse_memo_mib(setting):(automatic?256*policy::mib:0);
             need(limit<=SIZE_MAX,"operation memo addressable extent");
             if(limit){
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
-                // Respect the exact user budget; never pin another context's
-                // worth of operation results merely because RAM is available.
                 // Expert slabs have not been allocated yet. Reserve their
                 // full worst-case bytes, plus configurable OS headroom.
+                // For the adaptive owner retain three quarters of the
+                // remaining measured RAM/commit for the desktop and other
+                // runtime allocations; grow toward the context-derived target.
                 const auto memory=roots::rax2::dense_memory::sample(free_gpu());
                 const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
                 const auto reserve=policy::add_saturated(catalog_.weight_bytes,
                     reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
-                const auto fit=roots::rax2::operation_memo::context_capacity(limit,available,
-                    catalog_.specs.size(),stride,capacity,true);
+                const auto allowance=adaptive&&memory.ram_valid?available/4:available;
+                const auto seed=adaptive&&memory.ram_valid?std::min(limit,allowance):limit;
+                const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
+                    catalog_.specs.size(),stride,capacity,!adaptive||!memory.ram_valid);
                 const auto slots=fit.slots;
                 catalog_.operation_memo_target_slots=fit.target_slots;
-                catalog_.operation_memo_pressure_limited=memory.ram_valid&&
-                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>available;
+                catalog_.operation_memo_pressure_limited=fit.pressure_limited||(memory.ram_valid&&
+                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>allowance);
                 if(!slots){
                     throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
@@ -520,7 +525,8 @@ public:
                         <<" context_tokens="<<capacity<<" requested_bytes="<<limit
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
-                        <<" budget_policy=fixed_owner_bytes"
+                        <<" adaptive_allowance_bytes="<<allowance
+                        <<" budget_policy="<<(adaptive&&memory.ram_valid?"adaptive_context_headroom":"fixed_owner_bytes")
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
