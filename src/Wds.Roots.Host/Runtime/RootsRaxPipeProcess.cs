@@ -52,7 +52,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         string executable=ResolveHost(rootsExecutable);
         if(!File.Exists(model))throw new FileNotFoundException("Local GGUF model missing.",model);
         var start=new ProcessStartInfo(executable){
-            WorkingDirectory=Path.GetDirectoryName(executable)!,
+            WorkingDirectory=Directory.GetCurrentDirectory(),
             UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
             StandardInputEncoding=new UTF8Encoding(false),
@@ -62,9 +62,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         foreach(string arg in new[]{Path.GetFullPath(model),"30","8192","20","24",Selection})start.ArgumentList.Add(arg);
         start.Environment["ROOTS_RAX_KV_VMM"]="1";
         start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
-        if(string.IsNullOrEmpty(start.Environment.GetValueOrDefault("ROOTS_RAX_PERSIST_ARCHIVE"))&&
-            (string.IsNullOrEmpty(start.Environment.GetValueOrDefault("ROOTS_RAX_OPERATION_MEMO_MIB"))||
-             start.Environment.GetValueOrDefault("ROOTS_RAX_OPERATION_MEMO_MIB")=="0"))
+        string? Env(string name)=>start.Environment.TryGetValue(name,out var value)?value:null;
+        if(string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
+            (string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))||Env("ROOTS_RAX_OPERATION_MEMO_MIB")=="0"))
             start.Environment["ROOTS_RAX_OPERATION_MEMO_MIB"]="256";
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
@@ -91,14 +91,15 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 throw new IOException("Native host did not allocate the requested 8192 context.");
             if(Get(status,"kv_owner")!="rax_vmm")
                 throw new IOException("Elastic RAX KV unavailable: "+Get(status,"model_route")+" / "+Get(status,"kv_owner"));
-            string memo=start.Environment.GetValueOrDefault("ROOTS_RAX_OPERATION_MEMO_MIB")??"";
+            string memo=Env("ROOTS_RAX_OPERATION_MEMO_MIB")??"";
             if(Get(status,"model_route")=="paged_routed"&&memo!=""&&memo!="0"&&
                 (Get(status,"operation_memo_qualified")!="yes"||Number(status,"operation_memo_bytes")<=0))
                 throw new IOException("Requested RAX operation memo was not qualified.");
             log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}");
             return session;
-        }catch{
-            if(session!=null)await session.DisposeAsync();
+        }catch(Exception e){
+            log("Native model startup failed: "+e.Message);
+            if(session!=null){session.broken=true;await session.DisposeAsync();}
             else{
                 try{if(!process.HasExited)process.Kill(entireProcessTree:true);}catch(InvalidOperationException){}
                 finally{owner.Dispose();process.Dispose();}
@@ -215,11 +216,18 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         finally{generating=false;}
     }
 
-    internal static Dictionary<string,string> Fields(string line)=>line.Split(' ',StringSplitOptions.RemoveEmptyEntries)
-        .Skip(1).Select(s=>s.Split('=',2)).Where(p=>p.Length==2)
-        .ToDictionary(p=>p[0],p=>p[1],StringComparer.Ordinal);
+    internal static Dictionary<string,string> Fields(string line)
+    {
+        var values=new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach(string field in line.Split(' ',StringSplitOptions.RemoveEmptyEntries).Skip(1)){
+            int split=field.IndexOf('=');
+            if(split>0)values[field[..split]]=field[(split+1)..];
+        }
+        return values;
+    }
     static string Get(Dictionary<string,string> data,string name)=>data.GetValueOrDefault(name,"");
-    static long Number(Dictionary<string,string> data,string name)=>long.TryParse(Get(data,name),NumberStyles.Integer,CultureInfo.InvariantCulture,out long v)?v:0;
+    static long Number(Dictionary<string,string> data,string name)=>long.TryParse(Get(data,name),NumberStyles.Integer,CultureInfo.InvariantCulture,out long v)?v:
+        throw new IOException("Missing or invalid native counter: "+name);
     static double Real(Dictionary<string,string> data,string name)=>double.TryParse(Get(data,name),NumberStyles.Float,CultureInfo.InvariantCulture,out double v)&&double.IsFinite(v)?v:0;
     static byte[] Unhex(string hex)=>hex=="-"?[]:Convert.FromHexString(hex);
     static string Summary(string line)=>string.Join(" ",line.Split(' ',StringSplitOptions.RemoveEmptyEntries)
@@ -235,7 +243,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     try{await child.StandardInput.WriteLineAsync("quit".AsMemory(),quit.Token);await child.StandardInput.FlushAsync(quit.Token);}
                     catch(IOException){}catch(OperationCanceledException){}
                 }
-                child.StandardInput.Close();
+                try{child.StandardInput.Close();}catch(IOException){}
                 try{await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(broken?2:15));}
                 catch(TimeoutException){if(!child.HasExited)child.Kill(entireProcessTree:true);}
             }
