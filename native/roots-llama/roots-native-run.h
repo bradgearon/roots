@@ -308,7 +308,10 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
     else if(env(L"ROOTS_RAX_PERSIST_ARCHIVE").empty()&&ready_route(o.selection)){
         const auto value=env(L"ROOTS_RAX_OPERATION_MEMO_MIB");
-        if(value.empty()||value==L"0")settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",L"256");
+        // Match direct interactive pipe owners: an explicit adaptive
+        // opt-in with no fixed budget is handled by the native worker.
+        if((value.empty()&&env(L"ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")!=L"1")||value==L"0")
+            settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",L"256");
     }
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
