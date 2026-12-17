@@ -224,7 +224,10 @@ class ResidentModel {
         const auto bytes=llama_state_seq_set_data(ctx,memo_->data(),memo_->state_size(),0);
         llama_synchronize(ctx);
         if(bytes==memo_->state_size()&&
-            llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1))return count;
+            llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1)){
+            if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+            return count;
+        }
         // Failed or partial restores never feed a token. Reset the
         // context and disable optional memoization for this session.
         memo_->clear();memo_qualified_=false;reset();

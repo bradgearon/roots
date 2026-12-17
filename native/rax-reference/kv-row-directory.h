@@ -37,6 +37,9 @@ public:
         auto it=rows_.find(cell);
         return it!=rows_.end()&&it->second.ready&&(!expected||expected==it->second.generation)?&it->second:nullptr;
     }
+    template<class Visitor> void visit_ready(Visitor&& visit)const{
+        for(const auto& item:rows_)if(item.second.ready)visit(item.first,item.second);
+    }
     bool pending()const noexcept{return !pending_.empty();}
     std::size_t ready()const noexcept{
         std::size_t n=0;for(const auto& item:rows_)n+=item.second.ready;return n;
