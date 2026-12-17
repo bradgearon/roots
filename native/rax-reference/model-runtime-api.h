@@ -533,9 +533,14 @@ public:
             const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
             const bool automatic=catalog_.ready_memo&&!(package&&*package)&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
-            // Match the proven resident runtime's bounded 256 MiB default.
-            // Explicit zero remains a diagnostic off switch; package
-            // owners keep their original explicitly specified geometry.
+            // The default local owner measures headroom and retains a
+            // context-sized reference. Explicit budgets and packages keep
+            // their original geometry; explicit zero disables the memo.
+            const auto* fixed_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_FIXED");
+            const auto* adaptive_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE");
+            const bool adaptive=automatic&&!setting&&
+                !(fixed_setting&&std::string_view(fixed_setting)=="1")&&
+                !(adaptive_setting&&std::string_view(adaptive_setting)=="0");
             const auto limit=setting?policy::parse_memo_mib(setting):(automatic?256*policy::mib:0);
             need(limit<=SIZE_MAX,"operation memo addressable extent");
             if(limit){
@@ -552,12 +557,15 @@ public:
                     reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
-                const auto fit=roots::rax2::operation_memo::context_capacity(limit,available,
-                    catalog_.specs.size(),stride,capacity,true);
+                const bool measured_adaptive=adaptive&&memory.ram_valid;
+                const auto allowance=measured_adaptive?available/4:available;
+                const auto seed=measured_adaptive?std::min(limit,allowance):limit;
+                const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
+                    catalog_.specs.size(),stride,capacity,!measured_adaptive);
                 const auto slots=fit.slots;
                 catalog_.operation_memo_target_slots=fit.target_slots;
-                catalog_.operation_memo_pressure_limited=memory.ram_valid&&
-                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>available;
+                catalog_.operation_memo_pressure_limited=fit.pressure_limited||(memory.ram_valid&&
+                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>allowance);
                 if(!slots){
                     throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
@@ -569,7 +577,8 @@ public:
                         <<" context_tokens="<<capacity<<" requested_bytes="<<limit
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
-                        <<" budget_policy=fixed_owner_bytes"
+                        <<" adaptive_allowance_bytes="<<allowance
+                        <<" budget_policy="<<(measured_adaptive?"adaptive_context_headroom":"fixed_owner_bytes")
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;

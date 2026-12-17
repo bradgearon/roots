@@ -37,10 +37,8 @@ def raw_rax_environment(args, inherited):
     if budget is not None:
         if not 0<=budget<=(2**64-1)//(1<<20):raise ValueError("invalid operation memo MiB")
         env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(budget)
-    elif not env.get("ROOTS_RAX_PERSIST_ARCHIVE") and args.selection.endswith(
-            ("+ready","+elastic","+elastic+workers","+workers+elastic","+compact")):
-        if env.get("ROOTS_RAX_OPERATION_MEMO_MIB") in (None,"","0"):
-            env["ROOTS_RAX_OPERATION_MEMO_MIB"]="256"
+    # An omitted budget is owned by the native adaptive policy.
+    # Never synthesize a fixed limit or override explicit zero.
     partial=getattr(args,"partial_memo_mib",None)
     if partial is not None:
         if not 0<=partial<=(2**64-1)//(1<<20):raise ValueError("invalid partial memo MiB")

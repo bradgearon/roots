@@ -404,10 +404,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     const auto host=locate_host(o,bin,root);
     Environment settings;
     if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
-    else if(env(L"ROOTS_RAX_PERSIST_ARCHIVE").empty()&&ready_route(o.selection)){
-        const auto value=env(L"ROOTS_RAX_OPERATION_MEMO_MIB");
-        if(value.empty()||value==L"0")settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",L"256");
-    }
+    // Unspecified budget is owned by the native adaptive policy.
+    // Do not synthesize a fixed ceiling or override explicit zero.
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
