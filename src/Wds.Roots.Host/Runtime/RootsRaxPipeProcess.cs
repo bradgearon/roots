@@ -29,9 +29,12 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         stdout=DrainStdoutAsync();stderr=DrainStderrAsync();
     }
 
-    internal static string ResolveHost(string rootsExecutable)
+    static string HostName=>OperatingSystem.IsWindows()?"roots-rax-host.exe":"roots-rax-host";
+    internal static bool IsHost(string? path)=>!string.IsNullOrWhiteSpace(path)&&
+        Path.GetFileName(path).Equals(HostName,StringComparison.OrdinalIgnoreCase);
+    internal static string ResolveHost(string? rootsExecutable=null)
     {
-        string name=OperatingSystem.IsWindows()?"roots-rax-host.exe":"roots-rax-host";
+        string name=HostName;
         string? configured=Environment.GetEnvironmentVariable("ROOTS_RAX_HOST_EXE");
         if(!string.IsNullOrWhiteSpace(configured)){
             string path=Path.GetFullPath(configured);
@@ -40,16 +43,17 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             return path;
         }
         // The resolved Roots build and its native host must stay together.
-        string sibling=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(rootsExecutable))!,name);
+        string sibling=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(rootsExecutable??RootsRuntimeExecutable.Resolve()))!,name);
         if(File.Exists(sibling))return sibling;
         throw new FileNotFoundException("Build roots-rax-host alongside roots.exe or set ROOTS_RAX_HOST_EXE.",sibling);
     }
 
-    internal static async Task<RootsRaxPipeProcess> StartAsync(string rootsExecutable,string model,
+    internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
         Action<string> log,Action<string> output,CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        string executable=ResolveHost(rootsExecutable);
+        if(!IsHost(executable)||!File.Exists(executable))
+            throw new FileNotFoundException("Native RAX host missing.",executable);
         if(!File.Exists(model))throw new FileNotFoundException("Local GGUF model missing.",model);
         var start=new ProcessStartInfo(executable){
             WorkingDirectory=Directory.GetCurrentDirectory(),
