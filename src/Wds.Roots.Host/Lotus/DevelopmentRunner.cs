@@ -118,7 +118,7 @@ internal sealed class DevelopmentRunner
     {
         if(events.Count>=512)throw new InvalidOperationException("Development journal event limit.");
         events.Add(new(operation,kind,detail,DateTimeOffset.UtcNow,metrics));Save();
-        Diagnostics?.Write(operation,kind+(kind is "Started" or "Continued" or "Tool" or "ToolError" or "Failed" or "Interrupted"?": "+detail:""));
+        Diagnostics?.Write(operation,kind+": "+detail);
     }
     internal void SetPlan(IEnumerable<string> selected)
     {

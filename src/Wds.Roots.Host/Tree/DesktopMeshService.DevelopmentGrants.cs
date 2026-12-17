@@ -205,7 +205,9 @@ internal sealed partial class DesktopMeshService
                         await Task.Delay(500,stop.Token);
                     }
                 }catch(OperationCanceledException) when(stop.IsCancellationRequested){}
-                catch(Exception e) when(e is not OutOfMemoryException){stop.Cancel();}
+                catch(Exception e) when(e is not OutOfMemoryException){
+                    new DevelopmentDiagnostics(_directory,job.Run).Error("grant-monitor",e);stop.Cancel();
+                }
             }
             var monitor=Monitor();
             string status="Failed",detail="Run failed before execution.";

@@ -53,7 +53,15 @@ std::wstring command_line(const std::vector<const wchar_t*>& args){
 int run_plain(const std::vector<const wchar_t*>& args){
     auto command=command_line(args);
     STARTUPINFOW startup{};startup.cb=sizeof(startup);
-    // Inherit the parent's console or redirected standard streams.
+    // Explicitly propagate redirected handles to the Python adapter. A
+    // GUI/no-console parent must not silently lose native stdout/stderr.
+    startup.dwFlags=STARTF_USESTDHANDLES;
+    startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+    Handle nullInput(CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr));
+    if(!startup.hStdInput||startup.hStdInput==INVALID_HANDLE_VALUE)startup.hStdInput=nullInput.h;
     PROCESS_INFORMATION pi{};
     if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,0,nullptr,nullptr,&startup,&pi)){
         std::cerr<<"Could not start child executable: "<<GetLastError()<<"\n";return 1;

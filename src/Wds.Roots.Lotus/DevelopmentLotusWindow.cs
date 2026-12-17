@@ -16,8 +16,26 @@ internal sealed class DevelopmentLotusWindow:Form
     readonly TextBox objective=new(){Dock=DockStyle.Fill,Multiline=true,ScrollBars=ScrollBars.Vertical,MaxLength=4000};
     readonly ComboBox grants=new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList};
     readonly ListBox runs=new(){Dock=DockStyle.Fill,IntegralHeight=false};
-    readonly TextBox output=new(){Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false};
-    readonly Label status=new(){AutoSize=true,MaximumSize=new Size(850,0)};
+    static readonly Color Canvas=Color.FromArgb(242,246,249),Ink=Color.FromArgb(29,43,56),
+        Muted=Color.FromArgb(89,109,126),Accent=Color.FromArgb(0,111,115);
+    readonly LotusActivityView output=new(){Dock=DockStyle.Fill};
+    readonly LotusActivityView nativeLog=new(){Dock=DockStyle.Fill};
+    readonly RichTextBox plan=Pane(),review=Pane();
+    readonly ListView changedFiles=new(){Dock=DockStyle.Fill,View=View.Details,FullRowSelect=true,HideSelection=false,BorderStyle=BorderStyle.None};
+    readonly TabControl tabs=new(){Dock=DockStyle.Fill};
+    readonly TabPage activityTab=new("Activity"),nativeTab=new("Runtime log"),reviewTab=new("Review");
+    readonly Label connection=new(){AutoSize=true,ForeColor=Muted};
+    readonly Label count=new(){AutoSize=true,ForeColor=Muted};
+    readonly CheckBox follow=new(){Text="Follow activity",Checked=true,AutoSize=true};
+    readonly List<DevelopmentEvent> displayed=[];
+    Guid displayedRun;
+    string? etag;
+    string lastNative="";
+    bool activeJob;
+    readonly SemaphoreSlim refreshGate=new(1,1);
+    readonly HttpClient http=new(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
+        BaseAddress=new Uri(LotusNodeInstance.AdminBase),Timeout=TimeSpan.FromSeconds(15),MaxResponseContentBufferSize=8*1024*1024};
+    readonly Label status=new(){AutoSize=false,Dock=DockStyle.Fill,AutoEllipsis=true,TextAlign=ContentAlignment.MiddleLeft};
     readonly Button startProgramming=new(){Text="Start programming",AutoSize=true,Enabled=false};
     bool connected;
     bool busy,polling,updating,closed;
@@ -33,89 +51,138 @@ internal sealed class DevelopmentLotusWindow:Form
     }
     internal DevelopmentLotusWindow()
     {
-        Text="Roots · Programming Lotus";Size=new Size(1100,760);MinimumSize=new Size(780,540);Font=new Font("Segoe UI",10);
-        var split=new SplitContainer{Dock=DockStyle.Fill,Size=new Size(1200,850),SplitterDistance=350,FixedPanel=FixedPanel.Panel1};
-        Controls.Add(split);
-        var left=Column();var right=Column();
+        Text="Roots · Programming Lotus";Size=new Size(1200,850);MinimumSize=new Size(860,620);
+        StartPosition=FormStartPosition.CenterScreen;Font=new Font("Segoe UI",10);BackColor=Canvas;ForeColor=Ink;DoubleBuffered=true;
+        var shell=Column(Canvas,16);Controls.Add(shell);
+        Add(shell,new Label{Text="Programming Lotus",AutoSize=true,Font=new Font("Segoe UI",21,FontStyle.Bold)});
+        Add(shell,connection);
+        var split=new SplitContainer{Dock=DockStyle.Fill,Size=new Size(1160,700),SplitterDistance=270,FixedPanel=FixedPanel.Panel1,SplitterWidth=9,BackColor=Canvas};
+        Add(shell,split,SizeType.Percent,100);
+        var left=Column(Color.White,12);var right=Column(Color.White,16);
         split.Panel1.Controls.Add(left);split.Panel2.Controls.Add(right);
-        Add(left,Heading("Retained development runs"));Add(left,runs,SizeType.Percent,100);
+        Add(left,Heading("Recent runs"));Add(left,runs,SizeType.Percent,100);
         Add(left,Bar(Button("Refresh",RefreshAsync),Button("Resume",()=>ControlAsync("resume")),Button("Cancel",()=>ControlAsync("cancel"))));
-        Add(left,Button("Open live staged files",OpenWorkspaceAsync));
+        Add(left,Button("Open staged files",OpenWorkspaceAsync));
         Add(left,Button("Diagnostics",DiagnosticsAsync));
-        Add(left,Button("Review / apply changes",ApplyAsync));
-        Add(left,Button("Apply receipt",ApplyStatusAsync));
-        Add(left,Heading("Workspace permissions"));Add(left,grants);
-        Add(left,Button("Revoke selected workspace",RevokeAsync));
-        Add(right,Heading("What would you like to build or change?"));
-        Add(right,objective,SizeType.Absolute,125);
-        objective.PlaceholderText="Describe your programming task";
-        Add(right,Heading("Project path (optional — generated from your task)"));
-        var browse=new Button{Text="Choose folder…",AutoSize=true};
+        Add(left,Heading("Workspace access"));Add(left,grants);
+        Add(left,Button("Revoke access",RevokeAsync));
+        Add(right,Heading("What would you like to build?"));
+        objective.PlaceholderText="Describe a feature, fix, or new project…";
+        objective.BorderStyle=BorderStyle.FixedSingle;Add(right,objective,SizeType.Absolute,96);
+        Add(right,Heading("Project directory · optional"));
+        var browse=new Button{Text="Browse…",AutoSize=true};Style(browse);
         browse.Click+=(_,_)=>{using var dialog=new FolderBrowserDialog();if(dialog.ShowDialog(this)==DialogResult.OK)workspace.Text=dialog.SelectedPath;};
-        Add(right,workspace);Add(right,Bar(browse));
-        Add(right,Heading("Model: Laguna XS · automatic (Roots / RAX)"));
-        startProgramming.Click+=async(_,_)=>await Guard(StartAsync);
-        Add(right,startProgramming);
-        Add(right,Heading("Files appear immediately in the live staged folder. Review / apply publishes to your project."));
-        Add(right,status);Add(right,output,SizeType.Percent,100);
-        runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item){selectedRun=item.Job.Run;_ = Guard(RefreshAsync,true);}};
+        var pathRow=new TableLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=2};
+        pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        pathRow.Controls.Add(workspace,0,0);pathRow.Controls.Add(browse,1,0);Add(right,pathRow);
+        Style(startProgramming,true);startProgramming.Click+=async(_,_)=>await Guard(StartAsync);
+        Add(right,Bar(startProgramming,new Label{Text="Laguna XS · Roots / RAX",AutoSize=true,ForeColor=Muted,Margin=new Padding(6,10,0,0)}));
+        status.BackColor=Canvas;status.Padding=new Padding(8,0,8,0);Add(right,status,SizeType.Absolute,32);
+        Add(right,Bar(count,follow,Button("Latest",()=>{follow.Checked=true;output.JumpToEnd();nativeLog.JumpToEnd();return Task.CompletedTask;})));
+        var planTab=new TabPage("Plan");var filesTab=new TabPage("Files");
+        activityTab.Controls.Add(output);planTab.Controls.Add(plan);nativeTab.Controls.Add(nativeLog);
+        changedFiles.Columns.Add("File",420);changedFiles.Columns.Add("Change",120);filesTab.Controls.Add(changedFiles);
+        var reviewPanel=Column(Color.White,8);
+        Add(reviewPanel,Bar(Button("Review / apply",ApplyAsync),Button("Apply receipt",ApplyStatusAsync)));
+        Add(reviewPanel,new Label{Text="Staged changes are published only after approval.",AutoSize=true,ForeColor=Muted});
+        Add(reviewPanel,review,SizeType.Percent,100);reviewTab.Controls.Add(reviewPanel);
+        tabs.TabPages.AddRange([activityTab,planTab,filesTab,nativeTab,reviewTab]);
+        foreach(TabPage tab in tabs.TabPages){tab.BackColor=Color.White;tab.Padding=new Padding(5);}
+        Add(right,tabs,SizeType.Percent,100);
+        foreach(var pane in new RichTextBox[]{output,nativeLog,plan,review}){pane.BackColor=Color.White;pane.ForeColor=Ink;}
+        nativeLog.Font=new Font("Consolas",9);
+        runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item&&selectedRun!=item.Job.Run){
+            selectedRun=item.Job.Run;ResetDisplay();_ = Guard(RefreshAsync,true);
+        }};
+        tabs.SelectedIndexChanged+=(_,_)=>{if(tabs.SelectedTab==nativeTab)_=Guard(RefreshAsync,true);};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
-        status.Text="Connecting to local Roots host…";
+        SetText(status,"Connecting to local Roots host…");SetText(connection,"Local runtime · connecting");
         Shown+=async(_,_)=>{timer.Start();await Guard(RefreshAsync,true);};
         FormClosing+=(_,_)=>{closed=true;timer.Stop();lifetime.Cancel();};
-        FormClosed+=(_,_)=>timer.Dispose();
+        FormClosed+=(_,_)=>{timer.Dispose();http.Dispose();};
     }
-    static TableLayoutPanel Column()
+    static RichTextBox Pane()=>new(){Dock=DockStyle.Fill,ReadOnly=true,BorderStyle=BorderStyle.None,DetectUrls=false,WordWrap=true};
+    static TableLayoutPanel Column(Color color,int padding)
     {
-        var panel=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,AutoScroll=true,Padding=new Padding(10)};
+        var panel=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,AutoScroll=false,Padding=new Padding(padding),BackColor=color};
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));return panel;
     }
     static void Add(TableLayoutPanel panel,Control c,SizeType type=SizeType.AutoSize,float size=0)
     {int row=panel.RowCount++;panel.RowStyles.Add(new RowStyle(type,size));panel.Controls.Add(c,0,row);}
-    static Label Heading(string value)=>new(){AutoSize=true,Text=value};
+    static Label Heading(string value)=>new(){AutoSize=true,Text=value,ForeColor=Ink,Margin=new Padding(3,7,3,3)};
     static FlowLayoutPanel Bar(params Control[] items)
     {var bar=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};bar.Controls.AddRange(items);return bar;}
+    static void Style(Button button,bool primary=false)
+    {
+        button.FlatStyle=FlatStyle.Flat;button.FlatAppearance.BorderColor=primary?Accent:Color.FromArgb(211,222,231);
+        button.BackColor=primary?Accent:Color.White;button.ForeColor=primary?Color.White:Ink;
+        button.UseVisualStyleBackColor=false;button.Padding=new Padding(7,3,7,3);
+    }
     Button Button(string value,Func<Task> action)
-    {var b=new Button{Text=value,AutoSize=true};b.Click+=async(_,_)=>await Guard(action);return b;}
+    {var b=new Button{Text=value,AutoSize=true};Style(b);b.Click+=async(_,_)=>await Guard(action);return b;}
+    static void SetText(Control c,string value){if(c.Text!=value)c.Text=value;}
+    void ResetDisplay()
+    {
+        if(displayedRun==selectedRun)return;
+        displayedRun=selectedRun;etag=null;displayed.Clear();lastNative="";
+        output.Clear();nativeLog.Clear();plan.Clear();review.Clear();changedFiles.Items.Clear();
+        SetText(count,"0 staged changes");
+    }
     async Task Guard(Func<Task> action,bool poll=false)
     {
-        if(closed||busy||polling)return;
-        if(poll)polling=true;else busy=true;
-        startProgramming.Enabled=false;
-        try{await action();}
+        if(closed||busy)return;
+        if(poll){if(!refreshGate.Wait(0))return;}
+        else{
+            busy=true;startProgramming.Enabled=false;
+            try{await refreshGate.WaitAsync(lifetime.Token);}
+            catch(OperationCanceledException){busy=false;return;}
+        }
+        try{if(!closed)await action();}
         catch(OperationCanceledException) when(lifetime.IsCancellationRequested){}
         catch(Exception e){
             if(!closed){
-                if(poll)connected=false;
-                status.Text=(poll?"Local Roots connection: ":"")+e.Message;
+                if(poll){connected=false;SetText(connection,"Local runtime · disconnected");}
+                SetText(status,(poll?"Local Roots connection: ":"")+e.Message);
             }
         }
         finally{
-            if(poll)polling=false;else busy=false;
-            if(!closed)startProgramming.Enabled=connected;
+            refreshGate.Release();
+            if(!poll)busy=false;
+            if(!closed)startProgramming.Enabled=connected&&!busy&&!activeJob;
         }
     }
-    static HttpClient Client()
+    HttpRequestMessage Request(HttpMethod method,string path)
     {
-        if(!File.Exists(LotusNodeInstance.TokenPath))
-            throw new IOException("Waiting for Roots to create its local session token.");
-        string token=File.ReadAllText(LotusNodeInstance.TokenPath).Trim();
-        var c=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
-            BaseAddress=new Uri(LotusNodeInstance.AdminBase),Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=8*1024*1024};
-        c.DefaultRequestHeaders.Add("X-SixStars-Token",token);return c;
+        if(!File.Exists(LotusNodeInstance.TokenPath))throw new IOException("Waiting for Roots session token.");
+        var req=new HttpRequestMessage(method,path);
+        req.Headers.Add("X-SixStars-Token",File.ReadAllText(LotusNodeInstance.TokenPath).Trim());return req;
     }
     const string Prefix="lotus/development/";
     async Task<T> Get<T>(string path)
     {
-        using var c=Client();using var r=await c.GetAsync(path,lifetime.Token);
+        using var req=Request(HttpMethod.Get,path);using var r=await http.SendAsync(req,lifetime.Token);
         if(!r.IsSuccessStatusCode)throw new IOException("Roots host "+(int)r.StatusCode+" · "+path+" · "+await r.Content.ReadAsStringAsync(lifetime.Token));
         return await r.Content.ReadFromJsonAsync<T>(Json,lifetime.Token)??throw new IOException("Empty host response.");
     }
     async Task<T> Post<T>(string path,object? value)
     {
-        using var c=Client();using var r=await c.PostAsJsonAsync(path,value,Json,lifetime.Token);
+        using var req=Request(HttpMethod.Post,path);req.Content=JsonContent.Create(value,options:Json);
+        using var r=await http.SendAsync(req,lifetime.Token);
         if(!r.IsSuccessStatusCode)throw new IOException("Roots host "+(int)r.StatusCode+" · "+path);
         return await r.Content.ReadFromJsonAsync<T>(Json,lifetime.Token)??throw new IOException("Empty host response.");
+    }
+    async Task<DevelopmentDesktopSnapshot?> SnapshotAsync(Guid run)
+    {
+        using var req=Request(HttpMethod.Get,Prefix+run+"/desktop");
+        if(etag!=null)req.Headers.TryAddWithoutValidation("If-None-Match",etag);
+        using var r=await http.SendAsync(req,lifetime.Token);
+        if(r.StatusCode==System.Net.HttpStatusCode.NotModified)return null;
+        if(!r.IsSuccessStatusCode)throw new IOException("Roots activity HTTP "+(int)r.StatusCode);
+        var result=await r.Content.ReadFromJsonAsync<DevelopmentDesktopSnapshot>(Json,lifetime.Token)
+            ??throw new IOException("Empty activity snapshot.");
+        if(result.Run!=run)throw new IOException("Activity run correlation.");
+        if(!closed&&selectedRun==run)etag=r.Headers.ETag?.Tag;
+        return result;
     }
     DevelopmentWorkspaceGrant SelectedGrant()=>((grants.SelectedItem as GrantItem)?.Grant)
         ??throw new InvalidOperationException("Select a workspace permission.");
@@ -191,45 +258,94 @@ internal sealed class DevelopmentLotusWindow:Form
         var g=await Get<DevelopmentWorkspaceGrant[]>(Prefix+"grants");
         var catalog=await Get<DevelopmentGrantCatalog>(Prefix+"catalog");
         if(closed)return;
-        if(!connected)status.Text="Connected to local Roots · Laguna XS selected automatically.";
-        connected=true;
+        connected=true;SetText(connection,"Local runtime · connected");
+        activeJob=catalog.Runs.Any(x=>x.Status is "Queued" or "Running");
+        int interval=activeJob?1500:4000;if(timer.Interval!=interval)timer.Interval=interval;
         updating=true;
         try{
             var newGrants=g.Select(x=>new GrantItem(x)).ToArray();
             if(!grants.Items.Cast<GrantItem>().Select(x=>x.Grant.Id).SequenceEqual(newGrants.Select(x=>x.Grant.Id))){
-                grants.Items.Clear();grants.Items.AddRange(newGrants);
+                grants.BeginUpdate();try{grants.Items.Clear();grants.Items.AddRange(newGrants);}finally{grants.EndUpdate();}
             }
-            if(previous.HasValue){for(int i=0;i<grants.Items.Count;i++)if(((GrantItem)grants.Items[i]!).Grant.Id==previous.Value)grants.SelectedIndex=i;}
+            if(previous.HasValue){for(int i=0;i<grants.Items.Count;i++)if(((GrantItem)grants.Items[i]!).Grant.Id==previous.Value&&grants.SelectedIndex!=i)grants.SelectedIndex=i;}
             if(grants.SelectedIndex<0&&grants.Items.Count>0)grants.SelectedIndex=0;
             var rows=catalog.Runs.Select(x=>new RunItem(x)).ToArray();
-            if(!runs.Items.Cast<RunItem>().Select(x=>x.ToString()).SequenceEqual(rows.Select(x=>x.ToString()))){
-                runs.Items.Clear();runs.Items.AddRange(rows);
+            if(!runs.Items.Cast<RunItem>().Select(x=>(x.Job.Run,x.ToString())).SequenceEqual(rows.Select(x=>(x.Job.Run,x.ToString())))){
+                var top=runs.Items.Count>0?((RunItem)runs.Items[runs.TopIndex]!).Job.Run:Guid.Empty;
+                runs.BeginUpdate();try{
+                    for(int i=0;i<rows.Length;i++){
+                        if(i<runs.Items.Count&&((RunItem)runs.Items[i]!).Job.Run==rows[i].Job.Run){
+                            if(runs.Items[i]!.ToString()!=rows[i].ToString())runs.Items[i]=rows[i];
+                        }else{
+                            int found=-1;
+                            for(int j=i+1;j<runs.Items.Count;j++)if(((RunItem)runs.Items[j]!).Job.Run==rows[i].Job.Run){found=j;break;}
+                            if(found>=0)runs.Items.RemoveAt(found);
+                            runs.Items.Insert(i,rows[i]);
+                        }
+                    }
+                    while(runs.Items.Count>rows.Length)runs.Items.RemoveAt(runs.Items.Count-1);
+                    int topIndex=Array.FindIndex(rows,x=>x.Job.Run==top);if(topIndex>=0)runs.TopIndex=topIndex;
+                }finally{runs.EndUpdate();}
             }
-            for(int i=0;i<runs.Items.Count;i++)if(((RunItem)runs.Items[i]!).Job.Run==selectedRun)runs.SelectedIndex=i;
+            if(!rows.Any(x=>x.Job.Run==selectedRun))selectedRun=Guid.Empty;
+            for(int i=0;i<runs.Items.Count;i++)if(((RunItem)runs.Items[i]!).Job.Run==selectedRun&&runs.SelectedIndex!=i)runs.SelectedIndex=i;
             if(selectedRun==Guid.Empty&&rows.Length>0){selectedRun=rows[0].Job.Run;runs.SelectedIndex=0;}
         }finally{updating=false;}
-        if(selectedRun==Guid.Empty)return;
-        var view=catalog.Runs.FirstOrDefault(x=>x.Run==selectedRun);
+        ResetDisplay();
+        Guid run=selectedRun;
+        if(run==Guid.Empty){SetText(status,"Ready · start an assignment");return;}
+        var view=catalog.Runs.FirstOrDefault(x=>x.Run==run);
         if(view==null)return;
-        status.Text=view.Status+" · "+view.Stage+" · "+view.Detail;
         try{
-            var result=await Get<DevelopmentResult>(Prefix+selectedRun);
-            if(result.Run!=selectedRun)return;
-            var b=new StringBuilder("Run "+result.Run+"\r\n");
-            var last=result.Events.LastOrDefault();
-            if(last!=null)status.Text=view.Status+" · "+last.Kind+" · "+(last.Detail.Length>240?last.Detail[..240]+"…":last.Detail);
-            b.AppendLine(result.Changes.Length+" staged file changes. Open live staged files to inspect them while running.");
-            if(result.Status=="Running"&&result.Changes.Length==0)b.AppendLine("No files written yet; see the current phase below.");
-            if(result.Status=="Failed")b.AppendLine("Run failed. Existing staged files remain available.");
-            foreach(string op in result.Operations)b.Append(result.Outcomes.ContainsKey(op)?"[done] ":"[ ] ").AppendLine(op);
-            foreach(var pair in result.Outcomes)b.AppendLine("\r\n"+pair.Key+"\r\n"+pair.Value);
-            foreach(var change in result.Changes)b.AppendLine("\r\n"+change.Path+" · "+(change.Before??"new")+" → "+change.After);
-            b.AppendLine("\r\nRecent events");
-            foreach(var e in result.Events.TakeLast(50))b.AppendLine(e.At.ToLocalTime().ToString("HH:mm:ss")+" · "+e.Operation+" · "+e.Kind+" · "+e.Detail);
-            if(output.Text!=b.ToString()){output.Text=b.ToString();output.SelectionStart=output.TextLength;output.ScrollToCaret();}
-        }catch(IOException) when(view.Status is "Queued" or "Running"){output.Text="Preparing workspace…";}
-        catch(IOException) when(view.Status is "Failed" or "Interrupted"){
-            output.Text="Run "+view.Run+"\r\n"+view.Status+": "+view.Detail+"\r\nNo current workspace journal. Open Diagnostics for the failure details.";
+            var result=await SnapshotAsync(run);
+            if(closed||selectedRun!=run)return;
+            if(result!=null)RenderSnapshot(result);
+        }catch(IOException) when(view.Status is "Queued" or "Running"){
+            if(!closed&&selectedRun==run&&displayed.Count==0)SetText(status,"Preparing workspace…");
+        }catch(IOException) when(view.Status is "Failed" or "Interrupted"){
+            if(!closed&&selectedRun==run)SetText(status,view.Status+" · "+view.Detail+" · See Runtime log");
+        }
+        if(!closed&&selectedRun==run&&(tabs.SelectedTab==nativeTab||view.Status=="Running"&&displayed.LastOrDefault()?.Kind=="LoadingModel")){
+            var log=await Get<JsonElement>(Prefix+run+"/diagnostics");
+            if(closed||selectedRun!=run)return;
+            string text=log.GetProperty("text").GetString()??"";
+            if(text!=lastNative){
+                if(!text.StartsWith(lastNative,StringComparison.Ordinal)){nativeLog.Clear();lastNative="";}
+                nativeLog.AppendBatch(text[lastNative.Length..],follow.Checked);
+                lastNative=text;
+            }
+        }
+    }
+    void RenderSnapshot(DevelopmentDesktopSnapshot result)
+    {
+        if(displayed.Count>result.Events.Length||!displayed.SequenceEqual(result.Events.Take(displayed.Count))){
+            displayed.Clear();output.Clear();
+        }
+        var added=result.Events.Skip(displayed.Count).ToArray();
+        if(added.Length>0){output.AppendEvents(added,follow.Checked);displayed.AddRange(added);}
+        var last=result.Events.LastOrDefault();
+        SetText(status,last==null?result.Status:result.Status+" · "+last.Kind+" · "+last.Detail);
+        SetText(count,result.Changes.Length+" staged changes");
+        var summary=new StringBuilder();
+        foreach(string op in result.Operations){
+            summary.AppendLine((result.Outcomes.ContainsKey(op)?"✓  ":"○  ")+op.Replace('_',' '));
+            if(result.Outcomes.TryGetValue(op,out string? text))summary.AppendLine(text);
+            summary.AppendLine();
+        }
+        var revised=result.Events.LastOrDefault(e=>e.Kind=="RevisedPlan");
+        if(revised!=null)summary.AppendLine("LATEST REVISED PLAN\r\n"+revised.Detail);
+        SetText(plan,summary.ToString());
+        var existing=changedFiles.Items.Cast<ListViewItem>().ToDictionary(i=>i.Name,StringComparer.Ordinal);
+        var wanted=result.Changes.ToDictionary(c=>c.Path,StringComparer.Ordinal);
+        if(existing.Count!=wanted.Count||wanted.Any(pair=>!existing.TryGetValue(pair.Key,out var row)||row.SubItems[1].Text!=(pair.Value.Before==null?"Created":"Modified"))){
+            changedFiles.BeginUpdate();try{
+                foreach(var row in existing.Values.Where(row=>!wanted.ContainsKey(row.Name)))changedFiles.Items.Remove(row);
+                foreach(var c in result.Changes){
+                    string kind=c.Before==null?"Created":"Modified";
+                    if(existing.TryGetValue(c.Path,out var row)){if(row.SubItems[1].Text!=kind)row.SubItems[1].Text=kind;}
+                    else changedFiles.Items.Add(new ListViewItem(new[]{c.Path,kind}){Name=c.Path});
+                }
+            }finally{changedFiles.EndUpdate();}
         }
     }
     async Task DiagnosticsAsync()
@@ -265,18 +381,18 @@ internal sealed class DevelopmentLotusWindow:Form
         text.AppendLine(preview.ValidationPassed?"Configured validation passed.":"No successful validation is established.");
         foreach(var c in preview.Changes)text.AppendLine(c.Path+" · "+(c.Before??"new")+" → "+c.After);
         foreach(string conflict in preview.Conflicts)text.AppendLine("CONFLICT: "+conflict);
-        output.Text=text.ToString();
+        SetText(review,text.ToString());tabs.SelectedTab=reviewTab;
         if(!preview.CanApply){status.Text="Cannot apply this revision. Inspect conflicts and retained state.";return;}
         if(MessageBox.Show(this,"Apply ALL "+preview.Changes.Length+" staged file changes to the original repository? "+
             (preview.ValidationPassed?"Configured validation passed. ":"This revision is not build/test verified. ")+
             "Stop other edits before applying. Review the staged files first.","Approve exact staged revision",
             MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
         var receipt=await Post<DevelopmentApplyReceipt>(Prefix+run+"/apply",new DevelopmentApplyRequest(run,preview.Revision));
-        status.Text="Apply · "+receipt.Status;output.Text=JsonSerializer.Serialize(receipt,new JsonSerializerOptions(Json){WriteIndented=true});
+        SetText(review,JsonSerializer.Serialize(receipt,new JsonSerializerOptions(Json){WriteIndented=true}));tabs.SelectedTab=reviewTab;
     }
     async Task ApplyStatusAsync()
     {
         var receipt=await Get<DevelopmentApplyReceipt>(Prefix+SelectedRun()+"/apply-status");
-        output.Text=JsonSerializer.Serialize(receipt,new JsonSerializerOptions(Json){WriteIndented=true});status.Text="Apply · "+receipt.Status;
+        SetText(review,JsonSerializer.Serialize(receipt,new JsonSerializerOptions(Json){WriteIndented=true}));tabs.SelectedTab=reviewTab;
     }
 }

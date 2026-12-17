@@ -24,8 +24,10 @@ internal sealed class RootsServeProcess : IAsyncDisposable
         var start=new ProcessStartInfo(executable){WorkingDirectory=repository};
         foreach(string argument in new[]{"serve","--model",model,"--port",port.ToString(CultureInfo.InvariantCulture),
             "--context",context.ToString(CultureInfo.InvariantCulture),"--prompt-mode",promptMode,
-            "--gpu-layers","99","--elastic-kv","--auth",key==null?"none":"key"})
+            "--gpu-layers","99","--elastic-kv","--verbose","--auth",key==null?"none":"key"})
             start.ArgumentList.Add(argument);
+        start.Environment["PYTHONUNBUFFERED"]="1";
+        start.Environment["ROOTS_NO_PROGRESS"]="1";
         start.Environment.Remove("ROOTS_RESIDENT_API_KEY");
         start.Environment.Remove("ROOTS_MODEL_ALIAS");
         if(key!=null)start.Environment["ROOTS_RESIDENT_API_KEY"]=key;
@@ -40,25 +42,39 @@ internal sealed class RootsServeProcess : IAsyncDisposable
         RuntimePort.EnsureAvailable(port);
         string key=Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var start=StartInfo(executable,Directory.GetCurrentDirectory(),model,port,8192,"chat",key:key);
+        log("Launching executable: "+start.FileName+" "+string.Join(" ",start.ArgumentList));
+        log("Working directory: "+start.WorkingDirectory);
         var process=ManagedModelProcess.Start(start,log,"Roots Programming Lotus");
+        log("Roots CLI started · PID "+process.ProcessId+" · waiting for loopback API on "+port);
         var http=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
             BaseAddress=new Uri($"http://127.0.0.1:{port}/"),Timeout=Timeout.InfiniteTimeSpan};
         http.DefaultRequestHeaders.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",key);
+        var elapsed=Stopwatch.StartNew();
+        long nextReport=0;
+        string previousProbe="";
+        void Report(string detail){
+            if(detail!=previousProbe||elapsed.ElapsedMilliseconds>=nextReport){
+                log("Readiness "+elapsed.Elapsed.TotalSeconds.ToString("F1",CultureInfo.InvariantCulture)+"s: "+detail);
+                previousProbe=detail;nextReport=elapsed.ElapsedMilliseconds+5000;
+            }
+        }
         try{
             await process.WaitUntilReadyAsync(async token=>{
                 using var probe=CancellationTokenSource.CreateLinkedTokenSource(token);
                 probe.CancelAfter(TimeSpan.FromSeconds(20));
                 try{
                     using var response=await http.GetAsync("health",probe.Token);
-                    if(!response.IsSuccessStatusCode)return false;
+                    if(!response.IsSuccessStatusCode){Report("HTTP "+(int)response.StatusCode);return false;}
                     using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(probe.Token));
-                    return doc.RootElement.TryGetProperty("backend",out var backend)&&backend.GetString()=="rax"&&
+                    bool ready=doc.RootElement.TryGetProperty("backend",out var backend)&&backend.GetString()=="rax"&&
                         doc.RootElement.TryGetProperty("status",out var status)&&status.GetString()=="ready";
-                }catch(HttpRequestException){return false;}
-                catch(OperationCanceledException) when(!token.IsCancellationRequested){return false;}
+                    Report(ready?"native model ready":"health response not ready: "+doc.RootElement.GetRawText());
+                    return ready;
+                }catch(HttpRequestException e){Report("waiting for HTTP: "+e.HttpRequestError);return false;}
+                catch(OperationCanceledException) when(!token.IsCancellationRequested){Report("HTTP probe timed out; native process still running");return false;}
             },TimeSpan.FromMinutes(5),ct);
             return new(process,http);
-        }catch{http.Dispose();await process.DisposeAsync();throw;}
+        }catch(Exception e){log("Model startup stopped: "+e);http.Dispose();await process.DisposeAsync();throw;}
     }
 
     internal async Task<(string Text,PoeticMetrics Metrics)> GenerateAsync(string prompt,int limit,CancellationToken ct)

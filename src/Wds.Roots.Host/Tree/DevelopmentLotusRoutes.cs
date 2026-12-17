@@ -35,6 +35,16 @@ internal static class DevelopmentLotusRoutes
             return Results.Json(mesh().ApplyDevelopment(approval,ctx.RequestAborted));
         });
         routes.MapGet("/{run:guid}",(Guid run)=>Results.Json(mesh().DevelopmentStatus(run)));
+        routes.MapGet("/{run:guid}/desktop",(Guid run,HttpContext ctx)=>{
+            var state=mesh().DevelopmentStatus(run);
+            var snapshot=new DevelopmentDesktopSnapshot(state.Run,state.Status,state.Operations,state.Outcomes,state.Changes,state.Events);
+            byte[] payload=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(snapshot,new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+            string tag="\""+Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload))+"\"";
+            ctx.Response.Headers["ETag"]=tag;
+            if(ctx.Request.Headers["If-None-Match"].ToString().Split(',').Any(value=>value.Trim()==tag))
+                return Results.StatusCode(304);
+            return Results.Bytes(payload,"application/json");
+        });
         routes.MapGet("/{run:guid}/diagnostics",(Guid run)=>Results.Json(mesh().DevelopmentDiagnosticReport(run)));
         routes.MapGet("/{run:guid}/workspace",(Guid run)=>
             Results.Json(new {path=mesh().DevelopmentWorkspacePath(run)}));

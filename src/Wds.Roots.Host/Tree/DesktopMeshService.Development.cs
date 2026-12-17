@@ -458,9 +458,13 @@ internal sealed partial class DesktopMeshService
                 // RAX performs its own adaptive expert/VRAM admission. Keep the
                 // existing exclusive Lotus lease and yield the managed brain,
                 // but do not require the entire sparse model to fit in VRAM.
-                runner.Record("runtime","LoadingModel","Loading Laguna through Roots/RAX once for understanding, planning, implementation and replanning.");
+                runner.Record("runtime","Residency","Checking whether managed Six Stars GPU residency needs to yield.");
+                var residency=BrainResidency.Status();
+                diagnostics.Write("residency",JsonSerializer.Serialize(residency,DevelopmentJson));
                 nativeSwitch=await BrainResidency.AcquireNativeSwitchAsync(lease.Token);
+                diagnostics.Write("residency",nativeSwitch==null?"No managed controller enrolled.":"Managed controller confirmed unloaded.");
                 RequireCognitive(lease);
+                runner.Record("runtime","LoadingModel","Launching the native Roots/RAX model service for all phases.");
                 await using(var engine=await RootsServeProcess.StartProgrammingAsync(spark.Settings.EnginePath,
                     spark.Settings.ModelPath,line=>diagnostics.Write("roots",line),lease.Token)){
                     runner.Record("runtime","ModelReady","Resident model ready. All phases share this process and its RAX memo.");
