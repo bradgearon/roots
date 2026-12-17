@@ -9,6 +9,21 @@ public static class DevelopmentTextActionCodec
 {
     const string End="@@END";
     static InvalidDataException Invalid()=>new("Expected one @@ action ending with @@END on its own line.");
+    // Read-only synthesis has no side effects. Natural EOS is already
+    // checked by the native transport. Accept ordinary prose or a plan
+    // with an optional trailing @@END, even if the model omitted @@PLAN.
+    // Never use this fallback in a writable phase.
+    public static DevelopmentAction ParseSynthesis(string value)
+    {
+        try{return Parse(value);}catch(InvalidDataException){}
+        var text=value.Replace("\r\n","\n").Trim();
+        if(text.EndsWith("\n@@END",StringComparison.Ordinal))text=text[..^6].TrimEnd();
+        if(text.Length is <1 or >1600||text.Contains('\0')||
+            text.Split('\n').Any(l=>l.TrimStart().StartsWith("@@",StringComparison.Ordinal))||
+            text.StartsWith("{" ,StringComparison.Ordinal)||text.StartsWith("\x60\x60\x60",StringComparison.Ordinal))
+            throw Invalid();
+        return new("finish",Summary:text);
+    }
     public static DevelopmentAction Parse(string value)
     {
         if(value.Length>26000||value.Contains('\0'))throw Invalid();

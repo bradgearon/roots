@@ -71,9 +71,13 @@ internal static class DevelopmentIntegrationChecks
             using var agentDocs=new DevelopmentDocumentation([]);
             var agent=new DevelopmentRunner(agentRequest,agentWorkspace,agentDocs,Path.Combine(agentRun,"result.json")){ResidentProgramming=true};
             Task<(string,PoeticMetrics)> Reply(string value)=>Task.FromResult((value,new PoeticMetrics(0,5,2,1,1)));
-            await agent.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>Reply("@@FINISH\nNew program.\n@@END"),ct);
+            await agent.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>Reply("Summary of requirements: New program.\n\n@@END"),ct);
             agent.SetPlan([DevelopmentOperations.Architecture,DevelopmentOperations.Implement]);
-            await agent.ExecuteAsync(DevelopmentOperations.Architecture,(p,l,t)=>Reply("@@PLAN\nCreate main.cs.\n@@END"),ct);
+            int planningTurns=0;
+            await agent.ExecuteAsync(DevelopmentOperations.Architecture,(p,l,t)=>{
+                planningTurns++;return Reply("File plan:\n1. Create main.cs.\n\n@@END");
+            },ct);
+            Check(planningTurns==1&&agent.Result().Outcomes[DevelopmentOperations.Architecture].Contains("Create main.cs."),"ordinary plan advances on first reply");
             int turn=0;
             await agent.ExecuteAsync(DevelopmentOperations.Implement,(p,l,t)=>{
                 turn++;
@@ -81,7 +85,7 @@ internal static class DevelopmentIntegrationChecks
                 if(turn==2)return Reply("@@REPLAN Use a clearer filename.\n@@END");
                 if(turn==3){
                     Check(p.Contains("PHASE REPLANNING"),"same generator receives replan template");
-                    return Reply("@@PLAN\nCreate Program.cs with an entry point.\n@@END");
+                    return Reply("Revised file plan: Create Program.cs with an entry point.\n@@END");
                 }
                 if(turn==4){
                     Check(p.Contains("Create Program.cs with an entry point."),"revised plan retained in next request");
@@ -98,6 +102,9 @@ internal static class DevelopmentIntegrationChecks
                 agent.Result().Events.Any(e=>e.Kind=="ToolSkipped")&&
                 File.ReadAllText(Path.Combine(agentRun,"workspace","Program.cs"))=="System.Console.WriteLine(\"line\\n2\");\n",
                 "premature finish rejected, replanning retained, live staged file produced");
+            Check(DevelopmentTextActionCodec.ParseSynthesis("File plan:\n1. Add a.cpp\n@@END").Action=="finish","read-only synthesis can omit opening marker");
+            Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.Parse("File plan:\n1. Add a.cpp\n@@END"));
+            Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.ParseSynthesis("@@CREATE bad.cs\npartial"));
             Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.Parse("@@CREATE bad.cs\npartial"));
             Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.Parse("@@CREATE bad.cs\na\n@@END\n@@CREATE b.cs\nb\n@@END"));
             var raw=DevelopmentTextActionCodec.Parse("@@REPLACE Program.cs\n@@REV "+new string('a',64)+"\n@@OLD\nold\n@@NEW\nnew\n@@END");
