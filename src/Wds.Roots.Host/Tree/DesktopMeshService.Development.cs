@@ -66,7 +66,7 @@ internal sealed partial class DesktopMeshService
     internal object DevelopmentDiagnosticReport(Guid run)
     {
         var log=new DevelopmentDiagnostics(_directory,run);
-        return new {path=log.PathName,text=log.Read()};
+        return new {path=log.PathName,text=log.Read(),generationPath=log.GenerationPath};
     }
 
     async Task<T> WithDevelopmentEngineAsync<T>(PoeticLease lease,PoeticPrepared provider,
@@ -464,9 +464,10 @@ internal sealed partial class DesktopMeshService
                 nativeSwitch=await BrainResidency.AcquireNativeSwitchAsync(lease.Token);
                 diagnostics.Write("residency",nativeSwitch==null?"No managed controller enrolled.":"Managed controller confirmed unloaded.");
                 RequireCognitive(lease);
-                runner.Record("runtime","LoadingModel","Launching the native Roots/RAX model service for all phases.");
-                await using(var engine=await RootsServeProcess.StartProgrammingAsync(spark.Settings.EnginePath,
-                    spark.Settings.ModelPath,line=>diagnostics.Write("roots",line),lease.Token)){
+                runner.Record("runtime","LoadingModel","Starting roots-rax-host directly over local pipes for all phases.");
+                using var generation=diagnostics.OpenGeneration();
+                await using(var engine=await RootsRaxPipeProcess.StartAsync(spark.Settings.EnginePath,
+                    spark.Settings.ModelPath,line=>diagnostics.Write("roots",line,16000),text=>generation.Write(text),lease.Token)){
                     runner.Record("runtime","ModelReady","Resident model ready. All phases share this process and its RAX memo.");
                     if(!runner.Understood)
                         await runner.ExecuteAsync(DevelopmentOperations.Understand,engine.GenerateAsync,lease.Token);

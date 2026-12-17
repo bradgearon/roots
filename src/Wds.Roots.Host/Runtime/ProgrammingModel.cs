@@ -15,7 +15,7 @@ internal static class ProgrammingModel
                 ?saved.ModelPath:DefaultPath;
         model=Path.GetFullPath(model);
         if(!File.Exists(model))throw new FileNotFoundException("Programming model not found. Set ROOTS_LAGUNA_MODEL to an installed GGUF.",model);
-        return new(IntelligenceModelMapping.Native,RootsRuntimeExecutable.Resolve(),model,99,0,
+        return new(IntelligenceModelMapping.Native,RootsRuntimeExecutable.Resolve(),model,30,0,
             CacheMode:IntelligenceCacheLayout.Exact);
     }
 }

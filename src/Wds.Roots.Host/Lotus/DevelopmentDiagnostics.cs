@@ -16,6 +16,16 @@ internal sealed class DevelopmentDiagnostics
         path=Path.Combine(meshDirectory,"DevelopmentDiagnostics",run.ToString("N"),"diagnostics.log");
     }
     internal string PathName=>path;
+    internal string GenerationPath=>Path.Combine(Path.GetDirectoryName(path)!,"generation.log");
+    internal StreamWriter OpenGeneration()
+    {
+        string dir=Path.GetDirectoryName(path)!;
+        PoeticProvider.EnsurePrivate(Path.GetDirectoryName(dir)!);
+        PoeticProvider.EnsurePrivate(dir);
+        var stream=new FileStream(GenerationPath,FileMode.Append,FileAccess.Write,FileShare.Read);
+        if(!OperatingSystem.IsWindows())File.SetUnixFileMode(GenerationPath,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+        return new StreamWriter(stream,new UTF8Encoding(false)){AutoFlush=true};
+    }
     internal static string Clean(string text,int limit)
     {
         text=Regex.Replace(text,@"(?i)\b[0-9a-f]{64}\b","[redacted hex]",RegexOptions.CultureInvariant);

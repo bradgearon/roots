@@ -1,0 +1,248 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using Wds.Roots.Api.Lotus;
+
+namespace Wds.Roots.Host.Runtime;
+
+// The same native owner and line protocol used by roots.exe run.
+// No HTTP model server, Python adapter, or console presentation parser.
+internal sealed class RootsRaxPipeProcess:IAsyncDisposable
+{
+    const int Context=8192;
+    const string Selection="gpu@auto+elastic+workers";
+    readonly Process child;
+    readonly ChildProcessJob job;
+    readonly Action<string> log;
+    readonly Action<string> output;
+    readonly Channel<string> records=Channel.CreateUnbounded<string>(
+        new UnboundedChannelOptions{SingleReader=true,SingleWriter=true});
+    readonly Task stdout,stderr;
+    bool generating,broken;
+    int disposed;
+
+    RootsRaxPipeProcess(Process child,ChildProcessJob job,Action<string> log,Action<string> output)
+    {
+        this.child=child;this.job=job;this.log=log;this.output=output;
+        stdout=DrainStdoutAsync();stderr=DrainStderrAsync();
+    }
+
+    internal static string ResolveHost(string rootsExecutable)
+    {
+        string name=OperatingSystem.IsWindows()?"roots-rax-host.exe":"roots-rax-host";
+        string? configured=Environment.GetEnvironmentVariable("ROOTS_RAX_HOST_EXE");
+        if(!string.IsNullOrWhiteSpace(configured)){
+            string path=Path.GetFullPath(configured);
+            if(!File.Exists(path)||!Path.GetFileName(path).Equals(name,StringComparison.OrdinalIgnoreCase))
+                throw new FileNotFoundException("ROOTS_RAX_HOST_EXE must identify the native RAX host.",path);
+            return path;
+        }
+        // The resolved Roots build and its native host must stay together.
+        string sibling=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(rootsExecutable))!,name);
+        if(File.Exists(sibling))return sibling;
+        throw new FileNotFoundException("Build roots-rax-host alongside roots.exe or set ROOTS_RAX_HOST_EXE.",sibling);
+    }
+
+    internal static async Task<RootsRaxPipeProcess> StartAsync(string rootsExecutable,string model,
+        Action<string> log,Action<string> output,CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        string executable=ResolveHost(rootsExecutable);
+        if(!File.Exists(model))throw new FileNotFoundException("Local GGUF model missing.",model);
+        var start=new ProcessStartInfo(executable){
+            WorkingDirectory=Path.GetDirectoryName(executable)!,
+            UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
+            StandardInputEncoding=new UTF8Encoding(false),
+            StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8
+        };
+        // Match roots.exe run --elastic-kv --context 8192 defaults.
+        foreach(string arg in new[]{Path.GetFullPath(model),"30","8192","20","24",Selection})start.ArgumentList.Add(arg);
+        start.Environment["ROOTS_RAX_KV_VMM"]="1";
+        start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
+        if(string.IsNullOrEmpty(start.Environment.GetValueOrDefault("ROOTS_RAX_PERSIST_ARCHIVE"))&&
+            (string.IsNullOrEmpty(start.Environment.GetValueOrDefault("ROOTS_RAX_OPERATION_MEMO_MIB"))||
+             start.Environment.GetValueOrDefault("ROOTS_RAX_OPERATION_MEMO_MIB")=="0"))
+            start.Environment["ROOTS_RAX_OPERATION_MEMO_MIB"]="256";
+        log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
+        log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
+        var process=new Process{StartInfo=start};
+        var owner=ChildProcessJob.Create();
+        RootsRaxPipeProcess? session=null;
+        try{
+            if(!process.Start())throw new IOException("Could not start native RAX host.");
+            owner.Attach(process);
+            session=new(process,owner,log,output);
+            log("Native RAX PID "+process.Id+" · awaiting rax_api_ready.");
+            var watch=Stopwatch.StartNew();
+            var line=await session.ReceiveAsync(TimeSpan.FromMinutes(5),ct);
+            if(!line.StartsWith("rax_api_ready ",StringComparison.Ordinal))
+                throw new IOException("Native startup protocol: "+Summary(line));
+            var status=Fields(line);
+            log(Summary(line));
+            if(Get(status,"status")!="ready")throw new IOException("Native RAX GPU pressure prevents readiness.");
+            if(Get(status,"version")!="1"||Get(status,"token_streaming")!="yes"||
+                Get(status,"automatic_prediction_budget")!="yes"||
+                Get(status,"chat_template_supported")!="yes"||Get(status,"chat_history")!="yes")
+                throw new IOException("Native host lacks streaming/chat protocol capabilities. Rebuild roots-rax-host.");
+            if(Number(status,"context_capacity")!=Context)
+                throw new IOException("Native host did not allocate the requested 8192 context.");
+            if(Get(status,"kv_owner")!="rax_vmm")
+                throw new IOException("Elastic RAX KV unavailable: "+Get(status,"model_route")+" / "+Get(status,"kv_owner"));
+            string memo=start.Environment.GetValueOrDefault("ROOTS_RAX_OPERATION_MEMO_MIB")??"";
+            if(Get(status,"model_route")=="paged_routed"&&memo!=""&&memo!="0"&&
+                (Get(status,"operation_memo_qualified")!="yes"||Number(status,"operation_memo_bytes")<=0))
+                throw new IOException("Requested RAX operation memo was not qualified.");
+            log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}");
+            return session;
+        }catch{
+            if(session!=null)await session.DisposeAsync();
+            else{
+                try{if(!process.HasExited)process.Kill(entireProcessTree:true);}catch(InvalidOperationException){}
+                finally{owner.Dispose();process.Dispose();}
+            }
+            throw;
+        }
+    }
+
+    async Task DrainStdoutAsync()
+    {
+        Exception? failure=null;
+        try{
+            while(await child.StandardOutput.ReadLineAsync().ConfigureAwait(false) is {} line){
+                if(line.StartsWith("rax_api_ready ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_result ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_delta ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_error ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_status ",StringComparison.Ordinal)){
+                    if(Volatile.Read(ref disposed)==0)records.Writer.TryWrite(line);
+                }else if(line.Length>0)Log("[stdout] "+line);
+            }
+        }catch(Exception e){failure=e;}
+        finally{records.Writer.TryComplete(failure);}
+    }
+
+    async Task DrainStderrAsync()
+    {
+        try{
+            while(await child.StandardError.ReadLineAsync().ConfigureAwait(false) is {} line)
+                Log("[stderr] "+line);
+        }catch(IOException){}catch(ObjectDisposedException){}
+    }
+
+    void Log(string value){try{log(value);}catch(IOException){}catch(ObjectDisposedException){}}
+
+    async Task<string> ReceiveAsync(TimeSpan idle,CancellationToken ct)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(idle);
+        try{return await records.Reader.ReadAsync(deadline.Token);}
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested){
+            throw new TimeoutException("Native RAX pipe stopped producing protocol records. Inspect runtime log.");
+        }catch(ChannelClosedException e){
+            try{await child.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(2),ct);}
+            catch(TimeoutException){}
+            try{await stderr.WaitAsync(TimeSpan.FromSeconds(2),ct);}catch(TimeoutException){}
+            string code=child.HasExited?$"{child.ExitCode} (0x{unchecked((uint)child.ExitCode):X8})":"stdout closed";
+            throw new IOException("Native RAX host stopped: "+code,e);
+        }
+    }
+
+    internal async Task<(string Text,PoeticMetrics Metrics)> GenerateAsync(string prompt,int limit,CancellationToken ct)
+    {
+        if(limit!=DevelopmentGenerationPolicy.UntilNaturalStop)throw new ArgumentException("Natural-stop generation required.");
+        if(broken||generating||Volatile.Read(ref disposed)!=0)throw new InvalidOperationException("Native pipe is unavailable.");
+        // Runner prompts already carry the durable task/plan/tool state.
+        // Use history mode to activate the native live-chat exact-prefix
+        // reuse path without duplicating the entire transcript each turn.
+        byte[] payload=JsonSerializer.SerializeToUtf8Bytes(new[]{new{role="user",content=prompt}},
+            new JsonSerializerOptions{Encoder=System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping});
+        if(payload.Length>65536)throw new ArgumentException("Agent context exceeds native history wire extent.");
+        generating=true;
+        try{
+            var watch=Stopwatch.StartNew();
+            output("\n\n── Native generation ──\n");
+            await child.StandardInput.WriteLineAsync(("stream_history 0 "+Convert.ToHexString(payload).ToLowerInvariant()).AsMemory(),ct);
+            await child.StandardInput.FlushAsync(ct);
+            using var streamed=new MemoryStream();
+            var decoder=Encoding.UTF8.GetDecoder();
+            var pending=new StringBuilder();
+            long nextFlush=0;
+            bool first=true;
+            void Publish(bool force=false){
+                if(pending.Length>0&&(force||watch.ElapsedMilliseconds>=nextFlush)){
+                    output(pending.ToString());pending.Clear();nextFlush=watch.ElapsedMilliseconds+80;
+                }
+            }
+            for(;;){
+                var line=await ReceiveAsync(TimeSpan.FromMinutes(3),ct);
+                if(line.StartsWith("rax_api_delta ",StringComparison.Ordinal)){
+                    byte[] bytes=Unhex(Get(Fields(line),"content_hex"));
+                    if(first){first=false;Log($"First token after {watch.Elapsed.TotalMilliseconds:F0} ms.");}
+                    streamed.Write(bytes);
+                    char[] chars=new char[bytes.Length+2];
+                    int n=decoder.GetChars(bytes,0,bytes.Length,chars,0,false);
+                    pending.Append(chars,0,n);Publish();continue;
+                }
+                if(line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)){Log(Summary(line));continue;}
+                if(line.StartsWith("rax_api_error ",StringComparison.Ordinal)){
+                    Publish(true);Log(Summary(line));throw new DevelopmentGenerationException("Native RAX rejected request: "+Get(Fields(line),"code"));
+                }
+                if(!line.StartsWith("rax_api_result ",StringComparison.Ordinal))
+                    throw new IOException("Unexpected native RAX record: "+Summary(line));
+                var result=Fields(line);
+                char[] tail=new char[4];int tailCount=decoder.GetChars([],0,0,tail,0,true);pending.Append(tail,0,tailCount);Publish(true);
+                byte[] final=Unhex(Get(result,"content_hex"));
+                if(!streamed.ToArray().AsSpan().SequenceEqual(final))
+                    throw new IOException("Native streamed content differs from final result; no file action accepted.");
+                Log(Summary(line));
+                if(Get(result,"stopped")!="yes")
+                    throw new DevelopmentGenerationException("Native RAX did not reach natural stop; increase context or narrow the task.");
+                int promptTokens=checked((int)Number(result,"prompt_tokens"));
+                int generated=checked((int)Number(result,"generated"));
+                int reused=checked((int)Number(result,"prefill_tokens_reused"));
+                if(promptTokens<=0||generated<0||promptTokens+generated>Context||reused<0||reused>promptTokens)
+                    throw new IOException("Invalid native completion token accounting.");
+                string text=Encoding.UTF8.GetString(final);
+                if(string.IsNullOrWhiteSpace(text))throw new DevelopmentGenerationException("Native RAX produced no action.");
+                output($"\n\n[{Real(result,"tokens_per_second"):F1} tok/s · {generated} tokens · KV reused {reused}/{promptTokens}]\n");
+                return(text,new PoeticMetrics(reused,promptTokens,generated,Real(result,"prefill_ms"),Real(result,"decode_ms")));
+            }
+        }catch{broken=true;throw;}
+        finally{generating=false;}
+    }
+
+    internal static Dictionary<string,string> Fields(string line)=>line.Split(' ',StringSplitOptions.RemoveEmptyEntries)
+        .Skip(1).Select(s=>s.Split('=',2)).Where(p=>p.Length==2)
+        .ToDictionary(p=>p[0],p=>p[1],StringComparer.Ordinal);
+    static string Get(Dictionary<string,string> data,string name)=>data.GetValueOrDefault(name,"");
+    static long Number(Dictionary<string,string> data,string name)=>long.TryParse(Get(data,name),NumberStyles.Integer,CultureInfo.InvariantCulture,out long v)?v:0;
+    static double Real(Dictionary<string,string> data,string name)=>double.TryParse(Get(data,name),NumberStyles.Float,CultureInfo.InvariantCulture,out double v)&&double.IsFinite(v)?v:0;
+    static byte[] Unhex(string hex)=>hex=="-"?[]:Convert.FromHexString(hex);
+    static string Summary(string line)=>string.Join(" ",line.Split(' ',StringSplitOptions.RemoveEmptyEntries)
+        .Where(s=>!s.StartsWith("content_hex=",StringComparison.Ordinal)&&!s.StartsWith("tokens=",StringComparison.Ordinal)&&!s.StartsWith("prompt_hex=",StringComparison.Ordinal)));
+
+    public async ValueTask DisposeAsync()
+    {
+        if(Interlocked.Exchange(ref disposed,1)!=0)return;
+        try{
+            if(!child.HasExited){
+                if(!broken&&!generating){
+                    using var quit=new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    try{await child.StandardInput.WriteLineAsync("quit".AsMemory(),quit.Token);await child.StandardInput.FlushAsync(quit.Token);}
+                    catch(IOException){}catch(OperationCanceledException){}
+                }
+                child.StandardInput.Close();
+                try{await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(broken?2:15));}
+                catch(TimeoutException){if(!child.HasExited)child.Kill(entireProcessTree:true);}
+            }
+        }finally{
+            job.Dispose();
+            try{await Task.WhenAll(stdout,stderr).WaitAsync(TimeSpan.FromSeconds(5));}catch(TimeoutException){}
+            finally{child.Dispose();}
+        }
+    }
+}
