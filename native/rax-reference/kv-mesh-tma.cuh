@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda/barrier>
+#include <cuda/atomic>
 #include <cuda/ptx>
 #include <array>
 #include <cstdint>
@@ -332,7 +333,9 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             atomicAdd(&table.stats->lookups,1ull);
             atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(end-begin));
             auto* candidate=table.records+memo::slot(memo_key,table.slots);
-            if(atomicCAS(&candidate->lock,0u,1u)==0){
+            cuda::atomic_ref<unsigned,cuda::thread_scope_device> guard(candidate->lock);
+            unsigned expected=0;
+            if(guard.compare_exchange_strong(expected,1u,cuda::memory_order_acquire,cuda::memory_order_relaxed)){
                 memo_record=candidate;
                 memo_hit=candidate->valid&&candidate->group==unsigned(group)&&candidate->width==D&&
                     memo::equal(candidate->key,memo_key);
@@ -348,7 +351,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             for(int j=0;j<D/32;++j)o[j]=state[2+j*32+lane];
         }
         __syncthreads();
-        if(threadIdx.x==0){__threadfence();atomicExch(&memo_record->lock,0u);}
+        if(threadIdx.x==0){cuda::atomic_ref<unsigned,cuda::thread_scope_device>(memo_record->lock).store(0u,cuda::memory_order_release);}
     }else{
     if(threadIdx.x==0){
         init(&ready[0],1);init(&ready[1],1);
@@ -462,12 +465,13 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             if(lane==0){state[0]=m;state[1]=l;}
             #pragma unroll
             for(int j=0;j<D/32;++j)state[2+j*32+lane]=o[j];
+            __threadfence();
         }
         __syncthreads();
         if(threadIdx.x==0){
             memo_record->key=memo_key;memo_record->content=memo_content;
             memo_record->width=D;memo_record->group=group;memo_record->valid=1;memo_record->dirty=1;
-            __threadfence();atomicExch(&memo_record->lock,0u);
+            cuda::atomic_ref<unsigned,cuda::thread_scope_device>(memo_record->lock).store(0u,cuda::memory_order_release);
             atomicAdd(&table.stats->stores,1ull);
         }
     }

@@ -217,6 +217,8 @@ void reply(const Completion& c){
         std::cout<<" knowledge_request="<<c.knowledge_request<<" knowledge_reserved="<<c.knowledge_reserved
             <<" knowledge_tokens="<<c.knowledge_tokens<<" knowledge_events="<<c.knowledge_events
             <<" knowledge_rejected="<<c.knowledge_rejected<<" knowledge_pending="<<c.knowledge_pending
+            <<" knowledge_batch_tokens="<<c.knowledge_batch_tokens<<" knowledge_batches="<<c.knowledge_batches
+            <<" native_evidence_batch="<<(c.native_evidence_batch?"yes":"no")
             <<" knowledge_feed_ms="<<c.knowledge_feed_ms<<" knowledge_checkpoint_ms="<<c.knowledge_checkpoint_ms
             <<" knowledge_reused_tokens="<<c.knowledge_reused_tokens
             <<" knowledge_checkpoint_saves="<<c.knowledge_checkpoint_saves
@@ -241,6 +243,10 @@ void reply(const Completion& c){
         <<" rax_kv_tma_map_hits="<<c.attention_stats.tma_map_hits
         <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes
         <<" rax_kv_tma_mma_host_submissions="<<c.attention_stats.tma_mma_nodes;
+    if(c.segment_memo_lookups)std::cout<<" segment_memo_lookups="<<c.segment_memo_lookups
+        <<" segment_memo_hits="<<c.segment_memo_hits<<" segment_memo_stores="<<c.segment_memo_stores
+        <<" segment_memo_hashed_rows="<<c.segment_memo_hashed_rows<<" segment_memo_restored="<<c.segment_memo_restored
+        <<" segment_memo_queued="<<c.segment_memo_queued<<" segment_memo_checkpoint_ms="<<c.segment_memo_checkpoint_ms;
     if(c.kv_index.groups)std::cout<<" kv_index_groups="<<c.kv_index.groups
         <<" kv_index_layers="<<c.kv_index.layers<<" kv_index_ready_rows="<<c.kv_index.ready_rows
         <<" kv_index_retired_rows="<<c.kv_index.retired_rows<<" kv_index_invalidated_rows="<<c.kv_index.invalidated_rows;
