@@ -485,7 +485,10 @@ class RaxDecoder:
             command = f"live {request} {reserve} " + command
         else:
             started = None
-        data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None, on_sent=started)
+        if _live:
+            data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None, on_sent=started)
+        else:
+            data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None)
         if on_token:
             tail = decoder.decode(b"", final=True)
             if tail:on_token(tail)

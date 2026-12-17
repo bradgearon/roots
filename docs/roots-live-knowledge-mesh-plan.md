@@ -157,8 +157,12 @@ Build rax-live-knowledge-check and roots-rax-host. The test
 tests/rax-live-knowledge-check.py uses a real GGUF and a loopback HTTP service
 that returns evidence only after generated tokens have been streamed. It
 checks publication at a nonzero generation boundary and same-route baseline
-prefix parity; later tokens must differ. Portable and actual GPU tests have
-not yet been executed in this change. Phases 2–8 remain open: canonical
+prefix parity; later tokens must differ. Portable C++ test compiled and executed successfully using GCC C++20,
+with exact Git blob matches for live-knowledge.h (4a7a96b),
+live-knowledge-check.cpp (5168abf), and portable-sha256.h (6409daf).
+Result: rax_live_knowledge_check=passed scope=yes ordering=yes dedup=yes
+retirement=yes. Actual native CUDA build and GGUF test are not yet run.
+Phases 2–8 remain open: canonical
 page-write binding, Lotus/Axon service wiring and model-issued intent,
 precomputed cross-context fusion, correction/fork replay, cold-tier lookup,
 Arc integration and distributed attention.
