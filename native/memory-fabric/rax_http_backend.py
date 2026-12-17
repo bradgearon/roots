@@ -385,7 +385,8 @@ class RaxDecoder:
     def refresh(self):
         return self._status(self._exchange("status", "rax_api_status"))
 
-    def complete_live(self, body, reserve_tokens, retrieve, on_token=None, request_id=None):
+    def complete_live(self, body, reserve_tokens, retrieve, on_token=None, request_id=None,
+                      publish_after=0, reconsider=False):
         """Trusted local service bridge. retrieve(publish) may issue an
         authorized service request; publish(source, text) sends evidence to
         the active generation. Token callbacks are provisional, not final.
@@ -396,6 +397,11 @@ class RaxDecoder:
                 type(reserve_tokens) is not int or not 0 < reserve_tokens < self.capacity or
                 not callable(retrieve)):
             raise ValueError("live knowledge unavailable or invalid reserve")
+        if type(publish_after) is not int or not 0 <= publish_after < self.capacity:
+            raise ValueError("knowledge publication boundary")
+        if reconsider and (on_token is not None or body.get("stream") or
+                          self.status_data.get("prompt_memo_enabled") != "yes"):
+            raise ValueError("reconsideration requires buffered output and qualified checkpoints")
         request = request_id or uuid.uuid4().hex
         if not isinstance(request, str) or len(request) != 32 or any(c not in "0123456789abcdef" for c in request):
             raise ValueError("live knowledge request identity")
@@ -424,7 +430,7 @@ class RaxDecoder:
         def started():
             threading.Thread(target=producer, daemon=True).start()
         try:
-            return self.complete(body, on_token, _live=(request, reserve_tokens, started))
+            return self.complete(body, on_token, _live=(request, reserve_tokens, started, publish_after, reconsider))
         finally:
             with lock:
                 active.clear()
@@ -483,8 +489,12 @@ class RaxDecoder:
             if text:on_token(text)
         if on_token:command = "stream_" + command
         if _live:
-            request, reserve, started = _live
-            command = f"live {request} {reserve} " + command
+            request, reserve, started, after, reconsider = _live
+            if reconsider or after:
+                op = "live_revise" if reconsider else "live_at"
+                command = f"{op} {request} {reserve} {after} " + command
+            else:
+                command = f"live {request} {reserve} " + command
         else:
             started = None
         if _live:
@@ -650,6 +660,15 @@ class RaxDecoder:
                     raise ValueError("invalid live knowledge accounting")
                 if data["knowledge_request"] != _live[0]:
                     raise ValueError("knowledge request identity mismatch")
+                extra = {k:int(data.get(k,0)) for k in ("knowledge_reused_tokens","knowledge_checkpoint_saves",
+                    "knowledge_discarded_tokens","knowledge_replayed_prompt_tokens","knowledge_reconsiderations")}
+                revised = extra["knowledge_reconsiderations"]
+                if (any(v<0 for v in extra.values()) or extra["knowledge_reused_tokens"]>knowledge_tokens or
+                    revised>1 or (revised and not _live[4]) or (not revised and
+                    (extra["knowledge_discarded_tokens"] or extra["knowledge_replayed_prompt_tokens"]))):
+                    raise ValueError("invalid knowledge checkpoint accounting")
+                cache.update(extra)
+                metrics["knowledge_checkpoint_ms"]=float(data.get("knowledge_checkpoint_ms",0))
                 raw_receipts = data["knowledge_receipts"]
                 previous = 0
                 inserted = 0
@@ -657,15 +676,18 @@ class RaxDecoder:
                 for entry in ([] if raw_receipts == "-" else raw_receipts.split(",")):
                     seq, pos, size, before, digest = entry.split(":")
                     seq, pos, size, before = map(int, (seq, pos, size, before))
-                    if (seq <= previous or size <= 0 or not last_generated <= before <= generated or
-                            pos != evaluated + before + inserted or
+                    expected_position=evaluated+inserted+(0 if revised else before)
+                    boundary=extra["knowledge_discarded_tokens"] if revised else generated
+                    if (seq <= previous or size <= 0 or not last_generated <= before <= boundary or
+                            pos != expected_position or
                             len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
                         raise ValueError("invalid knowledge publication receipt")
                     receipts.append(dict(sequence=seq, position=pos, tokens=size,
                                          generated_before=before, sha256=digest, epoch=len(receipts)+1))
                     previous, last_generated = seq, before
                     inserted += size
-                if inserted != knowledge_tokens or len(receipts) != info["knowledge_events"]:
+                if (inserted != knowledge_tokens or len(receipts) != info["knowledge_events"] or
+                    (revised and (len(receipts)!=1 or receipts[0]["generated_before"]!=extra["knowledge_discarded_tokens"]))):
                     raise ValueError("knowledge publication totals mismatch")
                 cache.update(info)
                 metrics["knowledge_feed_ms"] = float(data["knowledge_feed_ms"])
