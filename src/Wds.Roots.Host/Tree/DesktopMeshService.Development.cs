@@ -452,15 +452,18 @@ internal sealed partial class DesktopMeshService
             runner=new DevelopmentRunner(request,workspace,docs,Path.Combine(directory,"result.json"),validation,
                 (topic,ct)=>ScopedKnowledgeAsync(topic,knowledgePeers,ct),prior);
             runner.Diagnostics=diagnostics;
+            runner.ResidentProgramming=rootsProgramming;
             diagnostics.Write("workspace",$"Workspace ready: {workspace.Count} files.");
             if(rootsProgramming){
                 // RAX performs its own adaptive expert/VRAM admission. Keep the
                 // existing exclusive Lotus lease and yield the managed brain,
                 // but do not require the entire sparse model to fit in VRAM.
+                runner.Record("runtime","LoadingModel","Loading Laguna through Roots/RAX once for understanding, planning, implementation and replanning.");
                 nativeSwitch=await BrainResidency.AcquireNativeSwitchAsync(lease.Token);
                 RequireCognitive(lease);
                 await using(var engine=await RootsServeProcess.StartProgrammingAsync(spark.Settings.EnginePath,
                     spark.Settings.ModelPath,line=>diagnostics.Write("roots",line),lease.Token)){
+                    runner.Record("runtime","ModelReady","Resident model ready. All phases share this process and its RAX memo.");
                     if(!runner.Understood)
                         await runner.ExecuteAsync(DevelopmentOperations.Understand,engine.GenerateAsync,lease.Token);
                     if(!runner.PlanSelected){

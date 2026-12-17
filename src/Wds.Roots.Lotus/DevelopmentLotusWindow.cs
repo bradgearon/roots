@@ -40,7 +40,7 @@ internal sealed class DevelopmentLotusWindow:Form
         split.Panel1.Controls.Add(left);split.Panel2.Controls.Add(right);
         Add(left,Heading("Retained development runs"));Add(left,runs,SizeType.Percent,100);
         Add(left,Bar(Button("Refresh",RefreshAsync),Button("Resume",()=>ControlAsync("resume")),Button("Cancel",()=>ControlAsync("cancel"))));
-        Add(left,Button("Open staged workspace",OpenWorkspaceAsync));
+        Add(left,Button("Open live staged files",OpenWorkspaceAsync));
         Add(left,Button("Diagnostics",DiagnosticsAsync));
         Add(left,Button("Review / apply changes",ApplyAsync));
         Add(left,Button("Apply receipt",ApplyStatusAsync));
@@ -56,7 +56,7 @@ internal sealed class DevelopmentLotusWindow:Form
         Add(right,Heading("Model: Laguna XS · automatic (Roots / RAX)"));
         startProgramming.Click+=async(_,_)=>await Guard(StartAsync);
         Add(right,startProgramming);
-        Add(right,Heading("Changes are staged until you review and apply them."));
+        Add(right,Heading("Files appear immediately in the live staged folder. Review / apply publishes to your project."));
         Add(right,status);Add(right,output,SizeType.Percent,100);
         runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item){selectedRun=item.Job.Run;_ = Guard(RefreshAsync,true);}};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
@@ -216,12 +216,17 @@ internal sealed class DevelopmentLotusWindow:Form
             var result=await Get<DevelopmentResult>(Prefix+selectedRun);
             if(result.Run!=selectedRun)return;
             var b=new StringBuilder("Run "+result.Run+"\r\n");
+            var last=result.Events.LastOrDefault();
+            if(last!=null)status.Text=view.Status+" · "+last.Kind+" · "+(last.Detail.Length>240?last.Detail[..240]+"…":last.Detail);
+            b.AppendLine(result.Changes.Length+" staged file changes. Open live staged files to inspect them while running.");
+            if(result.Status=="Running"&&result.Changes.Length==0)b.AppendLine("No files written yet; see the current phase below.");
+            if(result.Status=="Failed")b.AppendLine("Run failed. Existing staged files remain available.");
             foreach(string op in result.Operations)b.Append(result.Outcomes.ContainsKey(op)?"[done] ":"[ ] ").AppendLine(op);
             foreach(var pair in result.Outcomes)b.AppendLine("\r\n"+pair.Key+"\r\n"+pair.Value);
             foreach(var change in result.Changes)b.AppendLine("\r\n"+change.Path+" · "+(change.Before??"new")+" → "+change.After);
             b.AppendLine("\r\nRecent events");
-            foreach(var e in result.Events.TakeLast(30))b.AppendLine(e.Operation+" · "+e.Kind+" · "+e.Detail);
-            if(output.Text!=b.ToString())output.Text=b.ToString();
+            foreach(var e in result.Events.TakeLast(50))b.AppendLine(e.At.ToLocalTime().ToString("HH:mm:ss")+" · "+e.Operation+" · "+e.Kind+" · "+e.Detail);
+            if(output.Text!=b.ToString()){output.Text=b.ToString();output.SelectionStart=output.TextLength;output.ScrollToCaret();}
         }catch(IOException) when(view.Status is "Queued" or "Running"){output.Text="Preparing workspace…";}
         catch(IOException) when(view.Status is "Failed" or "Interrupted"){
             output.Text="Run "+view.Run+"\r\n"+view.Status+": "+view.Detail+"\r\nNo current workspace journal. Open Diagnostics for the failure details.";

@@ -62,6 +62,38 @@ internal static class DevelopmentIntegrationChecks
             runner.CompleteRemoteOperation(runner.RemoteOperation(experience.Operation)!,"Use a consistent UI.");
             Check(runner.Remaining.SequenceEqual(new[]{DevelopmentOperations.Implement}),"parallel results merged in canonical order");
 
+            // Resident programming must not mistake a plan for a file write;
+            // replan is read-only and its result must reach the next edit.
+            string empty=Path.Combine(root,"empty"),agentRun=Path.Combine(root,"agent");
+            Directory.CreateDirectory(empty);
+            var agentRequest=new DevelopmentRequest(Guid.NewGuid(),empty,"Create a program.",true,["."]);
+            var agentWorkspace=new DevelopmentWorkspace(empty,agentRun,agentRequest.Scope,ct);
+            using var agentDocs=new DevelopmentDocumentation([]);
+            var agent=new DevelopmentRunner(agentRequest,agentWorkspace,agentDocs,Path.Combine(agentRun,"result.json")){ResidentProgramming=true};
+            Task<(string,PoeticMetrics)> Reply(string value)=>Task.FromResult((value,new PoeticMetrics(0,5,2,1,1)));
+            await agent.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>Reply("""{"action":"finish","summary":"New program."}"""),ct);
+            agent.SetPlan([DevelopmentOperations.Architecture,DevelopmentOperations.Implement]);
+            await agent.ExecuteAsync(DevelopmentOperations.Architecture,(p,l,t)=>Reply("""{"action":"finish","summary":"Create main.cs."}"""),ct);
+            int turn=0;
+            await agent.ExecuteAsync(DevelopmentOperations.Implement,(p,l,t)=>{
+                turn++;
+                if(turn==1)return Reply("""{"action":"finish","summary":"Only a plan."}""");
+                if(turn==2)return Reply("""{"action":"replan","query":"Use a clearer filename."}""");
+                if(turn==3){
+                    Check(p.Contains("PHASE REPLANNING"),"same generator receives replan template");
+                    return Reply("""{"action":"finish","summary":"Create Program.cs with an entry point."}""");
+                }
+                if(turn==4){
+                    Check(p.Contains("Create Program.cs with an entry point."),"revised plan retained in next request");
+                    return Reply("""{"action":"create","path":"Program.cs","text":"System.Console.WriteLine(1);"}""");
+                }
+                Check(File.Exists(Path.Combine(agentRun,"workspace","Program.cs")),"file written before final generation");
+                Check(!File.Exists(Path.Combine(empty,"Program.cs")),"original remains untouched");
+                return Reply("""{"action":"finish","summary":"Created entry point."}""");
+            },ct);
+            agent.Finish("Completed",agent.CompletionDetail);
+            Check(turn==5&&agent.Result().Changes.Length==1&&agent.Result().Events.Any(e=>e.Kind=="RevisedPlan"),
+                "premature finish rejected, replanning retained, live staged file produced");
             string engine=Path.Combine(tools,"llama-server.exe"),model=Path.Combine(tools,"model.gguf");
             File.WriteAllText(engine,"engine fixture");File.WriteAllText(model,"model fixture");
             var settings=new PoeticProvider(engine,model,0,0,false);

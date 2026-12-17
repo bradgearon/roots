@@ -66,14 +66,28 @@ internal sealed class RootsServeProcess : IAsyncDisposable
         if(limit!=DevelopmentGenerationPolicy.UntilNaturalStop)
             throw new ArgumentException("Programming Lotus requires natural-stop generation.");
         await process.ThrowIfExitedAsync();
-        using var response=await http.PostAsJsonAsync("completion",new{prompt,prompt_mode="chat",n_predict=-1,temperature=0,stream=false},ct);
-        string json=await response.Content.ReadAsStringAsync(ct);
-        if(!response.IsSuccessStatusCode)throw new IOException("Roots completion HTTP "+(int)response.StatusCode+": "+json);
-        using var doc=JsonDocument.Parse(json);
-        var result=doc.RootElement;
-        if(!result.TryGetProperty("stop",out var stop)||stop.ValueKind!=JsonValueKind.True)
-            throw new DevelopmentGenerationException("Roots did not report a natural stop. Increase context or narrow the task.");
-        string text=result.GetProperty("content").GetString()??"";
+        using var request=new HttpRequestMessage(HttpMethod.Post,"completion"){
+            Content=JsonContent.Create(new{prompt,prompt_mode="chat",n_predict=-1,temperature=0,stream=true})};
+        using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);
+        if(!response.IsSuccessStatusCode)throw new IOException("Roots completion HTTP "+(int)response.StatusCode+": "+await response.Content.ReadAsStringAsync(ct));
+        using var reader=new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        var content=new System.Text.StringBuilder();
+        JsonElement result=default;
+        bool done=false;
+        while(await reader.ReadLineAsync(ct) is {} line){
+            if(!line.StartsWith("data: ",StringComparison.Ordinal))continue;
+            string payload=line[6..];
+            if(payload=="[DONE]"){done=true;break;}
+            using var doc=JsonDocument.Parse(payload);
+            var frame=doc.RootElement;
+            if(frame.TryGetProperty("error",out var error))throw new IOException("Roots completion: "+error.GetString());
+            if(frame.TryGetProperty("content",out var delta))content.Append(delta.GetString());
+            if(frame.TryGetProperty("stop",out var stop)&&stop.ValueKind==JsonValueKind.True)result=frame.Clone();
+        }
+        if(!done||result.ValueKind==JsonValueKind.Undefined||
+            !result.TryGetProperty("stopped_on_eos",out var eos)||eos.ValueKind!=JsonValueKind.True)
+            throw new DevelopmentGenerationException("Roots did not report a complete natural stop. Increase context or narrow the task.");
+        string text=content.ToString();
         if(string.IsNullOrWhiteSpace(text))throw new DevelopmentGenerationException("Roots produced an empty response.");
         int Number(string name)=>result.TryGetProperty(name,out var value)&&value.TryGetInt32(out int n)?n:0;
         double Timing(string name)=>result.TryGetProperty("telemetry",out var data)&&data.TryGetProperty(name,out var value)&&value.TryGetDouble(out double n)?n:0;
