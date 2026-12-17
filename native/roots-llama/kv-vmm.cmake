@@ -25,6 +25,14 @@ set(grow_new [=[    // Actual batch application, after cache slots are assigned;
         for (const auto & layer : layers) {
             roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v);
         }
+        if (roots_kv_vmm_index_recover(this, layers.front().k)) {
+            const auto & active_cells = v_cells[0];
+            for (uint32_t cell = 0; cell < active_cells.used_max_p1(); ++cell) {
+                if (!active_cells.is_empty(cell)) {
+                    roots_kv_vmm_index_stage(this, layers.front().k, cell, active_cells.pos_get(cell));
+                }
+            }
+        }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const auto & cells = v_cells[sinfo.strm[s]];
             for (auto cell : sinfo.idxs[s]) {

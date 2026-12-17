@@ -1488,6 +1488,14 @@ private:
             const auto cold=generate(catalog_,nullptr,ids,4,[&](std::size_t pos,Token,const float* l){
                 if(pos+1>=ids.size())expected.emplace_back(l,l+nv_);
             });
+            const auto snapshot=[&](){
+                const auto size=llama_state_seq_get_size(context_.get(),0);
+                std::vector<std::uint8_t> data(size);
+                if(!size||llama_state_seq_get_data(context_.get(),data.data(),size,0)!=size)
+                    throw std::runtime_error("native batch sequence snapshot failed");
+                return data;
+            };
+            const auto serial_state=snapshot();
             bool exact=true;std::size_t compared=0;
             const auto before=dense_memo_->lookups();
             const auto replay=generate(catalog_,nullptr,ids,4,[&](std::size_t pos,Token,const float* l){
@@ -1498,12 +1506,13 @@ private:
             const auto lookups=dense_memo_->lookups()-before;
             // Batch graph emits only its last output logits. Other
             // admitted matrices must still cover every activation row.
-            const auto minimum=(ids.size()+replay.decoded_tokens)*dense_memo_->tensor_count()-replay.prefill_batch_tokens;
-            native_evidence_batch_qualified_=exact&&compared==expected.size()&&compared&&
+            const auto minimum=(ids.size()+replay.decoded_tokens)*dense_memo_->tensor_count()-replay.prefill_batch_tokens+replay.prefill_batches;
+            const bool state_exact=serial_state==snapshot();
+            native_evidence_batch_qualified_=state_exact&&exact&&compared==expected.size()&&compared&&
                 cold.tokens==replay.tokens&&cold.stopped==replay.stopped&&
                 replay.prefill_batch_tokens>0&&lookups>=minimum&&replay.attention_stats.fallback_nodes==0;
             std::cout<<"rax_native_evidence_batch_qualification="<<(native_evidence_batch_qualified_?"exact":"disabled")
-                <<" full_logits="<<(exact?"exact":"mismatch")<<" lookups="<<lookups<<" minimum="<<minimum
+                <<" full_logits="<<(exact?"exact":"mismatch")<<" sequence_state="<<(state_exact?"exact":"mismatch")<<" lookups="<<lookups<<" minimum="<<minimum
                 <<" batch_tokens="<<replay.prefill_batch_tokens<<std::endl;
         }catch(const std::exception& e){
             native_evidence_batch_qualified_=false;

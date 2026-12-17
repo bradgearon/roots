@@ -25,6 +25,7 @@ struct roots_kv_vmm_owner {
     struct IndexGroup {
         std::uint64_t id=0;
         roots::rax2::kv::RowDirectory rows;
+        bool recover=false;
         std::map<unsigned,IndexLayer> layers;
     };
     std::map<const void*,IndexGroup> index;
@@ -102,7 +103,13 @@ extern "C" void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,
 }
 extern "C" void roots_kv_vmm_index_invalidate(const void* cache,const ggml_tensor* k){
     auto* b=roots_kv_index_buffer(k);if(!b)return;
-    auto it=b->owner->index.find(cache);if(it!=b->owner->index.end())it->second.rows.invalidate();
+    auto it=b->owner->index.find(cache);if(it!=b->owner->index.end()){it->second.rows.invalidate();it->second.recover=true;}
+}
+extern "C" bool roots_kv_vmm_index_recover(const void* cache,const ggml_tensor* k){
+    auto* b=roots_kv_index_buffer(k);if(!b)return false;
+    auto it=b->owner->index.find(cache);
+    if(it==b->owner->index.end()||!it->second.recover)return false;
+    it->second.recover=false;return true;
 }
 extern "C" void roots_kv_vmm_index_retire(roots_kv_vmm_owner* o){
     if(o)for(auto& item:o->index)item.second.rows.retire();

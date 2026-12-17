@@ -53,6 +53,7 @@ bool roots_kv_vmm_index_enabled();
 void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const ggml_tensor* k,const ggml_tensor* v);
 void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position);
 void roots_kv_vmm_index_invalidate(const void* cache,const ggml_tensor* k);
+bool roots_kv_vmm_index_recover(const void* cache,const ggml_tensor* k);
 void roots_kv_vmm_index_retire(roots_kv_vmm_owner*);
 void roots_kv_vmm_visit_head_samples(const roots_kv_vmm_owner*,void*,roots_kv_vmm_sample_visitor);
 roots_kv_vmm_index_stats roots_kv_vmm_index_query(const roots_kv_vmm_owner*);
