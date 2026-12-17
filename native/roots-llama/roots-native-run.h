@@ -45,10 +45,11 @@ struct Options {
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false;
+    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf [--interactive | --prompt TEXT | --benchmark N]\n"
+        <<"  Default: interactive; --check-args validates and reports options without loading a model.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
@@ -85,6 +86,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--partial-memo-mib"){o.partial=value();integer(o.partial,UINT64_MAX/(1ull<<20),"partial memo MiB");o.has_partial=true;}
         else if(key==L"--attention"){o.attention=value();if(o.attention!=L"stock"&&o.attention!=L"recursive"&&o.attention!=L"mesh")throw std::runtime_error("invalid attention policy");}
         else if(key==L"--rax"){auto v=value();if(v!=L"plan"&&v!=L"all")throw std::runtime_error("raw RAX requires --rax plan or all");}
+        else if(!assigned&&key==L"--check-args")o.check_args=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
@@ -92,11 +94,20 @@ static Options parse(int argc,wchar_t** argv){
     }
     if(o.model.empty())throw std::runtime_error("--model GGUF is required");
     if(o.interactive&&(o.has_prompt||o.benchmark))throw std::runtime_error("--interactive conflicts with --prompt or --benchmark");
+    if(o.has_prompt&&o.prompt.empty())throw std::runtime_error("--prompt requires nonempty text");
+    // Never silently generate the benchmark prompt for an ordinary run.
+    if(!o.has_prompt&&!o.benchmark)o.interactive=true;
     if(o.mode!=L"chat"&&o.mode!=L"raw"&&o.mode!=L"formatted")throw std::runtime_error("invalid prompt mode");
     if(o.selection.empty())throw std::runtime_error("empty selection");
     if(!o.context)o.context=o.elastic?8192:2048;
     if(o.tokens>o.context)throw std::runtime_error("token budget exceeds context");
     return o;
+}
+static void print_options(const Options& o){
+    std::cout<<" ROOTS / options  |  mode="<<(o.interactive?"interactive":o.benchmark?"benchmark":"prompt")
+        <<"  |  context="<<o.context<<"  |  elastic_kv="<<(o.elastic?"yes":"no")
+        <<"  |  prompt_mode="<<utf8(o.mode)<<"  |  explicit_prompt="<<(o.has_prompt?"yes":"no")
+        <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())<<"\n"<<std::flush;
 }
 static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path& root){
     if(!o.host.empty()){
@@ -301,7 +312,10 @@ static bool ready_route(const std::wstring& s){
 }
 static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root){
     for(int i=2;i<argc;++i)if(std::wstring_view(argv[i])==L"--help"||std::wstring_view(argv[i])==L"-h"){help();return 0;}
-    auto o=parse(argc,argv);o.model=fs::absolute(o.model);
+    auto o=parse(argc,argv);
+    print_options(o);
+    if(o.check_args)return 0;
+    o.model=fs::absolute(o.model);
     if(!fs::is_regular_file(o.model)||_wcsicmp(o.model.extension().c_str(),L".gguf"))throw std::runtime_error("native run requires a local .gguf file");
     const auto host=locate_host(o,bin,root);
     Environment settings;
@@ -452,6 +466,20 @@ static int self_test(){
     wchar_t* argv[7];for(int i=0;i<7;++i)argv[i]=args[i].data();
     const auto o=parse(7,argv);
     if(!o.interactive||!o.elastic||o.context!=8192||!o.has_memo||o.memo!=L"256"||o.model!=fs::path(args[3]))throw std::runtime_error("native option regression");
+    auto parse_case=[](std::vector<std::wstring> args){
+        std::vector<wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.data());
+        return parse(int(argv.size()),argv.data());
+    };
+    const auto prompt=parse_case({L"roots",L"run",L"--model",L"R:\\a path\\model.gguf",L"--elastic-kv",L"--prompt",L"say \"hello\"",L"--context",L"8192",L"--check-args"});
+    if(prompt.interactive||!prompt.elastic||!prompt.has_prompt||!prompt.check_args||prompt.context!=8192||prompt.prompt!=L"say \"hello\"")
+        throw std::runtime_error("native prompt option regression");
+    const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
+    if(!interactive.interactive||interactive.context!=4096||interactive.elastic)throw std::runtime_error("native explicit context regression");
+    if(!parse_case({L"roots",L"run",L"--model=x.gguf"}).interactive)throw std::runtime_error("native default interaction regression");
+    if(parse_case({L"roots",L"run",L"--model=x.gguf",L"--benchmark",L"2"}).interactive)throw std::runtime_error("native benchmark option regression");
+    bool rejected=false;
+    try{(void)parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--prompt",L"test"});}catch(const std::runtime_error&){rejected=true;}
+    if(!rejected)throw std::runtime_error("native conflicting mode regression");
     const std::string s="a\"\\\n\xe6\x97\xa5";
     if(unhex(hex(s))!=s||history_json({"a","b","c"})!="[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"c\"}]"||
         json_string(s)!="\"a\\\"\\\\\\u000a\xe6\x97\xa5\""||get(fields("rax_api_result generated=17 stopped=yes"),"generated")!="17")
