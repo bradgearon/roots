@@ -330,7 +330,7 @@ class RaxDecoder:
                       "dense_decode_threads", "dense_requested_threads", "worker_catalog_bytes", "worker_budget_bytes", "worker_resident_bytes",
                       "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes",
                       "prompt_memo_cap_bytes", "prompt_memo_bytes", "prompt_memo_hits", "prompt_memo_reused_tokens",
-                      "dense_prefill_width", "dense_memo_bytes", "dense_memo_used_bytes", "dense_memo_records_per_tensor",
+                      "dense_prefill_width", "dense_memo_bytes", "dense_memo_used_bytes", "dense_memo_records_per_tensor", "dense_memo_tensor_count",
                       "dense_memo_restored_records", "dense_memo_queued_records", "dense_memo_saved_records",
                       "dense_sparse_matrices", "dense_sparse_cache_bytes", "dense_hybrid_percent"):
                 if k in record:
@@ -614,6 +614,10 @@ class RaxDecoder:
                         raise ValueError("invalid fixed projection execution telemetry")
                     cache["rax_host_submissions"] = submissions
                 cache.update(execution_route=route, rax_profile=profile, rax_admitted=admitted)
+                if "rax_full_memo_scope" in data:
+                    if data["rax_full_memo_scope"]!="yes" or not admitted or profile!="all":
+                        raise ValueError("invalid full RAX memo scope")
+                    cache["rax_full_memo_scope"]=True
                 worker_fields = ("worker_dma_bytes", "worker_prefetch_bytes", "worker_evictions", "worker_resident_bytes", "worker_budget_bytes")
                 if any(k in data for k in worker_fields):
                     worker = {k: int(data[k]) for k in worker_fields}
