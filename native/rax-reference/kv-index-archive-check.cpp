@@ -111,6 +111,35 @@ int main()try{
         require(!cache.index_restored()&&!cache.memo.restored()&&!cache.arc.restored(),
             "different numerical policy reused archive");
     }
+    {
+        live::Service cache(dir.path/"relocation",identity,8,32,128,32);
+        auto allocation=std::make_shared<int>(1);
+        std::weak_ptr<int> original=allocation;
+        auto first=cache.publish(p,pos,k,v,allocation);
+        allocation.reset();
+        require(cache.directory.acquire(p.id)==first&&!original.expired(),"reference lease");
+        auto moved=p;moved.keys.address+=4096;moved.values.address+=8192;
+        auto next=cache.relocate(first,moved,pos,k,v,std::make_shared<int>(2));
+        require(next->location_version==first->location_version+1&&next->bound.page.id==p.id&&
+            next->bound.indexed.content==first->bound.indexed.content&&
+            cache.directory.acquire(p.id)==next&&!original.expired(),"relocation and old allocation lease");
+        bool rejected=false;
+        try{(void)cache.relocate(first,moved,pos,k,v,std::make_shared<int>(3));}
+        catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"stale relocation");
+        k[0]+=1;rejected=false;
+        try{(void)cache.relocate(next,moved,pos,k,v,std::make_shared<int>(3));}
+        catch(const std::invalid_argument&){rejected=true;}
+        k[0]-=1;require(rejected,"changed bytes relocated");
+        first.reset();require(original.expired(),"old allocation not released");
+        require(cache.directory.detach(next)&&!cache.directory.acquire(p.id),"detach");
+        rejected=false;try{(void)cache.publish(p,pos,k,v,std::make_shared<int>(3));}
+        catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"generation resurrection");
+        ++p.id.generation;
+        require(bool(cache.publish(p,pos,k,v,std::make_shared<int>(4))),"new generation publish");
+        std::cout<<"rax_kv_reference_directory=passed relocation=yes leases=yes stale_rejected=yes\n";
+    }
     std::cout<<"rax_kv_live_cache=pass exact_query=yes restart=yes arc=yes stale_generation_rejected=yes\n";
     std::cout<<"rax_kv_index_archive=pass restart=yes generation=yes content=yes policy=yes query_independent=yes\n";
     return 0;

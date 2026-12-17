@@ -26,15 +26,21 @@ def main():
     p.add_argument("--tokens", type=int, default=192)
     p.add_argument("--reserve", type=int, default=384)
     p.add_argument("--gpu-layers", type=int, default=30)
+    p.add_argument("--selection", default="gpu@auto+elastic+workers")
+    p.add_argument("--expect-route", choices=("dense","routed_resident","paged_routed"))
+    p.add_argument("--require-index", action="store_true",
+                   help="Require actual CUDA VMM row metadata; unsupported layouts must fail explicitly")
     p.add_argument("--threads", type=int, default=20)
     p.add_argument("--threads-batch", type=int, default=24)
     a = p.parse_args()
     a.gguf = a.model.resolve(strict=True)
     a.exe = a.host.resolve(strict=True)
-    a.selection = "gpu@auto+elastic+workers"
     a.prompt_mode = "chat"
     a.verbose = True
     env = dict(os.environ, ROOTS_RAX_LIVE_KNOWLEDGE="1")
+    if a.require_index:
+        env["ROOTS_RAX_KV_VMM"]="1"
+        env["ROOTS_RAX_KV_INDEX"]="1"
     payload = EVIDENCE.encode("utf-8")
     class EvidenceService(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -56,6 +62,9 @@ def main():
         decoder = RaxDecoder(a, env=env, diagnostic_stream=sys.stderr)
         if decoder.status_data.get("live_knowledge") != "yes":
             raise RuntimeError("live knowledge native owner is not enabled")
+        route=decoder.status_data.get("model_route")
+        if a.expect_route and route!=a.expect_route:
+            raise RuntimeError("expected route %s, actual %s"%(a.expect_route,route))
         prompt = ("Write a lengthy technical observatory equipment report, with many "
                   "numbered sections. Begin with provisional observations; you may receive "
                   "verified external evidence during the report. Incorporate new evidence "
@@ -78,6 +87,10 @@ def main():
             sent.append(publish("loopback:observatory/evidence", content))
         result = decoder.complete_live(body, a.reserve, retrieve, on_token=token)
         receipts = result["knowledge_receipts"]
+        if a.require_index and not (result["telemetry"].get("kv_index_groups",0)>0 and
+                result["telemetry"].get("kv_index_ready_rows",0)>0 and
+                result["telemetry"].get("kv_index_layers",0)>0):
+            raise RuntimeError("actual physical KV index not admitted for this layout")
         if sent != [True] or len(receipts) != 1:
             raise RuntimeError("service evidence was not consumed")
         r = receipts[0]
@@ -95,7 +108,7 @@ def main():
         if after["tokens"] != control["tokens"] or "knowledge_receipts" in after:
             raise RuntimeError("knowledge escaped request scope or baseline changed")
         print("rax_live_knowledge_model=passed " + json.dumps({
-            "publication": r, "telemetry": result["telemetry"],
+            "model_route":route, "publication": r, "telemetry": result["telemetry"],
             "same_route_prefix": True, "continuation_changed": True,
             "request_isolation": True, "literal_marker_observed": "VIOLET-7319" in result["content"]}),
             flush=True)

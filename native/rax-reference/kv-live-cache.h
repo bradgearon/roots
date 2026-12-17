@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <limits>
 #include <utility>
+#include <map>
+#include <tuple>
+#include <mutex>
 
 namespace roots::rax2::kv::live_cache {
 namespace detail {
@@ -232,6 +235,75 @@ public:
     bool healthy()const noexcept{return records_.healthy();}
 };
 
+// Directory of canonical immutable page references. A lease is a shared
+// snapshot; the backing owner must keep the actual bytes immutable and
+// accessible until its last lease is released after stream retirement.
+// Native row observations are NOT accepted here without Service::bind.
+class ReferenceDirectory {
+public:
+    struct Entry {
+        BoundPage bound;
+        std::uint64_t location_version=0;
+        std::shared_ptr<const void> backing;
+    };
+    using Lease=std::shared_ptr<const Entry>;
+private:
+    using Key=std::tuple<std::uint64_t,std::uint64_t,std::uint32_t,std::uint32_t,std::uint32_t>;
+    struct Slot {std::uint64_t generation=0,location=0;Lease current;};
+    mutable std::mutex mutex_;
+    std::map<Key,Slot> slots_;
+    static Key key(const PageId& id){return {id.owner,id.page,id.layer,id.key_head,id.value_head};}
+    static bool valid(const BoundPage& p,const std::shared_ptr<const void>& owner){
+        return owner&&p.matches(p.page.id)&&index::digest_valid(p.indexed.content)&&
+            p.page.keys.valid()&&p.page.values.valid();
+    }
+    static bool compatible(const BoundPage& a,const BoundPage& b){
+        return a.page.id==b.page.id&&a.indexed.content==b.indexed.content&&
+            a.page.tokens==b.page.tokens&&a.page.key_dims==b.page.key_dims&&
+            a.page.value_dims==b.page.value_dims&&a.page.key_encoding==b.page.key_encoding&&
+            a.page.value_encoding==b.page.value_encoding;
+    }
+public:
+    Lease publish(BoundPage verified,std::shared_ptr<const void> backing){
+        if(!valid(verified,backing))throw std::invalid_argument("unverified KV reference");
+        std::lock_guard lock(mutex_);
+        auto& slot=slots_[key(verified.page.id)];
+        if(verified.page.id.generation<=slot.generation||slot.location==UINT64_MAX)
+            throw std::invalid_argument("stale KV publication");
+        auto entry=std::make_shared<Entry>(Entry{std::move(verified),slot.location+1,std::move(backing)});
+        slot.generation=entry->bound.page.id.generation;slot.location=entry->location_version;slot.current=entry;
+        return entry;
+    }
+    // Owner has verified new backing's canonical decoded bytes, positions
+    // and policy with the same Service. CAS location version prevents
+    // concurrent stale relocation; old storage stays pinned by old leases.
+    Lease relocate(const Lease& expected,BoundPage verified,std::shared_ptr<const void> backing){
+        if(!expected||!valid(verified,backing)||!compatible(expected->bound,verified))
+            throw std::invalid_argument("KV relocation content or identity mismatch");
+        std::lock_guard lock(mutex_);
+        auto it=slots_.find(key(verified.page.id));
+        if(it==slots_.end()||it->second.current!=expected||it->second.location==UINT64_MAX)
+            throw std::invalid_argument("stale KV relocation");
+        auto& slot=it->second;
+        auto entry=std::make_shared<Entry>(Entry{std::move(verified),slot.location+1,std::move(backing)});
+        slot.location=entry->location_version;slot.current=entry;return entry;
+    }
+    Lease acquire(const PageId& id)const{
+        std::lock_guard lock(mutex_);
+        auto it=slots_.find(key(id));
+        return it!=slots_.end()&&it->second.generation==id.generation?it->second.current:Lease{};
+    }
+    bool detach(const Lease& expected){
+        if(!expected)return false;
+        std::lock_guard lock(mutex_);
+        auto it=slots_.find(key(expected->bound.page.id));
+        if(it==slots_.end()||it->second.current!=expected)return false;
+        // Keep generation tombstone. Old leases can retire, but cannot
+        // resurrect or acquire this logical page after detachment.
+        it->second.current.reset();return true;
+    }
+};
+
 // The owner creates this once, before sealing/restoring the first page.
 // Bind from canonical K/V and positions once per generation, not per query.
 // A caller must supply the current PageId at each operation and must retire
@@ -241,11 +313,20 @@ class Service {
 public:
     AttentionMemo memo;
     ActivityArchive arc;
+    ReferenceDirectory directory;
     Service(const std::filesystem::path& root,const index::PageIdentity& id,unsigned dims,
             unsigned index_slots,unsigned operation_slots,unsigned activity_slots):
         index_(root,id,dims,index_slots),memo(root,id,dims,operation_slots),arc(root,id,activity_slots){}
     BoundPage bind(const PageDescriptor& p,const std::int64_t* positions,const double* k,const double* v){
         return {p,index_.prepare(p,positions,k,v)};
+    }
+    ReferenceDirectory::Lease publish(const PageDescriptor& p,const std::int64_t* positions,
+            const double* k,const double* v,std::shared_ptr<const void> backing){
+        return directory.publish(bind(p,positions,k,v),std::move(backing));
+    }
+    ReferenceDirectory::Lease relocate(const ReferenceDirectory::Lease& expected,const PageDescriptor& p,
+            const std::int64_t* positions,const double* k,const double* v,std::shared_ptr<const void> backing){
+        return directory.relocate(expected,bind(p,positions,k,v),std::move(backing));
     }
     void checkpoint(unsigned count=32){index_.checkpoint(count);memo.checkpoint(count);arc.checkpoint(count);}
     std::uint64_t index_hits()const noexcept{return index_.hits();}
