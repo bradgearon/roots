@@ -105,6 +105,13 @@ if(stock_found EQUAL -1)
   message(FATAL_ERROR "Pinned stock MMVQ memo anchor 6 changed")
 endif()
 string(REPLACE "${stock_old_6}" "${stock_new_6}" stock_source "${stock_source}")
+include("${CMAKE_CURRENT_LIST_DIR}/cuda-generated-dependencies.cmake")
+roots_cuda_generated_dependency_stamp(stock_source
+  "${CMAKE_CURRENT_LIST_DIR}/roots-stock-memo.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-stock-memo-hook.h"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/generic-operation-memo.cuh"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/generic-operation-memo.h"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/operation-memo-layout.h")
 set(stock_generated "${CMAKE_CURRENT_BINARY_DIR}/roots-stock-mmvq.cu")
 file(WRITE "${stock_generated}.tmp" "${stock_source}")
 configure_file("${stock_generated}.tmp" "${stock_generated}" COPYONLY)
