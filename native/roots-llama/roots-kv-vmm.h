@@ -11,6 +11,16 @@ struct roots_kv_vmm_stats {
     std::uint64_t reserved_bytes, committed_bytes, buffers, growth_events, fallback_buffers;
     unsigned prepared_cells;
 };
+struct roots_kv_vmm_index_stats {
+    std::uint64_t groups=0,layers=0,ready_rows=0,retired_rows=0,invalidated_rows=0;
+};
+// Local owner-thread observation only. These are aggregate layer rows,
+// not canonical per-head content digests or remotely transferable pointers.
+struct roots_kv_vmm_row_location {
+    std::uint64_t generation=0,key_address=0,value_address=0,key_bytes=0,value_bytes=0;
+    std::int64_t position=-1;
+    unsigned key_device=0,value_device=0;
+};
 struct roots_kv_vmm_activity_stats {
     std::uint64_t bulk_tiles=0,guarded_tiles=0,mma_tiles=0,masked_rows=0,enabled_buffers=0,masked_bulk_tiles=0;
 };
@@ -27,6 +37,14 @@ roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner*);
 // request boundary. No per-token host readback.
 roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv_vmm_owner*);
 bool roots_kv_vmm_prepare_tensor(const ggml_tensor*, unsigned cells);
+bool roots_kv_vmm_index_enabled();
+void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const ggml_tensor* k,const ggml_tensor* v);
+void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position);
+void roots_kv_vmm_index_invalidate(const void* cache,const ggml_tensor* k);
+void roots_kv_vmm_index_retire(roots_kv_vmm_owner*);
+roots_kv_vmm_index_stats roots_kv_vmm_index_query(const roots_kv_vmm_owner*);
+bool roots_kv_vmm_index_resolve(const roots_kv_vmm_owner*,std::uint64_t group,unsigned layer,unsigned cell,
+    std::uint64_t expected_generation,roots_kv_vmm_row_location*);
 }
 
 struct roots_kv_vmm_owner_scope {

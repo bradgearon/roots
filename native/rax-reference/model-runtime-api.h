@@ -68,6 +68,7 @@ struct Completion {
     bool kv_vmm=false;
     roots_kv_vmm_stats kv_stats{};
     roots_kv_vmm_activity_stats kv_activity{};
+    roots_kv_vmm_index_stats kv_index{};
     bool prompt_memo_enabled=false;
     std::uint64_t prompt_memo_bytes=0;
     double prompt_memo_restore_ms=0,prompt_memo_save_ms=0;
@@ -230,7 +231,10 @@ class ResidentModel {
         }else if(catalog_.fixed_resident())dense_owner_.decode(context_.get(),token,dense_audit_);
         else hook.decode(context_.get(),token);
         auto* result=llama_get_logits_ith(context_.get(),-1);
-        need(result!=nullptr,"native logits missing");return result;
+        need(result!=nullptr,"native logits missing");
+        // The logits getter synchronizes the graph. No extra DMA/readback.
+        if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+        return result;
     }
     std::string piece(Token token)const{
         std::vector<char> bytes(256);
@@ -1126,6 +1130,7 @@ private:
                 const auto code=llama_decode(context_.get(),llama_batch_get_one(batch.data(),int(batch.size())));
                 llama_synchronize(context_.get());
                 need(code==0,"dense batch prefill failed");
+                if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
                 position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
                 progress("prefill",position,input.size());
             }
@@ -1210,6 +1215,7 @@ private:
             attention_after.tma_map_hits-attention_before.tma_map_hits,
             attention_after.tma_map_encodes-attention_before.tma_map_encodes,
             attention_after.tma_mma_nodes-attention_before.tma_mma_nodes};
+        if(kv_owner_&&roots_kv_vmm_index_enabled())out.kv_index=roots_kv_vmm_index_query(kv_owner_.get());
         if(kv_owner_&&roots_rax_attention_tma_requested()&&roots_rax_attention_tma_trace_requested())
             out.kv_activity=roots_kv_vmm_read_activity(kv_owner_.get());
         return out;

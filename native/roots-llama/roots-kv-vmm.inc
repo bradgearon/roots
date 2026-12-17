@@ -6,11 +6,22 @@
 #include <algorithm>
 #include <limits>
 #include <vector>
+#include <map>
+#include <cstdlib>
+#include "../rax-reference/kv-row-directory.h"
 
 struct roots_kv_vmm_buffer;
 struct roots_kv_vmm_owner {
     std::vector<roots_kv_vmm_buffer*> buffers;
     roots_kv_vmm_stats stats{};
+    struct IndexLayer {const ggml_tensor* k=nullptr;const ggml_tensor* v=nullptr;};
+    struct IndexGroup {
+        std::uint64_t id=0;
+        roots::rax2::kv::RowDirectory rows;
+        std::map<unsigned,IndexLayer> layers;
+    };
+    std::map<const void*,IndexGroup> index;
+    std::uint64_t next_group=0;
 };
 struct roots_kv_vmm_buffer {
     struct tensor_range {size_t offset,row,cells;};
@@ -44,6 +55,73 @@ extern "C" bool roots_kv_vmm_set_allocating(bool enabled){
 }
 extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
     return o?o->stats:roots_kv_vmm_stats{};
+}
+extern "C" bool roots_kv_vmm_index_enabled(){
+    static const bool enabled=[]{
+        const auto* index=std::getenv("ROOTS_RAX_KV_INDEX");
+        const auto* live=std::getenv("ROOTS_RAX_LIVE_KNOWLEDGE");
+        return (index&&std::strcmp(index,"1")==0)||(live&&std::strcmp(live,"1")==0);
+    }();
+    return enabled;
+}
+static roots_kv_vmm_buffer* roots_kv_index_buffer(const ggml_tensor* t){
+    if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return nullptr;
+    return static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context)->roots_kv;
+}
+extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const ggml_tensor* k,const ggml_tensor* v){
+    auto* kb=roots_kv_index_buffer(k);auto* vb=roots_kv_index_buffer(v);
+    if(!kb||!vb||kb->owner!=vb->owner)return;
+    auto& group=kb->owner->index[cache];
+    if(!group.id)group.id=++kb->owner->next_group;
+    group.layers.try_emplace(layer,roots_kv_vmm_owner::IndexLayer{k,v});
+}
+extern "C" void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position){
+    auto* b=roots_kv_index_buffer(k);if(!b)return;
+    auto it=b->owner->index.find(cache);
+    if(it!=b->owner->index.end())it->second.rows.stage(cell,position);
+}
+extern "C" void roots_kv_vmm_index_invalidate(const void* cache,const ggml_tensor* k){
+    auto* b=roots_kv_index_buffer(k);if(!b)return;
+    auto it=b->owner->index.find(cache);if(it!=b->owner->index.end())it->second.rows.invalidate();
+}
+extern "C" void roots_kv_vmm_index_retire(roots_kv_vmm_owner* o){
+    if(o)for(auto& item:o->index)item.second.rows.retire();
+}
+extern "C" roots_kv_vmm_index_stats roots_kv_vmm_index_query(const roots_kv_vmm_owner* o){
+    roots_kv_vmm_index_stats result{};
+    if(o)for(const auto& item:o->index){
+        const auto& g=item.second;++result.groups;result.layers+=g.layers.size();
+        result.ready_rows+=g.rows.ready();result.retired_rows+=g.rows.retired();result.invalidated_rows+=g.rows.invalidated();
+    }
+    return result;
+}
+static bool roots_kv_index_span(const ggml_tensor* t,unsigned cell,
+        std::uint64_t& address,std::uint64_t& bytes,unsigned& device){
+    const auto* b=roots_kv_index_buffer(t);
+    if(!b||t->view_src||!ggml_is_contiguous(t)||t->ne[1]<=cell||
+            t->ne[2]!=1||t->ne[3]!=1||!t->nb[1])return false;
+    const auto ptr=reinterpret_cast<CUdeviceptr>(t->data);
+    if(ptr<b->address||ptr-b->address>=b->reserved)return false;
+    const auto base=size_t(ptr-b->address),row=t->nb[1];
+    if(cell>(b->reserved-base)/row)return false;
+    const auto offset=base+size_t(cell)*row;
+    if(row>b->reserved-offset)return false;
+    for(auto i=offset/b->gran;i<=(offset+row-1)/b->gran;++i)if(!b->mapped[i])return false;
+    address=b->address+offset;bytes=row;device=unsigned(b->device);return true;
+}
+extern "C" bool roots_kv_vmm_index_resolve(const roots_kv_vmm_owner* o,std::uint64_t group,unsigned layer,
+        unsigned cell,std::uint64_t expected,roots_kv_vmm_row_location* out){
+    if(!o||!out||!group)return false;
+    for(const auto& item:o->index){
+        const auto& g=item.second;if(g.id!=group)continue;
+        const auto* row=g.rows.resolve(cell,expected);if(!row)return false;
+        auto it=g.layers.find(layer);if(it==g.layers.end())return false;
+        roots_kv_vmm_row_location result{};
+        if(!roots_kv_index_span(it->second.k,cell,result.key_address,result.key_bytes,result.key_device)||
+           !roots_kv_index_span(it->second.v,cell,result.value_address,result.value_bytes,result.value_device))return false;
+        result.generation=row->generation;result.position=row->position;*out=result;return true;
+    }
+    return false;
 }
 static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor* t){
     if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return nullptr;
@@ -90,6 +168,8 @@ static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
         b->owner->stats.committed_bytes-=m.bytes;
     }
     CU_CHECK(cuMemAddressFree(b->address,b->reserved));
+    // Destruction invalidates all observed tensor pointers before release.
+    b->owner->index.clear();
     auto& list=b->owner->buffers;
     list.erase(std::remove(list.begin(),list.end(),b),list.end());
     b->owner->stats.reserved_bytes-=b->reserved;

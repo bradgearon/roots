@@ -207,6 +207,9 @@ void reply(const Completion& c){
         <<" rax_kv_tma_map_hits="<<c.attention_stats.tma_map_hits
         <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes
         <<" rax_kv_tma_mma_host_submissions="<<c.attention_stats.tma_mma_nodes;
+    if(c.kv_index.groups)std::cout<<" kv_index_groups="<<c.kv_index.groups
+        <<" kv_index_layers="<<c.kv_index.layers<<" kv_index_ready_rows="<<c.kv_index.ready_rows
+        <<" kv_index_retired_rows="<<c.kv_index.retired_rows<<" kv_index_invalidated_rows="<<c.kv_index.invalidated_rows;
     if(c.kv_activity.enabled_buffers)std::cout<<" rax_kv_tma_trace_buffers="<<c.kv_activity.enabled_buffers
         <<" rax_kv_tma_bulk_tiles_total="<<c.kv_activity.bulk_tiles
         <<" rax_kv_tma_guarded_tiles_total="<<c.kv_activity.guarded_tiles
