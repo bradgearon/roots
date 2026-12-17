@@ -118,6 +118,8 @@ public sealed record DevelopmentResult(Guid Run,string Status,string[] Operation
     string? CheckpointDigest=null,DevelopmentValidationReceipt[]? Validation=null,
     DevelopmentReasoningReceipt[]? Reasoning=null,DevelopmentPersistence? Persistence=null,
     DevelopmentRemoteOperation[]? RemoteOperations=null);
+public sealed record DevelopmentDesktopSnapshot(Guid Run,string Status,string[] Operations,
+    Dictionary<string,string> Outcomes,DevelopmentChange[] Changes,DevelopmentEvent[] Events);
 public sealed record DevelopmentAction(string Action,string? Path=null,string? Prefix=null,string? Query=null,
     int Start=1,int Count=40,string? Revision=null,string? OldText=null,string? NewText=null,
     string? Text=null,string? Summary=null,string? Memory=null,int Source=-1,string? FocusKind=null);
