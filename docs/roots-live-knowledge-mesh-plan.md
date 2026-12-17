@@ -143,6 +143,22 @@ No claim of twofold or 400 t/s until measured.
 
 ## Implementation status
 
-Phase 1 ingress primitives and portable regression test added; runtime and
-local trusted parent connection are the next commit. All later phases are
-explicit work items with acceptance gates, not implemented features.
+Phase 1 implemented in the fixed-resident C++ owner and trusted local
+RaxDecoder parent: opt-in ROOTS_RAX_LIVE_KNOWLEDGE=1, request-scoped inbox,
+literal evidence ingestion at retired token boundaries, actual token history,
+bounded reserve, publication receipts, and completion accounting. Local
+providers call complete_live(body, reserve_tokens, retrieve, on_token=None);
+retrieve receives a publish(source, content) function. A successful publish
+means sent; only the returned receipt proves consumption. Token callbacks are
+provisional. The provider may perform authorized local/remote retrieval but
+the native host does not grant network permission or expose a public endpoint.
+
+Build rax-live-knowledge-check and roots-rax-host. The test
+tests/rax-live-knowledge-check.py uses a real GGUF and a loopback HTTP service
+that returns evidence only after generated tokens have been streamed. It
+checks publication at a nonzero generation boundary and same-route baseline
+prefix parity; later tokens must differ. Portable and actual GPU tests have
+not yet been executed in this change. Phases 2–8 remain open: canonical
+page-write binding, Lotus/Axon service wiring and model-issued intent,
+precomputed cross-context fusion, correction/fork replay, cold-tier lookup,
+Arc integration and distributed attention.

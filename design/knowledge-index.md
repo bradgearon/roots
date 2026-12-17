@@ -57,3 +57,15 @@ Acceptance: incremental results equal full rebuild; duplicate/import/retraction/
 ## Lotus-related indices (proposed)
 
 [Lotus intelligence network](lotus-intelligence-network.md) adds source/author/original publication-time aliases with native ID preference, timestamp precision/uncertainty, collision reconciliation and separate revision/occurrence IDs. Associate authorized intelligence results with exact source revision and operation profile. Add sparse scoped capability/performance and participant-to-Lotus/Axon projections with provenance, expiry and bounded coverage; no publication of private Experience or participation. These are additive indices, not a replacement for chronological catalog reconciliation or a grant to remote compute.
+
+
+## Runtime knowledge materialization
+
+The [Roots Live Knowledge Mesh](../docs/roots-live-knowledge-mesh-plan.md)
+extends this discovery index with a request-scoped native execution view.
+Tree/Branch remains authoritative. The native logical index links verified
+revisions to compatible KV/RAX representations, not a second raw knowledge
+store. Retrieval intent and publication require existing capability and
+scope checks; external text is data, not system authority. The live native
+append ingress is implemented separately from the still-open network
+broker and physical page-directory integration.

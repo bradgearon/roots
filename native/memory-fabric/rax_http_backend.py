@@ -627,6 +627,7 @@ class RaxDecoder:
                 if "delta_relative_l2" in data:
                     metrics["delta_relative_l2"] = float(data["delta_relative_l2"])
             knowledge_tokens = 0
+            receipts = []
             reserve = _live[1] if _live else 0
             if _live:
                 info = {k: int(data[k]) for k in ("knowledge_reserved", "knowledge_tokens",
@@ -636,6 +637,25 @@ class RaxDecoder:
                         any(v < 0 for v in info.values()) or knowledge_tokens > reserve or
                         info["knowledge_events"] > knowledge_tokens):
                     raise ValueError("invalid live knowledge accounting")
+                if data["knowledge_request"] != _live[0]:
+                    raise ValueError("knowledge request identity mismatch")
+                raw_receipts = data["knowledge_receipts"]
+                previous = 0
+                inserted = 0
+                last_generated = 0
+                for entry in ([] if raw_receipts == "-" else raw_receipts.split(",")):
+                    seq, pos, size, before, digest = entry.split(":")
+                    seq, pos, size, before = map(int, (seq, pos, size, before))
+                    if (seq <= previous or size <= 0 or not last_generated <= before <= generated or
+                            pos != evaluated + before + inserted or
+                            len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+                        raise ValueError("invalid knowledge publication receipt")
+                    receipts.append(dict(sequence=seq, position=pos, tokens=size,
+                                         generated_before=before, sha256=digest, epoch=len(receipts)+1))
+                    previous, last_generated = seq, before
+                    inserted += size
+                if inserted != knowledge_tokens or len(receipts) != info["knowledge_events"]:
+                    raise ValueError("knowledge publication totals mismatch")
                 cache.update(info)
                 metrics["knowledge_feed_ms"] = float(data["knowledge_feed_ms"])
             budget = count or self.capacity-evaluated-reserve
@@ -649,10 +669,13 @@ class RaxDecoder:
         except (KeyError, ValueError, OverflowError) as exc:
             self._abort()
             raise RuntimeError("invalid native completion") from exc
-        return {"content": content, "tokens": tokens, "tokens_predicted": generated,
-                "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
-                "telemetry": dict(metrics, **cache, decoded_tokens=decoded, backend="rax",
-                                  prompt_mode=mode if isinstance(prompt, str) or body.get("messages") is not None else "token_ids")}
+        result = {"content": content, "tokens": tokens, "tokens_predicted": generated,
+                  "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
+                  "telemetry": dict(metrics, **cache, decoded_tokens=decoded, backend="rax",
+                                    prompt_mode=mode if isinstance(prompt, str) or body.get("messages") is not None else "token_ids")}
+        if _live:
+            result.update(knowledge_request=_live[0], knowledge_receipts=receipts)
+        return result
 
     def close(self):
         if self.proc.poll() is None:

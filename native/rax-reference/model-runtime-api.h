@@ -40,6 +40,9 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
     double knowledge_feed_ms=0;
+    struct KnowledgeReceipt {std::uint64_t sequence;std::size_t position,tokens,generated_before;std::string digest;};
+    std::vector<KnowledgeReceipt> knowledge_receipts;
+    std::string knowledge_request;
     double prefill_ms=0,decode_ms=0;
     bool stopped=false,cache_telemetry=false;
     bool dense_worker_telemetry=false,dense_memo_telemetry=false;
@@ -1140,7 +1143,7 @@ private:
         out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
         out.prefill_ms=elapsed(start);start=Clock::now();
         progress("decode",0,n,true);
-        if(knowledge)out.knowledge_reserved=knowledge->reserve();
+        if(knowledge){out.knowledge_reserved=knowledge->reserve();out.knowledge_request=knowledge->id();}
         auto ingest=[&]{
             if(!knowledge)return;
             // Previous decode has retired. The same model and KV owner
@@ -1154,6 +1157,7 @@ private:
                 for(auto token:ids){logits=feed(token);knowledge_history.push_back(token);}
                 out.knowledge_feed_ms+=elapsed(timer);out.knowledge_tokens+=unsigned(ids.size());
                 ++out.knowledge_events;
+                out.knowledge_receipts.push_back({payload.sequence,begin,ids.size(),out.tokens.size(),payload.digest});
                 std::cout<<"rax_knowledge_published request="<<knowledge->id()<<" sequence="<<payload.sequence
                     <<" content="<<payload.digest<<" epoch="<<out.knowledge_events
                     <<" position="<<begin<<" tokens="<<ids.size()

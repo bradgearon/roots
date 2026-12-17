@@ -185,10 +185,17 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
-    if(c.knowledge_reserved)std::cout<<" knowledge_reserved="<<c.knowledge_reserved
-        <<" knowledge_tokens="<<c.knowledge_tokens<<" knowledge_events="<<c.knowledge_events
-        <<" knowledge_rejected="<<c.knowledge_rejected<<" knowledge_pending="<<c.knowledge_pending
-        <<" knowledge_feed_ms="<<c.knowledge_feed_ms;
+    if(c.knowledge_reserved){
+        std::cout<<" knowledge_request="<<c.knowledge_request<<" knowledge_reserved="<<c.knowledge_reserved
+            <<" knowledge_tokens="<<c.knowledge_tokens<<" knowledge_events="<<c.knowledge_events
+            <<" knowledge_rejected="<<c.knowledge_rejected<<" knowledge_pending="<<c.knowledge_pending
+            <<" knowledge_feed_ms="<<c.knowledge_feed_ms<<" knowledge_receipts=";
+        if(c.knowledge_receipts.empty())std::cout<<'-';
+        for(std::size_t i=0;i<c.knowledge_receipts.size();++i){
+            const auto& r=c.knowledge_receipts[i];if(i)std::cout<<',';
+            std::cout<<r.sequence<<':'<<r.position<<':'<<r.tokens<<':'<<r.generated_before<<':'<<r.digest;
+        }
+    }
     std::cout<<" rax_attention_policy="<<(c.attention_mesh?"mesh":c.attention_recursive?"recursive":"stock")
         <<" rax_attention_host_submissions="<<c.attention_stats.submitted_nodes
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes
