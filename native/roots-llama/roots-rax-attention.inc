@@ -15,6 +15,10 @@ static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml
 static roots::rax2::kv_mesh::tma::Residency roots_kv_tma_residency(const ggml_tensor*);
 static thread_local bool roots_attention_recursive=false;
 static thread_local roots_rax_attention_stats roots_attention_stats{};
+static thread_local roots::rax2::kv_mesh::memo::Table roots_mesh_memo{};
+extern "C" roots::rax2::kv_mesh::memo::Table roots_rax_mesh_memo_set(roots::rax2::kv_mesh::memo::Table table) noexcept {
+    const auto old=roots_mesh_memo;roots_mesh_memo=table;return old;
+}
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept {
     const bool old=roots_attention_recursive;
     roots_attention_recursive=recursive;
@@ -117,7 +121,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         p.output=reinterpret_cast<float*>(static_cast<char*>(dst->data)+row*dst->nb[2]);
         if(use_tma){
             CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
-                roots_kv_vmm_tma_counters(k)));
+                roots_kv_vmm_tma_counters(k),roots_mesh_memo));
             ++roots_attention_stats.tma_nodes;
             if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
         }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));

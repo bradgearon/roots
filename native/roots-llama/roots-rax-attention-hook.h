@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "../rax-reference/kv-mesh-memo-record.h"
 
 // Independent RAX Attention Evaluation policy and dispatch telemetry.
 // Set only before creating a model/context, restore after graph retirement.
@@ -49,4 +50,12 @@ public:
     ~roots_rax_attention_scope(){roots_rax_attention_set(previous_);}
     roots_rax_attention_scope(const roots_rax_attention_scope&)=delete;
     roots_rax_attention_scope& operator=(const roots_rax_attention_scope&)=delete;
+};
+
+extern "C" roots::rax2::kv_mesh::memo::Table roots_rax_mesh_memo_set(roots::rax2::kv_mesh::memo::Table) noexcept;
+struct roots_rax_mesh_memo_scope {
+    roots::rax2::kv_mesh::memo::Table previous;
+    explicit roots_rax_mesh_memo_scope(roots::rax2::kv_mesh::memo::Table table):previous(roots_rax_mesh_memo_set(table)){}
+    ~roots_rax_mesh_memo_scope(){roots_rax_mesh_memo_set(previous);}
+    roots_rax_mesh_memo_scope(const roots_rax_mesh_memo_scope&)=delete;
 };

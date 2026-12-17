@@ -3,6 +3,7 @@
 // storage; tensor maps contain addresses/geometry only, never payloads.
 // No new KV allocation, CPU wait or archive I/O in the decode kernel.
 #include "kv-mesh.cuh"
+#include "kv-mesh-memo.cuh"
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda/barrier>
@@ -234,7 +235,8 @@ __device__ __forceinline__ void supply(const Params& p,const void* km,const void
 
 template<int D,bool Quant,int Tile,bool Mma=false>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
-        bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr){
+        bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr,
+        memo::Table table){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
@@ -244,6 +246,9 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     __shared__ int bulk[2],first_visible,last_visible;
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
     __shared__ float matrix_scores[2][Mma?4*Tile:1];
+    __shared__ memo::Digest row_digests[memo::max_rows],memo_key,memo_content;
+    __shared__ memo::Record* memo_record;
+    __shared__ int memo_hit;
     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
     const int h0=int(blockIdx.x)*group,h=h0+warp;
     const bool active=warp<group;
@@ -292,6 +297,59 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         }
         matrix_ok=__syncthreads_and(finite)!=0;
     }
+    // Segment keys include the actual guarded/TMA/MMA decision. The
+    // content identity excludes Q but includes native masks and row bits.
+    // SHA is evaluated only for bounded nonempty segments; unknown
+    // residency keeps the original visible-only access contract.
+    if(threadIdx.x==0){memo_record=nullptr;memo_hit=0;}
+    __syncthreads();
+    if(table.records&&table.stats&&table.slots&&end>begin&&end-begin<=int(memo::max_rows)){
+        if(int(threadIdx.x)<end-begin)
+            memo::row_digest<D,Quant>(p,kh,begin+int(threadIdx.x),row_digests[threadIdx.x]);
+        __syncthreads();
+        if(threadIdx.x==0){
+            memo::ShaWords content;content.word(0x4b565331u);
+            content.word(D);content.word(Quant);content.word(unsigned(kh));content.word(unsigned(begin));content.word(unsigned(end));
+            for(int i=0;i<end-begin;++i)content.digest(row_digests[i]);
+            memo_content=content.finish();
+            memo::ShaWords key;key.word(0x544d4131u);key.digest(memo_content);
+            key.word(unsigned(group));key.word(unsigned(h0));key.word(Tile);
+            key.word(__float_as_uint(p.scale));key.word(__float_as_uint(p.softcap));
+            key.word(Mma);key.word(matrix_ok);
+            for(int first=begin;first<end;first+=Tile){
+                const bool full=end-first>=Tile;
+                int visible=full?Tile:0;
+                if(full&&mask){visible=0;for(int i=0;i<Tile;++i)visible+=__half2float(mask[first+i])!=-CUDART_INF_F;}
+                const bool safe=full&&visible>0&&(!kr.bytes||covers(kr,p.k,kh,first,Tile,Row))&&
+                    (!vr.bytes||covers(vr,p.v,kh,first,Tile,Row))&&(visible==Tile||(kr.bytes&&vr.bytes));
+                key.word(safe);
+            }
+            for(int head=0;head<group;++head){
+                const auto* data=reinterpret_cast<const float*>(p.query+std::size_t(h0+head)*p.query_head_stride);
+                for(int j=0;j<D;++j)key.word(__float_as_uint(data[j]));
+            }
+            memo_key=key.finish();
+            atomicAdd(&table.stats->lookups,1ull);
+            atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(end-begin));
+            auto* candidate=table.records+memo::slot(memo_key,table.slots);
+            if(atomicCAS(&candidate->lock,0u,1u)==0){
+                memo_record=candidate;
+                memo_hit=candidate->valid&&candidate->group==unsigned(group)&&candidate->width==D&&
+                    memo::equal(candidate->key,memo_key);
+                if(memo_hit)atomicAdd(&table.stats->hits,1ull);
+            }else atomicAdd(&table.stats->contended,1ull);
+        }
+        __syncthreads();
+    }
+    if(memo_hit){
+        if(active){
+            const auto* state=memo_record->state[warp];m=state[0];l=state[1];
+            #pragma unroll
+            for(int j=0;j<D/32;++j)o[j]=state[2+j*32+lane];
+        }
+        __syncthreads();
+        if(threadIdx.x==0){__threadfence();atomicExch(&memo_record->lock,0u);}
+    }else{
     if(threadIdx.x==0){
         init(&ready[0],1);init(&ready[1],1);
         // Each of four warps contributes one arrival after its last read.
@@ -396,6 +454,24 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         retired[0].~Barrier();retired[1].~Barrier();
         if constexpr(Mma){scored[0].~Barrier();scored[1].~Barrier();}
     }
+    if(memo_record){
+        // The lock is owned for this miss until every output lane has
+        // published. A racing CTA computes independently, never waits.
+        if(active){
+            auto* state=memo_record->state[warp];
+            if(lane==0){state[0]=m;state[1]=l;}
+            #pragma unroll
+            for(int j=0;j<D/32;++j)state[2+j*32+lane]=o[j];
+        }
+        __syncthreads();
+        if(threadIdx.x==0){
+            memo_record->key=memo_key;memo_record->content=memo_content;
+            memo_record->width=D;memo_record->group=group;memo_record->valid=1;memo_record->dirty=1;
+            __threadfence();atomicExch(&memo_record->lock,0u);
+            atomicAdd(&table.stats->stores,1ull);
+        }
+    }
+    }
     if(!active)return;
     if(p.segments>1){
         auto* state=partial+(std::size_t(h)*p.segments+seg)*(D+2);
@@ -415,17 +491,17 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }
 #else
     // Host admission never selects this image on a pre-SM90 device.
-    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;
+    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;(void)table;
     asm volatile("trap;");
 #endif
 }
 template<int D,bool Quant,int Tile,bool Mma=false>
-inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters){
+inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters,memo::Table table){
     TensorMapPair maps{};
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
     evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
-        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency);
+        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
     merge<D><<<p.heads,32,0,stream>>>(p,partial);
@@ -451,28 +527,28 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
        !detail::encode(key(p.v),next.values,next.value_head_first))return false;
     plan=next;return true;
 }
-inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters=nullptr){
+inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters=nullptr,memo::Table table={}){
     if(!valid(p,partial)||p.dk!=p.dv||plan.group<=0||p.heads%plan.group||
        (p.heads/p.key_heads)%plan.group||p.mask_heads!=1)return cudaErrorInvalidValue;
     if(p.k.format==Format::q8_0&&p.v.format==Format::q8_0&&plan.tile==16){
-        if(p.dk==256)return detail::launch_width<256,true,16>(p,plan,partial,stream,counters);
-        if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters);
+        if(p.dk==256)return detail::launch_width<256,true,16>(p,plan,partial,stream,counters,table);
+        if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters,table);
     }
     if(p.k.format==Format::f16&&p.v.format==Format::f16){
         if(plan.mma){
             if(plan.tile==16){
-                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters);
-                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters);
-                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters);
+                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters,table);
+                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters,table);
+                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters,table);
             }
-            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters);
+            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters,table);
         }
         if(plan.tile==16){
-            if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters);
-            if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters);
-            if(p.dk==256)return detail::launch_width<256,false,16>(p,plan,partial,stream,counters);
+            if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters,table);
+            if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters,table);
+            if(p.dk==256)return detail::launch_width<256,false,16>(p,plan,partial,stream,counters,table);
         }
-        if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8>(p,plan,partial,stream,counters);
+        if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8>(p,plan,partial,stream,counters,table);
     }
     return cudaErrorInvalidValue;
 }

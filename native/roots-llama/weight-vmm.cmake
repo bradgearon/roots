@@ -203,7 +203,9 @@ roots_cuda_generated_dependency_stamp(source
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/attention-evaluation.h"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/attention-evaluation.cuh"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh.cuh"
-  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh-tma.cuh")
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh-tma.cuh"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh-memo.cuh"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh-memo-record.h")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
 file(WRITE "${generated}.tmp" "${source}")
 configure_file("${generated}.tmp" "${generated}" COPYONLY)
