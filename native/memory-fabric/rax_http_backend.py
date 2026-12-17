@@ -385,7 +385,7 @@ class RaxDecoder:
     def refresh(self):
         return self._status(self._exchange("status", "rax_api_status"))
 
-    def complete_live(self, body, reserve_tokens, retrieve, on_token=None):
+    def complete_live(self, body, reserve_tokens, retrieve, on_token=None, request_id=None):
         """Trusted local service bridge. retrieve(publish) may issue an
         authorized service request; publish(source, text) sends evidence to
         the active generation. Token callbacks are provisional, not final.
@@ -396,7 +396,9 @@ class RaxDecoder:
                 type(reserve_tokens) is not int or not 0 < reserve_tokens < self.capacity or
                 not callable(retrieve)):
             raise ValueError("live knowledge unavailable or invalid reserve")
-        request = uuid.uuid4().hex
+        request = request_id or uuid.uuid4().hex
+        if not isinstance(request, str) or len(request) != 32 or any(c not in "0123456789abcdef" for c in request):
+            raise ValueError("live knowledge request identity")
         active = threading.Event()
         active.set()
         lock = threading.Lock()
@@ -569,6 +571,12 @@ class RaxDecoder:
                     not 0<kv["kv_committed_bytes"]<=kv["kv_reserved_bytes"]):
                     raise ValueError("invalid physical KV telemetry")
                 cache.update(kv,kv_owner="rax_vmm")
+            if "kv_index_groups" in data:
+                index = {k:int(data[k]) for k in ("kv_index_groups", "kv_index_layers",
+                    "kv_index_ready_rows", "kv_index_retired_rows", "kv_index_invalidated_rows")}
+                if any(v < 0 for v in index.values()) or index["kv_index_ready_rows"] > index["kv_index_retired_rows"]:
+                    raise ValueError("invalid native KV index accounting")
+                cache.update(index)
             if "rax_attention_policy" in data:
                 policy=data["rax_attention_policy"]
                 if policy not in ("stock","recursive","mesh") or (
