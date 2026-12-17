@@ -13,6 +13,7 @@
 #include "cognition-trace.h"
 #include "live-knowledge.h"
 #include "kv-mesh-memo-archive.h"
+#include "kv-native-index.h"
 #include "../roots-llama/roots-rax-attention-hook.h"
 #include <cstdlib>
 #include <optional>
@@ -46,6 +47,9 @@ struct Completion {
     std::uint64_t segment_memo_lookups=0,segment_memo_hits=0,segment_memo_stores=0,
         segment_memo_hashed_rows=0,segment_memo_restored=0,segment_memo_queued=0;
     double segment_memo_checkpoint_ms=0;
+    std::uint64_t canonical_pages=0,canonical_rows=0,canonical_rejected=0,canonical_index_hits=0,
+        canonical_restored=0,arc_observations=0,arc_restored=0;
+    double canonical_index_ms=0,arc_priority=0;
     bool full_memo_scope=false;
     unsigned knowledge_reused_tokens=0,knowledge_checkpoint_saves=0,knowledge_discarded_tokens=0,
         knowledge_replayed_prompt_tokens=0,knowledge_reconsiderations=0;
@@ -147,6 +151,7 @@ class ResidentModel {
     }();
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
     std::unique_ptr<roots::rax2::kv_mesh::memo::Archive> segment_memo_;
+    std::unique_ptr<roots::rax2::kv::live_cache::NativeIndex> native_index_;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
@@ -1337,6 +1342,15 @@ private:
             out.segment_memo_checkpoint_ms=elapsed(timer);
             out.segment_memo_queued=segment_memo_->queued();
         }
+        if(native_index_&&kv_owner_){
+            const auto timer=Clock::now();const auto before=native_index_->index_hits();
+            native_index_->collect(kv_owner_.get());
+            out.canonical_pages=native_index_->pages();out.canonical_rows=native_index_->rows();
+            out.canonical_rejected=native_index_->rejected();out.canonical_index_hits=native_index_->index_hits()-before;
+            out.canonical_restored=native_index_->restored();out.arc_observations=native_index_->observations();
+            out.arc_restored=native_index_->arc_restored();out.arc_priority=native_index_->priority();
+            out.canonical_index_ms=elapsed(timer);
+        }
         if(kv_owner_&&roots_kv_vmm_index_enabled())out.kv_index=roots_kv_vmm_index_query(kv_owner_.get());
         if(kv_owner_&&roots_rax_attention_tma_requested()&&roots_rax_attention_tma_trace_requested())
             out.kv_activity=roots_kv_vmm_read_activity(kv_owner_.get());
@@ -1344,7 +1358,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();kv_owner_.reset();segment_memo_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
+        context_.reset();kv_owner_.reset();segment_memo_.reset();native_index_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -2378,6 +2392,9 @@ private:
                 const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),numerical_build);
                 if(!dir||std::string_view(dir)!="0"){
                     dense_memo_->configure_partition_archive(root/"dense",id);
+                    if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
+                        canonical&&std::string_view(canonical)=="1")
+                        native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
                     if(const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
                         setting&&roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()){
                         const auto bytes=policy::parse_memo_mib(setting);
@@ -2390,7 +2407,7 @@ private:
                 std::cerr<<"rax_dense_memo_persistence=unavailable reason="<<e.what()<<std::endl;
             }
             dense_memo_->admit();
-            if(segment_memo_){recreate_dense_context();context_=make_dense_context(capacity_);}
+            if(segment_memo_||native_index_){recreate_dense_context();context_=make_dense_context(capacity_);}
         }
         if(!dense_rax_)qualify_stock_memo(path);
         reset();qualified_=true;
@@ -2647,6 +2664,7 @@ public:
             <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():0)
             <<" dense_memo_max_record_words="<<(dense_memo_?dense_memo_->largest_record_words():0)
             <<" native_evidence_batch="<<(native_evidence_batch_qualified_?"yes":"no")
+            <<" canonical_index_enabled="<<(native_index_&&native_index_->healthy()?"yes":"no")
             <<" segment_memo_enabled="<<(segment_memo_&&segment_memo_->healthy()?"yes":"no")
             <<" segment_memo_restored="<<(segment_memo_?segment_memo_->restored():0)
             <<" live_full_memo="<<(roots::rax2::knowledge::full_memo_requested()?"yes":"no")

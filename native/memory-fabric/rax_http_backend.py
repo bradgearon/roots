@@ -579,6 +579,14 @@ class RaxDecoder:
                     not 0<kv["kv_committed_bytes"]<=kv["kv_reserved_bytes"]):
                     raise ValueError("invalid physical KV telemetry")
                 cache.update(kv,kv_owner="rax_vmm")
+            if "canonical_pages" in data:
+                canonical={k:int(data[k]) for k in ("canonical_pages","canonical_rows","canonical_rejected",
+                    "canonical_index_hits","canonical_restored","arc_observations","arc_restored")}
+                if any(v<0 for v in canonical.values()) or canonical["arc_observations"]>canonical["canonical_pages"]:
+                    raise ValueError("invalid canonical index activity accounting")
+                cache.update(canonical)
+                metrics["arc_priority"]=float(data["arc_priority"])
+                metrics["canonical_index_ms"]=float(data["canonical_index_ms"])
             if "segment_memo_lookups" in data:
                 seg={k:int(data[k]) for k in ("segment_memo_lookups","segment_memo_hits","segment_memo_stores",
                     "segment_memo_hashed_rows","segment_memo_restored","segment_memo_queued")}
