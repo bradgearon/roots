@@ -186,6 +186,19 @@ foreach(anchor IN ITEMS kv_alloc kv_init kv_clear)
   string(REPLACE "${${anchor}_old}" "${${anchor}_new}" source "${source}")
 endforeach()
 string(APPEND source "\n#include <new>\n#include \"roots-weight-vmm.inc\"\n#include \"roots-kv-vmm.inc\"\n")
+include("${CMAKE_CURRENT_LIST_DIR}/cuda-generated-dependencies.cmake")
+roots_cuda_generated_dependency_stamp(source
+  "${CMAKE_CURRENT_LIST_DIR}/roots-weight-vmm.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-kv-vmm.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-kv-vmm.h"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-rax-backend-hook.h"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-rax-attention.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-rax-attention-hook.h"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-row-directory.h"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/attention-evaluation.h"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/attention-evaluation.cuh"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh.cuh"
+  "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-mesh-tma.cuh")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/roots-weight-ggml-cuda.cu")
 file(WRITE "${generated}.tmp" "${source}")
 configure_file("${generated}.tmp" "${generated}" COPYONLY)
