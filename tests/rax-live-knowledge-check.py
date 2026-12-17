@@ -28,6 +28,8 @@ def main():
     p.add_argument("--gpu-layers", type=int, default=30)
     p.add_argument("--selection", default="gpu@auto+elastic+workers")
     p.add_argument("--expect-route", choices=("dense","routed_resident","paged_routed"))
+    p.add_argument("--full-rax", action="store_true",
+                   help="Require the full eligible dense RAX profile, persistent operation memo, exact KV checkpoints and actual TMA replay")
     p.add_argument("--require-index", action="store_true",
                    help="Require actual CUDA VMM row metadata; unsupported layouts must fail explicitly")
     p.add_argument("--threads", type=int, default=20)
@@ -38,6 +40,21 @@ def main():
     a.prompt_mode = "chat"
     a.verbose = True
     env = dict(os.environ, ROOTS_RAX_LIVE_KNOWLEDGE="1")
+    if a.full_rax:
+        # No measured stock route. Startup still runs numerical admission
+        # oracles. Full scope also prevents stock batch-prefill bypass.
+        env.update(ROOTS_RAX_FIXED_PROFILE="auto", ROOTS_RAX_DENSE_MEMO_POLICY="exact",
+                   ROOTS_RAX_DENSE_MEMO_GROWTH="elastic", ROOTS_RAX_OPERATION_MEMO_MIB="256",
+                   ROOTS_RAX_DENSE_MEMO_STORAGE="gpu", ROOTS_RAX_STOCK_MEMO="0",
+                   ROOTS_RAX_SPARSE_CACHE_MIB="0", ROOTS_RAX_LIVE_CHECKPOINTS="1",
+                   ROOTS_RAX_LIVE_FULL_MEMO="1", ROOTS_RAX_PROMPT_MEMO_MIB="256",
+                   ROOTS_RAX_ATTENTION="mesh", ROOTS_RAX_MESH_TMA="1",
+                   ROOTS_RAX_MESH_TMA_MMA="auto", ROOTS_RAX_MESH_RESIDENCY="1",
+                   ROOTS_RAX_MESH_TRACE="1")
+        a.require_index=True
+        if a.expect_route not in (None,"dense") or a.tokens<64:
+            p.error("--full-rax currently qualifies dense models with at least 64 output tokens")
+        a.expect_route="dense"
     if a.require_index:
         env["ROOTS_RAX_KV_VMM"]="1"
         env["ROOTS_RAX_KV_INDEX"]="1"
@@ -65,6 +82,71 @@ def main():
         route=decoder.status_data.get("model_route")
         if a.expect_route and route!=a.expect_route:
             raise RuntimeError("expected route %s, actual %s"%(a.expect_route,route))
+        if a.full_rax:
+            status=decoder.status_data
+            required=dict(rax_admitted="yes",rax_profile="all",dense_memo_enabled="yes",
+                          dense_memo_persistent="yes",dense_memo_storage="gpu",
+                          prompt_memo_enabled="yes",live_full_memo="yes",
+                          rax_attention_policy="mesh",rax_kv_tma_requested="yes",kv_owner="rax_vmm")
+            mismatch={k:(status.get(k),v) for k,v in required.items() if status.get(k)!=v}
+            if mismatch or status.get("cpu_layers")!=0 or not int(status.get("dense_memo_tensor_count",0)):
+                raise RuntimeError("full RAX cache admission failed: "+str(mismatch))
+            eligible=int(status["dense_memo_tensor_count"])
+            if (eligible!=int(status.get("dense_used_matrices",0)) or
+                (decoder.vocab>65536 and int(status.get("dense_memo_max_record_words",0))<=decoder.vocab)):
+                raise RuntimeError("not all qualified matrices have memo partitions, including vocabulary output")
+            def verify_full(row):
+                q=row["telemetry"]
+                executed=(q["prefill_tokens_executed"]+q["decoded_tokens"]+
+                          q.get("knowledge_tokens",0)-q.get("knowledge_reused_tokens",0)+
+                          q.get("knowledge_discarded_tokens",0)+q.get("knowledge_replayed_prompt_tokens",0))
+                if (q.get("execution_route")!="rax_projection" or q.get("rax_profile")!="all" or
+                    q.get("dense_memo_persistent")!="yes" or not q.get("rax_full_memo_scope") or
+                    q.get("prefill_batch_tokens",0) or q.get("dense_memo_lookups",0)<executed*eligible or
+                    q.get("rax_kv_tma_bulk_tiles_total",0)<=0 or
+                    q.get("kv_index_ready_rows",0)<=0):
+                    raise RuntimeError("incomplete full RAX coverage: "+str(q))
+            body=dict(prompt=("Write a long numbered observatory equipment report. "
+                              "If verified equipment evidence is present, explicitly state the exact "
+                              "equipment code and measurement in your first section. Otherwise describe "
+                              "the pending measurement without inventing a code. Continue for many sections."),
+                      prompt_mode="chat",n_predict=a.tokens,temperature=0)
+            control=decoder.complete(body);verify_full(control)
+            def run_live(reconsider=False):
+                def retrieve(publish):
+                    url="http://127.0.0.1:%d/evidence"%server.server_port
+                    with urlopen(url,timeout=5) as response:
+                        content=response.read(16385).decode("utf-8")
+                    publish("loopback:observatory/evidence",content)
+                row=decoder.complete_live(body,a.reserve,retrieve,publish_after=24,reconsider=reconsider)
+                verify_full(row)
+                receipts=row["knowledge_receipts"]
+                if (len(receipts)!=1 or receipts[0]["generated_before"]!=24 or
+                    receipts[0]["sha256"]!=hashlib.sha256(payload).hexdigest()):
+                    raise RuntimeError("deterministic publication boundary missed")
+                return row
+            cold=run_live();warm=run_live()
+            if (cold["tokens"][:24]!=control["tokens"][:24] or cold["tokens"]==control["tokens"] or
+                warm["tokens"]!=cold["tokens"] or not warm["telemetry"].get("knowledge_reused_tokens",0) or
+                not warm["telemetry"].get("dense_memo_hits",0)):
+                raise RuntimeError("exact live attachment failed")
+            revised=run_live(True);replayed=run_live(True)
+            if (not revised["telemetry"].get("knowledge_reconsiderations") or
+                revised["telemetry"].get("knowledge_discarded_tokens")!=24 or
+                revised["tokens"]!=replayed["tokens"] or
+                not replayed["telemetry"].get("knowledge_reused_tokens",0)):
+                raise RuntimeError("buffered correction/replay failed")
+            if "VIOLET-7319" not in revised["content"] or "482" not in revised["content"]:
+                raise RuntimeError("corrected answer did not incorporate both verified facts: "+revised["content"])
+            after=decoder.complete(body);verify_full(after)
+            if after["tokens"]!=control["tokens"]:
+                raise RuntimeError("corrected context escaped its request")
+            print("rax_live_knowledge_full_rax=passed "+json.dumps({
+                "model_route":route,"eligible_memo_tensors":eligible,
+                "control":control["telemetry"],"cold":cold["telemetry"],"warm":warm["telemetry"],
+                "revised":revised["telemetry"],"replayed":replayed["telemetry"],
+                "exact_attachment":True,"correction":True,"verified_facts":True,"request_isolation":True}),flush=True)
+            return 0
         prompt = ("Write a lengthy technical observatory equipment report, with many "
                   "numbered sections. Begin with provisional observations; you may receive "
                   "verified external evidence during the report. Incorporate new evidence "

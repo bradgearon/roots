@@ -6,8 +6,12 @@ namespace roots::rax2::generic_memo {
 // serialized records. Each entry contains immutable tensor ID, op,
 // exact dimensions and all activation/result bits.
 inline constexpr unsigned header_words=5,max_record_words=65536;
-inline std::size_t extent(std::size_t nx,std::size_t ny){
-    if(!nx||!ny||nx>max_record_words-header_words||ny>max_record_words-header_words-nx)return 0;
+// A tensor-local slice can have its own record width, so it need not
+// inflate every other tensor's allocation to the vocabulary dimension.
+// Bound only by the existing IndexedArchive maximum individual payload.
+inline constexpr unsigned max_partition_record_words=64u*1024u*1024u/sizeof(std::uint32_t);
+inline std::size_t extent(std::size_t nx,std::size_t ny,unsigned limit=max_record_words){
+    if(limit<header_words||!nx||!ny||nx>limit-header_words||ny>limit-header_words-nx)return 0;
     return header_words+nx+ny;
 }
 struct View {
@@ -30,8 +34,9 @@ struct View {
     bool priority_retention=false;
     bool preserve_on_full=false; // elastic reference mode: never evict a learned key
     bool eligible(std::size_t nx,std::size_t ny)const noexcept{
-        const auto n=extent(nx,ny);
-        return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=max_record_words;
+        const auto limit=retain?max_partition_record_words:max_record_words;
+        const auto n=extent(nx,ny,limit);
+        return records&&dirty&&counters&&state&&slots&&n&&n<=stride&&stride<=limit;
     }
 };
 } // namespace roots::rax2::generic_memo

@@ -828,12 +828,14 @@ public:
         }
         return stride;
     }
-    std::map<std::string,std::size_t> memo_tensor_extents()const{
+    std::map<std::string,std::size_t> memo_tensor_extents(bool large_records=false)const{
         std::map<std::string,std::size_t> out;
         if(mode_==4&&!auditing_)for(const auto& kv:records_){
             const auto& r=kv.second;
             if(qualified(r)&&filter_accepts(backend_filter_,r)&&profile_accepts(r)){
-                const auto n=roots::rax2::generic_memo::extent(r.plan.cols,r.plan.rows);
+                const auto n=roots::rax2::generic_memo::extent(r.plan.cols,r.plan.rows,
+                    large_records?roots::rax2::generic_memo::max_partition_record_words:
+                    roots::rax2::generic_memo::max_record_words);
                 if(n)out.emplace(r.name,n);
             }
         }

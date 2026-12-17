@@ -249,3 +249,77 @@ open. Phases 4–8 remain work items: direct cross-context representation
 reuse, correction/fork replay, cold-tier lookup, persistent live Arc/RAX
 binding, distributed attention and finer-grained publication. No real
 model throughput or all-model qualification claim until those tests run.
+
+
+## Phase 4–5 increment: exact checkpoint attachment and buffered reconsideration
+
+Previous hardware validation (RTX 5080, Gemma E4B Q6_K): actual VMM address,
+generation and unmapped protection passed; portable canonical relocation,
+lease, persistence, exact attention and Arc checks passed. Actual dense and
+paged Gemma ingestion and isolation passed. In the explicit exact dense run,
+133071 operation records restored and 86172/86172 eligible lookups hit during
+live ingestion. Attention was stock; prompt checkpoint memo was disabled;
+the E4B answer did not include the expected evidence marker. Paged Gemma
+did include it, but its operation coverage was low. No larger-model rerun
+is required for this increment.
+
+Phase 4 increment: ROOTS_RAX_LIVE_CHECKPOINTS=1 explicitly permits fixed
+dense VMM sequence-state memo qualification. It must compare restored full
+logits and output tokens before admission. Restore uses the existing
+full-sequence serializer and physical commitment hooks; no partial SWA
+slicing, raw external tensors or independent document KV concatenation.
+The owner matches the complete actual token history including evidence.
+A compatible saved checkpoint skips all matched evidence tokens except
+the final token (live logits). Content digest stays in the journal, not
+the model text. Reuse is model-owner-local; this does not yet implement
+canonical per-head page content binding, arbitrary cross-context fusion,
+remote direct attachment or persisted dense KV snapshots across restart.
+Physical index entries invalidated by a restore are conservatively absent
+until new writes. Host checkpoint payload is a bounded materialized view,
+not a second authoritative knowledge store.
+
+Phase 5 increment: trusted local complete_live accepts publish_after
+(minimum generated token boundary, no waiting) and reconsider=True.
+Buffered single-update correction discards the provisional output,
+restores the original prompt checkpoint, encodes the evidence and begins
+the requested answer again. Requires qualified snapshots and no output
+stream; paged correction is explicitly rejected until accounting is
+qualified. Actual receipt reports the original generated-before count
+and new insertion position. Repeated correction can reuse compatible
+evidence checkpoints. This is not arbitrary replace/detach/fork or a
+revision of already streamed output. Missing original checkpoint rejects
+the correction. Only one evidence event is accepted in correction mode.
+
+Full RAX model qualification: use the small dense Gemma only.
+```powershell
+$model = 'R:\models\llm\gemma-4-E4B-it-Q6_K.gguf'
+python -u tests/rax-live-knowledge-check.py --host build/rax-live/Release/roots-rax-host.exe --model $model --context 8192 --tokens 192 --reserve 384 --full-rax
+```
+The flag requires admitted all-profile exact GPU projection memo,
+persistence, zero CPU layers, VMM index, admitted full-state checkpoints,
+mesh and actual hardware TMA counters. ROOTS_RAX_LIVE_FULL_MEMO=1
+enables lookup for all serial prompt, evidence and decode tokens, and
+prevents stock batch prefill from skipping those lookups. Runtime rejects
+a downgraded profile; all measured requests use the same RAX route.
+Startup still uses stock numerical reference qualification, not a measured
+stock benchmark. Test compares cold and warm evidence attachment at a
+fixed token boundary, checks lookup coverage versus actual executed
+tokens and eligible tensors, correction replay parity, both literal
+evidence facts, and request isolation. Trace is intentionally enabled
+for proof, not peak speed ranking. Exact tensor-local partitions now permit vocabulary-sized records up to the
+existing individual archive payload limit, while legacy shared tables keep
+their original extent. The output projection receives its own slice, not
+a larger stride for every matrix. Large dirty slices are drained in bounded
+chunks. The strict test checks the number of memo slices equals the number
+of qualified matrices and that a vocabulary-sized slice exists. This is
+all qualified projection operations, not every transformer operation.
+Persistent recursive attention memo and Arc remain standalone, not live
+GPU consumers. Do not claim full-stack caching until their binding.
+A native RAX-aware batch graph is needed to accelerate cold evidence
+ingestion without bypassing full projection memo; do not silently switch
+to stock batch prefill in this test.
+
+New native integration and actual GGUF qualification have not been run
+here. Remaining work: bind retired native rows to canonical content,
+safe multi-event correction/detach/fork, persistent cold-tier retrieval,
+live recursive state and Arc, network attachment, and backend adapters.

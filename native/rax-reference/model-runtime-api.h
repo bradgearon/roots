@@ -39,7 +39,10 @@ struct Completion {
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
-    double knowledge_feed_ms=0;
+    double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
+    bool full_memo_scope=false;
+    unsigned knowledge_reused_tokens=0,knowledge_checkpoint_saves=0,knowledge_discarded_tokens=0,
+        knowledge_replayed_prompt_tokens=0,knowledge_reconsiderations=0;
     struct KnowledgeReceipt {std::uint64_t sequence;std::size_t position,tokens,generated_before;std::string digest;};
     std::vector<KnowledgeReceipt> knowledge_receipts;
     std::string knowledge_request;
@@ -198,6 +201,7 @@ class ResidentModel {
             // Full sequence state, flags NONE. In particular never
             // use PARTIAL_ONLY for Gemma's mixed attention caches.
             const auto bytes=llama_state_seq_get_size(ctx,0);
+            if(roots::rax2::knowledge::checkpoints_enabled()&&memo_->touch_exact(input,count,bytes))return true;
             if(!memo_->prepare(input,count,bytes))return false;
             const bool saved=memo_->commit(llama_state_seq_get_data(ctx,memo_->write_data(),memo_->state_size(),0));
             if(saved&&memo_qualified_&&persistent_){
@@ -213,6 +217,9 @@ class ResidentModel {
         if(!memo_)return 0;
         const auto count=memo_->match(input);
         if(!count)return 0;
+        // Full sequence snapshots may restore more rows than the current
+        // elastic allocation. Publish physical mappings before scatter.
+        if(kv_owner_&&catalog_.fixed_resident())grow_live_kv(nullptr,count);
         auto* ctx=context_.get();
         const auto bytes=llama_state_seq_set_data(ctx,memo_->data(),memo_->state_size(),0);
         llama_synchronize(ctx);
@@ -1085,12 +1092,14 @@ private:
         if(stock_memo_)stock_memo_->set_window(false);
         if(dense_memo_)dense_memo_->set_window(false);
         const bool full_dense_memo=dense_memo_&&dense_exact_cache_requested();
+        const bool full_scope=qualified_&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
+        out.full_memo_scope=full_scope;
         auto feed=[&](Token token){
             // Retain the answer-producing window, not early prompt work
             // the sequence KV cache skips. Prior token decode is synchronized.
             if(dense_memo_&&dense_memo_->tensor_local())
-                dense_memo_->set_window(position>=input.size()-1&&
-                    (full_dense_memo||position-(input.size()-1)<dense_memo_->window())&&
+                dense_memo_->set_window((full_scope||(position>=input.size()-1&&
+                    (full_dense_memo||position-(input.size()-1)<dense_memo_->window())))&&
                     !roots::rax2::cognition::active);
             if(stock_memo_)stock_memo_->set_window(position>=input.size()-1&&
                 position-(input.size()-1)<stock_memo_->window()&&
@@ -1121,7 +1130,7 @@ private:
         // Keep the final prompt token on the ordinary single-token graph;
         // only the earlier prompt is evaluated as a matrix batch. Audits,
         // cognition and expert paging still see every original token.
-        if(batch_prefill&&catalog_.dense&&!dense_pager_&&!dense_audit_&&
+        if(batch_prefill&&!full_scope&&catalog_.dense&&!dense_pager_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&dense_prefill_width_>1){
             // A checkpoint is captured at the penultimate token on the
             // serial graph; leave that token live when storing a prefix.
@@ -1159,24 +1168,68 @@ private:
             if(!knowledge)return;
             // Previous decode has retired. The same model and KV owner
             // encode new evidence; no writes to in-flight GPU readers.
-            for(const auto& payload:knowledge->take()){
-                auto ids=tokenize_knowledge(roots::rax2::knowledge::frame(payload));
+            for(const auto& payload:knowledge->take(unsigned(out.tokens.size()))){
+                auto ids=tokenize_knowledge(roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
                 if(ids.empty()||ids.size()>out.knowledge_reserved-out.knowledge_tokens){
                     ++out.knowledge_rejected;continue;
                 }
-                const auto begin=position;const auto timer=Clock::now();
-                for(auto token:ids){logits=feed(token);knowledge_history.push_back(token);}
+                const auto generated_before=out.tokens.size();
+                const auto timer=Clock::now();
+                const bool checkpoints=!executor&&use_memo&&memo_qualified_&&
+                    roots::rax2::knowledge::checkpoints_enabled();
+                if(knowledge->reconsider()){
+                    // No already-streamed output is retracted. This mode is
+                    // buffered, single-update and fixed-resident only.
+                    out.knowledge_discarded_tokens=out.decoded_tokens;
+                    ++out.knowledge_reconsiderations;
+                    out.tokens.clear();out.content.clear();out.decoded_tokens=0;
+                    reset();position=0;knowledge_history=input;
+                    if(checkpoints)position=restore_prompt(input);
+                    if(!position||!memo_qualified_)
+                        throw RequestError("reconsideration requires exact original prompt checkpoint");
+                    const auto replay_begin=position;
+                    while(position<input.size())logits=feed(input[position]);
+                    out.knowledge_replayed_prompt_tokens=unsigned(position-replay_begin);
+                }
+                const auto begin=position;
+                std::vector<Token> extended=knowledge_history;
+                extended.insert(extended.end(),ids.begin(),ids.end());
+                // A full state encodes the exact causal prefix, positions,
+                // SWA and all layers. Leave the last token live for logits.
+                // Never attach independently encoded document tensors.
+                if(checkpoints&&memo_qualified_){
+                    const auto match=memo_->match(extended);
+                    if(match>position){
+                        const auto t=Clock::now();
+                        const auto restored=restore_prompt(extended);
+                        out.knowledge_checkpoint_ms+=elapsed(t);
+                        if(restored!=match)throw RequestError("knowledge checkpoint restore failed; request discarded");
+                        out.knowledge_reused_tokens+=unsigned(restored-position);
+                        position=restored;
+                    }
+                }
+                while(position<extended.size()){
+                    logits=feed(extended[position]);
+                    if(checkpoints&&memo_qualified_&&position==extended.size()-1&&position>begin&&
+                        out.knowledge_reused_tokens==0){
+                        const auto t=Clock::now();
+                        if(capture_prompt(extended,position))++out.knowledge_checkpoint_saves;
+                        out.knowledge_checkpoint_ms+=elapsed(t);
+                    }
+                }
+                knowledge_history=std::move(extended);
                 out.knowledge_feed_ms+=elapsed(timer);out.knowledge_tokens+=unsigned(ids.size());
                 ++out.knowledge_events;
-                out.knowledge_receipts.push_back({payload.sequence,begin,ids.size(),out.tokens.size(),payload.digest});
+                out.knowledge_receipts.push_back({payload.sequence,begin,ids.size(),generated_before,payload.digest});
                 std::cout<<"rax_knowledge_published request="<<knowledge->id()<<" sequence="<<payload.sequence
                     <<" content="<<payload.digest<<" epoch="<<out.knowledge_events
                     <<" position="<<begin<<" tokens="<<ids.size()
-                    <<" generated_before="<<out.tokens.size()<<std::endl;
+                    <<" generated_before="<<generated_before<<std::endl;
             }
         };
         for(unsigned i=0;i<n;++i){
             ingest();
+            i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
             auto next=Token(top_finite(logits,nv_));
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
@@ -1351,7 +1404,7 @@ private:
     void qualify_dense_prompt_memo(){
         // Elastic live KV is independent of serialized host prefix snapshots.
         // Keep exact operation/routing memo admission unchanged.
-        if(kv_owner_||dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
+        if((kv_owner_&&!roots::rax2::knowledge::checkpoints_enabled())||dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
         const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
         const auto cap=setting?policy::parse_memo_mib(setting):64*policy::mib;
@@ -1365,16 +1418,17 @@ private:
             memo_qualified_=true;
             std::vector<std::vector<float>> expected;
             std::vector<Token> tokens;
+            const bool batch=dense_prefill_qualified_&&!roots::rax2::knowledge::full_memo_requested();
             const auto cold=generate(catalog_,nullptr,ids,4,[&](std::size_t i,Token t,const float* l){
                 if(i+1>=ids.size()){tokens.push_back(t);expected.emplace_back(l,l+nv_);}
-            },true,{},false,dense_prefill_qualified_);
+            },true,{},false,batch);
             std::size_t compared=0;bool exact=true;
             const auto replay=generate(catalog_,nullptr,ids,4,[&](std::size_t i,Token t,const float* l){
                 if(i+1<ids.size())return;
                 if(compared>=tokens.size()||tokens[compared]!=t||
                     std::memcmp(l,expected[compared].data(),nv_*sizeof(float)))exact=false;
                 ++compared;
-            },true,{},false,dense_prefill_qualified_);
+            },true,{},false,batch);
             memo_qualified_=memo_qualified_&&exact&&compared==expected.size()&&compared>0&&
                 replay.prefill_tokens_reused==ids.size()-1&&cold.tokens==replay.tokens&&cold.stopped==replay.stopped;
             std::cout<<"rax_dense_prompt_memo_qualification="<<(memo_qualified_?"exact":"disabled")
@@ -2212,6 +2266,10 @@ private:
                 }
                 if(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested())
                     key<<"|attention="<<roots_rax_attention_mesh_identity();
+                // Preserve legacy identity for the existing slices; the
+                // additional large slice has its own stable GGUF tensor ID
+                // and extent filename under the same full model/math key.
+                // A changed numerical build still invalidates as before.
                 for(const auto& [name,words]:dense_rax_->memo_tensor_extents())key<<"|"<<name<<":"<<words;
                 std::string_view numerical_build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
@@ -2233,7 +2291,7 @@ private:
                                const Observer& observe={},const TokenSink& sink={},bool retain_chat=false,
                                roots::rax2::knowledge::Session* knowledge=nullptr){
         validate(input,n);
-        if(knowledge&&(observe||roots::rax2::cognition::Trace::path()||
+        if(knowledge&&(knowledge->reconsider()||observe||roots::rax2::cognition::Trace::path()||
                 roots::rax2::cognition::bridges::capture_enabled()||
                 knowledge->reserve()>capacity_-input.size()-n))
             throw RequestError("live knowledge context reserve or incompatible cognition mode");
@@ -2322,11 +2380,21 @@ public:
             std::cout<<"rax_dense_operation_memo=disabled reason=no_real_request_reuse"<<std::endl;
         }
         validate(input,n);
+        if(knowledge&&knowledge->reconsider()&&(sink||!memo_qualified_||
+                !roots::rax2::knowledge::checkpoints_enabled()))
+            throw RequestError("reconsideration requires qualified checkpoints and buffered output");
         if(knowledge&&(roots::rax2::cognition::Trace::path()||
                 roots::rax2::cognition::bridges::capture_enabled()||
                 knowledge->reserve()>capacity_-input.size()-n))
             throw RequestError("live knowledge context reserve or incompatible cognition mode");
-        if(dense_memo_)dense_memo_->reserve_request(n+(knowledge?knowledge->reserve():0));
+        if(roots::rax2::knowledge::full_memo_requested()&&
+                (!dense_rax_||!dense_memo_||!dense_exact_cache_requested()||
+                 !dense_memo_->tensor_local()||!dense_memo_->partition_persistent()||
+                 dense_profile_!="all"||!memo_qualified_))
+            throw RequestError("full RAX knowledge mode requires admitted all-profile persistent operation and KV checkpoint caches");
+        if(dense_memo_)dense_memo_->reserve_request(n+(knowledge?knowledge->reserve():0)+
+            (roots::rax2::knowledge::full_memo_requested()?unsigned(input.size()):0)+
+            (knowledge&&knowledge->reconsider()?n:0));
         if(dense_memo_&&dense_memo_->growth_due()){
             recreate_dense_context();dense_memo_->grow();
             live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
@@ -2468,6 +2536,9 @@ public:
             <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
+            <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():0)
+            <<" dense_memo_max_record_words="<<(dense_memo_?dense_memo_->largest_record_words():0)
+            <<" live_full_memo="<<(roots::rax2::knowledge::full_memo_requested()?"yes":"no")
             <<" dense_prefill_width="<<(dense_prefill_qualified_?dense_prefill_width_:1)
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_
             <<" dense_runtime_reserve_bytes="<<dense_workspace_

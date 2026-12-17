@@ -62,17 +62,20 @@ public:
                     continue;
                 }
                 LiveCommand cmd{std::move(line),{}};
-                if(cmd.line.starts_with("live ")){
+                if(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||cmd.line.starts_with("live_revise ")){
                     std::istringstream in(cmd.line);std::string op,id,rest;unsigned reserve=0;
                     auto active=active_.lock();
-                    if((in>>op>>id>>reserve)&&roots::rax2::knowledge::request_id_valid(id)&&reserve&&
+                    unsigned after=0;
+                    if((in>>op>>id>>reserve)&&(op=="live"||(in>>after))&&after<=131072&&
+                            roots::rax2::knowledge::request_id_valid(id)&&reserve&&
                             reserve<=131072&&(!active||!active->open())&&std::getline(in,rest)&&
                             !rest.empty()&&rest.front()==' '){
-                        cmd.session=std::make_shared<roots::rax2::knowledge::Session>(id,reserve);
+                        cmd.session=std::make_shared<roots::rax2::knowledge::Session>(id,reserve,after,op=="live_revise");
                         active_=cmd.session;cmd.line=rest.substr(1);
                         // Only completion commands may carry knowledge. Do
                         // not permit wrapped quit/status to alter reader lifecycle.
-                        if(cmd.line.starts_with("live ")||cmd.line=="quit"||cmd.line=="status"){
+                        if(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||
+                            cmd.line.starts_with("live_revise ")||cmd.line=="quit"||cmd.line=="status"){
                             cmd.session->finish();cmd.session.reset();cmd.line="invalid_live_command";
                         }
                     }else cmd.line="invalid_live_command";
@@ -209,11 +212,18 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.full_memo_scope)std::cout<<" rax_full_memo_scope=yes";
     if(c.knowledge_reserved){
         std::cout<<" knowledge_request="<<c.knowledge_request<<" knowledge_reserved="<<c.knowledge_reserved
             <<" knowledge_tokens="<<c.knowledge_tokens<<" knowledge_events="<<c.knowledge_events
             <<" knowledge_rejected="<<c.knowledge_rejected<<" knowledge_pending="<<c.knowledge_pending
-            <<" knowledge_feed_ms="<<c.knowledge_feed_ms<<" knowledge_receipts=";
+            <<" knowledge_feed_ms="<<c.knowledge_feed_ms<<" knowledge_checkpoint_ms="<<c.knowledge_checkpoint_ms
+            <<" knowledge_reused_tokens="<<c.knowledge_reused_tokens
+            <<" knowledge_checkpoint_saves="<<c.knowledge_checkpoint_saves
+            <<" knowledge_discarded_tokens="<<c.knowledge_discarded_tokens
+            <<" knowledge_replayed_prompt_tokens="<<c.knowledge_replayed_prompt_tokens
+            <<" knowledge_reconsiderations="<<c.knowledge_reconsiderations
+            <<" knowledge_receipts=";
         if(c.knowledge_receipts.empty())std::cout<<'-';
         for(std::size_t i=0;i<c.knowledge_receipts.size();++i){
             const auto& r=c.knowledge_receipts[i];if(i)std::cout<<',';

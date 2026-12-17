@@ -26,6 +26,13 @@ int main()try{
     Session bounded(std::string(32,'b'),64);
     need(!bounded.publish(1,"source",std::string(16385,'x')));
     need(!bounded.publish(1,"source",std::string("x\0y",3)));
+    Session revision(std::string(32,'c'),128,8,true);
+    need(revision.reconsider()&&revision.not_before()==8);
+    need(revision.publish(1,"service","correction"));
+    need(!revision.publish(2,"service","another correction"));
+    need(revision.take(7).empty()&&revision.take(8).size()==1);
+    const auto text=frame(v[0],true);
+    need(text.find(v[0].digest)==std::string::npos&&text.find("draft was discarded")!=std::string::npos);
     std::cout<<"rax_live_knowledge_check=passed scope=yes ordering=yes dedup=yes retirement=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
