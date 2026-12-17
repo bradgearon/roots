@@ -71,29 +71,37 @@ internal static class DevelopmentIntegrationChecks
             using var agentDocs=new DevelopmentDocumentation([]);
             var agent=new DevelopmentRunner(agentRequest,agentWorkspace,agentDocs,Path.Combine(agentRun,"result.json")){ResidentProgramming=true};
             Task<(string,PoeticMetrics)> Reply(string value)=>Task.FromResult((value,new PoeticMetrics(0,5,2,1,1)));
-            await agent.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>Reply("""{"action":"finish","summary":"New program."}"""),ct);
+            await agent.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>Reply("@@FINISH\nNew program.\n@@END"),ct);
             agent.SetPlan([DevelopmentOperations.Architecture,DevelopmentOperations.Implement]);
-            await agent.ExecuteAsync(DevelopmentOperations.Architecture,(p,l,t)=>Reply("""{"action":"finish","summary":"Create main.cs."}"""),ct);
+            await agent.ExecuteAsync(DevelopmentOperations.Architecture,(p,l,t)=>Reply("@@PLAN\nCreate main.cs.\n@@END"),ct);
             int turn=0;
             await agent.ExecuteAsync(DevelopmentOperations.Implement,(p,l,t)=>{
                 turn++;
-                if(turn==1)return Reply("""{"action":"finish","summary":"Only a plan."}""");
-                if(turn==2)return Reply("""{"action":"replan","query":"Use a clearer filename."}""");
+                if(turn==1)return Reply("@@FINISH\nOnly a plan.\n@@END");
+                if(turn==2)return Reply("@@REPLAN Use a clearer filename.\n@@END");
                 if(turn==3){
                     Check(p.Contains("PHASE REPLANNING"),"same generator receives replan template");
-                    return Reply("""{"action":"finish","summary":"Create Program.cs with an entry point."}""");
+                    return Reply("@@PLAN\nCreate Program.cs with an entry point.\n@@END");
                 }
                 if(turn==4){
                     Check(p.Contains("Create Program.cs with an entry point."),"revised plan retained in next request");
-                    return Reply("""{"action":"create","path":"Program.cs","text":"System.Console.WriteLine(1);"}""");
+                    return Reply("@@CREATE Program.cs\nSystem.Console.WriteLine(\"line\\n2\");\n@@END");
                 }
                 Check(File.Exists(Path.Combine(agentRun,"workspace","Program.cs")),"file written before final generation");
                 Check(!File.Exists(Path.Combine(empty,"Program.cs")),"original remains untouched");
-                return Reply("""{"action":"finish","summary":"Created entry point."}""");
+                if(turn==5||turn==6)return Reply("@@READ 1 60 Program.cs\n@@END");
+                Check(p.Contains("Duplicate unchanged query rejected"),"unchanged read suppressed");
+                return Reply("@@FINISH\nCreated entry point.\n@@END");
             },ct);
             agent.Finish("Completed",agent.CompletionDetail);
-            Check(turn==5&&agent.Result().Changes.Length==1&&agent.Result().Events.Any(e=>e.Kind=="RevisedPlan"),
+            Check(turn==7&&agent.Result().Changes.Length==1&&agent.Result().Events.Any(e=>e.Kind=="RevisedPlan")&&
+                agent.Result().Events.Any(e=>e.Kind=="ToolSkipped")&&
+                File.ReadAllText(Path.Combine(agentRun,"workspace","Program.cs"))=="System.Console.WriteLine(\"line\\n2\");\n",
                 "premature finish rejected, replanning retained, live staged file produced");
+            Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.Parse("@@CREATE bad.cs\npartial"));
+            Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.Parse("@@CREATE bad.cs\na\n@@END\n@@CREATE b.cs\nb\n@@END"));
+            var raw=DevelopmentTextActionCodec.Parse("@@REPLACE Program.cs\n@@REV "+new string('a',64)+"\n@@OLD\nold\n@@NEW\nnew\n@@END");
+            Check(raw.OldText=="old"&&raw.NewText=="new","raw exact edit delimiters");
             string engine=Path.Combine(tools,"llama-server.exe"),model=Path.Combine(tools,"model.gguf");
             File.WriteAllText(engine,"engine fixture");File.WriteAllText(model,"model fixture");
             var settings=new PoeticProvider(engine,model,0,0,false);
