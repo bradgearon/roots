@@ -40,6 +40,8 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
     double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
+    unsigned knowledge_batch_tokens=0,knowledge_batches=0;
+    bool native_evidence_batch=false;
     bool full_memo_scope=false;
     unsigned knowledge_reused_tokens=0,knowledge_checkpoint_saves=0,knowledge_discarded_tokens=0,
         knowledge_replayed_prompt_tokens=0,knowledge_reconsiderations=0;
@@ -157,7 +159,8 @@ class ResidentModel {
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
     unsigned dense_requested_threads_=0,dense_prefill_width_=1;
-    bool dense_prefill_qualified_=false;
+    bool dense_prefill_qualified_=false,native_evidence_batch_qualified_=false;
+    bool native_evidence_batch_trial_=false;
     const char* dense_startup_phase_="initializing";
     void dense_startup_phase(const char* phase){
         dense_startup_phase_=phase;
@@ -1089,7 +1092,7 @@ private:
         if(stock_memo_)stock_memo_->set_window(false);
         if(dense_memo_)dense_memo_->set_window(false);
         const bool full_dense_memo=dense_memo_&&dense_exact_cache_requested();
-        const bool full_scope=qualified_&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
+        const bool full_scope=(qualified_||native_evidence_batch_trial_)&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
         out.full_memo_scope=full_scope;
         auto feed=[&](Token token){
             // Retain the answer-producing window, not early prompt work
@@ -1124,9 +1127,33 @@ private:
             ++position;
             return result;
         };
+        auto feed_native_batch=[&](const std::vector<Token>& ids,unsigned count){
+            need(count>1&&count<=dense_prefill_width_&&position+count<=ids.size(),
+                "native evidence batch extent");
+            grow_live_kv(nullptr,position+count);
+            std::vector<Token> batch(ids.begin()+position,ids.begin()+position+count);
+            dense_memo_->set_window(true);
+            roots_rax_batch_scope scope(true);
+            auto previous=roots_live_graph_set(nullptr);
+            struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}} restore{previous};
+            dense_owner_.failure=nullptr;
+            const auto code=llama_decode(context_.get(),llama_batch_get_one(batch.data(),int(batch.size())));
+            llama_synchronize(context_.get());
+            if(dense_owner_.failure)std::rethrow_exception(dense_owner_.failure);
+            need(code==0,"native RAX evidence batch failed");
+            if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+            position+=count;
+        };
         // Keep the final prompt token on the ordinary single-token graph;
         // only the earlier prompt is evaluated as a matrix batch. Audits,
         // cognition and expert paging still see every original token.
+        if(batch_prefill&&full_scope&&native_evidence_batch_trial_){
+            while(position+2<input.size()){
+                const auto count=unsigned(std::min<std::size_t>(dense_prefill_width_,input.size()-position-1));
+                if(count<2)break;
+                feed_native_batch(input,count);out.prefill_batch_tokens+=count;++out.prefill_batches;
+            }
+        }
         if(batch_prefill&&!full_scope&&catalog_.dense&&!dense_pager_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&dense_prefill_width_>1){
             // A checkpoint is captured at the penultimate token on the
@@ -1205,6 +1232,18 @@ private:
                         position=restored;
                     }
                 }
+                // A compatible checkpoint wins over re-encoding. Cold
+                // evidence uses a qualified RAX-aware multi-token graph.
+                // Leave the penultimate checkpoint and final logits serial.
+                if(full_scope&&native_evidence_batch_qualified_&&position>=begin){
+                    while(position+3<extended.size()){
+                        const auto count=unsigned(std::min<std::size_t>(dense_prefill_width_,extended.size()-position-2));
+                        if(count<2)break;
+                        feed_native_batch(extended,count);
+                        out.knowledge_batch_tokens+=count;++out.knowledge_batches;
+                    }
+                }
+                out.native_evidence_batch=native_evidence_batch_qualified_;
                 while(position<extended.size()){
                     logits=feed(extended[position]);
                     if(checkpoints&&memo_qualified_&&position==extended.size()-1&&position>begin&&
@@ -1282,7 +1321,7 @@ private:
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
-        dense_prefill_width_=1;dense_prefill_qualified_=false;
+        dense_prefill_width_=1;dense_prefill_qualified_=false;native_evidence_batch_qualified_=false;
         memo_.reset();memo_qualified_=false;live_chat_prefix_.clear();
         dense_owner_.failure=nullptr;dense_audit_=false;
     }
@@ -1398,6 +1437,41 @@ private:
     // Reuse the same bounded exact sequence-state memo as the routed
     // connector. Saving a full KV prefix avoids both CPU and GPU weights
     // on replay; no answer tokens or logits are cached.
+    void qualify_native_evidence_batch(){
+        if(!roots::rax2::knowledge::full_memo_requested()||!dense_memo_||!dense_rax_||
+            !dense_prefill_qualified_||!catalog_.dense||dense_pager_)return;
+        native_evidence_batch_trial_=true;
+        try{
+            const auto ids=tokenize_chat("Describe an observatory instrument using the verified code VIOLET-7319 and measurement 482 millimeters.");
+            std::vector<std::vector<float>> expected;
+            const auto cold=generate(catalog_,nullptr,ids,4,[&](std::size_t pos,Token,const float* l){
+                if(pos+1>=ids.size())expected.emplace_back(l,l+nv_);
+            });
+            bool exact=true;std::size_t compared=0;
+            const auto before=dense_memo_->lookups();
+            const auto replay=generate(catalog_,nullptr,ids,4,[&](std::size_t pos,Token,const float* l){
+                if(pos+1<ids.size())return;
+                if(compared>=expected.size()||std::memcmp(l,expected[compared].data(),nv_*sizeof(float)))exact=false;
+                ++compared;
+            },false,{},false,true);
+            const auto lookups=dense_memo_->lookups()-before;
+            // Batch graph emits only its last output logits. Other
+            // admitted matrices must still cover every activation row.
+            const auto minimum=(ids.size()+replay.decoded_tokens)*dense_memo_->tensor_count()-replay.prefill_batch_tokens;
+            native_evidence_batch_qualified_=exact&&compared==expected.size()&&compared&&
+                cold.tokens==replay.tokens&&cold.stopped==replay.stopped&&
+                replay.prefill_batch_tokens>0&&lookups>=minimum&&replay.attention_stats.fallback_nodes==0;
+            std::cout<<"rax_native_evidence_batch_qualification="<<(native_evidence_batch_qualified_?"exact":"disabled")
+                <<" full_logits="<<(exact?"exact":"mismatch")<<" lookups="<<lookups<<" minimum="<<minimum
+                <<" batch_tokens="<<replay.prefill_batch_tokens<<std::endl;
+        }catch(const std::exception& e){
+            native_evidence_batch_qualified_=false;
+            std::cerr<<"rax_native_evidence_batch_qualification=disabled reason="<<e.what()<<std::endl;
+        }
+        native_evidence_batch_trial_=false;
+        // Different batch graph captures cannot leak into normal decode.
+        recreate_dense_context();context_=make_dense_context(capacity_);
+    }
     void qualify_dense_prompt_memo(){
         // Elastic live KV is independent of serialized host prefix snapshots.
         // Keep exact operation/routing memo admission unchanged.
@@ -2236,6 +2310,7 @@ private:
         if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
         qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
+        qualify_native_evidence_batch();
         // Any later startup prefill/KV trial must not occupy user records.
         if(dense_memo_){
             // Model bytes + exact projection/attention route + numerical
@@ -2535,6 +2610,7 @@ public:
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
             <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():0)
             <<" dense_memo_max_record_words="<<(dense_memo_?dense_memo_->largest_record_words():0)
+            <<" native_evidence_batch="<<(native_evidence_batch_qualified_?"yes":"no")
             <<" live_full_memo="<<(roots::rax2::knowledge::full_memo_requested()?"yes":"no")
             <<" dense_prefill_width="<<(dense_prefill_qualified_?dense_prefill_width_:1)
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_

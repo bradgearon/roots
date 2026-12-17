@@ -1,6 +1,7 @@
 // Included by the generated pinned GGML CUDA dispatcher, after backend
 // definitions. Keep graph admission separate from RAX projection hooks.
 #include "roots-rax-attention-hook.h"
+#include "roots-rax-backend-hook.h"
 #include "../rax-reference/attention-evaluation.cuh"
 #include "../rax-reference/kv-mesh.cuh"
 #include "../rax-reference/kv-mesh-tma.cuh"
@@ -53,10 +54,10 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     auto* q=dst->src[0];auto* k=dst->src[1];auto* v=dst->src[2];auto* mask=dst->src[3];auto* sinks=dst->src[4];
     if(!q||!k||!v||!mask||q->type!=GGML_TYPE_F32||
        mask->type!=GGML_TYPE_F16||dst->type!=GGML_TYPE_F32||
-       q->ne[1]!=1||q->ne[3]!=1||k->ne[3]!=1||v->ne[3]!=1||mask->ne[3]!=1||
-       mask->ne[1]<1||k->ne[1]!=v->ne[1]||mask->ne[0]!=k->ne[1]||
+       q->ne[1]<1||q->ne[1]>(roots_rax_batch_active()?32:1)||q->ne[3]!=1||k->ne[3]!=1||v->ne[3]!=1||mask->ne[3]!=1||
+       mask->ne[1]<q->ne[1]||k->ne[1]!=v->ne[1]||mask->ne[0]!=k->ne[1]||
        q->ne[0]!=k->ne[0]||dst->ne[0]!=v->ne[0]||dst->ne[1]!=q->ne[2]||
-       dst->ne[2]!=1||dst->ne[3]!=1||!ggml_is_contiguous(dst)||
+       dst->ne[2]!=q->ne[1]||dst->ne[3]!=1||!ggml_is_contiguous(dst)||
        q->nb[0]!=sizeof(float)||mask->nb[0]!=sizeof(__half))return 0;
     const auto bt=ggml_backend_cuda_buffer_type(ctx.device);
     for(const auto* t:{static_cast<const ggml_tensor*>(q),static_cast<const ggml_tensor*>(k),
@@ -110,16 +111,21 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
-    if(use_tma){
-        CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
-            roots_kv_vmm_tma_counters(k)));
-        ++roots_attention_stats.tma_nodes;
-        if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
-    }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
-    ++roots_attention_stats.submitted_nodes;
-    roots_attention_stats.submitted_pages+=std::uint64_t(1+(p.tokens-1)/int(roots::rax2::attention::page_tokens))*p.heads;
-    ++roots_attention_stats.mesh_nodes;
-    roots_attention_stats.mesh_segments+=std::uint64_t(p.segments)*p.heads;
+    for(int64_t row=0;row<q->ne[1];++row){
+        p.query=static_cast<const char*>(q->data)+row*q->nb[1];
+        p.mask=static_cast<const char*>(mask->data)+row*mask->nb[1];
+        p.output=reinterpret_cast<float*>(static_cast<char*>(dst->data)+row*dst->nb[2]);
+        if(use_tma){
+            CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
+                roots_kv_vmm_tma_counters(k)));
+            ++roots_attention_stats.tma_nodes;
+            if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
+        }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));
+        ++roots_attention_stats.submitted_nodes;
+        roots_attention_stats.submitted_pages+=std::uint64_t(1+(p.tokens-1)/int(roots::rax2::attention::page_tokens))*p.heads;
+        ++roots_attention_stats.mesh_nodes;
+        roots_attention_stats.mesh_segments+=std::uint64_t(p.segments)*p.heads;
+    }
     return 1;
 }
 

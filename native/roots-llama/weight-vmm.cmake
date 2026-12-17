@@ -43,6 +43,11 @@ set(rax_old [=[static bool ggml_cuda_compute_forward(ggml_backend_cuda_context &
     switch (dst->op) {]=])
 set(rax_new [=[#include "roots-rax-backend-hook.h"
 #include "roots-rax-attention.inc"
+static thread_local bool roots_batch_active = false;
+extern "C" bool roots_rax_batch_set(bool enabled) noexcept {
+    const bool old=roots_batch_active;roots_batch_active=enabled;return old;
+}
+extern "C" bool roots_rax_batch_active() noexcept {return roots_batch_active;}
 static thread_local roots_rax_backend_hook* roots_rax_current = nullptr;
 static thread_local roots_bridge_backend_hook* roots_bridge_current = nullptr;
 static thread_local bool roots_bridge_serial = false;
@@ -131,7 +136,7 @@ set(rax_fuse_new [=[                bool roots_pair_shadow = false;
                     if (claim == 1) roots_pair_last = i + 1;
                     roots_pair_shadow = claim == 3;
                 }
-                int nodes_to_skip = i <= roots_pair_last ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = (i <= roots_pair_last || roots_batch_active) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 if (roots_pair_shadow && roots_rax_current->after_pair_shadow) {
                     roots_rax_current->after_pair_shadow(roots_rax_current->user, cgraph->nodes[i+2],
                         nodes_to_skip, cuda_ctx->stream());

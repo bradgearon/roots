@@ -129,7 +129,7 @@ template<class Owner> class BasicRaxLive {
             (r.exact==3||(mode_==4&&r.max_rel<=backend_rel_limit_));
     }
     static void cuda_ok(cudaError_t s){if(s!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(s));}
-    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool extended=false,GeometryReason* reason=nullptr){
+    static bool geometry_owned(ggml_backend_buffer_type_t buft,const ggml_tensor* t,Plan& plan,bool extended=false,GeometryReason* reason=nullptr,bool batch=false){
         const auto fail=[&](GeometryReason r){if(reason)*reason=r;return false;};
         if(!buft)return fail(GeometryReason::ownership);
         if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||!t->src[1])return fail(GeometryReason::operation);
@@ -141,7 +141,8 @@ template<class Owner> class BasicRaxLive {
         if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>262144||
            w->ne[2]!=1||w->ne[3]!=1||x->ne[0]!=w->ne[0]||t->ne[0]!=w->ne[1])return fail(GeometryReason::shape);
         if(x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32)return fail(GeometryReason::dtype);
-        if(x->ne[1]!=1||x->ne[2]!=1||x->ne[3]!=1||t->ne[1]!=1||t->ne[2]!=1||t->ne[3]!=1)return fail(GeometryReason::batch);
+        if(x->ne[1]<1||x->ne[1]>(batch?32:1)||x->ne[2]!=1||x->ne[3]!=1||
+            t->ne[1]!=x->ne[1]||t->ne[2]!=1||t->ne[3]!=1)return fail(GeometryReason::batch);
         if(!ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(t))return fail(GeometryReason::stride);
         if(!w->data||!x->data||!t->data||reinterpret_cast<std::uintptr_t>(w->data)%4)return fail(GeometryReason::pointer);
         for(int i=2;i<GGML_MAX_SRC;++i)if(t->src[i])return fail(GeometryReason::extra_source);
@@ -153,8 +154,8 @@ template<class Owner> class BasicRaxLive {
         };
         if(!owned(w)||!owned(x)||!owned(t))return fail(GeometryReason::ownership);
         if(!roots::rax2::runtime::prepare(plan,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),1,(w->type==GGML_TYPE_Q4_K||w->type==GGML_TYPE_Q5_K)?Route::q8_1_paired:Route::q8_1_ordered))return fail(GeometryReason::plan);
-        if(plan.weight_bytes!=ggml_nbytes(w)||ggml_nbytes(x)!=std::size_t(plan.cols)*4||
-            ggml_nbytes(t)!=std::size_t(plan.rows)*4||plan.workspace_bytes>work_bytes_)return fail(GeometryReason::extent);
+        if(plan.weight_bytes!=ggml_nbytes(w)||ggml_nbytes(x)!=std::size_t(plan.cols)*4*x->ne[1]||
+            ggml_nbytes(t)!=std::size_t(plan.rows)*4*x->ne[1]||plan.workspace_bytes>work_bytes_)return fail(GeometryReason::extent);
         if(reason)*reason=GeometryReason::valid;
         return true;
     }
@@ -352,7 +353,7 @@ template<class Owner> class BasicRaxLive {
                 ++s.routed_submissions_;++s.launched_;return 1;
             }
             GeometryReason reason=GeometryReason::stream;
-            if(!stream||!geometry_owned(buft,t,p,true,&reason)){s.rejected(t,reason);return 0;}
+            if(!stream||!geometry_owned(buft,t,p,true,&reason,roots_rax_batch_active())){s.rejected(t,reason);return 0;}
             auto it=s.records_.find(t->src[0]->data);
             if(it==s.records_.end()||it->second.plan!=p||!s.qualified(it->second)||it->second.name!=t->src[0]->name){
                 ++s.backend_unqualified_;return 0;
@@ -366,6 +367,25 @@ template<class Owner> class BasicRaxLive {
             if(overlaps(t->src[1]->data,ggml_nbytes(t->src[1]),t->data,ggml_nbytes(t))||
                overlaps(t->src[0]->data,p.weight_bytes,t->data,ggml_nbytes(t))){
                 s.rejected(t,GeometryReason::alias);return 0;
+            }
+            if(t->src[1]->ne[1]>1){
+                // One batched graph; each activation row retains its own
+                // exact tensor-local key and the admitted single-row math.
+                // Ordered stream scratch is reused, not shared concurrently.
+                const auto v=record.local_memo;
+                if(!roots_rax_batch_active()||s.backend_shadow_||roots::rax2::cognition::active||
+                    !record.memo_id||!s.memo_stream_||!v.eligible(p.cols,p.rows)||
+                    (*s.memo_stream_&&*s.memo_stream_!=stream))return 0;
+                s.backend_stream_=stream;*s.memo_stream_=stream;
+                const auto* x=static_cast<const float*>(t->src[1]->data);
+                auto* y=static_cast<float*>(t->data);
+                for(int64_t row=0;row<t->src[1]->ne[1];++row)
+                    cuda_ok(roots::rax2::runtime::submit_memo(p,t->src[0]->data,p.weight_bytes,
+                        x+row*p.cols,std::size_t(p.cols)*4,y+row*p.rows,std::size_t(p.rows)*4,
+                        s.work_,p.workspace_bytes,stream,v,record.memo_id));
+                ++s.launched_;++record.backend_submitted;
+                s.previous_prepared_={};s.prepared_node_=nullptr;
+                return 1;
             }
             if(s.backend_shadow_){
                 if(record.live_samples>=3)return 0;

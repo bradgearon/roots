@@ -32,3 +32,12 @@ struct roots_bridge_backend_hook {
     void (*after)(void*,ggml_tensor*,cudaStream_t,bool) noexcept;
 };
 extern "C" roots_bridge_backend_hook* roots_bridge_backend_set(roots_bridge_backend_hook*) noexcept;
+
+extern "C" bool roots_rax_batch_set(bool enabled) noexcept;
+extern "C" bool roots_rax_batch_active() noexcept;
+struct roots_rax_batch_scope {
+    bool previous;
+    explicit roots_rax_batch_scope(bool enabled):previous(roots_rax_batch_set(enabled)){}
+    ~roots_rax_batch_scope(){roots_rax_batch_set(previous);}
+    roots_rax_batch_scope(const roots_rax_batch_scope&)=delete;
+};
