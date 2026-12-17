@@ -271,17 +271,17 @@ int main(int argc,char** argv)try{
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     auto mp=llama_model_default_params();mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
+    auto transport=std::make_shared<LiveTransport>();
+    std::thread reader;
+    // Start after qualification, below, for each route. The same reader
+    // survives paged expert-pool replacement.
+    struct ReaderGuard{std::thread& t;~ReaderGuard(){if(t.joinable())t.detach();}} guard_reader{reader};
     if(model.fixed_resident()){
         need(!verify,"fixed resident startup already audits stock logits and native token parity; paged MoE verify-completion is not applicable");
         model.dense_reconcile(argv[1],mp);
         model.dense_status("rax_api_ready");
         std::string line;
-        auto transport=std::make_shared<LiveTransport>();
-        std::thread reader;
         if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
-        // On a fatal owner failure the child exits, rather than joining a
-        // reader blocked on the parent's pipe. Normal quit joins the reader.
-        struct ReaderGuard{std::thread& t;~ReaderGuard(){if(t.joinable())t.detach();}} guard_reader{reader};
         LiveCommand command;
         while(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line))){
             line=std::move(command.line);
@@ -350,7 +350,7 @@ int main(int argc,char** argv)try{
         return result.exact?0:2;
     }
     bool done=false,announced=false;
-    std::optional<std::string> pending;
+    std::optional<LiveCommand> pending;
     policy::PoolResize resize;
     std::uint64_t ceiling=policy::unlimited;
     auto now_ms=[](){
@@ -384,14 +384,19 @@ int main(int argc,char** argv)try{
             if(!announced){
                 if(!reconcile(true))return;
                 model.status("rax_api_ready",executor,next);announced=true;
+                if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
             }
             for(;;){
                 // Preserve the command across safe pool replacement.
                 // A resumed command may shrink again but cannot grow.
                 const bool resumed=bool(pending);
-                std::string line;
-                if(resumed){line=std::move(*pending);pending.reset();}
-                else if(!std::getline(std::cin,line)){done=true;return;}
+                LiveCommand command;
+                if(resumed){command=std::move(*pending);pending.reset();}
+                else if(!(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line)))){done=true;return;}
+                auto& line=command.line;
+                auto knowledge=command.session;
+                struct CloseKnowledge{std::shared_ptr<roots::rax2::knowledge::Session> s;
+                    ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
                 if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
@@ -399,7 +404,7 @@ int main(int argc,char** argv)try{
                     error("unknown_command");continue;
                 }
                 if(!reconcile(resumed)){
-                    pending=std::move(line);return; // legacy whole-pool route
+                    close_knowledge.s.reset();pending=std::move(command);return; // preserve request inbox across pool replacement
                 }
                 if(line=="status"){
                     model.status("rax_api_status",executor,next);
@@ -426,8 +431,10 @@ int main(int argc,char** argv)try{
                         }
                         if(!in.eof())throw RequestError("invalid token");
                     }
-                    n=prediction_budget(n,tokens.size(),model.context_capacity());
-                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history"));
+                    const auto reserve=knowledge?knowledge->reserve():0;
+                    if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
+                    n=prediction_budget(n,tokens.size(),model.context_capacity()-reserve);
+                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history",knowledge.get()));
                     // Publish the completed turn's learned expert memo
                     // while the user reads the answer. A subsequent turn
                     // sees the warmed cache without a model reload.
@@ -439,5 +446,6 @@ int main(int argc,char** argv)try{
             }
         });
     }
+    if(reader.joinable())reader.join();
     return 0;
 }catch(const std::exception& e){std::cerr<<"roots-rax-host: "<<e.what()<<std::endl;return 1;}

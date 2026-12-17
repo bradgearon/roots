@@ -2218,8 +2218,13 @@ private:
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
-                               const Observer& observe={},const TokenSink& sink={},bool retain_chat=false){
+                               const Observer& observe={},const TokenSink& sink={},bool retain_chat=false,
+                               roots::rax2::knowledge::Session* knowledge=nullptr){
         validate(input,n);
+        if(knowledge&&(observe||roots::rax2::cognition::Trace::path()||
+                roots::rax2::cognition::bridges::capture_enabled()||
+                knowledge->reserve()>capacity_-input.size()-n))
+            throw RequestError("live knowledge context reserve or incompatible cognition mode");
         const auto slots=executor.selected_slots(),hits=executor.gpu_slots();
         const auto uploads=executor.upload_bytes(),evictions=executor.evictions();
         const auto group_lookups=ready_?ready_->lookups():0,group_hits=ready_?ready_->hits():0;
@@ -2236,7 +2241,7 @@ private:
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
         try{
-            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat);
+            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,false,knowledge);
         }catch(const RequestError&){
             // Resource refusal occurs before a token begins. Retire the
             // request so a subsequent smaller request remains possible.
@@ -2282,7 +2287,7 @@ private:
             need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*epoch.active_experts()==out.expert_slots,
                 "request ready group accounting");
         }
-        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens)*epoch.specs.size()*epoch.active_experts()&&
+        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens+out.knowledge_tokens)*epoch.specs.size()*epoch.active_experts()&&
             out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
             out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*epoch.active_experts(),
             "request expert accounting");
@@ -2494,9 +2499,11 @@ public:
             <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")<<std::endl;
     }
-    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false){
+    Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false,
+                        roots::rax2::knowledge::Session* knowledge=nullptr){
+        if(knowledge&&roots::rax2::cognition::Trace::path())throw RequestError("live knowledge incompatible with cognition trace");
         auto out=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat);
+            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat,knowledge);
             if(epoch.active_experts()>8)throw RequestError("cognition diagnostic supports up to eight active experts");
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
@@ -2748,6 +2755,7 @@ public:
             <<" packed_format="<<catalog_.packed_format()<<" workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
             <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"
+            <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")
             <<" production_enabled=no"<<std::endl;
     }
 };
