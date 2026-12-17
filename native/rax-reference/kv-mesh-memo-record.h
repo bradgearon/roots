@@ -10,4 +10,17 @@ struct Record {
 };
 struct Stats {unsigned long long lookups,hits,stores,contended,hashed_rows;};
 struct Table {Record* records=nullptr;unsigned slots=0;Stats* stats=nullptr;};
+// Retired last-query observation, not a second KV cache. Fixed trace
+// geometry bounds diagnostics only, not the live context or memo extent.
+inline constexpr unsigned trace_heads=128,trace_segments=64;
+struct Sample {
+    unsigned begin,end,valid;
+    unsigned visible[4];
+    Digest content;
+    float maximum,denominator,mass;
+};
+struct Trace {
+    unsigned heads,key_heads,width,segments,tokens;
+    Sample samples[trace_heads*trace_segments];
+};
 }

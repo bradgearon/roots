@@ -13,6 +13,7 @@
 // Its optional diagnostics pointer is stable for the graph's lifetime.
 static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor*);
 static roots::rax2::kv_mesh::tma::Residency roots_kv_tma_residency(const ggml_tensor*);
+static roots::rax2::kv_mesh::memo::Trace* roots_kv_vmm_head_trace(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&);
 static thread_local bool roots_attention_recursive=false;
 static thread_local roots_rax_attention_stats roots_attention_stats{};
 static thread_local roots::rax2::kv_mesh::memo::Table roots_mesh_memo{};
@@ -115,13 +116,14 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
+    auto* trace=use_tma?roots_kv_vmm_head_trace(k,v,p):nullptr;
     for(int64_t row=0;row<q->ne[1];++row){
         p.query=static_cast<const char*>(q->data)+row*q->nb[1];
         p.mask=static_cast<const char*>(mask->data)+row*mask->nb[1];
         p.output=reinterpret_cast<float*>(static_cast<char*>(dst->data)+row*dst->nb[2]);
         if(use_tma){
             CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
-                roots_kv_vmm_tma_counters(k),roots_mesh_memo));
+                roots_kv_vmm_tma_counters(k),roots_mesh_memo,trace));
             ++roots_attention_stats.tma_nodes;
             if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
         }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));

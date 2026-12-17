@@ -8,13 +8,20 @@
 #include <vector>
 #include <map>
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
 #include "../rax-reference/kv-row-directory.h"
 
 struct roots_kv_vmm_buffer;
 struct roots_kv_vmm_owner {
     std::vector<roots_kv_vmm_buffer*> buffers;
     roots_kv_vmm_stats stats{};
-    struct IndexLayer {const ggml_tensor* k=nullptr;const ggml_tensor* v=nullptr;};
+    struct IndexLayer {
+        const ggml_tensor* k=nullptr;const ggml_tensor* v=nullptr;
+        roots::rax2::kv_mesh::memo::Trace* trace=nullptr;
+        int device=0;
+    };
+    std::uint64_t identity=0;
     struct IndexGroup {
         std::uint64_t id=0;
         roots::rax2::kv::RowDirectory rows;
@@ -41,7 +48,12 @@ struct roots_kv_vmm_buffer {
 static thread_local roots_kv_vmm_owner* roots_kv_current=nullptr;
 static thread_local bool roots_kv_allocating=false;
 
-extern "C" roots_kv_vmm_owner* roots_kv_vmm_create(){return new(std::nothrow) roots_kv_vmm_owner{};}
+extern "C" roots_kv_vmm_owner* roots_kv_vmm_create(){
+    static std::atomic<std::uint64_t> next{0};
+    auto* o=new(std::nothrow) roots_kv_vmm_owner{};
+    if(o)o->identity=++next;
+    return o;
+}
 extern "C" void roots_kv_vmm_destroy(roots_kv_vmm_owner* o){
     if(!o)return;
     if(!o->buffers.empty())std::abort(); // tensors must retire first
@@ -73,7 +85,15 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
     if(!kb||!vb||kb->owner!=vb->owner)return;
     auto& group=kb->owner->index[cache];
     if(!group.id)group.id=++kb->owner->next_group;
-    group.layers.try_emplace(layer,roots_kv_vmm_owner::IndexLayer{k,v});
+    auto inserted=group.layers.try_emplace(layer,roots_kv_vmm_owner::IndexLayer{k,v,nullptr,kb->device});
+    const auto* enabled=std::getenv("ROOTS_RAX_KV_CANONICAL");
+    if(inserted.second&&enabled&&std::strcmp(enabled,"1")==0&&kb->device==vb->device&&
+        k->type==GGML_TYPE_F16&&v->type==GGML_TYPE_F16){
+        auto& entry=inserted.first->second;
+        ggml_cuda_set_device(kb->device);
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&entry.trace),sizeof(*entry.trace)));
+        CUDA_CHECK(cudaMemset(entry.trace,0,sizeof(*entry.trace)));
+    }
 }
 extern "C" void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position){
     auto* b=roots_kv_index_buffer(k);if(!b)return;
@@ -123,6 +143,108 @@ extern "C" bool roots_kv_vmm_index_resolve(const roots_kv_vmm_owner* o,std::uint
     }
     return false;
 }
+// The dispatcher must prove its actual attention views are interleaved
+// head slices of the registered native base rows. No guessed head geometry.
+static roots::rax2::kv_mesh::memo::Trace* roots_kv_vmm_head_trace(const ggml_tensor* k,const ggml_tensor* v,
+        const roots::rax2::kv_mesh::Params& p){
+    const auto* b=roots_kv_index_buffer(k);
+    if(!b||!roots_kv_index_buffer(v)||p.dk!=p.dv||p.k.format!=roots::rax2::kv_mesh::Format::f16||
+        p.v.format!=roots::rax2::kv_mesh::Format::f16||p.key_heads!=p.value_heads||
+        p.k.head_stride!=std::size_t(p.dk)*2||p.v.head_stride!=std::size_t(p.dv)*2)return nullptr;
+    for(const auto& group:b->owner->index)for(const auto& item:group.second.layers){
+        const auto& layer=item.second;
+        if(layer.trace&&layer.k->data==k->data&&layer.v->data==v->data&&
+            layer.k->nb[1]==p.k.token_stride&&layer.v->nb[1]==p.v.token_stride&&
+            layer.k->ne[0]==std::int64_t(p.dk)*p.key_heads&&
+            layer.v->ne[0]==std::int64_t(p.dv)*p.value_heads)return layer.trace;
+    }
+    return nullptr;
+}
+extern "C" void roots_kv_vmm_visit_head_samples(const roots_kv_vmm_owner* o,void* user,roots_kv_vmm_sample_visitor visit){
+    namespace memo=roots::rax2::kv_mesh::memo;
+    if(!o||!visit)return;
+    int previous=0;CUDA_CHECK(cudaGetDevice(&previous));
+    struct RestoreDevice {int device;~RestoreDevice(){ggml_cuda_set_device(device);}} restore{previous};
+    auto trace=std::make_unique<memo::Trace>();
+    for(const auto& entry:o->index){
+        const auto& group=entry.second;if(group.rows.pending())continue;
+        for(const auto& item:group.layers){
+            const auto& layer=item.second;if(!layer.trace)continue;
+            ggml_cuda_set_device(layer.device);
+            CUDA_CHECK(cudaMemcpy(trace.get(),layer.trace,sizeof(*trace),cudaMemcpyDeviceToHost));
+            if(!trace->heads||trace->heads>memo::trace_heads||!trace->key_heads||trace->heads%trace->key_heads||
+                !trace->segments||trace->segments>memo::trace_segments||!trace->width||trace->width>memo::max_width||
+                layer.k->ne[0]!=std::int64_t(trace->width)*trace->key_heads||
+                layer.v->ne[0]!=std::int64_t(trace->width)*trace->key_heads)continue;
+            // Copy each contiguous run of retired native rows once per
+            // layer. Never read unmapped/pending padding. Head packing is
+            // performed on the temporary retirement snapshot.
+            struct Row {unsigned cell;roots::rax2::kv::NativeRow row;};
+            std::vector<Row> rows;
+            group.rows.visit_ready([&](unsigned cell,const auto& row){if(cell<trace->tokens)rows.push_back({cell,row});});
+            if(rows.empty())continue;
+            const auto stride=std::size_t(layer.k->nb[1]),vstride=std::size_t(layer.v->nb[1]);
+            if(stride%2||vstride%2||rows.size()>SIZE_MAX/std::max(stride,vstride))continue;
+            std::vector<std::uint16_t> keys(rows.size()*stride/2),values(rows.size()*vstride/2);
+            const auto start=std::chrono::steady_clock::now();
+            bool backed=true;
+            for(std::size_t i=0;i<rows.size();){
+                std::size_t j=i+1;
+                while(j<rows.size()&&rows[j].cell==rows[j-1].cell+1)++j;
+                for(std::size_t x=i;x<j;++x){
+                    std::uint64_t ka,kb,va,vb;unsigned kd,vd;
+                    if(!roots_kv_index_span(layer.k,rows[x].cell,ka,kb,kd)||
+                       !roots_kv_index_span(layer.v,rows[x].cell,va,vb,vd)){backed=false;break;}
+                }
+                if(!backed)break;
+                CUDA_CHECK(cudaMemcpy(keys.data()+i*stride/2,
+                    static_cast<const char*>(layer.k->data)+std::size_t(rows[i].cell)*stride,(j-i)*stride,cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(values.data()+i*vstride/2,
+                    static_cast<const char*>(layer.v->data)+std::size_t(rows[i].cell)*vstride,(j-i)*vstride,cudaMemcpyDeviceToHost));
+                i=j;
+            }
+            if(!backed)continue;
+            const double transfer=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+            const unsigned ratio=trace->heads/trace->key_heads;
+            for(unsigned kh=0;kh<trace->key_heads;++kh)for(unsigned seg=0;seg<trace->segments;++seg){
+                const auto& s=trace->samples[std::size_t(kh*ratio)*memo::trace_segments+seg];
+                if(!s.valid||s.end<=s.begin||s.end-s.begin>memo::max_rows||s.end>trace->tokens)continue;
+                double mass=0;bool same=true;
+                for(unsigned q=0;q<ratio;++q){
+                    const auto& other=trace->samples[std::size_t(kh*ratio+q)*memo::trace_segments+seg];
+                    if(!other.valid||other.begin!=s.begin||other.end!=s.end||
+                        std::memcmp(other.visible,s.visible,sizeof(s.visible))||
+                        std::memcmp(&other.content,&s.content,sizeof(s.content))||
+                        !std::isfinite(other.mass)||other.mass<0||other.mass>1.0001f){same=false;break;}
+                    mass+=std::min(1.0,double(other.mass));
+                }
+                if(!same)continue;
+                std::vector<std::int64_t> pos;
+                std::vector<std::uint16_t> k,v;
+                std::uint64_t generation=0;
+                for(unsigned cell=s.begin;cell<s.end;++cell){
+                    const auto offset=cell-s.begin;
+                    if(!(s.visible[offset/32]&(1u<<(offset%32))))continue;
+                    auto at=std::lower_bound(rows.begin(),rows.end(),cell,[](const Row& r,unsigned c){return r.cell<c;});
+                    if(at==rows.end()||at->cell!=cell){same=false;break;}
+                    const auto i=std::size_t(at-rows.begin());
+                    pos.push_back(at->row.position);generation=std::max(generation,at->row.generation);
+                    const auto* kr=keys.data()+i*stride/2+std::size_t(kh)*trace->width;
+                    const auto* vr=values.data()+i*vstride/2+std::size_t(kh)*trace->width;
+                    k.insert(k.end(),kr,kr+trace->width);v.insert(v.end(),vr,vr+trace->width);
+                }
+                if(!same||pos.empty())continue;
+                roots_kv_vmm_head_sample sample{};
+                sample.owner=o->identity;sample.group=group.id;sample.generation=generation;sample.layer=item.first;
+                sample.head=kh;sample.begin=s.begin;sample.end=s.end;sample.count=unsigned(pos.size());sample.width=trace->width;
+                std::memcpy(sample.visible,s.visible,sizeof(sample.visible));std::memcpy(sample.digest,s.content.words,sizeof(sample.digest));
+                sample.positions=pos.data();sample.keys=k.data();sample.values=v.data();
+                sample.mass=mass/ratio;sample.retrieval_us=transfer*double(pos.size())/(rows.size()*trace->key_heads);
+                visit(user,sample);
+            }
+        }
+    }
+}
 static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor* t){
     if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return nullptr;
     auto* c=static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context);
@@ -169,6 +291,10 @@ static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
     }
     CU_CHECK(cuMemAddressFree(b->address,b->reserved));
     // Destruction invalidates all observed tensor pointers before release.
+    for(auto& group:b->owner->index)for(auto& item:group.second.layers)if(item.second.trace){
+        ggml_cuda_set_device(item.second.device);CUDA_CHECK(cudaFree(item.second.trace));item.second.trace=nullptr;
+    }
+    ggml_cuda_set_device(b->device);
     b->owner->index.clear();
     auto& list=b->owner->buffers;
     list.erase(std::remove(list.begin(),list.end(),b),list.end());
