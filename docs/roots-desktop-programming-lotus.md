@@ -35,3 +35,7 @@
   model admission or natural-stop generation fails.
 
 The desktop opens its authenticated local administration API before waiting for the translation model; Programming Lotus automatically reconnects and selects the model on the host. The tray distinguishes process existence from a successful local catalog request.
+
+### Resident programming loop
+
+One Laguna/RAX process per assignment serves understanding, planning, implementation and model-requested replanning. The model returns one validated JSON action at a time, with a phase-specific contract. The host writes each accepted create/replace immediately to the private run workspace; the original project is changed only through Review / apply. The window shows timestamped generation, file-write and replanning events. A zero-change implementation cannot report success. A replan action runs a read-only synthesis in the same process and retains the revised plan in the journal for later prompts and resume. The semantic context (assignment, understanding, current plan, cursor memory, last tool observation and staged-file inventory) is authoritative; raw KV export/import is not implemented by this path. Streaming responses are collected until native EOS and validated before writes. No partial streamed JSON is executed.

@@ -131,7 +131,7 @@ public static class DevelopmentActionCodec
         if(value.Length>16000)throw new InvalidDataException("Development action exceeds its bound.");
         try{
             var a=JsonSerializer.Deserialize<DevelopmentAction>(value,Json);
-            if(a==null||a.Action is not ("list" or "read" or "search" or "documentation" or "discover" or "knowledge" or "symbols" or "dependencies" or "validate" or "replace" or "create" or "focus" or "finish")||
+            if(a==null||a.Action is not ("list" or "read" or "search" or "documentation" or "discover" or "knowledge" or "symbols" or "dependencies" or "validate" or "replace" or "create" or "focus" or "replan" or "finish")||
                 a.Memory is {Length:>600}||a.Summary is {Length:>1600}||
                 a.FocusKind!=null&&(a.Action!="focus"||a.FocusKind is not ("knowledge" or "reasoning" or "assistance")))
                 throw new InvalidDataException("Invalid development action.");
