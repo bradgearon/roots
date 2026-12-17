@@ -20,6 +20,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     readonly Channel<string> records=Channel.CreateUnbounded<string>(
         new UnboundedChannelOptions{SingleReader=true,SingleWriter=true});
     readonly Task stdout,stderr;
+    sealed record Turn(string role,string content);
+    readonly List<Turn> history=[];
+    static readonly JsonSerializerOptions HistoryJson=new(){Encoder=System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
     bool generating,broken;
     int disposed;
 
@@ -65,11 +68,18 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         // Match roots.exe run --elastic-kv --context 8192 defaults.
         foreach(string arg in new[]{Path.GetFullPath(model),"30","8192","20","24",Selection})start.ArgumentList.Add(arg);
         start.Environment["ROOTS_RAX_KV_VMM"]="1";
+        // Mesh is a separate policy, not implied by elastic KV.
+        start.Environment["ROOTS_RAX_ATTENTION"]="mesh";
+        start.Environment["ROOTS_RAX_PROMPT_MEMO_MIB"]="0";
         start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
         string? Env(string name)=>start.Environment.TryGetValue(name,out var value)?value:null;
-        if(string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
-            (string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))||Env("ROOTS_RAX_OPERATION_MEMO_MIB")=="0"))
-            start.Environment["ROOTS_RAX_OPERATION_MEMO_MIB"]="256";
+        // No artificial 256 MiB ceiling for the default programming route.
+        // The native owner selects a capacity from measured RAM headroom.
+        // Explicit owner budgets, including zero, remain authoritative.
+        bool adaptiveMemo=string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
+            string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))&&
+            Env("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")!="0";
+        if(adaptiveMemo)start.Environment["ROOTS_RAX_OPERATION_MEMO_ADAPTIVE"]="1";
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
         var process=new Process{StartInfo=start};
@@ -95,8 +105,12 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 throw new IOException("Native host did not allocate the requested 8192 context.");
             if(Get(status,"kv_owner")!="rax_vmm")
                 throw new IOException("Elastic RAX KV unavailable: "+Get(status,"model_route")+" / "+Get(status,"kv_owner"));
+            if(Get(status,"rax_attention_policy")!="mesh")
+                throw new IOException("Native mesh attention is not active. Rebuild roots-rax-host with the current mesh implementation.");
+            if(Get(status,"live_chat_kv")!="yes")
+                throw new IOException("Native live-chat KV reuse is unavailable for this programming model.");
             string memo=Env("ROOTS_RAX_OPERATION_MEMO_MIB")??"";
-            if(Get(status,"model_route")=="paged_routed"&&memo!=""&&memo!="0"&&
+            if(Get(status,"model_route")=="paged_routed"&&(adaptiveMemo||memo!=""&&memo!="0")&&
                 (Get(status,"operation_memo_qualified")!="yes"||Number(status,"operation_memo_bytes")<=0))
                 throw new IOException("Requested RAX operation memo was not qualified.");
             log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}");
@@ -160,12 +174,19 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     {
         if(limit!=DevelopmentGenerationPolicy.UntilNaturalStop)throw new ArgumentException("Natural-stop generation required.");
         if(broken||generating||Volatile.Read(ref disposed)!=0)throw new InvalidOperationException("Native pipe is unavailable.");
-        // Runner prompts already carry the durable task/plan/tool state.
-        // Use history mode to activate the native live-chat exact-prefix
-        // reuse path without duplicating the entire transcript each turn.
-        byte[] payload=JsonSerializer.SerializeToUtf8Bytes(new[]{new{role="user",content=prompt}},
-            new JsonSerializerOptions{Encoder=System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping});
-        if(payload.Length>65536)throw new ArgumentException("Agent context exceeds native history wire extent.");
+        // Append actual sampled assistant text; the native history renderer
+        // can now prove the prior KV prefix instead of resetting every turn.
+        // The current prompt carries authoritative task/plan/file state, so
+        // oldest complete pairs may be discarded at a real context boundary.
+        history.Add(new("user",prompt));
+        byte[] payload=JsonSerializer.SerializeToUtf8Bytes(history,HistoryJson);
+        int dropped=0;
+        while(payload.Length>65536&&history.Count>1){
+            history.RemoveRange(0,2);dropped++;
+            payload=JsonSerializer.SerializeToUtf8Bytes(history,HistoryJson);
+        }
+        if(dropped>0)Log($"History compacted: {dropped} old turns removed at native wire boundary.");
+        if(payload.Length>65536){history.RemoveAt(history.Count-1);throw new ArgumentException("Agent context exceeds native history wire extent.");}
         generating=true;
         try{
             var watch=Stopwatch.StartNew();
@@ -204,6 +225,10 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 if(!streamed.ToArray().AsSpan().SequenceEqual(final))
                     throw new IOException("Native streamed content differs from final result; no file action accepted.");
                 Log(Summary(line));
+                if(Get(result,"rax_attention_policy")!="mesh")
+                    throw new IOException("Native completion did not use the requested mesh policy.");
+                if(Number(result,"rax_kv_mesh_nodes")==0)
+                    Log("Mesh warning: policy=mesh but no mesh nodes executed; inspect native attention fallback counters.");
                 if(Get(result,"stopped")!="yes")
                     throw new DevelopmentGenerationException("Native RAX did not reach natural stop; increase context or narrow the task.");
                 int promptTokens=checked((int)Number(result,"prompt_tokens"));
@@ -213,7 +238,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     throw new IOException("Invalid native completion token accounting.");
                 string text=Encoding.UTF8.GetString(final);
                 if(string.IsNullOrWhiteSpace(text))throw new DevelopmentGenerationException("Native RAX produced no action.");
-                output($"\n\n[{Real(result,"tokens_per_second"):F1} tok/s · {generated} tokens · KV reused {reused}/{promptTokens}]\n");
+                history.Add(new("assistant",text));
+                if(history.Count>2&&reused==0)Log("KV reuse warning: native prefix was not retained (template change, context compaction or resource replan).");
+                output($"\n\n[{Real(result,"tokens_per_second"):F1} tok/s · {generated} tokens · KV reused {reused}/{promptTokens} · mesh nodes {Number(result,"rax_kv_mesh_nodes")}]\n");
                 return(text,new PoeticMetrics(reused,promptTokens,generated,Real(result,"prefill_ms"),Real(result,"decode_ms")));
             }
         }catch{broken=true;throw;}
