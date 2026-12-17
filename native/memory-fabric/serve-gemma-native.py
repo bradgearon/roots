@@ -11,6 +11,8 @@ import hmac
 import socket
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from live_knowledge_broker import Broker
 
 class LoopbackServer(HTTPServer):
     # On Windows SO_REUSEADDR can permit an overlapping live bind.
@@ -22,6 +24,28 @@ class LoopbackServer(HTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+
+class LiveLoopbackServer(ThreadingMixIn, LoopbackServer):
+    # Only explicit, authenticated live mode needs concurrent HTTP ingress.
+    daemon_threads = True
+    block_on_close = False
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(16)
+        super().__init__(*args)
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
 
 def fields(line):
     return dict(x.split("=",1) for x in line.split() if "=" in x)
@@ -162,6 +186,9 @@ def main():
     else:
         if not a.plan or not a.gguf:p.error("--plan and --gguf are required for the native plan backend")
     decoder=None
+    live_enabled = a.backend == "rax" and bool(key) and os.environ.get("ROOTS_RAX_LIVE_KNOWLEDGE") == "1"
+    broker = Broker() if live_enabled else None
+    owner_lock = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
         def reply(self,status,data):
             raw=json.dumps(data).encode()
@@ -188,7 +215,14 @@ def main():
                     return self.reply(200,{"object":"list","data":[{"id":alias,"object":"model","owned_by":"roots"}]})
                 if self.path not in ("/health","/props"):return self.reply(404,{"error":"not found"})
                 try:
-                    status=decoder.refresh()
+                    if owner_lock.acquire(blocking=False):
+                        try:
+                            status=decoder.refresh()
+                        finally:
+                            owner_lock.release()
+                    else:
+                        status=decoder.status_data.copy()
+                        status["busy"]=True
                 except (RuntimeError,OSError,ValueError):
                     return self.reply(503,{"status":"failed","backend":a.backend,"instance":a.instance})
                 status["instance"]=a.instance
@@ -244,8 +278,48 @@ def main():
             else:
                 event(dict(result,content="",stop=True,stopped_on_eos=result["stop"]))
             event("[DONE]")
+        def live_post(self):
+            if not broker or decoder.status_data.get("live_knowledge") != "yes":
+                return self.reply(404,{"error":"live knowledge unavailable"})
+            # This privileged local surface is not a browser API.
+            if self.headers.get("Origin") is not None or self.headers.get("Referer") is not None:
+                return self.reply(403,{"error":"native service clients only"})
+            try:
+                n=int(self.headers.get("Content-Length","0"))
+                if not 0<n<=65536:raise ValueError("request size")
+                body=json.loads(self.rfile.read(n))
+                if not isinstance(body,dict):raise ValueError("JSON object required")
+                op=self.path.rsplit("/",1)[-1]
+                if op=="open":
+                    session=broker.open(body.get("ttl",120))
+                    return self.reply(200,{"request":session.id})
+                session=broker.get(body.get("request"))
+                if op=="publish":
+                    sequence=session.publish(body.get("source"),body.get("content"))
+                    return self.reply(200,{"queued":True,"sequence":sequence})
+                if op=="cancel":
+                    broker.close(session)
+                    return self.reply(200,{"closed":True})
+                if op!="complete":return self.reply(404,{"error":"not found"})
+                payload=body.get("completion")
+                reserve=body.get("reserve_tokens")
+                if not isinstance(payload,dict) or payload.get("stream"):
+                    raise ValueError("live completion requires a non-streaming request")
+                if not owner_lock.acquire(blocking=False):
+                    return self.reply(409,{"error":"model owner busy"})
+                try:
+                    session.attach()
+                    result=decoder.complete_live(payload,reserve,session.retrieve,request_id=session.id)
+                finally:
+                    broker.close(session)
+                    owner_lock.release()
+                return self.reply(200,result)
+            except (ValueError,TypeError) as e:return self.reply(400,{"error":str(e)})
+            except (RuntimeError,OSError) as e:return self.reply(503,{"error":str(e)})
         def do_POST(self):
             if not self.authorized():return
+            if self.path.startswith("/roots/live-knowledge/"):
+                return self.live_post()
             compatible=rax and self.path=="/v1/completions"
             if self.path!="/completion" and not compatible:return self.reply(404,{"error":"not found"})
             try:
@@ -267,8 +341,10 @@ def main():
                     body.pop("stop",None)
                 if body.get("stream",False):
                     if a.backend!="rax":raise ValueError("token streaming requires the resident RAX backend")
-                    return self.stream_completion(body,compatible)
-                result=decoder.complete(body)
+                    with owner_lock:
+                        return self.stream_completion(body,compatible)
+                with owner_lock:
+                    result=decoder.complete(body)
                 if stops:
                     end=min((result["content"].find(x) for x in stops if x in result["content"]),default=-1)
                     if end>=0:
@@ -286,7 +362,8 @@ def main():
                         "telemetry":result["telemetry"]}
             self.reply(200,result)
     try:
-        with LoopbackServer(("127.0.0.1",a.port),Handler) as server:
+        server_type=LiveLoopbackServer if live_enabled else LoopbackServer
+        with server_type(("127.0.0.1",a.port),Handler) as server:
             decoder=ResidentDecoder(a,env=launch_env) if a.backend=="rax" else ResidentDecoder(a) if rax else Decoder(a)
             if rax:
                 print(f"Roots native model API: http://127.0.0.1:{a.port} backend={a.backend} context={decoder.capacity}",flush=True)
@@ -301,7 +378,11 @@ def main():
                     while decoder.proc.poll() is None:
                         server.handle_request()
                         if time.monotonic()>=deadline:
-                            decoder.refresh()
+                            if owner_lock.acquire(blocking=False):
+                                try:
+                                    decoder.refresh()
+                                finally:
+                                    owner_lock.release()
                             deadline=time.monotonic()+1
                 except KeyboardInterrupt:pass
                 if decoder.proc.poll() is not None:raise decoder.exit_error()

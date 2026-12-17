@@ -7,6 +7,9 @@
 #include "cognition-routed-chain.h"
 #include "ggml-alloc.h"
 #include <type_traits>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 namespace {
 using namespace rax_page;
@@ -29,6 +32,66 @@ std::string unhex(std::string_view h){
 void error(const char* code){std::cout<<"rax_api_error code="<<code<<std::endl;}
 void delta(std::string_view text){std::cout<<"rax_api_delta content_hex="<<hex(text)<<std::endl;}
 bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ")||line.starts_with("stream_history ");}
+// Trusted local parent routes results through the private child pipe.
+// The reader never touches CUDA, llama or physical KV addresses.
+struct LiveCommand{
+    std::string line;std::shared_ptr<roots::rax2::knowledge::Session> session;
+};
+class LiveTransport{
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<LiveCommand> commands_;
+    std::weak_ptr<roots::rax2::knowledge::Session> active_;
+    bool eof_=false;
+public:
+    void read()noexcept{
+        try{
+            std::string line;
+            while(std::getline(std::cin,line)){
+                if(line.size()>512*1024)line="invalid_extent";
+                if(line.starts_with("knowledge ")){
+                    std::istringstream in(line);std::string op,id,source,content,extra;
+                    std::uint64_t seq=0;
+                    auto active=active_.lock();
+                    bool ok=false;
+                    try{
+                        if((in>>op>>id>>seq>>source>>content)&&!(in>>extra)&&active&&active->id()==id)
+                            ok=active->publish(seq,unhex(source),unhex(content));
+                    }catch(const RequestError&){}
+                    if(!ok)std::cerr<<"rax_knowledge_ingress=rejected"<<std::endl;
+                    continue;
+                }
+                LiveCommand cmd{std::move(line),{}};
+                if(cmd.line.starts_with("live ")){
+                    std::istringstream in(cmd.line);std::string op,id,rest;unsigned reserve=0;
+                    auto active=active_.lock();
+                    if((in>>op>>id>>reserve)&&roots::rax2::knowledge::request_id_valid(id)&&reserve&&
+                            reserve<=131072&&(!active||!active->open())&&std::getline(in,rest)&&
+                            !rest.empty()&&rest.front()==' '){
+                        cmd.session=std::make_shared<roots::rax2::knowledge::Session>(id,reserve);
+                        active_=cmd.session;cmd.line=rest.substr(1);
+                        // Only completion commands may carry knowledge. Do
+                        // not permit wrapped quit/status to alter reader lifecycle.
+                        if(cmd.line.starts_with("live ")||cmd.line=="quit"||cmd.line=="status"){
+                            cmd.session->finish();cmd.session.reset();cmd.line="invalid_live_command";
+                        }
+                    }else cmd.line="invalid_live_command";
+                }
+                const bool quit=cmd.line=="quit";
+                {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return commands_.size()<8;});
+                 commands_.push_back(std::move(cmd));}
+                cv_.notify_all();
+                if(quit)break;
+            }
+        }catch(...){std::cerr<<"rax_knowledge_ingress=reader_failed"<<std::endl;}
+        {std::lock_guard lock(mutex_);eof_=true;}cv_.notify_all();
+    }
+    bool next(LiveCommand& cmd){
+        std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return eof_||!commands_.empty();});
+        if(commands_.empty())return false;
+        cmd=std::move(commands_.front());commands_.pop_front();lock.unlock();cv_.notify_all();return true;
+    }
+};
 unsigned prediction_budget(unsigned requested,std::size_t prompt,unsigned capacity){
     if(prompt>=capacity)throw RequestError("prompt fills context");
     if(requested>capacity-prompt)throw RequestError("prediction count exceeds available context");
@@ -76,6 +139,30 @@ int verify_kv_vmm(){
         !new_k&&!new_v&&grown.committed_bytes>first.committed_bytes&&
         grown.reserved_bytes==first.reserved_bytes&&grown.growth_events>first.growth_events,
         "KV test stable addresses and exact retained/zero-initialized data");
+    // Physical index diagnostic uses actual mapped CUDA rows, not a
+    // synthetic address table. Resolution is only at owner retirement.
+    roots_kv_vmm_index_layer(ctx.get(),2,k,v);
+    roots_kv_vmm_index_stage(ctx.get(),k,0,5);
+    roots_kv_vmm_row_location row{};
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row),"pending row must not resolve");
+    ck(cudaDeviceSynchronize());roots_kv_vmm_index_retire(owner.get());
+    need(roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row)&&
+        row.position==5&&row.key_address==reinterpret_cast<std::uintptr_t>(ptr)&&
+        row.value_address==reinterpret_cast<std::uintptr_t>(ptr_v)&&row.key_bytes==k->nb[1]&&
+        row.value_bytes==v->nb[1],"physical row location");
+    const auto generation=row.generation;
+    roots_kv_vmm_index_stage(ctx.get(),k,0,6);
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,generation,&row),"stale row");
+    ck(cudaDeviceSynchronize());roots_kv_vmm_index_retire(owner.get());
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,generation,&row)&&
+        roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row)&&row.position==6,
+        "new row generation");
+    roots_kv_vmm_index_stage(ctx.get(),k,8191,7);
+    roots_kv_vmm_index_retire(owner.get());
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,8191,0,&row),"unmapped row must not resolve");
+    roots_kv_vmm_index_invalidate(ctx.get(),k);
+    need(!roots_kv_vmm_index_resolve(owner.get(),1,2,0,0,&row),"invalidated group");
+    std::cout<<"rax_kv_vmm_index_check=passed actual_addresses=yes stale_rejected=yes pending_rejected=yes unmapped_rejected=yes"<<std::endl;
     buffer.reset();
     const auto freed=roots_kv_vmm_query(owner.get());
     need(!freed.buffers&&!freed.committed_bytes&&!freed.reserved_bytes,"KV test physical retirement");
@@ -122,6 +209,17 @@ void reply(const Completion& c){
         <<" prompt_memo_bytes="<<c.prompt_memo_bytes
         <<" prompt_memo_restore_ms="<<c.prompt_memo_restore_ms
         <<" prompt_memo_save_ms="<<c.prompt_memo_save_ms;
+    if(c.knowledge_reserved){
+        std::cout<<" knowledge_request="<<c.knowledge_request<<" knowledge_reserved="<<c.knowledge_reserved
+            <<" knowledge_tokens="<<c.knowledge_tokens<<" knowledge_events="<<c.knowledge_events
+            <<" knowledge_rejected="<<c.knowledge_rejected<<" knowledge_pending="<<c.knowledge_pending
+            <<" knowledge_feed_ms="<<c.knowledge_feed_ms<<" knowledge_receipts=";
+        if(c.knowledge_receipts.empty())std::cout<<'-';
+        for(std::size_t i=0;i<c.knowledge_receipts.size();++i){
+            const auto& r=c.knowledge_receipts[i];if(i)std::cout<<',';
+            std::cout<<r.sequence<<':'<<r.position<<':'<<r.tokens<<':'<<r.generated_before<<':'<<r.digest;
+        }
+    }
     std::cout<<" rax_attention_policy="<<(c.attention_mesh?"mesh":c.attention_recursive?"recursive":"stock")
         <<" rax_attention_host_submissions="<<c.attention_stats.submitted_nodes
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes
@@ -133,6 +231,9 @@ void reply(const Completion& c){
         <<" rax_kv_tma_map_hits="<<c.attention_stats.tma_map_hits
         <<" rax_kv_tma_map_encodes="<<c.attention_stats.tma_map_encodes
         <<" rax_kv_tma_mma_host_submissions="<<c.attention_stats.tma_mma_nodes;
+    if(c.kv_index.groups)std::cout<<" kv_index_groups="<<c.kv_index.groups
+        <<" kv_index_layers="<<c.kv_index.layers<<" kv_index_ready_rows="<<c.kv_index.ready_rows
+        <<" kv_index_retired_rows="<<c.kv_index.retired_rows<<" kv_index_invalidated_rows="<<c.kv_index.invalidated_rows;
     if(c.kv_activity.enabled_buffers)std::cout<<" rax_kv_tma_trace_buffers="<<c.kv_activity.enabled_buffers
         <<" rax_kv_tma_bulk_tiles_total="<<c.kv_activity.bulk_tiles
         <<" rax_kv_tma_guarded_tiles_total="<<c.kv_activity.guarded_tiles
@@ -197,12 +298,23 @@ int main(int argc,char** argv)try{
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     auto mp=llama_model_default_params();mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
+    auto transport=std::make_shared<LiveTransport>();
+    std::thread reader;
+    // Start after qualification, below, for each route. The same reader
+    // survives paged expert-pool replacement.
+    struct ReaderGuard{std::thread& t;~ReaderGuard(){if(t.joinable())t.detach();}} guard_reader{reader};
     if(model.fixed_resident()){
         need(!verify,"fixed resident startup already audits stock logits and native token parity; paged MoE verify-completion is not applicable");
         model.dense_reconcile(argv[1],mp);
         model.dense_status("rax_api_ready");
         std::string line;
-        while(std::getline(std::cin,line)){
+        if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
+        LiveCommand command;
+        while(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line))){
+            line=std::move(command.line);
+            auto knowledge=std::move(command.session);
+            struct CloseKnowledge{std::shared_ptr<roots::rax2::knowledge::Session> s;
+                ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
             if(line=="quit")break;
             if(line.size()>512*1024){error("request_extent");continue;}
             if(line=="status"){model.dense_reconcile(argv[1],mp);model.dense_status("rax_api_status");continue;}
@@ -228,11 +340,14 @@ int main(int argc,char** argv)try{
                     if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
                     tokens=op=="history"?model.tokenize_history(unhex(h),n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                 }
-                n=prediction_budget(n,tokens.size(),model.context_capacity());
-                reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{}));
+                const auto reserve=knowledge?knowledge->reserve():0;
+                if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
+                n=prediction_budget(n,tokens.size(),model.context_capacity()-reserve);
+                reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},knowledge.get()));
             }catch(const ChatTemplateError&){error("chat_template_unsupported");}
             catch(const RequestError& e){std::cerr<<"rax_request_rejected=yes reason="<<e.what()<<std::endl;error("invalid_request");}
         }
+        if(reader.joinable())reader.join();
         return 0;
     }
     if(verify){
@@ -262,7 +377,7 @@ int main(int argc,char** argv)try{
         return result.exact?0:2;
     }
     bool done=false,announced=false;
-    std::optional<std::string> pending;
+    std::optional<LiveCommand> pending;
     policy::PoolResize resize;
     std::uint64_t ceiling=policy::unlimited;
     auto now_ms=[](){
@@ -296,14 +411,19 @@ int main(int argc,char** argv)try{
             if(!announced){
                 if(!reconcile(true))return;
                 model.status("rax_api_ready",executor,next);announced=true;
+                if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
             }
             for(;;){
                 // Preserve the command across safe pool replacement.
                 // A resumed command may shrink again but cannot grow.
                 const bool resumed=bool(pending);
-                std::string line;
-                if(resumed){line=std::move(*pending);pending.reset();}
-                else if(!std::getline(std::cin,line)){done=true;return;}
+                LiveCommand command;
+                if(resumed){command=std::move(*pending);pending.reset();}
+                else if(!(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line)))){done=true;return;}
+                auto& line=command.line;
+                auto knowledge=command.session;
+                struct CloseKnowledge{std::shared_ptr<roots::rax2::knowledge::Session> s;
+                    ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
                 if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
@@ -311,7 +431,7 @@ int main(int argc,char** argv)try{
                     error("unknown_command");continue;
                 }
                 if(!reconcile(resumed)){
-                    pending=std::move(line);return; // legacy whole-pool route
+                    close_knowledge.s.reset();pending=std::move(command);return; // preserve request inbox across pool replacement
                 }
                 if(line=="status"){
                     model.status("rax_api_status",executor,next);
@@ -338,8 +458,10 @@ int main(int argc,char** argv)try{
                         }
                         if(!in.eof())throw RequestError("invalid token");
                     }
-                    n=prediction_budget(n,tokens.size(),model.context_capacity());
-                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history"));
+                    const auto reserve=knowledge?knowledge->reserve():0;
+                    if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
+                    n=prediction_budget(n,tokens.size(),model.context_capacity()-reserve);
+                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history",knowledge.get()));
                     // Publish the completed turn's learned expert memo
                     // while the user reads the answer. A subsequent turn
                     // sees the warmed cache without a model reload.
@@ -351,5 +473,6 @@ int main(int argc,char** argv)try{
             }
         });
     }
+    if(reader.joinable())reader.join();
     return 0;
 }catch(const std::exception& e){std::cerr<<"roots-rax-host: "<<e.what()<<std::endl;return 1;}

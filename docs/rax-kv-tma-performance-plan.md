@@ -175,3 +175,13 @@ and compute capabilities; SM120 attention reference
 https://docs.nvidia.com/cudnn/latest/operations/Attention/sdpa_bwd_sm120 ;
 CUTLASS decode reference (datacenter examples not SM120 performance claims)
 https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_blackwell_attention_decode.html .
+
+
+## Live knowledge integration
+
+See [Roots Live Knowledge Mesh](roots-live-knowledge-mesh-plan.md) for the
+staged extension of the same KV owner, canonical page directory, RAX/Arc
+services and Lotus/Axon retrieval. Do not add a second allocator or confuse
+physical residency with content generation. The first live text ingress
+uses retired token boundaries; layer/segment publication and canonical
+page binding remain qualification gates.

@@ -45,5 +45,7 @@ internal static class CognitiveLotusRoutes
             Results.Json(await mesh().ComposeExpressionAsync(request,ctx.RequestAborted)));
         routes.MapPost("/instruction",async (CognitiveInstruction request,HttpContext ctx)=>
             Results.Json(await mesh().InstructCognitiveAsync(request,ctx.RequestAborted)));
+        routes.MapPost("/live-knowledge",async (LiveCognitiveKnowledge request,HttpContext ctx)=>
+            await mesh().RelayCognitiveKnowledgeAsync(request,ctx));
     }
 }

@@ -19,6 +19,21 @@ set(grow_new [=[    // Actual batch application, after cache slots are assigned;
             throw std::runtime_error("Roots KV physical page commitment failed");
         }
     }
+    // get_n_kv is called after actual context apply, not speculative
+    // prepare() or init_full(). Record only supported physical rows.
+    if (roots_kv_vmm_index_enabled() && !other && !v_trans && n_stream == 1 && !layers.empty()) {
+        for (const auto & layer : layers) {
+            roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v);
+        }
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const auto & cells = v_cells[sinfo.strm[s]];
+            for (auto cell : sinfo.idxs[s]) {
+                if (!cells.is_empty(cell)) {
+                    roots_kv_vmm_index_stage(this, layers.front().k, cell, cells.pos_get(cell));
+                }
+            }
+        }
+    }
     return result;
 }
 
@@ -47,6 +62,23 @@ set(shift_new [=[    if (do_shift) {
             }
         }
         if (!get_can_shift()) {]=])
+# Conservatively invalidate affected cache-group metadata on sequence
+# edits, including speculative SWA eviction and restore. Never expose
+# stale rows; restored prefixes remain unindexed until verified import.
+foreach(signature IN ITEMS
+    "void llama_kv_cache::clear(bool data) {"
+    "bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {"
+    "void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {"
+    "void llama_kv_cache::seq_keep(llama_seq_id seq_id) {"
+    "void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {"
+    "void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {"
+    "bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {")
+  string(FIND "${kv_source}" "${signature}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "Pinned llama KV index mutation anchor changed: ${signature}")
+  endif()
+  string(REPLACE "${signature}" "${signature}\n    if (roots_kv_vmm_index_enabled() && !layers.empty()) roots_kv_vmm_index_invalidate(this, layers.front().k);" kv_source "${kv_source}")
+endforeach()
 foreach(anchor IN ITEMS alloc grow restore shift)
   string(FIND "${kv_source}" "${${anchor}_old}" found)
   if(found EQUAL -1)

@@ -113,6 +113,7 @@ class RaxDecoder:
                                      stdout=subprocess.PIPE, stderr=diagnostic_stream, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1,
                                      creationflags=flags, env=env)
+        self._write_lock = threading.Lock()
         self.lines = queue.Queue(maxsize=256)
         self.status_data = {}
         self.capacity = 0
@@ -234,12 +235,18 @@ class RaxDecoder:
             self._abort()
             raise RuntimeError("unexpected native protocol record")
 
-    def _exchange(self, line, prefix, timeout=300, on_delta=None):
+    def _write_command(self, line):
+        with self._write_lock:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+
+    def _exchange(self, line, prefix, timeout=300, on_delta=None, on_sent=None):
         if self.proc.poll() is not None:
             raise self.exit_error()
         try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
+            self._write_command(line)
+            if on_sent is not None:
+                on_sent()
         except OSError as exc:
             if self.proc.poll() is not None:
                 raise self.exit_error() from exc
@@ -378,7 +385,51 @@ class RaxDecoder:
     def refresh(self):
         return self._status(self._exchange("status", "rax_api_status"))
 
-    def complete(self, body, on_token=None):
+    def complete_live(self, body, reserve_tokens, retrieve, on_token=None, request_id=None):
+        """Trusted local service bridge. retrieve(publish) may issue an
+        authorized service request; publish(source, text) sends evidence to
+        the active generation. Token callbacks are provisional, not final.
+        No public HTTP endpoint or remote credentials are granted here.
+        As with complete(), a caller must serialize completion/status calls."""
+        import uuid
+        if (self.status_data.get("live_knowledge") != "yes" or
+                type(reserve_tokens) is not int or not 0 < reserve_tokens < self.capacity or
+                not callable(retrieve)):
+            raise ValueError("live knowledge unavailable or invalid reserve")
+        request = request_id or uuid.uuid4().hex
+        if not isinstance(request, str) or len(request) != 32 or any(c not in "0123456789abcdef" for c in request):
+            raise ValueError("live knowledge request identity")
+        active = threading.Event()
+        active.set()
+        lock = threading.Lock()
+        sequence = 0
+        def publish(source, content):
+            nonlocal sequence
+            if not isinstance(source, str) or not isinstance(content, str):
+                raise ValueError("knowledge must be source-labelled text")
+            a, b = source.encode("utf-8"), content.encode("utf-8")
+            if not 0 < len(a) <= 512 or not 0 < len(b) <= 16384 or b"\0" in a or b"\0" in b:
+                raise ValueError("knowledge extent")
+            with lock:
+                if not active.is_set():
+                    return False
+                sequence += 1
+                self._write_command(f"knowledge {request} {sequence} {a.hex()} {b.hex()}")
+                return True  # sent, not necessarily consumed
+        def producer():
+            try:
+                retrieve(publish)
+            except Exception as exc:
+                self.log("rax_knowledge_provider_failed=" + type(exc).__name__)
+        def started():
+            threading.Thread(target=producer, daemon=True).start()
+        try:
+            return self.complete(body, on_token, _live=(request, reserve_tokens, started))
+        finally:
+            with lock:
+                active.clear()
+
+    def complete(self, body, on_token=None, _live=None):
         if not isinstance(body, dict):
             raise ValueError("JSON object required")
         if body.get("stream", False) and on_token is None:
@@ -431,7 +482,15 @@ class RaxDecoder:
             text = decoder.decode(chunk, final=False)
             if text:on_token(text)
         if on_token:command = "stream_" + command
-        data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None)
+        if _live:
+            request, reserve, started = _live
+            command = f"live {request} {reserve} " + command
+        else:
+            started = None
+        if _live:
+            data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None, on_sent=started)
+        else:
+            data = self._exchange(command, "rax_api_result", on_delta=consume if on_token else None)
         if on_token:
             tail = decoder.decode(b"", final=True)
             if tail:on_token(tail)
@@ -512,6 +571,12 @@ class RaxDecoder:
                     not 0<kv["kv_committed_bytes"]<=kv["kv_reserved_bytes"]):
                     raise ValueError("invalid physical KV telemetry")
                 cache.update(kv,kv_owner="rax_vmm")
+            if "kv_index_groups" in data:
+                index = {k:int(data[k]) for k in ("kv_index_groups", "kv_index_layers",
+                    "kv_index_ready_rows", "kv_index_retired_rows", "kv_index_invalidated_rows")}
+                if any(v < 0 for v in index.values()) or index["kv_index_ready_rows"] > index["kv_index_retired_rows"]:
+                    raise ValueError("invalid native KV index accounting")
+                cache.update(index)
             if "rax_attention_policy" in data:
                 policy=data["rax_attention_policy"]
                 if policy not in ("stock","recursive","mesh") or (
@@ -572,10 +637,42 @@ class RaxDecoder:
                     raise ValueError("invalid activation delta accounting")
                 if "delta_relative_l2" in data:
                     metrics["delta_relative_l2"] = float(data["delta_relative_l2"])
-            budget = count or self.capacity-evaluated
+            knowledge_tokens = 0
+            receipts = []
+            reserve = _live[1] if _live else 0
+            if _live:
+                info = {k: int(data[k]) for k in ("knowledge_reserved", "knowledge_tokens",
+                    "knowledge_events", "knowledge_rejected", "knowledge_pending")}
+                knowledge_tokens = info["knowledge_tokens"]
+                if (info["knowledge_reserved"] != reserve or
+                        any(v < 0 for v in info.values()) or knowledge_tokens > reserve or
+                        info["knowledge_events"] > knowledge_tokens):
+                    raise ValueError("invalid live knowledge accounting")
+                if data["knowledge_request"] != _live[0]:
+                    raise ValueError("knowledge request identity mismatch")
+                raw_receipts = data["knowledge_receipts"]
+                previous = 0
+                inserted = 0
+                last_generated = 0
+                for entry in ([] if raw_receipts == "-" else raw_receipts.split(",")):
+                    seq, pos, size, before, digest = entry.split(":")
+                    seq, pos, size, before = map(int, (seq, pos, size, before))
+                    if (seq <= previous or size <= 0 or not last_generated <= before <= generated or
+                            pos != evaluated + before + inserted or
+                            len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+                        raise ValueError("invalid knowledge publication receipt")
+                    receipts.append(dict(sequence=seq, position=pos, tokens=size,
+                                         generated_before=before, sha256=digest, epoch=len(receipts)+1))
+                    previous, last_generated = seq, before
+                    inserted += size
+                if inserted != knowledge_tokens or len(receipts) != info["knowledge_events"]:
+                    raise ValueError("knowledge publication totals mismatch")
+                cache.update(info)
+                metrics["knowledge_feed_ms"] = float(data["knowledge_feed_ms"])
+            budget = count or self.capacity-evaluated-reserve
             if (generated != len(tokens) or generated > budget or not 0 <= decoded <= generated or
-                not 0 < evaluated < self.capacity or evaluated + generated > self.capacity or
-                (count and evaluated + count > self.capacity) or
+                not 0 < evaluated < self.capacity or evaluated + generated + knowledge_tokens > self.capacity or
+                (count and evaluated + count + reserve > self.capacity) or
                 any(t < 0 or t >= self.vocab for t in tokens) or
                 data.get("stopped") not in ("yes", "no") or
                 any(not math.isfinite(v) or v < 0 for v in metrics.values())):
@@ -583,16 +680,18 @@ class RaxDecoder:
         except (KeyError, ValueError, OverflowError) as exc:
             self._abort()
             raise RuntimeError("invalid native completion") from exc
-        return {"content": content, "tokens": tokens, "tokens_predicted": generated,
-                "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
-                "telemetry": dict(metrics, **cache, decoded_tokens=decoded, backend="rax",
-                                  prompt_mode=mode if isinstance(prompt, str) or body.get("messages") is not None else "token_ids")}
+        result = {"content": content, "tokens": tokens, "tokens_predicted": generated,
+                  "tokens_evaluated": evaluated, "stop": data["stopped"] == "yes",
+                  "telemetry": dict(metrics, **cache, decoded_tokens=decoded, backend="rax",
+                                    prompt_mode=mode if isinstance(prompt, str) or body.get("messages") is not None else "token_ids")}
+        if _live:
+            result.update(knowledge_request=_live[0], knowledge_receipts=receipts)
+        return result
 
     def close(self):
         if self.proc.poll() is None:
             try:
-                self.proc.stdin.write("quit\n")
-                self.proc.stdin.flush()
+                self._write_command("quit")
                 self.proc.wait(timeout=300 if self.persistent_requested else 5)
             except KeyboardInterrupt:
                 # First Ctrl+C requests a graceful quit. A second Ctrl+C
