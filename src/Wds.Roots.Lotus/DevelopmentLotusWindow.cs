@@ -20,6 +20,11 @@ internal sealed class DevelopmentLotusWindow:Form
         Muted=Color.FromArgb(89,109,126),Accent=Color.FromArgb(0,111,115);
     readonly LotusActivityView output=new(){Dock=DockStyle.Fill};
     readonly LotusActivityView nativeLog=new(){Dock=DockStyle.Fill};
+    readonly LotusActivityView generationView=new(){Dock=DockStyle.Fill};
+    readonly System.Windows.Forms.Timer generationTimer=new(){Interval=200};
+    string? generationPath;
+    long generationOffset;
+    Decoder generationDecoder=Encoding.UTF8.GetDecoder();
     readonly RichTextBox plan=Pane(),review=Pane();
     readonly ListView changedFiles=new(){Dock=DockStyle.Fill,View=View.Details,FullRowSelect=true,HideSelection=false,BorderStyle=BorderStyle.None};
     readonly TabControl tabs=new(){Dock=DockStyle.Fill};
@@ -78,9 +83,15 @@ internal sealed class DevelopmentLotusWindow:Form
         Style(startProgramming,true);startProgramming.Click+=async(_,_)=>await Guard(StartAsync);
         Add(right,Bar(startProgramming,new Label{Text="Laguna XS · Roots / RAX",AutoSize=true,ForeColor=Muted,Margin=new Padding(6,10,0,0)}));
         status.BackColor=Canvas;status.Padding=new Padding(8,0,8,0);Add(right,status,SizeType.Absolute,32);
-        Add(right,Bar(count,follow,Button("Latest",()=>{follow.Checked=true;output.JumpToEnd();nativeLog.JumpToEnd();return Task.CompletedTask;})));
+        Add(right,Bar(count,follow,Button("Latest",()=>{follow.Checked=true;output.JumpToEnd();nativeLog.JumpToEnd();generationView.JumpToEnd();return Task.CompletedTask;})));
         var planTab=new TabPage("Plan");var filesTab=new TabPage("Files");
-        activityTab.Controls.Add(output);planTab.Controls.Add(plan);nativeTab.Controls.Add(nativeLog);
+        var activitySplit=new SplitContainer{Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,
+            Size=new Size(750,480),SplitterDistance=220,SplitterWidth=7,BackColor=Canvas};
+        activitySplit.Panel1.Controls.Add(output);
+        var live=Column(Color.White,4);
+        Add(live,Heading("Live native generation"));Add(live,generationView,SizeType.Percent,100);
+        activitySplit.Panel2.Controls.Add(live);activityTab.Controls.Add(activitySplit);
+        planTab.Controls.Add(plan);nativeTab.Controls.Add(nativeLog);
         changedFiles.Columns.Add("File",420);changedFiles.Columns.Add("Change",120);filesTab.Controls.Add(changedFiles);
         var reviewPanel=Column(Color.White,8);
         Add(reviewPanel,Bar(Button("Review / apply",ApplyAsync),Button("Apply receipt",ApplyStatusAsync)));
@@ -89,17 +100,18 @@ internal sealed class DevelopmentLotusWindow:Form
         tabs.TabPages.AddRange([activityTab,planTab,filesTab,nativeTab,reviewTab]);
         foreach(TabPage tab in tabs.TabPages){tab.BackColor=Color.White;tab.Padding=new Padding(5);}
         Add(right,tabs,SizeType.Percent,100);
-        foreach(var pane in new RichTextBox[]{output,nativeLog,plan,review}){pane.BackColor=Color.White;pane.ForeColor=Ink;}
-        nativeLog.Font=new Font("Consolas",9);
+        foreach(var pane in new RichTextBox[]{output,nativeLog,generationView,plan,review}){pane.BackColor=Color.White;pane.ForeColor=Ink;}
+        nativeLog.Font=new Font("Consolas",9);generationView.Font=new Font("Consolas",10);
         runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item&&selectedRun!=item.Job.Run){
             selectedRun=item.Job.Run;ResetDisplay();_ = Guard(RefreshAsync,true);
         }};
         tabs.SelectedIndexChanged+=(_,_)=>{if(tabs.SelectedTab==nativeTab)_=Guard(RefreshAsync,true);};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
+        generationTimer.Tick+=(_,_)=>TailGeneration();
         SetText(status,"Connecting to local Roots host…");SetText(connection,"Local runtime · connecting");
-        Shown+=async(_,_)=>{timer.Start();await Guard(RefreshAsync,true);};
-        FormClosing+=(_,_)=>{closed=true;timer.Stop();lifetime.Cancel();};
-        FormClosed+=(_,_)=>{timer.Dispose();http.Dispose();};
+        Shown+=async(_,_)=>{timer.Start();generationTimer.Start();await Guard(RefreshAsync,true);};
+        FormClosing+=(_,_)=>{closed=true;timer.Stop();generationTimer.Stop();lifetime.Cancel();};
+        FormClosed+=(_,_)=>{timer.Dispose();generationTimer.Dispose();http.Dispose();};
     }
     static RichTextBox Pane()=>new(){Dock=DockStyle.Fill,ReadOnly=true,BorderStyle=BorderStyle.None,DetectUrls=false,WordWrap=true};
     static TableLayoutPanel Column(Color color,int padding)
@@ -125,8 +137,25 @@ internal sealed class DevelopmentLotusWindow:Form
     {
         if(displayedRun==selectedRun)return;
         displayedRun=selectedRun;etag=null;displayed.Clear();lastNative="";
+        generationPath=null;generationOffset=0;generationDecoder=Encoding.UTF8.GetDecoder();generationView.Clear();
         output.Clear();nativeLog.Clear();plan.Clear();review.Clear();changedFiles.Items.Clear();
         SetText(count,"0 staged changes");
+    }
+    void TailGeneration()
+    {
+        if(closed||generationPath==null)return;
+        try{
+            using var file=new FileStream(generationPath,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            if(file.Length<generationOffset){generationOffset=0;generationDecoder=Encoding.UTF8.GetDecoder();generationView.Clear();}
+            if(file.Length==generationOffset)return;
+            file.Position=generationOffset;
+            var bytes=new byte[(int)Math.Min(32768,file.Length-generationOffset)];
+            int n=file.Read(bytes);if(n==0)return;
+            var chars=new char[n+2];
+            int count=generationDecoder.GetChars(bytes,0,n,chars,0,false);
+            generationOffset+=n;
+            generationView.AppendBatch(new string(chars,0,count),follow.Checked);
+        }catch(IOException){}catch(UnauthorizedAccessException){}
     }
     async Task Guard(Func<Task> action,bool poll=false)
     {
@@ -305,9 +334,11 @@ internal sealed class DevelopmentLotusWindow:Form
         }catch(IOException) when(view.Status is "Failed" or "Interrupted"){
             if(!closed&&selectedRun==run)SetText(status,view.Status+" · "+view.Detail+" · See Runtime log");
         }
-        if(!closed&&selectedRun==run&&(tabs.SelectedTab==nativeTab||view.Status=="Running"&&displayed.LastOrDefault()?.Kind=="LoadingModel")){
+        if(!closed&&selectedRun==run&&(generationPath==null||tabs.SelectedTab==nativeTab||view.Status=="Running"&&displayed.LastOrDefault()?.Kind=="LoadingModel")){
             var log=await Get<JsonElement>(Prefix+run+"/diagnostics");
             if(closed||selectedRun!=run)return;
+            if(log.TryGetProperty("generationPath",out var generation))generationPath=generation.GetString();
+            TailGeneration();
             string text=log.GetProperty("text").GetString()??"";
             if(text!=lastNative){
                 if(!text.StartsWith(lastNative,StringComparison.Ordinal)){nativeLog.Clear();lastNative="";}
