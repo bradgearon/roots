@@ -2260,6 +2260,10 @@ private:
                 }
                 if(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested())
                     key<<"|attention="<<roots_rax_attention_mesh_identity();
+                // Preserve legacy identity for the existing slices; the
+                // additional large slice has its own stable GGUF tensor ID
+                // and extent filename under the same full model/math key.
+                // A changed numerical build still invalidates as before.
                 for(const auto& [name,words]:dense_rax_->memo_tensor_extents())key<<"|"<<name<<":"<<words;
                 std::string_view numerical_build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
@@ -2527,6 +2531,7 @@ public:
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
             <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():0)
+            <<" dense_memo_max_record_words="<<(dense_memo_?dense_memo_->largest_record_words():0)
             <<" live_full_memo="<<(roots::rax2::knowledge::full_memo_requested()?"yes":"no")
             <<" dense_prefill_width="<<(dense_prefill_qualified_?dense_prefill_width_:1)
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_

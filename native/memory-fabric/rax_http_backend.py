@@ -330,7 +330,7 @@ class RaxDecoder:
                       "dense_decode_threads", "dense_requested_threads", "worker_catalog_bytes", "worker_budget_bytes", "worker_resident_bytes",
                       "dxgi_local_budget_bytes", "dxgi_local_usage_bytes", "ram_available_bytes", "ram_commit_available_bytes",
                       "prompt_memo_cap_bytes", "prompt_memo_bytes", "prompt_memo_hits", "prompt_memo_reused_tokens",
-                      "dense_prefill_width", "dense_memo_bytes", "dense_memo_used_bytes", "dense_memo_records_per_tensor", "dense_memo_tensor_count",
+                      "dense_prefill_width", "dense_memo_bytes", "dense_memo_used_bytes", "dense_memo_records_per_tensor", "dense_memo_tensor_count", "dense_memo_max_record_words",
                       "dense_memo_restored_records", "dense_memo_queued_records", "dense_memo_saved_records",
                       "dense_sparse_matrices", "dense_sparse_cache_bytes", "dense_hybrid_percent"):
                 if k in record:

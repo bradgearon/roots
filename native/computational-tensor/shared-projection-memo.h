@@ -171,10 +171,14 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     }
     void initialize_partitions(std::uint64_t budget){
         if(!rax_||!budget||budget>SIZE_MAX)return;
-        const auto extents=rax_->memo_tensor_extents();
+        const auto* policy=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
+        const bool exact_mode=policy&&std::string_view(policy)=="exact";
+        const auto extents=rax_->memo_tensor_extents(exact_mode);
+        const auto record_limit=exact_mode?roots::rax2::generic_memo::max_partition_record_words:
+            roots::rax2::generic_memo::max_record_words;
         std::size_t row_words=0;
         for(const auto& [name,words]:extents){
-            if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
+            if(!identities_.count(name)||!words||words>record_limit)continue;
             if(words>SIZE_MAX-row_words)throw std::runtime_error("tensor cache extent overflow");
             row_words+=words;
         }
@@ -183,8 +187,6 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         const auto count=std::size_t(std::min<std::uint64_t>(partition_max,budget/row_bytes));
         if(!count)return;
         partition_cap_=std::size_t(budget);
-        const auto* policy=std::getenv("ROOTS_RAX_DENSE_MEMO_POLICY");
-        const bool exact_mode=policy&&std::string_view(policy)=="exact";
         const auto* growth=std::getenv("ROOTS_RAX_DENSE_MEMO_GROWTH");
         if(growth&&std::string_view(growth)!="elastic"&&std::string_view(growth)!="fixed")
             throw std::runtime_error("ROOTS_RAX_DENSE_MEMO_GROWTH must be elastic or fixed");
@@ -229,7 +231,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
             <<" capacity_policy="<<(elastic_partitions_?"physical_headroom":"configured_budget")<<'\n';
         std::size_t words_at=0,slot_at=0;
         for(const auto& [name,words]:extents){
-            if(!identities_.count(name)||!words||words>roots::rax2::generic_memo::max_record_words)continue;
+            if(!identities_.count(name)||!words||words>record_limit)continue;
             slices_.push_back({name,words_at,slot_at,unsigned(words),window_});
             words_at+=words*window_;slot_at+=window_;
         }
@@ -254,7 +256,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
     }
     bool valid_partition_record(const Slice& s,const std::uint32_t* r)const{
         if(!r[0]||r[1]!=identities_.at(s.name)||r[2]!=2||
-           roots::rax2::generic_memo::extent(r[3],r[4])!=s.words)return false;
+           roots::rax2::generic_memo::extent(r[3],r[4],roots::rax2::generic_memo::max_partition_record_words)!=s.words)return false;
         const auto h=record_hash(r);
         // Recompute even non-sentinel fingerprints before installing an
         // archive record in the device directory.
@@ -334,8 +336,16 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
                 const auto index=(checkpoint_cursor_+pass)%slices_.size();
                 const auto& s=slices_[index];
                 const auto bytes=std::size_t(s.words)*4;
+                unsigned cursor=0;
+                do{
                 ArchiveType::Batch batch;batch.path=slice_path(s);batch.words=s.words;
-                for(unsigned j=0;j<s.slots;++j)if(dirty[s.slot_offset+j]){
+                // Even a vocabulary-sized record is staged in bounded
+                // chunks; never accumulate the entire tensor's archive
+                // in one host buffer at shutdown.
+                for(;cursor<s.slots;++cursor)if(dirty[s.slot_offset+cursor]){
+                    const auto j=cursor;
+                    if(drain&&!batch.slots.empty()&&
+                            batch.records.size()+bytes>std::max(request_budget,bytes))break;
                     if(!drain&&bytes>remaining)break;
                     const auto off=batch.records.size();batch.records.resize(off+bytes);
                     const auto* src=static_cast<const std::uint32_t*>(records_.device)+s.word_offset+std::size_t(j)*s.words;
@@ -349,7 +359,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
                 }
                 if(batch.slots.empty()){
                     if(!drain&&remaining<bytes){checkpoint_cursor_=index;return;}
-                    continue;
+                    break;
                 }
                 const auto saved=batch.slots;
                 if(drain)partition_archive_->submit(std::move(batch));
@@ -362,6 +372,7 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
                 }else std::memcpy(static_cast<std::uint32_t*>(dirty_.host)+s.slot_offset,dirty.data()+s.slot_offset,s.slots*4);
                 partition_queued_+=saved.size();
                 if(!drain&&remaining<bytes){checkpoint_cursor_=index;return;}
+                }while(drain&&cursor<s.slots);
             }
             checkpoint_cursor_=(checkpoint_cursor_+1)%slices_.size();
         }catch(const std::exception& e){
@@ -610,6 +621,9 @@ public:
     bool growth_due()const noexcept{return admitted_&&grow_requested_&&(partitioned_?window_<partition_max:slots_<max_slots_);}
     bool tensor_local()const noexcept{return partitioned_;}
     std::size_t tensor_count()const noexcept{return slices_.size();}
+    unsigned largest_record_words()const noexcept{
+        unsigned n=0;for(const auto& s:slices_)n=std::max(n,s.words);return n;
+    }
     unsigned window()const noexcept{return window_;}
     void set_window(bool active)noexcept{
         if(partitioned_){*static_cast<std::uint32_t*>(enabled_.host)=active?1u:0u;std::atomic_thread_fence(std::memory_order_seq_cst);}

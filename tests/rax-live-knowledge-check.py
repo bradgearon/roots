@@ -92,6 +92,9 @@ def main():
             if mismatch or status.get("cpu_layers")!=0 or not int(status.get("dense_memo_tensor_count",0)):
                 raise RuntimeError("full RAX cache admission failed: "+str(mismatch))
             eligible=int(status["dense_memo_tensor_count"])
+            if (eligible!=int(status.get("dense_used_matrices",0)) or
+                (decoder.vocab>65536 and int(status.get("dense_memo_max_record_words",0))<=decoder.vocab)):
+                raise RuntimeError("not all qualified matrices have memo partitions, including vocabulary output")
             def verify_full(row):
                 q=row["telemetry"]
                 executed=(q["prefill_tokens_executed"]+q["decoded_tokens"]+
@@ -124,7 +127,8 @@ def main():
                 return row
             cold=run_live();warm=run_live()
             if (cold["tokens"][:24]!=control["tokens"][:24] or cold["tokens"]==control["tokens"] or
-                warm["tokens"]!=cold["tokens"] or not warm["telemetry"].get("knowledge_reused_tokens",0)):
+                warm["tokens"]!=cold["tokens"] or not warm["telemetry"].get("knowledge_reused_tokens",0) or
+                not warm["telemetry"].get("dense_memo_hits",0)):
                 raise RuntimeError("exact live attachment failed")
             revised=run_live(True);replayed=run_live(True)
             if (not revised["telemetry"].get("knowledge_reconsiderations") or

@@ -306,8 +306,13 @@ stock benchmark. Test compares cold and warm evidence attachment at a
 fixed token boundary, checks lookup coverage versus actual executed
 tokens and eligible tensors, correction replay parity, both literal
 evidence facts, and request isolation. Trace is intentionally enabled
-for proof, not peak speed ranking. The generic output projection size
-limit remains; all means all eligible projections, not all operations.
+for proof, not peak speed ranking. Exact tensor-local partitions now permit vocabulary-sized records up to the
+existing individual archive payload limit, while legacy shared tables keep
+their original extent. The output projection receives its own slice, not
+a larger stride for every matrix. Large dirty slices are drained in bounded
+chunks. The strict test checks the number of memo slices equals the number
+of qualified matrices and that a vocabulary-sized slice exists. This is
+all qualified projection operations, not every transformer operation.
 Persistent recursive attention memo and Arc remain standalone, not live
 GPU consumers. Do not claim full-stack caching until their binding.
 A native RAX-aware batch graph is needed to accelerate cold evidence
