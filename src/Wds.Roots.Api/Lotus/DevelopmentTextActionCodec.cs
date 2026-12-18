@@ -15,7 +15,10 @@ public static class DevelopmentTextActionCodec
     // Never use this fallback in a writable phase.
     public static DevelopmentAction ParseSynthesis(string value)
     {
-        try{return Parse(value);}catch(InvalidDataException){}
+        try{
+            var parsed=Parse(value);
+            if(parsed.Action is "read" or "list" or "search" or "finish")return parsed;
+        }catch(InvalidDataException){}
         // Models occasionally concatenate read headers and a speculative plan.
         // Recover only the FIRST read, never execute or trust later actions.
         // The workspace still authorizes the path and enforces its bounds.
@@ -87,7 +90,7 @@ public static class DevelopmentTextActionCodec
                 Require(args.Length==3);
                 if(!int.TryParse(args[0],NumberStyles.None,CultureInfo.InvariantCulture,out int start)||
                    !int.TryParse(args[1],NumberStyles.None,CultureInfo.InvariantCulture,out int count)||
-                   start<1||count is <1 or >60||args[2].Length>512)throw Invalid();
+                   start<1||count is <1 or >60||args[2].Length>512||args[2].Contains("@@",StringComparison.Ordinal))throw Invalid();
                 return new("read",Path:args[2],Start:start,Count:count);
             case "@@LIST":NoBody();return new("list",Prefix:arg.Length==0?".":PathArg(),Count:16);
             case "@@SEARCH":NoBody();return new("search",Query:Query());
