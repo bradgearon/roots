@@ -498,6 +498,12 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         if(result.count("restored_operation_hits"))std::cout<<" Archive reuse  |  "<<u64(result,"restored_operation_hits")
             <<" restored hits  |  "<<u64(result,"restored_operation_overwrites")<<" restored slots overwritten"
             <<"  |  "<<(u64(result,"operation_memo_hits")-std::min(u64(result,"operation_memo_hits"),u64(result,"restored_operation_hits")))<<" new-record hits\n";
+        if(result.count("operation_live_records"))std::cout<<" Live memo  |  "<<u64(result,"operation_live_records")<<" resident records"
+            <<"  |  "<<u64(result,"operation_new_slots")<<" new slots  |  "<<u64(result,"operation_overwrites")<<" replaced"
+            <<"  |  "<<u64(result,"prior_turn_hits")<<" previous-turn hits\n"
+            <<" Disk memo  |  "<<u64(result,"operation_submitted")<<" submitted  |  "<<u64(result,"operation_written")<<" written"
+            <<"  |  "<<u64(result,"operation_flushed")<<" flushed  |  "<<u64(result,"operation_dirty")<<" pending RAM"
+            <<"  |  writer failed "<<get(result,"operation_writer_failed","unknown")<<'\n';
         if(u64(result,"partial_memo_tensors"))std::cout<<" Partial memo  |  unchanged pairs "<<u64(result,"partial_unchanged_pairs")
             <<"  |  delta pairs "<<u64(result,"partial_delta_pairs")<<"  |  reused experts "<<u64(result,"partial_reused_experts")<<'\n';
         if(get(result,"stopped")!="yes")std::cout<<" [Response limit or context capacity reached.]\n";
