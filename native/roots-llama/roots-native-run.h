@@ -40,6 +40,7 @@ static void help(){
         <<"  --routed-prefill-width N (1..32) --async-operation-restore | --no-async-operation-restore\n"
         <<"  --kv-index --kv-canonical --mesh-tma --mesh-tma-mma off|on|auto --segment-memo-mib N\n"
         <<"  --mesh-trace --mesh-residency | --no-mesh-residency --persist-dir PATH --persist-archive PATH\n"
+        <<"  --accept-cache-upgrade (approve existing pinned archive) | --reuse-archive PATH (select prior archive)\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
 static Options parse(int argc,wchar_t** argv){
@@ -79,11 +80,11 @@ static Options parse(int argc,wchar_t** argv){
         }else if(key==L"--mesh-tma-mma"){
             auto v=value();if(v!=L"off"&&v!=L"on"&&v!=L"auto")throw std::runtime_error("invalid mesh MMA policy");
             o.runtime_args.insert(o.runtime_args.end(),{key,v});
-        }else if(key==L"--persist-dir"||key==L"--persist-archive"){
+        }else if(key==L"--persist-dir"||key==L"--persist-archive"||key==L"--reuse-archive"){
             auto v=value();if(v.empty())throw std::runtime_error("empty archive path");o.runtime_args.insert(o.runtime_args.end(),{key,v});
         }else if(!assigned&&(key==L"--async-operation-restore"||key==L"--no-async-operation-restore"||
             key==L"--kv-index"||key==L"--kv-canonical"||key==L"--mesh-tma"||key==L"--mesh-trace"||
-            key==L"--mesh-residency"||key==L"--no-mesh-residency"))o.runtime_args.push_back(key);
+            key==L"--mesh-residency"||key==L"--no-mesh-residency"||key==L"--accept-cache-upgrade"))o.runtime_args.push_back(key);
         else if(key==L"--rax"){auto v=value();if(v!=L"plan"&&v!=L"all")throw std::runtime_error("raw RAX requires --rax plan or all");}
         else if(!assigned&&key==L"--check-args")o.check_args=true;
         else if(!assigned&&key==L"--check-model")o.check_model=true;
