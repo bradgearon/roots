@@ -1,3 +1,4 @@
+cmake_minimum_required(VERSION 3.20)
 # Hash actual linked libraries rather than the timestamped host PE.
 # Preserve the full binary fingerprint for diagnostics and legacy owners.
 # In-tree RAX runtime compatibility instead uses its numerical source

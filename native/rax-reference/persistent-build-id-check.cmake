@@ -1,7 +1,7 @@
 # CPU-only regression; run: cmake -P native/rax-reference/persistent-build-id-check.cmake
 cmake_minimum_required(VERSION 3.20)
-set(root "${CMAKE_CURRENT_BINARY_DIR}/rax-identity-fixture")
-file(REMOVE_RECURSE "${root}")
+string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef nonce)
+set(root "${CMAKE_CURRENT_BINARY_DIR}/rax-identity-fixture-${nonce}")
 file(MAKE_DIRECTORY "${root}/core" "${root}/computational-tensor")
 set(core "${root}/core")
 foreach(name live-moe-runtime.h live-runtime-common.h ready-rcp.h ready-rcp-reader.h prompt-memo.h rax-plan.h rax-runtime.h dense-model-owner.h fixed-admission.h hybrid-projection.h native-executable-cache.cmake native-fused-projection.cuh native-fused-dense.cuh native-fused-glu.cuh)

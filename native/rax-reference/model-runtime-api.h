@@ -939,6 +939,9 @@ public:
                 }
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")
                     <<" numerical_build="<<(numerical_build.empty()?std::string_view("whole_host"):numerical_build)
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+                    <<" operation_contract="<<roots::rax2::persist::operation_contract_id
+#endif
                     <<" memo_slots_per_tensor="<<catalog_.operation_memo_slots<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
                 // Keep the actual filesystem path readable even when it
                 // contains spaces. The protocol status uses the hex key.
