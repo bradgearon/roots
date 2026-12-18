@@ -424,6 +424,7 @@ static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>
     ggml_cuda_set_device(b.device);
     auto prop=roots_weight_prop(b.device);
     CUmemAccessDesc access{};access.location=prop.location;access.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    bool changed=false;
     for(size_t i=0;i<wanted.size();){
         if(!wanted[i]||b.mapped[i]){++i;continue;}
         const size_t first=i;
@@ -446,12 +447,12 @@ static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>
         }
         b.mappings.push_back({offset,bytes});
         std::fill(b.mapped.begin()+first,b.mapped.begin()+i,1);
-        b.owner->stats.committed_bytes+=bytes;
+        b.owner->stats.committed_bytes+=bytes;changed=true;
     }
     // Publish only after all new mappings are accessible and zeroed.
     // Commitment is monotonic for this buffer; old captured graphs
     // see the same pointer and new bitmap contents on their next replay.
-    if(b.device_residency){
+    if(changed&&b.device_residency){
         CUDA_CHECK(cudaMemcpy(b.device_residency,b.mapped.data(),b.mapped.size(),cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }

@@ -376,3 +376,38 @@ recursive lookups/hits, canonical pages, Arc observations and coverage.
 Batch qualification failure is reported separately; the test does not
 pretend serial execution was batched. Native code and actual CUDA model
 qualification have not been run in the authoring environment.
+
+
+## Recursive memo performance correction
+
+The first live recursive-memo run on Gemma E4B/RTX 5080 regressed to
+25.86 t/s with 49987/49987 projection hits. Its 36540 recursive lookups
+obtained only 394 hits, while hashing 3613008 visible-span rows. Cold
+evidence encoding took 3464 ms; warm checkpoint insertion 40.8 ms.
+Canonical retirement cost was 382 ms outside decode. The native
+batch qualification failed exact logits/serialized state, and semantic
+correction failed; neither gate has been relaxed.
+
+The corrected owner publishes monotonic row generations at actual
+llama_kv_cache_context::apply/get_n_kv, not at graph construction or
+speculative slot planning. Per-layer, per-query-group GPU digest records
+are reused only when their physical row generation matches. Restore,
+clear and position changes invalidate the stamps; unknown generation
+or unsupported layout hashes the actual visible data. Publication uses
+stable device storage and fences unretired ubatches before updating it.
+The model's existing retirement synchronizes ordinary serial decode.
+These metadata transfers and digest-cache allocations need actual GPU
+measurement; no claimed speedup until qualified.
+
+The segment and query key uses domain-separated parallel SHA256 trees
+covering the same exact native bytes, mask, query and route. The canonical
+host verifier uses the same row tree. The persistent native recursive
+archive advances to v2 (v1 keys are incompatible); the table uses four-way
+buckets, and the small-model test requests 512 MiB by default rather
+than 64 MiB. ROOTS_RAX_SEGMENT_MEMO_MIB overrides that size. This is still
+a bounded resident working set, not the completed elastic cold tier.
+No stock projection fallback is added. The real-model test now requires
+segment_memo_row_digest_hits. A graph regression checks exact native
+results on repeat, changed row generation, and unknown generation.
+VMM bitmap publication skips unchanged mappings. CUDA 13.5 compilation
+and small-model performance remain unverified in the authoring environment.

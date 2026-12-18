@@ -334,6 +334,88 @@ static void run(int dk,int dv,int n,int segments,bool quant,bool all_mask,bool w
         std::puts(tma_ready?"rax_kv_tma_graph_replay=mask_changed_exact_span":"rax_kv_mesh_graph_replay=mask_changed_exact_span");
     }
 }
+// Same graph, different backing data and generations: a cached row
+// digest is valid only until its owner publishes another generation.
+static void check_recursive_generation(){
+    namespace memo=mesh::memo;
+    constexpr int d=128,n=128,heads=4,segments=2;
+    constexpr unsigned slots=256;
+    std::vector<float> q(heads*d);
+    std::vector<__half> k(n*d),v(n*d),mask(n,__float2half_rn(0.0f));
+    std::vector<std::uint64_t> generations(n,1);
+    for(std::size_t i=0;i<q.size();++i)q[i]=float(int(i%17)-8)*0.125f;
+    for(std::size_t i=0;i<k.size();++i){
+        k[i]=__float2half_rn(float(int(i%19)-9)*0.125f);
+        v[i]=__float2half_rn(float(int(i%13)-6)*0.25f);
+    }
+    Device<float> dq(q.size()),out(heads*d);
+    Device<__half> dk(k.size()),dv(v.size()),dm(mask.size());
+    Device<std::uint64_t> gen(n);
+    Device<memo::CachedRow> row_cache(n);
+    Device<memo::Record> records(slots);
+    Device<memo::Stats> stats(1);
+    dq.upload(q);dk.upload(k);dv.upload(v);dm.upload(mask);gen.upload(generations);
+    check(cudaMemset(row_cache.p,0,n*sizeof(memo::CachedRow)));
+    check(cudaMemset(records.p,0,slots*sizeof(memo::Record)));
+    check(cudaMemset(stats.p,0,sizeof(memo::Stats)));
+    mesh::Params p{};
+    p.query=reinterpret_cast<const char*>(dq.p);p.mask=reinterpret_cast<const char*>(dm.p);
+    p.k={reinterpret_cast<const char*>(dk.p),d*sizeof(__half),n*d*sizeof(__half),mesh::Format::f16};
+    p.v={reinterpret_cast<const char*>(dv.p),d*sizeof(__half),n*d*sizeof(__half),mesh::Format::f16};
+    p.output=out.p;p.query_head_stride=d*sizeof(float);p.output_head_stride=d*sizeof(float);
+    p.dk=d;p.dv=d;p.tokens=n;p.heads=heads;p.key_heads=1;p.value_heads=1;p.mask_heads=1;
+    p.segments=segments;p.scale=1.0f/std::sqrt(float(d));
+    mesh::tma::Plan plan{};
+    if(!mesh::tma::prepare(p,plan,true)){std::puts("rax_kv_recursive_generation=unsupported");return;}
+    if(plan.group!=heads)throw std::runtime_error("recursive generation test group");
+    Device<float> scratch(mesh::scratch_floats(p));
+    memo::Table table{records.p,slots,stats.p};
+    memo::RowCache cache{gen.p,row_cache.p,n,1};
+    cudaStream_t stream=nullptr;cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
+    check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+    check(mesh::tma::launch(p,plan,scratch.p,stream,nullptr,table,nullptr,cache));
+    check(cudaStreamEndCapture(stream,&graph));
+    check(cudaGraphInstantiateWithFlags(&exec,graph,0));
+    const auto read=[&](){
+        std::vector<float> result(heads*d);
+        check(cudaMemcpy(result.data(),out.p,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        return result;
+    };
+    const auto counters=[&](){
+        memo::Stats s{};check(cudaMemcpy(&s,stats.p,sizeof(s),cudaMemcpyDeviceToHost));return s;
+    };
+    const auto replay=[&](){
+        check(cudaGraphLaunch(exec,stream));check(cudaStreamSynchronize(stream));
+        const auto actual=read();
+        check(mesh::tma::launch(p,plan,scratch.p,stream));check(cudaStreamSynchronize(stream));
+        const auto expected=read();
+        if(std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float)))
+            throw std::runtime_error("recursive memo changed native attention");
+        return actual;
+    };
+    auto first=replay();const auto cold=counters();
+    auto repeat=replay();const auto warm=counters();
+    if(first!=repeat||warm.hits-cold.hits!=segments||
+       warm.hashed_rows!=cold.hashed_rows||warm.row_digest_hits-cold.row_digest_hits!=n)
+        throw std::runtime_error("recursive generation failed to reuse unchanged rows");
+    // Change a visible value row and publish its new generation.
+    for(int i=0;i<d;++i)v[17*d+i]=__float2half_rn(7.0f);
+    dv.upload(v);generations[17]=2;gen.upload(generations);
+    auto changed=replay();const auto updated=counters();
+    if(changed==first||updated.hashed_rows-warm.hashed_rows!=1||
+       updated.row_digest_hits-warm.row_digest_hits!=n-1||
+       updated.hits-warm.hits!=segments-1)
+        throw std::runtime_error("recursive generation failed to reject stale row");
+    // An unknown generation must be hashed directly, never treated as
+    // an immutable old row, even if the physical address is unchanged.
+    for(int i=0;i<d;++i)v[17*d+i]=__float2half_rn(-9.0f);
+    dv.upload(v);generations[17]=0;gen.upload(generations);
+    if(replay()==changed||counters().hashed_rows-updated.hashed_rows!=1)
+        throw std::runtime_error("unknown generation was reused");
+    check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(graph));check(cudaStreamDestroy(stream));
+    std::puts("rax_kv_recursive_generation=passed exact_graph_replay=yes changed_row_rejected=yes unknown_generation_rejected=yes");
+}
 int main(){
     int devices=0;auto status=cudaGetDeviceCount(&devices);
     if(status!=cudaSuccess||!devices){std::puts("CUDA device unavailable");return 77;}
@@ -343,6 +425,7 @@ int main(){
         std::puts("rax_kv_tma_smoke_begin");std::fflush(stdout);
         run(128,128,128,1,false,false,false,0,false,false,false,false,true);
         std::puts("rax_kv_tma_smoke_pass");
+        check_recursive_generation();
         // Fully backed rows with irregular logical masks, including
         // NaNs in masked K/V and graph replay after bitmap growth.
         run(128,128,128,1,false,false,false,0,false,false,false,false,false,false,true);
