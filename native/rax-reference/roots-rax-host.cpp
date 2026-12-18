@@ -191,6 +191,7 @@ void reply(const Completion& c){
         <<" operation_memo_lookups="<<c.operation_memo_lookups<<" operation_memo_hits="<<c.operation_memo_hits
         <<" operation_memo_bypassed_nodes="<<c.operation_memo_bypassed_nodes
         <<" operation_memo_stores="<<c.operation_memo_stores<<" operation_memo_admission_rejected="<<c.operation_memo_admission_rejected
+        <<" restored_operation_hits="<<c.restored_operation_hits<<" restored_operation_overwrites="<<c.restored_operation_overwrites
         <<" prefill_operation_hits="<<c.prefill_operation_hits<<" prefill_operation_lookups="<<c.prefill_operation_lookups
         <<" request_setup_ms="<<c.request_setup_ms
         <<" routed_prepared_reuses="<<c.routed_prepared_reuses
