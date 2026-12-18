@@ -148,6 +148,8 @@ def main():
     p.add_argument("--operation-memo-mib",type=int)
     p.add_argument("--partial-memo-mib",type=int)
     p.add_argument("--attention",choices=("stock","recursive","mesh"))
+    from rax_http_backend import add_raw_rax_options
+    add_raw_rax_options(p)
     p.add_argument("--tokens")
     p.add_argument("--prompt-mode",choices=("raw","chat","formatted"),default="raw")
     p.add_argument("--verbose","-v",action="store_true")
@@ -179,9 +181,9 @@ def main():
             from rax_http_backend import RctDecoder as ResidentDecoder
         else:
             if not a.gguf or a.plan or a.tokenizer or a.map:p.error("RAX requires raw --gguf and owns its native tokenizer and runtime")
-            from rax_http_backend import RaxDecoder as ResidentDecoder, raw_rax_environment
+            from rax_http_backend import RaxDecoder as ResidentDecoder, raw_rax_arguments
             try:
-                launch_env=raw_rax_environment(a,os.environ)
+                raw_rax_arguments(a)
             except ValueError as e:p.error(str(e))
     else:
         if not a.plan or not a.gguf:p.error("--plan and --gguf are required for the native plan backend")
@@ -364,7 +366,7 @@ def main():
     try:
         server_type=LiveLoopbackServer if live_enabled else LoopbackServer
         with server_type(("127.0.0.1",a.port),Handler) as server:
-            decoder=ResidentDecoder(a,env=launch_env) if a.backend=="rax" else ResidentDecoder(a) if rax else Decoder(a)
+            decoder=ResidentDecoder(a) if a.backend=="rax" else ResidentDecoder(a) if rax else Decoder(a)
             if rax:
                 print(f"Roots native model API: http://127.0.0.1:{a.port} backend={a.backend} context={decoder.capacity}",flush=True)
                 if a.backend=="rax":
