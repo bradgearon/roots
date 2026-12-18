@@ -1240,7 +1240,15 @@ private:
             while(input.size()-position>=tail+routed_prefill_width_){
                 const auto count=routed_prefill_width_;
                 std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
-                hook.decode_batch(context_.get(),batch.data(),count);
+                try{hook.decode_batch(context_.get(),batch.data(),count);}
+                catch(const RoutedBatchRejected& e){
+                    // A partly evaluated causal sequence is never replayed
+                    // into the same KV. Reset at the request boundary and
+                    // permit the next request through the serial route.
+                    routed_prefill_qualified_=false;
+                    std::cerr<<"rax_routed_prefill_disabled=yes reason="<<e.what()<<std::endl;
+                    throw RequestError("routed batch rejected; retry request using serial prefill");
+                }
                 if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
                 position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
                 progress("prefill",position,input.size());
