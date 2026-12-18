@@ -22,6 +22,7 @@ struct roots_kv_vmm_owner {
         int device=0;
         roots::rax2::kv_mesh::memo::CachedRow* digests=nullptr;
         unsigned digest_groups=0;
+        roots::rax2::kv_mesh::memo::CachedSegment* segment_digests=nullptr;
     };
     std::uint64_t identity=0;
     struct IndexGroup {
@@ -100,7 +101,7 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&entry.trace),sizeof(*entry.trace)));
         CUDA_CHECK(cudaMemset(entry.trace,0,sizeof(*entry.trace)));
     }
-    if(!inserted.second||!policy.segment_memo||!query_heads||!key_heads||
+    if(!inserted.second||(!policy.segment_memo&&!policy.canonical)||!query_heads||!key_heads||
         query_heads>128||query_heads%key_heads||kb->device!=vb->device||
         k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||
         k->ne[1]!=v->ne[1]||k->ne[1]<=0||k->ne[1]>131072)return;
@@ -123,6 +124,12 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
         entry.digests=nullptr;(void)cudaGetLastError();return;
     }
     entry.digest_groups=groups;CUDA_CHECK(cudaMemset(entry.digests,0,bytes));
+    // Exact transient segment identities; allocation failure retains row-only reuse.
+    namespace memo=roots::rax2::kv_mesh::memo;
+    const auto segment_bytes=std::size_t(groups)*memo::cached_segments*sizeof(memo::CachedSegment);
+    if(cudaMalloc(reinterpret_cast<void**>(&entry.segment_digests),segment_bytes)==cudaSuccess)
+        CUDA_CHECK(cudaMemset(entry.segment_digests,0,segment_bytes));
+    else {entry.segment_digests=nullptr;(void)cudaGetLastError();}
 }
 extern "C" void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position){
     auto* b=roots_kv_index_buffer(k);if(!b)return;
@@ -236,7 +243,7 @@ static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_te
             layer.k->data==k->data&&layer.v->data==v->data&&layer.k->nb[1]==p.k.token_stride&&
             layer.v->nb[1]==p.v.token_stride&&layer.k->ne[0]==std::int64_t(p.dk)*p.key_heads&&
             layer.v->ne[0]==std::int64_t(p.dv)*p.value_heads)
-            return {g.device_generations,layer.digests,unsigned(g.generations.size()),groups};
+            return {g.device_generations,layer.digests,unsigned(g.generations.size()),groups,layer.segment_digests};
     }
     return {};
 }
@@ -376,6 +383,7 @@ static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
             ggml_cuda_set_device(item.second.device);
             if(item.second.trace)CUDA_CHECK(cudaFree(item.second.trace));
             if(item.second.digests)CUDA_CHECK(cudaFree(item.second.digests));
+            if(item.second.segment_digests)CUDA_CHECK(cudaFree(item.second.segment_digests));
         }
         if(group.second.device_generations){
             ggml_cuda_set_device(group.second.digest_device);CUDA_CHECK(cudaFree(group.second.device_generations));

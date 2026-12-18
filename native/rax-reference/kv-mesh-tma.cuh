@@ -234,10 +234,35 @@ __device__ __forceinline__ void supply(const Params& p,const void* km,const void
 }
 #endif
 
+// Query identity is shared across every segment of a group. Produce its
+// exact existing SHA roots once on the same ordered stream, not once per CTA.
+template<int D> static __global__ void prepare_query_roots(Params p,int group,memo::Digest* out){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __shared__ memo::Digest leaves[64];
+    const unsigned tid=threadIdx.x,chunks=unsigned(group)*D/32;
+    if(tid<chunks){
+        memo::ShaWords leaf;leaf.word(0x51434832u);
+        const unsigned head=tid/(D/32),offset=(tid%(D/32))*32;
+        const auto* data=reinterpret_cast<const float*>(p.query+
+            std::size_t(blockIdx.x*group+head)*p.query_head_stride);
+        for(unsigned j=0;j<32;++j)leaf.word(__float_as_uint(data[offset+j]));
+        leaves[tid]=leaf.finish();
+    }
+    __syncthreads();
+    if(tid<(chunks+7)/8){
+        memo::ShaWords leaf;leaf.word(0x51525432u);
+        const unsigned n=min(8u,chunks-tid*8);leaf.word(n);
+        for(unsigned j=0;j<n;++j)leaf.digest(leaves[tid*8+j]);
+        out[std::size_t(blockIdx.x)*8+tid]=leaf.finish();
+    }
+#else
+    (void)p;(void)group;(void)out;asm volatile("trap;");
+#endif
+}
 template<int D,bool Quant,int Tile,bool Mma=false>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
         bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr,
-        memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
+        memo::Table table,memo::Trace* trace,memo::RowCache row_cache,const memo::Digest* query_scratch){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
@@ -277,6 +302,28 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         if(counters&&threadIdx.x==0&&original>end-begin)
             atomicAdd(&counters->masked_rows,static_cast<unsigned long long>(original-(end-begin)));
     }
+    // All-masked segments are the exact zero-mass identity. Do not
+    // allocate barrier credits, hash queries, or load K/V for them.
+    // Keep the original single-segment sink semantics on the normal path.
+    if(end==begin&&p.segments>1){
+        if(trace&&threadIdx.x==0&&blockIdx.x==0&&blockIdx.y==0){
+            trace->heads=p.heads;trace->key_heads=p.key_heads;trace->width=D;
+            trace->segments=p.segments;trace->tokens=p.tokens;
+        }
+        if(active){
+            if(trace&&lane==0){
+                auto& sample=trace->samples[std::size_t(h)*memo::trace_segments+seg];
+                sample.begin=unsigned(begin);sample.end=unsigned(end);sample.valid=0;
+                for(unsigned i=0;i<4;++i)sample.visible[i]=0;
+                sample.maximum=-CUDART_INF_F;sample.denominator=0;sample.mass=0;
+            }
+            auto* state=partial+(std::size_t(h)*p.segments+seg)*(D+2);
+            if(lane==0){state[0]=-CUDART_INF_F;state[1]=0;}
+            #pragma unroll
+            for(int j=0;j<D/32;++j)state[2+j*32+lane]=0;
+        }
+        return;
+    }
     const int tiles=(end-begin)/Tile+((end-begin)%Tile!=0);
     const auto* q=active?reinterpret_cast<const float*>(p.query+std::size_t(h)*p.query_head_stride):nullptr;
     float qr[D/32],o[D/32],m=-CUDART_INF_F,l=0;
@@ -309,8 +356,31 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     if(can_hash){
         bool hashed=false,reused=false;
         const unsigned tid=threadIdx.x,rows=unsigned(end-begin),row_chunks=(rows+7)/8;
+        unsigned hashed_count=0,reused_count=0;
+        // Only fully visible binary-mask segments with nonzero exact
+        // generation stamps are eligible. Compare EVERY row generation.
+        // Segment geometry is part of the identity; any mutation or mask
+        // change falls back to the original byte-exact SHA tree.
+        auto* cached_segment=(!Quant&&row_cache.segments&&row_cache.generations&&
+            unsigned(end)<=row_cache.cells&&blockIdx.x<row_cache.groups&&
+            unsigned(seg)<memo::cached_segments)?
+            row_cache.segments+std::size_t(blockIdx.x)*memo::cached_segments+seg:nullptr;
+        bool cacheable=false,content_hit=false;
+        if(cached_segment){
+            const auto generation=tid<rows?row_cache.generations[begin+tid]:0;
+            const bool visible=tid>=rows||(generation&&(!mask||
+                reinterpret_cast<const unsigned short*>(mask)[begin+tid]==0));
+            cacheable=__syncthreads_and(visible)!=0;
+            const bool matches=tid>=rows||cached_segment->generations[tid]==generation;
+            content_hit=__syncthreads_and(cacheable&&cached_segment->begin==unsigned(begin)&&
+                cached_segment->end==unsigned(end)&&matches)!=0;
+        }
+        if(content_hit){
+            if(tid==0)memo_content=cached_segment->digest;
+            __syncthreads();
+        }else{
         if(tid<rows)hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(tid),blockIdx.x,row_cache,row_digests[tid],reused);
-        const unsigned hashed_count=__syncthreads_count(hashed),reused_count=__syncthreads_count(reused);
+        hashed_count=__syncthreads_count(hashed);reused_count=__syncthreads_count(reused);
         // Parallel domain-separated SHA tree; every visible bit is still
         // covered, but the serial root folds at most 16 digests.
         if(tid<row_chunks){
@@ -327,8 +397,16 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             memo_content=content.finish();
         }
         __syncthreads();
+        if(cacheable){
+            if(tid<rows)cached_segment->generations[tid]=row_cache.generations[begin+tid];
+            if(tid==0){cached_segment->begin=unsigned(begin);cached_segment->end=unsigned(end);cached_segment->digest=memo_content;}
+        }
+        }
+        if(table.stats&&tid==0&&content_hit)atomicAdd(&table.stats->content_digest_hits,1ull);
         if(table.records&&table.stats&&table.slots>=memo::ways){
             const unsigned query_chunks=unsigned(group)*D/32;
+            const unsigned query_roots=(query_chunks+7)/8;
+            if(!query_scratch){
             if(tid<query_chunks){
                 memo::ShaWords leaf;leaf.word(0x51434832u);
                 const unsigned head=tid/(D/32),offset=(tid%(D/32))*32;
@@ -337,7 +415,6 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                 chunks[tid]=leaf.finish();
             }
             __syncthreads();
-            const unsigned query_roots=(query_chunks+7)/8;
             if(tid<query_roots){
                 memo::ShaWords leaf;leaf.word(0x51525432u);
                 const unsigned n=min(8u,query_chunks-tid*8);leaf.word(n);
@@ -345,6 +422,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                 roots[tid]=leaf.finish();
             }
             __syncthreads();
+            }
             if(tid==0){
                 memo::ShaWords key;key.word(0x544d4132u);key.digest(memo_content);
                 key.word(unsigned(group));key.word(unsigned(h0));key.word(Tile);
@@ -358,7 +436,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                         (!vr.bytes||covers(vr,p.v,kh,first,Tile,Row))&&(visible==Tile||(kr.bytes&&vr.bytes));
                     key.word(safe);
                 }
-                for(unsigned j=0;j<query_roots;++j)key.digest(roots[j]);
+                for(unsigned j=0;j<query_roots;++j)key.digest(query_scratch?query_scratch[std::size_t(blockIdx.x)*8+j]:roots[j]);
                 memo_key=key.finish();
                 atomicAdd(&table.stats->lookups,1ull);
                 atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(hashed_count));
@@ -569,7 +647,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }
 #else
     // Host admission never selects this image on a pre-SM90 device.
-    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;(void)table;(void)trace;(void)row_cache;
+    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;(void)table;(void)trace;(void)row_cache;(void)query_scratch;
     asm volatile("trap;");
 #endif
 }
@@ -595,12 +673,16 @@ static __global__ void trace_mass(Params p,const float* partial,memo::Trace* tra
     }
 }
 template<int D,bool Quant,int Tile,bool Mma=false>
-inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters,memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
+inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters,memo::Table table,memo::Trace* trace,memo::RowCache row_cache,memo::Digest* query_scratch){
+    if(query_scratch&&table.records&&table.stats&&table.slots>=memo::ways){
+        prepare_query_roots<D><<<p.heads/plan.group,64,0,stream>>>(p,plan.group,query_scratch);
+        const auto status=cudaGetLastError();if(status!=cudaSuccess)return status;
+    }else query_scratch=nullptr;
     TensorMapPair maps{};
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
     evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
-        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
+        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache,query_scratch);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
     merge<D><<<p.heads,32,0,stream>>>(p,partial);
@@ -628,29 +710,29 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
        !detail::encode(key(p.v),next.values,next.value_head_first))return false;
     plan=next;return true;
 }
-inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters=nullptr,memo::Table table={},memo::Trace* trace=nullptr,memo::RowCache row_cache={}){
+inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters=nullptr,memo::Table table={},memo::Trace* trace=nullptr,memo::RowCache row_cache={},memo::Digest* query_scratch=nullptr){
     if(p.heads>int(memo::trace_heads)||p.segments>int(memo::trace_segments))trace=nullptr;
     if(!valid(p,partial)||p.dk!=p.dv||plan.group<=0||p.heads%plan.group||
        (p.heads/p.key_heads)%plan.group||p.mask_heads!=1)return cudaErrorInvalidValue;
     if(p.k.format==Format::q8_0&&p.v.format==Format::q8_0&&plan.tile==16){
-        if(p.dk==256)return detail::launch_width<256,true,16>(p,plan,partial,stream,counters,table,trace,row_cache);
-        if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters,table,trace,row_cache);
+        if(p.dk==256)return detail::launch_width<256,true,16>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
+        if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
     }
     if(p.k.format==Format::f16&&p.v.format==Format::f16){
         if(plan.mma){
             if(plan.tile==16){
-                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
-                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
-                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
+                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
+                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
+                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
             }
-            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters,table,trace,row_cache);
+            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
         }
         if(plan.tile==16){
-            if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);
-            if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);
-            if(p.dk==256)return detail::launch_width<256,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);
+            if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
+            if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
+            if(p.dk==256)return detail::launch_width<256,false,16>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
         }
-        if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8>(p,plan,partial,stream,counters,table,trace,row_cache);
+        if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8>(p,plan,partial,stream,counters,table,trace,row_cache,query_scratch);
     }
     return cudaErrorInvalidValue;
 }

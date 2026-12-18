@@ -119,6 +119,12 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
+    // Stream-ordered GGML scratch is captured/replayed with the graph.
+    // Query roots are independent of segment geometry and use the
+    // original key bytes; one digest tree per group instead of per CTA.
+    ggml_cuda_pool_alloc<float> query_roots(ctx.pool());
+    const bool shared_query=use_tma&&roots_mesh_memo.records&&roots_mesh_memo.stats&&p.segments>1;
+    if(shared_query)query_roots.alloc(std::size_t(p.heads/tma_plan.group)*8*8);
     auto* trace=use_tma?roots_kv_vmm_head_trace(k,v,p):nullptr;
     // Disjoint segments of one query group execute on the serial stream.
     const auto row_cache=use_tma&&ctx.curr_stream_no==0?roots_kv_vmm_row_cache(k,v,p,unsigned(p.heads/tma_plan.group)):mesh::memo::RowCache{};
@@ -128,7 +134,8 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         p.output=reinterpret_cast<float*>(static_cast<char*>(dst->data)+row*dst->nb[2]);
         if(use_tma){
             CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
-                roots_kv_vmm_tma_counters(k),roots_mesh_memo,trace,row_cache));
+                roots_kv_vmm_tma_counters(k),roots_mesh_memo,trace,row_cache,
+                shared_query?reinterpret_cast<mesh::memo::Digest*>(query_roots.get()):nullptr));
             ++roots_attention_stats.tma_nodes;
             if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
         }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));

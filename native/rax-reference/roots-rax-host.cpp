@@ -264,6 +264,7 @@ void reply(const Completion& c){
     if(c.segment_memo_lookups)std::cout<<" segment_memo_lookups="<<c.segment_memo_lookups
         <<" segment_memo_hits="<<c.segment_memo_hits<<" segment_memo_stores="<<c.segment_memo_stores
         <<" segment_memo_hashed_rows="<<c.segment_memo_hashed_rows
+        <<" segment_memo_content_digest_hits="<<c.segment_memo_content_digest_hits
         <<" segment_memo_row_digest_hits="<<c.segment_memo_row_digest_hits<<" segment_memo_restored="<<c.segment_memo_restored
         <<" segment_memo_queued="<<c.segment_memo_queued<<" segment_memo_checkpoint_ms="<<c.segment_memo_checkpoint_ms;
     if(c.canonical_pages||c.canonical_rejected)std::cout<<" canonical_pages="<<c.canonical_pages

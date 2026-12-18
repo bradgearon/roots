@@ -46,7 +46,7 @@ struct Completion {
     unsigned knowledge_batch_tokens=0,knowledge_batches=0;
     bool native_evidence_batch=false;
     std::uint64_t segment_memo_lookups=0,segment_memo_hits=0,segment_memo_stores=0,
-        segment_memo_hashed_rows=0,segment_memo_row_digest_hits=0,segment_memo_restored=0,segment_memo_queued=0;
+        segment_memo_hashed_rows=0,segment_memo_row_digest_hits=0,segment_memo_content_digest_hits=0,segment_memo_restored=0,segment_memo_queued=0;
     double segment_memo_checkpoint_ms=0;
     std::uint64_t canonical_pages=0,canonical_rows=0,canonical_rejected=0,canonical_index_hits=0,
         canonical_restored=0,arc_observations=0,arc_restored=0;
@@ -1563,6 +1563,7 @@ private:
             out.segment_memo_stores=s.stores-segment_before.stores;
             out.segment_memo_hashed_rows=s.hashed_rows-segment_before.hashed_rows;
             out.segment_memo_row_digest_hits=s.row_digest_hits-segment_before.row_digest_hits;
+            out.segment_memo_content_digest_hits=s.content_digest_hits-segment_before.content_digest_hits;
             out.segment_memo_restored=segment_memo_->restored();
             const auto timer=Clock::now();ROOTS_ORDER_CALL("segment.memo.checkpoint",segment_memo_->checkpoint());
             out.segment_memo_checkpoint_ms=elapsed(timer);
