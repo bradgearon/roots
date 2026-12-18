@@ -1264,11 +1264,15 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
     // every candidate. Neither hash nor fingerprint collisions can hit.
     for(unsigned way=0;way<width;++way)if(candidates&(1u<<way)){
         const auto* rec=records+std::size_t(operation_memo::probe_slot({first,width},way,count))*stride;
-        if(!tid&&rec[0]!=fp)atomicOr(&mismatch,1u<<way);
+        bool different=!tid&&rec[0]!=fp;
         for(unsigned i=tid;i<n;i+=256)
             if(!operation_memo::equal_word(rec,x,nx,ids,i)){
-                atomicOr(&mismatch,1u<<way);break;
+                different=true;break;
             }
+        // One atomic per mismatching warp, not per mismatching thread.
+        // Every lane participates; every exact key comparison is retained.
+        const unsigned failed=__ballot_sync(0xffffffffu,different);
+        if(!lane&&failed)atomicOr(&mismatch,1u<<way);
     }
     __syncthreads();
     if(!tid){

@@ -360,6 +360,7 @@ int main(int argc,char** argv)try{
         need(!verify,"fixed resident startup already audits stock logits and native token parity; paged MoE verify-completion is not applicable");
         model.dense_reconcile(argv[1],mp);
         model.dense_status("rax_api_ready");
+        roots::rax2::ordered::flush();
         std::string line;
         if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
         LiveCommand command;
@@ -466,6 +467,7 @@ int main(int argc,char** argv)try{
                 executor.warm_ready_profile("startup");
                 next=model.plan(executor.pool_bytes());
                 model.status("rax_api_ready",executor,next);announced=true;
+                roots::rax2::ordered::flush();
                 // Input is independent of the owning CUDA thread. Retire
                 // dirty snapshots while the user reads/types their next turn.
                 reader=std::thread([transport]{transport->read();});

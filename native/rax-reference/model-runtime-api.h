@@ -660,6 +660,7 @@ public:
         if(early_allowed){
             Catalog snapshot=catalog_;
             early_backing=std::async(std::launch::async,[snapshot=std::move(snapshot),source=source_,path]{
+                ROOTS_ORDER_SCOPE("startup.backing.worker",0);
                 return std::make_unique<WorkerBacking>(snapshot,source,path);
             });
         }
@@ -667,7 +668,7 @@ public:
         // fails, release it and keep the original suffix.
         auto start=Clock::now();
         try{
-            loaded_=load_omitted(path,catalog_,mp);
+            loaded_=ROOTS_ORDER_CALL("startup.core.load",load_omitted(path,catalog_,mp));
             if(expanded_placement){
                 const auto free=roots::rax2::dense_memory::sample(free_gpu()).available();
                 const auto floor=policy::runtime_limits(limits_,rule_).floor;
@@ -681,7 +682,7 @@ public:
             loaded_=LoadedModel{};
             catalog_=std::move(original_catalog);mp=original_mp;
             std::cout<<"rax_paged_placement_retry=yes reason="<<e.what()<<std::endl;
-            loaded_=load_omitted(path,catalog_,mp);
+            loaded_=ROOTS_ORDER_CALL("startup.core.load",load_omitted(path,catalog_,mp));
         }
         paged_model_layers_=unsigned(llama_model_n_layer(loaded_.model.get()));
         paged_gpu_layers_=std::min(paged_model_layers_,unsigned(mp.n_gpu_layers));
@@ -999,6 +1000,7 @@ public:
         const auto overlap_start=Clock::now();
         using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
         auto preload=[this,path,&early_backing,&completed_early,early_start]()->BackingResult{
+            ROOTS_ORDER_SCOPE("startup.backing.prepare",0);
             const auto begin=Clock::now();
             std::unique_ptr<WorkerBacking> backing=std::move(completed_early);
             if(!backing&&early_backing.valid()){

@@ -103,6 +103,7 @@ class MappedExecutor final:public Executor {
         const auto count=std::max<std::size_t>(1,(8ull<<20)/stride);
         auto* store=persistent_;
         restore_job_=std::async(std::launch::async,[store,first,count]{
+            ROOTS_ORDER_SCOPE("memo.restore.read_worker",count);
             return store->read_operation_block(first,count);
         });
     }
@@ -707,6 +708,7 @@ public:
         }
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
          for(std::size_t i=0;i<catalog_.specs.size();++i){
+            const auto missing_begin=missing.size();
             const auto* packet=host+i*packet_words;
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
@@ -760,7 +762,7 @@ public:
                 else if(resident_[index]){++gpu_slots_;if(catalog_.elastic_workers&&request_active_)++recent_gpu_;}
                 else{
                     ++host_slots_;if(catalog_.elastic_workers&&request_active_)++recent_host_;rcp_materialized_slots_+=ram_table_[index].length<one_;
-                    if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
+                    if(std::find(missing.begin()+missing_begin,missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
             if(auto* trace=roots::rax2::cognition::active)
@@ -1041,6 +1043,7 @@ public:
             <<" imported_records="<<imported_operations_<<" source_retained=yes"<<std::endl;
     }
     void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
+        ROOTS_ORDER_SCOPE("memo.persist",dirty_records_.size());
         if(!persistent_||!operation_host_||active_||restore_active_)return;
         if(persistent_->failed()){
             if(drain&&!dirty_records_.empty())throw std::runtime_error("RAX operation writer failed; dirty records remain");
