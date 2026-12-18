@@ -156,11 +156,11 @@ class ResidentModel {
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
+    std::unique_ptr<roots::rax2::persist::OperationOwner> operation_owner_;
     std::unique_ptr<roots::rax2::persist::Store> persistent_,routing_persistent_;
     roots::rax2::persist::Store* routing_store()const noexcept{
         return routing_persistent_?routing_persistent_.get():persistent_.get();
     }
-    std::unique_ptr<roots::rax2::persist::OperationOwner> operation_owner_;
     roots::rax2::persist::OperationOwnerRef operation_owner_ref_;
     std::filesystem::path operation_owner_root_;
     bool operation_owner_explicit_=false;
@@ -314,7 +314,7 @@ class ResidentModel {
         const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
         if(package&&*package)return;
         const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-        if(dir&&std::string_view(dir)=="0")return;
+        if(dir&&(!*dir||std::string_view(dir)=="0"))return;
         if(dir&&*dir)operation_owner_root_=fs::path(dir);
         else if(const auto* local=std::getenv("LOCALAPPDATA"))
             operation_owner_root_=fs::path(local)/"Roots"/"RaxModelCache"/"v1";
@@ -391,6 +391,8 @@ class ResidentModel {
         const auto path=persist::operation_archive_path(operation_owner_root_,chosen);
         if((already_pinned||operation_owner_explicit_)&&!fs::is_regular_file(path))
             throw std::runtime_error("pinned RAX archive missing; refusing to create an empty replacement: "+path.string());
+        need(stride&&catalog_.specs.size()&&stride<=UINT64_MAX/catalog_.specs.size()/chosen.slots,
+            "pinned RAX operation table extent");
         const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
         if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
             throw std::runtime_error("existing RAX operation archive requires "+std::to_string(bytes)+
@@ -3026,7 +3028,10 @@ public:
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
                     });
-            }catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;}
+            }catch(const std::exception& e){
+                std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;
+                if(operation_owner_ref_)throw;
+            }
             fn(epoch,executor);
             if(persistent_)try{
                 executor.persist_operations(true);
