@@ -88,6 +88,7 @@ struct Completion {
     std::uint64_t rcp_promotion_bytes=0,rcp_materialized_slots=0;
     std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0,operation_memo_bypassed_nodes=0,routed_prepared_reuses=0;
     std::uint64_t operation_memo_stores=0,operation_memo_admission_rejected=0,prefill_operation_hits=0,prefill_operation_lookups=0;
+    std::uint64_t restored_operation_hits=0,restored_operation_overwrites=0;
     double request_setup_ms=0;
     std::uint64_t partial_memo_bytes=0,partial_memo_tensors=0,partial_memo_calls=0,
         partial_unchanged_pairs=0,partial_delta_pairs=0,partial_eligible_pairs=0,partial_reused_experts=0;
@@ -2597,6 +2598,7 @@ private:
         const auto partial_calls=executor.partial_calls();
         const auto partial_before=executor.partial_counters();
         const auto stores=executor.operation_stores(),rejected=executor.operation_admission_rejections();
+        const auto restored_hits=executor.restored_operation_hits(),restored_overwrites=executor.restored_operation_overwrites();
         const auto prefill_hits=executor.prefill_operation_hits(),prefill_lookups=executor.prefill_operation_lookups();
         const auto setup=Clock::now();executor.begin_request();
         const auto setup_ms=elapsed(setup);
@@ -2628,6 +2630,8 @@ private:
         out.operation_memo_lookups=executor.operation_lookups()-op_lookups;
         out.operation_memo_hits=executor.operation_hits()-op_hits;
         out.operation_memo_stores=executor.operation_stores()-stores;
+        out.restored_operation_hits=executor.restored_operation_hits()-restored_hits;
+        out.restored_operation_overwrites=executor.restored_operation_overwrites()-restored_overwrites;
         out.operation_memo_admission_rejected=executor.operation_admission_rejections()-rejected;
         out.prefill_operation_hits=executor.prefill_operation_hits()-prefill_hits;
         out.prefill_operation_lookups=executor.prefill_operation_lookups()-prefill_lookups;
