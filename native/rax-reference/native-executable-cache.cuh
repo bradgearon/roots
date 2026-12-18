@@ -3,6 +3,7 @@
 // activations, expert IDs or device addresses are persisted.
 #include "rax-native-source.h"
 #include "native-executable-archive.h"
+#include "native-qualification-retry.h"
 #include <cuda.h>
 #include <nvrtc.h>
 #include <atomic>
@@ -142,6 +143,7 @@ struct Live{
     bool stock_glu_waited=false;
     bool qualified=false,rejected=false,fused=false,fused_rejected=false;
     unsigned exact_checks=0,fused_checks=0,fused_wins=0;
+    QualificationRetry qualification_retry;
     double split_ms=0,fused_ms=0;
     std::uint64_t launches=0;
     std::chrono::steady_clock::time_point direct_until{};
@@ -266,6 +268,9 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
     const std::uint8_t* scratch,const std::uint32_t* memo,cudaStream_t stream)noexcept{
     if(e.qualified||e.rejected||p.output_bytes>8*1024*1024)return;
+    // Do not allocate, launch shadows, or synchronize for every cached
+    // projection when previous qualification attempts had no real sample.
+    if(!e.qualification_retry.permit(memo!=nullptr))return;
     cudaStreamCaptureStatus capture{};
     if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return;
     void* tmp=nullptr;
@@ -311,7 +316,17 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     if(!ok||!retired||(result[0]&1)){
         e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u\n",e.shape.rows,e.shape.cols);return;
     }
-    if(result[0]!=0)return; // memo hit or invalid expert: not a qualification sample
+    if(result[0]!=0){
+        // Memo hit or invalid expert: not a qualification sample.
+        if(memo){
+            e.qualification_retry.non_sample();
+            if(e.qualification_retry.non_samples==1)
+                std::fprintf(stderr,"rax_native_qualification=deferred reason=memo_or_invalid_sample route=routed rows=%u cols=%u retry_after=%u\n",
+                    e.shape.rows,e.shape.cols,e.qualification_retry.remaining);
+        }
+        return;
+    }
+    e.qualification_retry.sample();
     if(try_fused){
         float split=0,fused=0;
         if(!fused_ok||(result[1]&1)){
@@ -325,7 +340,8 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     if(++e.exact_checks>=2){
         e.qualified=true;
         e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
-        std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u\n",e.shape.rows,e.shape.cols);
+        std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u deferred_checks=%llu non_samples=%llu\n",e.shape.rows,e.shape.cols,
+            static_cast<unsigned long long>(e.qualification_retry.skipped),static_cast<unsigned long long>(e.qualification_retry.non_samples));
         std::fprintf(stderr,"rax_native_fusion=%s rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f mean_split_projection_ms=%.6f mean_fused_ms=%.6f\n",
             e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms,
             e.fused_checks?e.split_ms/e.fused_checks:0.0,e.fused_checks?e.fused_ms/e.fused_checks:0.0);
@@ -341,6 +357,9 @@ inline RoutedPlan dense_plan(const Plan& p){
 inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
     const float* x,float* y,const std::uint8_t* scratch,const std::uint32_t* memo,cudaStream_t stream)noexcept{
     if(e.qualified||e.rejected||p.output_bytes>8*1024*1024)return;
+    // Do not allocate, launch shadows, or synchronize for every cached
+    // projection when previous qualification attempts had no real sample.
+    if(!e.qualification_retry.permit(memo!=nullptr))return;
     cudaStreamCaptureStatus capture{};
     if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return;
     void* tmp=nullptr;
@@ -380,7 +399,16 @@ inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
     if(!ok||!retired||(result[0]&1)){
         e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);return;
     }
-    if(result[0]!=0)return;
+    if(result[0]!=0){
+        if(memo){
+            e.qualification_retry.non_sample();
+            if(e.qualification_retry.non_samples==1)
+                std::fprintf(stderr,"rax_native_qualification=deferred reason=memo_or_invalid_sample route=dense rows=%u cols=%u retry_after=%u\n",
+                    e.shape.rows,e.shape.cols,e.qualification_retry.remaining);
+        }
+        return;
+    }
+    e.qualification_retry.sample();
     if(try_fused){
         float split=0,fused=0;
         if(!fused_ok||(result[1]&1))e.fused_rejected=true;
@@ -394,7 +422,8 @@ inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
         e.qualified=true;
         e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
         revision().fetch_add(1,std::memory_order_release);
-        std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);
+        std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u route=dense type=%u deferred_checks=%llu non_samples=%llu\n",e.shape.rows,e.shape.cols,e.shape.type,
+            static_cast<unsigned long long>(e.qualification_retry.skipped),static_cast<unsigned long long>(e.qualification_retry.non_samples));
         std::fprintf(stderr,"rax_native_fusion=%s route=dense rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f candidate=%s\n",
             e.fused?"selected":"split",e.shape.rows,e.shape.cols,e.fused_checks,e.fused_wins,e.split_ms,e.fused_ms,
             e.shape.type==8?"prepared_tile4":"fused_prepare");
