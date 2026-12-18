@@ -1201,6 +1201,14 @@ private:
         for(unsigned attempt=0;attempt<4;++attempt){
             const auto required=roots_kv_vmm_required(kv_owner_.get(),cells);
             if(required==SIZE_MAX)throw RequestError("KV commitment plan failed");
+            // Padded token coverage can advance inside already committed
+            // physical pages. Do not sample the memory floor or evict
+            // experts for a logical-only advance (required == 0).
+            if(!required){
+                if(!roots_kv_vmm_commit(kv_owner_.get(),cells))
+                    throw RequestError("Roots KV logical page advance failed");
+                committed=true;break;
+            }
             auto free=roots::rax2::dense_memory::sample(free_gpu()).available();
             const auto margin=(64ull<<20)*(attempt+1);
             const auto target_free=policy::add_saturated(limits.floor,policy::add_saturated(required,margin));

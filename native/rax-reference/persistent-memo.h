@@ -8,6 +8,8 @@
 #include <deque>
 #include <iostream>
 #include <thread>
+#include <future>
+#include <mutex>
 #include <vector>
 #include <sstream>
 #include <iomanip>
@@ -396,82 +398,80 @@ public:
     std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
         if(report)*report={};
         if(!dst||!h_[2])return 0;
-        const auto start=std::chrono::steady_clock::now();
-        if(h_[2]>SIZE_MAX/8||h_[2]>SIZE_MAX/h_[3])
-            throw std::runtime_error("RAX restore addressable extent");
-        const auto records=std::size_t(h_[2]),stride=std::size_t(h_[3]);
-        auto* out=static_cast<std::uint8_t*>(dst);
+        // Startup owns the destination exclusively. Coalesce adjacent slots
+        // into bounded reads; checksum/copy disjoint ranges concurrently.
+        // Windows ArchiveFile uses a shared seek cursor: only the I/O stage
+        // may touch it, under io_mutex. No worker publishes a corrupt record.
+        constexpr std::uint64_t block_bytes=8ull*1024*1024;
+        const auto stride=h_[3];
+        const auto block=std::min<std::uint64_t>(4096,std::max<std::uint64_t>(1,block_bytes/stride));
         const auto file_bytes=file_.size();
-        const auto present=file_bytes>h_[6]?file_bytes-h_[6]:0;
-        const auto available=std::size_t(std::min(h_[2],present/8));
-        const auto readable=std::size_t(std::min(h_[2],file_bytes>h_[7]?(file_bytes-h_[7])/h_[3]:0));
-        std::vector<std::uint64_t> index(available);
-        RestoreReport stats{};
-        if(available<records&&present%8)stats.unreadable_index_words=1;
-        if(available){
-            ++stats.read_calls;
-            if(!file_.read(h_[6],index.data(),available*8)){
-                stats.unreadable_index_words+=available;
-                std::fill(index.begin(),index.end(),0);
-            }
-        }
-        // Read runs directly into their pinned destination. Near-full
-        // tables use multi-MiB requests; sparse holes never cause a
-        // second file pass. Tiny gaps are cheaper than another syscall.
-        constexpr std::size_t batch_bytes=16ull*1024*1024;
-        const auto batch_records=std::max<std::size_t>(1,batch_bytes/stride);
-        const auto gap_limit=std::min<std::size_t>(8,256*1024/stride);
-        const auto end=std::min(available,readable);
-        std::size_t first=0;
-        while(first<end){
-            while(first<end&&!index[first])++first;
-            if(first==end)break;
-            auto last=first;
-            const auto limit=first+std::min(batch_records,end-first);
-            for(auto i=first+1;i<limit;++i){
-                if(i-last>gap_limit+1)break;
-                if(index[i])last=i;
-            }
-            const auto bytes=(last-first+1)*stride;
-            ++stats.read_calls;stats.payload_read_bytes+=bytes;
-            if(!file_.read(h_[7]+std::uint64_t(first)*h_[3],out+first*stride,bytes))
-                std::memset(out+first*stride,0,bytes);
-            first=last+1;
-        }
-        const auto io_done=std::chrono::steady_clock::now();
-        stats.read_ms=std::chrono::duration<double,std::milli>(io_done-start).count();
-        // Preserve the existing archive's torn-write detector, without
-        // serial record copies or a GPU numerical replay. Each worker
-        // owns disjoint destinations and clears absent/corrupt slots.
-        struct Counts{std::uint64_t indexed=0,restored=0,rejected=0;};
-        constexpr std::size_t lanes=4;
-        std::array<Counts,lanes> counts{};
-        auto validate=[&](std::size_t lane){
-            const auto begin=records/lanes*lane+std::min(lane,records%lanes);
-            const auto count=records/lanes+(lane<records%lanes);
-            auto& c=counts[lane];
-            for(std::size_t i=begin;i<begin+count;++i){
-                auto* rec=out+i*stride;
-                const auto hash=i<available?index[i]:0;
-                if(hash){
-                    ++c.indexed;
-                    std::uint32_t valid=0;
-                    if(i<readable&&stride>=4)std::memcpy(&valid,rec,4);
-                    if(valid&&checksum(rec,stride)==hash){++c.restored;continue;}
-                    ++c.rejected;
+        const auto index_present=file_bytes>h_[6]?file_bytes-h_[6]:0;
+        const auto available=std::min(h_[2],index_present/8);
+        const auto complete_payloads=file_bytes>h_[7]?std::min(h_[2],(file_bytes-h_[7])/stride):0;
+        if(report&&available<h_[2]&&index_present%8)report->unreadable_index_words=1;
+        if(!available)return 0;
+        const auto workers=unsigned(std::min<std::uint64_t>({
+            4,std::max(1u,std::thread::hardware_concurrency()),
+            1+(available-1)/block,std::max<std::uint64_t>(1,32ull*1024*1024/(block*stride))}));
+        std::mutex io_mutex;
+        std::uint64_t next=0;
+        struct Result {RestoreReport report{};std::uint64_t restored=0;};
+        auto restore=[&]()->Result{
+            Result result;
+            std::vector<std::uint64_t> index(std::size_t(block),0);
+            Bytes data(std::size_t(block*stride),0);
+            Bytes readable(std::size_t(block),0);
+            for(;;){
+                std::uint64_t first=0,count=0;
+                {
+                    std::lock_guard lock(io_mutex);
+                    if(next==available)break;
+                    first=next;count=std::min(block,available-next);next+=count;
+                    if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
+                        result.report.unreadable_index_words+=count;
+                        continue;
+                    }
+                    std::fill(readable.begin(),readable.end(),0);
+                    for(std::uint64_t i=0;i<count;){
+                        if(!index[i]||first+i>=complete_payloads){++i;continue;}
+                        const auto begin=i++;
+                        while(i<count&&index[i]&&first+i<complete_payloads)++i;
+                        if(file_.read(h_[7]+(first+begin)*stride,
+                            data.data()+std::size_t(begin*stride),std::size_t((i-begin)*stride)))
+                            std::fill(readable.begin()+begin,readable.begin()+i,1);
+                    }
                 }
-                std::memset(rec,0,stride);
+                // While this range is verified, the next worker can read
+                // the next block. The disk format and checksum are unchanged.
+                for(std::uint64_t i=0;i<count;++i)if(index[i]){
+                    ++result.report.indexed;
+                    const auto* record=data.data()+std::size_t(i*stride);
+                    std::uint32_t valid=0;
+                    if(readable[i]&&stride>=sizeof(valid))std::memcpy(&valid,record,sizeof(valid));
+                    if(valid&&checksum(record,std::size_t(stride))==index[i]){
+                        std::memcpy(static_cast<std::uint8_t*>(dst)+(first+i)*stride,record,std::size_t(stride));
+                        ++result.restored;
+                    }else ++result.report.rejected;
+                }
             }
+            return result;
         };
-        {
-            std::vector<std::jthread> workers;
-            for(std::size_t i=1;i<lanes;++i)workers.emplace_back(validate,i);
-            validate(0);
-        }
+        std::vector<std::future<Result>> jobs;
+        jobs.reserve(workers);
+        for(unsigned i=0;i<workers;++i)jobs.emplace_back(std::async(std::launch::async,restore));
         std::uint64_t restored=0;
-        for(const auto& c:counts){stats.indexed+=c.indexed;stats.rejected+=c.rejected;restored+=c.restored;}
-        stats.integrity_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-io_done).count();
-        if(report)*report=stats;
+        for(auto& job:jobs){
+            const auto result=job.get();restored+=result.restored;
+            if(report){
+                report->indexed+=result.report.indexed;
+                report->rejected+=result.report.rejected;
+                report->unreadable_index_words+=result.report.unreadable_index_words;
+            }
+        }
+        std::cout<<"rax_operation_restore_pipeline=yes workers="<<workers
+            <<" block_records="<<block<<" block_bytes="<<block*stride
+            <<" checksum_workers="<<workers<<" io_serialized=yes"<<std::endl;
         return restored;
     }
     void kv(std::uint64_t key,const Bytes& data){

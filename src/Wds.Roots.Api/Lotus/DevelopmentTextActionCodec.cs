@@ -15,7 +15,14 @@ public static class DevelopmentTextActionCodec
     // Never use this fallback in a writable phase.
     public static DevelopmentAction ParseSynthesis(string value)
     {
-        try{return Parse(value);}catch(InvalidDataException){}
+        try{
+            var parsed=Parse(value);
+            if(parsed.Action is "read" or "list" or "search" or "finish")return parsed;
+        }catch(InvalidDataException){}
+        // Models occasionally concatenate read headers and a speculative plan.
+        // Recover only the FIRST read, never execute or trust later actions.
+        // The workspace still authorizes the path and enforces its bounds.
+        if(TryRecoverRead(value,out var read))return read!;
         var text=value.Replace("\r\n","\n").Trim();
         if(text.EndsWith("\n@@END",StringComparison.Ordinal))text=text[..^6].TrimEnd();
         if(text.Length is <1 or >1600||text.Contains('\0')||
@@ -23,6 +30,25 @@ public static class DevelopmentTextActionCodec
             text.StartsWith("{" ,StringComparison.Ordinal)||text.StartsWith("\x60\x60\x60",StringComparison.Ordinal))
             throw Invalid();
         return new("finish",Summary:text);
+    }
+    public static bool TryRecoverRead(string value,out DevelopmentAction? action)
+    {
+        action=null;
+        if(value.Length>26000||value.Contains('\0'))return false;
+        var text=value.TrimStart();
+        if(!text.StartsWith("@@READ ",StringComparison.Ordinal))return false;
+        int newline=text.IndexOfAny(new[]{'\r','\n'});
+        int marker=text.IndexOf("@@",2,StringComparison.Ordinal);
+        int end=text.Length;
+        if(newline>=0)end=Math.Min(end,newline);
+        if(marker>=0)end=Math.Min(end,marker);
+        var args=text[7..end].Trim().Split(' ',3,StringSplitOptions.RemoveEmptyEntries);
+        if(args.Length!=3||args[2].Length is <1 or >512||
+           !int.TryParse(args[0],NumberStyles.None,CultureInfo.InvariantCulture,out int start)||start<1||
+           !int.TryParse(args[1],NumberStyles.None,CultureInfo.InvariantCulture,out int count)||count<1)
+            return false;
+        action=new("read",Path:args[2],Start:start,Count:Math.Min(count,60));
+        return true;
     }
     public static DevelopmentAction Parse(string value)
     {
@@ -64,7 +90,7 @@ public static class DevelopmentTextActionCodec
                 Require(args.Length==3);
                 if(!int.TryParse(args[0],NumberStyles.None,CultureInfo.InvariantCulture,out int start)||
                    !int.TryParse(args[1],NumberStyles.None,CultureInfo.InvariantCulture,out int count)||
-                   start<1||count is <1 or >60||args[2].Length>512)throw Invalid();
+                   start<1||count is <1 or >60||args[2].Length>512||args[2].Contains("@@",StringComparison.Ordinal))throw Invalid();
                 return new("read",Path:args[2],Start:start,Count:count);
             case "@@LIST":NoBody();return new("list",Prefix:arg.Length==0?".":PathArg(),Count:16);
             case "@@SEARCH":NoBody();return new("search",Query:Query());

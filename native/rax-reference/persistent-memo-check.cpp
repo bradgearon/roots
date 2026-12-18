@@ -161,6 +161,44 @@ int main()try{
         need(reader.op_restored()==1&&restored[0]==0&&restored[5*stride]==29);
         need(reader.operation_restore_report().indexed==2&&reader.operation_restore_report().rejected==1);
     }
+    // Force several bounded restore blocks, contiguous runs, sparse slots
+    // and corrupt records. Compare the pipelined restore to the serial
+    // visitor and verify rejected records never overwrite the destination.
+    {
+        const auto folder=dir/"parallel";fs::create_directories(folder);
+        const auto path=folder/"model.rax";
+        constexpr std::size_t records=9000,record_bytes=64;
+        const persist::Bytes good(record_bytes,23),invalid(record_bytes,0);
+        const std::vector<std::uint64_t> occupied={0,1,2,4094,4095,4096,4097,8191,8192,8999};
+        {
+            persist::IndexedArchive archive(path,records,record_bytes,0,0);
+            for(auto i:occupied)archive.operation(i,good);
+            archive.operation(100,invalid); // checksum valid, validity word zero
+            archive.flush();
+        }
+        {
+            std::fstream f(path,std::ios::binary|std::ios::in|std::ios::out);
+            persist::IndexedArchive::Header header{};
+            f.read(reinterpret_cast<char*>(header.data()),sizeof(header));
+            f.seekp(std::streamoff(header[7]+4096*record_bytes+4));
+            char bad=0;f.write(&bad,1);need(bool(f));
+        }
+        {
+            persist::IndexedArchive archive(path,records,record_bytes,0,0);
+            persist::Bytes expected(records*record_bytes,0x5a),actual=expected;
+            persist::IndexedArchive::RestoreReport serial{},parallel{};
+            const auto visited=archive.visit_operations([&](auto i,const auto& bytes){
+                std::memcpy(expected.data()+i*record_bytes,bytes.data(),bytes.size());return true;
+            },&serial);
+            const auto restored=archive.restore_operations(actual.data(),&parallel);
+            need(visited==occupied.size()-1&&restored==visited&&actual==expected);
+            need(parallel.indexed==occupied.size()+1&&parallel.rejected==2);
+            need(serial.indexed==parallel.indexed&&serial.rejected==parallel.rejected&&
+                serial.unreadable_index_words==parallel.unreadable_index_words);
+            need(actual[100*record_bytes]==0x5a&&actual[4096*record_bytes]==0x5a);
+        }
+        std::cout<<"rax_parallel_operation_restore=validated sparse_and_corrupt_slots=yes exact_bytes=yes\n";
+    }
     // Exercise variable-length bank rollover and bounded disk extent.
     {
         auto path=dir/"rollover.rax";
