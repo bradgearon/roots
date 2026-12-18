@@ -270,7 +270,8 @@ public:
     Stats stats;
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr,
-        roots::rax2::persist::Store* persistent=nullptr,roots::rax2::persist::Store* routing=nullptr):
+        roots::rax2::persist::Store* persistent=nullptr,roots::rax2::persist::Store* routing=nullptr,
+        bool initial_archive_restore=false):
         catalog_(catalog),ready_(ready),experts(catalog.experts()),slots(catalog.active_experts()),packet_words(2*slots+3),
          entries_(catalog.specs.size()*experts),
         one_(mem::host_size(catalog.specs.front().expert_bytes)),
@@ -352,7 +353,7 @@ public:
                     // pool epoch. A new directory must index its retained
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
-                    seed_restored_priorities("pool_bind");
+                    seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
                     std::cout<<"rax_operation_retention=scan_resistant_key_priority directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
