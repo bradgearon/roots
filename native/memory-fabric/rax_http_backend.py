@@ -589,7 +589,7 @@ class RaxDecoder:
                 metrics["canonical_index_ms"]=float(data["canonical_index_ms"])
             if "segment_memo_lookups" in data:
                 seg={k:int(data[k]) for k in ("segment_memo_lookups","segment_memo_hits","segment_memo_stores",
-                    "segment_memo_hashed_rows","segment_memo_restored","segment_memo_queued")}
+                    "segment_memo_hashed_rows","segment_memo_row_digest_hits","segment_memo_restored","segment_memo_queued")}
                 if any(v<0 for v in seg.values()) or seg["segment_memo_hits"]+seg["segment_memo_stores"]>seg["segment_memo_lookups"]:
                     raise ValueError("invalid segment memo accounting")
                 cache.update(seg)

@@ -237,7 +237,7 @@ __device__ __forceinline__ void supply(const Params& p,const void* km,const void
 template<int D,bool Quant,int Tile,bool Mma=false>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
         bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr,
-        memo::Table table,memo::Trace* trace){
+        memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
@@ -307,9 +307,10 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     const bool can_hash=end>begin&&end-begin<=int(memo::max_rows)&&
         ((table.records&&table.stats&&table.slots)||trace);
     if(can_hash){
+        bool hashed=false,reused=false;
         if(int(threadIdx.x)<end-begin)
-            memo::row_digest<D,Quant>(p,kh,begin+int(threadIdx.x),row_digests[threadIdx.x]);
-        __syncthreads();
+            hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(threadIdx.x),blockIdx.x,row_cache,row_digests[threadIdx.x],reused);
+        const unsigned hashed_count=__syncthreads_count(hashed),reused_count=__syncthreads_count(reused);
         if(threadIdx.x==0){
             memo::ShaWords content;content.word(0x4b565331u);
             content.word(D);content.word(Quant);content.word(unsigned(kh));content.word(unsigned(begin));content.word(unsigned(end));
@@ -334,7 +335,8 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             }
             memo_key=key.finish();
             atomicAdd(&table.stats->lookups,1ull);
-            atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(end-begin));
+            atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(hashed_count));
+            atomicAdd(&table.stats->row_digest_hits,static_cast<unsigned long long>(reused_count));
             auto* candidate=table.records+memo::slot(memo_key,table.slots);
             cuda::atomic_ref<unsigned,cuda::thread_scope_device> guard(candidate->lock);
             unsigned expected=0;
@@ -527,7 +529,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }
 #else
     // Host admission never selects this image on a pre-SM90 device.
-    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;(void)table;(void)trace;
+    (void)p;(void)maps;(void)khf;(void)vhf;(void)group;(void)partial;(void)counters;(void)kr;(void)vr;(void)table;(void)trace;(void)row_cache;
     asm volatile("trap;");
 #endif
 }
@@ -553,12 +555,12 @@ static __global__ void trace_mass(Params p,const float* partial,memo::Trace* tra
     }
 }
 template<int D,bool Quant,int Tile,bool Mma=false>
-inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters,memo::Table table,memo::Trace* trace){
+inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters,memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
     TensorMapPair maps{};
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
     evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
-        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace);
+        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
     merge<D><<<p.heads,32,0,stream>>>(p,partial);
@@ -586,29 +588,29 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
        !detail::encode(key(p.v),next.values,next.value_head_first))return false;
     plan=next;return true;
 }
-inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters=nullptr,memo::Table table={},memo::Trace* trace=nullptr){
+inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters=nullptr,memo::Table table={},memo::Trace* trace=nullptr,memo::RowCache row_cache={}){
     if(p.heads>int(memo::trace_heads)||p.segments>int(memo::trace_segments))trace=nullptr;
     if(!valid(p,partial)||p.dk!=p.dv||plan.group<=0||p.heads%plan.group||
        (p.heads/p.key_heads)%plan.group||p.mask_heads!=1)return cudaErrorInvalidValue;
     if(p.k.format==Format::q8_0&&p.v.format==Format::q8_0&&plan.tile==16){
-        if(p.dk==256)return detail::launch_width<256,true,16>(p,plan,partial,stream,counters,table,trace);
-        if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters,table,trace);
+        if(p.dk==256)return detail::launch_width<256,true,16>(p,plan,partial,stream,counters,table,trace,row_cache);
+        if(p.dk==512)return detail::launch_width<512,true,16>(p,plan,partial,stream,counters,table,trace,row_cache);
     }
     if(p.k.format==Format::f16&&p.v.format==Format::f16){
         if(plan.mma){
             if(plan.tile==16){
-                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters,table,trace);
-                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters,table,trace);
-                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters,table,trace);
+                if(p.dk==64)return detail::launch_width<64,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
+                if(p.dk==128)return detail::launch_width<128,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
+                if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
             }
-            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters,table,trace);
+            if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters,table,trace,row_cache);
         }
         if(plan.tile==16){
-            if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters,table,trace);
-            if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters,table,trace);
-            if(p.dk==256)return detail::launch_width<256,false,16>(p,plan,partial,stream,counters,table,trace);
+            if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);
+            if(p.dk==128)return detail::launch_width<128,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);
+            if(p.dk==256)return detail::launch_width<256,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);
         }
-        if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8>(p,plan,partial,stream,counters,table,trace);
+        if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8>(p,plan,partial,stream,counters,table,trace,row_cache);
     }
     return cudaErrorInvalidValue;
 }

@@ -23,7 +23,7 @@ set(grow_new [=[    // Actual batch application, after cache slots are assigned;
     // prepare() or init_full(). Record only supported physical rows.
     if (roots_kv_vmm_index_enabled() && !other && !v_trans && n_stream == 1 && !layers.empty()) {
         for (const auto & layer : layers) {
-            roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v);
+            roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v, hparams.n_head(layer.il), hparams.n_head_kv(layer.il));
         }
         if (roots_kv_vmm_index_recover(this, layers.front().k)) {
             const auto & active_cells = v_cells[0];
@@ -41,6 +41,7 @@ set(grow_new [=[    // Actual batch application, after cache slots are assigned;
                 }
             }
         }
+        roots_kv_vmm_index_publish(this, layers.front().k);
     }
     return result;
 }
@@ -61,6 +62,7 @@ set(restore_new [=[    auto & cells = v_cells[strm];
 set(shift_old [=[    if (do_shift) {
         if (!get_can_shift()) {]=])
 set(shift_new [=[    if (do_shift) {
+        if (roots_kv_vmm_index_enabled() && !layers.empty()) roots_kv_vmm_index_invalidate(this, layers.front().k);
         // Stock shift kernels can traverse the full logical K tensor.
         // Commit conservatively before allowing this exceptional path.
         for (const auto & layer : layers) {
@@ -116,7 +118,7 @@ string(SUBSTRING "${restore_body}" ${restore_success} -1 restore_suffix)
 set(restore_publish [=[
     if (roots_kv_vmm_index_enabled() && !other && !v_trans && n_stream == 1 && !layers.empty()) {
         for (const auto & layer : layers) {
-            roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v);
+            roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v, hparams.n_head(layer.il), hparams.n_head_kv(layer.il));
         }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const auto & restored_cells = v_cells[sinfo.strm[s]];

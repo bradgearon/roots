@@ -22,6 +22,7 @@ struct ShaWords {
     __device__ static unsigned rr(unsigned x,unsigned n){return (x>>n)|(x<<(32-n));}
     __device__ void block(){
         unsigned a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],z=h[7];
+        #pragma unroll 16
         for(unsigned i=0;i<64;++i){
             const unsigned j=i&15;
             if(i>=16){
@@ -71,6 +72,30 @@ template<int D,bool Quant> __device__ void row_digest(const Params& p,int kh,int
         }
     }
     out=sha.finish();
+}
+// Masked rows have a fixed digest and never read backing bytes.
+template<int D,bool Quant> __device__ bool cached_row_digest(const Params& p,int kh,int token,
+        unsigned group,RowCache cache,Digest& out,bool& reused){
+    reused=false;
+    const unsigned bits=p.mask?reinterpret_cast<const unsigned short*>(p.mask)[token]:0u;
+    if(bits==0xfc00u){
+        out={{0xe41ba2e9u,0x97e640c3u,0xeefdc051u,0x86b75c2cu,0xf46a20f6u,0xe7b6f1a2u,0x706c425fu,0x463393b9u}};
+        return false;
+    }
+    // One disjoint slot per query group and physical row. The owner
+    // publishes new generations before graph execution, including replay.
+    // Nonbinary masks retain the full direct hash path.
+    if(!Quant&&!bits&&cache.generations&&cache.rows&&unsigned(token)<cache.cells&&group<cache.groups){
+        const auto generation=cache.generations[token];
+        if(generation){
+            auto& entry=cache.rows[std::size_t(group)*cache.cells+token];
+            if(entry.generation==generation){out=entry.digest;reused=true;return false;}
+            row_digest<D,Quant>(p,kh,token,out);
+            entry.digest=out;entry.generation=generation;
+            return true;
+        }
+    }
+    row_digest<D,Quant>(p,kh,token,out);return true;
 }
 #endif
 }

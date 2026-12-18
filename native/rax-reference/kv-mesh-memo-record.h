@@ -8,7 +8,14 @@ struct Record {
     Digest key,content;
     float state[max_group][max_width+2];
 };
-struct Stats {unsigned long long lookups,hits,stores,contended,hashed_rows;};
+// Generation stamps are transient, not persisted numerical keys.
+struct CachedRow {std::uint64_t generation;Digest digest;};
+struct RowCache {
+    const std::uint64_t* generations=nullptr;
+    CachedRow* rows=nullptr;
+    unsigned cells=0,groups=0;
+};
+struct Stats {unsigned long long lookups,hits,stores,contended,hashed_rows,row_digest_hits;};
 struct Table {Record* records=nullptr;unsigned slots=0;Stats* stats=nullptr;};
 // Retired last-query observation, not a second KV cache. Fixed trace
 // geometry bounds diagnostics only, not the live context or memo extent.
