@@ -269,7 +269,7 @@ struct RequestRejected:std::runtime_error{using std::runtime_error::runtime_erro
 struct Child {
     Handle input,output,process,log;
     fs::path log_path;
-    std::string pending;
+    std::string pending,operation_archive_path;
     bool verbose=false,closed=false;
     Child(const fs::path& host,const Options& o,bool show):verbose(show){
         wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
@@ -318,6 +318,7 @@ struct Child {
     }
     void diagnostic(const std::string& s){
         write_all(log.h,s+"\r\n");
+        if(prefix(s,"rax_persistent_archive_path "))operation_archive_path=s.substr(std::strlen("rax_persistent_archive_path "));
         if(verbose)std::cerr<<s<<'\n';
         else if(prefix(s,"rax_startup_phase="))std::cout<<" ROOTS / "<<s.substr(18)<<'\n'<<std::flush;
     }
@@ -438,6 +439,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" Operation memo  |  "<<(u64(status,"operation_memo_bytes")?"enabled":"disabled")
             <<"  |  "<<double(u64(status,"operation_memo_bytes"))/(1ull<<20)<<" MiB RAM  |  "
             <<u64(status,"persistent_operation_records_restored")+u64(status,"persistent_operation_records_imported")<<" restored records\n";
+        if(!child.operation_archive_path.empty())std::cout<<" Operation archive  |  "<<child.operation_archive_path<<'\n';
         std::cout<<" Memo coverage  |  "<<u64(status,"operation_memo_slots_per_tensor")<<" slots/projection  |  "<<get(status,"operation_memo_policy","legacy")<<'\n';
         std::cout<<" Routing memo  |  restored "<<get(status,"persistent_profile_restored","no")<<"  |  persistence "<<get(status,"persistent_routing_cache",get(status,"persistent_cache","no").c_str())<<'\n';
     }else{
@@ -455,7 +457,9 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     auto complete=[&](const std::string& prompt){
         std::vector<std::string> next=history;
         std::string payload=prompt,op=o.mode==L"raw"?"complete":utf8(o.mode);
-        if(o.interactive&&o.mode==L"chat"){
+        if(o.mode==L"chat"){
+            // A single prompt is a one-message history, exactly like the
+            // first interactive turn. Do not choose a different host route.
             next.push_back(prompt);payload=history_json(next);
             while(payload.size()>65536&&next.size()>1){next.erase(next.begin(),next.begin()+2);payload=history_json(next);}
             op="history";
@@ -491,6 +495,9 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
             <<" stored  |  "<<u64(result,"operation_memo_admission_rejected")<<" cold misses not admitted"
             <<"  |  prefill hits "<<u64(result,"prefill_operation_hits")<<"/"<<u64(result,"prefill_operation_lookups")
             <<"  |  setup "<<std::setprecision(0)<<real(result,"request_setup_ms")<<" ms\n";
+        if(result.count("restored_operation_hits"))std::cout<<" Archive reuse  |  "<<u64(result,"restored_operation_hits")
+            <<" restored hits  |  "<<u64(result,"restored_operation_overwrites")<<" restored slots overwritten"
+            <<"  |  "<<(u64(result,"operation_memo_hits")-std::min(u64(result,"operation_memo_hits"),u64(result,"restored_operation_hits")))<<" new-record hits\n";
         if(u64(result,"partial_memo_tensors"))std::cout<<" Partial memo  |  unchanged pairs "<<u64(result,"partial_unchanged_pairs")
             <<"  |  delta pairs "<<u64(result,"partial_delta_pairs")<<"  |  reused experts "<<u64(result,"partial_reused_experts")<<'\n';
         if(get(result,"stopped")!="yes")std::cout<<" [Response limit or context capacity reached.]\n";
