@@ -77,6 +77,8 @@ class MappedExecutor final:public Executor {
     cudaStream_t lane_=nullptr;
     std::uint64_t lane_bytes_=0,backfill_batches_=0;
     std::uint32_t* host_audit_=nullptr,*audit_=nullptr;
+    std::uint32_t* batch_audit_=nullptr,*batch_host_audit_=nullptr;
+    unsigned batch_capacity_=0,batch_width_=1;
     std::uint32_t* promotion_error_=nullptr,*host_promotion_error_=nullptr;
     rt::ExpertRegion* materialized_table_=nullptr;
     void* materialized_weights_=nullptr;
@@ -172,6 +174,8 @@ class MappedExecutor final:public Executor {
         if(scratch_)(void)cudaFree(scratch_);
         if(operation_scores_)(void)cudaFree(operation_scores_);
         if(audit_)(void)cudaFree(audit_);
+        if(batch_audit_)(void)cudaFree(batch_audit_);
+        if(batch_host_audit_)(void)cudaFreeHost(batch_host_audit_);
         if(promotion_error_)(void)cudaFree(promotion_error_);
         if(host_promotion_error_)(void)cudaFreeHost(host_promotion_error_);
         if(materialized_table_)(void)cudaFree(materialized_table_);
@@ -606,14 +610,81 @@ public:
         // fabric lookup at this graph boundary. All selected IDs have
         // a valid mapped host or device entry.
     }
+    void begin_batch(unsigned width){
+        need(width>1&&width<=32&&!active_&&!roots::rax2::cognition::active&&!partial_trial_,
+            "mapped batch boundary");
+        if(width>batch_capacity_){
+            if(batch_audit_){ck(cudaFree(batch_audit_));batch_audit_=nullptr;}
+            if(batch_host_audit_){ck(cudaFreeHost(batch_host_audit_));batch_host_audit_=nullptr;}
+            batch_capacity_=0;
+            ck(cudaMalloc(reinterpret_cast<void**>(&batch_audit_),audit_bytes_*width));
+            ck(cudaMallocHost(reinterpret_cast<void**>(&batch_host_audit_),audit_bytes_*width));
+            batch_capacity_=width;
+        }
+        begin_token();batch_width_=width;
+    }
+    void execute_batch(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p,unsigned width){
+        const auto begin=Clock::now();
+        const auto i=layer(spec);
+        need(active_&&!seen_[i]&&width==batch_width_&&p.slots==slots&&!compact_entries_,
+            "mapped batch projection geometry");
+        auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
+        need(stream&&(!compute_||compute_==stream),"mapped batch stream");
+        if(!compute_){
+            compute_=stream;
+            if(demotion_pending_){ck(cudaStreamWaitEvent(compute_,demotion_ready_,0));++demotion_waits_;}
+        }
+        // Each row has independent ordered IDs, input and memo result.
+        // Reuse the exact single-row CUDA kernels and scratch on the
+        // same stream; the surrounding transformer is one causal graph.
+        for(unsigned row=0;row<width;++row){
+            auto* packet=batch_audit_+row*(audit_bytes_/4)+i*packet_words;
+            auto* x=reinterpret_cast<const float*>(static_cast<const char*>(t->src[1]->data)+row*t->src[1]->nb[2]);
+            auto* ids=reinterpret_cast<const std::int32_t*>(static_cast<const char*>(t->src[2]->data)+row*t->src[2]->nb[1]);
+            auto* y=reinterpret_cast<float*>(static_cast<char*>(t->data)+row*t->nb[2]);
+            ck(cudaMemcpyAsync(packet+slots,ids,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
+            if(token_operation_memo_){
+                rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
+                    operation_layer_bytes_,catalog_.operation_memo_slots,
+                    operation_scores_+i*std::size_t(catalog_.operation_memo_slots),
+                    request_active_?1u:0u,
+                    operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots)};
+                ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
+                    x,p.input_bytes,ids,p.id_bytes,y,p.output_bytes,packet,p.status_bytes,
+                    scratch_,catalog_.workspace_bytes(),memo,packet+2*slots+1,
+                    nullptr,0,nullptr,0,packet+2*slots,stream,rt::RoutedPartialMemo{}));
+            }else ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
+                    x,p.input_bytes,ids,p.id_bytes,y,p.output_bytes,packet,p.status_bytes,
+                    scratch_,catalog_.workspace_bytes(),stream,nullptr));
+        }
+        seen_[i]=1;stats.nodes+=width;stats.slots+=width*slots;stats.by_tensor[spec.name]+=width;
+        submit_ms_+=elapsed(begin);
+    }
+    bool supports_batch()const noexcept{return !compact_entries_;}
+    void abort_batch(){
+        ck(cudaDeviceSynchronize());active_=false;compute_=nullptr;batch_width_=1;
+    }
+    void finish_batch(){
+        need(active_&&compute_&&batch_width_>1&&
+            std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),"mapped batch coverage");
+        const auto width=batch_width_;
+        ck(cudaMemcpyAsync(batch_host_audit_,batch_audit_,audit_bytes_*width,cudaMemcpyDeviceToHost,compute_));
+        ck(cudaStreamSynchronize(compute_));
+        // No table publication or eviction until every row has been
+        // accounted against the immutable table used by this graph.
+        for(unsigned row=0;row<width;++row)
+            retire_token_audit(batch_host_audit_+row*(audit_bytes_/4),row+1==width);
+        batch_width_=1;
+    }
     void finish_token()override{
         need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),
             "mapped token coverage");
-        const auto begin=Clock::now();
-        // Called only after llama_synchronize on the owning context.
-        // One contiguous status/ID read for the entire token.
         ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_));
         ck(cudaStreamSynchronize(compute_));
+        retire_token_audit(host_audit_,true);
+    }
+    void retire_token_audit(const std::uint32_t* host,bool last){
+        const auto begin=Clock::now();
         if(partial_trial_)for(auto& bank:partial_banks_)if(bank.view.data){
             float ms=0;ck(cudaEventElapsedTime(&ms,bank.begin,bank.end));
             if(partial_trial_==1){bank.baseline+=ms;++bank.baseline_calls;}
@@ -621,7 +692,7 @@ public:
         }
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
          for(std::size_t i=0;i<catalog_.specs.size();++i){
-            const auto* packet=host_audit_+i*packet_words;
+            const auto* packet=host+i*packet_words;
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
             if(token_operation_memo_){
@@ -669,9 +740,11 @@ public:
         // Queue observed misses before attempting any new publication.
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
-        ++token_count_;active_=false;compute_=nullptr;
+        ++token_count_;
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
+        if(!last)return;
+        active_=false;compute_=nullptr;
         // Send small retired operation batches to the existing writer
         // while generation is in progress. Previously only request/exit
         // boundaries submitted these records, so an interrupted long
