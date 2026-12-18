@@ -189,9 +189,11 @@ internal sealed partial class DesktopMeshService
         lock(_gate){
             var job=AuthorizedJob(run,_identity.Pin);
             var chain=ConversationChain(job);
-            return new(job.Session??job.Run,chain.TakeLast(32).Select(turn=>
-                new DevelopmentConversationTurn(turn.Run,turn.Objective,JobView(turn).Status,
-                    TurnSummary(turn),JobView(turn).Publication)).ToArray());
+            return new(job.Session??job.Run,chain.TakeLast(32).Select(turn=>{
+                var view=JobView(turn);
+                return new DevelopmentConversationTurn(turn.Run,turn.Objective,view.Status,
+                    TurnSummary(turn),view.Publication);
+            }).ToArray());
         }
     }
     internal DevelopmentJobView StartDevelopmentGrant(DevelopmentGrantStart start,string? actor=null)

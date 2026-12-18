@@ -390,8 +390,8 @@ internal sealed class DevelopmentLotusWindow:Form
         var view=catalog.Runs.FirstOrDefault(x=>x.Run==run);
         if(view==null)return;
         selectedJob=view;selectedProject=g.SingleOrDefault(x=>x.Id==view.Grant&&x.Peer==null);
-        if(tabs.SelectedTab==conversationTab||conversationKey.Length==0||
-            view.Status=="Completed"&&conversationKey!=run+":"+view.Status+":"+view.Publication){
+        if(selectedProject!=null&&(tabs.SelectedTab==conversationTab||conversationKey.Length==0||
+            view.Status=="Completed"&&conversationKey!=run+":"+view.Status+":"+view.Publication)){
             var thread=await Get<DevelopmentConversation>(Prefix+"jobs/"+run+"/conversation");
             if(closed||selectedRun!=run)return;
             var messages=new StringBuilder();
