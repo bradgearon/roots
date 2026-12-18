@@ -78,7 +78,8 @@ int main()try{
             persist::Store writer(sparse.parent_path(),16,stride,0,0,id,1234);
             need(writer.operation(0,three.data()));
         }
-        const auto selected=persist::find_operation_owner(root,id,16,1234,1,stride,0);
+        auto selected=persist::find_operation_owner(root,id,16,1234,1,stride,0);
+        selected.compatibility=std::string(64,'b');
         need(selected&&selected.slots==8&&selected.identity==id);
         const auto locator=root/"owner.raxref";
         {
@@ -86,8 +87,11 @@ int main()try{
             need(!owner.read());
             owner.pin(selected);
             bool refused=false;
-            try{owner.pin({id,16});}catch(const std::exception&){refused=true;}
+            try{owner.pin({id,16,selected.compatibility});}catch(const std::exception&){refused=true;}
             need(refused&&owner.read().slots==8);
+            refused=false;
+            try{owner.pin({id,8,std::string(64,'c')});}catch(const std::exception&){refused=true;}
+            need(refused&&owner.read().compatibility==selected.compatibility);
         }
         {
             persist::OperationOwner owner(locator);
