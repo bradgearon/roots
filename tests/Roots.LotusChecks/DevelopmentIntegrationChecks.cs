@@ -95,7 +95,7 @@ internal static class DevelopmentIntegrationChecks
                 Check(!File.Exists(Path.Combine(empty,"Program.cs")),"original remains untouched");
                 if(turn==5||turn==6)return Reply("@@READ 1 60 Program.cs\n@@END");
                 Check(p.Contains("Duplicate unchanged query rejected"),"unchanged read suppressed");
-                return Reply("@@FINISH\nCreated entry point.\n@@END");
+                return Reply("Created entry point.\n\n@@FINISH");
             },ct);
             agent.Finish("Completed",agent.CompletionDetail);
             Check(turn==7&&agent.Result().Changes.Length==1&&agent.Result().Events.Any(e=>e.Kind=="RevisedPlan")&&

@@ -18,15 +18,23 @@ public static class DevelopmentTextActionCodec
         catch(InvalidDataException){
             if(value.Length>26000||value.Contains('\0'))throw;
             var text=value.Replace("\r\n","\n").Trim();
+            // Natural EOS may follow a summary with its FINISH marker at
+            // either boundary. Accept only one explicit completion marker,
+            // never infer a write, completion from arbitrary prose, or a
+            // second tool action. The original summary limits still apply.
+            if(text.EndsWith("\n@@END",StringComparison.Ordinal))text=text[..^6].TrimEnd();
             int newline=text.IndexOf('\n');
             if(newline<0)throw;
-            string header=text[..newline];
-            if(header!="@@FINISH"&&!(allowPlan&&header=="@@PLAN"))throw;
-            string body=text[(newline+1)..];
-            // Reject chained actions, duplicate delimiters and empty summaries.
-            // Apply the original summary bounds and parser to the repaired frame.
+            string first=text[..newline];
+            int lastNewline=text.LastIndexOf('\n');
+            string last=text[(lastNewline+1)..];
+            bool SummaryMarker(string marker)=>marker=="@@FINISH"||(allowPlan&&marker=="@@PLAN");
+            string header,body;
+            if(SummaryMarker(first)){header=first;body=text[(newline+1)..];}
+            else if(SummaryMarker(last)){header=last;body=text[..lastNewline].TrimEnd();}
+            else throw;
             if(string.IsNullOrWhiteSpace(body)||body.Length>1600||body.Contains("@@",StringComparison.Ordinal))throw;
-            return Parse(text+"\n@@END");
+            return Parse(header+"\n"+body+"\n@@END");
         }
     }
     // Read-only synthesis has no side effects. Natural EOS is already
@@ -62,7 +70,20 @@ public static class DevelopmentTextActionCodec
         int end=text.Length;
         if(newline>=0)end=Math.Min(end,newline);
         if(marker>=0)end=Math.Min(end,marker);
-        var args=text[7..end].Trim().Split(' ',3,StringSplitOptions.RemoveEmptyEntries);
+        string argument=text[7..end].Trim();
+        var args=argument.Split(' ',3,StringSplitOptions.RemoveEmptyEntries);
+        // Laguna sometimes emits a path-only read, even with the END
+        // marker attached. A single bounded read is safe; workspace scope
+        // and unchanged-read suppression are still enforced by the host.
+        // Do not reinterpret a malformed numeric range as a filename.
+        string tail=text[end..].Trim();
+        if(argument.Length is >0 and <=512&&args.Length>0&&
+            !char.IsDigit(args[0][0])&&args[0][0]!='-'&&args[0][0]!='+'&&
+            !argument.Contains("@@",StringComparison.Ordinal)&&
+            (tail.Length==0||tail==End)){
+            action=new("read",Path:argument,Start:1,Count:60);
+            return true;
+        }
         if(args.Length!=3||args[2].Length is <1 or >512||
            !int.TryParse(args[0],NumberStyles.None,CultureInfo.InvariantCulture,out int start)||start<1||
            !int.TryParse(args[1],NumberStyles.None,CultureInfo.InvariantCulture,out int count)||count<1)
@@ -114,7 +135,12 @@ public static class DevelopmentTextActionCodec
                 return new("read",Path:args[2],Start:start,Count:count);
             case "@@LIST":NoBody();return new("list",Prefix:arg.Length==0?".":PathArg(),Count:16);
             case "@@SEARCH":NoBody();return new("search",Query:Query());
-            case "@@REPLAN":NoBody();return new("replan",Query:Query());
+            case "@@REPLAN":
+                // Both a header argument and a separately framed reason
+                // are common. They cannot be combined or contain actions.
+                if(arg.Length>0){NoBody();return new("replan",Query:Query());}
+                Require(body.Length is >0 and <=500&&!string.IsNullOrWhiteSpace(body)&&!body.Contains("@@",StringComparison.Ordinal));
+                return new("replan",Query:body.Trim());
             case "@@VALIDATE":NoBody();Require(arg.Length==0);return new("validate");
             case "@@FINISH":
             case "@@PLAN":

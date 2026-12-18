@@ -82,6 +82,20 @@ internal static class DevelopmentGenerationChecks
             try{_=DevelopmentTextActionCodec.ParseCompleted(invalid);throw new Exception("Incomplete or mixed action accepted: "+invalid);}
             catch(InvalidDataException){}
         }
+        const string trailingFinish="## Chat App Implementation Complete\n\nTen files created. QUIC integration remains a placeholder.\n\n@@FINISH";
+        var trailing=DevelopmentTextActionCodec.ParseCompleted(trailingFinish);
+        Check(trailing.Action=="finish"&&trailing.Summary!.Contains("placeholder")&&!trailing.Summary.Contains("@@FINISH"),"explicit trailing finish preserves the outcome and limitations");
+        Check(trailing==DevelopmentTextActionCodec.ParseCompleted(trailingFinish+"\n@@END"),"trailing finish with explicit end");
+        Check(DevelopmentTextActionCodec.TryRecoverRead("@@READ src/message.h@@END",out var shorthand)&&
+            shorthand?.Path=="src/message.h"&&shorthand.Start==1&&shorthand.Count==60,"bounded shorthand read");
+        Check(!DevelopmentTextActionCodec.TryRecoverRead("@@READ src/message.h@@CREATE x.cpp",out _),"mixed shorthand cannot recover");
+        Check(DevelopmentTextActionCodec.Parse("@@REPLAN\nPreserve saved files and finish the remaining edit.\n@@END").Query==
+            "Preserve saved files and finish the remaining edit.","framed multiline replan reason");
+        foreach(string invalid in new[]{"Plain prose without a completion marker","@@CREATE x.cpp\nsource\n@@FINISH",
+            "Summary\n@@READ 1 60 x.cpp\n@@FINISH","Summary\n@@FINISH\n@@FINISH","@@FINISH\n@@END"}){
+            try{_=DevelopmentTextActionCodec.ParseCompleted(invalid);throw new Exception("Ambiguous completion accepted: "+invalid);}
+            catch(InvalidDataException){}
+        }
         Console.WriteLine("Development generation checks passed.");
     }
 }
