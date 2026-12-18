@@ -12,22 +12,19 @@ struct roots_rax_attention_stats {
     std::uint64_t mesh_nodes=0, mesh_segments=0;
     std::uint64_t tma_nodes=0,tma_fallback_nodes=0,tma_map_hits=0,tma_map_encodes=0,tma_mma_nodes=0;
 };
-// Keep the existing public mesh policy and use an explicit diagnostic subroute.
-inline bool roots_rax_attention_tma_requested() noexcept {
-    const auto* s=std::getenv("ROOTS_RAX_MESH_TMA");return s&&std::strcmp(s,"1")==0;
-}
-inline bool roots_rax_attention_tma_mma_requested() noexcept {
-    const auto* s=std::getenv("ROOTS_RAX_MESH_TMA_MMA");return s&&std::strcmp(s,"1")==0;
-}
-inline bool roots_rax_attention_tma_mma_auto() noexcept {
-    const auto* s=std::getenv("ROOTS_RAX_MESH_TMA_MMA");return s&&std::strcmp(s,"auto")==0;
-}
-inline bool roots_rax_attention_tma_residency_requested() noexcept {
-    const auto* s=std::getenv("ROOTS_RAX_MESH_RESIDENCY");return !s||std::strcmp(s,"0")!=0;
-}
-inline bool roots_rax_attention_tma_trace_requested() noexcept {
-    const auto* s=std::getenv("ROOTS_RAX_MESH_TRACE");return s&&std::strcmp(s,"1")==0;
-}
+// Plain value ABI across the host and CUDA backend. Set once before model
+// creation. No process environment or DLL-local duplicate settings.
+struct roots_rax_runtime_policy {
+    unsigned attention=0,mma=0;
+    bool tma=false,residency=true,trace=false,index=false,canonical=false,segment_memo=false;
+};
+extern "C" void roots_rax_runtime_policy_set(roots_rax_runtime_policy) noexcept;
+extern "C" roots_rax_runtime_policy roots_rax_runtime_policy_get() noexcept;
+inline bool roots_rax_attention_tma_requested() noexcept {return roots_rax_runtime_policy_get().tma;}
+inline bool roots_rax_attention_tma_mma_requested() noexcept {return roots_rax_runtime_policy_get().mma==1;}
+inline bool roots_rax_attention_tma_mma_auto() noexcept {return roots_rax_runtime_policy_get().mma==2;}
+inline bool roots_rax_attention_tma_residency_requested() noexcept {return roots_rax_runtime_policy_get().residency;}
+inline bool roots_rax_attention_tma_trace_requested() noexcept {return roots_rax_runtime_policy_get().trace;}
 inline const char* roots_rax_attention_mesh_identity() noexcept {
     if(!roots_rax_attention_tma_requested())return "mesh-v1";
     if(roots_rax_attention_tma_residency_requested()){

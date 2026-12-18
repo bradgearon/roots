@@ -11,10 +11,31 @@ Use:
 
 Both support --host, --selection, --gpu-layers, --threads, --threads-batch,
 --context, --elastic-kv, --operation-memo-mib, --partial-memo-mib,
---attention, --tokens, --prompt-mode and --verbose. The raw GGUF default
-context is 2048, or 8192 with elastic KV; token budget auto uses remaining
-context. Explicit memo budget zero is an opt-out; ready routes default to
-256 MiB unless a persistent archive or nonzero budget is selected.
+--attention, --tokens, --prompt-mode and --verbose. Both also accept
+--async-operation-restore / --no-async-operation-restore,
+--routed-prefill-width 1..32, --kv-index, --kv-canonical, --mesh-tma,
+--mesh-tma-mma off|on|auto, --mesh-trace, --mesh-residency /
+--no-mesh-residency, --segment-memo-mib, --prompt-memo-mib,
+--persist-dir and --persist-archive.
+
+These flags reach roots-rax-host as arguments, not environment settings.
+The host applies the validated attention and KV policy to the CUDA backend
+before loading the model. Mesh/canonical options require appropriate mesh,
+TMA and elastic KV flags. Async exact-record restoration defaults on;
+routed prefill defaults to width 1 until explicitly enabled and qualified.
+The raw GGUF default context is 2048, or 8192 with elastic KV; token budget
+auto uses remaining context. Explicit memo budget zero is an opt-out;
+an omitted operation budget belongs to the native adaptive policy.
+
+Example:
+
+    roots run --model MODEL.gguf --interactive --context 8192 --elastic-kv --async-operation-restore --routed-prefill-width 32 --attention mesh --kv-index --kv-canonical --mesh-tma --mesh-tma-mma auto --segment-memo-mib 128 --verbose
+
+For HTTP, replace run with serve, remove --interactive and add --port 18083.
+The desktop Lotus host accepts the same attention/cache flags on its
+own launch command line and forwards them to its native child; it owns
+the elastic KV and context defaults. Existing legacy diagnostic switches
+outside this public option set are not migrated by this change.
 
 Serve has a loopback port and optional API-key authentication rather than
 console-only interactive/prompt/benchmark flags. Request JSON may override
