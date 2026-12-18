@@ -543,6 +543,7 @@ public:
 #include "live-moe-mapped.h"
 #include "live-moe-workers.h"
 #include "live-moe-stock-oracle.h"
+struct RoutedBatchRejected:std::runtime_error{using std::runtime_error::runtime_error;};
 class Hook{
     const Catalog& catalog_;
     Executor* cache_;
@@ -681,7 +682,8 @@ public:
         need(mapped&&width>1&&width<=32,"mapped causal batch extent");
         seen_.clear();executed_.clear();failure_=nullptr;batch_width_=width;
         const auto saved_stats=mapped->stats;
-        mapped->begin_batch(width);
+        try{mapped->begin_batch(width);}
+        catch(const std::exception& e){batch_width_=1;throw RoutedBatchRejected(e.what());}
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;unsigned& width;~Restore(){roots_live_graph_set(p);width=1;}}restore{prev,batch_width_};
         roots_rax_batch_scope batch_scope(true);
@@ -693,8 +695,11 @@ public:
                 "paged batch requires complete selected tensor coverage");
             for(const auto& spec:catalog_.specs)
                 need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,"paged batch projection coverage");
-        }catch(...){
-            mapped->abort_batch();mapped->stats=saved_stats;failure_=nullptr;throw;
+        }catch(const std::exception& e){
+            // Fail closed on a shape/graph rejection. If synchronization
+            // itself fails, abort_batch throws instead of claiming a safe retry.
+            mapped->abort_batch();mapped->stats=saved_stats;failure_=nullptr;
+            throw RoutedBatchRejected(e.what());
         }
         mapped->finish_batch();
     }
