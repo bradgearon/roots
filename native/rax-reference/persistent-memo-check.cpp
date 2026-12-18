@@ -63,6 +63,42 @@ int main()try{
         need(restored_profile.predict()[128+40]>0&&restored_profile.predict()[128+39]==0);
         restored_profile.finish();
     }
+    // Runtime capacity changes must choose and pin the populated
+    // compatible archive, not create a new sibling at the latest size.
+    {
+        const auto root=dir/"owners";
+        const std::string id(64,'a');
+        const auto rich=persist::operation_archive_path(root,{id,8});
+        const auto sparse=persist::operation_archive_path(root,{id,16});
+        {
+            persist::Store writer(rich.parent_path(),8,stride,0,0,id,1234);
+            need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
+        }
+        {
+            persist::Store writer(sparse.parent_path(),16,stride,0,0,id,1234);
+            need(writer.operation(0,three.data()));
+        }
+        const auto selected=persist::find_operation_owner(root,id,16,1234,1,stride,0);
+        need(selected&&selected.slots==8&&selected.identity==id);
+        const auto locator=root/"owner.raxref";
+        {
+            persist::OperationOwner owner(locator);
+            need(!owner.read());
+            owner.pin(selected);
+            bool refused=false;
+            try{owner.pin({id,16});}catch(const std::exception&){refused=true;}
+            need(refused&&owner.read().slots==8);
+        }
+        {
+            persist::OperationOwner owner(locator);
+            const auto pinned=owner.read();
+            need(pinned.slots==8&&persist::operation_archive_path(root,pinned)==rich);
+            persist::Store reader(rich.parent_path(),8,stride,0,0,id,1234);
+            std::array<std::uint8_t,8*stride> restored{};
+            reader.restore_operations(restored.data());
+            need(reader.op_restored()==2&&restored[0]==17&&restored[5*stride]==29);
+        }
+    }
     // A legacy archive is only a read-only candidate stream. Geometry
     // mismatch is rejected; the caller decides numerical admission.
     {
