@@ -58,3 +58,23 @@ Native CLI argument and subprocess fixture:
     roots --self-test-native-run
 
 GPU/model qualification is independent and must use a matching native host.
+
+## Reuse a pinned operation archive across builds
+
+Add `--accept-cache-upgrade` to the normal raw routed-model command once.
+It explicitly accepts the existing pinned archive despite a changed
+numerical compatibility signature. The archive is opened under its old
+identity and its complete header is validated before the owner reference
+is updated. Its geometry, record checksums, file lock and RAM requirements
+are unchanged; no archive rename or new cache is required. The approval
+assumes the old and new numerical kernels produce compatible results;
+it is not a mathematical parity test. Back up the archive before approving
+an arithmetic change. Future launches do not need the flag until the
+compatibility signature changes again.
+
+If the intended archive is not the pinned owner, select its existing
+`<identity>/slots-N/model.rax` under the cache root with
+`--reuse-archive PATH`. This is an explicit assertion of provenance,
+not automatic discovery by model size. Do not use either approval option
+for a different model, quantization, or incompatible operation layout.
+These flags are available through run, serve and the Lotus host command line.
