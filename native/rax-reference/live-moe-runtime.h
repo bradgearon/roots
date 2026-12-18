@@ -574,8 +574,7 @@ class Hook{
             ids->ne[0]==spec.ready_plan.slots&&ids->ne[1]==batch_width_&&ids->ne[2]==1&&ids->ne[3]==1&&
             t->ne[0]==spec.rows&&t->ne[1]==spec.ready_plan.slots&&t->ne[2]==batch_width_&&t->ne[3]==1,"paged token-batch geometry");
         for(unsigned i=3;i<GGML_MAX_SRC;++i)need(!t->src[i],"extra paged projection source");
-        need(ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
-            owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
+        need(ggml_is_contiguous(w)&&owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
         // Model-scoped immutable operation plan, prepared once when the
         // GGUF geometry was inspected. Still check all live bindings
         // and extents. The runtime itself validates canonical geometry.
@@ -584,9 +583,26 @@ class Hook{
             p.matrix.experts==spec.experts&&p.slots==spec.ready_plan.slots&&p.input_vectors==1&&
             p.matrix.route==rt::Route::q8_1_shared,"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
-            ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes*batch_width_&&ggml_nbytes(ids)==p.id_bytes*batch_width_&&
-            ggml_nbytes(t)==p.output_bytes*batch_width_&&x->nb[2]==p.input_bytes&&ids->nb[1]==p.id_bytes&&
-            t->nb[2]==p.output_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact extents");
+            ggml_nbytes(w)==p.matrix.weight_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact weight extents");
+        if(batch_width_==1){
+            // Preserve the original singleton layout contract; GGML may
+            // assign a larger stride to dimensions with extent one.
+            need(ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
+                ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&ggml_nbytes(t)==p.output_bytes,
+                "paged exact single-token extents");
+        }else{
+            // Router top-k commonly exposes a strided view of a wider
+            // argsort tensor. Each row, not the entire view, is contiguous.
+            auto rows_fit=[&](const ggml_tensor* a,std::size_t stride,std::size_t bytes){
+                const auto extent=ggml_nbytes(a);
+                return stride>=bytes&&stride%4==0&&extent>=bytes&&
+                    stride<=(extent-bytes)/(batch_width_-1);
+            };
+            need(x->nb[0]==4&&ids->nb[0]==4&&t->nb[0]==4&&
+                t->nb[1]==std::size_t(spec.rows)*4&&
+                rows_fit(x,x->nb[2],p.input_bytes)&&rows_fit(ids,ids->nb[1],p.id_bytes)&&
+                rows_fit(t,t->nb[2],p.output_bytes),"paged batch row extents");
+        }
         need(!tensor_overlap(x,t)&&!tensor_overlap(ids,t),"paged output aliases inputs");
         return p;
     }
