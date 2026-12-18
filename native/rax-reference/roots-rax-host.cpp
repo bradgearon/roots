@@ -475,6 +475,7 @@ int main(int argc,char** argv)try{
                 LiveCommand command;
                 if(resumed){command=std::move(*pending);pending.reset();}
                 else if(!transport->next_with_idle(command,[&]{
+                    executor.poll_operation_restore();
                     if(executor.dirty_records())executor.persist_operations(false,16ull*1024*1024);
                 })){done=true;return;}
                 auto& line=command.line;
@@ -532,4 +533,8 @@ int main(int argc,char** argv)try{
     }
     if(reader.joinable())reader.join();
     return 0;
-}catch(const std::exception& e){std::cerr<<"roots-rax-host: "<<e.what()<<std::endl;return 1;}
+}catch(const std::exception& e){
+    std::cerr<<"roots-rax-host: "<<e.what()<<std::endl;
+    std::cout<<"rax_host_fatal="<<e.what()<<std::endl;
+    return 1;
+}
