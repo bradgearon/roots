@@ -48,6 +48,24 @@ internal static class DevelopmentGenerationChecks
         catch(InvalidDataException){}
         Check(DevelopmentOperations.SelectorFallback(true).SequenceEqual(new[]{DevelopmentOperations.Implement}),"authorized fallback");
         Check(DevelopmentOperations.SelectorFallback(false).SequenceEqual(new[]{DevelopmentOperations.Architecture}),"read-only fallback");
+        // Real native failure: multiple concatenated reads, then a plan
+        // and a finish, with an out-of-range requested line count.
+        const string malformed="@@READ 1 100 project/CMakeLists.txt@@READ 1 100 project/_deps/script.cmake@@END\n\n@@PLAN\nUnverified plan.\n@@FINISH\nUnverified summary.\n@@END";
+        var recovered=DevelopmentTextActionCodec.ParseSynthesis(malformed);
+        Check(recovered.Action=="read"&&recovered.Path=="project/CMakeLists.txt"&&recovered.Start==1&&recovered.Count==60,
+            "recover first bounded read; never finish from unread evidence");
+        Check(DevelopmentTextActionCodec.TryRecoverRead(malformed,out var read)&&read?.Action=="read",
+            "programming recovery can only read");
+        Check(!DevelopmentTextActionCodec.TryRecoverRead("@@CREATE file.txt\nhello\n@@END",out _),
+            "malformed write cannot enter recovery");
+        Check(!DevelopmentTextActionCodec.TryRecoverRead("@@READ 0 100 file.txt@@END",out _),
+            "invalid start rejected");
+        try{_=DevelopmentTextActionCodec.Parse(malformed);throw new Exception("Malformed strict action accepted.");}
+        catch(InvalidDataException){}
+        try{_=DevelopmentTextActionCodec.ParseSynthesis("@@CREATE file.txt\nhello\n@@END");throw new Exception("Synthesis write accepted.");}
+        catch(InvalidDataException){}
+        Check(DevelopmentTextActionCodec.Parse("@@READ 1 50 project/CMakeLists.txt\n@@END").Count==50,
+            "valid read remains unchanged");
         Console.WriteLine("Development generation checks passed.");
     }
 }
