@@ -676,12 +676,11 @@ public:
         if(!valid_operation_identity(id))throw std::runtime_error("invalid RAX operation owner identity");
         return {id,unsigned(record[1])};
     }
-    void pin(const OperationOwnerRef& ref){
+    void pin(const OperationOwnerRef& ref,bool replace=false){
         if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner pin");
         if(const auto old=read();old){
-            if(old.identity!=ref.identity||old.slots!=ref.slots)
-                throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
-            return;
+            if(old.identity==ref.identity&&old.slots==ref.slots)return;
+            if(!replace)throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
         }
         Record record{};record[0]=magic;record[1]=ref.slots;
         std::memcpy(record.data()+2,ref.identity.data(),64);record[10]=seal(record);
@@ -715,8 +714,7 @@ inline OperationOwnerRef find_operation_owner(const fs::path& root,std::string_v
             h[4]!=0||h[5]!=profile_bytes||h[13]!=source_bytes||
             std::string_view(reinterpret_cast<const char*>(h.data()+14),64)!=id)continue;
         LegacyOperations records(path,source_bytes,n*projections,stride);
-        if(!records)continue;
-        const auto indexed=records.inventory(0,n*projections).indexed;
+        const auto indexed=records?records.inventory(0,n*projections).indexed:0;
         if(!best||indexed>best_indexed||(indexed==best_indexed&&n==preferred)){
             best={std::string(id),unsigned(n)};best_indexed=indexed;
         }
