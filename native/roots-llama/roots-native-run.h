@@ -559,7 +559,16 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
             std::cout<<"roots_resident_benchmark={\"samples\":"<<n<<",\"decode_tps_median\":"<<median<<",\"decode_tps_min\":"<<rates.front()
                 <<",\"decode_tps_max\":"<<rates.back()<<",\"same_retained_model\":true}\n";}
     }
-    return child.close();
+    const auto closing=Clock::now();
+    const auto dirty=u64(last,"operation_dirty");
+    const auto queued=u64(last,"operation_submitted")>u64(last,"operation_flushed")?
+        u64(last,"operation_submitted")-u64(last,"operation_flushed"):0;
+    if(dirty||queued)std::cout<<" ROOTS / saving operation cache  |  "<<dirty
+        <<" pending RAM  |  "<<queued<<" submitted, not yet flushed\n"<<std::flush;
+    const auto code=child.close();
+    if(o.verbose||dirty||queued)std::cout<<" ROOTS / shutdown  |  "
+        <<std::chrono::duration<double>(Clock::now()-closing).count()<<"s\n"<<std::flush;
+    return code;
 }
 // A GPU-independent native subprocess exercises the exact transport
 // used by the real host. It never invokes a shell or interpreter.
