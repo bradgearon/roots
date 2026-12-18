@@ -411,6 +411,50 @@ public:
         file_.write(h_[7]+i*h_[3],data.data(),data.size());
         file_.write(h_[6]+i*8,&hash,8);
     }
+    // Batch immutable snapshots without changing the archive format.
+    // Keep duplicate-slot writes in submission order. Adjacent payloads
+    // and checksum entries are written as runs instead of per-slot seeks.
+    struct OperationWrite {std::uint64_t index;const Bytes* data;std::uint64_t hash=0;};
+    void operations(std::vector<OperationWrite>& batch){
+        if(batch.empty())return;
+        for(const auto& e:batch)
+            if(e.index>=h_[2]||!e.data||e.data->size()!=h_[3])
+                throw std::invalid_argument("RAX operation batch index");
+        const auto hash_range=[&](std::size_t first,std::size_t last){
+            for(auto i=first;i<last;++i)
+                batch[i].hash=checksum(batch[i].data->data(),batch[i].data->size());
+        };
+        if(batch.size()>=32&&h_[3]*batch.size()>=1024*1024){
+            std::array<std::future<void>,3> workers;
+            for(std::size_t w=0;w<workers.size();++w)
+                workers[w]=std::async(std::launch::async,hash_range,
+                    batch.size()*w/4,batch.size()*(w+1)/4);
+            hash_range(batch.size()*3/4,batch.size());
+            for(auto& worker:workers)worker.get();
+        }else hash_range(0,batch.size());
+        std::stable_sort(batch.begin(),batch.end(),[](const auto& a,const auto& b){return a.index<b.index;});
+        Bytes payload;
+        std::vector<std::uint64_t> hashes;
+        for(std::size_t first=0;first<batch.size();){
+            std::size_t last=first+1;
+            while(last<batch.size()&&batch[last].index==batch[last-1].index+1)++last;
+            if(last==first+1){
+                const auto& e=batch[first];
+                file_.write(h_[7]+e.index*h_[3],e.data->data(),e.data->size());
+                file_.write(h_[6]+e.index*8,&e.hash,8);
+            }else{
+                const auto stride=std::size_t(h_[3]);
+                payload.resize((last-first)*stride);hashes.resize(last-first);
+                for(std::size_t i=first;i<last;++i){
+                    std::memcpy(payload.data()+(i-first)*stride,batch[i].data->data(),stride);
+                    hashes[i-first]=batch[i].hash;
+                }
+                file_.write(h_[7]+batch[first].index*h_[3],payload.data(),payload.size());
+                file_.write(h_[6]+batch[first].index*8,hashes.data(),hashes.size()*8);
+            }
+            first=last;
+        }
+    }
     struct RestoreReport {
         std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
         std::uint64_t read_calls=0,payload_read_bytes=0;
@@ -882,6 +926,7 @@ class Store {
     enum class Kind{operation,kv,profile};
     struct Job{Kind kind;std::uint64_t index;Bytes data;};
     static constexpr std::size_t queue_limit=IndexedArchive::max_payload;
+    static constexpr std::size_t operation_queue_limit=256ull*1024*1024;
     fs::path path_;
     std::uint64_t records_,record_bytes_,kv_cap_,profile_cap_;
     std::unique_ptr<IndexedArchive> archive_;
@@ -910,30 +955,44 @@ class Store {
                 kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
             for(;;){
-                Job job;
+                std::vector<Job> batch;
+                std::size_t batch_bytes=0;
                 {
                     std::unique_lock lock(mutex_);
                     cv_.wait_for(lock,std::chrono::milliseconds(250),[&]{return stopping_||!jobs_.empty();});
                     if(jobs_.empty()){
                         const bool stop=stopping_;lock.unlock();flush();if(stop)break;continue;
                     }
-                    job=std::move(jobs_.front());jobs_.pop_front();
+                    // Don't cross profile/KV barriers. Keep outstanding
+                    // bytes charged until the actual writes have completed.
+                    const auto kind=jobs_.front().kind;
+                    do{
+                        batch_bytes+=jobs_.front().data.size();
+                        batch.push_back(std::move(jobs_.front()));jobs_.pop_front();
+                    }while(kind==Kind::operation&&!jobs_.empty()&&jobs_.front().kind==kind&&
+                        batch.size()<128&&batch_bytes<8ull*1024*1024&&
+                        jobs_.front().data.size()<=8ull*1024*1024-batch_bytes);
                 }
-                index=job.index;bytes=job.data.size();
-                stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
-                if(job.kind==Kind::operation){std::lock_guard lock(archive_mutex_);archive_->operation(job.index,job.data);++op_saved_;}
-                else if(job.kind==Kind::kv){
+                const auto& job=batch.front();
+                index=job.index;bytes=batch_bytes;
+                stage=job.kind==Kind::operation?"operation_batch":job.kind==Kind::kv?"kv":"profile";
+                if(job.kind==Kind::operation){
+                    std::vector<IndexedArchive::OperationWrite> writes;
+                    writes.reserve(batch.size());
+                    for(const auto& item:batch)writes.push_back({item.index,&item.data,0});
+                    std::lock_guard lock(archive_mutex_);archive_->operations(writes);op_saved_+=batch.size();
+                }else if(job.kind==Kind::kv){
                     // Numerical route profile must be durable before a KV
                     // checkpoint produced using that profile can be published.
                     if(profile_saved_.load()!=profile_flushed_.load())flush();
                     std::lock_guard lock(archive_mutex_);archive_->kv(job.index,job.data);++kv_saved_;
                 }
                 else{std::lock_guard lock(archive_mutex_);archive_->profile(job.data);++profile_saved_;}
-                dirty+=job.data.size();
-                {std::lock_guard lock(mutex_);queued_-=job.data.size();}
+                dirty+=batch_bytes;
+                {std::lock_guard lock(mutex_);queued_-=batch_bytes;}
                 cv_.notify_all();
-                // Do not fsync every small GPU-token batch merely because
-                // the writer briefly catches up. Bound durability lag.
+                // Preserve the existing durability interval and byte
+                // threshold while avoiding per-record queue/seek overhead.
                 if(dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::milliseconds(250))flush();
             }
         }catch(const std::exception& e){
@@ -968,7 +1027,7 @@ public:
           std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
           const fs::path& explicit_archive={},std::size_t queue_budget=queue_limit):
         records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap),
-        queue_budget_(std::clamp<std::size_t>(queue_budget,32,queue_limit)){
+        queue_budget_(std::clamp<std::size_t>(queue_budget,32,records?operation_queue_limit:queue_limit)){
         const std::uint16_t endian_probe=1;
         if(*reinterpret_cast<const std::uint8_t*>(&endian_probe)!=1)
             throw std::runtime_error("RAX archive v1 requires little endian");
@@ -1048,8 +1107,9 @@ public:
         ++op_submitted_;return true;
     }
     bool kv(const std::vector<std::int32_t>& tokens,const std::uint8_t* data,std::size_t n,bool wait=false){
-        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_budget_-16||
-            tokens.size()>(queue_budget_-16-n)/4)return false;
+        const auto payload_cap=std::min(queue_budget_,IndexedArchive::max_payload);
+        if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>payload_cap-16||
+            tokens.size()>(payload_cap-16-n)/4)return false;
         const std::uint64_t count=tokens.size(),size=n;
         Bytes packed(16+tokens.size()*4+n);
         if(packed.size()+sizeof(IndexedArchive::Entry)>kv_cap_)return false;
