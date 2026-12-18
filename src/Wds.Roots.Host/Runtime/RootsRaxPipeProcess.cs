@@ -113,7 +113,18 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 throw new IOException("Native startup protocol: "+Summary(line));
             var status=Fields(line);
             log(Summary(line));
-            if(Get(status,"status")!="ready")throw new IOException("Native RAX GPU pressure prevents readiness.");
+            // rax_api_ready announces a resident model, not a guarantee
+            // that the current GPU free-memory sample meets the reserve.
+            // roots.exe accepts this same pressure state: the native host
+            // reconciles its elastic pool before the first real command.
+            // Do not shut down a successfully loaded model/cache here.
+            string readiness=Get(status,"status");
+            if(readiness=="pressure")
+                log("Native model and cache loaded under GPU pressure · free "+
+                    Get(status,"gpu_free_bytes")+" bytes, reserve "+Get(status,"floor_bytes")+
+                    " bytes · native runtime will reconcile the pool before the first request; no reload.");
+            else if(readiness!="ready")
+                throw new IOException("Unexpected native readiness state: "+readiness);
             if(Get(status,"version")!="1"||Get(status,"token_streaming")!="yes"||
                 Get(status,"automatic_prediction_budget")!="yes"||
                 Get(status,"chat_template_supported")!="yes"||Get(status,"chat_history")!="yes")
@@ -134,7 +145,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 log($"Native memo allocation: {bytes/1048576.0:F1} MiB · slots/projection {Get(status,"operation_memo_slots_per_tensor")} · restored {Get(status,"persistent_operation_records_restored")} · pressure limited {Get(status,"operation_memo_pressure_limited")}");
                 if(bytes==0&&memoBudget!="0")log("Native owner did not enable an operation memo; inspect native configuration.");
             }
-            log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}");
+            log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}"+
+                (readiness=="pressure"?" · elastic pressure reconciliation pending":""));
             return session;
         }catch(Exception e){
             log("Native model startup failed: "+e.Message);
@@ -246,7 +258,14 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 }
                 if(line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)){Log(Summary(line));continue;}
                 if(line.StartsWith("rax_api_error ",StringComparison.Ordinal)){
-                    Publish(true);Log(Summary(line));throw new DevelopmentGenerationException("Native RAX rejected request: "+Get(Fields(line),"code"));
+                    Publish(true);Log(Summary(line));
+                    string code=Get(Fields(line),"code");
+                    // Only a real command rejected by the native memory
+                    // policy is a pressure failure. No synthetic requests,
+                    // new model load, or cache reset for startup pressure.
+                    if(code=="vram_pressure")
+                        throw new DevelopmentGenerationException("Native RAX could not meet its GPU memory reserve after pool reconciliation. Release competing GPU allocations and retry.");
+                    throw new DevelopmentGenerationException("Native RAX rejected request: "+code);
                 }
                 if(!line.StartsWith("rax_api_result ",StringComparison.Ordinal))
                     throw new IOException("Unexpected native RAX record: "+Summary(line));
