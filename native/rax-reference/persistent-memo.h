@@ -883,6 +883,7 @@ public:
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
     // Startup only; no producer submissions until restoration returns.
     void restore_operations(void* dst){
+        std::lock_guard io(archive_io_);
         op_restored_=archive_->restore_operations(dst,&op_restore_report_);
         std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
             <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed
@@ -925,6 +926,7 @@ public:
     }
     template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
         if(!kv_cap_)return;
+        std::lock_guard io(archive_io_);
         archive_->visit_kv([&](const Bytes& data){
             if(data.size()<16)return;
             std::uint64_t count=0,n=0;std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);
@@ -941,7 +943,9 @@ public:
     bool profile(Bytes&& data,bool wait=false){
         return data.size()<=profile_cap_&&submit_owned(Kind::profile,0,std::move(data),wait);
     }
-    Bytes restore_profile(std::size_t limit){return archive_->restore_profile(limit);}
+    Bytes restore_profile(std::size_t limit){
+        std::lock_guard io(archive_io_);return archive_->restore_profile(limit);
+    }
     void mark_profile_restored(bool value){profile_restored_=value;}
     std::uint64_t op_restored()const{return op_restored_;}
     std::uint64_t kv_restored()const{return kv_restored_;}
