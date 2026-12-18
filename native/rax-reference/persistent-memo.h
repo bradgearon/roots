@@ -413,15 +413,15 @@ public:
         if(!available)return 0;
         const auto workers=unsigned(std::min<std::uint64_t>({
             4,std::max(1u,std::thread::hardware_concurrency()),
-            1+(available-1)/block,std::max<std::uint64_t>(1,32ull*1024*1024/(block*stride))}));
+            1+(available-1)/block}));
         std::mutex io_mutex;
         std::uint64_t next=0;
         struct Result {RestoreReport report{};std::uint64_t restored=0;};
         auto restore=[&]()->Result{
             Result result;
             std::vector<std::uint64_t> index(std::size_t(block),0);
-            Bytes data(std::size_t(block*stride),0);
             Bytes readable(std::size_t(block),0);
+            auto* destination=static_cast<std::uint8_t*>(dst);
             for(;;){
                 std::uint64_t first=0,count=0;
                 {
@@ -437,23 +437,35 @@ public:
                         if(!index[i]||first+i>=complete_payloads){++i;continue;}
                         const auto begin=i++;
                         while(i<count&&index[i]&&first+i<complete_payloads)++i;
+                        const auto length=std::size_t((i-begin)*stride);
+                        const auto read_start=std::chrono::steady_clock::now();
+                        ++result.report.read_calls;
                         if(file_.read(h_[7]+(first+begin)*stride,
-                            data.data()+std::size_t(begin*stride),std::size_t((i-begin)*stride)))
+                            destination+std::size_t((first+begin)*stride),length)){
+                            result.report.payload_read_bytes+=length;
                             std::fill(readable.begin()+begin,readable.begin()+i,1);
+                        }
+                        result.report.read_ms+=std::chrono::duration<double,std::milli>(
+                            std::chrono::steady_clock::now()-read_start).count();
                     }
                 }
-                // While this range is verified, the next worker can read
-                // the next block. The disk format and checksum are unchanged.
+                // Each worker owns disjoint slots until the startup join.
+                // Check the ordinary record checksum in place; never publish
+                // a torn or unreadable record. No temporary payload copy.
+                const auto integrity_start=std::chrono::steady_clock::now();
                 for(std::uint64_t i=0;i<count;++i)if(index[i]){
                     ++result.report.indexed;
-                    const auto* record=data.data()+std::size_t(i*stride);
+                    auto* record=destination+std::size_t((first+i)*stride);
                     std::uint32_t valid=0;
                     if(readable[i]&&stride>=sizeof(valid))std::memcpy(&valid,record,sizeof(valid));
-                    if(valid&&checksum(record,std::size_t(stride))==index[i]){
-                        std::memcpy(static_cast<std::uint8_t*>(dst)+(first+i)*stride,record,std::size_t(stride));
-                        ++result.restored;
-                    }else ++result.report.rejected;
+                    if(valid&&checksum(record,std::size_t(stride))==index[i])++result.restored;
+                    else{
+                        std::memset(record,0,std::min<std::size_t>(sizeof(valid),std::size_t(stride)));
+                        ++result.report.rejected;
+                    }
                 }
+                result.report.integrity_ms+=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-integrity_start).count();
             }
             return result;
         };
@@ -467,6 +479,10 @@ public:
                 report->indexed+=result.report.indexed;
                 report->rejected+=result.report.rejected;
                 report->unreadable_index_words+=result.report.unreadable_index_words;
+                report->read_calls+=result.report.read_calls;
+                report->payload_read_bytes+=result.report.payload_read_bytes;
+                report->read_ms+=result.report.read_ms;
+                report->integrity_ms+=result.report.integrity_ms;
             }
         }
         std::cout<<"rax_operation_restore_pipeline=yes workers="<<workers
@@ -937,6 +953,37 @@ public:
             <<" bulk_read_calls="<<op_restore_report_.read_calls<<" payload_read_bytes="<<op_restore_report_.payload_read_bytes
             <<" read_ms="<<op_restore_report_.read_ms<<" integrity_ms="<<op_restore_report_.integrity_ms
             <<" direct_to_pinned_ram=yes integrity_workers=4"<<std::endl;
+    }
+    // A small owner-local sidecar; not part of the numerical archive.
+    // Only the existing record's fingerprint can carry its prior heat.
+    // Missing/truncated data simply falls back to ordinary admission.
+    void load_operation_heat(std::vector<std::uint32_t>& metadata)const noexcept{
+        try{
+            if(!records_||records_>SIZE_MAX/8||metadata.size()!=std::size_t(records_)*2)return;
+            auto path=path_;path+=".heat";
+            std::ifstream f(path,std::ios::binary);
+            std::array<std::uint64_t,2> header{};
+            if(!f.read(reinterpret_cast<char*>(header.data()),sizeof(header))||
+                header[0]!=0x3154414548584152ull||header[1]!=records_)return;
+            std::vector<std::uint32_t> old(metadata.size());
+            if(!f.read(reinterpret_cast<char*>(old.data()),std::streamsize(old.size()*4)))return;
+            const auto n=std::size_t(records_);
+            for(std::size_t i=0;i<n;++i)
+                if(metadata[n+i]&&metadata[n+i]==old[n+i])
+                    metadata[i]=old[i]&~0x40000000u; // no prior in-flight observation
+        }catch(...){}
+    }
+    void save_operation_heat(const std::vector<std::uint32_t>& metadata)const noexcept{
+        try{
+            if(!records_||records_>SIZE_MAX/8||metadata.size()!=std::size_t(records_)*2)return;
+            auto path=path_;path+=".heat";
+            // This advisory file is cheap and disposable. No fsync or
+            // blocking archive writer drain at a request boundary.
+            std::ofstream f(path,std::ios::binary|std::ios::trunc);
+            const std::array<std::uint64_t,2> header{0x3154414548584152ull,records_};
+            f.write(reinterpret_cast<const char*>(header.data()),sizeof(header));
+            f.write(reinterpret_cast<const char*>(metadata.data()),std::streamsize(metadata.size()*4));
+        }catch(...){}
     }
     const fs::path& archive_path()const noexcept{return path_;}
     const IndexedArchive::RestoreReport& operation_restore_report()const noexcept{return op_restore_report_;}

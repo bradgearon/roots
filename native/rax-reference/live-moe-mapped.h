@@ -38,7 +38,7 @@ class MappedExecutor final:public Executor {
         cudaEvent_t begin=nullptr,end=nullptr;
         double baseline=0,candidate=0;
         std::size_t baseline_calls=0,candidate_calls=0;
-        bool admitted=false;
+        bool admitted=false,last_miss=false;
     };
     std::vector<PartialBank> partial_banks_;
     unsigned partial_trial_=0; // 1 ordinary, 2 hierarchical
@@ -468,7 +468,8 @@ public:
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
         auto* partial=partial_banks_.empty()?nullptr:&partial_banks_[i];
         const bool measure_partial=partial_trial_&&partial&&partial->view.data;
-        const bool use_partial=partial&&partial->view.data&&(partial_trial_==2||partial->admitted)&&
+        const bool use_partial=partial&&partial->view.data&&(partial_trial_==2||
+            (partial->admitted&&(!token_operation_memo_||partial->last_miss)))&&
             !compact_entries_&&!trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled();
         if(measure_partial)ck(cudaEventRecord(partial->begin,stream));
         if(token_operation_memo_){
@@ -610,6 +611,8 @@ public:
             const auto* packet=host_audit_+i*packet_words;
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
+            if(request_active_&&!partial_banks_.empty())
+                partial_banks_[i].last_miss=!memo_hit;
             if(token_operation_memo_){
                 const auto record=packet[2*slots+2];
                 need(packet[2*slots+1]<=1&&record<=catalog_.operation_memo_slots&&
@@ -741,6 +744,7 @@ public:
         // records. Admission rank is independent of process, capacity
         // and token position; no new persistent format is needed.
         const auto populated=roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
+        if(persistent_)persistent_->load_operation_heat(metadata);
         operation_slot_turn_.assign(count,UINT64_MAX);
         live_operation_records_=populated;
         for(std::size_t i=0;i<count;++i)if(metadata[count+i])operation_slot_turn_[i]=0;
@@ -1057,13 +1061,14 @@ public:
         request_active_=false;
         if(operation_scores_){
             const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
-            std::vector<std::uint32_t> scores(count);
-            ck(cudaMemcpy(scores.data(),operation_scores_,count*4,cudaMemcpyDeviceToHost));
-            // Only actual hits earn repeat protection. Marking every
-            // newly calculated result as a repeat pinned entire scans.
-            // Unused old entries age; touched entries survive this turn.
-            for(auto& score:scores)score=roots::rax2::operation_memo::retire_priority(score);
-            ck(cudaMemcpy(operation_scores_,scores.data(),count*4,cudaMemcpyHostToDevice));
+            std::vector<std::uint32_t> metadata(count*2);
+            ck(cudaMemcpy(metadata.data(),operation_scores_,count*8,cudaMemcpyDeviceToHost));
+            // Retain real reuse/age across process restarts as well as
+            // turns; fingerprints make the sidecar advisory per slot.
+            for(std::size_t i=0;i<count;++i)
+                metadata[i]=roots::rax2::operation_memo::retire_priority(metadata[i]);
+            ck(cudaMemcpy(operation_scores_,metadata.data(),count*4,cudaMemcpyHostToDevice));
+            if(persistent_)persistent_->save_operation_heat(metadata);
         }
         if(!catalog_.adaptive_backfill)return;
         if(ready_){
@@ -1186,7 +1191,7 @@ public:
         }
         return out;
     }
-    bool allocate_partial_candidates(){
+    bool allocate_partial_candidates(bool diagnostics=true){
         need(!active_&&!request_active_&&partial_banks_.empty(),"partial candidate boundary");
         if(!catalog_.partial_memo_budget||catalog_.compact)return false;
         const auto bytes=rt::routed_partial_memo_bytes(catalog_.specs.front().ready_plan);
@@ -1202,10 +1207,12 @@ public:
             if(result==cudaErrorMemoryAllocation){(void)cudaGetLastError();break;}
             ck(result);bank.view={ptr,bytes};partial_bytes_+=bytes;
             ck(cudaMemset(ptr,0,bytes));
-            ck(cudaEventCreate(&bank.begin));ck(cudaEventCreate(&bank.end));
+            if(diagnostics){ck(cudaEventCreate(&bank.begin));ck(cudaEventCreate(&bank.end));}
+            else bank.admitted=true;
         }
         std::cout<<"rax_hierarchical_candidates=yes bytes="<<partial_bytes_
-            <<" tensors="<<partial_bytes_/bytes<<" budget_bytes="<<catalog_.partial_memo_budget<<std::endl;
+            <<" tensors="<<partial_bytes_/bytes<<" budget_bytes="<<catalog_.partial_memo_budget
+            <<" mode="<<(diagnostics?"diagnostic":"live_integer_delta")<<std::endl;
         return partial_bytes_!=0;
     }
     void begin_partial_trial(bool candidate){

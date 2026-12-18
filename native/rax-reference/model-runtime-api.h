@@ -651,9 +651,26 @@ public:
                 }
             }
         }
+        // On a RootsMap with ample host headroom, begin immutable expert
+        // reads before loading core tensors instead of serializing two
+        // multi-GiB source passes. The worker owns a geometry snapshot.
+        const auto* serial_start=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
+        const auto early_memory=roots::rax2::dense_memory::sample(free_gpu());
+        const bool early_allowed=!routed_startup_verification_&&!catalog_.compact&&
+            !(serial_start&&std::string_view(serial_start)=="1")&&
+            std::filesystem::u8path(path).extension()==".rootsmap"&&early_memory.ram_valid&&
+            std::min(early_memory.ram_available,early_memory.commit_available)>=
+                policy::add_saturated(policy::add_saturated(catalog_.weight_bytes,catalog_.weight_bytes),8ull*1024*policy::mib);
+        std::future<std::unique_ptr<WorkerBacking>> early_backing;
+        const auto early_start=Clock::now();
+        if(early_allowed){
+            Catalog snapshot=catalog_;
+            early_backing=std::async(std::launch::async,[snapshot=std::move(snapshot),source=source_,path]{
+                return std::make_unique<WorkerBacking>(snapshot,source,path);
+            });
+        }
         // The actual loader remains authoritative; if expanded placement
-        // fails, release it and keep the original suffix. No omitted weights
-        // may be used outside the exact chosen catalog.
+        // fails, release it and keep the original suffix.
         auto start=Clock::now();
         try{
             loaded_=load_omitted(path,catalog_,mp);
@@ -664,6 +681,9 @@ public:
             }
         }catch(const std::exception& e){
             if(!expanded_placement)throw;
+            if(early_backing.valid()){
+                try{early_backing.get();}catch(const std::exception&){}
+            }
             loaded_=LoadedModel{};
             catalog_=std::move(original_catalog);mp=original_mp;
             std::cout<<"rax_paged_placement_retry=yes reason="<<e.what()<<std::endl;
@@ -674,6 +694,11 @@ public:
         std::cout<<"rax_paged_placement=yes gpu_layers="<<paged_gpu_layers_
             <<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
         const double model_load_ms=elapsed(start);
+        std::unique_ptr<WorkerBacking> completed_early;
+        if(early_backing.valid()&&early_backing.wait_for(std::chrono::milliseconds(0))==std::future_status::ready){
+            try{completed_early=early_backing.get();}
+            catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
+        }
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -704,7 +729,7 @@ public:
                 // full worst-case bytes, plus configurable OS headroom.
                 const auto memory=roots::rax2::dense_memory::sample(free_gpu());
                 const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
-                const auto reserve=policy::add_saturated(catalog_.weight_bytes,
+                const auto reserve=policy::add_saturated(completed_early?0:catalog_.weight_bytes,
                     reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
@@ -951,9 +976,21 @@ public:
         const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
         const auto overlap_start=Clock::now();
         using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
-        auto preload=[this,path]()->BackingResult{
+        auto preload=[this,path,&early_backing,&completed_early,early_start]()->BackingResult{
             const auto begin=Clock::now();
-            auto backing=std::make_unique<WorkerBacking>(catalog_,source_,path,
+            std::unique_ptr<WorkerBacking> backing=std::move(completed_early);
+            if(!backing&&early_backing.valid()){
+                try{backing=early_backing.get();}
+                catch(const std::exception& e){
+                    std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;
+                }
+            }
+            if(backing){
+                backing->attach_operation_memo(catalog_,persistent_.get());
+                std::cout<<"rax_early_expert_preload=yes overlapped_core_load=yes wall_ms="<<elapsed(early_start)<<std::endl;
+                return {std::move(backing),elapsed(begin)};
+            }
+            backing=std::make_unique<WorkerBacking>(catalog_,source_,path,
                 routed_startup_verification_?nullptr:persistent_.get());
             return {std::move(backing),elapsed(begin)};
         };
@@ -3064,6 +3101,8 @@ public:
                     std::cout<<"rax_api_qualification=skipped reason=normal_runtime startup_verification=no"<<std::endl;
                 }
             }
+            if(!routed_startup_verification_&&epoch.partial_memo_budget)
+                executor.allocate_partial_candidates(false);
             if(first_epoch&&persistent_)try{
                     // WorkerBacking owns the operation slab for the full
                     // model lifetime. Rebinding a GPU pool must not reread

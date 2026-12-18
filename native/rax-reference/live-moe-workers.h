@@ -4,7 +4,7 @@
 #pragma once
 #include <future>
 class WorkerBacking {
-    const Catalog& catalog_;
+    Catalog catalog_;
     std::shared_ptr<Source> source_;
     std::string path_;
     std::shared_ptr<mem::native_cuda_context> context_;
@@ -194,6 +194,27 @@ public:
             <<" logical_expert_bindings="<<ready_bindings_.size()
             <<" prepared_projection_plans="<<catalog_.specs.size()
             <<" rct_reencoded=no"<<std::endl;
+    }
+    void attach_operation_memo(const Catalog& catalog,roots::rax2::persist::Store* store){
+        need(!memo_ram_&&!catalog_.operation_memo_bytes&&catalog_.specs.size()==catalog.specs.size()&&
+            catalog_.weight_bytes==catalog.weight_bytes,"late operation memo backing geometry");
+        catalog_.operation_memo_bytes=catalog.operation_memo_bytes;
+        catalog_.operation_memo_slots=catalog.operation_memo_slots;
+        if(!catalog_.operation_memo_bytes)return;
+        mem::native_cuda_context::scope scope(*context_);
+        fabric_.add_device("memo",std::make_shared<mem::native_cuda_provider>(context_,true),catalog_.operation_memo_bytes);
+        memo_ram_=fabric_.allocate("memo",catalog_.operation_memo_bytes);
+        fabric_.with_allocations({{*memo_ram_,catalog_.operation_memo_bytes,true}},[&](const std::vector<mem::fabric::native_span>& spans){
+            auto* ram=dynamic_cast<mem::native_cuda_ram*>(spans.front().data);
+            need(ram&&ram->context()==context_.get(),"operation memo RAM provider");
+            auto* dst=ram->mapped_write(0,catalog_.operation_memo_bytes);
+            if(store)store->restore_operations(dst);
+            else std::memset(dst,0,mem::host_size(catalog_.operation_memo_bytes));
+            ram->finish_mapped_write();
+        });
+        std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
+            <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"
+            <<" restored_in_backing="<<(store?"yes":"no")<<" late_attach=yes"<<std::endl;
     }
     WorkerBacking(const WorkerBacking&)=delete;WorkerBacking& operator=(const WorkerBacking&)=delete;
     std::uint64_t source_bytes()const noexcept{return read_bytes_;}

@@ -105,7 +105,10 @@ ROOTS_MEMO_HD inline std::uint32_t admitted_priority(std::uint32_t priority){
 inline std::uint32_t retire_priority(std::uint32_t score)noexcept{
     if(score&observed_bit)return retention_value(score);
     if(!(score&priority_mask)||(score&age_mask)==age_mask)return 0;
-    return (score&priority_mask)|((score&age_mask)+age_step);
+    const auto age=(score&age_mask)+age_step;
+    // A previously reused record keeps its protection across one
+    // unrelated turn, then becomes an ordinary age-ranked candidate.
+    return (score&priority_mask)|age|(age==age_step?(score&repeat_bit):0u);
 }
 ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
         const std::uint32_t* scores,std::uint32_t priority,unsigned count){
