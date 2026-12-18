@@ -337,11 +337,20 @@ class ResidentModel {
         if(roots_rax_attention_mesh_enabled())arithmetic<<"|attention="<<roots_rax_attention_mesh_identity();
         else if(roots_rax_attention_enabled())arithmetic<<"|attention=recursive-v2-parallel";
         const auto suffix=arithmetic.str();
-        std::ostringstream owner_key;
-        owner_key<<"RAX-OPERATION-OWNER-V2|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor
-            <<'|'<<predictive<<'|'<<catalog_.compact<<'|'<<stride<<suffix;
-        const auto locator=persist::routing_identity(file_key,owner_key.str(),build);
-        const auto owner_dir=operation_owner_root_/"operation-owner-v2"/locator;
+        // Locate the owner independently of build/driver changes. A
+        // compatibility mismatch must be explicit, never a cache fork.
+        std::ostringstream geometry_key;
+        geometry_key<<"RAX-OPERATION-OWNER-V3|"<<predictive<<'|'<<stride;
+        for(const auto& spec:catalog_.specs)geometry_key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
+        const auto locator=persist::routing_identity(file_key,geometry_key.str(),"owner-v3");
+        std::ostringstream compatibility_key;
+        compatibility_key<<"RAX-OPERATION-COMPATIBILITY-V1|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor
+            <<'|'<<catalog_.compact;
+        for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
+            const auto* value=std::getenv(env);compatibility_key<<'|'<<env<<'='<<(value?value:"default");
+        }
+        const auto compatibility=persist::routing_identity(file_key,compatibility_key.str(),build);
+        const auto owner_dir=operation_owner_root_/"operation-owner-v3"/locator;
         fs::create_directories(owner_dir);
         operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
         auto chosen=operation_owner_->read();
@@ -360,6 +369,10 @@ class ResidentModel {
             operation_owner_explicit_=true;
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
+        if(chosen&&!operation_owner_explicit_&&chosen.compatibility!=compatibility)
+            throw std::runtime_error("RAX operation archive numerical build or kernel policy changed; refusing to fork cache. "
+                "To explicitly reuse your known-compatible archive, set ROOTS_RAX_REUSE_ARCHIVE to "+
+                persist::operation_archive_path(operation_owner_root_,chosen).string());
         if(!chosen){
             // Bootstrap against the original full-content identity so
             // an existing cache is opened in place, not copied/rekeyed.
@@ -398,6 +411,7 @@ class ResidentModel {
         if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
             throw std::runtime_error("existing RAX operation archive requires "+std::to_string(bytes)+
                 " bytes of mapped RAM; refusing to create a smaller cache. Free RAM or increase the explicit memo budget.");
+        chosen.compatibility=compatibility;
         operation_owner_ref_=chosen;
         slots=chosen.slots;
         std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
