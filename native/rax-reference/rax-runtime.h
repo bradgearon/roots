@@ -193,8 +193,8 @@ struct OperationMemoView{
     unsigned slots=0;
     // Optional zero-initialized per-slot device-local retention scores.
     std::uint32_t* reuse_scores=nullptr;
-    // Nonzero enables key-based scan-resistant admission. Zero keeps
-    // unconditional admission for qualification and low-level callers.
+    // 0: legacy unconditional admission; 1: ranked replacement;
+    // 2: preserve all records, bounded overflow probing, empty-only.
     std::uint32_t admission_priority=0;
     // Optional GPU-local directory, derived from the exact record header.
     // It only filters candidates; the complete key is still verified.
