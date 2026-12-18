@@ -1237,8 +1237,8 @@ private:
             // Leave final prompt token (and checkpoint boundary) serial.
             // Every earlier batch is one causal sequence, not independent
             // prompts, with the same omitted expert and attention hooks.
-            while(position+tail+1<input.size()){
-                const auto count=unsigned(std::min<std::size_t>(routed_prefill_width_,input.size()-position-tail));
+            while(input.size()-position>=tail+routed_prefill_width_){
+                const auto count=routed_prefill_width_;
                 std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
                 hook.decode_batch(context_.get(),batch.data(),count);
                 if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
@@ -2873,9 +2873,10 @@ public:
         bool exact=true;double serial_ms=0,batch_ms=0;
         unsigned tested=0;
         try{
-            for(const char* prompt:{"The quick brown fox jumps over the lazy dog.","Explain how a binary search finds an item in a sorted array."}){
+            for(const char* prompt:{"The quick brown fox jumps over the lazy dog. Explain how a computer can use memory, instructions, and arithmetic to perform a task. Describe the steps in simple terms and give a concrete example of each step.",
+                "Explain how a binary search finds an item in a sorted array. Start from the middle element and discuss the comparison, the remaining interval, the termination condition, and the reason that the running time is logarithmic."}){
                 auto ids=tokenize(prompt);
-                if(ids.size()<3||ids.size()+1>=capacity_)continue;
+                if(ids.size()<=routed_prefill_width_||ids.size()+1>=capacity_)continue;
                 reset();Hook serial(epoch,&executor);
                 auto start=Clock::now();const float* result=nullptr;
                 for(auto id:ids)result=decode(serial,id);
@@ -2887,9 +2888,8 @@ public:
                 reset();Hook batch(epoch,&executor);
                 start=Clock::now();
                 std::size_t at=0;
-                while(at+2<ids.size()){
-                    const auto count=unsigned(std::min<std::size_t>(routed_prefill_width_,ids.size()-at-1));
-                    if(count<2)break;
+                while(ids.size()-at>routed_prefill_width_){
+                    const auto count=routed_prefill_width_;
                     batch.decode_batch(context_.get(),ids.data()+at,count);
                     if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
                     at+=count;tested+=count;
@@ -2904,7 +2904,7 @@ public:
             exact=false;std::cerr<<"rax_routed_prefill_trial_failed="<<e.what()<<std::endl;
         }
         reset();
-        routed_prefill_qualified_=exact&&tested&&batch_ms<serial_ms;
+        routed_prefill_qualified_=exact&&tested>=routed_prefill_width_*2&&batch_ms<serial_ms;
         std::cout<<"rax_routed_prefill_qualification="<<(routed_prefill_qualified_?"admitted":"disabled")
             <<" width="<<routed_prefill_width_<<" exact_logits="<<(exact&&tested?"yes":"no")
             <<" tested_tokens="<<tested<<" serial_ms="<<serial_ms<<" batch_ms="<<batch_ms<<std::endl;
@@ -3046,6 +3046,10 @@ public:
             <<" prompt_memo_reused_tokens="<<memo_reused_tokens_
             <<" persistent_cache="<<(persistent_?"yes":"no")
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
+            <<" routed_prefill_width="<<(routed_prefill_qualified_?routed_prefill_width_:1)
+            <<" canonical_index_enabled="<<(native_index_&&native_index_->healthy()?"yes":"no")
+            <<" segment_memo_enabled="<<(segment_memo_&&segment_memo_->healthy()?"yes":"no")
+            <<" operation_restore_active="<<(executor.operation_restore_active()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
             <<" persistent_operation_records_imported="<<executor.imported_operations()
             <<" persistent_operation_records_indexed="<<(persistent_?persistent_->operation_restore_report().indexed:0)
