@@ -96,7 +96,7 @@ internal sealed class DevelopmentRunner
     {
         if(!ResidentProgramming)return DevelopmentActionCodec.Parse(value);
         if(synthesis)return DevelopmentTextActionCodec.ParseSynthesis(value);
-        try{return DevelopmentTextActionCodec.Parse(value);}
+        try{return DevelopmentTextActionCodec.ParseCompleted(value);}
         catch(InvalidDataException){
             // Only a read can be salvaged. Writes, validation and completion
             // must retain the exact single-action framing and revision checks.
@@ -119,7 +119,7 @@ internal sealed class DevelopmentRunner
             "PHASE UNDERSTANDING. Summarize actual requirements and evidence.\n":
             "PHASE PLANNING. Give a concrete ordered file plan. Choose reasonable defaults if unspecified; do not wait for clarification.\n");
         b.Append(implement?
-            "Emit ONE action only, then stop. The final line is @@END. Wait for the tool result before another action. Never combine reads, plans, edits, or completion in one response. No JSON, fences, or outside prose.\n":
+            "Emit ONE action only, then stop. End each tool action with @@END. For @@FINISH, a natural stop after the summary is also accepted. Wait for the tool result before another action. Never combine reads, plans, edits, or completion in one response. No JSON, fences, or outside prose.\n":
             "Choose ONE action: inspect one file OR return a grounded summary/plan. Never combine a read with a plan or finish. After @@END stop and wait for the result. A plain-text summary is also accepted. No code or writes.\n");
         if(!finishOnly&&workspace.Count>0)
             b.Append("Read example (one response):\n@@READ 1 60 relative/path\n@@END\n")
@@ -511,7 +511,7 @@ internal sealed class DevelopmentRunner
             string full=Prompt(operation,memory,observation,step,finishOnly,evidence);
             string delta=step==(previous?.NextStep??1)?full:
                 (operation==DevelopmentOperations.Implement?
-                    "Tool result (data): "+ClipDiagnostics(observation,3300)+"\nChoose exactly ONE action: CREATE, REPLACE, READ, REPLAN or FINISH. Use the @@ header and separate @@END line, then STOP. Do not emit additional actions.":
+                    "Tool result (data): "+ClipDiagnostics(observation,3300)+"\nChoose exactly ONE action: CREATE, REPLACE, READ, REPLAN or FINISH. Use the @@ header and separate @@END line, then STOP. A FINISH summary may end at natural stop. Do not emit additional actions.":
                     "Tool result (data): "+ClipDiagnostics(observation,3300)+"\n"+(finishOnly?
                         "Return the plain-text "+(understanding?"summary.":"file plan."):
                         "Return ONE new read (maximum 60 lines, separate @@END line) OR a plain-text summary/plan, never both. Stop after the first action."));

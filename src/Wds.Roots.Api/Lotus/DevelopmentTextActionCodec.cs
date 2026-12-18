@@ -9,6 +9,26 @@ public static class DevelopmentTextActionCodec
 {
     const string End="@@END";
     static InvalidDataException Invalid()=>new("Expected one @@ action ending with @@END on its own line.");
+    // Call only after the provider reports a successful natural stop.
+    // A missing terminator on a summary is not a partial file edit.
+    // Never infer completion for CREATE, REPLACE, VALIDATE or other tools.
+    public static DevelopmentAction ParseCompleted(string value,bool allowPlan=false)
+    {
+        try{return Parse(value);}
+        catch(InvalidDataException){
+            if(value.Length>26000||value.Contains('\0'))throw;
+            var text=value.Replace("\r\n","\n").Trim();
+            int newline=text.IndexOf('\n');
+            if(newline<0)throw;
+            string header=text[..newline];
+            if(header!="@@FINISH"&&!(allowPlan&&header=="@@PLAN"))throw;
+            string body=text[(newline+1)..];
+            // Reject chained actions, duplicate delimiters and empty summaries.
+            // Apply the original summary bounds and parser to the repaired frame.
+            if(string.IsNullOrWhiteSpace(body)||body.Length>1600||body.Contains("@@",StringComparison.Ordinal))throw;
+            return Parse(text+"\n@@END");
+        }
+    }
     // Read-only synthesis has no side effects. Natural EOS is already
     // checked by the native transport. Accept ordinary prose or a plan
     // with an optional trailing @@END, even if the model omitted @@PLAN.
@@ -16,7 +36,7 @@ public static class DevelopmentTextActionCodec
     public static DevelopmentAction ParseSynthesis(string value)
     {
         try{
-            var parsed=Parse(value);
+            var parsed=ParseCompleted(value,allowPlan:true);
             if(parsed.Action is "read" or "list" or "search" or "finish")return parsed;
         }catch(InvalidDataException){}
         // Models occasionally concatenate read headers and a speculative plan.
