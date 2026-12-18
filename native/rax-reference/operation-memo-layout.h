@@ -10,6 +10,10 @@ namespace roots::rax2::operation_memo {
 inline constexpr std::uint32_t valid_word=0x4d454d31u;
 inline constexpr unsigned max_records=UINT32_MAX; // representable device index, not a cache policy
 inline constexpr unsigned max_ways=4;
+// Mode 2 is the non-destructive resident operation table policy.
+// The original primary bucket stays first for on-disk compatibility.
+inline constexpr unsigned preserve_admission=2;
+inline constexpr unsigned preserve_ways=32;
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
 ROOTS_MEMO_HD inline std::uint32_t mix(std::uint32_t value,unsigned index){
@@ -28,6 +32,19 @@ ROOTS_MEMO_HD inline Bucket bucket(std::uint32_t hash,unsigned count){
     const unsigned sets=1+(count-1)/max_ways;
     const unsigned first=(hash%sets)*max_ways;
     return {first,count-first<max_ways?count-first:max_ways};
+}
+// Probe the original bucket first, then a bounded contiguous overflow
+// neighborhood. Existing four-way records remain reachable in place.
+// No modulo overflow at UINT32_MAX, and each slot is visited once.
+ROOTS_MEMO_HD inline unsigned probe_width(Bucket b,unsigned count,unsigned mode){
+    return mode==preserve_admission?(count<preserve_ways?count:preserve_ways):b.width;
+}
+ROOTS_MEMO_HD inline unsigned probe_slot(Bucket b,unsigned way,unsigned count){
+    const auto tail=count-b.first;
+    return way<tail?b.first+way:way-tail;
+}
+ROOTS_MEMO_HD inline unsigned miss_admission(unsigned mode,unsigned empty,unsigned count){
+    return mode==preserve_admission?empty:count;
 }
 // A small independent fingerprint avoids full mapped-RAM comparisons
 // on ordinary misses. It is NOT sufficient for a hit.
