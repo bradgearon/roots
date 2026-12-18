@@ -107,6 +107,7 @@ public:
             need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;
         }
         const auto one=catalog_.specs.front().expert_bytes;
+        const bool striped=std::filesystem::path(path_).extension()==".rootsmap";
         const auto start=Clock::now();
         std::vector<mem::fabric::native_binding> fill;
         for(const auto& spec:catalog_.specs){
@@ -134,11 +135,17 @@ public:
             auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
             need(ram&&ram->context()==context_.get()&&!r.offset&&r.length==spec.weight_bytes,"worker RAM slab");
             auto* base=static_cast<std::uint8_t*>(ram->mapped_write(0,r.length));
-            // Eight contiguous experts per read job; the stable Source
-            // uses bounded 8 MiB internal reads. No disk bandwidth claim.
-            for(unsigned e=0;e<spec.experts;e+=8)
-                jobs.push_back({spec.offset+e*one,std::min<unsigned>(8,spec.experts-e)*one,base+mem::host_size(e*one)});
+            // Feed the RootsMap's per-shard completion queues with
+            // larger contiguous ranges. Eight-expert jobs repeatedly
+            // drained the inner queues before issuing the next range.
+            // Raw GGUF retains the prior bounded buffered reader path.
+            const unsigned batch=striped?64u:8u;
+            for(unsigned e=0;e<spec.experts;e+=batch)
+                jobs.push_back({spec.offset+e*one,std::min<unsigned>(batch,spec.experts-e)*one,base+mem::host_size(e*one)});
         }
+        // Physical-order reads improve locality even when projection
+        // catalog order differs from the original tensor layout.
+        if(striped)std::sort(jobs.begin(),jobs.end(),[](const Job& a,const Job& b){return a.offset<b.offset;});
         std::atomic<std::size_t> next{0},done{0};
         std::atomic<std::uint64_t> bytes{0};
         std::atomic<bool> stop{false};
@@ -177,7 +184,7 @@ public:
     const double preload_ms=elapsed(start);
     std::cout<<"rax_moe_worker_preload=yes read_workers="<<reader_count<<" read_jobs="<<read_jobs
         <<" source_bytes="<<read_bytes<<" ram_resident_bytes="<<catalog_.weight_bytes
-        <<" wall_ms="<<preload_ms<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
+        <<" wall_ms="<<preload_ms<<" experts_per_read="<<(striped?64:8)<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
         read_bytes_=stored_bytes_=read_bytes;preload_ms_=preload_ms;
         ready_bindings_.reserve(catalog_.specs.size()*catalog_.experts());
         for(std::size_t i=0;i<slabs_.size();++i)

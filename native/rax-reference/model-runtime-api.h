@@ -283,9 +283,15 @@ class ResidentModel {
         // Raw CLI execution needs neither a Jinja render nor a synthetic chat
         // prompt at startup. The HTTP chat service retains its capability probe.
         if(const auto* skip=std::getenv("ROOTS_RAX_SKIP_CHAT_PROBE");skip&&std::string_view(skip)=="1")return;
-        // Run once, before the API exposes status. Do not repeatedly
-        // parse a Jinja program on every idle status poll. This sample
-        // is not request content, so bounded error details are useful.
+        // Advertise the actual embedded template; render the user's real
+        // conversation on demand. Synthetic render/tokenization is only
+        // useful in the explicitly requested diagnostic run.
+        if(!routed_startup_verification_){
+            const auto* source=llama_model_chat_template(loaded_.model.get(),nullptr);
+            chat_template_ok_=source&&*source;
+            std::cout<<"rax_chat_template_probe=skipped reason=use_model_metadata template_present="<<(chat_template_ok_?"yes":"no")<<std::endl;
+            return;
+        }
         try{
             const auto rendered=roots::rax2::chat::render(loaded_.model.get(),"Hello.");
             const auto ids=tokenize_formatted(rendered);
@@ -974,8 +980,10 @@ public:
         std::future<BackingResult> pending;
         if(parallel)pending=std::async(std::launch::async,preload);
         const auto guard_start=Clock::now();
-        guard_stock(loaded_.model.get());
-        const double guard_ms=elapsed(guard_start);
+        // Synthetic negative decode belongs to explicit diagnostics, not
+        // model startup. Real requests keep the scheduler's omission guard.
+        if(routed_startup_verification_)guard_stock(loaded_.model.get());
+        const double guard_ms=routed_startup_verification_?elapsed(guard_start):0.0;
         const auto context_start=Clock::now();
         // Explicit opt-in during GPU validation; leave the proven fixed
         // context path unchanged for ordinary existing deployments.

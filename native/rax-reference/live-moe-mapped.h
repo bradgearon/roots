@@ -356,7 +356,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=preserve_existing_empty_only overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=adaptive_cross_request overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -477,7 +477,7 @@ public:
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
-                request_active_?roots::rax2::operation_memo::preserve_admission:0u,
+                request_active_?roots::rax2::operation_memo::adaptive_admission:0u,
                 operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
@@ -1062,15 +1062,10 @@ public:
             const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             std::vector<std::uint32_t> scores(count);
             ck(cudaMemcpy(scores.data(),operation_scores_,count*4,cudaMemcpyDeviceToHost));
-            // Preserve results observed or learned this turn for the
-            // next turn. A subsequent unused turn ages them normally.
-            // This is a RAM admission policy only, not a numerical change.
-            for(auto& score:scores){
-                namespace om=roots::rax2::operation_memo;
-                if((score&om::observed_bit)&&(score&om::priority_mask))
-                    score=om::repeat_bit|om::retention_value(score);
-                else score=om::retire_priority(score);
-            }
+            // Only actual hits earn repeat protection. Marking every
+            // newly calculated result as a repeat pinned entire scans.
+            // Unused old entries age; touched entries survive this turn.
+            for(auto& score:scores)score=roots::rax2::operation_memo::retire_priority(score);
             ck(cudaMemcpy(operation_scores_,scores.data(),count*4,cudaMemcpyHostToDevice));
         }
         if(!catalog_.adaptive_backfill)return;
