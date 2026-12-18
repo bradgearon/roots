@@ -29,13 +29,14 @@ int main()try{
         persist::Store writer(dir,slots,stride,1024,learner.profile_bytes());
         need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
         need(writer.operation(0,three.data())); // latest version wins
+        need(writer.op_submitted()==3);
         need(writer.kv(tokens,kv.data(),kv.size())&&writer.kv(tokens2,kv2.data(),kv2.size()));
         need(writer.profile(learner.profile()));
         // A new mapped epoch can restore the same table while its owner
         // remains alive, without waiting for Store destruction.
         std::array<std::uint8_t,slots*stride> live_restore{};
         writer.restore_operations(live_restore.data());
-        need(writer.op_restored()==2);
+        need(writer.op_restored()==2&&writer.op_saved()==3);
         need(std::equal(three.begin(),three.end(),live_restore.begin()));
         need(std::equal(two.begin(),two.end(),live_restore.begin()+5*stride));
     } // flush and close before reopening
@@ -62,6 +63,33 @@ int main()try{
         restored_profile.begin();restored_profile.observe(0,from,8);restored_profile.observe(1,to,8);
         need(restored_profile.predict()[128+40]>0&&restored_profile.predict()[128+39]==0);
         restored_profile.finish();
+    }
+    // Restore a densely populated archive in large contiguous runs.
+    // Empty slots must be cleared even when destination RAM is dirty.
+    {
+        constexpr std::size_t count=2048,record_bytes=4096;
+        const auto root=dir/"bulk";
+        std::vector<std::uint8_t> expected(count*record_bytes,0);
+        std::size_t occupied=0;
+        {
+            persist::Store writer(root,count,record_bytes,0,0);
+            for(std::size_t i=0;i<count;++i){
+                if(i%101==0)continue;
+                auto* row=expected.data()+i*record_bytes;
+                std::fill(row,row+record_bytes,std::uint8_t(1+i%251));
+                need(writer.operation(i,row,true));++occupied;
+            }
+            need(writer.op_submitted()==occupied);
+        }
+        {
+            persist::Store reader(root,count,record_bytes,0,0);
+            std::vector<std::uint8_t> actual(expected.size(),0xcc);
+            reader.restore_operations(actual.data());
+            const auto& report=reader.operation_restore_report();
+            need(reader.op_restored()==occupied&&report.indexed==occupied&&report.rejected==0);
+            need(actual==expected);
+            need(report.read_calls<occupied/10&&report.payload_read_bytes<=expected.size());
+        }
     }
     // Runtime capacity changes must choose and pin the populated
     // compatible archive, not create a new sibling at the latest size.
