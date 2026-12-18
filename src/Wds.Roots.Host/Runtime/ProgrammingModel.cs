@@ -7,7 +7,10 @@ namespace Wds.Roots.Host.Runtime;
 // mapping's binary CPU(0)/GPU(99) selector.
 internal sealed record ProgrammingModel(string HostPath,string ModelPath)
 {
-    internal const string DefaultPath=@"R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf";
+    internal const string DefaultPath=@"R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf.rootsmap";
+    const string PreviousDefault=@"R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf";
+    internal static bool SupportedPath(string path)=>Path.GetExtension(path).Equals(".gguf",StringComparison.OrdinalIgnoreCase)||
+        Path.GetExtension(path).Equals(".rootsmap",StringComparison.OrdinalIgnoreCase);
     internal static ProgrammingModel Resolve(IntelligenceMappings mappings)
     {
         var saved=mappings.Resolve(IntelligenceNeeds.DevelopmentSpark);
@@ -15,9 +18,12 @@ internal sealed record ProgrammingModel(string HostPath,string ModelPath)
             ?configured:(RootsRuntimeExecutable.IsRoots(saved?.EnginePath)||RootsRaxPipeProcess.IsHost(saved?.EnginePath))&&
                 !string.IsNullOrWhiteSpace(saved?.ModelPath)?saved.ModelPath:DefaultPath;
         model=Path.GetFullPath(model);
-        if(!File.Exists(model))throw new FileNotFoundException("Programming model not found. Set ROOTS_LAGUNA_MODEL to an installed GGUF.",model);
-        if(!Path.GetExtension(model).Equals(".gguf",StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Programming requires a local GGUF.");
+        // Migrate the former built-in Laguna mapping, not an explicit
+        // environment override or a separately selected model.
+        if(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ROOTS_LAGUNA_MODEL"))&&
+            string.Equals(model,PreviousDefault,StringComparison.OrdinalIgnoreCase))model=DefaultPath;
+        if(!File.Exists(model))throw new FileNotFoundException("Programming model not found. Set ROOTS_LAGUNA_MODEL to an installed GGUF or RootsMap.",model);
+        if(!SupportedPath(model))throw new ArgumentException("Programming requires a local GGUF or RootsMap.");
         return new(RootsRaxPipeProcess.ResolveHost(),model);
     }
 
