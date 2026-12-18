@@ -167,7 +167,7 @@ class ResidentModel {
     }
     roots::rax2::persist::OperationOwnerRef operation_owner_ref_;
     std::filesystem::path operation_owner_root_;
-    bool operation_owner_explicit_=false;
+    bool operation_owner_explicit_=false,operation_owner_rebind_=false;
     std::filesystem::path operation_import_archive_;
     std::string operation_family_identity_;
     unsigned operation_import_slots_=0;
@@ -354,7 +354,10 @@ class ResidentModel {
         for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
             const auto* value=std::getenv(env);compatibility_key<<'|'<<env<<'='<<(value?value:"default");
         }
-        const auto compatibility=persist::routing_identity(file_key,compatibility_key.str(),build);
+        const auto legacy_compatibility=persist::routing_identity(file_key,compatibility_key.str(),build);
+        const auto compatibility=persist::routing_identity(file_key,compatibility_key.str(),persist::operation_contract_id);
+        const auto* accept=std::getenv("ROOTS_RAX_ACCEPT_CACHE_UPGRADE");
+        const bool accept_upgrade=accept&&std::string_view(accept)=="1";
         const auto owner_dir=operation_owner_root_/"operation-owner-v3"/locator;
         fs::create_directories(owner_dir);
         operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
@@ -364,6 +367,7 @@ class ResidentModel {
         // cannot prove model/build compatibility from file size alone.
         // Only a user-selected known-good archive can override the pin.
         if(const auto* reuse=std::getenv("ROOTS_RAX_REUSE_ARCHIVE");reuse&&*reuse){
+            need(!accept_upgrade,"select either a pinned cache upgrade or an explicit archive, not both");
             const fs::path candidate(reuse);
             const auto slot_name=candidate.parent_path().filename().string();
             need(slot_name.starts_with("slots-"),"ROOTS_RAX_REUSE_ARCHIVE requires an operation slots-N/model.rax archive");
@@ -374,10 +378,22 @@ class ResidentModel {
             operation_owner_explicit_=true;
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
-        if(chosen&&!operation_owner_explicit_&&chosen.compatibility!=compatibility)
-            throw std::runtime_error("RAX operation archive numerical build or kernel policy changed; refusing to fork cache. "
-                "To explicitly reuse your known-compatible archive, set ROOTS_RAX_REUSE_ARCHIVE to "+
-                persist::operation_archive_path(operation_owner_root_,chosen).string());
+        if(accept_upgrade&&!already_pinned)
+            throw std::runtime_error("No pinned RAX operation archive to upgrade.");
+        if(chosen&&!operation_owner_explicit_&&chosen.compatibility!=compatibility){
+            // A legacy owner created by the same exact binary is proven
+            // compatible. Other legacy owners lack a source manifest;
+            // only an explicit, one-time approval of this existing pin
+            // may rebind them. Do not silently trust unrelated arithmetic.
+            const bool same_binary=chosen.compatibility==legacy_compatibility;
+            if(!same_binary&&!accept_upgrade)
+                throw std::runtime_error("RAX operation archive compatibility changed (not a corruption check). "
+                    "Archive preserved: "+persist::operation_archive_path(operation_owner_root_,chosen).string()+
+                    ". If this was a compatible update, rerun the same command once with --accept-cache-upgrade.");
+            operation_owner_rebind_=true;
+            std::cout<<"rax_operation_owner_upgrade=pending reason="<<(same_binary?"same_legacy_binary":"explicit_pinned_approval")
+                <<" archive="<<persist::operation_archive_path(operation_owner_root_,chosen)<<std::endl;
+        }
         if(!chosen){
             // Bootstrap against the original full-content identity so
             // an existing cache is opened in place, not copied/rekeyed.
@@ -895,7 +911,7 @@ public:
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
-                if(operation_owner_&&operation_owner_ref_){
+                if(operation_owner_&&operation_owner_ref_&&!operation_owner_rebind_){
                     operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_);
                     std::cout<<"rax_operation_owner_pinned=yes archive="<<persistent_->archive_path()<<std::endl;
                 }
@@ -923,6 +939,9 @@ public:
                 }
                 std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")
                     <<" numerical_build="<<(numerical_build.empty()?std::string_view("whole_host"):numerical_build)
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+                    <<" operation_contract="<<roots::rax2::persist::operation_contract_id
+#endif
                     <<" memo_slots_per_tensor="<<catalog_.operation_memo_slots<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
                 // Keep the actual filesystem path readable even when it
                 // contains spaces. The protocol status uses the hex key.
@@ -3060,6 +3079,17 @@ public:
                     // model lifetime. Rebinding a GPU pool must not reread
                     // the disk or overwrite newer live records.
                     if(routed_startup_verification_)executor.restore_operations();
+                    if(operation_owner_rebind_){
+                        const auto& report=persistent_->operation_restore_report();
+                        need(report.rejected==0&&report.unreadable_index_words==0&&
+                            report.indexed==persistent_->op_restored(),
+                            "RAX cache upgrade rejected: archive integrity or restore coverage failed; previous pin retained");
+                        operation_owner_->pin(operation_owner_ref_,true);
+                        operation_owner_rebind_=false;
+                        std::cout<<"rax_operation_owner_upgrade=accepted archive="<<persistent_->archive_path()
+                            <<" restored_records="<<persistent_->op_restored()<<" compatibility="<<operation_owner_ref_.compatibility
+                            <<" record_integrity=checked"<<std::endl;
+                    }
                     if(first_epoch&&operation_import_slots_&&!operation_import_archive_.empty()){
                         try{
                             roots::rax2::persist::IndexedArchive old(operation_import_archive_,
