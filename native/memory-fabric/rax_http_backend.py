@@ -94,14 +94,15 @@ class RaxDecoder:
         # Model-scoped routing heat is persistent by default on Windows.
         # Respect explicit per-process environments and an explicit opt-out.
         env = dict(os.environ if env is None else env)
-        if (os.name == "nt" and command is None and
-                "ROOTS_RAX_PERSIST_DIR" not in env and not env.get("ROOTS_RAX_PERSIST_ARCHIVE")
-                and env.get("LOCALAPPDATA")):
-            env["ROOTS_RAX_PERSIST_DIR"] = os.path.join(env["LOCALAPPDATA"], "Roots", "RaxModelCache", "v1")
+        # The native host resolves its model-local .conf before falling
+        # back to LOCALAPPDATA. Do not mask it with a synthesized override.
+        native_default_persistence = (os.name == "nt" and command is None and
+                "ROOTS_RAX_PERSIST_DIR" not in env and not env.get("ROOTS_RAX_PERSIST_ARCHIVE"))
         self.requested_elastic=command is None and env.get("ROOTS_RAX_KV_VMM")=="1"
         self.requested_attention=env.get("ROOTS_RAX_ATTENTION") if command is None else None
         self.requested_memo=command is None and env.get("ROOTS_RAX_OPERATION_MEMO_MIB") not in (None,"","0")
         self.persistent_requested = bool(
+            native_default_persistence or
             (env.get("ROOTS_RAX_PERSIST_DIR") not in (None, "", "0")) or env.get("ROOTS_RAX_PERSIST_ARCHIVE"))
         # Ctrl+C belongs to the parent. The child should retire its
         # CUDA leases and finish its write queue on the explicit quit.

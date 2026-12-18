@@ -314,6 +314,13 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
+        const auto path=std::filesystem::u8path(argv[2]);
+        need(std::filesystem::is_regular_file(path),"model file not found");
+        (void)roots::rax2::model_cache_config::kind(path);
+        roots::rax2::model_cache_config::apply(path);
+        return 0;
+    }
     if(argc==2&&std::string_view(argv[1])=="--verify-kv-vmm")return verify_kv_vmm();
     if((argc==4||argc==5)&&std::string_view(argv[1])=="--verify-model-cache")
         return rax_page::diagnostic::run(argv[2],arg_uint(argv[3],1,unsigned(INT32_MAX)),argc==5?argv[4]:nullptr);
