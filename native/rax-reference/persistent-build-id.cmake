@@ -1,18 +1,63 @@
 # Hash actual linked libraries rather than the timestamped host PE.
-# Any numerical library change is conservative invalidation, even when
-# it is semantically compatible. Host-only storage edits do not affect it.
+# Preserve the full binary fingerprint for diagnostics and legacy owners.
+# In-tree RAX runtime compatibility instead uses its numerical source
+# contract, not the incidental object/library bytes from a rebuild.
+# Other linked libraries and prebuilt runtimes retain conservative hashes.
 string(REPLACE "|" ";" libraries "${LIBRARIES}")
 set(inventory "RAX-NUMERICAL-BUILD-1|${BUILD_SETTINGS}")
+set(contract "RAX-OPERATION-SOURCE-CONTRACT-1|${BUILD_SETTINGS}|${RUNTIME_SETTINGS}")
 foreach(lib IN LISTS libraries)
   if(NOT EXISTS "${lib}")
     message(FATAL_ERROR "RAX numerical identity missing linked library: ${lib}")
   endif()
   file(SHA256 "${lib}" digest)
   string(APPEND inventory "|${digest}")
+  if(NOT IN_TREE_RUNTIME OR NOT lib STREQUAL RUNTIME_LIBRARY)
+    string(APPEND contract "|${digest}")
+  endif()
 endforeach()
+if(IN_TREE_RUNTIME)
+  # Hash the checked-in runtime and every quoted local dependency. The
+  # generated NVRTC source is derived from the generator + these inputs.
+  # QualificationRetry is diagnostic scheduling only: it cannot change
+  # the projection arithmetic, exact key, output or record geometry.
+  set(pending rax-runtime.cu native-executable-cache.cmake
+    native-fused-projection.cuh native-fused-dense.cuh native-fused-glu.cuh)
+  set(visited "")
+  while(pending)
+    list(POP_FRONT pending name)
+    if(name IN_LIST visited)
+      continue()
+    endif()
+    list(APPEND visited "${name}")
+    if(name STREQUAL "native-qualification-retry.h" OR name STREQUAL "rax-native-source.h")
+      continue()
+    endif()
+    if(NOT EXISTS "${CORE}/${name}")
+      message(FATAL_ERROR "RAX source contract missing dependency: ${name}")
+    endif()
+    file(STRINGS "${CORE}/${name}" includes REGEX "^[ \t]*#[ \t]*include[ \t]+\"[^\"]+\"")
+    get_filename_component(parent "${CORE}/${name}" DIRECTORY)
+    foreach(line IN LISTS includes)
+      string(REGEX REPLACE "^[^\"]*\"([^\"]+)\".*$" "\\1" relative "${line}")
+      get_filename_component(absolute "${parent}/${relative}" ABSOLUTE)
+      file(RELATIVE_PATH child "${CORE}" "${absolute}")
+      list(APPEND pending "${child}")
+    endforeach()
+  endwhile()
+  list(SORT visited)
+  foreach(name IN LISTS visited)
+    if(name STREQUAL "native-qualification-retry.h" OR name STREQUAL "rax-native-source.h")
+      continue()
+    endif()
+    file(SHA256 "${CORE}/${name}" digest)
+    string(APPEND contract "|runtime:${name}=${digest}")
+  endforeach()
+endif()
 foreach(name live-moe-runtime.h live-runtime-common.h ready-rcp.h ready-rcp-reader.h prompt-memo.h rax-plan.h rax-runtime.h)
   file(SHA256 "${CORE}/${name}" digest)
   string(APPEND inventory "|${name}=${digest}")
+  string(APPEND contract "|${name}=${digest}")
 endforeach()
 # The compiled numerical archive includes operation-memo-layout.h.
 # The model key includes the actual selected tensor identities and geometry.
@@ -27,6 +72,8 @@ math(EXPR count "${last}-${first}")
 string(SUBSTRING "${mapped}" ${first} ${count} dispatch)
 string(SHA256 digest "${dispatch}")
 string(APPEND inventory "|dispatch=${digest}")
+string(APPEND contract "|dispatch=${digest}")
+string(SHA256 operation_contract_id "${contract}")
 # The resident host sequence ABI must also be bumped for a semantic
 # change to reset/capture/restore/decode state outside these dependencies.
 string(SHA256 id "${inventory}")
@@ -40,7 +87,8 @@ endforeach()
 string(SHA256 dense_id "${dense_inventory}")
 get_filename_component(dir "${OUTPUT}" DIRECTORY)
 file(MAKE_DIRECTORY "${dir}")
-file(WRITE "${OUTPUT}.tmp" "#pragma once\nnamespace roots::rax2::persist { inline constexpr char numerical_build_id[] = \"${id}\"; inline constexpr char dense_numerical_build_id[] = \"${dense_id}\"; }\n")
+file(WRITE "${OUTPUT}.tmp" "#pragma once\nnamespace roots::rax2::persist { inline constexpr char numerical_build_id[] = \"${id}\"; inline constexpr char dense_numerical_build_id[] = \"${dense_id}\"; inline constexpr char operation_contract_id[] = \"${operation_contract_id}\"; }\n")
 configure_file("${OUTPUT}.tmp" "${OUTPUT}" COPYONLY)
 file(REMOVE "${OUTPUT}.tmp")
 message(STATUS "RAX numerical build identity: ${id}")
+message(STATUS "RAX operation compatibility contract: ${operation_contract_id}")

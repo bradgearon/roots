@@ -558,6 +558,7 @@ if(ROOTS_LLAMA_RAX_PROBE)
   target_compile_definitions(roots-rax-chat PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(roots-rax-chat PRIVATE llama roots-rct-jinja)
   target_link_libraries(roots-rax-host PRIVATE roots-rax-chat)
+  set(rax_in_tree_runtime OFF)
   if(ROOTS_LLAMA_RAX_RUNTIME_LIB)
     if(NOT IS_ABSOLUTE "${ROOTS_LLAMA_RAX_RUNTIME_LIB}" OR NOT EXISTS "${ROOTS_LLAMA_RAX_RUNTIME_LIB}" OR IS_DIRECTORY "${ROOTS_LLAMA_RAX_RUNTIME_LIB}")
       message(FATAL_ERROR "ROOTS_LLAMA_RAX_RUNTIME_LIB must identify an existing absolute static-library file; build roots-rax-runtime in the standalone tree first")
@@ -581,6 +582,7 @@ if(ROOTS_LLAMA_RAX_PROBE)
     target_link_libraries(rax-live-probe PRIVATE roots-rax-live-numerics)
     target_link_libraries(roots-rax-host PRIVATE roots-rax-live-numerics)
     set(rax_numerical_runtime "$<TARGET_FILE:roots-rax-live-numerics>")
+    set(rax_in_tree_runtime ON)
   endif()
   # A prebuilt static runtime may contain the native cache implementation.
   target_link_libraries(rax-live-probe PRIVATE CUDA::nvrtc)
@@ -606,6 +608,9 @@ if(ROOTS_LLAMA_RAX_PROBE)
         "-DCORE=${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference"
         "-DLIBRARIES=$<TARGET_FILE:llama>|$<TARGET_FILE:ggml>|$<TARGET_FILE:ggml-base>|$<TARGET_FILE:ggml-cpu>|$<TARGET_FILE:ggml-cuda>|${rax_numerical_runtime}"
         "-DBUILD_SETTINGS=${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}|$<CONFIG>|${CMAKE_CUDA_ARCHITECTURES}|${CUDAToolkit_VERSION}"
+        "-DIN_TREE_RUNTIME=${rax_in_tree_runtime}"
+        "-DRUNTIME_LIBRARY=${rax_numerical_runtime}"
+        "-DRUNTIME_SETTINGS=${CMAKE_CUDA_COMPILER_ID}|${CMAKE_CUDA_COMPILER_VERSION}|${CMAKE_CUDA_FLAGS}|${CMAKE_CUDA_FLAGS_DEBUG}|${CMAKE_CUDA_FLAGS_RELEASE}|${CMAKE_CUDA_FLAGS_RELWITHDEBINFO}|${CMAKE_CUDA_FLAGS_MINSIZEREL}|${ROOTS_RAX_NATIVE_EXECUTABLE_CACHE}|NOMINMAX|WIN32_LEAN_AND_MEAN|ROOTS_LLAMA_LIVE_GRAPH|ROOTS_LLAMA_WEIGHT_VMM"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/../rax-reference/persistent-build-id.cmake"
       VERBATIM)
     add_dependencies(rax-persistent-build-identity llama ggml ggml-base ggml-cpu ggml-cuda)

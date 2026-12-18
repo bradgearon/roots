@@ -45,12 +45,13 @@ struct Options {
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
+    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
+        <<"  --accept-cache-upgrade  Rebind the existing pinned archive once after a known-compatible update.\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
@@ -88,6 +89,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--rax"){auto v=value();if(v!=L"plan"&&v!=L"all")throw std::runtime_error("raw RAX requires --rax plan or all");}
         else if(!assigned&&key==L"--check-args")o.check_args=true;
         else if(!assigned&&key==L"--check-model")o.check_model=true;
+        else if(!assigned&&key==L"--accept-cache-upgrade")o.accept_cache_upgrade=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
@@ -404,6 +406,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
     Environment settings;
+    if(o.accept_cache_upgrade)settings.set(L"ROOTS_RAX_ACCEPT_CACHE_UPGRADE",L"1");
     if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
     // Unspecified budget is owned by the native adaptive policy.
     // Do not synthesize a fixed ceiling or override explicit zero.
@@ -571,6 +574,8 @@ static int self_test(){
     const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
     if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--check-model"}).check_model)
         throw std::runtime_error("native model diagnostic option regression");
+    if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--accept-cache-upgrade"}).accept_cache_upgrade)
+        throw std::runtime_error("native pinned cache upgrade option regression");
     // No CUDA/model loading needed to qualify actual Windows file access.
     {
         wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
