@@ -153,8 +153,17 @@ struct Live{
 // Modules live for the owning CUDA context; never unload in-flight code.
 struct Local{CUcontext ctx{};unsigned long long id{};unsigned sm=0;std::vector<std::unique_ptr<Live>> entries;};
 inline Local& local_state(){static thread_local Local local;return local;}
+// Shape shadow checks synchronize the live graph. Keep them in
+// dedicated diagnostic launches, never in an ordinary user request.
+inline bool verification_enabled()noexcept{
+    static const bool value=[] {
+        const auto* p=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
+        return (p&&std::string_view(p)=="1")||test_wait();
+    }();
+    return value;
+}
 inline bool needs_direct()noexcept{
-    if(!enabled())return false;
+    if(!enabled()||!verification_enabled())return false;
     CUcontext ctx{};unsigned long long id=0;
     if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx||cuCtxGetId(ctx,&id)!=CUDA_SUCCESS)return false;
     auto& local=local_state();if(local.ctx!=ctx||local.id!=id)return false;
@@ -171,7 +180,10 @@ inline bool needs_direct()noexcept{
     return pending;
 }
 inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool dense=false,bool stock_glu_math=false)noexcept{
-    if(!enabled())return nullptr;
+    // Do not compile/load an unqualified candidate or run a shadow
+    // kernel during production. The compiled reference and exact memo
+    // are already available. Explicit offline diagnostics can qualify.
+    if(!enabled()||!verification_enabled())return nullptr;
     try{
         CUcontext ctx{};if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx)return nullptr;
         unsigned long long context_id=0;if(cuCtxGetId(ctx,&context_id)!=CUDA_SUCCESS)return nullptr;

@@ -336,7 +336,8 @@ struct Child {
                 diagnostic(s);throw RequestRejected(get(fields(s),"code","unknown native request error"));
             }
             if(prefix(s,expected)&&(s.size()==std::strlen(expected)||s[std::strlen(expected)]==' ')){
-                diagnostic(s);return fields(s);
+                diagnostic(s);
+                return fields(s);
             }
             diagnostic(s);
         }
@@ -382,13 +383,22 @@ struct ConsoleCP {
 static bool read_prompt(std::string& line){
     DWORD mode=0;const auto in=GetStdHandle(STD_INPUT_HANDLE);
     if(!GetConsoleMode(in,&mode))return bool(std::getline(std::cin,line));
-    std::wstring value;wchar_t buffer[4096];DWORD n=0;
-    do{
-        if(!ReadConsoleW(in,buffer,4096,&n,nullptr)||!n)return false;
-        value.append(buffer,n);
-    }while(!value.empty()&&value.back()!=L'\n');
-    while(!value.empty()&&(value.back()==L'\r'||value.back()==L'\n'))value.pop_back();
-    line=utf8(value);return true;
+    static std::wstring pending;
+    for(;;){
+        const auto end=pending.find(L'\n');
+        if(end!=std::wstring::npos){
+            auto value=pending.substr(0,end);
+            pending.erase(0,end+1);
+            if(!value.empty()&&value.back()==L'\r')value.pop_back();
+            line=utf8(value);return true;
+        }
+        wchar_t buffer[4096];DWORD n=0;
+        if(!ReadConsoleW(in,buffer,4096,&n,nullptr)||!n){
+            if(pending.empty())return false;
+            line=utf8(pending);pending.clear();return true;
+        }
+        pending.append(buffer,n);
+    }
 }
 static void print_fields(const Fields& f){for(const auto& kv:f)std::cout<<" "<<kv.first<<" = "<<kv.second<<'\n';std::cout.flush();}
 static bool ready_route(const std::wstring& s){

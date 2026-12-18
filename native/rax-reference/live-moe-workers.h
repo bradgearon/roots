@@ -4,7 +4,7 @@
 #pragma once
 #include <future>
 class WorkerBacking {
-    const Catalog& catalog_;
+    Catalog catalog_;
     std::shared_ptr<Source> source_;
     std::string path_;
     std::shared_ptr<mem::native_cuda_context> context_;
@@ -107,6 +107,7 @@ public:
             need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;
         }
         const auto one=catalog_.specs.front().expert_bytes;
+        const bool striped=std::filesystem::path(path_).extension()==".rootsmap";
         const auto start=Clock::now();
         std::vector<mem::fabric::native_binding> fill;
         for(const auto& spec:catalog_.specs){
@@ -134,11 +135,17 @@ public:
             auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
             need(ram&&ram->context()==context_.get()&&!r.offset&&r.length==spec.weight_bytes,"worker RAM slab");
             auto* base=static_cast<std::uint8_t*>(ram->mapped_write(0,r.length));
-            // Eight contiguous experts per read job; the stable Source
-            // uses bounded 8 MiB internal reads. No disk bandwidth claim.
-            for(unsigned e=0;e<spec.experts;e+=8)
-                jobs.push_back({spec.offset+e*one,std::min<unsigned>(8,spec.experts-e)*one,base+mem::host_size(e*one)});
+            // Feed the RootsMap's per-shard completion queues with
+            // larger contiguous ranges. Eight-expert jobs repeatedly
+            // drained the inner queues before issuing the next range.
+            // Raw GGUF retains the prior bounded buffered reader path.
+            const unsigned batch=striped?64u:8u;
+            for(unsigned e=0;e<spec.experts;e+=batch)
+                jobs.push_back({spec.offset+e*one,std::min<unsigned>(batch,spec.experts-e)*one,base+mem::host_size(e*one)});
         }
+        // Physical-order reads improve locality even when projection
+        // catalog order differs from the original tensor layout.
+        if(striped)std::sort(jobs.begin(),jobs.end(),[](const Job& a,const Job& b){return a.offset<b.offset;});
         std::atomic<std::size_t> next{0},done{0};
         std::atomic<std::uint64_t> bytes{0};
         std::atomic<bool> stop{false};
@@ -177,7 +184,7 @@ public:
     const double preload_ms=elapsed(start);
     std::cout<<"rax_moe_worker_preload=yes read_workers="<<reader_count<<" read_jobs="<<read_jobs
         <<" source_bytes="<<read_bytes<<" ram_resident_bytes="<<catalog_.weight_bytes
-        <<" wall_ms="<<preload_ms<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
+        <<" wall_ms="<<preload_ms<<" experts_per_read="<<(striped?64:8)<<" layer_slabs="<<slabs_.size()<<" physical_traffic_measured=no"<<std::endl;
         read_bytes_=stored_bytes_=read_bytes;preload_ms_=preload_ms;
         ready_bindings_.reserve(catalog_.specs.size()*catalog_.experts());
         for(std::size_t i=0;i<slabs_.size();++i)
@@ -187,6 +194,27 @@ public:
             <<" logical_expert_bindings="<<ready_bindings_.size()
             <<" prepared_projection_plans="<<catalog_.specs.size()
             <<" rct_reencoded=no"<<std::endl;
+    }
+    void attach_operation_memo(const Catalog& catalog,roots::rax2::persist::Store* store){
+        need(!memo_ram_&&!catalog_.operation_memo_bytes&&catalog_.specs.size()==catalog.specs.size()&&
+            catalog_.weight_bytes==catalog.weight_bytes,"late operation memo backing geometry");
+        catalog_.operation_memo_bytes=catalog.operation_memo_bytes;
+        catalog_.operation_memo_slots=catalog.operation_memo_slots;
+        if(!catalog_.operation_memo_bytes)return;
+        mem::native_cuda_context::scope scope(*context_);
+        fabric_.add_device("memo",std::make_shared<mem::native_cuda_provider>(context_,true),catalog_.operation_memo_bytes);
+        memo_ram_=fabric_.allocate("memo",catalog_.operation_memo_bytes);
+        fabric_.with_allocations({{*memo_ram_,catalog_.operation_memo_bytes,true}},[&](const std::vector<mem::fabric::native_span>& spans){
+            auto* ram=dynamic_cast<mem::native_cuda_ram*>(spans.front().data);
+            need(ram&&ram->context()==context_.get(),"operation memo RAM provider");
+            auto* dst=ram->mapped_write(0,catalog_.operation_memo_bytes);
+            if(store)store->restore_operations(dst);
+            else std::memset(dst,0,mem::host_size(catalog_.operation_memo_bytes));
+            ram->finish_mapped_write();
+        });
+        std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
+            <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"
+            <<" restored_in_backing="<<(store?"yes":"no")<<" late_attach=yes"<<std::endl;
     }
     WorkerBacking(const WorkerBacking&)=delete;WorkerBacking& operator=(const WorkerBacking&)=delete;
     std::uint64_t source_bytes()const noexcept{return read_bytes_;}

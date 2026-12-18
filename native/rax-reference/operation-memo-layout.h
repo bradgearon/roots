@@ -13,6 +13,9 @@ inline constexpr unsigned max_ways=4;
 // Mode 2 is the non-destructive resident operation table policy.
 // The original primary bucket stays first for on-disk compatibility.
 inline constexpr unsigned preserve_admission=2;
+// Normal production: retain the same overflow neighborhood, but allow
+// cold records to make room for new activity when the table fills.
+inline constexpr unsigned adaptive_admission=3;
 inline constexpr unsigned preserve_ways=32;
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
@@ -37,7 +40,7 @@ ROOTS_MEMO_HD inline Bucket bucket(std::uint32_t hash,unsigned count){
 // neighborhood. Existing four-way records remain reachable in place.
 // No modulo overflow at UINT32_MAX, and each slot is visited once.
 ROOTS_MEMO_HD inline unsigned probe_width(Bucket b,unsigned count,unsigned mode){
-    return mode==preserve_admission?(count<preserve_ways?count:preserve_ways):b.width;
+    return (mode==preserve_admission||mode==adaptive_admission)?(count<preserve_ways?count:preserve_ways):b.width;
 }
 ROOTS_MEMO_HD inline unsigned probe_slot(Bucket b,unsigned way,unsigned count){
     const auto tail=count-b.first;
@@ -102,7 +105,10 @@ ROOTS_MEMO_HD inline std::uint32_t admitted_priority(std::uint32_t priority){
 inline std::uint32_t retire_priority(std::uint32_t score)noexcept{
     if(score&observed_bit)return retention_value(score);
     if(!(score&priority_mask)||(score&age_mask)==age_mask)return 0;
-    return (score&priority_mask)|((score&age_mask)+age_step);
+    const auto age=(score&age_mask)+age_step;
+    // Protect a demonstrated hit through three unrelated turns, then
+    // let it expire. No global reset or build-specific score identity.
+    return (score&priority_mask)|age|(score&repeat_bit);
 }
 ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
         const std::uint32_t* scores,std::uint32_t priority,unsigned count){
@@ -112,6 +118,28 @@ ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
         if(retention_value(scores[at])<retention_value(scores[choice]))choice=at;
     }
     return priority>retention_value(scores[choice])?choice:count;
+}
+// All candidates remain in their original lookup neighborhood. Never
+// evict a hit or a newly admitted record within the current request.
+// Favor older, unobserved, low-priority entries; a recent repeated hit
+// is protected until a later request retires its unused protection.
+ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned count,
+        unsigned empty,const std::uint32_t* scores,std::uint32_t priority){
+    if(empty<count)return empty;
+    if(!scores)return count;
+    unsigned choice=count;std::uint32_t best_age=0,best_priority=0;
+    for(unsigned way=0;way<width;++way){
+        const auto at=probe_slot(b,way,count),score=scores[at];
+        if(score&(observed_bit|repeat_bit))continue;
+        const auto age=score&age_mask,rank=score&priority_mask;
+        if(choice==count||age>best_age||(age==best_age&&rank<best_priority)){
+            choice=at;best_age=age;best_priority=rank;
+        }
+    }
+    // Aging ranks candidates, but is not a blanket eviction permit.
+    // Require a stable admission advantage until a record expires.
+    // This avoids streaming one-off misses rewriting an entire archive.
+    return choice<count&&priority>best_priority?choice:count;
 }
 ROOTS_MEMO_HD inline void priority_reward(std::uint32_t* scores,unsigned index,std::uint32_t priority){
     if(scores)scores[index]=repeat_bit|observed_bit|priority;

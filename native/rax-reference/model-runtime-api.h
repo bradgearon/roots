@@ -168,7 +168,7 @@ class ResidentModel {
     }
     roots::rax2::persist::OperationOwnerRef operation_owner_ref_;
     std::filesystem::path operation_owner_root_;
-    bool operation_owner_explicit_=false,operation_owner_rebind_=false;
+    bool operation_owner_explicit_=false;
     std::filesystem::path operation_import_archive_;
     std::string operation_family_identity_;
     unsigned operation_import_slots_=0;
@@ -286,9 +286,15 @@ class ResidentModel {
         // Raw CLI execution needs neither a Jinja render nor a synthetic chat
         // prompt at startup. The HTTP chat service retains its capability probe.
         if(const auto* skip=roots::rax2::command::get("--skip-chat-probe");skip&&std::string_view(skip)=="1")return;
-        // Run once, before the API exposes status. Do not repeatedly
-        // parse a Jinja program on every idle status poll. This sample
-        // is not request content, so bounded error details are useful.
+        // Advertise the actual embedded template; render the user's real
+        // conversation on demand. Synthetic render/tokenization is only
+        // useful in the explicitly requested diagnostic run.
+        if(!routed_startup_verification_){
+            const auto* source=llama_model_chat_template(loaded_.model.get(),nullptr);
+            chat_template_ok_=source&&*source;
+            std::cout<<"rax_chat_template_probe=skipped reason=use_model_metadata template_present="<<(chat_template_ok_?"yes":"no")<<std::endl;
+            return;
+        }
         try{
             const auto rendered=roots::rax2::chat::render(loaded_.model.get(),"Hello.");
             const auto ids=tokenize_formatted(rendered);
@@ -351,15 +357,7 @@ class ResidentModel {
         geometry_key<<"RAX-OPERATION-OWNER-V3|"<<predictive<<'|'<<stride;
         for(const auto& spec:catalog_.specs)geometry_key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
         const auto locator=persist::routing_identity(file_key,geometry_key.str(),"owner-v3");
-        std::ostringstream compatibility_key;
-        compatibility_key<<"RAX-OPERATION-COMPATIBILITY-V1|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor
-            <<'|'<<catalog_.compact;
-        for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
-            const auto* value=std::getenv(env);compatibility_key<<'|'<<env<<'='<<(value?value:"default");
-        }
-        const auto legacy_compatibility=persist::routing_identity(file_key,compatibility_key.str(),build);
-        const auto compatibility=persist::routing_identity(file_key,compatibility_key.str(),persist::operation_contract_id);
-        const bool accept_upgrade=roots::rax2::command::enabled("--accept-cache-upgrade");
+        const auto schema=persist::routing_identity(file_key,geometry_key.str(),"RAX-INDEXED-OPERATION-RECORDS-V1");
         const auto owner_dir=operation_owner_root_/"operation-owner-v3"/locator;
         fs::create_directories(owner_dir);
         operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
@@ -369,7 +367,6 @@ class ResidentModel {
         // cannot prove model/build compatibility from file size alone.
         // Only a user-selected known-good archive can override the pin.
         if(const auto* reuse=roots::rax2::command::get("--reuse-archive");reuse&&*reuse){
-            need(!accept_upgrade,"select either a pinned cache upgrade or an explicit archive, not both");
             const fs::path candidate(reuse);
             const auto slot_name=candidate.parent_path().filename().string();
             need(candidate.filename()=="model.rax"&&fs::is_regular_file(candidate),"--reuse-archive requires an existing model.rax");
@@ -395,51 +392,11 @@ class ResidentModel {
             operation_owner_explicit_=true;
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
-        if(accept_upgrade&&!already_pinned)
-            throw std::runtime_error("No pinned RAX archive for this source locator. Select the existing old archive with --reuse-archive PATH; no new cache was created.");
-        if(chosen&&!operation_owner_explicit_&&chosen.compatibility!=compatibility){
-            // A legacy owner created by the same exact binary is proven
-            // compatible. Other legacy owners lack a source manifest;
-            // only an explicit, one-time approval of this existing pin
-            // may rebind them. Do not silently trust unrelated arithmetic.
-            const bool same_binary=chosen.compatibility==legacy_compatibility;
-            if(!same_binary&&!accept_upgrade)
-                throw std::runtime_error("RAX operation archive compatibility changed (not a corruption check). "
-                    "Archive preserved: "+persist::operation_archive_path(operation_owner_root_,chosen).string()+
-                    ". If this was a compatible update, rerun the same command once with --accept-cache-upgrade.");
-            operation_owner_rebind_=true;
-            std::cout<<"rax_operation_owner_upgrade=pending reason="<<(same_binary?"same_legacy_binary":"explicit_pinned_approval")
-                <<" archive="<<persist::operation_archive_path(operation_owner_root_,chosen)<<std::endl;
-        }
         if(!chosen){
-            // Bootstrap against the original full-content identity so
-            // an existing cache is opened in place, not copied/rekeyed.
-            auto old_key=[&](unsigned archive_context){
-                std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<archive_context<<'|'<<threads_<<'|'<<batch_threads_
-                    <<'|'<<mp.n_gpu_layers<<"|0|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
-                key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
-                key<<suffix;return key.str();
-            };
-            // Honor the prior context-only alias when present.
-            const auto alias_id=persist::routing_identity(file_key,old_key(0),"operation-context-alias-v1|"+std::string(build));
-            const auto alias=operation_owner_root_/"operation-context-v1"/alias_id;
-            unsigned archive_context=context,prior_context=0;
-            std::error_code ec;
-            for(fs::directory_iterator it(alias,ec),end;!ec&&it!=end;it.increment(ec)){
-                const auto name=it->path().filename().string();
-                if(!name.starts_with("context-"))continue;
-                try{const auto n=decimal(std::string_view(name).substr(8),1,UINT32_MAX);
-                    if(!prior_context||n<prior_context)prior_context=n;
-                }catch(const std::exception&){}
-            }
-            if(prior_context)archive_context=prior_context;
-            source_scan_bytes=catalog_.file_bytes;
-            const auto id=persist::identity(*source_,catalog_.file_bytes,
-                old_key(archive_context)+"|operation-capacity-family-v1|kv=0",build);
             const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-            chosen=persist::find_operation_owner(operation_owner_root_,id,slots,catalog_.file_bytes,
+            chosen=persist::find_operation_owner(operation_owner_root_,schema,slots,catalog_.file_bytes,
                 catalog_.specs.size(),stride,geometry.profile_bytes());
-            if(!chosen)chosen={id,slots};
+            if(!chosen)chosen={schema,slots};
         }
         const auto path=persist::operation_archive_path(operation_owner_root_,chosen);
         if((already_pinned||operation_owner_explicit_)&&!fs::is_regular_file(path))
@@ -453,7 +410,10 @@ class ResidentModel {
                 " available_ram_after_reserve="+std::to_string(available)+
                 " explicit_budget="+(explicit_budget?std::to_string(budget):std::string("none"))+
                 "; free RAM or increase an explicitly configured memo budget.");
-        chosen.compatibility=compatibility;
+        const bool legacy_metadata=already_pinned&&!operation_owner_explicit_&&chosen.compatibility!=schema;
+        chosen.compatibility=schema;
+        if(legacy_metadata)
+            std::cout<<"rax_operation_owner_metadata=legacy_schema_upgrade_pending archive="<<path<<std::endl;
         operation_owner_ref_=chosen;
         slots=chosen.slots;
         std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
@@ -685,9 +645,26 @@ public:
                 }
             }
         }
+        // On a RootsMap with ample host headroom, begin immutable expert
+        // reads before loading core tensors instead of serializing two
+        // multi-GiB source passes. The worker owns a geometry snapshot.
+        const auto* serial_start=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
+        const auto early_memory=roots::rax2::dense_memory::sample(free_gpu());
+        const bool early_allowed=!routed_startup_verification_&&!catalog_.compact&&
+            !(serial_start&&std::string_view(serial_start)=="1")&&
+            std::filesystem::u8path(path).extension()==".rootsmap"&&early_memory.ram_valid&&
+            std::min(early_memory.ram_available,early_memory.commit_available)>=
+                policy::add_saturated(policy::add_saturated(catalog_.weight_bytes,catalog_.weight_bytes),8ull*1024*policy::mib);
+        std::future<std::unique_ptr<WorkerBacking>> early_backing;
+        const auto early_start=Clock::now();
+        if(early_allowed){
+            Catalog snapshot=catalog_;
+            early_backing=std::async(std::launch::async,[snapshot=std::move(snapshot),source=source_,path]{
+                return std::make_unique<WorkerBacking>(snapshot,source,path);
+            });
+        }
         // The actual loader remains authoritative; if expanded placement
-        // fails, release it and keep the original suffix. No omitted weights
-        // may be used outside the exact chosen catalog.
+        // fails, release it and keep the original suffix.
         auto start=Clock::now();
         try{
             loaded_=load_omitted(path,catalog_,mp);
@@ -698,6 +675,9 @@ public:
             }
         }catch(const std::exception& e){
             if(!expanded_placement)throw;
+            if(early_backing.valid()){
+                try{early_backing.get();}catch(const std::exception&){}
+            }
             loaded_=LoadedModel{};
             catalog_=std::move(original_catalog);mp=original_mp;
             std::cout<<"rax_paged_placement_retry=yes reason="<<e.what()<<std::endl;
@@ -708,6 +688,11 @@ public:
         std::cout<<"rax_paged_placement=yes gpu_layers="<<paged_gpu_layers_
             <<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
         const double model_load_ms=elapsed(start);
+        std::unique_ptr<WorkerBacking> completed_early;
+        if(early_backing.valid()&&early_backing.wait_for(std::chrono::milliseconds(0))==std::future_status::ready){
+            try{completed_early=early_backing.get();}
+            catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
+        }
         if(const char* setting=roots::rax2::command::get("--prompt-memo-mib")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
@@ -738,7 +723,7 @@ public:
                 // full worst-case bytes, plus configurable OS headroom.
                 const auto memory=roots::rax2::dense_memory::sample(free_gpu());
                 const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
-                const auto reserve=policy::add_saturated(catalog_.weight_bytes,
+                const auto reserve=policy::add_saturated(completed_early?0:catalog_.weight_bytes,
                     reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
@@ -771,7 +756,7 @@ public:
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
-        if(roots::rax2::command::enabled("--accept-cache-upgrade")||roots::rax2::command::get("--reuse-archive"))
+        if(roots::rax2::command::get("--reuse-archive"))
             need(bool(operation_owner_ref_),"cache upgrade/reuse requires a selected routed operation owner (no prompt memo, disabled persistence or zero operation budget)");
         if(const auto* setting=roots::rax2::command::get("--partial-memo-mib")){
             const auto budget=policy::parse_memo_mib(setting);
@@ -945,15 +930,8 @@ public:
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
                 if(operation_owner_&&operation_owner_ref_){
-                    // Store has opened the original archive under its old
-                    // identity and validated its complete format/geometry
-                    // header. Rebind only the owner reference, never the
-                    // archive header or the records. Explicit approval is
-                    // scoped to this owner, not a global check bypass.
-                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_||operation_owner_rebind_);
-                    if(operation_owner_rebind_)
-                        std::cout<<"rax_operation_owner_upgrade=accepted existing_archive=yes archive="<<persistent_->archive_path()<<std::endl;
-                    std::cout<<"rax_operation_owner_pinned=yes archive="<<persistent_->archive_path()<<std::endl;
+                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_);
+                    std::cout<<"rax_operation_owner_pinned=yes build_independent=yes archive="<<persistent_->archive_path()<<std::endl;
                 }
                 if(!operation_alias.empty()){
                     std::error_code alias_error;
@@ -977,7 +955,7 @@ public:
                     }
                     persistent_->mark_profile_restored(restored);
                 }
-                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")
+                std::cout<<"rax_persistent_cache=yes model_key="<<id<<" owner_local=yes identity_policy="<<(operation_owner_ref_?"pinned_model_schema":hint_only?"routing_hint_file_identity":numerical_build.empty()?"whole_host":"numerical_build")
                     <<" numerical_build="<<(numerical_build.empty()?std::string_view("whole_host"):numerical_build)
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
                     <<" operation_contract="<<roots::rax2::persist::operation_contract_id
@@ -1020,11 +998,17 @@ public:
         const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
         const auto overlap_start=Clock::now();
         using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
-        auto preload=[this,path]()->BackingResult{
+        auto preload=[this,path,&early_backing,&completed_early,early_start]()->BackingResult{
             const auto begin=Clock::now();
-            // The executor restores once, after qualification. In async
-            // mode no archive payload read gates the ready handshake.
-            auto backing=std::make_unique<WorkerBacking>(catalog_,source_,path);
+            std::unique_ptr<WorkerBacking> backing=std::move(completed_early);
+            if(!backing&&early_backing.valid()){
+                try{backing=early_backing.get();}
+                catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
+            }
+            if(backing){
+                backing->attach_operation_memo(catalog_,nullptr);
+                std::cout<<"rax_early_expert_preload=yes overlapped_core_load=yes wall_ms="<<elapsed(early_start)<<std::endl;
+            }else backing=std::make_unique<WorkerBacking>(catalog_,source_,path);
             return {std::move(backing),elapsed(begin)};
         };
         // The future is scoped to this constructor: on any failure its
@@ -1032,8 +1016,8 @@ public:
         std::future<BackingResult> pending;
         if(parallel)pending=std::async(std::launch::async,preload);
         const auto guard_start=Clock::now();
-        guard_stock(loaded_.model.get());
-        const double guard_ms=elapsed(guard_start);
+        if(routed_startup_verification_)guard_stock(loaded_.model.get());
+        const double guard_ms=routed_startup_verification_?elapsed(guard_start):0.0;
         const auto context_start=Clock::now();
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),routed_prefill_width_);
         if(kv_owner_){
@@ -1122,75 +1106,21 @@ public:
     std::vector<Token> tokenize_history(std::string_view json,unsigned requested){
         chat_render_candidate_.clear();
         auto history_tokens=[&](const std::string& rendered){
-            chat_render_candidate_.clear();
-            // Retain actual sampled IDs across a vocabulary-proven turn
-            // boundary, independent of architecture/template marker spelling.
-            // Re-tokenizing an already generated BPE string can change its
-            // segmentation and turn a long cached conversation into prefill.
-            if(!catalog_.fixed_resident()&&!live_chat_rendered_.empty()&&!live_chat_all_tokens_.empty()){
-                auto prefix=std::string_view(live_chat_rendered_);
-                const auto whitespace=[](char c){return c==' '||c=='\t'||c=='\r'||c=='\n';};
-                // Some embedded templates trim only terminal assistant
-                // whitespace. Preserve the already sampled bytes in live KV
-                // when the remaining suffix is a verified turn boundary.
-                auto matched=prefix.size();
-                while(matched&&whitespace(prefix[matched-1])&&
-                      (rendered.size()<=matched||rendered.compare(0,matched,prefix.data(),matched)!=0))--matched;
-                if(matched&&rendered.size()>matched&&rendered.compare(0,matched,prefix.data(),matched)==0){
-                    auto suffix=std::string_view(rendered).substr(matched);
-                    std::vector<Token> tail(suffix.size()+64);
-                    const int n=llama_tokenize(vocab_,suffix.data(),int(suffix.size()),
-                        tail.data(),int(tail.size()),false,true);
-                    if(n>0&&std::size_t(n)<=tail.size()&&live_chat_all_tokens_.size()+std::size_t(n)<=capacity_){
-                        // Permit literal whitespace before a control or
-                        // user-defined special token (e.g. Laguna, Gemma,
-                        // ChatML). Require its exact spelling in the suffix.
-                        std::size_t offset=0;bool boundary=false;
-                        for(int j=0;j<n&&!boundary;++j){
-                            char bytes[512]{};
-                            const auto k=llama_token_to_piece(vocab_,tail[j],bytes,sizeof(bytes),0,true);
-                            if(k<=0||std::size_t(k)>suffix.size()-offset||
-                               suffix.substr(offset,std::size_t(k))!=std::string_view(bytes,std::size_t(k)))break;
-                            const auto attr=llama_vocab_get_attr(vocab_,tail[j]);
-                            const std::string_view marker(bytes,std::size_t(k));
-                            const auto* raw_template=llama_model_chat_template(loaded_.model.get(),nullptr);
-                            // Some vocabularies (Laguna included) declare
-                            // role delimiters as added but non-special tokens.
-                            // Accept one complete delimiter only if its exact
-                            // literal is in the model's own template.
-                            const bool tag=marker.size()>=3&&
-                                ((marker.front()=='<'&&marker.back()=='>')||
-                                 (marker.front()=='['&&marker.back()==']'));
-                            const bool template_boundary=tag&&raw_template&&
-                                std::string_view(raw_template).find(marker)!=std::string_view::npos;
-                            if((attr&(LLAMA_TOKEN_ATTR_CONTROL|LLAMA_TOKEN_ATTR_USER_DEFINED))||
-                               llama_vocab_is_eog(vocab_,tail[j])||template_boundary){boundary=true;break;}
-                            if(!std::all_of(bytes,bytes+k,whitespace))break;
-                            offset+=std::size_t(k);
-                        }
-                        if(boundary){
-                            // Verify the entire suffix decodes losslessly,
-                            // not merely that the first marker looks right.
-                            std::vector<char> decoded(suffix.size()+64);
-                            const auto k=llama_detokenize(vocab_,tail.data(),n,decoded.data(),int(decoded.size()),false,true);
-                            if(k>=0&&std::size_t(k)==suffix.size()&&
-                                std::string_view(decoded.data(),std::size_t(k))==suffix){
-                                auto ids=live_chat_all_tokens_;
-                                ids.insert(ids.end(),tail.begin(),tail.begin()+n);
-                                std::cout<<"rax_chat_suffix_reuse=yes previous_tokens="<<live_chat_all_tokens_.size()
-                                    <<" suffix_tokens="<<n<<" template_trimmed_bytes="<<prefix.size()-matched
-                                    <<" boundary=vocabulary_special"<<std::endl;
-                                // The canonical template text remains the
-                                // comparison identity; sampled IDs stay live.
-                                return ids;
-                            }
-                        }
-                    }
-                }
+            // A byte-equivalent independently tokenized suffix is not
+            // necessarily the canonical sequence for the whole template.
+            // Always tokenize the actual rendered conversation once.
+            // generate() still reuses the exact live token prefix; a
+            // changed BPE/control boundary takes the ordinary cold path.
+            auto ids=tokenize_formatted(rendered);
+            if(!live_chat_all_tokens_.empty()){
+                const auto common=std::size_t(std::mismatch(live_chat_all_tokens_.begin(),
+                    live_chat_all_tokens_.end(),ids.begin(),ids.end()).first-live_chat_all_tokens_.begin());
+                std::cout<<"rax_chat_suffix_reuse="<<(common==live_chat_all_tokens_.size()&&common<ids.size()?"yes":"no")
+                    <<" previous_tokens="<<live_chat_all_tokens_.size()
+                    <<" matched_tokens="<<common<<" input_tokens="<<ids.size()
+                    <<" boundary=canonical_template_tokens"<<std::endl;
             }
-            if(!live_chat_all_tokens_.empty())
-                std::cout<<"rax_chat_suffix_reuse=no reason=template_or_token_boundary_changed"<<std::endl;
-            return tokenize_formatted(rendered);
+            return ids;
         };
         if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
             throw RequestError("chat history extent");

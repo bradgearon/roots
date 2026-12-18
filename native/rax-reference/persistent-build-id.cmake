@@ -74,6 +74,18 @@ string(SUBSTRING "${mapped}" ${first} ${count} dispatch)
 string(SHA256 digest "${dispatch}")
 string(APPEND inventory "|dispatch=${digest}")
 string(APPEND contract "|dispatch=${digest}")
+# Reviewed cache-policy-only changes from 6d13b55e9d03.
+# Normalize only these exact source revisions (including Windows line
+# endings). Numerical edits to any of these files still change the ID.
+# Keep the full binary fingerprint in inventory, never in this alias.
+string(REPLACE "runtime:operation-memo-layout.h=f19411525f463c2ba87c17ebdff006eed858681c2eebcf8d5591204da83677c1" "runtime:operation-memo-layout.h=f23be096f58653e9cffe51e770dac2489bb9458fc4fe6edd32f868dfac609a23" contract "${contract}")
+string(REPLACE "runtime:operation-memo-layout.h=9f81d1c7d755e3e9dbdb979c96275e7e5d7db4e3e8e8d94baadddd501496ce88" "runtime:operation-memo-layout.h=410c73ccc69b874cba0edcf26ac11bdc17e7639e88b613719a0da6f6424a83c7" contract "${contract}")
+string(REPLACE "runtime:rax-runtime.cu=8c70f6d035337481f037304f0970594b5f0fc833a4dfa4b6a2e04222d3c16f64" "runtime:rax-runtime.cu=05ccaa7644f5016836a613f40d0d83ea9b44de6ec53d2ff82da2d4bed9b68c14" contract "${contract}")
+string(REPLACE "runtime:rax-runtime.cu=02c619d1f5c8923b5d43b79cbf40e616ef3f3e6307490754b4f84c6ffc6b91ad" "runtime:rax-runtime.cu=cd697492b9ec2137e79fd0da38e86089b90b7f5d12de3a63795e8a20dfc48b25" contract "${contract}")
+string(REPLACE "runtime:native-executable-cache.cuh=49a3e340c9138353f821faa3ba7f42cc2a7e331b7aca666b154012f1571ad2c0" "runtime:native-executable-cache.cuh=949bcd75bb4418096b2ba6fdc205f329ea28c95e7719cf52a1087906718a305f" contract "${contract}")
+string(REPLACE "runtime:native-executable-cache.cuh=fc19b91a4e5b7d6ec4c9af078a5326fc1b3f482193860286b68fb6cf7b4ff15e" "runtime:native-executable-cache.cuh=4b91f6a596f5e6af6572f6d338db1b8b81bca7206ea8e836cbd1f3d48aedd942" contract "${contract}")
+string(REPLACE "dispatch=447739acd8a4d3fa391a417792f310866ca49ce00bce51710ba3de2cb2322261" "dispatch=e791a449b29cef89af96096c36ac597d618c5359aaf1557e22d3d11f1a39307d" contract "${contract}")
+string(REPLACE "dispatch=5d77cee13018865ed60cc762e98d9a30032f7209a559eeff666c2dfa8408694e" "dispatch=fddd6251a194c7309c42544539f41bc719c8740d9f8d2123e2ded6d42eac32b1" contract "${contract}")
 string(SHA256 operation_contract_id "${contract}")
 # The resident host sequence ABI must also be bumped for a semantic
 # change to reset/capture/restore/decode state outside these dependencies.

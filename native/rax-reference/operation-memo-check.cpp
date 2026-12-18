@@ -117,6 +117,16 @@ int main()try{
         need(score!=0);
         for(unsigned i=0;i<4;++i)score=retire_priority(score);
         need(score==0);
+        auto hot=retire_priority(repeat_bit|observed_bit|key_priority(17));
+        for(unsigned i=0;i<3;++i){hot=retire_priority(hot);need((hot&repeat_bit)!=0);}
+        need(retire_priority(hot)==0);
+        {
+            const Bucket b{0,4};std::uint32_t scores[4]={age_step|20,age_step|21,age_step|22,age_step|23};
+            need(adaptive_slot(b,4,4,4,scores,10)==4);
+            need(adaptive_slot(b,4,4,4,scores,25)==0);
+            scores[0]=repeat_bit|age_step|20;
+            need(adaptive_slot(b,4,4,4,scores,25)==1);
+        }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";
     }
