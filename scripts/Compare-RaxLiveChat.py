@@ -19,16 +19,18 @@ def main():
     p.add_argument("--tokens", type=int, default=512)
     p.add_argument("--log", type=Path, default=ROOT / "build/rax-live-chat.log")
     p.add_argument("--min-tps", type=float, default=0)
-    p.add_argument("--memo-mib", type=int, default=256)
+    p.add_argument("--memo-mib", type=int, help="Explicit fixed native budget; omit to use adaptive capacity")
     p.add_argument("--disk-disabled", action="store_true", help="Prove live replay without persistent records")
     p.add_argument("--fixed-memo", action="store_true", help="Test eviction under the exact requested small RAM budget")
     p.add_argument("--max-next-first-ms", type=float, default=3000)
     a = p.parse_args()
     a.log.parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, ROOTS_RAX_KV_VMM="1", ROOTS_RAX_PROMPT_MEMO_MIB="0",
-               ROOTS_RAX_OPERATION_MEMO_MIB=str(a.memo_mib))
+    env = dict(os.environ, ROOTS_RAX_KV_VMM="1", ROOTS_RAX_PROMPT_MEMO_MIB="0")
+    if a.memo_mib is not None:
+        env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(a.memo_mib)
     if a.fixed_memo:
         env["ROOTS_RAX_OPERATION_MEMO_FIXED"]="1"
+        env.setdefault("ROOTS_RAX_OPERATION_MEMO_MIB","256")
     if a.disk_disabled:
         env.pop("ROOTS_RAX_PERSIST_ARCHIVE", None)
         env["ROOTS_RAX_PERSIST_DIR"]="0"
@@ -77,6 +79,9 @@ def main():
             metrics = warm["telemetry"]
             assert metrics.get("operation_memo_lookups", 0) > 0, "operation memo not active"
             assert metrics.get("operation_memo_hits", 0) > 0, "no live operation memo replay hits"
+            assert metrics.get("prefill_tokens_reused",0)==0, "independent replay must execute prefill, not skip it through KV"
+            assert metrics.get("prefill_operation_lookups",0)>0, "replay prefill did not execute memo lookups"
+            assert metrics.get("prefill_operation_hits",0)>0, "no exact prefill hits on repeated request"
             print(json.dumps(dict(operation_memo_replay=metrics, same_process=True, token_parity=True,
                                   disk_disabled=a.disk_disabled)), flush=True)
             # Exercise unrelated work, then return to the original exact
@@ -88,6 +93,7 @@ def main():
             retained=again["telemetry"]
             assert cold["tokens"]==again["tokens"], "intervening request changed replay tokens"
             assert retained.get("operation_memo_hits",0)>0, "live memo lost prior request after intervening work"
+            assert retained.get("prefill_operation_hits",0)>0, "intervening request evicted all reusable prefill records"
             print(json.dumps(dict(operation_memo_retained=retained, same_process=True,
                                   disk_disabled=a.disk_disabled, token_parity=True)),flush=True)
         finally:

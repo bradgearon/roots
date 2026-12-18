@@ -13,6 +13,10 @@ int main()try{
     d.stage(18,100);d.invalidate();d.retire();
     need(!d.resolve(17)&&!d.resolve(18)&&d.invalidated()==2);
     d.stage(17,0);d.retire();need(d.resolve(17)->generation>second);
+    d.stage(18,1);unsigned seen=0;
+    d.visit_ready([&](unsigned cell,const NativeRow& row){need(cell==17&&row.ready&&row.position==0);++seen;});
+    need(seen==1);d.retire();seen=0;
+    d.visit_ready([&](unsigned,const NativeRow&){++seen;});need(seen==2);
     std::cout<<"rax_kv_row_directory=passed staged=yes retired=yes stale_rejected=yes reset=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

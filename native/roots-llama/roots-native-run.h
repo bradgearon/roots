@@ -45,11 +45,11 @@ struct Options {
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false;
+    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf [--interactive | --prompt TEXT | --benchmark N]\n"
-        <<"  Default: interactive; --check-args validates and reports options without loading a model.\n"
+        <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
@@ -87,6 +87,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--attention"){o.attention=value();if(o.attention!=L"stock"&&o.attention!=L"recursive"&&o.attention!=L"mesh")throw std::runtime_error("invalid attention policy");}
         else if(key==L"--rax"){auto v=value();if(v!=L"plan"&&v!=L"all")throw std::runtime_error("raw RAX requires --rax plan or all");}
         else if(!assigned&&key==L"--check-args")o.check_args=true;
+        else if(!assigned&&key==L"--check-model")o.check_model=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
@@ -108,6 +109,87 @@ static void print_options(const Options& o){
         <<"  |  context="<<o.context<<"  |  elastic_kv="<<(o.elastic?"yes":"no")
         <<"  |  prompt_mode="<<utf8(o.mode)<<"  |  explicit_prompt="<<(o.has_prompt?"yes":"no")
         <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())<<"\n"<<std::flush;
+}
+// Report the actual UTF-16 argument, including invisible shell characters.
+static std::string path_display(std::wstring_view input){
+    std::wstring escaped;
+    for(wchar_t c:input){
+        if(c<32||c==127||c==0x00a0||c==0x200b||c==0xfeff){
+            constexpr wchar_t digits[]=L"0123456789abcdef";
+            escaped+=L"\\u";
+            for(int shift=12;shift>=0;shift-=4)escaped+=digits[(unsigned(c)>>shift)&15];
+        }else if(c==L'"')escaped+=L"\\\"";
+        else escaped+=c;
+    }
+    return "\""+utf8(escaped)+"\"";
+}
+static bool argument_edge(wchar_t c){
+    return c==L' '||c==L'\t'||c==L'\r'||c==L'\n'||c==0x00a0||c==0x200b||c==0xfeff;
+}
+static std::wstring clean_model_argument(std::wstring s){
+    auto trim=[&](){
+        while(!s.empty()&&argument_edge(s.front()))s.erase(0,1);
+        while(!s.empty()&&argument_edge(s.back()))s.pop_back();
+    };
+    trim();
+    // A literal PowerShell continuation character can leak through a
+    // wrapper. Only strip it at the argument edge, never inside a name.
+    if(!s.empty()&&s.back()==wchar_t(0x60)){s.pop_back();trim();}
+    if(s.size()>=2&&s.front()==L'"'&&s.back()==L'"'){
+        s=s.substr(1,s.size()-2);trim();
+    }
+    return s;
+}
+struct ModelPathProbe{
+    fs::path absolute;
+    std::string error;
+    bool ok=false;
+};
+static ModelPathProbe probe_model_path(const std::wstring& value){
+    ModelPathProbe result;
+    if(value.empty()){result.error="empty model path";return result;}
+    if(std::any_of(value.begin(),value.end(),[](wchar_t c){return c<32||c==L'"';})){
+        result.error="control character or literal quote in model argument";return result;
+    }
+    std::error_code ec;
+    result.absolute=fs::absolute(fs::path(value),ec);
+    if(ec){result.error="cannot resolve absolute path: "+ec.message()+" ("+std::to_string(ec.value())+")";return result;}
+    if(_wcsicmp(result.absolute.extension().c_str(),L".gguf")){
+        result.error="expected .gguf extension; received "+path_display(result.absolute.extension().wstring());return result;
+    }
+    // Readable regular disk files are the actual requirement. Do not
+    // reject a usable model solely on std::filesystem's classification
+    // of a reparse point, mounted volume or redirected filesystem.
+    Handle file(CreateFileW(result.absolute.c_str(),GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+    if(file.h==INVALID_HANDLE_VALUE){
+        const DWORD error=GetLastError();
+        result.error="cannot open model for reading: Win32 "+std::to_string(error)+
+            " ("+std::error_code(int(error),std::system_category()).message()+")";
+        return result;
+    }
+    if(GetFileType(file.h)!=FILE_TYPE_DISK){result.error="model is not a disk file";return result;}
+    result.ok=true;return result;
+}
+static fs::path resolve_model_path(const fs::path& supplied,bool report=true){
+    const auto raw=supplied.wstring();
+    auto original=probe_model_path(raw);
+    if(original.ok)return original.absolute;
+    const auto clean=clean_model_argument(raw);
+    // Preserve exact filenames whenever they work. No fuzzy matching,
+    // directory scanning, extension guessing or model substitution.
+    std::string detail="model argument "+path_display(raw)+"; "+original.error;
+    if(!original.absolute.empty())detail+="; resolved "+path_display(original.absolute.wstring());
+    if(clean!=raw&&!clean.empty()){
+        auto normalized=probe_model_path(clean);
+        if(normalized.ok){
+            if(report)std::cerr<<" ROOTS / normalized model argument "<<path_display(raw)
+                <<" -> "<<path_display(normalized.absolute.wstring())<<'\n';
+            return normalized.absolute;
+        }
+        detail+="; normalized candidate "+path_display(clean)+": "+normalized.error;
+    }
+    throw std::runtime_error(detail);
 }
 static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path& root){
     if(!o.host.empty()){
@@ -314,19 +396,16 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     for(int i=2;i<argc;++i)if(std::wstring_view(argv[i])==L"--help"||std::wstring_view(argv[i])==L"-h"){help();return 0;}
     auto o=parse(argc,argv);
     print_options(o);
-    if(o.check_args)return 0;
-    o.model=fs::absolute(o.model);
-    if(!fs::is_regular_file(o.model)||_wcsicmp(o.model.extension().c_str(),L".gguf"))throw std::runtime_error("native run requires a local .gguf file");
+    if(o.check_args&&!o.check_model)return 0;
+    o.model=resolve_model_path(o.model);
+    if(o.check_model||o.verbose)
+        std::cout<<" ROOTS / model path  |  "<<path_display(o.model.wstring())<<"  |  readable=yes\n"<<std::flush;
+    if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
     Environment settings;
     if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
-    else if(env(L"ROOTS_RAX_PERSIST_ARCHIVE").empty()&&ready_route(o.selection)){
-        const auto value=env(L"ROOTS_RAX_OPERATION_MEMO_MIB");
-        // Match direct interactive pipe owners: an explicit adaptive
-        // opt-in with no fixed budget is handled by the native worker.
-        if((value.empty()&&env(L"ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")!=L"1")||value==L"0")
-            settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",L"256");
-    }
+    // Unspecified budget is owned by the native adaptive policy.
+    // Do not synthesize a fixed ceiling or override explicit zero.
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
@@ -477,6 +556,28 @@ static int self_test(){
     if(prompt.interactive||!prompt.elastic||!prompt.has_prompt||!prompt.check_args||prompt.context!=8192||prompt.prompt!=L"say \"hello\"")
         throw std::runtime_error("native prompt option regression");
     const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
+    if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--check-model"}).check_model)
+        throw std::runtime_error("native model diagnostic option regression");
+    // No CUDA/model loading needed to qualify actual Windows file access.
+    {
+        wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
+        const auto n=GetTempPathW(MAX_PATH,temp);
+        if(!n||n>=MAX_PATH||!GetTempFileNameW(temp,L"rax",0,name))
+            throw std::runtime_error("native model path fixture creation failed");
+        struct Remove{fs::path original,model;~Remove(){
+            std::error_code ignored;fs::remove(original,ignored);fs::remove(model,ignored);
+        }} cleanup{fs::path(name),fs::path(std::wstring(name)+L" space.GGUF")};
+        fs::rename(cleanup.original,cleanup.model);
+        const auto expected=fs::absolute(cleanup.model);
+        if(resolve_model_path(cleanup.model,false)!=expected||
+           resolve_model_path(fs::path(L" \t\""+cleanup.model.wstring()+L"\"\r\n"),false)!=expected||
+           resolve_model_path(fs::path(cleanup.model.wstring()+wchar_t(0x60)),false)!=expected)
+            throw std::runtime_error("native model path normalization regression");
+        auto missing=probe_model_path(cleanup.model.wstring()+L".missing.gguf");
+        if(missing.ok||missing.error.find("Win32")==std::string::npos||
+           probe_model_path(cleanup.original.wstring()).ok)
+            throw std::runtime_error("native model path rejection regression");
+    }
     if(!interactive.interactive||interactive.context!=4096||interactive.elastic)throw std::runtime_error("native explicit context regression");
     if(!parse_case({L"roots",L"run",L"--model=x.gguf"}).interactive)throw std::runtime_error("native default interaction regression");
     if(parse_case({L"roots",L"run",L"--model=x.gguf",L"--benchmark",L"2"}).interactive)throw std::runtime_error("native benchmark option regression");

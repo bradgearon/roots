@@ -21,6 +21,18 @@ struct roots_kv_vmm_row_location {
     std::int64_t position=-1;
     unsigned key_device=0,value_device=0;
 };
+// Synchronous owner-retirement callback: packed native F16 rows belong
+// to the callback only. Positions/generation come from the actual ledger.
+struct roots_kv_vmm_head_sample {
+    std::uint64_t owner,group,generation;
+    unsigned layer,head,begin,end,count,width;
+    unsigned visible[4],digest[8];
+    const std::int64_t* positions;
+    const std::uint16_t* keys;
+    const std::uint16_t* values;
+    double mass,retrieval_us;
+};
+using roots_kv_vmm_sample_visitor=void(*)(void*,const roots_kv_vmm_head_sample&);
 struct roots_kv_vmm_activity_stats {
     std::uint64_t bulk_tiles=0,guarded_tiles=0,mma_tiles=0,masked_rows=0,enabled_buffers=0,masked_bulk_tiles=0;
 };
@@ -41,7 +53,9 @@ bool roots_kv_vmm_index_enabled();
 void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const ggml_tensor* k,const ggml_tensor* v);
 void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position);
 void roots_kv_vmm_index_invalidate(const void* cache,const ggml_tensor* k);
+bool roots_kv_vmm_index_recover(const void* cache,const ggml_tensor* k);
 void roots_kv_vmm_index_retire(roots_kv_vmm_owner*);
+void roots_kv_vmm_visit_head_samples(const roots_kv_vmm_owner*,void*,roots_kv_vmm_sample_visitor);
 roots_kv_vmm_index_stats roots_kv_vmm_index_query(const roots_kv_vmm_owner*);
 bool roots_kv_vmm_index_resolve(const roots_kv_vmm_owner*,std::uint64_t group,unsigned layer,unsigned cell,
     std::uint64_t expected_generation,roots_kv_vmm_row_location*);

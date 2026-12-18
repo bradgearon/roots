@@ -323,3 +323,56 @@ New native integration and actual GGUF qualification have not been run
 here. Remaining work: bind retired native rows to canonical content,
 safe multi-event correction/detach/fork, persistent cold-tier retrieval,
 live recursive state and Arc, network attachment, and backend adapters.
+
+
+## Native index, recursive memo, Arc and RAX evidence batch increment
+
+Hardware evidence from the preceding full-RAX Gemma E4B run: 259/259
+projection partitions admitted, actual TMA/MMA execution, exact KV prompt
+qualification, 86/87 evidence tokens restored in 10.48 ms versus 949.96 ms
+cold, warm 49987/49987 projection hits. Buffered correction discarded 24
+tokens and restored 85/86 evidence tokens on repeat. The supplied log ends
+before final semantic/isolation status; do not infer that it passed.
+
+This increment reindexes successful full-state scatter restores before
+publishing retired rows. The native evidence batch uses the admitted
+single-row projection memo for every batch activation row in one llama
+graph, runs TMA independently per query row, and leaves checkpoint/final
+logits serial. It is enabled only after full-logit, output-token and
+projection-coverage qualification versus the same serial RAX route. If
+qualification fails it remains serial RAX, explicitly reported; no stock
+batch benchmark is substituted. This is not a fused batched GEMM.
+
+ROOTS_RAX_SEGMENT_MEMO_MIB selects a model-owned device working set of
+native recursive states. A SHA256 tree keys the actual visible native
+K/V bits, mask, Q, segment geometry, scale/softcap and guarded/TMA/MMA
+route. On a match the CUDA CTA consumes the stored unnormalized state
+before tile supply. It never reuses the portable FP64 reference output.
+The existing persistent Store snapshots dirty native records at retired
+boundaries and restores before graph admission. The initial GPU table
+is direct-mapped and limited to nonempty segments up to 128 rows; collision
+or contention computes the actual attention, not an approximation. The
+64 MiB test working set is configurable and is not a complete cold-tier
+reference archive. Rehashing visible rows on every lookup is expensive;
+generation-keyed digest reuse and elastic resident/cold tiers are next
+optimizations. No performance claim until actual model measurement.
+
+ROOTS_RAX_KV_CANONICAL=1 captures the last evaluated query's per-head
+recursive states and actual normalized segment masses. The owner proves
+interleaved F16 head views, copies only mapped retired native rows,
+verifies the exact GPU content digest from those bytes, then binds the
+canonical decoded values and logical positions through the existing
+IGFBP2 index archive. Arc records the actual normalized mass and measured
+amortized retirement snapshot retrieval cost. These are real persistent
+Arc observations, not tile counters. Bindings are owner/generation scoped;
+the temporary packed snapshot is not an immutable GPU backing lease.
+Only binary masks and supported interleaved F16 views are admitted;
+unverified pages are omitted from the metadata, never from attention.
+Arc priority is reported; live GPU eviction/prefetch scheduling is not
+yet driven by it. Arbitrary physical relocation remains separate.
+
+The small-model --full-rax test enables the new services and checks real
+recursive lookups/hits, canonical pages, Arc observations and coverage.
+Batch qualification failure is reported separately; the test does not
+pretend serial execution was batched. Native code and actual CUDA model
+qualification have not been run in the authoring environment.

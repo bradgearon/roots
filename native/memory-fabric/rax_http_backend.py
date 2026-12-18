@@ -37,10 +37,8 @@ def raw_rax_environment(args, inherited):
     if budget is not None:
         if not 0<=budget<=(2**64-1)//(1<<20):raise ValueError("invalid operation memo MiB")
         env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(budget)
-    elif not env.get("ROOTS_RAX_PERSIST_ARCHIVE") and args.selection.endswith(
-            ("+ready","+elastic","+elastic+workers","+workers+elastic","+compact")):
-        if env.get("ROOTS_RAX_OPERATION_MEMO_MIB") in (None,"","0"):
-            env["ROOTS_RAX_OPERATION_MEMO_MIB"]="256"
+    # An omitted budget is owned by the native adaptive policy.
+    # Never synthesize a fixed limit or override explicit zero.
     partial=getattr(args,"partial_memo_mib",None)
     if partial is not None:
         if not 0<=partial<=(2**64-1)//(1<<20):raise ValueError("invalid partial memo MiB")
@@ -581,6 +579,21 @@ class RaxDecoder:
                     not 0<kv["kv_committed_bytes"]<=kv["kv_reserved_bytes"]):
                     raise ValueError("invalid physical KV telemetry")
                 cache.update(kv,kv_owner="rax_vmm")
+            if "canonical_pages" in data:
+                canonical={k:int(data[k]) for k in ("canonical_pages","canonical_rows","canonical_rejected",
+                    "canonical_index_hits","canonical_restored","arc_observations","arc_restored")}
+                if any(v<0 for v in canonical.values()) or canonical["arc_observations"]>canonical["canonical_pages"]:
+                    raise ValueError("invalid canonical index activity accounting")
+                cache.update(canonical)
+                metrics["arc_priority"]=float(data["arc_priority"])
+                metrics["canonical_index_ms"]=float(data["canonical_index_ms"])
+            if "segment_memo_lookups" in data:
+                seg={k:int(data[k]) for k in ("segment_memo_lookups","segment_memo_hits","segment_memo_stores",
+                    "segment_memo_hashed_rows","segment_memo_restored","segment_memo_queued")}
+                if any(v<0 for v in seg.values()) or seg["segment_memo_hits"]+seg["segment_memo_stores"]>seg["segment_memo_lookups"]:
+                    raise ValueError("invalid segment memo accounting")
+                cache.update(seg)
+                metrics["segment_memo_checkpoint_ms"]=float(data["segment_memo_checkpoint_ms"])
             if "kv_index_groups" in data:
                 index = {k:int(data[k]) for k in ("kv_index_groups", "kv_index_layers",
                     "kv_index_ready_rows", "kv_index_retired_rows", "kv_index_invalidated_rows")}
@@ -671,7 +684,11 @@ class RaxDecoder:
                     revised>1 or (revised and not _live[4]) or (not revised and
                     (extra["knowledge_discarded_tokens"] or extra["knowledge_replayed_prompt_tokens"]))):
                     raise ValueError("invalid knowledge checkpoint accounting")
-                cache.update(extra)
+                batched=int(data.get("knowledge_batch_tokens",0));batches=int(data.get("knowledge_batches",0))
+                if not 0<=batches<=batched<=knowledge_tokens-extra["knowledge_reused_tokens"]:
+                    raise ValueError("invalid evidence batch accounting")
+                cache.update(extra,knowledge_batch_tokens=batched,knowledge_batches=batches,
+                             native_evidence_batch=data.get("native_evidence_batch")=="yes")
                 metrics["knowledge_checkpoint_ms"]=float(data.get("knowledge_checkpoint_ms",0))
                 raw_receipts = data["knowledge_receipts"]
                 previous = 0

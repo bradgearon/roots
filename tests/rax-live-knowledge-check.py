@@ -30,11 +30,15 @@ def main():
     p.add_argument("--expect-route", choices=("dense","routed_resident","paged_routed"))
     p.add_argument("--full-rax", action="store_true",
                    help="Require the full eligible dense RAX profile, persistent operation memo, exact KV checkpoints and actual TMA replay")
+    p.add_argument("--require-restored", action="store_true",
+                   help="Full RAX: require restored native segment, canonical index and Arc records after restart")
     p.add_argument("--require-index", action="store_true",
                    help="Require actual CUDA VMM row metadata; unsupported layouts must fail explicitly")
     p.add_argument("--threads", type=int, default=20)
     p.add_argument("--threads-batch", type=int, default=24)
     a = p.parse_args()
+    if a.require_restored and not a.full_rax:
+        p.error("--require-restored requires --full-rax")
     a.gguf = a.model.resolve(strict=True)
     a.exe = a.host.resolve(strict=True)
     a.prompt_mode = "chat"
@@ -50,7 +54,8 @@ def main():
                    ROOTS_RAX_LIVE_FULL_MEMO="1", ROOTS_RAX_PROMPT_MEMO_MIB="256",
                    ROOTS_RAX_ATTENTION="mesh", ROOTS_RAX_MESH_TMA="1",
                    ROOTS_RAX_MESH_TMA_MMA="auto", ROOTS_RAX_MESH_RESIDENCY="1",
-                   ROOTS_RAX_MESH_TRACE="1")
+                   ROOTS_RAX_MESH_TRACE="1", ROOTS_RAX_KV_CANONICAL="1",
+                   ROOTS_RAX_SEGMENT_MEMO_MIB=os.environ.get("ROOTS_RAX_SEGMENT_MEMO_MIB","64"))
         a.require_index=True
         if a.expect_route not in (None,"dense") or a.tokens<64:
             p.error("--full-rax currently qualifies dense models with at least 64 output tokens")
@@ -87,7 +92,8 @@ def main():
             required=dict(rax_admitted="yes",rax_profile="all",dense_memo_enabled="yes",
                           dense_memo_persistent="yes",dense_memo_storage="gpu",
                           prompt_memo_enabled="yes",live_full_memo="yes",
-                          rax_attention_policy="mesh",rax_kv_tma_requested="yes",kv_owner="rax_vmm")
+                          rax_attention_policy="mesh",rax_kv_tma_requested="yes",kv_owner="rax_vmm",
+                          canonical_index_enabled="yes",segment_memo_enabled="yes")
             mismatch={k:(status.get(k),v) for k,v in required.items() if status.get(k)!=v}
             if mismatch or status.get("cpu_layers")!=0 or not int(status.get("dense_memo_tensor_count",0)):
                 raise RuntimeError("full RAX cache admission failed: "+str(mismatch))
@@ -102,9 +108,10 @@ def main():
                           q.get("knowledge_discarded_tokens",0)+q.get("knowledge_replayed_prompt_tokens",0))
                 if (q.get("execution_route")!="rax_projection" or q.get("rax_profile")!="all" or
                     q.get("dense_memo_persistent")!="yes" or not q.get("rax_full_memo_scope") or
-                    q.get("prefill_batch_tokens",0) or q.get("dense_memo_lookups",0)<executed*eligible or
+                    q.get("prefill_batch_tokens",0) or q.get("dense_memo_lookups",0)<executed*eligible-q.get("knowledge_batch_tokens",0)+q.get("knowledge_batches",0) or
                     q.get("rax_kv_tma_bulk_tiles_total",0)<=0 or
-                    q.get("kv_index_ready_rows",0)<=0):
+                    q.get("kv_index_ready_rows",0)<=0 or q.get("segment_memo_lookups",0)<=0 or
+                    q.get("canonical_pages",0)<=0 or q.get("arc_observations",0)<=0):
                     raise RuntimeError("incomplete full RAX coverage: "+str(q))
             body=dict(prompt=("Write a long numbered observatory equipment report. "
                               "If verified equipment evidence is present, explicitly state the exact "
@@ -112,6 +119,10 @@ def main():
                               "the pending measurement without inventing a code. Continue for many sections."),
                       prompt_mode="chat",n_predict=a.tokens,temperature=0)
             control=decoder.complete(body);verify_full(control)
+            if a.require_restored and (not control["telemetry"].get("segment_memo_hits",0) or
+                any(not int(control["telemetry"].get(k,0)) for k in
+                    ("segment_memo_restored","canonical_restored","arc_restored"))):
+                raise RuntimeError("restart did not restore and use native cache records: "+str(control["telemetry"]))
             def run_live(reconsider=False):
                 def retrieve(publish):
                     url="http://127.0.0.1:%d/evidence"%server.server_port
@@ -126,6 +137,10 @@ def main():
                     raise RuntimeError("deterministic publication boundary missed")
                 return row
             cold=run_live();warm=run_live()
+            if not warm["telemetry"].get("segment_memo_hits",0):
+                raise RuntimeError("recursive state cache did not replay any actual segment")
+            if status.get("native_evidence_batch")=="yes" and not cold["telemetry"].get("knowledge_batch_tokens",0):
+                raise RuntimeError("qualified native batch was not used for cold evidence")
             if (cold["tokens"][:24]!=control["tokens"][:24] or cold["tokens"]==control["tokens"] or
                 warm["tokens"]!=cold["tokens"] or not warm["telemetry"].get("knowledge_reused_tokens",0) or
                 not warm["telemetry"].get("dense_memo_hits",0)):
@@ -141,12 +156,14 @@ def main():
             after=decoder.complete(body);verify_full(after)
             if after["tokens"]!=control["tokens"]:
                 raise RuntimeError("corrected context escaped its request")
-            print("rax_live_knowledge_full_rax=passed "+json.dumps({
+            batch_ok=status.get("native_evidence_batch")=="yes"
+            print("rax_live_knowledge_full_rax="+("passed" if batch_ok else "partial")+" "+json.dumps({
                 "model_route":route,"eligible_memo_tensors":eligible,
                 "control":control["telemetry"],"cold":cold["telemetry"],"warm":warm["telemetry"],
                 "revised":revised["telemetry"],"replayed":replayed["telemetry"],
-                "exact_attachment":True,"correction":True,"verified_facts":True,"request_isolation":True}),flush=True)
-            return 0
+                "exact_attachment":True,"correction":True,"verified_facts":True,"request_isolation":True,
+                "native_batch_qualified":batch_ok}),flush=True)
+            return 0 if batch_ok else 1
         prompt = ("Write a lengthy technical observatory equipment report, with many "
                   "numbered sections. Begin with provisional observations; you may receive "
                   "verified external evidence during the report. Incorporate new evidence "

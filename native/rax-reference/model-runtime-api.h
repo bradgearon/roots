@@ -12,6 +12,8 @@
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
 #include "live-knowledge.h"
+#include "kv-mesh-memo-archive.h"
+#include "kv-native-index.h"
 #include "../roots-llama/roots-rax-attention-hook.h"
 #include <cstdlib>
 #include <optional>
@@ -40,6 +42,14 @@ struct Completion {
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
     double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
+    unsigned knowledge_batch_tokens=0,knowledge_batches=0;
+    bool native_evidence_batch=false;
+    std::uint64_t segment_memo_lookups=0,segment_memo_hits=0,segment_memo_stores=0,
+        segment_memo_hashed_rows=0,segment_memo_restored=0,segment_memo_queued=0;
+    double segment_memo_checkpoint_ms=0;
+    std::uint64_t canonical_pages=0,canonical_rows=0,canonical_rejected=0,canonical_index_hits=0,
+        canonical_restored=0,arc_observations=0,arc_restored=0;
+    double canonical_index_ms=0,arc_priority=0;
     bool full_memo_scope=false;
     unsigned knowledge_reused_tokens=0,knowledge_checkpoint_saves=0,knowledge_discarded_tokens=0,
         knowledge_replayed_prompt_tokens=0,knowledge_reconsiderations=0;
@@ -140,6 +150,8 @@ class ResidentModel {
         return setting&&std::string_view(setting)=="1";
     }();
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
+    std::unique_ptr<roots::rax2::kv_mesh::memo::Archive> segment_memo_;
+    std::unique_ptr<roots::rax2::kv::live_cache::NativeIndex> native_index_;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
@@ -157,7 +169,8 @@ class ResidentModel {
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
     unsigned dense_requested_threads_=0,dense_prefill_width_=1;
-    bool dense_prefill_qualified_=false;
+    bool dense_prefill_qualified_=false,native_evidence_batch_qualified_=false;
+    bool native_evidence_batch_trial_=false;
     const char* dense_startup_phase_="initializing";
     void dense_startup_phase(const char* phase){
         dense_startup_phase_=phase;
@@ -224,7 +237,10 @@ class ResidentModel {
         const auto bytes=llama_state_seq_set_data(ctx,memo_->data(),memo_->state_size(),0);
         llama_synchronize(ctx);
         if(bytes==memo_->state_size()&&
-            llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1))return count;
+            llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1)){
+            if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+            return count;
+        }
         // Failed or partial restores never feed a token. Reset the
         // context and disable optional memoization for this session.
         memo_->clear();memo_qualified_=false;reset();
@@ -527,32 +543,35 @@ public:
             const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
             const bool automatic=catalog_.ready_memo&&!(package&&*package)&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
-            // Keep existing CLI/package owners stable. The local programming
-            // owner may explicitly request measured adaptive capacity.
-            // An explicit byte budget, including zero, always wins.
+            // The default local owner measures headroom and retains a
+            // context-sized reference. Explicit budgets and packages keep
+            // their original geometry; explicit zero disables the memo.
+            const auto* fixed_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_FIXED");
             const auto* adaptive_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE");
-            const bool adaptive=!setting&&automatic&&adaptive_setting&&std::string_view(adaptive_setting)=="1";
+            const bool adaptive=automatic&&!setting&&
+                !(fixed_setting&&std::string_view(fixed_setting)=="1")&&
+                !(adaptive_setting&&std::string_view(adaptive_setting)=="0");
             const auto limit=setting?policy::parse_memo_mib(setting):(automatic?256*policy::mib:0);
             need(limit<=SIZE_MAX,"operation memo addressable extent");
             if(limit){
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
                 const auto& p=catalog_.specs.front().ready_plan;
                 const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+                // Respect the exact user budget; never pin another context's
+                // worth of operation results merely because RAM is available.
                 // Expert slabs have not been allocated yet. Reserve their
                 // full worst-case bytes, plus configurable OS headroom.
-                // For the adaptive owner retain three quarters of the
-                // remaining measured RAM/commit for the desktop and other
-                // runtime allocations; grow toward the context-derived target.
                 const auto memory=roots::rax2::dense_memory::sample(free_gpu());
                 const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
                 const auto reserve=policy::add_saturated(catalog_.weight_bytes,
                     reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
-                const auto allowance=adaptive&&memory.ram_valid?available/4:available;
-                const auto seed=adaptive&&memory.ram_valid?std::min(limit,allowance):limit;
+                const bool measured_adaptive=adaptive&&memory.ram_valid;
+                const auto allowance=measured_adaptive?available/4:available;
+                const auto seed=measured_adaptive?std::min(limit,allowance):limit;
                 const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
-                    catalog_.specs.size(),stride,capacity,!adaptive||!memory.ram_valid);
+                    catalog_.specs.size(),stride,capacity,!measured_adaptive);
                 const auto slots=fit.slots;
                 catalog_.operation_memo_target_slots=fit.target_slots;
                 catalog_.operation_memo_pressure_limited=fit.pressure_limited||(memory.ram_valid&&
@@ -569,7 +588,7 @@ public:
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
                         <<" adaptive_allowance_bytes="<<allowance
-                        <<" budget_policy="<<(adaptive&&memory.ram_valid?"adaptive_context_headroom":"fixed_owner_bytes")
+                        <<" budget_policy="<<(measured_adaptive?"adaptive_context_headroom":"fixed_owner_bytes")
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
@@ -1033,6 +1052,8 @@ private:
                         roots::rax2::knowledge::Session* knowledge=nullptr){
         validate(input,n);
         const auto attention_before=roots_rax_attention_query();
+        roots_rax_mesh_memo_scope segment_scope(segment_memo_?segment_memo_->table():roots::rax2::kv_mesh::memo::Table{});
+        const auto segment_before=segment_memo_?segment_memo_->stats():roots::rax2::kv_mesh::memo::Stats{};
         const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
         auto rendered_candidate=std::move(chat_render_candidate_);
         chat_render_candidate_.clear();
@@ -1092,7 +1113,7 @@ private:
         if(stock_memo_)stock_memo_->set_window(false);
         if(dense_memo_)dense_memo_->set_window(false);
         const bool full_dense_memo=dense_memo_&&dense_exact_cache_requested();
-        const bool full_scope=qualified_&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
+        const bool full_scope=(qualified_||native_evidence_batch_trial_)&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
         out.full_memo_scope=full_scope;
         auto feed=[&](Token token){
             // Retain the answer-producing window, not early prompt work
@@ -1127,9 +1148,33 @@ private:
             ++position;
             return result;
         };
+        auto feed_native_batch=[&](const std::vector<Token>& ids,unsigned count){
+            need(count>1&&count<=dense_prefill_width_&&position+count<=ids.size(),
+                "native evidence batch extent");
+            grow_live_kv(nullptr,position+count);
+            std::vector<Token> batch(ids.begin()+position,ids.begin()+position+count);
+            dense_memo_->set_window(true);
+            roots_rax_batch_scope scope(true);
+            auto previous=roots_live_graph_set(nullptr);
+            struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}} restore{previous};
+            dense_owner_.failure=nullptr;
+            const auto code=llama_decode(context_.get(),llama_batch_get_one(batch.data(),int(batch.size())));
+            llama_synchronize(context_.get());
+            if(dense_owner_.failure)std::rethrow_exception(dense_owner_.failure);
+            need(code==0,"native RAX evidence batch failed");
+            if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+            position+=count;
+        };
         // Keep the final prompt token on the ordinary single-token graph;
         // only the earlier prompt is evaluated as a matrix batch. Audits,
         // cognition and expert paging still see every original token.
+        if(batch_prefill&&full_scope&&native_evidence_batch_trial_){
+            while(position+2<input.size()){
+                const auto count=unsigned(std::min<std::size_t>(dense_prefill_width_,input.size()-position-1));
+                if(count<2)break;
+                feed_native_batch(input,count);out.prefill_batch_tokens+=count;++out.prefill_batches;
+            }
+        }
         if(batch_prefill&&!full_scope&&catalog_.dense&&!dense_pager_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&dense_prefill_width_>1){
             // A checkpoint is captured at the penultimate token on the
@@ -1208,6 +1253,18 @@ private:
                         position=restored;
                     }
                 }
+                // A compatible checkpoint wins over re-encoding. Cold
+                // evidence uses a qualified RAX-aware multi-token graph.
+                // Leave the penultimate checkpoint and final logits serial.
+                if(full_scope&&native_evidence_batch_qualified_&&position>=begin){
+                    while(position+3<extended.size()){
+                        const auto count=unsigned(std::min<std::size_t>(dense_prefill_width_,extended.size()-position-2));
+                        if(count<2)break;
+                        feed_native_batch(extended,count);
+                        out.knowledge_batch_tokens+=count;++out.knowledge_batches;
+                    }
+                }
+                out.native_evidence_batch=native_evidence_batch_qualified_;
                 while(position<extended.size()){
                     logits=feed(extended[position]);
                     if(checkpoints&&memo_qualified_&&position==extended.size()-1&&position>begin&&
@@ -1274,6 +1331,26 @@ private:
             attention_after.tma_map_hits-attention_before.tma_map_hits,
             attention_after.tma_map_encodes-attention_before.tma_map_encodes,
             attention_after.tma_mma_nodes-attention_before.tma_mma_nodes};
+        if(segment_memo_){
+            const auto s=segment_memo_->stats();
+            out.segment_memo_lookups=s.lookups-segment_before.lookups;
+            out.segment_memo_hits=s.hits-segment_before.hits;
+            out.segment_memo_stores=s.stores-segment_before.stores;
+            out.segment_memo_hashed_rows=s.hashed_rows-segment_before.hashed_rows;
+            out.segment_memo_restored=segment_memo_->restored();
+            const auto timer=Clock::now();segment_memo_->checkpoint();
+            out.segment_memo_checkpoint_ms=elapsed(timer);
+            out.segment_memo_queued=segment_memo_->queued();
+        }
+        if(native_index_&&kv_owner_){
+            const auto timer=Clock::now();const auto before=native_index_->index_hits();
+            native_index_->collect(kv_owner_.get());
+            out.canonical_pages=native_index_->pages();out.canonical_rows=native_index_->rows();
+            out.canonical_rejected=native_index_->rejected();out.canonical_index_hits=native_index_->index_hits()-before;
+            out.canonical_restored=native_index_->restored();out.arc_observations=native_index_->observations();
+            out.arc_restored=native_index_->arc_restored();out.arc_priority=native_index_->priority();
+            out.canonical_index_ms=elapsed(timer);
+        }
         if(kv_owner_&&roots_kv_vmm_index_enabled())out.kv_index=roots_kv_vmm_index_query(kv_owner_.get());
         if(kv_owner_&&roots_rax_attention_tma_requested()&&roots_rax_attention_tma_trace_requested())
             out.kv_activity=roots_kv_vmm_read_activity(kv_owner_.get());
@@ -1281,11 +1358,11 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();kv_owner_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
+        context_.reset();kv_owner_.reset();segment_memo_.reset();native_index_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
-        dense_prefill_width_=1;dense_prefill_qualified_=false;
+        dense_prefill_width_=1;dense_prefill_qualified_=false;native_evidence_batch_qualified_=false;
         memo_.reset();memo_qualified_=false;live_chat_prefix_.clear();
         dense_owner_.failure=nullptr;dense_audit_=false;
     }
@@ -1401,6 +1478,50 @@ private:
     // Reuse the same bounded exact sequence-state memo as the routed
     // connector. Saving a full KV prefix avoids both CPU and GPU weights
     // on replay; no answer tokens or logits are cached.
+    void qualify_native_evidence_batch(){
+        if(!roots::rax2::knowledge::full_memo_requested()||!dense_memo_||!dense_rax_||
+            !dense_prefill_qualified_||!catalog_.dense||dense_pager_)return;
+        native_evidence_batch_trial_=true;
+        try{
+            const auto ids=tokenize_chat("Describe an observatory instrument using the verified code VIOLET-7319 and measurement 482 millimeters.");
+            std::vector<std::vector<float>> expected;
+            const auto cold=generate(catalog_,nullptr,ids,4,[&](std::size_t pos,Token,const float* l){
+                if(pos+1>=ids.size())expected.emplace_back(l,l+nv_);
+            });
+            const auto snapshot=[&](){
+                const auto size=llama_state_seq_get_size(context_.get(),0);
+                std::vector<std::uint8_t> data(size);
+                if(!size||llama_state_seq_get_data(context_.get(),data.data(),size,0)!=size)
+                    throw std::runtime_error("native batch sequence snapshot failed");
+                return data;
+            };
+            const auto serial_state=snapshot();
+            bool exact=true;std::size_t compared=0;
+            const auto before=dense_memo_->lookups();
+            const auto replay=generate(catalog_,nullptr,ids,4,[&](std::size_t pos,Token,const float* l){
+                if(pos+1<ids.size())return;
+                if(compared>=expected.size()||std::memcmp(l,expected[compared].data(),nv_*sizeof(float)))exact=false;
+                ++compared;
+            },false,{},false,true);
+            const auto lookups=dense_memo_->lookups()-before;
+            // Batch graph emits only its last output logits. Other
+            // admitted matrices must still cover every activation row.
+            const auto minimum=(ids.size()+replay.decoded_tokens)*dense_memo_->tensor_count()-replay.prefill_batch_tokens+replay.prefill_batches;
+            const bool state_exact=serial_state==snapshot();
+            native_evidence_batch_qualified_=state_exact&&exact&&compared==expected.size()&&compared&&
+                cold.tokens==replay.tokens&&cold.stopped==replay.stopped&&
+                replay.prefill_batch_tokens>0&&lookups>=minimum&&replay.attention_stats.fallback_nodes==0;
+            std::cout<<"rax_native_evidence_batch_qualification="<<(native_evidence_batch_qualified_?"exact":"disabled")
+                <<" full_logits="<<(exact?"exact":"mismatch")<<" sequence_state="<<(state_exact?"exact":"mismatch")<<" lookups="<<lookups<<" minimum="<<minimum
+                <<" batch_tokens="<<replay.prefill_batch_tokens<<std::endl;
+        }catch(const std::exception& e){
+            native_evidence_batch_qualified_=false;
+            std::cerr<<"rax_native_evidence_batch_qualification=disabled reason="<<e.what()<<std::endl;
+        }
+        native_evidence_batch_trial_=false;
+        // Different batch graph captures cannot leak into normal decode.
+        recreate_dense_context();context_=make_dense_context(capacity_);
+    }
     void qualify_dense_prompt_memo(){
         // Elastic live KV is independent of serialized host prefix snapshots.
         // Keep exact operation/routing memo admission unchanged.
@@ -2239,6 +2360,7 @@ private:
         if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
         qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
+        qualify_native_evidence_batch();
         // Any later startup prefill/KV trial must not occupy user records.
         if(dense_memo_){
             // Model bytes + exact projection/attention route + numerical
@@ -2277,12 +2399,24 @@ private:
 #endif
                 Source full_model(path,catalog_.file_bytes);
                 const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),numerical_build);
-                if(!dir||std::string_view(dir)!="0")dense_memo_->configure_partition_archive(root/"dense",id);
+                if(!dir||std::string_view(dir)!="0"){
+                    dense_memo_->configure_partition_archive(root/"dense",id);
+                    if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
+                        canonical&&std::string_view(canonical)=="1")
+                        native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
+                    if(const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
+                        setting&&roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()){
+                        const auto bytes=policy::parse_memo_mib(setting);
+                        if(bytes&&bytes<=SIZE_MAX)
+                            segment_memo_=std::make_unique<roots::rax2::kv_mesh::memo::Archive>(root/"recursive-segments",id,std::size_t(bytes));
+                    }
+                }
                 else std::cerr<<"rax_dense_memo_persistence=disabled reason=explicit_directory_opt_out"<<std::endl;
             }catch(const std::exception& e){
                 std::cerr<<"rax_dense_memo_persistence=unavailable reason="<<e.what()<<std::endl;
             }
             dense_memo_->admit();
+            if(segment_memo_||native_index_){recreate_dense_context();context_=make_dense_context(capacity_);}
         }
         if(!dense_rax_)qualify_stock_memo(path);
         reset();qualified_=true;
@@ -2538,6 +2672,10 @@ public:
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
             <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():0)
             <<" dense_memo_max_record_words="<<(dense_memo_?dense_memo_->largest_record_words():0)
+            <<" native_evidence_batch="<<(native_evidence_batch_qualified_?"yes":"no")
+            <<" canonical_index_enabled="<<(native_index_&&native_index_->healthy()?"yes":"no")
+            <<" segment_memo_enabled="<<(segment_memo_&&segment_memo_->healthy()?"yes":"no")
+            <<" segment_memo_restored="<<(segment_memo_?segment_memo_->restored():0)
             <<" live_full_memo="<<(roots::rax2::knowledge::full_memo_requested()?"yes":"no")
             <<" dense_prefill_width="<<(dense_prefill_qualified_?dense_prefill_width_:1)
             <<" dense_decode_threads="<<threads_<<" dense_requested_threads="<<dense_requested_threads_

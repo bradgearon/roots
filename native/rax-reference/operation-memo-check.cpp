@@ -37,6 +37,10 @@ int main()try{
         need(c.slots==b.slots);
         const auto real=context_capacity(256ull*1024*1024,32ull*1024*1024*1024,78,6145,8192,true);
         need(real.slots>0&&std::uint64_t(real.slots)*78*6145*4<=256ull*1024*1024);
+        const auto adaptive=context_capacity(128*unit,4097*unit,78,words,8192,false);
+        need(adaptive.slots==4096&&adaptive.target_slots==16384&&adaptive.pressure_limited);
+        const auto complete=context_capacity(128*unit,16384*unit,78,words,8192,false);
+        need(complete.slots==16384&&complete.target_slots==16384&&!complete.pressure_limited);
         const auto fixed=context_capacity(128*unit,16384*unit,78,words,8192,true);
         need(fixed.slots==128&&!fixed.pressure_limited);
         need(context_capacity(128*unit,64*unit,78,words,8192,true).slots==128);

@@ -25,6 +25,14 @@ set(grow_new [=[    // Actual batch application, after cache slots are assigned;
         for (const auto & layer : layers) {
             roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v);
         }
+        if (roots_kv_vmm_index_recover(this, layers.front().k)) {
+            const auto & active_cells = v_cells[0];
+            for (uint32_t cell = 0; cell < active_cells.used_max_p1(); ++cell) {
+                if (!active_cells.is_empty(cell)) {
+                    roots_kv_vmm_index_stage(this, layers.front().k, cell, active_cells.pos_get(cell));
+                }
+            }
+        }
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const auto & cells = v_cells[sinfo.strm[s]];
             for (auto cell : sinfo.idxs[s]) {
@@ -86,6 +94,44 @@ foreach(anchor IN ITEMS alloc grow restore shift)
   endif()
   string(REPLACE "${${anchor}_old}" "${${anchor}_new}" kv_source "${kv_source}")
 endforeach()
+# Stage restored cells only on the successful exit of the actual scatter.
+# The caller retires these rows after the full sequence restore synchronizes.
+set(restore_signature "bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {")
+string(FIND "${kv_source}" "${restore_signature}" restore_start)
+if(restore_start LESS 0)
+  message(FATAL_ERROR "Pinned KV restore function changed")
+endif()
+string(SUBSTRING "${kv_source}" ${restore_start} -1 restore_tail)
+string(FIND "${restore_tail}" "\n}\n" restore_end)
+if(restore_end LESS 0)
+  message(FATAL_ERROR "Pinned KV restore function boundary changed")
+endif()
+string(SUBSTRING "${restore_tail}" 0 ${restore_end} restore_body)
+string(FIND "${restore_body}" "\n    return true;" restore_success REVERSE)
+if(restore_success LESS 0)
+  message(FATAL_ERROR "Pinned KV restore successful return changed")
+endif()
+string(SUBSTRING "${restore_body}" 0 ${restore_success} restore_prefix)
+string(SUBSTRING "${restore_body}" ${restore_success} -1 restore_suffix)
+set(restore_publish [=[
+    if (roots_kv_vmm_index_enabled() && !other && !v_trans && n_stream == 1 && !layers.empty()) {
+        for (const auto & layer : layers) {
+            roots_kv_vmm_index_layer(this, layer.il, layer.k, layer.v);
+        }
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const auto & restored_cells = v_cells[sinfo.strm[s]];
+            for (auto cell : sinfo.idxs[s]) {
+                if (!restored_cells.is_empty(cell)) {
+                    roots_kv_vmm_index_stage(this, layers.front().k, cell, restored_cells.pos_get(cell));
+                }
+            }
+        }
+    }
+]=])
+math(EXPR restore_absolute_end "${restore_start}+${restore_end}")
+string(SUBSTRING "${kv_source}" 0 ${restore_start} kv_before_restore)
+string(SUBSTRING "${kv_source}" ${restore_absolute_end} -1 kv_after_restore)
+set(kv_source "${kv_before_restore}${restore_prefix}${restore_publish}${restore_suffix}${kv_after_restore}")
 string(PREPEND kv_source "#include \"roots-kv-vmm.h\"\n")
 set(generated_kv "${CMAKE_CURRENT_BINARY_DIR}/roots-llama-kv-cache.cpp")
 file(WRITE "${generated_kv}.tmp" "${kv_source}")
