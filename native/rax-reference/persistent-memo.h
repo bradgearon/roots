@@ -641,6 +641,93 @@ inline std::vector<fs::path> legacy_operation_archives(const fs::path& current,
     std::vector<fs::path> result;for(auto& p:paths)result.push_back(std::move(p.second));return result;
 }
 
+// Stable owner for an exact operation table. The locator is not the
+// numerical identity: it pins the already validated archive identity and
+// slot geometry so runtime sizing/placement changes cannot fork the table.
+// ArchiveFile supplies an exclusive cross-process lock for its lifetime.
+struct OperationOwnerRef {
+    std::string identity;
+    unsigned slots=0;
+    std::string compatibility;
+    explicit operator bool()const noexcept{return slots!=0;}
+};
+inline bool valid_operation_identity(std::string_view id){
+    return id.size()==64&&std::all_of(id.begin(),id.end(),[](char c){
+        return (c>='0'&&c<='9')||(c>='a'&&c<='f');
+    });
+}
+inline fs::path operation_archive_path(const fs::path& root,const OperationOwnerRef& ref){
+    if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner reference");
+    return root/ref.identity/("slots-"+std::to_string(ref.slots))/"model.rax";
+}
+class OperationOwner {
+    static constexpr std::uint64_t magic=0x32524e574f584152ull;
+    using Record=std::array<std::uint64_t,19>;
+    ArchiveFile file_;
+    static std::uint64_t seal(const Record& record){return checksum(record.data(),sizeof(record)-8);}
+public:
+    explicit OperationOwner(const fs::path& path):file_(path){}
+    OperationOwnerRef read(){
+        if(!file_.size())return {};
+        Record record{};
+        if(file_.size()!=sizeof(record)||!file_.read(0,record.data(),sizeof(record))||
+            record[0]!=magic||!record[1]||record[1]>UINT32_MAX||record[18]!=seal(record))
+            throw std::runtime_error("invalid RAX operation owner; refusing to fork cache");
+        std::string id(reinterpret_cast<const char*>(record.data()+2),64);
+        std::string compatibility(reinterpret_cast<const char*>(record.data()+10),64);
+        if(!valid_operation_identity(id)||!valid_operation_identity(compatibility))
+            throw std::runtime_error("invalid RAX operation owner identity");
+        return {id,unsigned(record[1]),compatibility};
+    }
+    void pin(const OperationOwnerRef& ref,bool replace=false){
+        if(!ref||!valid_operation_identity(ref.identity)||!valid_operation_identity(ref.compatibility))
+            throw std::invalid_argument("RAX operation owner pin");
+        if(const auto old=read();old){
+            if(old.identity==ref.identity&&old.slots==ref.slots&&old.compatibility==ref.compatibility)return;
+            if(!replace)throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
+        }
+        Record record{};record[0]=magic;record[1]=ref.slots;
+        std::memcpy(record.data()+2,ref.identity.data(),64);
+        std::memcpy(record.data()+10,ref.compatibility.data(),64);record[18]=seal(record);
+        file_.write(0,record.data(),sizeof(record));file_.flush();
+    }
+};
+// Choose the richest existing compatible capacity sibling, not the
+// newest file (which might only contain a header or a handful of records).
+// Never treat matching byte length alone as a compatible model identity.
+inline OperationOwnerRef find_operation_owner(const fs::path& root,std::string_view id,
+        unsigned preferred,std::uint64_t source_bytes,std::size_t projections,std::size_t stride,
+        std::uint64_t profile_bytes){
+    if(!valid_operation_identity(id)||!projections||!stride)return {};
+    OperationOwnerRef best;std::uint64_t best_indexed=0;
+    std::error_code ec;
+    const auto family=root/std::string(id);
+    if(!fs::exists(family,ec)){if(ec)throw std::system_error(ec,"RAX operation family");return {};}
+    for(fs::directory_iterator it(family,ec),end;!ec&&it!=end;it.increment(ec)){
+        const auto name=it->path().filename().string();
+        if(!name.starts_with("slots-"))continue;
+        const auto suffix=name.substr(6);
+        if(suffix.empty()||suffix.size()>10||!std::all_of(suffix.begin(),suffix.end(),[](char c){return c>='0'&&c<='9';}))continue;
+        const auto n=std::stoull(suffix);
+        if(!n||n>UINT32_MAX||n>UINT64_MAX/projections)continue;
+        const auto path=it->path()/"model.rax";
+        if(!fs::is_regular_file(path))continue;
+        IndexedArchive::Header h{};
+        std::ifstream file(path,std::ios::binary);
+        if(!file.read(reinterpret_cast<char*>(h.data()),sizeof(h))||h[0]!=IndexedArchive::magic||h[1]!=1||
+            h[22]!=checksum(h.data(),sizeof(h)-8)||h[2]!=n*projections||h[3]!=stride||
+            h[4]!=0||h[5]!=profile_bytes||h[13]!=source_bytes||
+            std::string_view(reinterpret_cast<const char*>(h.data()+14),64)!=id)continue;
+        LegacyOperations records(path,source_bytes,n*projections,stride);
+        const auto indexed=records?records.inventory(0,n*projections).indexed:0;
+        if(!best||indexed>best_indexed||(indexed==best_indexed&&n==preferred)){
+            best={std::string(id),unsigned(n)};best_indexed=indexed;
+        }
+    }
+    if(ec)throw std::system_error(ec,"enumerate RAX operation family");
+    return best;
+}
+
 class Store {
     enum class Kind{operation,kv,profile};
     struct Job{Kind kind;std::uint64_t index;Bytes data;};
@@ -648,7 +735,7 @@ class Store {
     fs::path path_;
     std::uint64_t records_,record_bytes_,kv_cap_,profile_cap_;
     std::unique_ptr<IndexedArchive> archive_;
-    std::mutex mutex_;
+    std::mutex mutex_,archive_mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;
     std::size_t queued_=0,queue_budget_=queue_limit;
@@ -667,7 +754,8 @@ class Store {
             auto last=std::chrono::steady_clock::now();
             auto flush=[&]{
                 if(!dirty)return;
-                stage="flush";archive_->flush();archive_bytes_=archive_->size();
+                stage="flush";std::lock_guard archive_lock(archive_mutex_);
+                archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
                 kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
@@ -675,7 +763,7 @@ class Store {
                 Job job;
                 {
                     std::unique_lock lock(mutex_);
-                    cv_.wait_for(lock,std::chrono::seconds(1),[&]{return stopping_||!jobs_.empty();});
+                    cv_.wait_for(lock,std::chrono::milliseconds(250),[&]{return stopping_||!jobs_.empty();});
                     if(jobs_.empty()){
                         const bool stop=stopping_;lock.unlock();flush();if(stop)break;continue;
                     }
@@ -683,19 +771,20 @@ class Store {
                 }
                 index=job.index;bytes=job.data.size();
                 stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
-                if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
+                if(job.kind==Kind::operation){std::lock_guard lock(archive_mutex_);archive_->operation(job.index,job.data);++op_saved_;}
                 else if(job.kind==Kind::kv){
                     // Numerical route profile must be durable before a KV
                     // checkpoint produced using that profile can be published.
                     if(profile_saved_.load()!=profile_flushed_.load())flush();
-                    archive_->kv(job.index,job.data);++kv_saved_;
+                    std::lock_guard lock(archive_mutex_);archive_->kv(job.index,job.data);++kv_saved_;
                 }
-                else{archive_->profile(job.data);++profile_saved_;}
+                else{std::lock_guard lock(archive_mutex_);archive_->profile(job.data);++profile_saved_;}
                 dirty+=job.data.size();
-                bool idle=false;
-                {std::lock_guard lock(mutex_);queued_-=job.data.size();idle=jobs_.empty();}
+                {std::lock_guard lock(mutex_);queued_-=job.data.size();}
                 cv_.notify_all();
-                if(idle||dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::seconds(1))flush();
+                // Do not fsync every small GPU-token batch merely because
+                // the writer briefly catches up. Bound durability lag.
+                if(dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::milliseconds(250))flush();
             }
         }catch(const std::exception& e){
             {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
@@ -752,8 +841,11 @@ public:
             <<" archive_bytes="<<archive_bytes_.load()<<std::endl;
     }
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
-    // Startup only; no producer submissions until restoration returns.
+    // Initial restore or a new mapped epoch. No live producers may run
+    // until this returns; finish prior epoch jobs before reading its table.
     void restore_operations(void* dst){
+        {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return failed_||queued_==0;});}
+        std::lock_guard archive_lock(archive_mutex_);
         op_restored_=archive_->restore_operations(dst,&op_restore_report_);
         std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
             <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed

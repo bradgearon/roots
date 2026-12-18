@@ -23,7 +23,7 @@ class MappedExecutor final:public Executor {
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
-    unsigned profile_checkpoint_tokens_=0,operation_checkpoint_tokens_=0;
+    unsigned profile_checkpoint_tokens_=0;
     std::uint64_t operation_stores_=0,operation_admission_rejections_=0;
     std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
     bool memo_prefill_=false;
@@ -85,6 +85,8 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
+    std::vector<unsigned char> restored_record_slots_;
+    std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
     std::vector<unsigned char> predicted_,prefetch_intent_;
     std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
     std::size_t operation_layer_bytes_=0;
@@ -611,6 +613,13 @@ public:
                     (!memo_hit||record<catalog_.operation_memo_slots),"operation memo audit");
                 ++operation_lookups_;operation_hits_+=memo_hit;
                 if(request_active_&&memo_prefill_){++prefill_operation_lookups_;prefill_operation_hits_+=memo_hit;}
+                if(request_active_&&record<catalog_.operation_memo_slots&&!restored_record_slots_.empty()){
+                    const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
+                    if(restored_record_slots_[index]){
+                        if(memo_hit)++restored_operation_hits_;
+                        else{++restored_operation_overwrites_;restored_record_slots_[index]=0;}
+                    }
+                }
                 if(request_active_&&!memo_hit){
                     if(record==catalog_.operation_memo_slots)++operation_admission_rejections_;
                     else{
@@ -653,16 +662,12 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
-        // Send small retired operation batches to the existing writer
-        // while generation is in progress. Previously only request/exit
-        // boundaries submitted these records, so an interrupted long
-        // completion could preserve routing heat but lose exact records.
-        // Avoid copying megabytes of mapped cache records during
-        // latency-sensitive prefill. Persistence is not lookup admission.
-        if(request_active_&&!memo_prefill_&&persistent_&&operation_host_&&
-            !dirty_records_.empty()&&++operation_checkpoint_tokens_>=128){
-            operation_checkpoint_tokens_=0;
-            try{persist_operations(false,32ull*1024*1024);}
+        // Publish retired records immediately, including prefill. Only
+        // immutable CPU snapshots cross to the disk worker; do not wait
+        // for queue space or disk IO on the decoder thread.
+        // A bounded copy budget keeps a backlog from monopolizing a token.
+        if(request_active_&&persistent_&&operation_host_&&!dirty_records_.empty()){
+            try{persist_operations(false,4ull*1024*1024);}
             catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
         }
         // The route memo exists from the first observed token. Periodic
@@ -703,6 +708,7 @@ public:
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
+        restored_record_slots_.clear();
         if(operation_scores_){
             ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*8));
             ck(cudaDeviceSynchronize());
@@ -717,6 +723,10 @@ public:
         // records. Admission rank is independent of process, capacity
         // and token position; no new persistent format is needed.
         const auto populated=roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
+        if(std::string_view(phase)!="pool_bind"){
+            restored_record_slots_.assign(count,0);
+            for(std::size_t i=0;i<count;++i)restored_record_slots_[i]=metadata[count+i]!=0;
+        }
         ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
         std::cout<<"rax_operation_directory_rebuilt=yes phase="<<phase
             <<" indexed_records="<<populated<<" capacity="<<count<<std::endl;
@@ -726,6 +736,8 @@ public:
         seed_restored_priorities();
     }
     std::uint64_t operation_stores()const noexcept{return operation_stores_;}
+    std::uint64_t restored_operation_hits()const noexcept{return restored_operation_hits_;}
+    std::uint64_t restored_operation_overwrites()const noexcept{return restored_operation_overwrites_;}
     std::uint64_t operation_admission_rejections()const noexcept{return operation_admission_rejections_;}
     std::uint64_t prefill_operation_hits()const noexcept{return prefill_operation_hits_;}
     std::uint64_t prefill_operation_lookups()const noexcept{return prefill_operation_lookups_;}
@@ -912,7 +924,7 @@ public:
             ready_->begin();
         }
         request_active_=true;
-        operation_checkpoint_tokens_=0;memo_prefill_=true;
+        memo_prefill_=true;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);
