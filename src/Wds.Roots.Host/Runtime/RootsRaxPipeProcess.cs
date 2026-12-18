@@ -26,6 +26,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     readonly string attention;
     int lastContextTokens;
     bool generating,broken;
+    string? nativeFailure;
     int disposed;
 
     RootsRaxPipeProcess(Process child,ChildProcessJob job,Action<string> log,Action<string> output,string attention)
@@ -78,18 +79,18 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         string attention=string.IsNullOrEmpty(Env("ROOTS_RAX_ATTENTION"))?"stock":Env("ROOTS_RAX_ATTENTION")!;
         if(attention is not ("stock" or "recursive" or "mesh"))
             throw new ArgumentException("ROOTS_RAX_ATTENTION must be stock, recursive or mesh.");
-        bool adaptiveMemo=string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
-            string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))&&
-            Env("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")=="1";
-        if(!adaptiveMemo&&string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))&&
-            (string.IsNullOrEmpty(Env("ROOTS_RAX_OPERATION_MEMO_MIB"))||Env("ROOTS_RAX_OPERATION_MEMO_MIB")=="0"))
-            start.Environment["ROOTS_RAX_OPERATION_MEMO_MIB"]="256";
+        // Match the current native CLI: never manufacture a fixed memo
+        // budget. The native owner resolves archive geometry and RAM
+        // headroom. Preserve explicit settings, including zero opt-outs.
+        string? memoBudget=Env("ROOTS_RAX_OPERATION_MEMO_MIB");
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
         log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context 8192 --attention "+attention);
         log("Effective native policy: attention="+attention+" elastic_kv=1 operation_memo_mib="+
-            (Env("ROOTS_RAX_OPERATION_MEMO_MIB")??"native-default")+
-            " adaptive="+(adaptiveMemo?"yes":"no")+
+            (memoBudget??"native-default")+
+            " memo_policy="+(memoBudget==null?"native-owned":"explicit-environment")+
+            " adaptive_setting="+(Env("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")??"native-default")+
+            " fixed_setting="+(Env("ROOTS_RAX_OPERATION_MEMO_FIXED")??"native-default")+
             " partial_memo_mib="+(Env("ROOTS_RAX_PARTIAL_MEMO_MIB")??"native-default")+
             " prompt_memo_mib="+(Env("ROOTS_RAX_PROMPT_MEMO_MIB")??"native-default")+
             " cross_layer_predict="+(Env("ROOTS_RAX_CROSS_LAYER_PREDICT")??"native-default")+
@@ -123,10 +124,14 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 throw new IOException("Native attention policy differs from the interactive CLI configuration.");
             if(Get(status,"live_chat_kv")!="yes")
                 throw new IOException("Native live-chat KV reuse is unavailable for this programming model.");
-            string memo=Env("ROOTS_RAX_OPERATION_MEMO_MIB")??"";
-            if(Get(status,"model_route")=="paged_routed"&&(adaptiveMemo||memo!=""&&memo!="0")&&
-                (Get(status,"operation_memo_qualified")!="yes"||Number(status,"operation_memo_bytes")<=0))
-                throw new IOException("Requested RAX operation memo was not qualified.");
+            if(Get(status,"model_route")=="paged_routed"){
+                long bytes=Number(status,"operation_memo_bytes");
+                bool explicitlyRequested=!string.IsNullOrEmpty(memoBudget)&&memoBudget!="0";
+                if((explicitlyRequested||bytes>0)&&(Get(status,"operation_memo_qualified")!="yes"||bytes<=0))
+                    throw new IOException("Requested RAX operation memo was not qualified.");
+                log($"Native memo allocation: {bytes/1048576.0:F1} MiB · slots/projection {Get(status,"operation_memo_slots_per_tensor")} · restored {Get(status,"persistent_operation_records_restored")} · pressure limited {Get(status,"operation_memo_pressure_limited")}");
+                if(bytes==0&&memoBudget!="0")log("Native owner did not enable an operation memo; inspect native configuration.");
+            }
             log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}");
             return session;
         }catch(Exception e){
@@ -161,8 +166,11 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     async Task DrainStderrAsync()
     {
         try{
-            while(await child.StandardError.ReadLineAsync().ConfigureAwait(false) is {} line)
+            while(await child.StandardError.ReadLineAsync().ConfigureAwait(false) is {} line){
+                if(line.StartsWith("roots-rax-host:",StringComparison.Ordinal))
+                    Volatile.Write(ref nativeFailure,line.Length>2000?line[..2000]:line);
                 Log("[stderr] "+line);
+            }
         }catch(IOException){}catch(ObjectDisposedException){}
     }
 
@@ -180,7 +188,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             catch(TimeoutException){}
             try{await stderr.WaitAsync(TimeSpan.FromSeconds(2),ct);}catch(TimeoutException){}
             string code=child.HasExited?$"{child.ExitCode} (0x{unchecked((uint)child.ExitCode):X8})":"stdout closed";
-            throw new IOException("Native RAX host stopped: "+code,e);
+            string? failure=Volatile.Read(ref nativeFailure);
+            throw new IOException("Native RAX host stopped: "+code+(failure==null?"":" · "+failure),e);
         }
     }
 
