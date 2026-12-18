@@ -79,13 +79,7 @@ extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
     return o?o->stats:roots_kv_vmm_stats{};
 }
 extern "C" bool roots_kv_vmm_index_enabled(){
-    static const bool enabled=[]{
-        const auto* index=std::getenv("ROOTS_RAX_KV_INDEX");
-        const auto* live=std::getenv("ROOTS_RAX_LIVE_KNOWLEDGE");
-        const auto* memo=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
-        return (index&&std::strcmp(index,"1")==0)||(live&&std::strcmp(live,"1")==0)||(memo&&std::strcmp(memo,"0")!=0);
-    }();
-    return enabled;
+    return roots_rax_runtime_policy_get().index;
 }
 static roots_kv_vmm_buffer* roots_kv_index_buffer(const ggml_tensor* t){
     if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return nullptr;
@@ -98,16 +92,15 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
     auto& group=kb->owner->index[cache];
     if(!group.id)group.id=++kb->owner->next_group;
     auto inserted=group.layers.try_emplace(layer,roots_kv_vmm_owner::IndexLayer{k,v,nullptr,kb->device});
-    const auto* enabled=std::getenv("ROOTS_RAX_KV_CANONICAL");
-    if(inserted.second&&enabled&&std::strcmp(enabled,"1")==0&&kb->device==vb->device&&
+    const auto policy=roots_rax_runtime_policy_get();
+    if(inserted.second&&policy.canonical&&kb->device==vb->device&&
         k->type==GGML_TYPE_F16&&v->type==GGML_TYPE_F16){
         auto& entry=inserted.first->second;
         ggml_cuda_set_device(kb->device);
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&entry.trace),sizeof(*entry.trace)));
         CUDA_CHECK(cudaMemset(entry.trace,0,sizeof(*entry.trace)));
     }
-    const auto* memo=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
-    if(!inserted.second||!memo||std::strcmp(memo,"0")==0||!query_heads||!key_heads||
+    if(!inserted.second||!policy.segment_memo||!query_heads||!key_heads||
         query_heads>128||query_heads%key_heads||kb->device!=vb->device||
         k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||
         k->ne[1]!=v->ne[1]||k->ne[1]<=0||k->ne[1]>131072)return;
