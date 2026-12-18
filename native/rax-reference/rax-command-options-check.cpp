@@ -26,6 +26,11 @@ int main()try{
     need(rejected({"--mesh-tma"})&&rejected({"--kv-canonical","--attention","mesh","--mesh-tma"}));
     need(rejected({"--attention","mesh","--attention","stock"}));
     need(rejected({"--async-operation-restore","--no-async-operation-restore"}));
+    parse({"--accept-cache-upgrade"});need(cmd::enabled("--accept-cache-upgrade"));
+    parse({"--reuse-archive","C:/cache/slots-8/model.rax"});
+    need(std::string_view(cmd::get("--reuse-archive"))=="C:/cache/slots-8/model.rax");
+    need(rejected({"--accept-cache-upgrade","--reuse-archive","old.rax"}));
+    need(rejected({"--accept-cache-upgrade","--persist-archive","old.rax"}));
     need(rejected({"--unknown"}));
     std::cout<<"rax_command_options=passed explicit_argv=yes\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
