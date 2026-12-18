@@ -46,7 +46,7 @@ inline void parse(int argc,char** argv,int first){
         std::string canonical=key;
         if(key=="--elastic-kv"||key=="--kv-index"||key=="--kv-canonical"||key=="--mesh-tma"||
            key=="--mesh-trace"||key=="--skip-chat-probe"||key=="--async-operation-restore"||
-           key=="--mesh-residency")flag(true);
+           key=="--mesh-residency"||key=="--accept-cache-upgrade")flag(true);
         else if(key=="--no-async-operation-restore"||key=="--no-mesh-residency"){
             canonical=key=="--no-async-operation-restore"?"--async-operation-restore":"--mesh-residency";flag(false);
         }else if(key=="--attention"){
@@ -57,10 +57,13 @@ inline void parse(int argc,char** argv,int first){
             required();if(!number(value,32))throw std::invalid_argument("routed prefill width must be 1..32");
         }else if(key=="--operation-memo-mib"||key=="--partial-memo-mib"||key=="--segment-memo-mib"||key=="--prompt-memo-mib"){
             required();number(value,UINT64_MAX/(1ull<<20));
-        }else if(key=="--persist-dir"||key=="--persist-archive"){required();}
+        }else if(key=="--persist-dir"||key=="--persist-archive"||key=="--reuse-archive"){required();}
         else throw std::invalid_argument("unknown RAX host option: "+key);
         if(!values.emplace(canonical,value).second)throw std::invalid_argument("duplicate RAX host option: "+canonical);
     }
+    if((enabled("--accept-cache-upgrade")&&get("--reuse-archive"))||
+       (get("--persist-archive")&&(enabled("--accept-cache-upgrade")||get("--reuse-archive"))))
+        throw std::invalid_argument("choose one of --accept-cache-upgrade, --reuse-archive or --persist-archive");
     roots_rax_runtime_policy p{};
     const auto* attention=get("--attention");
     p.attention=attention&&std::string_view(attention)=="mesh"?2:attention&&std::string_view(attention)=="recursive"?1:0;
