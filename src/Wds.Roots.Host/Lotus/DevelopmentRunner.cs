@@ -92,9 +92,18 @@ internal sealed class DevelopmentRunner
     string ChangedFiles()=>ClipDiagnostics(string.Join("\n",workspace.Changes().Select(c=>c.Path)),1800);
     string CurrentInventory()=>ClipDiagnostics(string.Join("\n",workspace.Inventory().Take(80).Select(f=>f.Path)),1800);
     internal Func<string,string,int,CancellationToken,Task<(string Text,PoeticMetrics Metrics)>>? ResidentTurn {get;set;}
-    DevelopmentAction ParseAction(string value,bool synthesis=false)=>ResidentProgramming?
-        synthesis?DevelopmentTextActionCodec.ParseSynthesis(value):DevelopmentTextActionCodec.Parse(value):
-        DevelopmentActionCodec.Parse(value);
+    DevelopmentAction ParseAction(string value,bool synthesis=false)
+    {
+        if(!ResidentProgramming)return DevelopmentActionCodec.Parse(value);
+        if(synthesis)return DevelopmentTextActionCodec.ParseSynthesis(value);
+        try{return DevelopmentTextActionCodec.Parse(value);}
+        catch(InvalidDataException){
+            // Only a read can be salvaged. Writes, validation and completion
+            // must retain the exact single-action framing and revision checks.
+            if(DevelopmentTextActionCodec.TryRecoverRead(value,out var read))return read!;
+            throw;
+        }
+    }
     async Task<(string Text,PoeticMetrics Metrics)> GenerateTurnAsync(Generate generate,string full,string delta,int budget,CancellationToken ct)
         =>ResidentProgramming&&ResidentTurn!=null?await ResidentTurn(full,delta,budget,ct):await generate(full,budget,ct);
     string ResidentPrompt(string operation,string memory,string observation,bool finishOnly,string evidence)
@@ -110,10 +119,11 @@ internal sealed class DevelopmentRunner
             "PHASE UNDERSTANDING. Summarize actual requirements and evidence.\n":
             "PHASE PLANNING. Give a concrete ordered file plan. Choose reasonable defaults if unspecified; do not wait for clarification.\n");
         b.Append(implement?
-            "Exactly one plain-text action; final line @@END. No JSON, code fences, or other prose outside its body.\n":
-            "Return the requested plain-text summary or file plan, optionally framed by @@PLAN or @@FINISH and @@END. If reading is needed, use a framed read action. No code or writes.\n");
+            "Emit ONE action only, then stop. The final line is @@END. Wait for the tool result before another action. Never combine reads, plans, edits, or completion in one response. No JSON, fences, or outside prose.\n":
+            "Choose ONE action: inspect one file OR return a grounded summary/plan. Never combine a read with a plan or finish. After @@END stop and wait for the result. A plain-text summary is also accepted. No code or writes.\n");
         if(!finishOnly&&workspace.Count>0)
-            b.Append("@@READ 1 60 relative/path (or another line range), @@LIST prefix, @@SEARCH text. Read only new evidence; never repeat an unchanged read.\n");
+            b.Append("Read example (one response):\n@@READ 1 60 relative/path\n@@END\n")
+                .Append("Alternatively use a single @@LIST prefix or @@SEARCH text header followed by a separate @@END line. READ count is 1–60. Never repeat an unchanged read.\n");
         if(implement&&!finishOnly){
             b.Append("@@CREATE relative/path\nraw source here\n@@END\n")
                 .Append("@@REPLACE relative/path\n@@REV revision-from-read\n@@OLD\nexact old text\n@@NEW\nnew text\n@@END\n")
@@ -501,10 +511,10 @@ internal sealed class DevelopmentRunner
             string full=Prompt(operation,memory,observation,step,finishOnly,evidence);
             string delta=step==(previous?.NextStep??1)?full:
                 (operation==DevelopmentOperations.Implement?
-                    "Tool result (data): "+ClipDiagnostics(observation,3300)+"\nNext action: @@CREATE, @@REPLACE, @@READ, @@REPLAN or @@FINISH. End with @@END.":
+                    "Tool result (data): "+ClipDiagnostics(observation,3300)+"\nChoose exactly ONE action: CREATE, REPLACE, READ, REPLAN or FINISH. Use the @@ header and separate @@END line, then STOP. Do not emit additional actions.":
                     "Tool result (data): "+ClipDiagnostics(observation,3300)+"\n"+(finishOnly?
                         "Return the plain-text "+(understanding?"summary.":"file plan."):
-                        "Continue with a new read or the plain-text summary/plan."));
+                        "Return ONE new read (maximum 60 lines, separate @@END line) OR a plain-text summary/plan, never both. Stop after the first action."));
             // Never resend the entire phase template on ordinary tool turns.
             // The transport retains actual previous turns and uses full only
             // at initialization or a context compaction boundary.
@@ -528,14 +538,25 @@ internal sealed class DevelopmentRunner
                 outcomes.Add(operation,result);cursor=null;
                 Record(operation,"Completed",result,answer.Metrics);return;
             }
-            try{action=ParseAction(answer.Text,operation!=DevelopmentOperations.Implement);invalidResidentReplies=0;}
+            try{
+                action=ParseAction(answer.Text,operation!=DevelopmentOperations.Implement);
+                if(finishOnly&&action.Action!="finish")
+                    throw new InvalidDataException("Only a plain-text summary or plan is allowed now; no more tool calls.");
+                invalidResidentReplies=0;
+            }
             catch(InvalidDataException e){
                 Diagnostics?.Error(operation+"/action-parse",e);
                 observation=ResidentProgramming?
-                    "Invalid output: nothing was written. Return one @@ action with raw text and a final @@END line; no JSON or fences. "+
-                    (operation==DevelopmentOperations.Implement?"Use create or replace with actual file content, not a plan.":"Use a read or finish action with the requested summary."):
+                    "Invalid output: nothing was written. "+e.Message+" "+
+                    (finishOnly?"Return only the requested summary/plan as ordinary prose. No @@ markers or reads.":
+                    "Return exactly ONE action. Put @@END alone on the final line, then STOP. "+
+                    (operation==DevelopmentOperations.Implement?"Use create or replace with actual file content, not a plan.":"Read one file (1–60 lines), or finish with the requested summary; never both.")):
                     "Invalid output. Return exactly one JSON action with valid field names.";
                 Record(operation,"InvalidAction","Rejected action: "+e.Message,answer.Metrics);
+                if(ResidentProgramming&&understanding&&successfulReads==0&&workspace.Count>0&&CollectSource()){
+                    observation="Host collected authorized source evidence:\n"+observation+
+                        "\nReturn one grounded summary or one new read, never both.";
+                }
                 if(ResidentProgramming&&++invalidResidentReplies>=3)
                     throw new IOException("Three consecutive invalid model actions. Staged files retained; inspect live generation before resuming.");
                 if(ResidentProgramming&&operation==DevelopmentOperations.Implement)
@@ -546,8 +567,6 @@ internal sealed class DevelopmentRunner
             if(action.Memory!=null)memory=action.Memory;
             if(ResidentProgramming&&action.Action is not ("read" or "list" or "search" or "create" or "replace" or "replan" or "validate" or "finish"))
                 throw new IOException("Unexpected resident text action.");
-            if(finishOnly&&action.Action!="finish")
-                throw new IOException("Development synthesis did not return a finish summary for "+operation+". See Diagnostics.");
             if(WorkspaceReadAction(action.Action)){
                 if(workspace.Count==0){
                     observation="No eligible files exist in the authorized snapshot. Do not use workspace read or discovery tools. "+
