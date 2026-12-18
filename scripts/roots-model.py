@@ -577,10 +577,10 @@ def service(a):
         if elastic:cmd.append("--elastic-kv")
         if getattr(a,"verbose",False):cmd.append("--verbose")
         for name in ("operation_memo_mib","partial_memo_mib","attention","tokens","routed_prefill_width",
-                     "mesh_tma_mma","segment_memo_mib","prompt_memo_mib","persist_dir","persist_archive"):
+                     "mesh_tma_mma","segment_memo_mib","prompt_memo_mib","persist_dir","persist_archive","reuse_archive"):
             value=getattr(a,name,None)
             if value is not None:cmd.extend(["--"+name.replace("_","-"),str(value)])
-        for name in ("kv_index","kv_canonical","mesh_tma","mesh_trace"):
+        for name in ("kv_index","kv_canonical","mesh_tma","mesh_trace","accept_cache_upgrade"):
             if getattr(a,name,False):cmd.append("--"+name.replace("_","-"))
         for name in ("async_operation_restore","mesh_residency"):
             value=getattr(a,name,None)
