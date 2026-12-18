@@ -485,6 +485,7 @@ int main(int argc,char** argv)try{
                 // dirty snapshots while the user reads/types their next turn.
                 reader=std::thread([transport]{transport->read();});
             }
+            bool warm_on_idle=false;
             for(;;){
                 // Preserve the command across safe pool replacement.
                 // A resumed command may shrink again but cannot grow.
@@ -493,6 +494,10 @@ int main(int argc,char** argv)try{
                 if(resumed){command=std::move(*pending);pending.reset();}
                 else if(!transport->next_with_idle(command,[&]{
                     if(executor.dirty_records())executor.persist_operations(false,16ull*1024*1024);
+                    else if(warm_on_idle){
+                        warm_on_idle=false;
+                        executor.warm_ready_profile("idle");
+                    }
                 })){done=true;return;}
                 auto& line=command.line;
                 auto knowledge=command.session;
@@ -536,10 +541,10 @@ int main(int argc,char** argv)try{
                     if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
                     n=prediction_budget(n,tokens.size(),model.context_capacity()-reserve);
                     reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history",knowledge.get()));
-                    // Publish the completed turn's learned expert memo
-                    // while the user reads the answer. A subsequent turn
-                    // sees the warmed cache without a model reload.
-                    executor.warm_ready_profile("post_request");
+                    // Give queued quit/next-turn commands priority over
+                    // optional GPU warming. begin_request applies the
+                    // learned profile if a new turn arrives before idle.
+                    warm_on_idle=true;
                 }catch(const ChatTemplateError&){error("chat_template_unsupported");}
                 catch(const RequestError& e){std::cerr<<"rax_request_rejected=yes reason="<<e.what()<<std::endl;error("invalid_request");}
                 // Device/graph/ownership errors terminate the child. No
