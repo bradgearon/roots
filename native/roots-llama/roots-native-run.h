@@ -39,7 +39,7 @@ static void help(){
         <<"  --operation-memo-mib N --partial-memo-mib N --prompt-memo-mib N --attention stock|recursive|mesh --verbose\n"
         <<"  --routed-prefill-width N (1..32) --async-operation-restore | --no-async-operation-restore\n"
         <<"  --kv-index --kv-canonical --mesh-tma --mesh-tma-mma off|on|auto --segment-memo-mib N\n"
-        <<"  --mesh-trace --mesh-residency | --no-mesh-residency --persist-dir PATH --persist-archive PATH\n"
+        <<"  --mesh-trace --mesh-residency | --no-mesh-residency --persist-dir PATH --persist-archive PATH --ordered-trace FILE\n"
         <<"  --accept-cache-upgrade (approve existing pinned archive) | --reuse-archive PATH (select prior archive)\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
@@ -80,7 +80,7 @@ static Options parse(int argc,wchar_t** argv){
         }else if(key==L"--mesh-tma-mma"){
             auto v=value();if(v!=L"off"&&v!=L"on"&&v!=L"auto")throw std::runtime_error("invalid mesh MMA policy");
             o.runtime_args.insert(o.runtime_args.end(),{key,v});
-        }else if(key==L"--persist-dir"||key==L"--persist-archive"||key==L"--reuse-archive"){
+        }else if(key==L"--persist-dir"||key==L"--persist-archive"||key==L"--reuse-archive"||key==L"--ordered-trace"){
             auto v=value();if(v.empty())throw std::runtime_error("empty archive path");o.runtime_args.insert(o.runtime_args.end(),{key,v});
         }else if(!assigned&&(key==L"--async-operation-restore"||key==L"--no-async-operation-restore"||
             key==L"--kv-index"||key==L"--kv-canonical"||key==L"--mesh-tma"||key==L"--mesh-trace"||

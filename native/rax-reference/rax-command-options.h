@@ -57,7 +57,7 @@ inline void parse(int argc,char** argv,int first){
             required();if(!number(value,32))throw std::invalid_argument("routed prefill width must be 1..32");
         }else if(key=="--operation-memo-mib"||key=="--partial-memo-mib"||key=="--segment-memo-mib"||key=="--prompt-memo-mib"){
             required();number(value,UINT64_MAX/(1ull<<20));
-        }else if(key=="--persist-dir"||key=="--persist-archive"||key=="--reuse-archive"){required();}
+        }else if(key=="--persist-dir"||key=="--persist-archive"||key=="--reuse-archive"||key=="--ordered-trace"){required();}
         else throw std::invalid_argument("unknown RAX host option: "+key);
         if(!values.emplace(canonical,value).second)throw std::invalid_argument("duplicate RAX host option: "+canonical);
     }

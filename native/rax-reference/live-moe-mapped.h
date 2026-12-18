@@ -198,16 +198,17 @@ class MappedExecutor final:public Executor {
     void publish_initial(){
         ck(cudaMemcpyAsync(tables_[active_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
         table_upload_bytes_+=table_bytes_;
-        ck(cudaStreamSynchronize(transfer_));
+        ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(transfer_)));
     }
     // The event is recorded AFTER all weight copies and the inactive
     // table upload, on the same stream. Query success is the only
     // nonblocking publication condition. It also retires host_table_
     // staging. Both device tables and all mapped RAM outlive the lease.
     bool publish_pending(bool wait){
+        ROOTS_ORDER_SCOPE("expert.promotion.publish",pending_.size());
         need(!active_,"mapped table publication during token");
         if(pending_.empty())return true;
-        if(wait)ck(cudaEventSynchronize(copy_ready_));
+        if(wait)ck(ROOTS_ORDER_CALL("cudaEventSynchronize",cudaEventSynchronize(copy_ready_)));
         else{
             auto status=cudaEventQuery(copy_ready_);
             if(status==cudaErrorNotReady)return false;
@@ -230,6 +231,7 @@ class MappedExecutor final:public Executor {
         requested_[index]=1;queued_.push_back(index);
     }
     void submit_queued(bool profile_boundary=false){
+        ROOTS_ORDER_SCOPE("expert.promotion.submit",queued_.size());
         need(!active_&&(!profile_boundary||!request_active_),"mapped promotion submission during token");
         if(!pending_.empty()||queued_.empty())return;
         // Both previous compute and previous DMA have retired for the
@@ -275,6 +277,7 @@ class MappedExecutor final:public Executor {
         if(!catalog_.async_promotions)(void)publish_pending(true);
     }
     void service_promotions(bool entry){
+        ROOTS_ORDER_SCOPE("expert.promotion.service",entry);
         const auto start=Clock::now();
         (void)publish_pending(false);
         submit_queued();
@@ -405,6 +408,7 @@ public:
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
     void memo_prefill(bool value)override{memo_prefill_=value;}
     void begin_token()override{
+        ROOTS_ORDER_SCOPE("mapped.begin",0);
         need(!active_,"previous mapped token not retired");
         poll_operation_restore();
         service_promotions(true);
@@ -418,6 +422,7 @@ public:
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
+        ROOTS_ORDER_SCOPE("projection.submit",p.output_bytes);
         const auto begin=Clock::now();
         const auto i=layer(spec);
         need(active_&&!seen_[i]&&p.slots==slots&&p.matrix.experts==experts&&
@@ -460,7 +465,7 @@ public:
                  "cognition scan input extent");
             std::vector<float> original(p.matrix.cols);
             ck(cudaMemcpyAsync(original.data(),projection_input,p.input_bytes,cudaMemcpyDeviceToHost,stream));
-            ck(cudaStreamSynchronize(stream));
+            ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(stream)));
             for(float v:original)need(std::isfinite(v),"cognition scan nonfinite");
             ++trace->intervention_visits;
             if(scan){
@@ -578,7 +583,7 @@ public:
             ++trace->intervention_visits;
             std::vector<std::int32_t> ids(slots);
             ck(cudaMemcpyAsync(ids.data(),t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToHost,stream));
-            ck(cudaStreamSynchronize(stream));
+            ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(stream)));
             for(unsigned j=0;j<slots;++j)
                 if(ids[j]>=0&&unsigned(ids[j])==trace->intervention.expert)
                     trace->intervention_slots.push_back(j);
@@ -594,7 +599,7 @@ public:
                     ck(cudaMemcpyAsync(trace->full_output.data()+k*rows,
                        static_cast<float*>(t->data)+j*rows,rows*sizeof(float),cudaMemcpyDeviceToHost,stream));
                 }
-                ck(cudaStreamSynchronize(stream));
+                ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(stream)));
                 for(float v:trace->full_input)need(std::isfinite(v),"intervention input nonfinite");
                 for(float v:trace->full_output)need(std::isfinite(v),"intervention output nonfinite");
                 if(trace->intervention.zero){
@@ -609,7 +614,7 @@ public:
         if(swap){
             trace->full_output.resize(p.output_bytes/sizeof(float));
             ck(cudaMemcpyAsync(trace->full_output.data(),t->data,p.output_bytes,cudaMemcpyDeviceToHost,stream));
-            ck(cudaStreamSynchronize(stream));
+            ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(stream)));
             for(float v:trace->full_output)need(std::isfinite(v),"nonfinite cognition swap output");
         }
         seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
@@ -670,14 +675,14 @@ public:
     }
     bool supports_batch()const noexcept{return !compact_entries_;}
     void abort_batch(){
-        ck(cudaDeviceSynchronize());active_=false;compute_=nullptr;batch_width_=1;
+        ck(ROOTS_ORDER_CALL("cudaDeviceSynchronize",cudaDeviceSynchronize()));active_=false;compute_=nullptr;batch_width_=1;
     }
     void finish_batch(){
         need(active_&&compute_&&batch_width_>1&&
             std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),"mapped batch coverage");
         const auto width=batch_width_;
         ck(cudaMemcpyAsync(batch_host_audit_,batch_audit_,audit_bytes_*width,cudaMemcpyDeviceToHost,compute_));
-        ck(cudaStreamSynchronize(compute_));
+        ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(compute_)));
         // No table publication or eviction until every row has been
         // accounted against the immutable table used by this graph.
         for(unsigned row=0;row<width;++row)
@@ -685,13 +690,15 @@ public:
         batch_width_=1;
     }
     void finish_token()override{
+        ROOTS_ORDER_SCOPE("mapped.finish",audit_bytes_);
         need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),
             "mapped token coverage");
-        ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_));
-        ck(cudaStreamSynchronize(compute_));
+        ck(ROOTS_ORDER_CALL("audit.copy.enqueue",cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_)));
+        ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(compute_)));
         retire_token_audit(host_audit_,true);
     }
     void retire_token_audit(const std::uint32_t* host,bool last){
+        ROOTS_ORDER_SCOPE("audit.account",catalog_.specs.size()*slots);
         const auto begin=Clock::now();
         if(partial_trial_)for(auto& bank:partial_banks_)if(bank.view.data){
             float ms=0;ck(cudaEventElapsedTime(&ms,bank.begin,bank.end));
@@ -781,7 +788,7 @@ public:
         if(request_active_&&!memo_prefill_&&persistent_&&operation_host_&&
             !dirty_records_.empty()&&++operation_checkpoint_tokens_>=128){
             operation_checkpoint_tokens_=0;
-            try{persist_operations(false,32ull*1024*1024);}
+            try{ROOTS_ORDER_CALL("memo.checkpoint.live",persist_operations(false,32ull*1024*1024));}
             catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
         }
         // The route memo exists from the first observed token. Periodic
@@ -817,7 +824,7 @@ public:
         // Whole-result qualification can itself visit the lower tiers.
         // Clear synthetic partial records before real requests.
         for(auto& bank:partial_banks_)if(bank.view.data)ck(cudaMemset(bank.view.data,0,bank.view.bytes));
-        if(partial_bytes_)ck(cudaDeviceSynchronize());
+        if(partial_bytes_)ck(ROOTS_ORDER_CALL("cudaDeviceSynchronize",cudaDeviceSynchronize()));
         partial_calls_=0;
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
@@ -828,7 +835,7 @@ public:
         if(operation_scores_){
             const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             ck(cudaMemset(operation_scores_,0,count*8));
-            ck(cudaDeviceSynchronize());
+            ck(ROOTS_ORDER_CALL("cudaDeviceSynchronize",cudaDeviceSynchronize()));
             operation_slot_turn_.assign(count,UINT64_MAX);
             restored_record_slots_.assign(count,0);
         }
@@ -850,7 +857,7 @@ public:
         if(std::string_view(phase)!="pool_bind"){
             for(std::size_t i=0;i<count;++i)restored_record_slots_[i]=metadata[count+i]!=0;
         }
-        ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
+        ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice)));
         std::cout<<"rax_operation_directory_rebuilt=yes phase="<<phase
             <<" indexed_records="<<populated<<" capacity="<<count<<std::endl;
     }
@@ -867,11 +874,12 @@ public:
         return true;
     }
     void poll_operation_restore(bool wait=false){
+        ROOTS_ORDER_SCOPE("memo.restore.poll",wait);
         if(!restore_active_)return;
         need(!active_,"operation restore publication requires retired graph");
         if(!wait&&restore_job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
         try{
-            auto block=restore_job_.get();
+            auto block=ROOTS_ORDER_CALL("memo.restore.future.get",restore_job_.get());
             const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
             const auto total=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             need(block.first==restore_next_&&block.count&&block.count<=total-block.first,
@@ -880,8 +888,8 @@ public:
             // Start the next I/O while publishing this verified block.
             if(restore_next_<total)launch_restore_block();
             std::vector<std::uint32_t> scores(block.count),fingerprints(block.count);
-            ck(cudaMemcpy(scores.data(),operation_scores_+block.first,block.count*4,cudaMemcpyDeviceToHost));
-            ck(cudaMemcpy(fingerprints.data(),operation_fingerprints_+block.first,block.count*4,cudaMemcpyDeviceToHost));
+            ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(scores.data(),operation_scores_+block.first,block.count*4,cudaMemcpyDeviceToHost)));
+            ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(fingerprints.data(),operation_fingerprints_+block.first,block.count*4,cudaMemcpyDeviceToHost)));
             std::uint64_t published=0;
             for(std::size_t i=0;i<block.count;++i)if(block.valid[i]){
                 auto* dest=operation_host_+(block.first+i)*stride;
@@ -900,8 +908,8 @@ public:
                 ++published;
             }
             if(published){
-                ck(cudaMemcpy(operation_scores_+block.first,scores.data(),block.count*4,cudaMemcpyHostToDevice));
-                ck(cudaMemcpy(operation_fingerprints_+block.first,fingerprints.data(),block.count*4,cudaMemcpyHostToDevice));
+                ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(operation_scores_+block.first,scores.data(),block.count*4,cudaMemcpyHostToDevice)));
+                ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(operation_fingerprints_+block.first,fingerprints.data(),block.count*4,cudaMemcpyHostToDevice)));
             }
             persistent_->note_operation_block(block.report,published);
             if(restore_next_==total){
@@ -982,9 +990,9 @@ public:
                     reinterpret_cast<const float*>(device+1),p.input_bytes,
                     reinterpret_cast<const std::int32_t*>(device+1+nx),p.id_bytes,
                     buffers.output,p.output_bytes,buffers.status,p.status_bytes,scratch_,catalog_.workspace_bytes(),transfer_));
-                ck(cudaStreamSynchronize(transfer_));
-                ck(cudaMemcpy(result.data(),buffers.output,p.output_bytes,cudaMemcpyDeviceToHost));
-                ck(cudaMemcpy(status.data(),buffers.status,p.status_bytes,cudaMemcpyDeviceToHost));
+                ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(transfer_)));
+                ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(result.data(),buffers.output,p.output_bytes,cudaMemcpyDeviceToHost)));
+                ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(status.data(),buffers.status,p.status_bytes,cudaMemcpyDeviceToHost)));
                 ++compared;
                 if(std::any_of(status.begin(),status.end(),[](auto s){return s!=0;})||
                     std::memcmp(result.data(),record.data()+1+nx+ni,p.output_bytes)!=0){
@@ -1088,7 +1096,7 @@ public:
             // Retire demotion before reusing any released physical slot.
             const auto next=1-active_table_;
             ck(cudaMemcpyAsync(tables_[next],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
-            ck(cudaStreamSynchronize(transfer_));
+            ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(transfer_)));
             table_upload_bytes_+=table_bytes_;active_table_=next;
             for(auto e:moves.outgoing){
                 resident_[e]=requested_[e]=0;
@@ -1194,7 +1202,7 @@ public:
             demotion_pending_=true;++async_demotions_;
         }else{
             ck(cudaMemcpyAsync(tables_[demotion_table],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
-            ck(cudaStreamSynchronize(transfer_));
+            ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(transfer_)));
         }
         table_upload_bytes_+=table_bytes_;active_table_=demotion_table;
         for(const auto& change:changes){
@@ -1220,17 +1228,18 @@ public:
         }
     }
     void finish_request(){
+        ROOTS_ORDER_SCOPE("mapped.request.finish",0);
         need(request_active_&&!active_,"mapped request retirement");
         request_active_=false;
         if(operation_scores_){
             const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             std::vector<std::uint32_t> metadata(count*2);
-            ck(cudaMemcpy(metadata.data(),operation_scores_,count*8,cudaMemcpyDeviceToHost));
+            ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(metadata.data(),operation_scores_,count*8,cudaMemcpyDeviceToHost)));
             // Retain real reuse/age across process restarts as well as
             // turns; fingerprints make the sidecar advisory per slot.
             for(std::size_t i=0;i<count;++i)
                 metadata[i]=roots::rax2::operation_memo::retire_priority(metadata[i]);
-            ck(cudaMemcpy(operation_scores_,metadata.data(),count*4,cudaMemcpyHostToDevice));
+            ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(operation_scores_,metadata.data(),count*4,cudaMemcpyHostToDevice)));
             if(persistent_)persistent_->save_operation_heat(metadata);
         }
         if(!catalog_.adaptive_backfill)return;
@@ -1303,7 +1312,7 @@ public:
             if(!victims.empty()){
                 const auto next=1-active_table_;
                 ck(cudaMemcpyAsync(tables_[next],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
-                ck(cudaStreamSynchronize(transfer_));
+                ck(ROOTS_ORDER_CALL("cudaStreamSynchronize",cudaStreamSynchronize(transfer_)));
                 table_upload_bytes_+=table_bytes_;active_table_=next;
                 for(auto e:victims){
                     resident_[e]=requested_[e]=0;slots_ledger_.release(e);
@@ -1348,7 +1357,7 @@ public:
         roots::rax2::hierarchical::Counters out{};
         for(const auto& bank:partial_banks_)if(bank.view.data){
             roots::rax2::hierarchical::Counters c{};
-            ck(cudaMemcpy(&c,bank.view.data,sizeof(c),cudaMemcpyDeviceToHost));
+            ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(&c,bank.view.data,sizeof(c),cudaMemcpyDeviceToHost)));
             out.unchanged_pairs+=c.unchanged_pairs;out.delta_pairs+=c.delta_pairs;
             out.eligible_pairs+=c.eligible_pairs;out.reused_experts+=c.reused_experts;
             out.selected_experts+=c.selected_experts;
@@ -1384,7 +1393,7 @@ public:
         partial_trial_=candidate?2:1;
         if(candidate){
             for(auto& bank:partial_banks_)if(bank.view.data)ck(cudaMemset(bank.view.data,0,bank.view.bytes));
-            ck(cudaDeviceSynchronize());
+            ck(ROOTS_ORDER_CALL("cudaDeviceSynchronize",cudaDeviceSynchronize()));
         }
     }
     void end_partial_trial(){
@@ -1396,7 +1405,7 @@ public:
         for(std::size_t i=0;i<partial_banks_.size();++i){
             auto& bank=partial_banks_[i];if(!bank.view.data)continue;
             roots::rax2::hierarchical::Counters c{};
-            ck(cudaMemcpy(&c,bank.view.data,sizeof(c),cudaMemcpyDeviceToHost));
+            ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(&c,bank.view.data,sizeof(c),cudaMemcpyDeviceToHost)));
             const bool faster=bank.baseline_calls&&bank.candidate_calls==bank.baseline_calls&&
                 bank.baseline>0&&bank.candidate>0&&bank.candidate<bank.baseline*0.98;
             bank.admitted=exact&&faster&&(c.unchanged_pairs||c.delta_pairs);
@@ -1411,7 +1420,7 @@ public:
             // Never keep synthetic qualification activations in live cache.
             ck(cudaMemset(bank.view.data,0,bank.view.bytes));
         }
-        if(partial_bytes_)ck(cudaDeviceSynchronize());
+        if(partial_bytes_)ck(ROOTS_ORDER_CALL("cudaDeviceSynchronize",cudaDeviceSynchronize()));
         partial_calls_=0;
         std::cout<<"rax_hierarchical_qualification="<<(partial_tensors()?"admitted":"disabled")
             <<" retained_bytes="<<partial_bytes_<<" retained_tensors="<<partial_tensors()<<std::endl;

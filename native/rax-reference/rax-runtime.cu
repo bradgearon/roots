@@ -1231,15 +1231,23 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
         std::uint32_t* y,unsigned nx,unsigned ni,unsigned ny,
         std::uint32_t* records,unsigned count,std::size_t stride,std::uint32_t* state,std::uint32_t* scores,std::uint32_t retain,
         const std::uint32_t* fingerprints){
-    __shared__ std::uint32_t hashes[256],index,first,width,candidates,mismatch,empty,fp;
+    __shared__ std::uint32_t hashes[8],index,first,width,candidates,mismatch,empty,fp;
     const unsigned tid=threadIdx.x,n=nx+ni;
     std::uint32_t h=0;
     for(unsigned i=tid;i<n;i+=256)h^=operation_memo::mix(operation_memo::key_word(x,nx,ids,i),i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
+    // XOR is exact and associative: same bucket and full key checks.
+    // 256 threads / eight warps; two block barriers rather than nine.
+    const unsigned lane=tid&31u,warp=tid>>5;
+    for(unsigned step=16;step;step>>=1)h^=__shfl_down_sync(0xffffffffu,h,step);
+    if(!lane)hashes[warp]=h;
+    __syncthreads();
+    if(warp==0){
+        h=lane<8?hashes[lane]:0u;
+        for(unsigned step=16;step;step>>=1)h^=__shfl_down_sync(0xffffffffu,h,step);
+        // Only lane zero writes after all warp lanes have loaded.
+        if(!lane)hashes[0]=h;
     }
+    __syncthreads();
     if(!tid){
         const auto b=operation_memo::bucket(hashes[0],count);
         first=b.first;width=operation_memo::probe_width(b,count,retain);candidates=0;mismatch=0;empty=count;

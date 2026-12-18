@@ -3,6 +3,7 @@
 // qualified RAX CUDA library. All work retires before releasing leases.
 #pragma once
 #include "live-runtime-common.h"
+#include "ordered-trace.h"
 #include "../roots-llama/roots-kv-vmm.h"
 #include "../roots-llama/roots-rax-backend-hook.h"
 #include "fixture-source.h"
@@ -663,19 +664,20 @@ public:
     Hook(const Catalog& c,Executor* cache):catalog_(c),cache_(cache){}
     void decode(llama_context* ctx,Token token){
         seen_.clear();executed_.clear();
-        if(cache_)cache_->begin_token();
+        if(cache_)ROOTS_ORDER_CALL("token.begin",cache_->begin_token());
         roots::rax2::cognition::bridges::NativeCaptureScope capture(
             roots::rax2::cognition::bridges::native_capture(true));
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
-        auto status=llama_decode(ctx,llama_batch_get_one(&token,1));llama_synchronize(ctx);
+        auto status=ROOTS_ORDER_CALL("llama.decode.submit",llama_decode(ctx,llama_batch_get_one(&token,1)));
+        ROOTS_ORDER_CALL("llama.graph.retire",llama_synchronize(ctx));
         if(failure_)std::rethrow_exception(failure_);
         capture.check();
         need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),
             "paged decode requires complete selected tensor coverage");
         for(const auto& spec:catalog_.specs)need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,
             "paged decode requires exactly one projection per selected tensor per token");
-        if(cache_)cache_->finish_token();
+        if(cache_)ROOTS_ORDER_CALL("token.finish",cache_->finish_token());
     }
     void decode_batch(llama_context* ctx,Token* tokens,unsigned width){
         auto* mapped=dynamic_cast<MappedExecutor*>(cache_);
@@ -688,8 +690,8 @@ public:
         struct Restore{roots_live_graph_hook* p;unsigned& width;~Restore(){roots_live_graph_set(p);width=1;}}restore{prev,batch_width_};
         roots_rax_batch_scope batch_scope(true);
         try{
-            const auto status=llama_decode(ctx,llama_batch_get_one(tokens,int(width)));
-            llama_synchronize(ctx);
+            const auto status=ROOTS_ORDER_CALL("llama.batch.submit",llama_decode(ctx,llama_batch_get_one(tokens,int(width))));
+            ROOTS_ORDER_CALL("llama.batch.retire",llama_synchronize(ctx));
             if(failure_)std::rethrow_exception(failure_);
             need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),
                 "paged batch requires complete selected tensor coverage");
@@ -701,7 +703,7 @@ public:
             mapped->abort_batch();mapped->stats=saved_stats;failure_=nullptr;
             throw RoutedBatchRejected(e.what());
         }
-        mapped->finish_batch();
+        ROOTS_ORDER_CALL("batch.finish",mapped->finish_batch());
     }
 };
 static std::size_t free_gpu(){

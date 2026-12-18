@@ -268,10 +268,10 @@ class ResidentModel {
                 [&]{dense_owner_.decode(context_.get(),token,dense_audit_,true);});
         }else if(catalog_.fixed_resident())dense_owner_.decode(context_.get(),token,dense_audit_);
         else hook.decode(context_.get(),token);
-        auto* result=llama_get_logits_ith(context_.get(),-1);
+        auto* result=ROOTS_ORDER_CALL("logits.get",llama_get_logits_ith(context_.get(),-1));
         need(result!=nullptr,"native logits missing");
         // The logits getter synchronizes the graph. No extra DMA/readback.
-        if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+        if(kv_owner_&&roots_kv_vmm_index_enabled())ROOTS_ORDER_CALL("kv.index.retire",roots_kv_vmm_index_retire(kv_owner_.get()));
         return result;
     }
     std::string piece(Token token)const{
@@ -1019,14 +1019,14 @@ public:
         if(routed_startup_verification_)guard_stock(loaded_.model.get());
         const double guard_ms=routed_startup_verification_?elapsed(guard_start):0.0;
         const auto context_start=Clock::now();
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),routed_prefill_width_);
+        context_=ROOTS_ORDER_CALL("startup.context.create",make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),routed_prefill_width_));
         if(kv_owner_){
             initialize_kv_owner(kv_owner_.get(),"paged_routed");
         }
         const double context_ms=elapsed(context_start);
         const double load_ms=elapsed(start);
         const auto join_start=Clock::now();
-        auto prepared=parallel?pending.get():preload();
+        auto prepared=ROOTS_ORDER_CALL("startup.backing.join",(parallel?pending.get():preload()));
         const double join_ms=elapsed(join_start);
         backing_=std::move(prepared.first);
         const double overlap_ms=elapsed(overlap_start);
@@ -1312,6 +1312,8 @@ private:
         const bool full_scope=(qualified_||native_evidence_batch_trial_)&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
         out.full_memo_scope=full_scope;
         auto feed=[&](Token token){
+            roots::rax2::ordered::Position trace_position(position,position<input.size()?"prefill":"decode");
+            ROOTS_ORDER_SCOPE("feed.token",1);
             // Retain the answer-producing window, not early prompt work
             // the sequence KV cache skips. Prior token decode is synchronized.
             if(dense_memo_&&dense_memo_->tensor_local())
@@ -1322,7 +1324,7 @@ private:
                 position-(input.size()-1)<stock_memo_->window()&&
                 !roots::rax2::cognition::active);
             if(executor)executor->memo_prefill(position<input.size());
-             grow_live_kv(executor,position+1);
+             ROOTS_ORDER_CALL("kv.grow",grow_live_kv(executor,position+1));
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token);
             if(auto* trace=roots::rax2::cognition::active;
@@ -1401,7 +1403,7 @@ private:
             while(input.size()-position>=tail+routed_prefill_width_){
                 const auto count=routed_prefill_width_;
                 std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
-                try{hook.decode_batch(context_.get(),batch.data(),count);}
+                try{roots::rax2::ordered::Position trace_position(position,"prefill_batch"); ROOTS_ORDER_SCOPE("feed.batch",count);hook.decode_batch(context_.get(),batch.data(),count);}
                 catch(const RoutedBatchRejected& e){
                     // A partly evaluated causal sequence is never replayed
                     // into the same KV. Reset at the request boundary and
@@ -1507,12 +1509,13 @@ private:
         for(unsigned i=0;i<n;++i){
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
-            auto next=Token(top_finite(logits,nv_));
+            roots::rax2::ordered::Position trace_position(position,"sample");
+            auto next=Token(ROOTS_ORDER_CALL("sample.argmax",top_finite(logits,nv_)));
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
-            const auto text=piece(next);out.content+=text;
+            const auto text=ROOTS_ORDER_CALL("token.detokenize",piece(next));out.content+=text;
             if(text.empty())text_identity=false;
-            if(sink&&!text.empty())sink(text);
+            if(sink&&!text.empty())ROOTS_ORDER_CALL("token.output.pipe",sink(text));
             if(i+1<n){
                 logits=feed(next);++out.decoded_tokens;
                 if(knowledge)knowledge_history.push_back(next);
@@ -1559,13 +1562,13 @@ private:
             out.segment_memo_hashed_rows=s.hashed_rows-segment_before.hashed_rows;
             out.segment_memo_row_digest_hits=s.row_digest_hits-segment_before.row_digest_hits;
             out.segment_memo_restored=segment_memo_->restored();
-            const auto timer=Clock::now();segment_memo_->checkpoint();
+            const auto timer=Clock::now();ROOTS_ORDER_CALL("segment.memo.checkpoint",segment_memo_->checkpoint());
             out.segment_memo_checkpoint_ms=elapsed(timer);
             out.segment_memo_queued=segment_memo_->queued();
         }
         if(native_index_&&kv_owner_){
             const auto timer=Clock::now();const auto before=native_index_->index_hits();
-            native_index_->collect(kv_owner_.get());
+            ROOTS_ORDER_CALL("kv.canonical.collect",native_index_->collect(kv_owner_.get()));
             out.canonical_pages=native_index_->pages();out.canonical_rows=native_index_->rows();
             out.canonical_rejected=native_index_->rejected();out.canonical_index_hits=native_index_->index_hits()-before;
             out.canonical_restored=native_index_->restored();out.arc_observations=native_index_->observations();
@@ -2663,7 +2666,7 @@ private:
         const auto restored_hits=executor.restored_operation_hits(),restored_overwrites=executor.restored_operation_overwrites();
         const auto prior_hits=executor.prior_turn_hits(),new_slots=executor.new_operation_slots(),overwrites=executor.operation_overwrites();
         const auto prefill_hits=executor.prefill_operation_hits(),prefill_lookups=executor.prefill_operation_lookups();
-        const auto setup=Clock::now();executor.begin_request();
+        const auto setup=Clock::now();ROOTS_ORDER_CALL("request.begin",executor.begin_request());
         const auto setup_ms=elapsed(setup);
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
@@ -2677,7 +2680,8 @@ private:
             throw;
         }
         const auto boundary=Clock::now();
-        executor.finish_request();
+        ROOTS_ORDER_CALL("request.finish",executor.finish_request());
+        roots::rax2::ordered::flush();
         out.backfill_ms=elapsed(boundary);
         out.cache_telemetry=true;
         if(kv_owner_){out.kv_vmm=true;out.kv_stats=roots_kv_vmm_query(kv_owner_.get());}

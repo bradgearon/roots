@@ -337,6 +337,8 @@ int main(int argc,char** argv)try{
     const bool verify=argc>=11&&std::string_view(argv[7])=="--verify-completion";
     need(argc>=7,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
     roots::rax2::command::parse(argc,argv,verify?11:7);
+    roots::rax2::ordered::open(roots::rax2::command::get("--ordered-trace"));
+    ROOTS_ORDER_SCOPE("host.lifecycle",0);
     roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
