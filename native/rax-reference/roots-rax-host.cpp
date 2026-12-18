@@ -250,6 +250,7 @@ void reply(const Completion& c){
             std::cout<<r.sequence<<':'<<r.position<<':'<<r.tokens<<':'<<r.generated_before<<':'<<r.digest;
         }
     }
+    std::cout<<" gpu_sampled_tokens="<<c.gpu_sampled_tokens<<" cpu_sampled_tokens="<<c.cpu_sampled_tokens;
     std::cout<<" rax_attention_policy="<<(c.attention_mesh?"mesh":c.attention_recursive?"recursive":"stock")
         <<" rax_attention_host_submissions="<<c.attention_stats.submitted_nodes
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes

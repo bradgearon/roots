@@ -2,6 +2,7 @@
 // definitions. Keep graph admission separate from RAX projection hooks.
 #include "roots-rax-attention-hook.h"
 #include "roots-rax-backend-hook.h"
+#include "roots-rax-greedy.inc"
 #include "../rax-reference/attention-evaluation.cuh"
 #include "../rax-reference/kv-mesh.cuh"
 #include "../rax-reference/kv-mesh-tma.cuh"

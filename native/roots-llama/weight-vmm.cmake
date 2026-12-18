@@ -198,6 +198,8 @@ roots_cuda_generated_dependency_stamp(source
   "${CMAKE_CURRENT_LIST_DIR}/roots-kv-vmm.h"
   "${CMAKE_CURRENT_LIST_DIR}/roots-rax-backend-hook.h"
   "${CMAKE_CURRENT_LIST_DIR}/roots-rax-attention.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-rax-greedy.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-rax-greedy.h"
   "${CMAKE_CURRENT_LIST_DIR}/roots-rax-attention-hook.h"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-row-directory.h"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/attention-evaluation.h"

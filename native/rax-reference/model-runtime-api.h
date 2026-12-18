@@ -17,6 +17,7 @@
 #include "kv-native-index.h"
 #include "finite-argmax.h"
 #include "../roots-llama/roots-rax-attention-hook.h"
+#include "../roots-llama/roots-rax-greedy.h"
 #include <cstdlib>
 #include <optional>
 #include <sstream>
@@ -42,6 +43,7 @@ struct Completion {
     std::vector<Token> tokens;
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
+    unsigned gpu_sampled_tokens=0,cpu_sampled_tokens=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
     double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
     unsigned knowledge_batch_tokens=0,knowledge_batches=0;
@@ -1311,6 +1313,10 @@ private:
         const bool full_dense_memo=dense_memo_&&dense_exact_cache_requested();
         const bool full_scope=(qualified_||native_evidence_batch_trial_)&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
         out.full_memo_scope=full_scope;
+        bool compact_logits=false;
+        const auto* cpu_sampler=std::getenv("ROOTS_RAX_CPU_SAMPLER");
+        const bool gpu_sampler=executor&&!observe&&!knowledge&&!roots::rax2::cognition::active&&
+            !roots::rax2::cognition::bridges::capture_enabled()&&!(cpu_sampler&&std::string_view(cpu_sampler)=="1");
         auto feed=[&](Token token){
             roots::rax2::ordered::Position trace_position(position,position<input.size()?"prefill":"decode");
             ROOTS_ORDER_SCOPE("feed.token",1);
@@ -1326,7 +1332,10 @@ private:
             if(executor)executor->memo_prefill(position<input.size());
              ROOTS_ORDER_CALL("kv.grow",grow_live_kv(executor,position+1));
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
+            const bool previous_sampler=roots_rax_greedy_set(gpu_sampler&&position>=input.size()-1);
+            struct RestoreSampler{bool previous;~RestoreSampler(){roots_rax_greedy_set(previous);}} restore_sampler{previous_sampler};
             const auto* result=decode(hook,token);
+            compact_logits=roots_rax_greedy_compact_result();
             if(auto* trace=roots::rax2::cognition::active;
                trace&&trace->intervention.enabled()&&position==input.size()-1){
                 // First answer-token distribution, before sampling. Include
@@ -1510,7 +1519,16 @@ private:
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
             roots::rax2::ordered::Position trace_position(position,"sample");
-            auto next=Token(ROOTS_ORDER_CALL("sample.argmax",top_finite(logits,nv_)));
+            Token next;
+            if(compact_logits){
+                std::int32_t id=-1;
+                ROOTS_ORDER_CALL("sample.gpu_result",std::memcpy(&id,logits,sizeof(id)));
+                need(id>=0&&unsigned(id)<nv_,"nonfinite native GPU logits");
+                next=Token(id);++out.gpu_sampled_tokens;
+            }else{
+                next=Token(ROOTS_ORDER_CALL("sample.argmax",top_finite(logits,nv_)));
+                ++out.cpu_sampled_tokens;
+            }
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=ROOTS_ORDER_CALL("token.detokenize",piece(next));out.content+=text;
