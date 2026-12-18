@@ -818,7 +818,7 @@ class Store {
     std::size_t queued_=0,queue_budget_=queue_limit;
     bool stopping_=false;
     std::atomic<bool> failed_{false};
-    std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0},
+    std::atomic<std::uint64_t> op_submitted_{0},op_saved_{0},kv_saved_{0},profile_saved_{0},
         op_flushed_{0},kv_flushed_{0},profile_flushed_{0},archive_bytes_{0},flushes_{0},kv_index_entries_{0};
     std::uint64_t op_restored_=0,kv_restored_=0;
     IndexedArchive::RestoreReport op_restore_report_{};
@@ -940,7 +940,8 @@ public:
         op_restored_=archive_->visit_operations(visitor);
     }
     bool operation(std::uint64_t index,const void* data,bool wait=false){
-        return index<records_&&submit(Kind::operation,index,data,std::size_t(record_bytes_),wait);
+        if(index>=records_||!submit(Kind::operation,index,data,std::size_t(record_bytes_),wait))return false;
+        ++op_submitted_;return true;
     }
     bool kv(const std::vector<std::int32_t>& tokens,const std::uint8_t* data,std::size_t n,bool wait=false){
         if(!kv_cap_||tokens.empty()||!n||tokens.size()>UINT32_MAX||n>queue_budget_-16||
@@ -976,6 +977,7 @@ public:
     std::uint64_t op_restored()const{return op_restored_;}
     std::uint64_t kv_restored()const{return kv_restored_;}
     bool profile_restored()const{return profile_restored_;}
+    std::uint64_t op_submitted()const{return op_submitted_.load();}
     std::uint64_t op_saved()const{return op_saved_.load();}
     std::uint64_t kv_saved()const{return kv_saved_.load();}
     std::uint64_t profile_saved()const{return profile_saved_.load();}
