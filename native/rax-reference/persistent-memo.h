@@ -172,6 +172,61 @@ public:
         }
         return true;
     }
+    // Restore only: the Store holds its archive mutex for the entire
+    // operation. Each reader owns an independent Windows file position.
+    // Linux pread already has independent offsets. If a driver rejects
+    // ReOpenFile, retain the shared-cursor fallback.
+    class RestoreReader {
+        ArchiveFile& owner_;
+        std::mutex& fallback_;
+#ifdef _WIN32
+        HANDLE reader_=INVALID_HANDLE_VALUE;
+#endif
+    public:
+        RestoreReader(ArchiveFile& owner,std::mutex& fallback):owner_(owner),fallback_(fallback){
+#ifdef _WIN32
+            reader_=ReOpenFile(owner.file_,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                FILE_FLAG_SEQUENTIAL_SCAN);
+#endif
+        }
+        ~RestoreReader(){
+#ifdef _WIN32
+            if(reader_!=INVALID_HANDLE_VALUE)CloseHandle(reader_);
+#endif
+        }
+        RestoreReader(const RestoreReader&)=delete;
+        RestoreReader& operator=(const RestoreReader&)=delete;
+        bool independent()const noexcept{
+#ifdef _WIN32
+            return reader_!=INVALID_HANDLE_VALUE;
+#else
+            return true;
+#endif
+        }
+        bool read(std::uint64_t off,void* data,std::size_t n){
+#ifdef _WIN32
+            if(reader_==INVALID_HANDLE_VALUE){
+                std::lock_guard lock(fallback_);return owner_.read(off,data,n);
+            }
+            auto* p=static_cast<std::uint8_t*>(data);
+            LARGE_INTEGER at{};at.QuadPart=static_cast<LONGLONG>(off);
+            if(!SetFilePointerEx(reader_,at,nullptr,FILE_BEGIN))io_error("RAX restore seek",off,n);
+            while(n){
+                DWORD got=0;
+                const auto chunk=std::min<std::size_t>(n,8*1024*1024);
+                if(!ReadFile(reader_,p,DWORD(chunk),&got,nullptr)){
+                    if(GetLastError()==ERROR_HANDLE_EOF)return false;
+                    io_error("RAX restore read",off,n);
+                }
+                if(!got)return false;
+                p+=got;off+=got;n-=got;
+            }
+            return true;
+#else
+            return owner_.read(off,data,n);
+#endif
+        }
+    };
     void write(std::uint64_t off,const void* data,std::size_t n){
         const auto* p=static_cast<const std::uint8_t*>(data);
         while(n){
@@ -398,10 +453,9 @@ public:
     std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
         if(report)*report={};
         if(!dst||!h_[2])return 0;
-        // Startup owns the destination exclusively. Coalesce adjacent slots
-        // into bounded reads; checksum/copy disjoint ranges concurrently.
-        // Windows ArchiveFile uses a shared seek cursor: only the I/O stage
-        // may touch it, under io_mutex. No worker publishes a corrupt record.
+        // Read the compact slot index once, then schedule independent
+        // contiguous payload ranges. The archive stays exclusively owned
+        // and GPU consumers cannot see the slab until every reader joins.
         constexpr std::uint64_t block_bytes=8ull*1024*1024;
         const auto stride=h_[3];
         const auto block=std::min<std::uint64_t>(4096,std::max<std::uint64_t>(1,block_bytes/stride));
@@ -411,54 +465,52 @@ public:
         const auto complete_payloads=file_bytes>h_[7]?std::min(h_[2],(file_bytes-h_[7])/stride):0;
         if(report&&available<h_[2]&&index_present%8)report->unreadable_index_words=1;
         if(!available)return 0;
+        std::vector<std::uint64_t> index(std::size_t(available),0);
+        // A malformed/truncated index is never used to publish records.
+        if(!file_.read(h_[6],index.data(),index.size()*8)){
+            if(report)report->unreadable_index_words+=available;
+            return 0;
+        }
         const auto workers=unsigned(std::min<std::uint64_t>({
             4,std::max(1u,std::thread::hardware_concurrency()),
             1+(available-1)/block}));
-        std::mutex io_mutex;
-        std::uint64_t next=0;
+        std::mutex fallback_io;
+        std::atomic<std::uint64_t> next{0};
+        std::atomic<unsigned> independent{0};
         struct Result {RestoreReport report{};std::uint64_t restored=0;};
         auto restore=[&]()->Result{
             Result result;
-            std::vector<std::uint64_t> index(std::size_t(block),0);
+            ArchiveFile::RestoreReader reader(file_,fallback_io);
+            if(reader.independent())++independent;
             Bytes readable(std::size_t(block),0);
             auto* destination=static_cast<std::uint8_t*>(dst);
             for(;;){
-                std::uint64_t first=0,count=0;
-                {
-                    std::lock_guard lock(io_mutex);
-                    if(next==available)break;
-                    first=next;count=std::min(block,available-next);next+=count;
-                    if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
-                        result.report.unreadable_index_words+=count;
-                        continue;
+                const auto first=next.fetch_add(block);
+                if(first>=available)break;
+                const auto count=std::min(block,available-first);
+                std::fill(readable.begin(),readable.end(),0);
+                for(std::uint64_t i=0;i<count;){
+                    if(!index[first+i]||first+i>=complete_payloads){++i;continue;}
+                    const auto begin=i++;
+                    while(i<count&&index[first+i]&&first+i<complete_payloads)++i;
+                    const auto length=std::size_t((i-begin)*stride);
+                    const auto read_start=std::chrono::steady_clock::now();
+                    ++result.report.read_calls;
+                    if(reader.read(h_[7]+(first+begin)*stride,
+                        destination+std::size_t((first+begin)*stride),length)){
+                        result.report.payload_read_bytes+=length;
+                        std::fill(readable.begin()+begin,readable.begin()+i,1);
                     }
-                    std::fill(readable.begin(),readable.end(),0);
-                    for(std::uint64_t i=0;i<count;){
-                        if(!index[i]||first+i>=complete_payloads){++i;continue;}
-                        const auto begin=i++;
-                        while(i<count&&index[i]&&first+i<complete_payloads)++i;
-                        const auto length=std::size_t((i-begin)*stride);
-                        const auto read_start=std::chrono::steady_clock::now();
-                        ++result.report.read_calls;
-                        if(file_.read(h_[7]+(first+begin)*stride,
-                            destination+std::size_t((first+begin)*stride),length)){
-                            result.report.payload_read_bytes+=length;
-                            std::fill(readable.begin()+begin,readable.begin()+i,1);
-                        }
-                        result.report.read_ms+=std::chrono::duration<double,std::milli>(
-                            std::chrono::steady_clock::now()-read_start).count();
-                    }
+                    result.report.read_ms+=std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-read_start).count();
                 }
-                // Each worker owns disjoint slots until the startup join.
-                // Check the ordinary record checksum in place; never publish
-                // a torn or unreadable record. No temporary payload copy.
                 const auto integrity_start=std::chrono::steady_clock::now();
-                for(std::uint64_t i=0;i<count;++i)if(index[i]){
+                for(std::uint64_t i=0;i<count;++i)if(index[first+i]){
                     ++result.report.indexed;
                     auto* record=destination+std::size_t((first+i)*stride);
                     std::uint32_t valid=0;
                     if(readable[i]&&stride>=sizeof(valid))std::memcpy(&valid,record,sizeof(valid));
-                    if(valid&&checksum(record,std::size_t(stride))==index[i])++result.restored;
+                    if(valid&&checksum(record,std::size_t(stride))==index[first+i])++result.restored;
                     else{
                         std::memset(record,0,std::min<std::size_t>(sizeof(valid),std::size_t(stride)));
                         ++result.report.rejected;
@@ -487,7 +539,8 @@ public:
         }
         std::cout<<"rax_operation_restore_pipeline=yes workers="<<workers
             <<" block_records="<<block<<" block_bytes="<<block*stride
-            <<" checksum_workers="<<workers<<" io_serialized=yes"<<std::endl;
+            <<" checksum_workers="<<workers<<" independent_readers="<<independent.load()
+            <<" io_serialized="<<(independent.load()==workers?"no":independent.load()?"fallback_only":"yes")<<std::endl;
         return restored;
     }
     void kv(std::uint64_t key,const Bytes& data){

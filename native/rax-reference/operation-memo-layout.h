@@ -106,9 +106,9 @@ inline std::uint32_t retire_priority(std::uint32_t score)noexcept{
     if(score&observed_bit)return retention_value(score);
     if(!(score&priority_mask)||(score&age_mask)==age_mask)return 0;
     const auto age=(score&age_mask)+age_step;
-    // A previously reused record keeps its protection across one
-    // unrelated turn, then becomes an ordinary age-ranked candidate.
-    return (score&priority_mask)|age|(age==age_step?(score&repeat_bit):0u);
+    // Protect a demonstrated hit through three unrelated turns, then
+    // let it expire. No global reset or build-specific score identity.
+    return (score&priority_mask)|age|(score&repeat_bit);
 }
 ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
         const std::uint32_t* scores,std::uint32_t priority,unsigned count){
@@ -136,9 +136,10 @@ ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned cou
             choice=at;best_age=age;best_priority=rank;
         }
     }
-    // New, unseen activity can replace expired records without a hash
-    // lottery. Against unaged records retain the scan-resistant policy.
-    return choice<count&&(best_age||priority>best_priority)?choice:count;
+    // Aging ranks candidates, but is not a blanket eviction permit.
+    // Require a stable admission advantage until a record expires.
+    // This avoids streaming one-off misses rewriting an entire archive.
+    return choice<count&&priority>best_priority?choice:count;
 }
 ROOTS_MEMO_HD inline void priority_reward(std::uint32_t* scores,unsigned index,std::uint32_t priority){
     if(scores)scores[index]=repeat_bit|observed_bit|priority;

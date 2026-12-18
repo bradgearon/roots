@@ -1100,75 +1100,21 @@ public:
     std::vector<Token> tokenize_history(std::string_view json,unsigned requested){
         chat_render_candidate_.clear();
         auto history_tokens=[&](const std::string& rendered){
-            chat_render_candidate_.clear();
-            // Retain actual sampled IDs across a vocabulary-proven turn
-            // boundary, independent of architecture/template marker spelling.
-            // Re-tokenizing an already generated BPE string can change its
-            // segmentation and turn a long cached conversation into prefill.
-            if(!catalog_.fixed_resident()&&!live_chat_rendered_.empty()&&!live_chat_all_tokens_.empty()){
-                auto prefix=std::string_view(live_chat_rendered_);
-                const auto whitespace=[](char c){return c==' '||c=='\t'||c=='\r'||c=='\n';};
-                // Some embedded templates trim only terminal assistant
-                // whitespace. Preserve the already sampled bytes in live KV
-                // when the remaining suffix is a verified turn boundary.
-                auto matched=prefix.size();
-                while(matched&&whitespace(prefix[matched-1])&&
-                      (rendered.size()<=matched||rendered.compare(0,matched,prefix.data(),matched)!=0))--matched;
-                if(matched&&rendered.size()>matched&&rendered.compare(0,matched,prefix.data(),matched)==0){
-                    auto suffix=std::string_view(rendered).substr(matched);
-                    std::vector<Token> tail(suffix.size()+64);
-                    const int n=llama_tokenize(vocab_,suffix.data(),int(suffix.size()),
-                        tail.data(),int(tail.size()),false,true);
-                    if(n>0&&std::size_t(n)<=tail.size()&&live_chat_all_tokens_.size()+std::size_t(n)<=capacity_){
-                        // Permit literal whitespace before a control or
-                        // user-defined special token (e.g. Laguna, Gemma,
-                        // ChatML). Require its exact spelling in the suffix.
-                        std::size_t offset=0;bool boundary=false;
-                        for(int j=0;j<n&&!boundary;++j){
-                            char bytes[512]{};
-                            const auto k=llama_token_to_piece(vocab_,tail[j],bytes,sizeof(bytes),0,true);
-                            if(k<=0||std::size_t(k)>suffix.size()-offset||
-                               suffix.substr(offset,std::size_t(k))!=std::string_view(bytes,std::size_t(k)))break;
-                            const auto attr=llama_vocab_get_attr(vocab_,tail[j]);
-                            const std::string_view marker(bytes,std::size_t(k));
-                            const auto* raw_template=llama_model_chat_template(loaded_.model.get(),nullptr);
-                            // Some vocabularies (Laguna included) declare
-                            // role delimiters as added but non-special tokens.
-                            // Accept one complete delimiter only if its exact
-                            // literal is in the model's own template.
-                            const bool tag=marker.size()>=3&&
-                                ((marker.front()=='<'&&marker.back()=='>')||
-                                 (marker.front()=='['&&marker.back()==']'));
-                            const bool template_boundary=tag&&raw_template&&
-                                std::string_view(raw_template).find(marker)!=std::string_view::npos;
-                            if((attr&(LLAMA_TOKEN_ATTR_CONTROL|LLAMA_TOKEN_ATTR_USER_DEFINED))||
-                               llama_vocab_is_eog(vocab_,tail[j])||template_boundary){boundary=true;break;}
-                            if(!std::all_of(bytes,bytes+k,whitespace))break;
-                            offset+=std::size_t(k);
-                        }
-                        if(boundary){
-                            // Verify the entire suffix decodes losslessly,
-                            // not merely that the first marker looks right.
-                            std::vector<char> decoded(suffix.size()+64);
-                            const auto k=llama_detokenize(vocab_,tail.data(),n,decoded.data(),int(decoded.size()),false,true);
-                            if(k>=0&&std::size_t(k)==suffix.size()&&
-                                std::string_view(decoded.data(),std::size_t(k))==suffix){
-                                auto ids=live_chat_all_tokens_;
-                                ids.insert(ids.end(),tail.begin(),tail.begin()+n);
-                                std::cout<<"rax_chat_suffix_reuse=yes previous_tokens="<<live_chat_all_tokens_.size()
-                                    <<" suffix_tokens="<<n<<" template_trimmed_bytes="<<prefix.size()-matched
-                                    <<" boundary=vocabulary_special"<<std::endl;
-                                // The canonical template text remains the
-                                // comparison identity; sampled IDs stay live.
-                                return ids;
-                            }
-                        }
-                    }
-                }
+            // A byte-equivalent independently tokenized suffix is not
+            // necessarily the canonical sequence for the whole template.
+            // Always tokenize the actual rendered conversation once.
+            // generate() still reuses the exact live token prefix; a
+            // changed BPE/control boundary takes the ordinary cold path.
+            auto ids=tokenize_formatted(rendered);
+            if(!live_chat_all_tokens_.empty()){
+                const auto common=std::size_t(std::mismatch(live_chat_all_tokens_.begin(),
+                    live_chat_all_tokens_.end(),ids.begin(),ids.end()).first-live_chat_all_tokens_.begin());
+                std::cout<<"rax_chat_suffix_reuse="<<(common==live_chat_all_tokens_.size()&&common<ids.size()?"yes":"no")
+                    <<" previous_tokens="<<live_chat_all_tokens_.size()
+                    <<" matched_tokens="<<common<<" input_tokens="<<ids.size()
+                    <<" boundary=canonical_template_tokens"<<std::endl;
             }
-            if(!live_chat_all_tokens_.empty())
-                std::cout<<"rax_chat_suffix_reuse=no reason=template_or_token_boundary_changed"<<std::endl;
-            return tokenize_formatted(rendered);
+            return ids;
         };
         if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
             throw RequestError("chat history extent");
@@ -3101,8 +3047,10 @@ public:
                     std::cout<<"rax_api_qualification=skipped reason=normal_runtime startup_verification=no"<<std::endl;
                 }
             }
-            if(!routed_startup_verification_&&epoch.partial_memo_budget)
-                executor.allocate_partial_candidates(false);
+            // Hierarchical delta candidates are not admitted by a size
+            // alone: real Laguna traces showed essentially zero packed
+            // pair reuse. Keep the fast exact memo and ordinary miss path.
+            // Explicit offline qualification retains its existing route.
             if(first_epoch&&persistent_)try{
                     // WorkerBacking owns the operation slab for the full
                     // model lifetime. Rebinding a GPU pool must not reread

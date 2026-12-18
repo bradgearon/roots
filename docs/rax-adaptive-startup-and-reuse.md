@@ -34,3 +34,7 @@ to the selected device budget. No persistent format change.
 No verification runs are added. Normal checksum and exact key handling
 are unchanged. Cold drive bandwidth and device allocation may still
 limit startup; no measured throughput claim is made.
+
+## Follow-up: reduce restore serialization and preserve canonical turns
+
+Restore now reads the index once and uses independent per-worker file positions for occupied payload blocks, with shared-cursor fallback. Existing record integrity checks and on-disk format are unchanged. No archive is discarded. Cold records are still fully restored; this is a concurrent I/O improvement, not lazy hydration. Normal runtime no longer admits the hierarchical partial tier solely from its budget: actual observed packed-pair reuse was negligible. Exact memo and ordinary routed misses remain active with no additional options. Repeated hits keep protection for three unused turns, and an aged slot is not automatically eligible for every miss. Interactive history is always tokenized as a complete canonical rendered conversation; reuse only an actually matching decoded token prefix. Verbose diagnostics after Ready are written to the existing log rather than interleaved with generated text; pasted console lines are buffered separately. No runtime replay or verification is introduced.

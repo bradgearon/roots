@@ -271,7 +271,7 @@ struct Child {
     Handle input,output,process,log;
     fs::path log_path;
     std::string pending,operation_archive_path;
-    bool verbose=false,closed=false;
+    bool verbose=false,closed=false,ready_announced=false;
     Child(const fs::path& host,const Options& o,bool show):verbose(show){
         wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
         const auto n=GetTempPathW(MAX_PATH,temp);
@@ -320,7 +320,7 @@ struct Child {
     void diagnostic(const std::string& s){
         write_all(log.h,s+"\r\n");
         if(prefix(s,"rax_persistent_archive_path "))operation_archive_path=s.substr(std::strlen("rax_persistent_archive_path "));
-        if(verbose)std::cerr<<s<<'\n';
+        if(verbose&&!ready_announced)std::cerr<<s<<'\n';
         else if(prefix(s,"rax_startup_phase="))std::cout<<" ROOTS / "<<s.substr(18)<<'\n'<<std::flush;
     }
     void send(const std::string& s){write_all(input.h,s+"\n");}
@@ -332,7 +332,9 @@ struct Child {
                 diagnostic(s);throw RequestRejected(get(fields(s),"code","unknown native request error"));
             }
             if(prefix(s,expected)&&(s.size()==std::strlen(expected)||s[std::strlen(expected)]==' ')){
-                diagnostic(s);return fields(s);
+                diagnostic(s);
+                if(prefix(s,"rax_api_ready"))ready_announced=true;
+                return fields(s);
             }
             diagnostic(s);
         }
@@ -378,13 +380,22 @@ struct ConsoleCP {
 static bool read_prompt(std::string& line){
     DWORD mode=0;const auto in=GetStdHandle(STD_INPUT_HANDLE);
     if(!GetConsoleMode(in,&mode))return bool(std::getline(std::cin,line));
-    std::wstring value;wchar_t buffer[4096];DWORD n=0;
-    do{
-        if(!ReadConsoleW(in,buffer,4096,&n,nullptr)||!n)return false;
-        value.append(buffer,n);
-    }while(!value.empty()&&value.back()!=L'\n');
-    while(!value.empty()&&(value.back()==L'\r'||value.back()==L'\n'))value.pop_back();
-    line=utf8(value);return true;
+    static std::wstring pending;
+    for(;;){
+        const auto end=pending.find(L'\n');
+        if(end!=std::wstring::npos){
+            auto value=pending.substr(0,end);
+            pending.erase(0,end+1);
+            if(!value.empty()&&value.back()==L'\r')value.pop_back();
+            line=utf8(value);return true;
+        }
+        wchar_t buffer[4096];DWORD n=0;
+        if(!ReadConsoleW(in,buffer,4096,&n,nullptr)||!n){
+            if(pending.empty())return false;
+            line=utf8(pending);pending.clear();return true;
+        }
+        pending.append(buffer,n);
+    }
 }
 static void print_fields(const Fields& f){for(const auto& kv:f)std::cout<<" "<<kv.first<<" = "<<kv.second<<'\n';std::cout.flush();}
 static bool ready_route(const std::wstring& s){
