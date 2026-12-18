@@ -8,13 +8,14 @@ namespace Wds.Roots.Api.Lotus;
 // An explicit implementation grant permits staged writes, never publication.
 public sealed record DevelopmentRequest(Guid Run,string Workspace,string Objective,
     bool Implement,string[] Scope,string[]? Documentation=null,
-    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null,DevelopmentOperationGrant[]? OperationGrants=null,bool ParallelDesigns=false,bool RetainUnderstandingCache=false)
+    string? ValidationProfile=null,string[]? KnowledgePeers=null,bool DiscoverDocumentation=false,DevelopmentReasoningOptions? Reasoning=null,DevelopmentOperationGrant[]? OperationGrants=null,bool ParallelDesigns=false,bool RetainUnderstandingCache=false,string? ContinuationContext=null)
 {
     public void Validate()
     {
         if(Run==Guid.Empty||string.IsNullOrWhiteSpace(Workspace)||!Path.IsPathFullyQualified(Workspace)||
             Workspace.Length>2048||string.IsNullOrWhiteSpace(Objective)||Objective.Length>4000||
-            Objective.Contains('\0')||Scope is not {Length:>=1 and <=32}||
+            Objective.Contains('\0')||ContinuationContext is {Length:>3200}||
+            ContinuationContext?.Contains('\0')==true||Scope is not {Length:>=1 and <=32}||
             Scope.Any(s=>s==null||s.Length is <1 or >512)||
             Documentation is {Length:>8}||KnowledgePeers is {Length:>3}||
             (KnowledgePeers??[]).Any(p=>!PoeticCache.IsDigest(p)||p==PoeticCache.EmptyDigest)||

@@ -102,6 +102,34 @@ internal static class DevelopmentIntegrationChecks
                 agent.Result().Events.Any(e=>e.Kind=="ToolSkipped")&&
                 File.ReadAllText(Path.Combine(agentRun,"workspace","Program.cs"))=="System.Console.WriteLine(\"line\\n2\");\n",
                 "premature finish rejected, replanning retained, live staged file produced");
+            // The same transaction used by automatic desktop publication.
+            string receiptPath=Path.Combine(agentRun,"apply.json");
+            var publishPreview=DevelopmentApplyTransaction.Preview(agentRequest,agent.Result(),agentWorkspace,receiptPath);
+            Check(publishPreview.CanApply,"completed local turn eligible for publication");
+            var published=DevelopmentApplyTransaction.Apply(new(agentRequest.Run,publishPreview.Revision),
+                agentRequest,agent.Result(),agentWorkspace,receiptPath,ct);
+            Check(published.Status=="Committed"&&File.ReadAllText(Path.Combine(empty,"Program.cs"))==
+                File.ReadAllText(Path.Combine(agentRun,"workspace","Program.cs")),"completed turn publishes to actual project");
+            string followRun=Path.Combine(root,"follow");
+            var followRequest=new DevelopmentRequest(Guid.NewGuid(),empty,"Change the Program.cs greeting.",true,["."],
+                ContinuationContext:"Previous request: Create a program.\nPrevious outcome: Created entry point.");
+            followRequest.Validate();
+            Reject<ArgumentException>(()=>(followRequest with{ContinuationContext=new string('x',3201)}).Validate());
+            var followWorkspace=new DevelopmentWorkspace(empty,followRun,followRequest.Scope,ct);
+            Check(followWorkspace.Count==1,"follow-up snapshots published project, not a blank workspace");
+            using var followDocs=new DevelopmentDocumentation([]);
+            var follow=new DevelopmentRunner(followRequest,followWorkspace,followDocs,Path.Combine(followRun,"result.json")){ResidentProgramming=true};
+            int followTurns=0;
+            await follow.ExecuteAsync(DevelopmentOperations.Understand,(p,l,t)=>{
+                if(++followTurns==1){
+                    Check(p.Contains("Previous outcome: Created entry point.")&&p.Contains("Change the Program.cs greeting.")&&
+                        p.Contains("Existing project source excerpts")&&p.Contains("System.Console.WriteLine(\"line\\n2\");"),
+                        "follow-up includes previous conversation and verified source text");
+                    return Reply("@@READ 1 60 Program.cs\n@@END");
+                }
+                return Reply("Change the greeting without replacing unrelated functionality.");
+            },ct);
+            Check(follow.Understood&&followTurns==2,"follow-up understands the existing source");
             Check(DevelopmentTextActionCodec.ParseSynthesis("File plan:\n1. Add a.cpp\n@@END").Action=="finish","read-only synthesis can omit opening marker");
             Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.Parse("File plan:\n1. Add a.cpp\n@@END"));
             Reject<InvalidDataException>(()=>DevelopmentTextActionCodec.ParseSynthesis("@@CREATE bad.cs\npartial"));

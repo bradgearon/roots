@@ -13,7 +13,8 @@ internal sealed partial class DesktopMeshService
         "lotus.cognitive.development.status.v1" or "lotus.cognitive.development.resume.v1" or
         "lotus.cognitive.development.cancel.v1";
     sealed record DevelopmentJob(Guid Run,Guid Grant,string Actor,string Objective,string GrantDigest,
-        string Status,DateTimeOffset At,string? Detail=null);
+        string Status,DateTimeOffset At,string? Detail=null,bool PublishOnCompletion=false,
+        Guid? ParentRun=null,Guid? Session=null,string? ContinuationContext=null);
     string GrantFile=>Path.Combine(_directory,"development-grants.json");
     string JobDirectory=>Path.Combine(_directory,"DevelopmentJobs");
     Task? developmentJobTask;
@@ -109,9 +110,17 @@ internal sealed partial class DesktopMeshService
             // absolute paths, source text, diagnostics, or model output.
             detail=result.Events.LastOrDefault()?.Kind??"";
         }
-        if(developmentJobRun==job.Run&&status is not ("Completed" or "Failed"))status="Running";
+        string? publication=null;
+        string receiptPath=Path.Combine(DevelopmentDirectory(job.Run),"apply.json");
+        if(File.Exists(receiptPath))
+            publication=ReadDevelopmentFile<DevelopmentApplyReceipt>(receiptPath,8*1024*1024).Status;
+        else if(status=="Completed")publication=changes==0?"NoChanges":
+            job.Detail?.StartsWith("Publication",StringComparison.Ordinal)==true?"Blocked":"Staged";
+        if(job.Detail?.StartsWith("Publication",StringComparison.Ordinal)==true)detail=job.Detail;
+        if(developmentJobRun==job.Run)status="Running";
         else if(status is "Queued" or "Running")status="Interrupted";
-        return new(job.Run,job.Grant,status,operations,completed,changes,stage,detail);
+        return new(job.Run,job.Grant,status,operations,completed,changes,stage,detail,
+            job.Session??job.Run,job.ParentRun,publication);
     }
     internal DevelopmentGrantCatalog DevelopmentCatalog(string? actor=null)
     {
@@ -136,16 +145,71 @@ internal sealed partial class DesktopMeshService
     internal DevelopmentJobView DevelopmentJobStatus(Guid run,string? actor=null)
     {lock(_gate)return JobView(AuthorizedJob(run,actor??_identity.Pin));}
 
+    // Owner-only conversation lineage. Each turn has a new transactional
+    // snapshot, but the stable session identity and previous messages remain.
+    // Never accept context or source supplied by an untrusted caller.
+    List<DevelopmentJob> ConversationChain(DevelopmentJob last)
+    {
+        var chain=new List<DevelopmentJob>();var seen=new HashSet<Guid>();
+        for(var item=last;;){
+            if(!seen.Add(item.Run)||chain.Count>=256||item.Grant!=last.Grant||
+                item.Actor!=_identity.Pin||(item.Session??item.Run)!=(last.Session??last.Run))
+                throw new InvalidDataException("Development conversation lineage.");
+            chain.Add(item);
+            if(item.ParentRun is not Guid parent)break;
+            item=ReadJob(parent);
+        }
+        chain.Reverse();return chain;
+    }
+    string? TurnSummary(DevelopmentJob job)
+    {
+        string path=Path.Combine(DevelopmentDirectory(job.Run),"result.json");
+        if(!File.Exists(path))return null;
+        var result=ReadDevelopmentFile<DevelopmentResult>(path,8*1024*1024);
+        if(result.Run!=job.Run)throw new InvalidDataException("Conversation result identity.");
+        return result.Outcomes.GetValueOrDefault(DevelopmentOperations.Implement)??
+            result.Outcomes.GetValueOrDefault(DevelopmentOperations.Architecture)??
+            result.Outcomes.GetValueOrDefault(DevelopmentOperations.Understand);
+    }
+    static string BoundConversation(string text,int max)=>text.Length<=max?text:
+        text[..(char.IsHighSurrogate(text[max-1])?max-1:max)]+" [excerpt]";
+    string BuildContinuation(DevelopmentJob parent)
+    {
+        var chain=ConversationChain(parent);
+        var text=new System.Text.StringBuilder("Original project request:\n")
+            .Append(BoundConversation(chain[0].Objective,700));
+        foreach(var turn in chain.TakeLast(2)){
+            text.Append("\nPrevious request: ").Append(BoundConversation(turn.Objective,450))
+                .Append("\nPrevious outcome: ").Append(BoundConversation(TurnSummary(turn)??"No summary.",550));
+        }
+        return BoundConversation(text.ToString(),3100);
+    }
+    internal DevelopmentConversation DevelopmentConversationHistory(Guid run)
+    {
+        lock(_gate){
+            var job=AuthorizedJob(run,_identity.Pin);
+            var chain=ConversationChain(job);
+            return new(job.Session??job.Run,chain.TakeLast(32).Select(turn=>{
+                var view=JobView(turn);
+                return new DevelopmentConversationTurn(turn.Run,turn.Objective,view.Status,
+                    TurnSummary(turn),view.Publication);
+            }).ToArray());
+        }
+    }
     internal DevelopmentJobView StartDevelopmentGrant(DevelopmentGrantStart start,string? actor=null)
     {
         actor??=_identity.Pin;
         lock(_gate){
             var grant=RequireDevelopmentGrant(start.Grant,actor);
+            if((start.PublishOnCompletion||start.ParentRun!=null)&&
+                (actor!=_identity.Pin||grant.Peer!=null||!grant.Implement))
+                throw new ArgumentException("Publishing and conversation continuation require a local implementation grant.");
             var request=grant.Request(start.Run,start.Objective);request.Validate();
             string fingerprint=GrantDigest(grant);
             if(File.Exists(JobPath(start.Run))){
                 var existing=AuthorizedJob(start.Run,actor);
-                if(existing.Grant!=grant.Id||existing.Objective!=start.Objective||existing.Actor!=actor)
+                if(existing.Grant!=grant.Id||existing.Objective!=start.Objective||existing.Actor!=actor||
+                    existing.ParentRun!=start.ParentRun||existing.PublishOnCompletion!=start.PublishOnCompletion)
                     throw new ArgumentException("Run ID already used.");
                 return JobView(existing);
             }
@@ -153,7 +217,18 @@ internal sealed partial class DesktopMeshService
             if(Directory.Exists(JobDirectory)&&Directory.EnumerateFiles(JobDirectory,"*.json").Take(256).Count()>=256)
                 throw new InvalidOperationException("Development job catalog limit.");
             RequireJobCapacity();
-            var job=new DevelopmentJob(start.Run,grant.Id,actor,start.Objective,fingerprint,"Queued",DateTimeOffset.UtcNow);
+            Guid session=start.Run;string? context=null;
+            if(start.ParentRun is Guid parentId){
+                var parent=AuthorizedJob(parentId,actor);var view=JobView(parent);
+                if(parent.Grant!=grant.Id||parent.Actor!=actor||parent.GrantDigest!=fingerprint||view.Status!="Completed")
+                    throw new InvalidOperationException("Continue a completed turn with the same unchanged local project grant.");
+                if(view.Changes>0&&view.Publication!="Committed")
+                    throw new InvalidOperationException("Publish the previous turn before continuing so the fresh snapshot includes its files.");
+                session=parent.Session??parent.Run;context=BuildContinuation(parent);
+                request=request with{ContinuationContext=context};request.Validate();
+            }
+            var job=new DevelopmentJob(start.Run,grant.Id,actor,start.Objective,fingerprint,"Queued",DateTimeOffset.UtcNow,
+                PublishOnCompletion:start.PublishOnCompletion,ParentRun:start.ParentRun,Session:session,ContinuationContext:context);
             WriteJob(job);LaunchDevelopmentJob(job,request,false);return JobView(job);
         }
     }
@@ -173,7 +248,7 @@ internal sealed partial class DesktopMeshService
             if(resume&&!File.Exists(Path.Combine(directory,"result.json")))
                 throw new IOException("Inspect incomplete workspace creation before resuming.");
             job=job with{Status="Queued",Detail=null,At=DateTimeOffset.UtcNow};WriteJob(job);
-            LaunchDevelopmentJob(job,grant.Request(run,job.Objective),resume);return JobView(job);
+            LaunchDevelopmentJob(job,grant.Request(run,job.Objective) with{ContinuationContext=job.ContinuationContext},resume);return JobView(job);
         }
     }
     internal DevelopmentJobView CancelDevelopmentGrant(Guid run,string? actor=null)
@@ -214,6 +289,28 @@ internal sealed partial class DesktopMeshService
             try{
                 var result=await RunDevelopmentCoreAsync(request,resume,stop.Token,managedJob:true);
                 status=result.Status;detail=result.Events.LastOrDefault()?.Kind??"";
+                if(job.PublishOnCompletion&&result.Status=="Completed"&&result.Changes.Length>0){
+                    // Still inside the exclusive job, after native lease
+                    // cleanup. No second job/apply can race this transaction.
+                    try{
+                        lock(_gate){
+                            var grant=RequireDevelopmentGrant(job.Grant,job.Actor);
+                            if(job.Actor!=_identity.Pin||grant.Peer!=null||GrantDigest(grant)!=job.GrantDigest)
+                                throw new IOException("Local publish permission changed.");
+                            stop.Token.ThrowIfCancellationRequested();
+                            var open=OpenDevelopmentForApply(job.Run,stop.Token);
+                            var preview=DevelopmentApplyTransaction.Preview(open.Saved.Request,open.Result,open.Workspace,open.ReceiptPath);
+                            if(!preview.CanApply)throw new IOException("Publication conflicts or validation gate; staged files retained.");
+                            var receipt=DevelopmentApplyTransaction.Apply(new(job.Run,preview.Revision),
+                                open.Saved.Request,open.Result,open.Workspace,open.ReceiptPath,stop.Token);
+                            detail="Publication "+receipt.Status;
+                            new DevelopmentDiagnostics(_directory,job.Run).Write("publish",detail+" · "+preview.Workspace);
+                        }
+                    }catch(Exception e) when(e is not OutOfMemoryException){
+                        detail="Publication blocked: "+DevelopmentDiagnostics.Summary(e);
+                        new DevelopmentDiagnostics(_directory,job.Run).Error("publish",e);
+                    }
+                }
             }catch(OperationCanceledException){status="Interrupted";detail="Cancelled or grant withdrawn.";}
             catch(Exception e) when(e is not OutOfMemoryException){detail=e.GetType().Name;}
             finally{

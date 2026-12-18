@@ -24,9 +24,13 @@ public sealed record DevelopmentWorkspaceGrant(Guid Id,string Label,string Works
         OperationGrants:OperationGrants,ParallelDesigns:ParallelDesigns,RetainUnderstandingCache:RetainUnderstandingCache);
 }
 public sealed record DevelopmentGrantRemove(Guid Id);
-public sealed record DevelopmentGrantStart(Guid Grant,Guid Run,string Objective);
+public sealed record DevelopmentGrantStart(Guid Grant,Guid Run,string Objective,
+    bool PublishOnCompletion=false,Guid? ParentRun=null);
+public sealed record DevelopmentConversationTurn(Guid Run,string Objective,string Status,string? Summary,string? Publication);
+public sealed record DevelopmentConversation(Guid Session,DevelopmentConversationTurn[] Turns);
 public sealed record DevelopmentGrantView(Guid Id,string Label,bool Implement,bool HasValidation);
 public sealed record DevelopmentJobView(Guid Run,Guid Grant,string Status,string[] Operations,
-    string[] Completed,int Changes,string? Stage=null,string? Detail=null);
+    string[] Completed,int Changes,string? Stage=null,string? Detail=null,
+    Guid? Session=null,Guid? ParentRun=null,string? Publication=null);
 public sealed record DevelopmentGrantCatalog(DevelopmentGrantView[] Grants,DevelopmentJobView[] Runs);
 public sealed record DevelopmentJobRequest(Guid Run);
