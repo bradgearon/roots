@@ -36,3 +36,9 @@ selected archive, available RAM after reservation, and explicit budget.
 
 No change to attention, numerical execution, automatic RAM sizing, or the
 archive record format is required.
+
+Inspect (and if absent initialize) the model-local configuration without loading any model weights or allocating CUDA memory:
+
+    roots-rax-host.exe --check-cache-config R:\models\llm\Laguna-XS-2.1-Q4_K_M.gguf.rootsmap
+
+The raw HTTP transport also leaves the default cache location to the native host. Explicit settings still override the sidecar. The existing archive owner is resolved only during actual model startup, not by this lightweight config check.
