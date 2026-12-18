@@ -970,7 +970,8 @@ public:
                     cache_dir,records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
-                    explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
+                    explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{},
+                    records?256ull*1024*1024:roots::rax2::persist::IndexedArchive::max_payload);
                 if(operation_owner_&&operation_owner_ref_){
                     // Store has opened the existing header and geometry.
                     // Only metadata changes; no replay, extra restore
@@ -3140,10 +3141,15 @@ public:
             }
             fn(epoch,executor);
             if(persistent_)try{
+                const auto checkpoint_start=Clock::now();
+                const auto pending=executor.dirty_records();
+                if(pending)std::cout<<"rax_shutdown_checkpoint=yes phase=enqueue pending_records="<<pending<<std::endl;
                 executor.persist_operations(true);
                 if(memo_qualified_&&memo_)memo_->visit([&](const auto& entry){
                     (void)persistent_->kv(entry.prefix(),entry.data(),entry.state_size(),true);
                 });
+                std::cout<<"rax_shutdown_checkpoint=yes phase=enqueued pending_records="<<executor.dirty_records()
+                    <<" enqueue_ms="<<elapsed(checkpoint_start)<<std::endl;
             }catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=shutdown_checkpoint\n";}
             if(ready_&&routing_store())try{(void)routing_store()->profile(ready_->profile(),true);}
             catch(const std::exception&){std::cerr<<"rax_routing_profile_error=yes action=shutdown_checkpoint\n";}
