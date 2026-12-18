@@ -416,13 +416,16 @@ class ResidentModel {
         const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
         if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
             throw std::runtime_error("existing RAX operation archive requires "+std::to_string(bytes)+
-                " bytes of mapped RAM; refusing to create a smaller cache. Free RAM or increase the explicit memo budget.");
+                " bytes of mapped RAM; refusing to create a smaller cache. archive="+path.string()+
+                " available_ram_after_reserve="+std::to_string(available)+
+                " explicit_budget="+(explicit_budget?std::to_string(budget):std::string("none"))+
+                "; free RAM or increase an explicitly configured memo budget.");
         chosen.compatibility=compatibility;
         operation_owner_ref_=chosen;
         slots=chosen.slots;
         std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
             <<" archive_exists="<<(fs::is_regular_file(path)?"yes":"no")<<" slots_per_tensor="<<slots
-            <<" locator="<<locator<<" path="<<path
+            <<" locator="<<locator<<" owner_ref="<<(owner_dir/"owner.raxref")<<" path="<<path
             <<" source_scan_bytes="<<source_scan_bytes<<" identity_ms="<<elapsed(identity_start)<<std::endl;
 #endif
     }

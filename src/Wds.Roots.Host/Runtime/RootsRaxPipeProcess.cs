@@ -60,7 +60,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         ct.ThrowIfCancellationRequested();
         if(!IsHost(executable)||!File.Exists(executable))
             throw new FileNotFoundException("Native RAX host missing.",executable);
-        if(!File.Exists(model))throw new FileNotFoundException("Local GGUF model missing.",model);
+        if(!File.Exists(model)||!ProgrammingModel.SupportedPath(model))
+            throw new FileNotFoundException("Local GGUF or RootsMap model missing or unsupported.",model);
         var start=new ProcessStartInfo(executable){
             WorkingDirectory=Directory.GetCurrentDirectory(),
             UseShellExecute=false,CreateNoWindow=true,
@@ -85,6 +86,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         string? memoBudget=Env("ROOTS_RAX_OPERATION_MEMO_MIB");
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
+        log("Model cache config: "+Path.GetFullPath(model)+".conf · resolved by native host; not overridden by Lotus.");
         log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context 8192 --attention "+attention);
         log("Effective native policy: attention="+attention+" elastic_kv=1 operation_memo_mib="+
             (memoBudget??"native-default")+
