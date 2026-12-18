@@ -648,6 +648,7 @@ inline std::vector<fs::path> legacy_operation_archives(const fs::path& current,
 struct OperationOwnerRef {
     std::string identity;
     unsigned slots=0;
+    std::string compatibility;
     explicit operator bool()const noexcept{return slots!=0;}
 };
 inline bool valid_operation_identity(std::string_view id){
@@ -660,8 +661,8 @@ inline fs::path operation_archive_path(const fs::path& root,const OperationOwner
     return root/ref.identity/("slots-"+std::to_string(ref.slots))/"model.rax";
 }
 class OperationOwner {
-    static constexpr std::uint64_t magic=0x31524e574f584152ull;
-    using Record=std::array<std::uint64_t,11>;
+    static constexpr std::uint64_t magic=0x32524e574f584152ull;
+    using Record=std::array<std::uint64_t,19>;
     ArchiveFile file_;
     static std::uint64_t seal(const Record& record){return checksum(record.data(),sizeof(record)-8);}
 public:
@@ -670,20 +671,24 @@ public:
         if(!file_.size())return {};
         Record record{};
         if(file_.size()!=sizeof(record)||!file_.read(0,record.data(),sizeof(record))||
-            record[0]!=magic||!record[1]||record[1]>UINT32_MAX||record[10]!=seal(record))
+            record[0]!=magic||!record[1]||record[1]>UINT32_MAX||record[18]!=seal(record))
             throw std::runtime_error("invalid RAX operation owner; refusing to fork cache");
         std::string id(reinterpret_cast<const char*>(record.data()+2),64);
-        if(!valid_operation_identity(id))throw std::runtime_error("invalid RAX operation owner identity");
-        return {id,unsigned(record[1])};
+        std::string compatibility(reinterpret_cast<const char*>(record.data()+10),64);
+        if(!valid_operation_identity(id)||!valid_operation_identity(compatibility))
+            throw std::runtime_error("invalid RAX operation owner identity");
+        return {id,unsigned(record[1]),compatibility};
     }
     void pin(const OperationOwnerRef& ref,bool replace=false){
-        if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner pin");
+        if(!ref||!valid_operation_identity(ref.identity)||!valid_operation_identity(ref.compatibility))
+            throw std::invalid_argument("RAX operation owner pin");
         if(const auto old=read();old){
-            if(old.identity==ref.identity&&old.slots==ref.slots)return;
+            if(old.identity==ref.identity&&old.slots==ref.slots&&old.compatibility==ref.compatibility)return;
             if(!replace)throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
         }
         Record record{};record[0]=magic;record[1]=ref.slots;
-        std::memcpy(record.data()+2,ref.identity.data(),64);record[10]=seal(record);
+        std::memcpy(record.data()+2,ref.identity.data(),64);
+        std::memcpy(record.data()+10,ref.compatibility.data(),64);record[18]=seal(record);
         file_.write(0,record.data(),sizeof(record));file_.flush();
     }
 };
