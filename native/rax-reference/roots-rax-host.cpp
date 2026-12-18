@@ -322,6 +322,24 @@ int main(int argc,char** argv)try{
         return 0;
     }
     if(argc==2&&std::string_view(argv[1])=="--verify-kv-vmm")return verify_kv_vmm();
+    if(argc==2&&std::string_view(argv[1])=="--verify-sampling"){
+        // No model, GPU or memo required. Test the same sampler used by
+        // production generation with a deliberately nondegenerate distribution.
+        const std::array<float,8> logits{0.2f,0.1f,0.0f,-0.1f,-0.2f,-0.3f,-0.4f,-0.5f};
+        RequestSampler first(42),repeat(42),different(43);
+        bool diverged=false,non_greedy=false;
+        for(unsigned i=0;i<64;++i){
+            const auto a=first.sample(logits.data(),unsigned(logits.size()));
+            const auto b=repeat.sample(logits.data(),unsigned(logits.size()));
+            const auto c=different.sample(logits.data(),unsigned(logits.size()));
+            need(a==b,"fixed seed sampling reproducibility");
+            need(a>=0&&std::size_t(a)<logits.size()&&c>=0&&std::size_t(c)<logits.size(),"sampled token range");
+            diverged|=a!=c;non_greedy|=a!=0;
+        }
+        need(diverged&&non_greedy,"request sampling diversity");
+        std::cout<<"rax_verify_sampling=yes fixed_seed_reproducible=yes different_seed_diverges=yes"<<std::endl;
+        return 0;
+    }
     if((argc==4||argc==5)&&std::string_view(argv[1])=="--verify-model-cache")
         return rax_page::diagnostic::run(argv[2],arg_uint(argv[3],1,unsigned(INT32_MAX)),argc==5?argv[4]:nullptr);
     if(argc==5&&(std::string_view(argv[1])=="--invoke-routed-chain"||std::string_view(argv[1])=="--invoke-routed-chain-final"))
