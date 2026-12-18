@@ -2,6 +2,7 @@
 // epochs. A policy resize releases only clean VRAM copies; no source
 // reads, no model reload, and no exposed native pointers.
 #pragma once
+#include <future>
 class WorkerBacking {
     const Catalog& catalog_;
     std::shared_ptr<Source> source_;
@@ -74,7 +75,8 @@ class WorkerBacking {
             <<" prepared_projection_plans="<<catalog_.specs.size()<<" rct_reencoded=no lossless_rcp=yes"<<std::endl;
     }
 public:
-    WorkerBacking(const Catalog& catalog,const std::shared_ptr<Source>& source,const char* path):
+    WorkerBacking(const Catalog& catalog,const std::shared_ptr<Source>& source,const char* path,
+            roots::rax2::persist::Store* restore_store=nullptr):
         catalog_(catalog),source_(source),path_(path),context_(std::make_shared<mem::native_cuda_context>()){
         need(catalog_.workers&&catalog_.mapped&&catalog_.warm_ram,"worker backing configuration");
         mem::native_cuda_context::scope scope(*context_);
@@ -85,16 +87,25 @@ public:
         if(catalog_.operation_memo_bytes){
             fabric_.add_device("memo",std::make_shared<mem::native_cuda_provider>(context_,true),catalog_.operation_memo_bytes);
             memo_ram_=fabric_.allocate("memo",catalog_.operation_memo_bytes);
-            fabric_.with_allocations({{*memo_ram_,catalog_.operation_memo_bytes,true}},[&](const std::vector<mem::fabric::native_span>& spans){
+        }
+        auto restore_memo=[&](void* ptr){
+            if(restore_store)restore_store->restore_operations(ptr);
+            else std::memset(ptr,0,mem::host_size(catalog_.operation_memo_bytes));
+        };
+        auto report_memo=[&]{
+            if(memo_ram_)std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
+                <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"
+                <<" restored_in_backing="<<(restore_store?"yes":"no")<<std::endl;
+        };
+        if(catalog_.compact){
+            if(memo_ram_)fabric_.with_allocations({{*memo_ram_,catalog_.operation_memo_bytes,true}},[&](const std::vector<mem::fabric::native_span>& spans){
                 auto* ram=dynamic_cast<mem::native_cuda_ram*>(spans.front().data);
                 need(ram&&ram->context()==context_.get(),"operation memo RAM provider");
-                std::memset(ram->mapped_write(0,catalog_.operation_memo_bytes),0,mem::host_size(catalog_.operation_memo_bytes));
-                ram->finish_mapped_write();
+                restore_memo(ram->mapped_write(0,catalog_.operation_memo_bytes));ram->finish_mapped_write();
             });
-            std::cout<<"rax_operation_memo_ready=yes ram_bytes="<<catalog_.operation_memo_bytes
-                <<" slots_per_tensor="<<catalog_.operation_memo_slots<<" pinned=yes model_local=yes"<<std::endl;
+            report_memo();
+            need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;
         }
-        if(catalog_.compact){need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;}
         const auto one=catalog_.specs.front().expert_bytes;
         const auto start=Clock::now();
         std::vector<mem::fabric::native_binding> fill;
@@ -103,11 +114,22 @@ public:
             slabs_.push_back(fabric_.allocate("ram",spec.weight_bytes));
             fill.push_back({slabs_.back(),spec.weight_bytes,true});
         }
+        if(memo_ram_)fill.push_back({*memo_ram_,catalog_.operation_memo_bytes,true});
     struct Job{std::uint64_t offset,length;void* destination;};
     std::uint64_t read_bytes=0;std::size_t read_jobs=0,reader_count=0;
     fabric_.with_allocations(fill,[&](const std::vector<mem::fabric::native_span>& spans){
         std::vector<Job> jobs;
-        for(std::size_t i=0;i<spans.size();++i){
+        need(spans.size()==catalog_.specs.size()+(memo_ram_?1:0),"worker backing span coverage");
+        // Lease both allocations until the IO workers have joined. The
+        // archive reader and expert readers write disjoint pinned RAM.
+        std::future<void> restore;
+        if(memo_ram_){
+            auto* ram=dynamic_cast<mem::native_cuda_ram*>(spans.back().data);
+            need(ram&&ram->context()==context_.get()&&!spans.back().offset,"operation memo RAM provider");
+            auto* ptr=ram->mapped_write(0,catalog_.operation_memo_bytes);
+            restore=std::async(std::launch::async,[&,ptr]{restore_memo(ptr);});
+        }
+        for(std::size_t i=0;i<catalog_.specs.size();++i){
             const auto& r=spans[i];const auto& spec=catalog_.specs.at(i);
             auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
             need(ram&&ram->context()==context_.get()&&!r.offset&&r.length==spec.weight_bytes,"worker RAM slab");
@@ -146,9 +168,11 @@ public:
         }
         if(failure)std::rethrow_exception(failure);
         need(done.load()==jobs.size()&&bytes.load()==catalog_.weight_bytes,"worker read coverage");
+        if(restore.valid())restore.get();
         for(const auto& r:spans)r.data->finish_mapped_write();
         read_bytes=bytes.load();read_jobs=done.load();
     });
+    report_memo();
     source_->check();
     const double preload_ms=elapsed(start);
     std::cout<<"rax_moe_worker_preload=yes read_workers="<<reader_count<<" read_jobs="<<read_jobs
