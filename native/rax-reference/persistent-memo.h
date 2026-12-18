@@ -8,6 +8,8 @@
 #include <deque>
 #include <iostream>
 #include <thread>
+#include <future>
+#include <mutex>
 #include <vector>
 #include <sstream>
 #include <iomanip>
@@ -392,10 +394,83 @@ public:
         return restored;
     }
     std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
-        if(!dst)return 0;
-        return visit_operations([&](std::uint64_t n,const Bytes& data){
-            std::memcpy(static_cast<std::uint8_t*>(dst)+n*h_[3],data.data(),data.size());return true;
-        },report);
+        if(report)*report={};
+        if(!dst||!h_[2])return 0;
+        // Startup owns the destination exclusively. Coalesce adjacent slots
+        // into bounded reads; checksum/copy disjoint ranges concurrently.
+        // Windows ArchiveFile uses a shared seek cursor: only the I/O stage
+        // may touch it, under io_mutex. No worker publishes a corrupt record.
+        constexpr std::uint64_t block_bytes=8ull*1024*1024;
+        const auto stride=h_[3];
+        const auto block=std::min<std::uint64_t>(4096,std::max<std::uint64_t>(1,block_bytes/stride));
+        const auto file_bytes=file_.size();
+        const auto index_present=file_bytes>h_[6]?file_bytes-h_[6]:0;
+        const auto available=std::min(h_[2],index_present/8);
+        const auto complete_payloads=file_bytes>h_[7]?std::min(h_[2],(file_bytes-h_[7])/stride):0;
+        if(report&&available<h_[2]&&index_present%8)report->unreadable_index_words=1;
+        if(!available)return 0;
+        const auto workers=unsigned(std::min<std::uint64_t>({
+            4,std::max(1u,std::thread::hardware_concurrency()),
+            1+(available-1)/block,std::max<std::uint64_t>(1,32ull*1024*1024/(block*stride))}));
+        std::mutex io_mutex;
+        std::uint64_t next=0;
+        struct Result {RestoreReport report{};std::uint64_t restored=0;};
+        auto restore=[&]()->Result{
+            Result result;
+            std::vector<std::uint64_t> index(std::size_t(block),0);
+            Bytes data(std::size_t(block*stride),0);
+            Bytes readable(std::size_t(block),0);
+            for(;;){
+                std::uint64_t first=0,count=0;
+                {
+                    std::lock_guard lock(io_mutex);
+                    if(next==available)break;
+                    first=next;count=std::min(block,available-next);next+=count;
+                    if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
+                        result.report.unreadable_index_words+=count;
+                        continue;
+                    }
+                    std::fill(readable.begin(),readable.end(),0);
+                    for(std::uint64_t i=0;i<count;){
+                        if(!index[i]||first+i>=complete_payloads){++i;continue;}
+                        const auto begin=i++;
+                        while(i<count&&index[i]&&first+i<complete_payloads)++i;
+                        if(file_.read(h_[7]+(first+begin)*stride,
+                            data.data()+std::size_t(begin*stride),std::size_t((i-begin)*stride)))
+                            std::fill(readable.begin()+begin,readable.begin()+i,1);
+                    }
+                }
+                // While this range is verified, the next worker can read
+                // the next block. The disk format and checksum are unchanged.
+                for(std::uint64_t i=0;i<count;++i)if(index[i]){
+                    ++result.report.indexed;
+                    const auto* record=data.data()+std::size_t(i*stride);
+                    std::uint32_t valid=0;
+                    if(readable[i]&&stride>=sizeof(valid))std::memcpy(&valid,record,sizeof(valid));
+                    if(valid&&checksum(record,std::size_t(stride))==index[i]){
+                        std::memcpy(static_cast<std::uint8_t*>(dst)+(first+i)*stride,record,std::size_t(stride));
+                        ++result.restored;
+                    }else ++result.report.rejected;
+                }
+            }
+            return result;
+        };
+        std::vector<std::future<Result>> jobs;
+        jobs.reserve(workers);
+        for(unsigned i=0;i<workers;++i)jobs.emplace_back(std::async(std::launch::async,restore));
+        std::uint64_t restored=0;
+        for(auto& job:jobs){
+            const auto result=job.get();restored+=result.restored;
+            if(report){
+                report->indexed+=result.report.indexed;
+                report->rejected+=result.report.rejected;
+                report->unreadable_index_words+=result.report.unreadable_index_words;
+            }
+        }
+        std::cout<<"rax_operation_restore_pipeline=yes workers="<<workers
+            <<" block_records="<<block<<" block_bytes="<<block*stride
+            <<" checksum_workers="<<workers<<" io_serialized=yes"<<std::endl;
+        return restored;
     }
     void kv(std::uint64_t key,const Bytes& data){
         if(!generation_||sizeof(Entry)+data.size()>h_[4])throw std::invalid_argument("RAX KV budget");
