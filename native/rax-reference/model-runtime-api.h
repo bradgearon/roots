@@ -314,6 +314,8 @@ class ResidentModel {
         if(memo_||!slots||!catalog_.ready_memo)return;
         const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
         if(package&&*package)return;
+        const auto identity_start=Clock::now();
+        std::uint64_t source_scan_bytes=0;
         const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
         if(dir&&(!*dir||std::string_view(dir)=="0"))return;
         if(dir&&*dir)operation_owner_root_=fs::path(dir);
@@ -395,6 +397,7 @@ class ResidentModel {
                 }catch(const std::exception&){}
             }
             if(prior_context)archive_context=prior_context;
+            source_scan_bytes=catalog_.file_bytes;
             const auto id=persist::identity(*source_,catalog_.file_bytes,
                 old_key(archive_context)+"|operation-capacity-family-v1|kv=0",build);
             const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
@@ -416,7 +419,8 @@ class ResidentModel {
         slots=chosen.slots;
         std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
             <<" archive_exists="<<(fs::is_regular_file(path)?"yes":"no")<<" slots_per_tensor="<<slots
-            <<" locator="<<locator<<" path="<<path<<std::endl;
+            <<" locator="<<locator<<" path="<<path
+            <<" source_scan_bytes="<<source_scan_bytes<<" identity_ms="<<elapsed(identity_start)<<std::endl;
 #endif
     }
 #endif
@@ -733,60 +737,8 @@ public:
                 !roots::rax2::cognition::bridges::capture_enabled())
                 catalog_.partial_memo_budget=budget;
         }
-         // Model metadata and non-expert tensors must exist before creating
-        // a llama context. The independent immutable expert RAM backing
-        // can now be populated concurrently with the guard and KV setup.
-        // Keep llama graph creation on the owning decode thread; the RAM
-        // worker uses its own scoped CUDA primary-context binding.
-        const auto* serial_setting=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
-        const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
-        const auto overlap_start=Clock::now();
-        using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
-        auto preload=[this,path]()->BackingResult{
-            const auto begin=Clock::now();
-            auto backing=std::make_unique<WorkerBacking>(catalog_,source_,path);
-            return {std::move(backing),elapsed(begin)};
-        };
-        // The future is scoped to this constructor: on any failure its
-        // destructor joins the worker before the model/catalog unwind.
-        std::future<BackingResult> pending;
-        if(parallel)pending=std::async(std::launch::async,preload);
-        const auto guard_start=Clock::now();
-        guard_stock(loaded_.model.get());
-        const double guard_ms=elapsed(guard_start);
-        const auto context_start=Clock::now();
-        // Explicit opt-in during GPU validation; leave the proven fixed
-        // context path unchanged for ordinary existing deployments.
-        if(elastic_kv_requested_){
-            need(!memo_,"elastic KV retains device state directly; set ROOTS_RAX_PROMPT_MEMO_MIB=0 to disable host snapshot memo");
-            kv_owner_.reset(roots_kv_vmm_create());
-            need(bool(kv_owner_),"Roots KV owner allocation");
-        }
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
-        if(kv_owner_){
-            initialize_kv_owner(kv_owner_.get(),"paged_routed");
-        }
-        const double context_ms=elapsed(context_start);
-        capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
-        nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
-        const double load_ms=elapsed(start);
-        const auto join_start=Clock::now();
-        auto prepared=parallel?pending.get():preload();
-        const double join_ms=elapsed(join_start);
-        backing_=std::move(prepared.first);
-        const double overlap_ms=elapsed(overlap_start);
-        // Emit complete records on the owner after the worker joins so
-        // concurrent diagnostic writes cannot corrupt protocol records.
-        std::cout<<"rax_api_model_loaded=yes omitted_bytes="<<loaded_.omission.omitted_bytes
-            <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
-            <<" context_capacity="<<capacity_<<" load_ms="<<load_ms
-            <<" packed_format="<<catalog_.packed_format()<<std::endl;
-        std::cout<<"rax_parallel_startup="<<(parallel?"yes":"no")
-            <<" model_load_ms="<<model_load_ms<<" guard_ms="<<guard_ms
-            <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second
-            <<" backing_join_ms="<<join_ms<<" overlapped_phase_ms="<<overlap_ms
-            <<" total_before_qualification_ms="<<elapsed(start)<<std::endl;
-        probe_chat_template();
+        capacity_=capacity;
+        const auto archive_open_start=Clock::now();
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
@@ -976,6 +928,62 @@ public:
             }
         }
 #endif
+        std::cout<<"rax_startup_archive_open_ms="<<elapsed(archive_open_start)<<std::endl;
+         // Model metadata and non-expert tensors must exist before creating
+        // a llama context. The independent immutable expert RAM backing
+        // can now be populated concurrently with the guard and KV setup.
+        // Keep llama graph creation on the owning decode thread; the RAM
+        // worker uses its own scoped CUDA primary-context binding.
+        const auto* serial_setting=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
+        const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
+        const auto overlap_start=Clock::now();
+        using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
+        auto preload=[this,path]()->BackingResult{
+            const auto begin=Clock::now();
+            auto backing=std::make_unique<WorkerBacking>(catalog_,source_,path,
+                routed_startup_verification_?nullptr:persistent_.get());
+            return {std::move(backing),elapsed(begin)};
+        };
+        // The future is scoped to this constructor: on any failure its
+        // destructor joins the worker before the model/catalog unwind.
+        std::future<BackingResult> pending;
+        if(parallel)pending=std::async(std::launch::async,preload);
+        const auto guard_start=Clock::now();
+        guard_stock(loaded_.model.get());
+        const double guard_ms=elapsed(guard_start);
+        const auto context_start=Clock::now();
+        // Explicit opt-in during GPU validation; leave the proven fixed
+        // context path unchanged for ordinary existing deployments.
+        if(elastic_kv_requested_){
+            need(!memo_,"elastic KV retains device state directly; set ROOTS_RAX_PROMPT_MEMO_MIB=0 to disable host snapshot memo");
+            kv_owner_.reset(roots_kv_vmm_create());
+            need(bool(kv_owner_),"Roots KV owner allocation");
+        }
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
+        if(kv_owner_){
+            initialize_kv_owner(kv_owner_.get(),"paged_routed");
+        }
+        const double context_ms=elapsed(context_start);
+        capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
+        nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
+        const double load_ms=elapsed(start);
+        const auto join_start=Clock::now();
+        auto prepared=parallel?pending.get():preload();
+        const double join_ms=elapsed(join_start);
+        backing_=std::move(prepared.first);
+        const double overlap_ms=elapsed(overlap_start);
+        // Emit complete records on the owner after the worker joins so
+        // concurrent diagnostic writes cannot corrupt protocol records.
+        std::cout<<"rax_api_model_loaded=yes omitted_bytes="<<loaded_.omission.omitted_bytes
+            <<" original_reads_skipped="<<loaded_.omission.skipped_bytes
+            <<" context_capacity="<<capacity_<<" load_ms="<<load_ms
+            <<" packed_format="<<catalog_.packed_format()<<std::endl;
+        std::cout<<"rax_parallel_startup="<<(parallel?"yes":"no")
+            <<" model_load_ms="<<model_load_ms<<" guard_ms="<<guard_ms
+            <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second
+            <<" backing_join_ms="<<join_ms<<" overlapped_phase_ms="<<overlap_ms
+            <<" total_before_qualification_ms="<<elapsed(start)<<std::endl;
+        probe_chat_template();
         // Stock-oracle replays are explicit diagnostics, not an admission
         // requirement for an existing exact numerical archive.
         if(routed_startup_verification_)build_reference();
@@ -3001,12 +3009,13 @@ public:
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
         backing_->with_pool(epoch.elastic?0:pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
-            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get(),routing_store());
+            const bool archive_loaded=epochs_==0&&persistent_&&!routed_startup_verification_;
+            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get(),routing_store(),archive_loaded);
             ++epochs_;
             const bool first_epoch=!qualified_;
             if(first_epoch){
-                executor.warm_ready_profile();
                 if(routed_startup_verification_){
+                    executor.warm_ready_profile();
                     qualify(epoch,executor);
                     // Only a diagnostic run has synthetic records to clear.
                     executor.clear_operations();
@@ -3020,10 +3029,11 @@ public:
                     std::cout<<"rax_api_qualification=skipped reason=normal_runtime startup_verification=no"<<std::endl;
                 }
             }
-            if(persistent_)try{
-                    // Each epoch has a new mapped table; restore the same
-                    // archive even when the model was already qualified.
-                    executor.restore_operations();
+            if(first_epoch&&persistent_)try{
+                    // WorkerBacking owns the operation slab for the full
+                    // model lifetime. Rebinding a GPU pool must not reread
+                    // the disk or overwrite newer live records.
+                    if(routed_startup_verification_)executor.restore_operations();
                     if(first_epoch&&operation_import_slots_&&!operation_import_archive_.empty()){
                         try{
                             roots::rax2::persist::IndexedArchive old(operation_import_archive_,
