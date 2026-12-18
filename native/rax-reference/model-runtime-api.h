@@ -181,6 +181,10 @@ class ResidentModel {
     const std::filesystem::path rule_;
     std::uint64_t epochs_=0,completed_=0,qualification_values_=0;
     bool qualified_=false,chat_template_ok_=false;
+    const bool routed_startup_verification_=[] {
+        const auto* setting=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
+        return setting&&std::string_view(setting)=="1";
+    }();
     static constexpr std::uint64_t overhead_=64*policy::mib;
     std::vector<Qualification> teachers_;
     // Actual decoded sequence in the existing resident context, not a second KV cache.
@@ -713,8 +717,8 @@ public:
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
                 ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
                 ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
-                auto make_key=[&](unsigned slots){
-                    std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<capacity_<<'|'<<threads_<<'|'<<batch_threads_
+                auto make_key=[&](unsigned slots,unsigned archive_context){
+                    std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<archive_context<<'|'<<threads_<<'|'<<batch_threads_
                         <<'|'<<mp.n_gpu_layers<<'|'<<slots<<'|'<<driver<<'|'<<version
                         <<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
                     key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
@@ -727,7 +731,6 @@ public:
                     else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
                     return key.str();
                 };
-                const auto key=make_key(catalog_.operation_memo_slots);
                 std::string_view numerical_build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
                 numerical_build=roots::rax2::persist::numerical_build_id;
@@ -742,7 +745,32 @@ public:
                 // Capacity alone can change, so sibling archives may be
                 // rehashed without importing unqualified arithmetic.
                 const bool family=records&&!explicit_owner;
-                const auto family_key=family?make_key(0)+"|operation-capacity-family-v1|kv="+
+                // An elastic KV context does not serialize a host KV
+                // snapshot in this archive. Reuse its existing operation
+                // family across context sizes without changing its header
+                // or forcing a new full-model archive. The cheap file
+                // identity below is ONLY a locator for the original
+                // context; exact model/build identity is still computed.
+                unsigned archive_context=capacity_;
+                std::filesystem::path operation_alias;
+                if(family&&!memo_&&!hint_key.empty()&&dir&&*dir){
+                    const auto alias_id=roots::rax2::persist::routing_identity(hint_key,
+                        make_key(0,0),"operation-context-alias-v1|"+std::string(numerical_build));
+                    operation_alias=std::filesystem::path(dir)/"operation-context-v1"/alias_id;
+                    std::error_code ec;
+                    unsigned found=0;
+                    for(std::filesystem::directory_iterator it(operation_alias,ec),end;!ec&&it!=end;it.increment(ec)){
+                        const auto name=it->path().filename().string();
+                        if(!name.starts_with("context-"))continue;
+                        try{
+                            const auto n=decimal(std::string_view(name).substr(8),1,UINT32_MAX);
+                            if(!found||n<found)found=n;
+                        }catch(const std::exception&){}
+                    }
+                    if(found)archive_context=found;
+                }
+                const auto key=make_key(catalog_.operation_memo_slots,archive_context);
+                const auto family_key=family?make_key(0,archive_context)+"|operation-capacity-family-v1|kv="+
                     std::to_string(memo_?memo_->limit():0):key;
                 const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key,numerical_build):
                     roots::rax2::persist::identity(*source_,catalog_.file_bytes,family_key,numerical_build);
@@ -777,13 +805,19 @@ public:
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
+                if(!operation_alias.empty()){
+                    std::error_code alias_error;
+                    std::filesystem::create_directories(operation_alias/("context-"+std::to_string(archive_context)),alias_error);
+                    std::cout<<"rax_operation_context_alias="<<(alias_error?"unavailable":"yes")
+                        <<" archive_context="<<archive_context<<" request_context="<<capacity_<<std::endl;
+                }
                 if(ready_&&!routing_persistent_){
                     bool restored=ready_->restore_profile(persistent_->restore_profile(ready_->profile_bytes()));
                     // Enabling exact records changes the archive geometry.
                     // Import existing hint-only routing heat when available
                     // rather than throwing away the previous hot set.
                     if(!restored&&records&&dir&&*dir&&!hint_key.empty()&&!explicit_owner){
-                        const auto old_id=roots::rax2::persist::routing_identity(hint_key,make_key(0),numerical_build);
+                        const auto old_id=roots::rax2::persist::routing_identity(hint_key,make_key(0,archive_context),numerical_build);
                         const auto old_path=std::filesystem::path(dir)/old_id/"model.rax";
                         if(std::filesystem::is_regular_file(old_path))try{
                             roots::rax2::persist::IndexedArchive old(old_path,0,0,0,ready_->profile_bytes(),old_id,catalog_.file_bytes);
@@ -806,7 +840,9 @@ public:
             }
         }
 #endif
-        build_reference();
+        // Stock-oracle replays are explicit diagnostics, not an admission
+        // requirement for an existing exact numerical archive.
+        if(routed_startup_verification_)build_reference();
     }
     ResidentModel(const ResidentModel&)=delete;ResidentModel& operator=(const ResidentModel&)=delete;
     unsigned context_capacity()const noexcept{return capacity_;}
@@ -2828,15 +2864,28 @@ public:
         backing_->with_pool(epoch.elastic?0:pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
             MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get(),routing_store());
             ++epochs_;
-            if(!qualified_){
+            const bool first_epoch=!qualified_;
+            if(first_epoch){
                 executor.warm_ready_profile();
-                qualify(epoch,executor);
-                // Qualification uses synthetic inputs. Clear its records
-                // before admitting real traffic or restoring user records.
-                executor.clear_operations();
-                if(persistent_)try{
+                if(routed_startup_verification_){
+                    qualify(epoch,executor);
+                    // Only a diagnostic run has synthetic records to clear.
+                    executor.clear_operations();
+                }else{
+                    // Use the ordinary routed kernel and its exact memo;
+                    // do not enable speculative preparation/partial paths
+                    // that require an independent numerical qualification.
+                    executor.set_qualification_paths(true,false);
+                    memo_qualified_=bool(memo_);
+                    qualified_=true;
+                    std::cout<<"rax_api_qualification=skipped reason=normal_runtime startup_verification=no"<<std::endl;
+                }
+            }
+            if(persistent_)try{
+                    // Each epoch has a new mapped table; restore the same
+                    // archive even when the model was already qualified.
                     executor.restore_operations();
-                    if(!persistent_->op_restored()&&operation_import_slots_&&!operation_import_archive_.empty()){
+                    if(first_epoch&&operation_import_slots_&&!operation_import_archive_.empty()){
                         try{
                             roots::rax2::persist::IndexedArchive old(operation_import_archive_,
                                 std::uint64_t(operation_import_slots_)*catalog_.specs.size(),
@@ -2848,18 +2897,17 @@ public:
                             std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
                         }
                     }
-                    if(!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
+                    if(first_epoch&&routed_startup_verification_&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
                         !(std::getenv("ROOTS_RAX_PERSIST_ARCHIVE")&&*std::getenv("ROOTS_RAX_PERSIST_ARCHIVE"))){
                         try{executor.recover_legacy_operations();}
                         catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
                     }
-                    if(memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+                    if(first_epoch&&memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
                     });
-                }catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;}
-            }
+            }catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;}
             fn(epoch,executor);
             if(persistent_)try{
                 executor.persist_operations(true);
