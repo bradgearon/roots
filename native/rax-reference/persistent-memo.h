@@ -641,6 +641,90 @@ inline std::vector<fs::path> legacy_operation_archives(const fs::path& current,
     std::vector<fs::path> result;for(auto& p:paths)result.push_back(std::move(p.second));return result;
 }
 
+// Stable owner for an exact operation table. The locator is not the
+// numerical identity: it pins the already validated archive identity and
+// slot geometry so runtime sizing/placement changes cannot fork the table.
+// ArchiveFile supplies an exclusive cross-process lock for its lifetime.
+struct OperationOwnerRef {
+    std::string identity;
+    unsigned slots=0;
+    explicit operator bool()const noexcept{return slots!=0;}
+};
+inline bool valid_operation_identity(std::string_view id){
+    return id.size()==64&&std::all_of(id.begin(),id.end(),[](char c){
+        return (c>='0'&&c<='9')||(c>='a'&&c<='f');
+    });
+}
+inline fs::path operation_archive_path(const fs::path& root,const OperationOwnerRef& ref){
+    if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner reference");
+    return root/ref.identity/("slots-"+std::to_string(ref.slots))/"model.rax";
+}
+class OperationOwner {
+    static constexpr std::uint64_t magic=0x31524e574f584152ull;
+    using Record=std::array<std::uint64_t,11>;
+    ArchiveFile file_;
+    static std::uint64_t seal(const Record& record){return checksum(record.data(),sizeof(record)-8);}
+public:
+    explicit OperationOwner(const fs::path& path):file_(path){}
+    OperationOwnerRef read(){
+        if(!file_.size())return {};
+        Record record{};
+        if(file_.size()!=sizeof(record)||!file_.read(0,record.data(),sizeof(record))||
+            record[0]!=magic||!record[1]||record[1]>UINT32_MAX||record[10]!=seal(record))
+            throw std::runtime_error("invalid RAX operation owner; refusing to fork cache");
+        std::string id(reinterpret_cast<const char*>(record.data()+2),64);
+        if(!valid_operation_identity(id))throw std::runtime_error("invalid RAX operation owner identity");
+        return {id,unsigned(record[1])};
+    }
+    void pin(const OperationOwnerRef& ref){
+        if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner pin");
+        if(const auto old=read();old){
+            if(old.identity!=ref.identity||old.slots!=ref.slots)
+                throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
+            return;
+        }
+        Record record{};record[0]=magic;record[1]=ref.slots;
+        std::memcpy(record.data()+2,ref.identity.data(),64);record[10]=seal(record);
+        file_.write(0,record.data(),sizeof(record));file_.flush();
+    }
+};
+// Choose the richest existing compatible capacity sibling, not the
+// newest file (which might only contain a header or a handful of records).
+// Never treat matching byte length alone as a compatible model identity.
+inline OperationOwnerRef find_operation_owner(const fs::path& root,std::string_view id,
+        unsigned preferred,std::uint64_t source_bytes,std::size_t projections,std::size_t stride,
+        std::uint64_t profile_bytes){
+    if(!valid_operation_identity(id)||!projections||!stride)return {};
+    OperationOwnerRef best;std::uint64_t best_indexed=0;
+    std::error_code ec;
+    const auto family=root/std::string(id);
+    if(!fs::exists(family,ec)){if(ec)throw std::system_error(ec,"RAX operation family");return {};}
+    for(fs::directory_iterator it(family,ec),end;!ec&&it!=end;it.increment(ec)){
+        const auto name=it->path().filename().string();
+        if(!name.starts_with("slots-"))continue;
+        const auto suffix=name.substr(6);
+        if(suffix.empty()||suffix.size()>10||!std::all_of(suffix.begin(),suffix.end(),[](char c){return c>='0'&&c<='9';}))continue;
+        const auto n=std::stoull(suffix);
+        if(!n||n>UINT32_MAX||n>UINT64_MAX/projections)continue;
+        const auto path=it->path()/"model.rax";
+        if(!fs::is_regular_file(path))continue;
+        IndexedArchive::Header h{};
+        std::ifstream file(path,std::ios::binary);
+        if(!file.read(reinterpret_cast<char*>(h.data()),sizeof(h))||h[0]!=IndexedArchive::magic||h[1]!=1||
+            h[22]!=checksum(h.data(),sizeof(h)-8)||h[2]!=n*projections||h[3]!=stride||
+            h[4]!=0||h[5]!=profile_bytes||h[13]!=source_bytes||
+            std::string_view(reinterpret_cast<const char*>(h.data()+14),64)!=id)continue;
+        LegacyOperations records(path,source_bytes,n*projections,stride);
+        if(!records)continue;
+        const auto indexed=records.inventory(0,n*projections).indexed;
+        if(!best||indexed>best_indexed||(indexed==best_indexed&&n==preferred)){
+            best={std::string(id),unsigned(n)};best_indexed=indexed;
+        }
+    }
+    if(ec)throw std::system_error(ec,"enumerate RAX operation family");
+    return best;
+}
+
 class Store {
     enum class Kind{operation,kv,profile};
     struct Job{Kind kind;std::uint64_t index;Bytes data;};
