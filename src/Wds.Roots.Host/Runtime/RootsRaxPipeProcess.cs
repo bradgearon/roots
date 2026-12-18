@@ -38,20 +38,53 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     static string HostName=>OperatingSystem.IsWindows()?"roots-rax-host.exe":"roots-rax-host";
     internal static bool IsHost(string? path)=>!string.IsNullOrWhiteSpace(path)&&
         Path.GetFileName(path).Equals(HostName,StringComparison.OrdinalIgnoreCase);
+    static string? configuredHost;
+    static string[] runtimeArguments=[];
+    static string? configuredMemo;
+    static string configuredAttention="stock";
+    // Owner-process command line only; never accept arbitrary model-generated
+    // switches or transport options. The native host validates all values.
+    internal static void ConfigureCommandLine(string[] args)
+    {
+        var output=new List<string>();
+        var valueFlags=new HashSet<string>(StringComparer.Ordinal){
+            "--attention","--routed-prefill-width","--mesh-tma-mma","--segment-memo-mib",
+            "--operation-memo-mib","--partial-memo-mib","--prompt-memo-mib","--persist-dir","--persist-archive","--rax-host"
+        };
+        var switches=new HashSet<string>(StringComparer.Ordinal){
+            "--async-operation-restore","--no-async-operation-restore","--kv-index","--kv-canonical",
+            "--mesh-tma","--mesh-trace","--mesh-residency","--no-mesh-residency"
+        };
+        for(int i=0;i<args.Length;i++){
+            string raw=args[i];int eq=raw.IndexOf('=');string key=eq<0?raw:raw[..eq];
+            if(valueFlags.Contains(key)){
+                string value=eq>=0?raw[(eq+1)..]:++i<args.Length?args[i]:throw new ArgumentException("Missing value for "+key);
+                if(string.IsNullOrWhiteSpace(value))throw new ArgumentException("Missing value for "+key);
+                if(key=="--rax-host"){configuredHost=value;continue;}
+                if(key=="--attention")configuredAttention=value;
+                if(key=="--operation-memo-mib")configuredMemo=value;
+                output.Add(key);output.Add(value);
+            }else if(switches.Contains(key)){
+                if(eq>=0)throw new ArgumentException("Flag takes no value: "+key);
+                output.Add(key);
+            }
+        }
+        runtimeArguments=output.ToArray();
+    }
     internal static string ResolveHost(string? rootsExecutable=null)
     {
         string name=HostName;
-        string? configured=Environment.GetEnvironmentVariable("ROOTS_RAX_HOST_EXE");
+        string? configured=configuredHost;
         if(!string.IsNullOrWhiteSpace(configured)){
             string path=Path.GetFullPath(configured);
             if(!File.Exists(path)||!Path.GetFileName(path).Equals(name,StringComparison.OrdinalIgnoreCase))
-                throw new FileNotFoundException("ROOTS_RAX_HOST_EXE must identify the native RAX host.",path);
+                throw new FileNotFoundException("--rax-host must identify the native RAX host.",path);
             return path;
         }
         // The resolved Roots build and its native host must stay together.
         string sibling=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(rootsExecutable??RootsRuntimeExecutable.Resolve()))!,name);
         if(File.Exists(sibling))return sibling;
-        throw new FileNotFoundException("Build roots-rax-host alongside roots.exe or set ROOTS_RAX_HOST_EXE.",sibling);
+        throw new FileNotFoundException("Build roots-rax-host alongside roots.exe or set --rax-host.",sibling);
     }
 
     internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
@@ -70,33 +103,14 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         };
         // Match roots.exe run --elastic-kv --context 8192 defaults.
         foreach(string arg in new[]{Path.GetFullPath(model),"30","8192","20","24",Selection})start.ArgumentList.Add(arg);
-        start.Environment["ROOTS_RAX_KV_VMM"]="1";
-        // Exactly the interactive CLI's default: inherit attention and
-        // numerical settings. Forcing mesh here changes the numerical
-        // archive identity relative to an ordinary roots run.
-        start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
-        string? Env(string name)=>start.Environment.TryGetValue(name,out var value)?value:null;
-        string attention=string.IsNullOrEmpty(Env("ROOTS_RAX_ATTENTION"))?"stock":Env("ROOTS_RAX_ATTENTION")!;
-        if(attention is not ("stock" or "recursive" or "mesh"))
-            throw new ArgumentException("ROOTS_RAX_ATTENTION must be stock, recursive or mesh.");
-        // Match the current native CLI: never manufacture a fixed memo
-        // budget. The native owner resolves archive geometry and RAM
-        // headroom. Preserve explicit settings, including zero opt-outs.
-        string? memoBudget=Env("ROOTS_RAX_OPERATION_MEMO_MIB");
+        start.ArgumentList.Add("--elastic-kv");
+        foreach(var argument in runtimeArguments)start.ArgumentList.Add(argument);
+        string attention=configuredAttention;
+        string? memoBudget=configuredMemo;
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
-        log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context 8192 --attention "+attention);
-        log("Effective native policy: attention="+attention+" elastic_kv=1 operation_memo_mib="+
-            (memoBudget??"native-default")+
-            " memo_policy="+(memoBudget==null?"native-owned":"explicit-environment")+
-            " adaptive_setting="+(Env("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE")??"native-default")+
-            " fixed_setting="+(Env("ROOTS_RAX_OPERATION_MEMO_FIXED")??"native-default")+
-            " partial_memo_mib="+(Env("ROOTS_RAX_PARTIAL_MEMO_MIB")??"native-default")+
-            " prompt_memo_mib="+(Env("ROOTS_RAX_PROMPT_MEMO_MIB")??"native-default")+
-            " cross_layer_predict="+(Env("ROOTS_RAX_CROSS_LAYER_PREDICT")??"native-default")+
-            " native_fusion="+(Env("ROOTS_RAX_NATIVE_FUSION")??"native-default")+
-            " native_cache="+(Env("ROOTS_RAX_NATIVE_CACHE")??"native-default")+
-            " archive_override="+(!string.IsNullOrEmpty(Env("ROOTS_RAX_PERSIST_ARCHIVE"))?"yes":"no"));
+        log("Effective native command-line policy: attention="+attention+" elastic_kv=1 operation_memo_mib="+
+            (memoBudget??"native-default"));
         var process=new Process{StartInfo=start};
         var owner=ChildProcessJob.Create();
         RootsRaxPipeProcess? session=null;
