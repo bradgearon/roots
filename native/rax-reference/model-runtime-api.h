@@ -381,7 +381,7 @@ class ResidentModel {
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
         if(accept_upgrade&&!already_pinned)
-            throw std::runtime_error("No pinned RAX operation archive to upgrade.");
+            throw std::runtime_error("No pinned RAX archive for this source locator. Select the existing old archive with --reuse-archive PATH; no new cache was created.");
         if(chosen&&!operation_owner_explicit_&&chosen.compatibility!=compatibility){
             // A legacy owner created by the same exact binary is proven
             // compatible. Other legacy owners lack a source manifest;
@@ -3191,11 +3191,11 @@ public:
                             std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
                         }
                     }
-                    if(!stream_candidate&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
-                        !(roots::rax2::command::get("--persist-archive")&&*roots::rax2::command::get("--persist-archive"))){
-                        try{executor.recover_legacy_operations();}
-                        catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
-                    }
+                    // Never discover or replay unrelated old archives on
+                    // the production startup path. Explicit reuse opens
+                    // the selected archive directly under its own identity.
+                    if(!stream_candidate&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots)
+                        std::cout<<"rax_legacy_operation_recovery=skipped reason=normal_runtime_no_replay use=--reuse-archive"<<std::endl;
                     if(first_epoch&&memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;
