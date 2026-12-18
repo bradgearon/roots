@@ -356,7 +356,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=scan_resistant_key_priority directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=preserve_existing_empty_only overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -477,7 +477,7 @@ public:
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
-                request_active_?1u:0u,
+                request_active_?roots::rax2::operation_memo::preserve_admission:0u,
                 operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
@@ -614,6 +614,12 @@ public:
                 const auto record=packet[2*slots+2];
                 need(packet[2*slots+1]<=1&&record<=catalog_.operation_memo_slots&&
                     (!memo_hit||record<catalog_.operation_memo_slots),"operation memo audit");
+                // Guard the production retention invariant before the
+                // dirty slot can be handed to the persistent writer.
+                if(request_active_&&!memo_hit&&record<catalog_.operation_memo_slots&&!operation_slot_turn_.empty()){
+                    const auto at=i*std::size_t(catalog_.operation_memo_slots)+record;
+                    need(operation_slot_turn_[at]==UINT64_MAX,"non-destructive operation memo attempted occupied-slot admission");
+                }
                 ++operation_lookups_;operation_hits_+=memo_hit;
                 if(request_active_&&memo_prefill_){++prefill_operation_lookups_;prefill_operation_hits_+=memo_hit;}
                 if(request_active_&&record<catalog_.operation_memo_slots&&!restored_record_slots_.empty()){

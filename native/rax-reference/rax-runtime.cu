@@ -1242,11 +1242,12 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
     }
     if(!tid){
         const auto b=operation_memo::bucket(hashes[0],count);
-        first=b.first;width=b.width;candidates=0;mismatch=0;empty=count;
+        first=b.first;width=operation_memo::probe_width(b,count,retain);candidates=0;mismatch=0;empty=count;
         fp=operation_memo::fingerprint(x,nx,ids,ni);
         for(unsigned way=0;way<width;++way){
-            const auto header=fingerprints?fingerprints[first+way]:records[std::size_t(first+way)*stride];
-            if(!header&&empty==count)empty=first+way;
+            const auto at=operation_memo::probe_slot({first,width},way,count);
+            const auto header=fingerprints?fingerprints[at]:records[std::size_t(at)*stride];
+            if(!header&&empty==count)empty=at;
             if(header==fp)candidates|=1u<<way;
         }
     }
@@ -1254,7 +1255,7 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
     // Fingerprints are only filters. Verify every exact key word for
     // every candidate. Neither hash nor fingerprint collisions can hit.
     for(unsigned way=0;way<width;++way)if(candidates&(1u<<way)){
-        const auto* rec=records+std::size_t(first+way)*stride;
+        const auto* rec=records+std::size_t(operation_memo::probe_slot({first,width},way,count))*stride;
         if(!tid&&rec[0]!=fp)atomicOr(&mismatch,1u<<way);
         for(unsigned i=tid;i<n;i+=256)
             if(!operation_memo::equal_word(rec,x,nx,ids,i)){
@@ -1265,10 +1266,12 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
     if(!tid){
         const auto hits=candidates&~mismatch;
         if(hits){
-            index=first+unsigned(__ffs(int(hits))-1);
+            index=operation_memo::probe_slot({first,width},unsigned(__ffs(int(hits))-1),count);
             if(retain)operation_memo::priority_reward(scores,index,operation_memo::key_priority(fp));
             else operation_memo::reward(scores,index);
-        }else if(empty<count)index=empty;
+        }else if(retain==operation_memo::preserve_admission)
+            index=operation_memo::miss_admission(retain,empty,count);
+        else if(empty<count)index=empty;
         else if(retain&&scores)index=operation_memo::admission_slot(hashes[0],{first,width},scores,operation_memo::key_priority(fp),count);
         else index=operation_memo::retained_victim(hashes[0],{first,width},scores);
         state[0]=hits!=0;state[1]=index;
@@ -1290,6 +1293,9 @@ __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t*
     for(unsigned i=tid;i<ni;i+=256)if(status[i])atomicOr(&bad,1u);
     __syncthreads();if(bad)return;
     auto* rec=records+std::size_t(state[1])*stride;
+    // A second, physical-record guard: preserve mode may publish only
+    // into an empty slot. Lookup and store share the exclusive stream.
+    if(retain==operation_memo::preserve_admission&&rec[0])return;
     if(!tid){rec[0]=0;if(fingerprints)fingerprints[state[1]]=0;}
     __syncthreads();
     for(unsigned i=tid;i<n;i+=256)rec[1+i]=operation_memo::key_word(x,nx,ids,i);

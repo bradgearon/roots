@@ -120,6 +120,41 @@ int main()try{
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";
     }
+    // Production preserve mode: fill the original bucket, spill into
+    // neighbors, reject further collisions without altering any keys.
+    // Simulate a restart by retaining only the table, not scores.
+    {
+        constexpr unsigned count=37;
+        std::vector<std::uint32_t> table(count);
+        const auto b=bucket(9,count); // partial final primary bucket
+        auto access=[&](std::uint32_t key){
+            unsigned empty=count;
+            for(unsigned way=0;way<probe_width(b,count,preserve_admission);++way){
+                const auto at=probe_slot(b,way,count);
+                if(table[at]==key)return true;
+                if(!table[at]&&empty==count)empty=at;
+            }
+            const auto at=miss_admission(preserve_admission,empty,count);
+            if(at<count){need(!table[at]);table[at]=key;}
+            return false;
+        };
+        for(unsigned k=1;k<=preserve_ways;++k)need(!access(k));
+        const auto retained=table;
+        for(unsigned k=100;k<1000;++k)need(!access(k));
+        need(table==retained);
+        for(unsigned k=1;k<=preserve_ways;++k)need(access(k));
+        need(std::count_if(table.begin(),table.end(),[](auto x){return x!=0;})==preserve_ways);
+        for(unsigned n:{1u,4u,7u,31u,32u,37u,2224u,UINT32_MAX}){
+            const auto primary=bucket(UINT32_MAX,n);
+            std::vector<unsigned> visited;
+            for(unsigned w=0;w<probe_width(primary,n,preserve_admission);++w){
+                const auto at=probe_slot(primary,w,n);need(at<n);
+                need(std::find(visited.begin(),visited.end(),at)==visited.end());visited.push_back(at);
+                if(w<primary.width)need(at==primary.first+w);
+            }
+        }
+        std::cout<<"rax_preserve_admission=yes overflow_ways=32 destructive_replacements=0\n";
+    }
     // Four independent keys in one bucket must coexist. A forced
     // fingerprint match must still reject an unequal exact key.
     {
