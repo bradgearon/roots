@@ -169,6 +169,8 @@ class ResidentModel {
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
     unsigned dense_requested_threads_=0,dense_prefill_width_=1;
+    unsigned routed_prefill_width_=1;
+    bool routed_prefill_qualified_=false;
     bool dense_prefill_qualified_=false,native_evidence_batch_qualified_=false;
     bool native_evidence_batch_trial_=false;
     const char* dense_startup_phase_="initializing";
@@ -629,7 +631,11 @@ public:
             kv_owner_.reset(roots_kv_vmm_create());
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
+        // Explicit opt-in until the batch route passes on-device parity.
+        if(const auto* width=std::getenv("ROOTS_RAX_ROUTED_PREFILL_WIDTH");width&&*width)
+            routed_prefill_width_=decimal(width,1,32);
+        if(catalog_.compact)routed_prefill_width_=1;
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),routed_prefill_width_);
         if(kv_owner_){
             initialize_kv_owner(kv_owner_.get(),"paged_routed");
         }
@@ -799,6 +805,23 @@ public:
                 // Keep the actual filesystem path readable even when it
                 // contains spaces. The protocol status uses the hex key.
                 std::cout<<"rax_persistent_archive_path "<<persistent_->archive_path()<<std::endl;
+                // The mapped routed model owns the same live mesh archive
+                // and canonical IGF/Arc service as the dense model.
+                if(kv_owner_&&roots_rax_attention_mesh_enabled()&&dir&&*dir)try{
+                    const auto root=std::filesystem::path(dir);
+                    if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
+                        canonical&&std::string_view(canonical)=="1")
+                        native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
+                    if(const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
+                        setting&&roots_rax_attention_tma_requested()){
+                        const auto bytes=policy::parse_memo_mib(setting);
+                        if(bytes&&bytes<=SIZE_MAX)
+                            segment_memo_=std::make_unique<roots::rax2::kv_mesh::memo::Archive>(root/"recursive-segments",id,std::size_t(bytes));
+                    }
+                    std::cout<<"rax_routed_mesh_services=yes canonical_index="<<(native_index_?"yes":"no")
+                        <<" segment_memo="<<(segment_memo_?"yes":"no")<<std::endl;
+                }catch(const std::exception& e){std::cerr<<"rax_routed_mesh_services=no reason="<<e.what()<<std::endl;}
+
             }catch(const std::exception& e){
                 persistent_.reset();
                 if(explicit_owner)throw; // never silently discard a selected package
@@ -1110,6 +1133,10 @@ private:
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
         progress("prefill",position,input.size(),true);
+        // Commit the prompt's required pages once rather than repeatedly
+        // evicting experts at every 256-token logical boundary.
+        if(routed_prefill_qualified_&&executor&&input.size()>position+1)
+            grow_live_kv(executor,input.size());
         struct MemoWindowEnd{
             DenseMemo* memo;
             ~MemoWindowEnd(){if(memo)memo->set_window(false);}
@@ -1198,6 +1225,22 @@ private:
                 const auto code=llama_decode(context_.get(),llama_batch_get_one(batch.data(),int(batch.size())));
                 llama_synchronize(context_.get());
                 need(code==0,"dense batch prefill failed");
+                if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+                position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
+                progress("prefill",position,input.size());
+            }
+        }
+        if(routed_prefill_qualified_&&executor&&!observe&&!knowledge&&
+            !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()){
+            const std::size_t tail=use_memo&&memo_qualified_?2:1;
+            executor->memo_prefill(true);
+            // Leave final prompt token (and checkpoint boundary) serial.
+            // Every earlier batch is one causal sequence, not independent
+            // prompts, with the same omitted expert and attention hooks.
+            while(position+tail+1<input.size()){
+                const auto count=unsigned(std::min<std::size_t>(routed_prefill_width_,input.size()-position-tail));
+                std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
+                hook.decode_batch(context_.get(),batch.data(),count);
                 if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
                 position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
                 progress("prefill",position,input.size());
@@ -2825,6 +2868,47 @@ public:
         });
         return result;
     }
+    void qualify_routed_prefill(const Catalog& epoch,MappedExecutor& executor){
+        if(routed_prefill_width_<=1||!executor.supports_batch())return;
+        bool exact=true;double serial_ms=0,batch_ms=0;
+        unsigned tested=0;
+        try{
+            for(const char* prompt:{"The quick brown fox jumps over the lazy dog.","Explain how a binary search finds an item in a sorted array."}){
+                auto ids=tokenize(prompt);
+                if(ids.size()<3||ids.size()+1>=capacity_)continue;
+                reset();Hook serial(epoch,&executor);
+                auto start=Clock::now();const float* result=nullptr;
+                for(auto id:ids)result=decode(serial,id);
+                const Token next=Token(top_finite(result,nv_));
+                std::vector<float> expected(result,result+nv_);
+                const auto* after=decode(serial,next);
+                std::vector<float> expected_after(after,after+nv_);
+                serial_ms+=elapsed(start);
+                reset();Hook batch(epoch,&executor);
+                start=Clock::now();
+                std::size_t at=0;
+                while(at+2<ids.size()){
+                    const auto count=unsigned(std::min<std::size_t>(routed_prefill_width_,ids.size()-at-1));
+                    if(count<2)break;
+                    batch.decode_batch(context_.get(),ids.data()+at,count);
+                    if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+                    at+=count;tested+=count;
+                }
+                for(;at<ids.size();++at)result=decode(batch,ids[at]);
+                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected[j]);
+                result=decode(batch,next);
+                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected_after[j]);
+                batch_ms+=elapsed(start);
+            }
+        }catch(const std::exception& e){
+            exact=false;std::cerr<<"rax_routed_prefill_trial_failed="<<e.what()<<std::endl;
+        }
+        reset();
+        routed_prefill_qualified_=exact&&tested&&batch_ms<serial_ms;
+        std::cout<<"rax_routed_prefill_qualification="<<(routed_prefill_qualified_?"admitted":"disabled")
+            <<" width="<<routed_prefill_width_<<" exact_logits="<<(exact&&tested?"yes":"no")
+            <<" tested_tokens="<<tested<<" serial_ms="<<serial_ms<<" batch_ms="<<batch_ms<<std::endl;
+    }
     // All calls stay on the owning decoder thread. The callback cannot
     // retain a pointer to a fabric allocation beyond this epoch.
     template<class F> void with_epoch(std::uint64_t ceiling,F&& fn){
@@ -2839,12 +2923,16 @@ public:
             if(!qualified_){
                 executor.warm_ready_profile();
                 qualify(epoch,executor);
+                qualify_routed_prefill(epoch,executor);
                 // Qualification uses synthetic inputs. Clear its records
                 // before admitting real traffic or restoring user records.
                 executor.clear_operations();
                 if(persistent_)try{
-                    executor.restore_operations();
-                    if(!persistent_->op_restored()&&operation_import_slots_&&!operation_import_archive_.empty()){
+                    const auto* async_setting=std::getenv("ROOTS_RAX_ASYNC_OPERATION_RESTORE");
+                    const bool stream_allowed=!(async_setting&&std::string_view(async_setting)=="0");
+                    const bool stream_candidate=stream_allowed&&persistent_->has_operation_payload();
+                    if(!stream_candidate)executor.restore_operations();
+                    if(!stream_candidate&&!persistent_->op_restored()&&operation_import_slots_&&!operation_import_archive_.empty()){
                         try{
                             roots::rax2::persist::IndexedArchive old(operation_import_archive_,
                                 std::uint64_t(operation_import_slots_)*catalog_.specs.size(),
@@ -2856,7 +2944,7 @@ public:
                             std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
                         }
                     }
-                    if(!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
+                    if(!stream_candidate&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
                         !(std::getenv("ROOTS_RAX_PERSIST_ARCHIVE")&&*std::getenv("ROOTS_RAX_PERSIST_ARCHIVE"))){
                         try{executor.recover_legacy_operations();}
                         catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
@@ -2866,9 +2954,11 @@ public:
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
                     });
+                    if(stream_candidate&&!executor.start_operation_restore())executor.restore_operations();
                 }catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;}
             }
             fn(epoch,executor);
+            executor.stop_operation_restore();
             if(persistent_)try{
                 executor.persist_operations(true);
                 if(memo_qualified_&&memo_)memo_->visit([&](const auto& entry){
