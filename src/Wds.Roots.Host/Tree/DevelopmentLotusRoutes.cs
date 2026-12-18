@@ -22,6 +22,7 @@ internal static class DevelopmentLotusRoutes
         routes.MapGet("/catalog",()=>Results.Json(mesh().DevelopmentCatalog()));
         routes.MapPost("/jobs",(DevelopmentGrantStart input)=>Results.Json(mesh().StartDevelopmentGrant(input)));
         routes.MapGet("/jobs/{run:guid}",(Guid run)=>Results.Json(mesh().DevelopmentJobStatus(run)));
+        routes.MapGet("/jobs/{run:guid}/conversation",(Guid run)=>Results.Json(mesh().DevelopmentConversationHistory(run)));
         routes.MapPost("/jobs/{run:guid}/resume",(Guid run)=>Results.Json(mesh().ResumeDevelopmentGrant(run)));
         routes.MapPost("/jobs/{run:guid}/cancel",(Guid run)=>Results.Json(mesh().CancelDevelopmentGrant(run)));
         routes.MapPost("/run",async (DevelopmentRequest request,HttpContext ctx)=>

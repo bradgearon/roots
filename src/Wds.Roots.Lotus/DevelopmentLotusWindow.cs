@@ -41,7 +41,16 @@ internal sealed class DevelopmentLotusWindow:Form
     readonly HttpClient http=new(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
         BaseAddress=new Uri(LotusNodeInstance.AdminBase),Timeout=TimeSpan.FromSeconds(15),MaxResponseContentBufferSize=8*1024*1024};
     readonly Label status=new(){AutoSize=false,Dock=DockStyle.Fill,AutoEllipsis=true,TextAlign=ContentAlignment.MiddleLeft};
-    readonly Button startProgramming=new(){Text="Start programming",AutoSize=true,Enabled=false};
+    readonly Button startProgramming=new(){Text="New project / request",AutoSize=true,Enabled=false};
+    readonly Button continueProgramming=new(){Text="Add to conversation",AutoSize=true,Enabled=false};
+    readonly CheckBox publishOnCompletion=new(){Text="Publish to project when complete",Checked=true,AutoSize=true};
+    readonly RichTextBox conversation=Pane();
+    readonly TabPage conversationTab=new("Conversation");
+    DevelopmentJobView? selectedJob;
+    DevelopmentWorkspaceGrant? selectedProject;
+    Guid? uncertainParent;
+    bool uncertainPublish;
+    string conversationKey="";
     bool connected;
     bool busy,polling,updating,closed;
     Guid selectedRun,uncertainRun,uncertainGrant;
@@ -52,7 +61,9 @@ internal sealed class DevelopmentLotusWindow:Form
     }
     sealed record RunItem(DevelopmentJobView Job)
     {
-        public override string ToString()=>Job.Status+" · "+Job.Run.ToString("N")[..8]+" · "+Job.Changes+" files";
+        public override string ToString()=>Job.Status+" · "+(Job.Session??Job.Run).ToString("N")[..8]+
+            (Job.ParentRun!=null?" ↳ "+Job.Run.ToString("N")[..4]:"")+" · "+Job.Changes+" files"+
+            (Job.Publication=="Committed"?" · published":"");
     }
     internal DevelopmentLotusWindow()
     {
@@ -67,6 +78,8 @@ internal sealed class DevelopmentLotusWindow:Form
         split.Panel1.Controls.Add(left);split.Panel2.Controls.Add(right);
         Add(left,Heading("Recent runs"));Add(left,runs,SizeType.Percent,100);
         Add(left,Bar(Button("Refresh",RefreshAsync),Button("Resume",()=>ControlAsync("resume")),Button("Cancel",()=>ControlAsync("cancel"))));
+        Add(left,Button("Open project directory",OpenProjectAsync));
+        Add(left,Button("Publish staged files",ApplyAsync));
         Add(left,Button("Open staged files",OpenWorkspaceAsync));
         Add(left,Button("Diagnostics",DiagnosticsAsync));
         Add(left,Heading("Workspace access"));Add(left,grants);
@@ -81,7 +94,9 @@ internal sealed class DevelopmentLotusWindow:Form
         pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         pathRow.Controls.Add(workspace,0,0);pathRow.Controls.Add(browse,1,0);Add(right,pathRow);
         Style(startProgramming,true);startProgramming.Click+=async(_,_)=>await Guard(StartAsync);
-        Add(right,Bar(startProgramming,new Label{Text="Laguna XS · Roots / RAX",AutoSize=true,ForeColor=Muted,Margin=new Padding(6,10,0,0)}));
+        Style(continueProgramming,true);continueProgramming.Click+=async(_,_)=>await Guard(ContinueAsync);
+        Add(right,Bar(startProgramming,continueProgramming,new Label{Text="Laguna XS · Roots / RAX",AutoSize=true,ForeColor=Muted,Margin=new Padding(6,10,0,0)}));
+        Add(right,publishOnCompletion);
         status.BackColor=Canvas;status.Padding=new Padding(8,0,8,0);Add(right,status,SizeType.Absolute,32);
         Add(right,Bar(count,follow,Button("Latest",()=>{follow.Checked=true;output.JumpToEnd();nativeLog.JumpToEnd();generationView.JumpToEnd();return Task.CompletedTask;})));
         var planTab=new TabPage("Plan");var filesTab=new TabPage("Files");
@@ -95,17 +110,18 @@ internal sealed class DevelopmentLotusWindow:Form
         changedFiles.Columns.Add("File",420);changedFiles.Columns.Add("Change",120);filesTab.Controls.Add(changedFiles);
         var reviewPanel=Column(Color.White,8);
         Add(reviewPanel,Bar(Button("Review / apply",ApplyAsync),Button("Apply receipt",ApplyStatusAsync)));
-        Add(reviewPanel,new Label{Text="Staged changes are published only after approval.",AutoSize=true,ForeColor=Muted});
+        Add(reviewPanel,new Label{Text="Publication uses the selected project path and checks for conflicts.",AutoSize=true,ForeColor=Muted});
         Add(reviewPanel,review,SizeType.Percent,100);reviewTab.Controls.Add(reviewPanel);
-        tabs.TabPages.AddRange([activityTab,planTab,filesTab,nativeTab,reviewTab]);
+        conversationTab.Controls.Add(conversation);
+        tabs.TabPages.AddRange([activityTab,conversationTab,planTab,filesTab,nativeTab,reviewTab]);
         foreach(TabPage tab in tabs.TabPages){tab.BackColor=Color.White;tab.Padding=new Padding(5);}
         Add(right,tabs,SizeType.Percent,100);
-        foreach(var pane in new RichTextBox[]{output,nativeLog,generationView,plan,review}){pane.BackColor=Color.White;pane.ForeColor=Ink;}
+        foreach(var pane in new RichTextBox[]{output,nativeLog,generationView,plan,review,conversation}){pane.BackColor=Color.White;pane.ForeColor=Ink;}
         nativeLog.Font=new Font("Consolas",9);generationView.Font=new Font("Consolas",10);
         runs.SelectedIndexChanged+=(_,_)=>{if(!updating&&runs.SelectedItem is RunItem item&&selectedRun!=item.Job.Run){
-            selectedRun=item.Job.Run;ResetDisplay();_ = Guard(RefreshAsync,true);
+            selectedRun=item.Job.Run;selectedJob=item.Job;selectedProject=null;ResetDisplay();UpdateButtons();_ = Guard(RefreshAsync,true);
         }};
-        tabs.SelectedIndexChanged+=(_,_)=>{if(tabs.SelectedTab==nativeTab)_=Guard(RefreshAsync,true);};
+        tabs.SelectedIndexChanged+=(_,_)=>{if(tabs.SelectedTab==nativeTab||tabs.SelectedTab==conversationTab)_=Guard(RefreshAsync,true);};
         timer.Tick+=async(_,_)=>await Guard(RefreshAsync,true);
         generationTimer.Tick+=(_,_)=>TailGeneration();
         SetText(status,"Connecting to local Roots host…");SetText(connection,"Local runtime · connecting");
@@ -138,7 +154,7 @@ internal sealed class DevelopmentLotusWindow:Form
         if(displayedRun==selectedRun)return;
         displayedRun=selectedRun;etag=null;displayed.Clear();lastNative="";
         generationPath=null;generationOffset=0;generationDecoder=Encoding.UTF8.GetDecoder();generationView.Clear();
-        output.Clear();nativeLog.Clear();plan.Clear();review.Clear();changedFiles.Items.Clear();
+        output.Clear();nativeLog.Clear();plan.Clear();review.Clear();conversation.Clear();conversationKey="";changedFiles.Items.Clear();
         SetText(count,"0 staged changes");
     }
     void TailGeneration()
@@ -162,7 +178,7 @@ internal sealed class DevelopmentLotusWindow:Form
         if(closed||busy)return;
         if(poll){if(!refreshGate.Wait(0))return;}
         else{
-            busy=true;startProgramming.Enabled=false;
+            busy=true;UpdateButtons();
             try{await refreshGate.WaitAsync(lifetime.Token);}
             catch(OperationCanceledException){busy=false;return;}
         }
@@ -177,8 +193,13 @@ internal sealed class DevelopmentLotusWindow:Form
         finally{
             refreshGate.Release();
             if(!poll)busy=false;
-            if(!closed)startProgramming.Enabled=connected&&!busy&&!activeJob;
+            if(!closed)UpdateButtons();
         }
+    }
+    void UpdateButtons()
+    {
+        startProgramming.Enabled=connected&&!busy&&!activeJob;
+        continueProgramming.Enabled=connected&&!busy&&!activeJob&&selectedJob?.Status=="Completed"&&selectedProject!=null;
     }
     HttpRequestMessage Request(HttpMethod method,string path)
     {
@@ -240,7 +261,9 @@ internal sealed class DevelopmentLotusWindow:Form
             string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(g.Workspace)),path,StringComparison.OrdinalIgnoreCase));
         if(existing!=null)return existing;
         if(MessageBox.Show(this,"Allow local programming within this project?\r\n\r\n"+path+
-            "\r\n\r\nFiles are staged. Applying changes requires a separate review.",
+            "\r\n\r\n"+(publishOnCompletion.Checked?
+                "Completed changes will be published automatically after conflict checks. Unverified files are not claimed to be tested.":
+                "Files remain staged until you publish them."),
             "Workspace permission",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)
             throw new OperationCanceledException("Workspace permission not granted.");
         Directory.CreateDirectory(path);
@@ -262,17 +285,58 @@ internal sealed class DevelopmentLotusWindow:Form
         if(string.IsNullOrWhiteSpace(text))throw new ArgumentException("Enter a programming assignment.");
         DevelopmentWorkspaceGrant g;
         if(uncertainRun!=Guid.Empty){
+            if(uncertainParent!=null||uncertainPublish!=publishOnCompletion.Checked)
+                throw new InvalidOperationException("Retry the previous action with its original publication option.");
             g=(await Get<DevelopmentWorkspaceGrant[]>(Prefix+"grants")).Single(x=>x.Id==uncertainGrant);
             if(uncertainObjective!=text||!string.Equals(g.Workspace,workspace.Text,StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("An earlier start is unresolved. Restore its path and task before retrying.");
         }else{
             g=await EnsureGrantAsync(text);
             uncertainRun=Guid.NewGuid();uncertainGrant=g.Id;uncertainObjective=text;
+            uncertainParent=null;uncertainPublish=publishOnCompletion.Checked;
         }
-        var job=await Post<DevelopmentJobView>(Prefix+"jobs",new DevelopmentGrantStart(g.Id,uncertainRun,text));
+        var job=await Post<DevelopmentJobView>(Prefix+"jobs",new DevelopmentGrantStart(g.Id,uncertainRun,text,uncertainPublish));
         if(job.Run!=uncertainRun||job.Grant!=g.Id)throw new IOException("Development start correlation.");
-        selectedRun=job.Run;uncertainRun=Guid.Empty;uncertainGrant=Guid.Empty;uncertainObjective="";
+        selectedRun=job.Run;ClearPending();objective.Clear();
         await RefreshAsync(g.Id);
+    }
+    void ClearPending(){uncertainRun=Guid.Empty;uncertainGrant=Guid.Empty;uncertainObjective="";uncertainParent=null;}
+    async Task ContinueAsync()
+    {
+        string text=objective.Text.Trim();
+        if(string.IsNullOrWhiteSpace(text))throw new ArgumentException("Enter a follow-up instruction.");
+        var parent=selectedJob??throw new InvalidOperationException("Select a completed conversation turn.");
+        var grant=selectedProject??throw new InvalidOperationException("Project permission unavailable.");
+        if(parent.Status!="Completed")throw new InvalidOperationException("Wait for the previous turn to finish.");
+        if(uncertainRun!=Guid.Empty&&(uncertainParent!=parent.Run||uncertainGrant!=grant.Id||
+            uncertainObjective!=text||uncertainPublish!=publishOnCompletion.Checked))
+            throw new InvalidOperationException("Retry the previous follow-up with its original text and publication option.");
+        workspace.Text=grant.Workspace;
+        if(parent.Changes>0&&parent.Publication!="Committed"){
+            // Old staged-only runs are supported: explicit review and
+            // publication must succeed before creating the new snapshot.
+            await ApplyAsync();
+            var state=await Get<DevelopmentJobView>(Prefix+"jobs/"+parent.Run);
+            if(state.Publication!="Committed"){
+                SetText(status,"Publish the previous staged files before continuing.");return;
+            }
+        }
+        if(uncertainRun==Guid.Empty){
+            uncertainRun=Guid.NewGuid();uncertainGrant=grant.Id;uncertainObjective=text;
+            uncertainParent=parent.Run;uncertainPublish=publishOnCompletion.Checked;
+        }
+        var job=await Post<DevelopmentJobView>(Prefix+"jobs",
+            new DevelopmentGrantStart(grant.Id,uncertainRun,text,uncertainPublish,parent.Run));
+        if(job.Run!=uncertainRun||job.Grant!=grant.Id||job.ParentRun!=parent.Run)throw new IOException("Follow-up correlation.");
+        selectedRun=job.Run;ClearPending();objective.Clear();tabs.SelectedTab=activityTab;
+        await RefreshAsync(grant.Id);
+    }
+    async Task OpenProjectAsync()
+    {
+        var project=selectedProject??throw new InvalidOperationException("Select a project conversation.");
+        if(!Directory.Exists(project.Workspace))throw new IOException("Project directory unavailable.");
+        Process.Start(new ProcessStartInfo(project.Workspace){UseShellExecute=true});
+        await Task.CompletedTask;
     }
     Guid SelectedRun()=>selectedRun==Guid.Empty?throw new InvalidOperationException("Select a development run."):selectedRun;
     async Task ControlAsync(string op)
@@ -322,13 +386,33 @@ internal sealed class DevelopmentLotusWindow:Form
         }finally{updating=false;}
         ResetDisplay();
         Guid run=selectedRun;
-        if(run==Guid.Empty){SetText(status,"Ready · start an assignment");return;}
+        if(run==Guid.Empty){selectedJob=null;selectedProject=null;SetText(status,"Ready · start an assignment");return;}
         var view=catalog.Runs.FirstOrDefault(x=>x.Run==run);
         if(view==null)return;
+        selectedJob=view;selectedProject=g.SingleOrDefault(x=>x.Id==view.Grant&&x.Peer==null);
+        if(tabs.SelectedTab==conversationTab||conversationKey.Length==0||
+            view.Status=="Completed"&&conversationKey!=run+":"+view.Status+":"+view.Publication){
+            var thread=await Get<DevelopmentConversation>(Prefix+"jobs/"+run+"/conversation");
+            if(closed||selectedRun!=run)return;
+            var messages=new StringBuilder();
+            foreach(var turn in thread.Turns){
+                messages.AppendLine("YOU").AppendLine(turn.Objective).AppendLine();
+                messages.AppendLine("LOTUS · "+turn.Status+" · "+(turn.Publication??"not published"))
+                    .AppendLine(turn.Summary??"Working…").AppendLine();
+            }
+            SetText(conversation,messages.ToString());
+            conversationKey=run+":"+view.Status+":"+view.Publication;
+        }
         try{
             var result=await SnapshotAsync(run);
             if(closed||selectedRun!=run)return;
             if(result!=null)RenderSnapshot(result);
+            if(view.Publication=="Committed"){
+                SetText(count,view.Changes+" files published");
+                SetText(status,"Completed · published to "+selectedProject?.Workspace);
+            }else if(view.Publication is "Blocked" or "NeedsInspection" or "RolledBack"){
+                SetText(status,view.Detail??"Publication needs inspection · staged files retained");
+            }
         }catch(IOException) when(view.Status is "Queued" or "Running"){
             if(!closed&&selectedRun==run&&displayed.Count==0)SetText(status,"Preparing workspace…");
         }catch(IOException) when(view.Status is "Failed" or "Interrupted"){
@@ -420,6 +504,7 @@ internal sealed class DevelopmentLotusWindow:Form
             MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
         var receipt=await Post<DevelopmentApplyReceipt>(Prefix+run+"/apply",new DevelopmentApplyRequest(run,preview.Revision));
         SetText(review,JsonSerializer.Serialize(receipt,new JsonSerializerOptions(Json){WriteIndented=true}));tabs.SelectedTab=reviewTab;
+        await RefreshAsync();
     }
     async Task ApplyStatusAsync()
     {
