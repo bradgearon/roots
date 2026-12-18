@@ -14,7 +14,8 @@ class Archive {
     std::unique_ptr<persist::Store> store_;
     std::uint64_t restored_=0,queued_=0;
     static void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
-    static unsigned index(const Digest& d,unsigned n){return (d.words[0]^d.words[3]^d.words[7])%n;}
+    static unsigned bucket(const Digest& d,unsigned n){return ((d.words[0]^d.words[3]^d.words[7])%(n/ways))*ways;}
+    static bool belongs(const Digest& d,unsigned n,unsigned slot){return bucket(d,n)==slot/ways*ways;}
     static bool valid(const Record& r){
         if(r.valid!=1||r.lock||r.dirty||!r.group||r.group>max_group||!r.width||r.width>max_width)return false;
         for(unsigned h=0;h<r.group;++h){
@@ -29,8 +30,9 @@ class Archive {
 public:
     Archive(const std::filesystem::path& root,const std::string& model,std::size_t budget){
         slots_=unsigned(std::min<std::size_t>(UINT32_MAX,budget/sizeof(Record)));
+        slots_=slots_/ways*ways;
         if(!slots_)throw std::invalid_argument("native segment memo budget");
-        const auto key=model+"|native-tma-recursive-v1|"+std::to_string(slots_)+"|"+std::to_string(sizeof(Record));
+        const auto key=model+"|native-tma-recursive-v2-tree-4way|"+std::to_string(slots_)+"|"+std::to_string(sizeof(Record));
         roots::mobile::Sha256 sha;sha.add(key.data(),key.size());const auto id=sha.finish();
         try{
             check(cudaMalloc(reinterpret_cast<void**>(&records_),std::size_t(slots_)*sizeof(Record)));
@@ -41,7 +43,7 @@ public:
             store_->visit_operations([&](std::uint64_t slot,const persist::Bytes& bytes){
                 if(slot>=slots_||bytes.size()!=sizeof(Record))return true;
                 Record r{};std::memcpy(&r,bytes.data(),sizeof(r));
-                if(valid(r)&&index(r.key,slots_)==slot){records[std::size_t(slot)]=r;++restored_;}
+                if(valid(r)&&belongs(r.key,slots_,unsigned(slot))){records[std::size_t(slot)]=r;++restored_;}
                 return true;
             });
             check(cudaMemcpy(records_,records.data(),records.size()*sizeof(Record),cudaMemcpyHostToDevice));
@@ -68,7 +70,7 @@ public:
             if(!dirty[slot])continue;
             Record r{};check(cudaMemcpy(&r,records_+slot,sizeof(r),cudaMemcpyDeviceToHost));
             r.dirty=0;
-            if(!valid(r)||index(r.key,slots_)!=slot)continue;
+            if(!valid(r)||!belongs(r.key,slots_,slot))continue;
             if(!store_->operation(slot,&r,drain)){cursor_=slot;break;}
             dirty[slot]=0;++queued_;budget-=sizeof(r);
         }

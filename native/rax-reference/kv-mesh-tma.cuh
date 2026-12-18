@@ -247,7 +247,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     __shared__ int bulk[2],first_visible,last_visible;
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
     __shared__ float matrix_scores[2][Mma?4*Tile:1];
-    __shared__ memo::Digest row_digests[memo::max_rows],memo_key,memo_content;
+    __shared__ memo::Digest row_digests[memo::max_rows],chunks[64],roots[8],memo_key,memo_content;
     __shared__ memo::Record* memo_record;
     __shared__ int memo_hit;
     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
@@ -308,47 +308,87 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         ((table.records&&table.stats&&table.slots)||trace);
     if(can_hash){
         bool hashed=false,reused=false;
-        if(int(threadIdx.x)<end-begin)
-            hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(threadIdx.x),blockIdx.x,row_cache,row_digests[threadIdx.x],reused);
+        const unsigned tid=threadIdx.x,rows=unsigned(end-begin),row_chunks=(rows+7)/8;
+        if(tid<rows)hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(tid),blockIdx.x,row_cache,row_digests[tid],reused);
         const unsigned hashed_count=__syncthreads_count(hashed),reused_count=__syncthreads_count(reused);
-        if(threadIdx.x==0){
-            memo::ShaWords content;content.word(0x4b565331u);
-            content.word(D);content.word(Quant);content.word(unsigned(kh));content.word(unsigned(begin));content.word(unsigned(end));
-            for(int i=0;i<end-begin;++i)content.digest(row_digests[i]);
-            memo_content=content.finish();
-            if(table.records&&table.stats&&table.slots){
-            memo::ShaWords key;key.word(0x544d4131u);key.digest(memo_content);
-            key.word(unsigned(group));key.word(unsigned(h0));key.word(Tile);
-            key.word(__float_as_uint(p.scale));key.word(__float_as_uint(p.softcap));
-            key.word(Mma);key.word(matrix_ok);
-            for(int first=begin;first<end;first+=Tile){
-                const bool full=end-first>=Tile;
-                int visible=full?Tile:0;
-                if(full&&mask){visible=0;for(int i=0;i<Tile;++i)visible+=__half2float(mask[first+i])!=-CUDART_INF_F;}
-                const bool safe=full&&visible>0&&(!kr.bytes||covers(kr,p.k,kh,first,Tile,Row))&&
-                    (!vr.bytes||covers(vr,p.v,kh,first,Tile,Row))&&(visible==Tile||(kr.bytes&&vr.bytes));
-                key.word(safe);
-            }
-            for(int head=0;head<group;++head){
-                const auto* data=reinterpret_cast<const float*>(p.query+std::size_t(h0+head)*p.query_head_stride);
-                for(int j=0;j<D;++j)key.word(__float_as_uint(data[j]));
-            }
-            memo_key=key.finish();
-            atomicAdd(&table.stats->lookups,1ull);
-            atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(hashed_count));
-            atomicAdd(&table.stats->row_digest_hits,static_cast<unsigned long long>(reused_count));
-            auto* candidate=table.records+memo::slot(memo_key,table.slots);
-            cuda::atomic_ref<unsigned,cuda::thread_scope_device> guard(candidate->lock);
-            unsigned expected=0;
-            if(guard.compare_exchange_strong(expected,1u,cuda::memory_order_acquire,cuda::memory_order_relaxed)){
-                memo_record=candidate;
-                memo_hit=candidate->valid&&candidate->group==unsigned(group)&&candidate->width==D&&
-                    memo::equal(candidate->key,memo_key);
-                if(memo_hit)atomicAdd(&table.stats->hits,1ull);
-            }else atomicAdd(&table.stats->contended,1ull);
-            }
+        // Parallel domain-separated SHA tree; every visible bit is still
+        // covered, but the serial root folds at most 16 digests.
+        if(tid<row_chunks){
+            memo::ShaWords leaf;leaf.word(0x52434832u);
+            const unsigned n=min(8u,rows-tid*8);leaf.word(n);
+            for(unsigned i=0;i<n;++i)leaf.digest(row_digests[tid*8+i]);
+            chunks[tid]=leaf.finish();
         }
         __syncthreads();
+        if(tid==0){
+            memo::ShaWords content;content.word(0x4b565332u);
+            content.word(D);content.word(Quant);content.word(unsigned(kh));content.word(unsigned(begin));content.word(unsigned(end));
+            for(unsigned i=0;i<row_chunks;++i)content.digest(chunks[i]);
+            memo_content=content.finish();
+        }
+        __syncthreads();
+        if(table.records&&table.stats&&table.slots>=memo::ways){
+            const unsigned query_chunks=unsigned(group)*D/32;
+            if(tid<query_chunks){
+                memo::ShaWords leaf;leaf.word(0x51434832u);
+                const unsigned head=tid/(D/32),offset=(tid%(D/32))*32;
+                const auto* data=reinterpret_cast<const float*>(p.query+std::size_t(h0+head)*p.query_head_stride);
+                for(unsigned j=0;j<32;++j)leaf.word(__float_as_uint(data[offset+j]));
+                chunks[tid]=leaf.finish();
+            }
+            __syncthreads();
+            const unsigned query_roots=(query_chunks+7)/8;
+            if(tid<query_roots){
+                memo::ShaWords leaf;leaf.word(0x51525432u);
+                const unsigned n=min(8u,query_chunks-tid*8);leaf.word(n);
+                for(unsigned j=0;j<n;++j)leaf.digest(chunks[tid*8+j]);
+                roots[tid]=leaf.finish();
+            }
+            __syncthreads();
+            if(tid==0){
+                memo::ShaWords key;key.word(0x544d4132u);key.digest(memo_content);
+                key.word(unsigned(group));key.word(unsigned(h0));key.word(Tile);
+                key.word(__float_as_uint(p.scale));key.word(__float_as_uint(p.softcap));
+                key.word(Mma);key.word(matrix_ok);
+                for(int first=begin;first<end;first+=Tile){
+                    const bool full=end-first>=Tile;
+                    int visible=full?Tile:0;
+                    if(full&&mask){visible=0;for(int i=0;i<Tile;++i)visible+=__half2float(mask[first+i])!=-CUDART_INF_F;}
+                    const bool safe=full&&visible>0&&(!kr.bytes||covers(kr,p.k,kh,first,Tile,Row))&&
+                        (!vr.bytes||covers(vr,p.v,kh,first,Tile,Row))&&(visible==Tile||(kr.bytes&&vr.bytes));
+                    key.word(safe);
+                }
+                for(unsigned j=0;j<query_roots;++j)key.digest(roots[j]);
+                memo_key=key.finish();
+                atomicAdd(&table.stats->lookups,1ull);
+                atomicAdd(&table.stats->hashed_rows,static_cast<unsigned long long>(hashed_count));
+                atomicAdd(&table.stats->row_digest_hits,static_cast<unsigned long long>(reused_count));
+                auto* base=table.records+memo::bucket(memo_key,table.slots);
+                int empty=-1;
+                for(unsigned i=0;i<memo::ways;++i){
+                    auto* candidate=base+i;
+                    cuda::atomic_ref<unsigned,cuda::thread_scope_device> guard(candidate->lock);
+                    unsigned expected=0;
+                    if(!guard.compare_exchange_strong(expected,1u,cuda::memory_order_acquire,cuda::memory_order_relaxed))continue;
+                    if(candidate->valid&&candidate->group==unsigned(group)&&candidate->width==D&&memo::equal(candidate->key,memo_key)){
+                        memo_record=candidate;memo_hit=1;atomicAdd(&table.stats->hits,1ull);break;
+                    }
+                    if(!candidate->valid&&empty<0)empty=int(i);
+                    guard.store(0u,cuda::memory_order_release);
+                }
+                if(!memo_record){
+                    auto* candidate=base+(empty>=0?unsigned(empty):memo_key.words[1]%memo::ways);
+                    cuda::atomic_ref<unsigned,cuda::thread_scope_device> guard(candidate->lock);
+                    unsigned expected=0;
+                    if(guard.compare_exchange_strong(expected,1u,cuda::memory_order_acquire,cuda::memory_order_relaxed)){
+                        memo_record=candidate;
+                        memo_hit=candidate->valid&&candidate->group==unsigned(group)&&candidate->width==D&&memo::equal(candidate->key,memo_key);
+                        if(memo_hit)atomicAdd(&table.stats->hits,1ull);
+                    }else atomicAdd(&table.stats->contended,1ull);
+                }
+            }
+            __syncthreads();
+        }
     }
     if(memo_hit){
         if(active){

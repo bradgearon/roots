@@ -55,7 +55,7 @@ def main():
                    ROOTS_RAX_ATTENTION="mesh", ROOTS_RAX_MESH_TMA="1",
                    ROOTS_RAX_MESH_TMA_MMA="auto", ROOTS_RAX_MESH_RESIDENCY="1",
                    ROOTS_RAX_MESH_TRACE="1", ROOTS_RAX_KV_CANONICAL="1",
-                   ROOTS_RAX_SEGMENT_MEMO_MIB=os.environ.get("ROOTS_RAX_SEGMENT_MEMO_MIB","64"))
+                   ROOTS_RAX_SEGMENT_MEMO_MIB=os.environ.get("ROOTS_RAX_SEGMENT_MEMO_MIB","512"))
         a.require_index=True
         if a.expect_route not in (None,"dense") or a.tokens<64:
             p.error("--full-rax currently qualifies dense models with at least 64 output tokens")
@@ -137,6 +137,8 @@ def main():
                     raise RuntimeError("deterministic publication boundary missed")
                 return row
             cold=run_live();warm=run_live()
+            if not warm["telemetry"].get("segment_memo_row_digest_hits",0):
+                raise RuntimeError("native row digest generations were not reused")
             if not warm["telemetry"].get("segment_memo_hits",0):
                 raise RuntimeError("recursive state cache did not replay any actual segment")
             if status.get("native_evidence_batch")=="yes" and not cold["telemetry"].get("knowledge_batch_tokens",0):

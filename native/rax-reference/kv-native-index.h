@@ -28,10 +28,13 @@ class NativeIndex {
     static bool verify(const roots_kv_vmm_head_sample& s){
         if(!s.owner||!s.group||!s.generation||s.end<=s.begin||s.end-s.begin>128||
             !s.count||s.count>s.end-s.begin||!s.width||s.width>512||!s.keys||!s.values||!s.positions)return false;
-        roots::mobile::Sha256 content;word(content,0x4b565331u);
+        roots::mobile::Sha256 content;word(content,0x4b565332u);
         word(content,s.width);word(content,0);word(content,s.head);word(content,s.begin);word(content,s.end);
         unsigned row=0;
-        for(unsigned cell=s.begin;cell<s.end;++cell){
+        for(unsigned first=s.begin;first<s.end;first+=8){
+            roots::mobile::Sha256 chunk;word(chunk,0x52434832u);
+            const auto end=std::min(s.end,first+8);word(chunk,end-first);
+        for(unsigned cell=first;cell<end;++cell){
             const unsigned offset=cell-s.begin;
             const bool visible=s.visible[offset/32]&(1u<<(offset%32));
             roots::mobile::Sha256 sha;word(sha,0x524f5731u);word(sha,visible?0:0xfc00u);
@@ -52,8 +55,17 @@ class NativeIndex {
                 for(unsigned j=0;j<8;++j){
                     const auto c=digest[i*8+j];value=(value<<4)|unsigned(c<='9'?c-'0':c-'a'+10);
                 }
-                word(content,value);
+                word(chunk,value);
             }
+        }
+        const auto digest=chunk.finish();
+        for(unsigned i=0;i<8;++i){
+            unsigned value=0;
+            for(unsigned j=0;j<8;++j){
+                const auto ch=digest[i*8+j];value=(value<<4)|unsigned(ch<='9'?ch-'0':ch-'a'+10);
+            }
+            word(content,value);
+        }
         }
         return row==s.count&&content.finish()==hex(s.digest);
     }

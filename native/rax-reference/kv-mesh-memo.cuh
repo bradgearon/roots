@@ -49,8 +49,8 @@ __device__ inline bool equal(const Digest& a,const Digest& b){
     for(unsigned i=0;i<8;++i)if(a.words[i]!=b.words[i])return false;
     return true;
 }
-__device__ inline unsigned slot(const Digest& d,unsigned n){
-    return (d.words[0]^d.words[3]^d.words[7])%n;
+__device__ inline unsigned bucket(const Digest& d,unsigned n){
+    return ((d.words[0]^d.words[3]^d.words[7])%(n/ways))*ways;
 }
 // Read only the visible native rows, never uncommitted padding. Each
 // thread hashes one row; combine in canonical token order in thread zero.

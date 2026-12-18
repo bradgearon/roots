@@ -16,6 +16,7 @@ struct RowCache {
     unsigned cells=0,groups=0;
 };
 struct Stats {unsigned long long lookups,hits,stores,contended,hashed_rows,row_digest_hits;};
+inline constexpr unsigned ways=4;
 struct Table {Record* records=nullptr;unsigned slots=0;Stats* stats=nullptr;};
 // Retired last-query observation, not a second KV cache. Fixed trace
 // geometry bounds diagnostics only, not the live context or memo extent.
