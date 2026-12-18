@@ -356,6 +356,8 @@ public:
     }
     struct RestoreReport {
         std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
+        std::uint64_t read_calls=0,payload_read_bytes=0;
+        double read_ms=0,integrity_ms=0;
     };
     template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
         if(report)*report={};
@@ -392,10 +394,85 @@ public:
         return restored;
     }
     std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
-        if(!dst)return 0;
-        return visit_operations([&](std::uint64_t n,const Bytes& data){
-            std::memcpy(static_cast<std::uint8_t*>(dst)+n*h_[3],data.data(),data.size());return true;
-        },report);
+        if(report)*report={};
+        if(!dst||!h_[2])return 0;
+        const auto start=std::chrono::steady_clock::now();
+        if(h_[2]>SIZE_MAX/8||h_[2]>SIZE_MAX/h_[3])
+            throw std::runtime_error("RAX restore addressable extent");
+        const auto records=std::size_t(h_[2]),stride=std::size_t(h_[3]);
+        auto* out=static_cast<std::uint8_t*>(dst);
+        const auto file_bytes=file_.size();
+        const auto present=file_bytes>h_[6]?file_bytes-h_[6]:0;
+        const auto available=std::size_t(std::min(h_[2],present/8));
+        const auto readable=std::size_t(std::min(h_[2],file_bytes>h_[7]?(file_bytes-h_[7])/h_[3]:0));
+        std::vector<std::uint64_t> index(available);
+        RestoreReport stats{};
+        if(available<records&&present%8)stats.unreadable_index_words=1;
+        if(available){
+            ++stats.read_calls;
+            if(!file_.read(h_[6],index.data(),available*8)){
+                stats.unreadable_index_words+=available;
+                std::fill(index.begin(),index.end(),0);
+            }
+        }
+        // Read runs directly into their pinned destination. Near-full
+        // tables use multi-MiB requests; sparse holes never cause a
+        // second file pass. Tiny gaps are cheaper than another syscall.
+        constexpr std::size_t batch_bytes=16ull*1024*1024;
+        const auto batch_records=std::max<std::size_t>(1,batch_bytes/stride);
+        const auto gap_limit=std::min<std::size_t>(8,256*1024/stride);
+        const auto end=std::min(available,readable);
+        std::size_t first=0;
+        while(first<end){
+            while(first<end&&!index[first])++first;
+            if(first==end)break;
+            auto last=first;
+            const auto limit=first+std::min(batch_records,end-first);
+            for(auto i=first+1;i<limit;++i){
+                if(i-last>gap_limit+1)break;
+                if(index[i])last=i;
+            }
+            const auto bytes=(last-first+1)*stride;
+            ++stats.read_calls;stats.payload_read_bytes+=bytes;
+            if(!file_.read(h_[7]+std::uint64_t(first)*h_[3],out+first*stride,bytes))
+                std::memset(out+first*stride,0,bytes);
+            first=last+1;
+        }
+        const auto io_done=std::chrono::steady_clock::now();
+        stats.read_ms=std::chrono::duration<double,std::milli>(io_done-start).count();
+        // Preserve the existing archive's torn-write detector, without
+        // serial record copies or a GPU numerical replay. Each worker
+        // owns disjoint destinations and clears absent/corrupt slots.
+        struct Counts{std::uint64_t indexed=0,restored=0,rejected=0;};
+        constexpr std::size_t lanes=4;
+        std::array<Counts,lanes> counts{};
+        auto validate=[&](std::size_t lane){
+            const auto begin=records/lanes*lane+std::min(lane,records%lanes);
+            const auto count=records/lanes+(lane<records%lanes);
+            auto& c=counts[lane];
+            for(std::size_t i=begin;i<begin+count;++i){
+                auto* rec=out+i*stride;
+                const auto hash=i<available?index[i]:0;
+                if(hash){
+                    ++c.indexed;
+                    std::uint32_t valid=0;
+                    if(i<readable&&stride>=4)std::memcpy(&valid,rec,4);
+                    if(valid&&checksum(rec,stride)==hash){++c.restored;continue;}
+                    ++c.rejected;
+                }
+                std::memset(rec,0,stride);
+            }
+        };
+        {
+            std::vector<std::jthread> workers;
+            for(std::size_t i=1;i<lanes;++i)workers.emplace_back(validate,i);
+            validate(0);
+        }
+        std::uint64_t restored=0;
+        for(const auto& c:counts){stats.indexed+=c.indexed;stats.rejected+=c.rejected;restored+=c.restored;}
+        stats.integrity_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-io_done).count();
+        if(report)*report=stats;
+        return restored;
     }
     void kv(std::uint64_t key,const Bytes& data){
         if(!generation_||sizeof(Entry)+data.size()>h_[4])throw std::invalid_argument("RAX KV budget");
@@ -852,7 +929,10 @@ public:
             <<" rejected_records="<<op_restore_report_.rejected
             <<" unreadable_index_words="<<op_restore_report_.unreadable_index_words
             <<" record_capacity="<<records_<<" record_bytes="<<record_bytes_
-            <<" archive_bytes="<<archive_->size()<<std::endl;
+            <<" archive_bytes="<<archive_->size()
+            <<" bulk_read_calls="<<op_restore_report_.read_calls<<" payload_read_bytes="<<op_restore_report_.payload_read_bytes
+            <<" read_ms="<<op_restore_report_.read_ms<<" integrity_ms="<<op_restore_report_.integrity_ms
+            <<" direct_to_pinned_ram=yes integrity_workers=4"<<std::endl;
     }
     const fs::path& archive_path()const noexcept{return path_;}
     const IndexedArchive::RestoreReport& operation_restore_report()const noexcept{return op_restore_report_;}
