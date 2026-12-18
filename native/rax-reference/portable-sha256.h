@@ -49,14 +49,18 @@ public:
         while(n>=64){compress(p);p+=64;n-=64;}
         if(n){std::memcpy(block_.data(),p,n);used_=n;}
     }
-    std::string finish(){
+    std::array<uint32_t,8> finish_words(){
         if(finished_)throw std::logic_error("SHA256 already finished");finished_=true;
         block_[used_++]=128;
         if(used_>56){std::fill(block_.begin()+used_,block_.end(),0);compress(block_.data());used_=0;}
         std::fill(block_.begin()+used_,block_.begin()+56,0);
         for(unsigned i=0;i<8;++i)block_[63-i]=uint8_t((bytes_*8)>>(8*i));
-        compress(block_.data());constexpr char hex[]="0123456789abcdef";std::string result;result.reserve(64);
-        for(auto word:h_)for(int shift=28;shift>=0;shift-=4)result.push_back(hex[(word>>shift)&15]);
+        compress(block_.data());return h_;
+    }
+    std::string finish(){
+        const auto words=finish_words();
+        constexpr char hex[]="0123456789abcdef";std::string result;result.reserve(64);
+        for(auto word:words)for(int shift=28;shift>=0;shift-=4)result.push_back(hex[(word>>shift)&15]);
         return result;
     }
 };

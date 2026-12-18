@@ -1569,10 +1569,10 @@ private:
             out.segment_memo_queued=segment_memo_->queued();
         }
         if(native_index_&&kv_owner_){
-            const auto timer=Clock::now();const auto before=native_index_->index_hits();
+            const auto timer=Clock::now();
             ROOTS_ORDER_CALL("kv.canonical.collect",native_index_->collect(kv_owner_.get()));
             out.canonical_pages=native_index_->pages();out.canonical_rows=native_index_->rows();
-            out.canonical_rejected=native_index_->rejected();out.canonical_index_hits=native_index_->index_hits()-before;
+            out.canonical_rejected=native_index_->rejected();out.canonical_index_hits=native_index_->index_hits();
             out.canonical_restored=native_index_->restored();out.arc_observations=native_index_->observations();
             out.arc_restored=native_index_->arc_restored();out.arc_priority=native_index_->priority();
             out.canonical_index_ms=elapsed(timer);
@@ -3067,6 +3067,9 @@ public:
                 "Explain how a binary search finds an item in a sorted array. Start from the middle element and discuss the comparison, the remaining interval, the termination condition, and the reason that the running time is logarithmic."}){
                 auto ids=tokenize(prompt);
                 if(ids.size()<=routed_prefill_width_||ids.size()+1>=capacity_)continue;
+                // Qualify a single full batch and a causal tail per fixture.
+                // A rejected shape must not spend the rest of the prompt serially.
+                ids.resize(std::min<std::size_t>(ids.size(),routed_prefill_width_+1));
                 reset();Hook serial(epoch,&executor);
                 auto start=Clock::now();const float* result=nullptr;
                 for(auto id:ids)result=decode(serial,id);

@@ -4,6 +4,11 @@
 #include <map>
 #include <tuple>
 #include <chrono>
+#include <future>
+#include <thread>
+#include <vector>
+#include <iostream>
+#include "ordered-trace.h"
 namespace roots::rax2::kv::live_cache {
 // Model-owned, retired native index. The temporary packed snapshots
 // verify real bytes and positions; no fake immutable VRAM backing lease.
@@ -14,6 +19,27 @@ class NativeIndex {
     std::map<Key,Location> current_;
     std::uint64_t pages_=0,rows_=0,rejected_=0,observations_=0;
     double priority_=0;
+    struct Snapshot {
+        roots_kv_vmm_head_sample sample{};
+        std::vector<std::int64_t> positions;
+        std::vector<std::uint16_t> keys,values;
+        void rebind(){sample.positions=positions.data();sample.keys=keys.data();sample.values=values.data();}
+    };
+    struct Result {
+        std::uint64_t pages=0,rows=0,rejected=0,observations=0,hits=0,restored=0,arc_restored=0;
+        double priority=0;
+        bool healthy=true;
+    };
+    std::future<Result> job_;
+    Result published_{};
+    std::uint64_t skipped_=0;
+    bool completed_=false;
+    void harvest(bool wait){
+        completed_=false;
+        if(!job_.valid()||(!wait&&job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready))return;
+        try{published_=job_.get();completed_=true;}
+        catch(const std::exception& e){published_.healthy=false;std::cerr<<"rax_canonical_worker_failed="<<e.what()<<std::endl;}
+    }
     static void word(roots::mobile::Sha256& sha,unsigned x){
         const unsigned char bytes[4]={static_cast<unsigned char>(x>>24),static_cast<unsigned char>(x>>16),
             static_cast<unsigned char>(x>>8),static_cast<unsigned char>(x)};
@@ -42,32 +68,24 @@ class NativeIndex {
                 if(row>=s.count)return false;
                 const auto* k=s.keys+std::size_t(row)*s.width;
                 const auto* v=s.values+std::size_t(row)*s.width;
+                // Preserve the exact big-endian word stream, but feed the
+                // compressor one contiguous native row rather than 4-byte calls.
+                unsigned char bytes[2048];
+                std::size_t at=0;
                 for(unsigned i=0;i<s.width;i+=2){
                     unsigned x=k[i],y=v[i];
                     if(i+1<s.width){x|=unsigned(k[i+1])<<16;y|=unsigned(v[i+1])<<16;}
-                    word(sha,x);word(sha,y);
+                    for(unsigned z:{x,y})for(int shift=24;shift>=0;shift-=8)bytes[at++]=static_cast<unsigned char>(z>>shift);
                 }
+                sha.add(bytes,at);
                 ++row;
             }
-            const auto digest=sha.finish();
-            for(unsigned i=0;i<8;++i){
-                unsigned value=0;
-                for(unsigned j=0;j<8;++j){
-                    const auto c=digest[i*8+j];value=(value<<4)|unsigned(c<='9'?c-'0':c-'a'+10);
-                }
-                word(chunk,value);
-            }
+            for(auto value:sha.finish_words())word(chunk,value);
         }
-        const auto digest=chunk.finish();
-        for(unsigned i=0;i<8;++i){
-            unsigned value=0;
-            for(unsigned j=0;j<8;++j){
-                const auto ch=digest[i*8+j];value=(value<<4)|unsigned(ch<='9'?ch-'0':ch-'a'+10);
-            }
-            word(content,value);
+        for(auto value:chunk.finish_words())word(content,value);
         }
-        }
-        return row==s.count&&content.finish()==hex(s.digest);
+        const auto digest=content.finish_words();
+        return row==s.count&&std::equal(digest.begin(),digest.end(),s.digest);
     }
     static double half(unsigned x){
         const unsigned exponent=(x>>10)&31,mantissa=x&1023;
@@ -76,8 +94,8 @@ class NativeIndex {
         double result=exponent?std::ldexp(double(1024+mantissa),int(exponent)-25):std::ldexp(double(mantissa),-24);
         return x&32768?-result:result;
     }
-    void observe(const roots_kv_vmm_head_sample& s){
-        if(!verify(s)){++rejected_;return;}
+    void observe(const roots_kv_vmm_head_sample& s,bool verified){
+        if(!verified){++rejected_;return;}
         std::vector<double> k(std::size_t(s.count)*s.width),v(k.size());
         for(std::size_t i=0;i<k.size();++i){k[i]=half(s.keys[i]);v[i]=half(s.values[i]);}
         const auto page=(s.group<<32)|s.begin;
@@ -112,24 +130,60 @@ class NativeIndex {
     }
 public:
     NativeIndex(const std::filesystem::path& root,const std::string& model):
-        service_(root,index::PageIdentity{model,1,1},512,4096,1,16384){}
-    void collect(const roots_kv_vmm_owner* owner){
-        // The next request can mutate every row. Retire all previous
-        // bindings rather than retain a dangling snapshot pointer.
-        current_.clear();pages_=rows_=rejected_=observations_=0;priority_=0;
-        roots_kv_vmm_visit_head_samples(owner,this,[](void* u,const roots_kv_vmm_head_sample& s){
-            static_cast<NativeIndex*>(u)->observe(s);
-        });
-        service_.checkpoint(512);
+        service_(root,index::PageIdentity{model,1,1},512,4096,1,16384){
+        published_.healthy=service_.healthy();published_.restored=service_.index_restored();published_.arc_restored=service_.arc.restored();
     }
-    std::uint64_t pages()const{return pages_;}
-    std::uint64_t rows()const{return rows_;}
-    std::uint64_t rejected()const{return rejected_;}
-    std::uint64_t observations()const{return observations_;}
-    std::uint64_t index_hits()const{return service_.index_hits();}
-    std::uint64_t restored()const{return service_.index_restored();}
-    std::uint64_t arc_restored()const{return service_.arc.restored();}
-    double priority()const{return priority_;}
-    bool healthy()const{return service_.healthy();}
+    ~NativeIndex(){harvest(true);}
+    void collect(const roots_kv_vmm_owner* owner){
+        harvest(false);
+        // Bound staging to one immutable snapshot. Never hold the owner
+        // or live device pointers in a CPU worker.
+        if(job_.valid()){++skipped_;std::cout<<"rax_canonical_snapshot=deferred reason=worker_busy skipped="<<skipped_<<std::endl;return;}
+        std::vector<Snapshot> snapshots;
+        ROOTS_ORDER_CALL("kv.canonical.snapshot",roots_kv_vmm_visit_head_samples(owner,&snapshots,[](void* u,const roots_kv_vmm_head_sample& s){
+            if(!s.count||s.count>128||!s.width||s.width>512||!s.positions||!s.keys||!s.values)return;
+            auto& out=*static_cast<std::vector<Snapshot>*>(u);
+            Snapshot x;x.sample=s;
+            const auto n=std::size_t(s.count)*s.width;
+            x.positions.assign(s.positions,s.positions+s.count);
+            x.keys.assign(s.keys,s.keys+n);x.values.assign(s.values,s.values+n);
+            out.push_back(std::move(x));
+        }));
+        std::cout<<"rax_canonical_snapshot=queued pages="<<snapshots.size()<<std::endl;
+        job_=std::async(std::launch::async,[this,snapshots=std::move(snapshots)]() mutable {
+            ROOTS_ORDER_SCOPE("kv.canonical.worker",snapshots.size());
+            for(auto& x:snapshots)x.rebind();
+            // SHA verification is independent per page. Index and Arc
+            // mutation remains deterministic and single-owner.
+            std::vector<unsigned char> verified(snapshots.size());
+            const auto workers=std::min<std::size_t>(4,snapshots.size());
+            std::vector<std::future<void>> tasks;
+            for(std::size_t w=0;w<workers;++w)tasks.push_back(std::async(std::launch::async,[&,w]{
+                ROOTS_ORDER_SCOPE("kv.canonical.verify_worker",w);
+                for(std::size_t i=w;i<snapshots.size();i+=workers)verified[i]=verify(snapshots[i].sample);
+            }));
+            for(auto& task:tasks)task.get();
+            current_.clear();pages_=rows_=rejected_=observations_=0;priority_=0;
+            const auto before=service_.index_hits();
+            {ROOTS_ORDER_SCOPE("kv.canonical.bind",snapshots.size());
+                for(std::size_t i=0;i<snapshots.size();++i)observe(snapshots[i].sample,verified[i]!=0);}
+            ROOTS_ORDER_CALL("kv.canonical.checkpoint",service_.checkpoint(512));
+            Result result{pages_,rows_,rejected_,observations_,service_.index_hits()-before,
+                service_.index_restored(),service_.arc.restored(),priority_,service_.healthy()};
+            std::cout<<"rax_canonical_worker=complete pages="<<result.pages<<" rows="<<result.rows
+                <<" rejected="<<result.rejected<<" index_hits="<<result.hits<<std::endl;
+            return result;
+        });
+    }
+    bool completed()const{return completed_;}
+    std::uint64_t pages()const{return completed_?published_.pages:0;}
+    std::uint64_t rows()const{return completed_?published_.rows:0;}
+    std::uint64_t rejected()const{return completed_?published_.rejected:0;}
+    std::uint64_t observations()const{return completed_?published_.observations:0;}
+    std::uint64_t index_hits()const{return completed_?published_.hits:0;}
+    std::uint64_t restored()const{return published_.restored;}
+    std::uint64_t arc_restored()const{return published_.arc_restored;}
+    double priority()const{return completed_?published_.priority:0;}
+    bool healthy()const{return published_.healthy;}
 };
 }

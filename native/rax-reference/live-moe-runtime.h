@@ -24,6 +24,9 @@
 #include "model-adapter.h"
 #include "connectors/routed-expert-connector.h"
 #include <thread>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <mutex>
 #include <optional>

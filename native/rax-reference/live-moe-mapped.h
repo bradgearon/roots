@@ -94,18 +94,61 @@ class MappedExecutor final:public Executor {
     std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
     unsigned operation_checkpoint_tokens_=0;
     using RestoreBlock=roots::rax2::persist::IndexedArchive::OperationBlock;
-    std::future<RestoreBlock> restore_job_;
+    // One retained producer, independent of token cadence. Only the owner
+    // publishes to live mapped RAM and GPU metadata at retired boundaries.
+    static constexpr std::size_t restore_queue_depth_=4;
+    std::thread restore_reader_;
+    std::mutex restore_mutex_;
+    std::condition_variable restore_cv_;
+    std::deque<RestoreBlock> restore_queue_;
+    std::exception_ptr restore_error_;
+    bool restore_cancel_=false,restore_done_=false;
     std::uint64_t restore_next_=0,restore_conflicts_=0;
     bool restore_active_=false;
-    void launch_restore_block(){
+    void launch_restore_reader(){
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
-        const auto first=restore_next_;
         const auto count=std::max<std::size_t>(1,(8ull<<20)/stride);
-        auto* store=persistent_;
-        restore_job_=std::async(std::launch::async,[store,first,count]{
-            ROOTS_ORDER_SCOPE("memo.restore.read_worker",count);
-            return store->read_operation_block(first,count);
+        const auto total=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
+        {std::lock_guard lock(restore_mutex_);restore_cancel_=restore_done_=false;restore_error_=nullptr;restore_queue_.clear();}
+        restore_reader_=std::thread([this,count,total]{
+            try{
+                for(std::uint64_t first=0;first<total;){
+                    {
+                        std::unique_lock lock(restore_mutex_);
+                        restore_cv_.wait(lock,[&]{return restore_cancel_||restore_queue_.size()<restore_queue_depth_;});
+                        if(restore_cancel_)break;
+                    }
+                    RestoreBlock block;
+                    {ROOTS_ORDER_SCOPE("memo.restore.read_worker",count);block=persistent_->read_operation_block(first,count);}
+                    if(block.first!=first||!block.count||block.count>total-first)
+                        throw std::runtime_error("operation restore reader extent");
+                    first+=block.count;
+                    {std::lock_guard lock(restore_mutex_);
+                        if(restore_cancel_)break;
+                        restore_queue_.push_back(std::move(block));}
+                    restore_cv_.notify_all();
+                }
+            }catch(...){std::lock_guard lock(restore_mutex_);restore_error_=std::current_exception();}
+            {std::lock_guard lock(restore_mutex_);restore_done_=true;}
+            restore_cv_.notify_all();
         });
+    }
+    void join_restore_reader(){
+        {std::lock_guard lock(restore_mutex_);restore_cancel_=true;}
+        restore_cv_.notify_all();
+        if(restore_reader_.joinable())restore_reader_.join();
+        {std::lock_guard lock(restore_mutex_);restore_queue_.clear();}
+    }
+    bool take_restore_block(RestoreBlock& block,bool wait){
+        std::unique_lock lock(restore_mutex_);
+        if(wait)restore_cv_.wait(lock,[&]{return !restore_queue_.empty()||restore_done_;});
+        if(restore_queue_.empty()){
+            if(restore_error_)std::rethrow_exception(restore_error_);
+            if(restore_done_)throw std::runtime_error("operation restore ended early");
+            return false;
+        }
+        block=std::move(restore_queue_.front());restore_queue_.pop_front();
+        lock.unlock();restore_cv_.notify_all();return true;
     }
     std::vector<unsigned char> predicted_,prefetch_intent_;
     std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
@@ -403,7 +446,7 @@ public:
     ~MappedExecutor()override{
         // A staging worker owns no GPU addresses. Join it before the
         // archive or executor lease can disappear, even on exceptions.
-        if(restore_job_.valid())restore_job_.wait();
+        join_restore_reader();
         cleanup();
     }
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
@@ -871,24 +914,23 @@ public:
         if(!persistent_||!operation_host_||!operation_scores_||!persistent_->has_operation_payload())return false;
         need(!active_&&!restore_active_,"operation staging start boundary");
         restore_next_=restore_conflicts_=0;restore_active_=true;
-        try{launch_restore_block();}catch(...){restore_active_=false;throw;}
-        std::cout<<"rax_operation_restore_stream=yes phase=started block_mib=8 concurrent_inference=yes"<<std::endl;
+        try{launch_restore_reader();}catch(...){restore_active_=false;throw;}
+        std::cout<<"rax_operation_restore_stream=yes phase=started block_mib=8 concurrent_inference=yes retained_reader=yes queue_depth=4"<<std::endl;
         return true;
     }
     void poll_operation_restore(bool wait=false){
         ROOTS_ORDER_SCOPE("memo.restore.poll",wait);
         if(!restore_active_)return;
         need(!active_,"operation restore publication requires retired graph");
-        if(!wait&&restore_job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
         try{
-            auto block=ROOTS_ORDER_CALL("memo.restore.future.get",restore_job_.get());
+            RestoreBlock block;
+            if(!ROOTS_ORDER_CALL("memo.restore.queue.take",take_restore_block(block,wait)))return;
             const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
             const auto total=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             need(block.first==restore_next_&&block.count&&block.count<=total-block.first,
                 "operation restore block extent");
             restore_next_+=block.count;
-            // Start the next I/O while publishing this verified block.
-            if(restore_next_<total)launch_restore_block();
+            // The retained reader is already staging subsequent blocks.
             std::vector<std::uint32_t> scores(block.count),fingerprints(block.count);
             ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(scores.data(),operation_scores_+block.first,block.count*4,cudaMemcpyDeviceToHost)));
             ck(ROOTS_ORDER_CALL("cudaMemcpy",cudaMemcpy(fingerprints.data(),operation_fingerprints_+block.first,block.count*4,cudaMemcpyDeviceToHost)));
@@ -916,11 +958,12 @@ public:
             persistent_->note_operation_block(block.report,published);
             if(restore_next_==total){
                 restore_active_=false;
+                join_restore_reader();
                 std::cout<<"rax_operation_restore_stream=yes phase=complete restored_records="<<persistent_->op_restored()
                     <<" preserved_live_records="<<restore_conflicts_<<std::endl;
             }
         }catch(const std::exception& e){
-            if(restore_job_.valid())restore_job_.wait();
+            join_restore_reader();
             restore_active_=false;
             std::cerr<<"rax_operation_restore_stream=no reason="<<e.what()<<std::endl;
         }
@@ -928,8 +971,7 @@ public:
     bool operation_restore_active()const noexcept{return restore_active_;}
     void stop_operation_restore(){
         // Do not delay process exit by scanning the entire remaining archive.
-        if(restore_active_)poll_operation_restore(true);
-        if(restore_job_.valid())restore_job_.wait();
+        join_restore_reader();
         if(restore_active_)std::cout<<"rax_operation_restore_stream=yes phase=stopped next_record="<<restore_next_<<std::endl;
         restore_active_=false;
     }
