@@ -871,6 +871,7 @@ public:
             std::cerr<<"rax_operation_restore_stream=no reason="<<e.what()<<std::endl;
         }
     }
+    bool operation_restore_active()const noexcept{return restore_active_;}
     void stop_operation_restore(){
         // Do not delay process exit by scanning the entire remaining archive.
         if(restore_active_)poll_operation_restore(true);
