@@ -359,6 +359,46 @@ public:
     struct RestoreReport {
         std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
     };
+    struct OperationBlock {
+        std::uint64_t first=0,count=0;
+        Bytes data,valid;
+        RestoreReport report{};
+    };
+    // Immutable staging only. Never touch the live device-visible table here.
+    OperationBlock read_operation_block(std::uint64_t first,std::uint64_t maximum){
+        OperationBlock out;out.first=first;
+        if(first>=h_[2]||!maximum)return out;
+        const auto stride=h_[3];
+        out.count=std::min(maximum,h_[2]-first);
+        out.data.resize(std::size_t(out.count*stride));
+        out.valid.resize(std::size_t(out.count),0);
+        const auto bytes=file_.size();
+        const auto index_bytes=bytes>h_[6]?bytes-h_[6]:0;
+        const auto available=std::min(h_[2],index_bytes/8);
+        if(first>=available)return out;
+        const auto count=std::min(out.count,available-first);
+        std::vector<std::uint64_t> index(std::size_t(count),0);
+        if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
+            out.report.unreadable_index_words=count;return out;
+        }
+        const auto complete=bytes>h_[7]?std::min(h_[2],(bytes-h_[7])/stride):0;
+        for(std::uint64_t i=0;i<count;){
+            if(!index[i]){++i;continue;}
+            if(first+i>=complete){++out.report.indexed;++out.report.rejected;++i;continue;}
+            const auto begin=i++;
+            while(i<count&&index[i]&&first+i<complete)++i;
+            const bool read=file_.read(h_[7]+(first+begin)*stride,
+                out.data.data()+begin*stride,std::size_t((i-begin)*stride));
+            for(auto j=begin;j<i;++j){
+                ++out.report.indexed;
+                auto* p=out.data.data()+j*stride;std::uint32_t fp=0;
+                if(read&&stride>=4)std::memcpy(&fp,p,4);
+                if(fp&&checksum(p,std::size_t(stride))==index[j])out.valid[j]=1;
+                else ++out.report.rejected;
+            }
+        }
+        return out;
+    }
     template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
         if(report)*report={};
         if(!h_[2])return 0;
@@ -731,6 +771,9 @@ class Store {
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> op_saved_{0},kv_saved_{0},profile_saved_{0},
         op_flushed_{0},kv_flushed_{0},profile_flushed_{0},archive_bytes_{0},flushes_{0},kv_index_entries_{0};
+    // ArchiveFile has a shared Windows seek cursor. Serialize background
+    // staging with the archive writer, never with inference itself.
+    std::mutex archive_io_;
     std::uint64_t op_restored_=0,kv_restored_=0;
     IndexedArchive::RestoreReport op_restore_report_{};
     bool profile_restored_=false;
@@ -742,7 +785,7 @@ class Store {
             auto last=std::chrono::steady_clock::now();
             auto flush=[&]{
                 if(!dirty)return;
-                stage="flush";archive_->flush();archive_bytes_=archive_->size();
+                stage="flush";std::lock_guard io(archive_io_);archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
                 kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
@@ -758,14 +801,13 @@ class Store {
                 }
                 index=job.index;bytes=job.data.size();
                 stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
-                if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
-                else if(job.kind==Kind::kv){
-                    // Numerical route profile must be durable before a KV
-                    // checkpoint produced using that profile can be published.
-                    if(profile_saved_.load()!=profile_flushed_.load())flush();
-                    archive_->kv(job.index,job.data);++kv_saved_;
+                if(job.kind==Kind::kv&&profile_saved_.load()!=profile_flushed_.load())flush();
+                {
+                    std::lock_guard io(archive_io_);
+                    if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
+                    else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
+                    else{archive_->profile(job.data);++profile_saved_;}
                 }
-                else{archive_->profile(job.data);++profile_saved_;}
                 dirty+=job.data.size();
                 bool idle=false;
                 {std::lock_guard lock(mutex_);queued_-=job.data.size();idle=jobs_.empty();}
@@ -836,6 +878,18 @@ public:
             <<" unreadable_index_words="<<op_restore_report_.unreadable_index_words
             <<" record_capacity="<<records_<<" record_bytes="<<record_bytes_
             <<" archive_bytes="<<archive_->size()<<std::endl;
+    }
+    bool has_operation_payload()const noexcept{
+        return records_&&record_bytes_&&archive_bytes_.load()>4096+records_*8;
+    }
+    IndexedArchive::OperationBlock read_operation_block(std::uint64_t first,std::uint64_t count){
+        std::lock_guard io(archive_io_);return archive_->read_operation_block(first,count);
+    }
+    // Only the decoder owner publishes these counters, after GPU metadata.
+    void note_operation_block(const IndexedArchive::RestoreReport& report,std::uint64_t published){
+        op_restored_+=published;op_restore_report_.indexed+=report.indexed;
+        op_restore_report_.rejected+=report.rejected;
+        op_restore_report_.unreadable_index_words+=report.unreadable_index_words;
     }
     const fs::path& archive_path()const noexcept{return path_;}
     const IndexedArchive::RestoreReport& operation_restore_report()const noexcept{return op_restore_report_;}
