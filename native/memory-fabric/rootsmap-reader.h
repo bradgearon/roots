@@ -98,6 +98,31 @@ public:
     rootsmap_reader(const rootsmap_reader&)=delete;
     rootsmap_reader& operator=(const rootsmap_reader&)=delete;
     bytes size()const noexcept{return map_.size;}
+#ifdef _WIN32
+    // A locator for an immutable physical generation, not a content
+    // digest. Use the actual opened handles, not path names or the
+    // manifest timestamp. Re-striping, replacing a shard, or changing
+    // the logical layout produces a different locator. No payload IO.
+    std::string storage_generation()const{
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(packed_block_)return {}; // ordinary complete maps only
+        std::string key="ROOTSMAP-GENERATION-V1:"+std::to_string(map_.size)+":"+std::to_string(map_.stripe);
+        for(const auto& f:files_){
+            BY_HANDLE_FILE_INFORMATION info{};
+            if(!GetFileInformationByHandle(f->buffered_handle(),&info)||
+                !(info.nFileIndexHigh||info.nFileIndexLow))return {};
+            for(const auto value:{info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
+                info.nFileSizeHigh,info.nFileSizeLow,info.ftCreationTime.dwHighDateTime,
+                info.ftCreationTime.dwLowDateTime,info.ftLastWriteTime.dwHighDateTime,
+                info.ftLastWriteTime.dwLowDateTime})key+=":"+std::to_string(value);
+            key+=";";
+        }
+        key+="|";
+        for(const auto& r:map_.regions)key+=std::to_string(r.logical)+":"+
+            std::to_string(r.physical)+":"+std::to_string(r.length)+":"+std::to_string(r.lane)+";";
+        return key;
+    }
+#endif
     bytes read_bytes()const{std::lock_guard<std::mutex> lock(mutex_);return read_bytes_;}
     bytes parallel_reads()const{std::lock_guard<std::mutex> lock(mutex_);return parallel_reads_;}
     bytes raw_bytes()const{std::lock_guard<std::mutex> lock(mutex_);return raw_bytes_;}

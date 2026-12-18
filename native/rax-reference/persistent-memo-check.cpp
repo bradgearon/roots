@@ -29,8 +29,16 @@ int main()try{
         persist::Store writer(dir,slots,stride,1024,learner.profile_bytes());
         need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
         need(writer.operation(0,three.data())); // latest version wins
+        need(writer.op_submitted()==3);
         need(writer.kv(tokens,kv.data(),kv.size())&&writer.kv(tokens2,kv2.data(),kv2.size()));
         need(writer.profile(learner.profile()));
+        // A new mapped epoch can restore the same table while its owner
+        // remains alive, without waiting for Store destruction.
+        std::array<std::uint8_t,slots*stride> live_restore{};
+        writer.restore_operations(live_restore.data());
+        need(writer.op_restored()==2&&writer.op_saved()==3);
+        need(std::equal(three.begin(),three.end(),live_restore.begin()));
+        need(std::equal(two.begin(),two.end(),live_restore.begin()+5*stride));
     } // flush and close before reopening
     {
         persist::Store reader(dir,slots,stride,1024,learner.profile_bytes());
@@ -55,6 +63,73 @@ int main()try{
         restored_profile.begin();restored_profile.observe(0,from,8);restored_profile.observe(1,to,8);
         need(restored_profile.predict()[128+40]>0&&restored_profile.predict()[128+39]==0);
         restored_profile.finish();
+    }
+    // Restore a densely populated archive in large contiguous runs.
+    // Empty slots must be cleared even when destination RAM is dirty.
+    {
+        constexpr std::size_t count=2048,record_bytes=4096;
+        const auto root=dir/"bulk";
+        std::vector<std::uint8_t> expected(count*record_bytes,0);
+        std::size_t occupied=0;
+        {
+            persist::Store writer(root,count,record_bytes,0,0);
+            for(std::size_t i=0;i<count;++i){
+                if(i%101==0)continue;
+                auto* row=expected.data()+i*record_bytes;
+                std::fill(row,row+record_bytes,std::uint8_t(1+i%251));
+                need(writer.operation(i,row,true));++occupied;
+            }
+            need(writer.op_submitted()==occupied);
+        }
+        {
+            persist::Store reader(root,count,record_bytes,0,0);
+            std::vector<std::uint8_t> actual(expected.size(),0xcc);
+            reader.restore_operations(actual.data());
+            const auto& report=reader.operation_restore_report();
+            need(reader.op_restored()==occupied&&report.indexed==occupied&&report.rejected==0);
+            need(actual==expected);
+            need(report.read_calls<occupied/10&&report.payload_read_bytes<=expected.size());
+        }
+    }
+    // Runtime capacity changes must choose and pin the populated
+    // compatible archive, not create a new sibling at the latest size.
+    {
+        const auto root=dir/"owners";
+        const std::string id(64,'a');
+        const auto rich=persist::operation_archive_path(root,{id,8});
+        const auto sparse=persist::operation_archive_path(root,{id,16});
+        {
+            persist::Store writer(rich.parent_path(),8,stride,0,0,id,1234);
+            need(writer.operation(0,one.data())&&writer.operation(5,two.data()));
+        }
+        {
+            persist::Store writer(sparse.parent_path(),16,stride,0,0,id,1234);
+            need(writer.operation(0,three.data()));
+        }
+        auto selected=persist::find_operation_owner(root,id,16,1234,1,stride,0);
+        selected.compatibility=std::string(64,'b');
+        need(selected&&selected.slots==8&&selected.identity==id);
+        const auto locator=root/"owner.raxref";
+        {
+            persist::OperationOwner owner(locator);
+            need(!owner.read());
+            owner.pin(selected);
+            bool refused=false;
+            try{owner.pin({id,16,selected.compatibility});}catch(const std::exception&){refused=true;}
+            need(refused&&owner.read().slots==8);
+            refused=false;
+            try{owner.pin({id,8,std::string(64,'c')});}catch(const std::exception&){refused=true;}
+            need(refused&&owner.read().compatibility==selected.compatibility);
+        }
+        {
+            persist::OperationOwner owner(locator);
+            const auto pinned=owner.read();
+            need(pinned.slots==8&&persist::operation_archive_path(root,pinned)==rich);
+            persist::Store reader(rich.parent_path(),8,stride,0,0,id,1234);
+            std::array<std::uint8_t,8*stride> restored{};
+            reader.restore_operations(restored.data());
+            need(reader.op_restored()==2&&restored[0]==17&&restored[5*stride]==29);
+        }
     }
     // A legacy archive is only a read-only candidate stream. Geometry
     // mismatch is rejected; the caller decides numerical admission.

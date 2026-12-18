@@ -23,7 +23,7 @@ class MappedExecutor final:public Executor {
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
-    unsigned profile_checkpoint_tokens_=0,operation_checkpoint_tokens_=0;
+    unsigned profile_checkpoint_tokens_=0;
     std::uint64_t operation_stores_=0,operation_admission_rejections_=0;
     std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
     bool memo_prefill_=false;
@@ -285,7 +285,8 @@ public:
     Stats stats;
     MappedExecutor(const Catalog& catalog,mem::native_cuda_context& context,
         const std::vector<mem::fabric::native_span>& spans,mem::bytes pool_bytes,roots::rax2::ready::Groups* ready=nullptr,
-        roots::rax2::persist::Store* persistent=nullptr,roots::rax2::persist::Store* routing=nullptr):
+        roots::rax2::persist::Store* persistent=nullptr,roots::rax2::persist::Store* routing=nullptr,
+        bool initial_archive_restore=false):
         catalog_(catalog),ready_(ready),experts(catalog.experts()),slots(catalog.active_experts()),packet_words(2*slots+3),
          entries_(catalog.specs.size()*experts),
         one_(mem::host_size(catalog.specs.front().expert_bytes)),
@@ -367,7 +368,7 @@ public:
                     // pool epoch. A new directory must index its retained
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
-                    seed_restored_priorities("pool_bind");
+                    seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
                     std::cout<<"rax_operation_retention=scan_resistant_key_priority directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
@@ -701,6 +702,24 @@ public:
                     (!memo_hit||record<catalog_.operation_memo_slots),"operation memo audit");
                 ++operation_lookups_;operation_hits_+=memo_hit;
                 if(request_active_&&memo_prefill_){++prefill_operation_lookups_;prefill_operation_hits_+=memo_hit;}
+                if(request_active_&&record<catalog_.operation_memo_slots&&!restored_record_slots_.empty()){
+                    const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
+                    if(restored_record_slots_[index]){
+                        if(memo_hit)++restored_operation_hits_;
+                        else{++restored_operation_overwrites_;restored_record_slots_[index]=0;}
+                    }
+                }
+                if(request_active_&&record<catalog_.operation_memo_slots&&!operation_slot_turn_.empty()){
+                    const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
+                    auto& learned=operation_slot_turn_[index];
+                    if(memo_hit){
+                        if(learned&&learned!=UINT64_MAX&&learned<operation_turn_)++prior_turn_hits_;
+                    }else{
+                        if(learned==UINT64_MAX){++live_operation_records_;++new_operation_slots_;}
+                        else ++operation_overwrites_;
+                        learned=operation_turn_;
+                    }
+                }
                 if(request_active_&&!memo_hit){
                     if(record==catalog_.operation_memo_slots)++operation_admission_rejections_;
                     else{
@@ -795,6 +814,8 @@ public:
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
+        restored_record_slots_.clear();
+        operation_slot_turn_.clear();live_operation_records_=0;
         if(operation_scores_){
             ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*8));
             ck(cudaDeviceSynchronize());
@@ -809,6 +830,13 @@ public:
         // records. Admission rank is independent of process, capacity
         // and token position; no new persistent format is needed.
         const auto populated=roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
+        operation_slot_turn_.assign(count,UINT64_MAX);
+        live_operation_records_=populated;
+        for(std::size_t i=0;i<count;++i)if(metadata[count+i])operation_slot_turn_[i]=0;
+        if(std::string_view(phase)!="pool_bind"){
+            restored_record_slots_.assign(count,0);
+            for(std::size_t i=0;i<count;++i)restored_record_slots_[i]=metadata[count+i]!=0;
+        }
         ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
         std::cout<<"rax_operation_directory_rebuilt=yes phase="<<phase
             <<" indexed_records="<<populated<<" capacity="<<count<<std::endl;
@@ -880,6 +908,12 @@ public:
         restore_active_=false;
     }
     std::uint64_t operation_stores()const noexcept{return operation_stores_;}
+    std::uint64_t restored_operation_hits()const noexcept{return restored_operation_hits_;}
+    std::uint64_t prior_turn_hits()const noexcept{return prior_turn_hits_;}
+    std::uint64_t live_operation_records()const noexcept{return live_operation_records_;}
+    std::uint64_t new_operation_slots()const noexcept{return new_operation_slots_;}
+    std::uint64_t operation_overwrites()const noexcept{return operation_overwrites_;}
+    std::uint64_t restored_operation_overwrites()const noexcept{return restored_operation_overwrites_;}
     std::uint64_t operation_admission_rejections()const noexcept{return operation_admission_rejections_;}
     std::uint64_t prefill_operation_hits()const noexcept{return prefill_operation_hits_;}
     std::uint64_t prefill_operation_lookups()const noexcept{return prefill_operation_lookups_;}
@@ -984,10 +1018,17 @@ public:
     }
     void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
         if(!persistent_||!operation_host_||active_||restore_active_)return;
+        if(persistent_->failed()){
+            if(drain&&!dirty_records_.empty())throw std::runtime_error("RAX operation writer failed; dirty records remain");
+            return;
+        }
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         for(auto i=dirty_records_.begin();i!=dirty_records_.end();){
             if(!drain&&stride>budget)break;
-            if(!persistent_->operation(*i,operation_host_+*i*stride,drain))break;
+            if(!persistent_->operation(*i,operation_host_+*i*stride,drain)){
+                if(drain)throw std::runtime_error("RAX operation writer failed to drain retained records");
+                break;
+            }
             if(!drain)budget-=stride;i=dirty_records_.erase(i);
         }
     }
@@ -1066,7 +1107,8 @@ public:
             ready_->begin();
         }
         request_active_=true;
-        operation_checkpoint_tokens_=0;memo_prefill_=true;
+        ++operation_turn_;
+        memo_prefill_=true;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);
@@ -1168,7 +1210,15 @@ public:
             const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             std::vector<std::uint32_t> scores(count);
             ck(cudaMemcpy(scores.data(),operation_scores_,count*4,cudaMemcpyDeviceToHost));
-            for(auto& score:scores)score=roots::rax2::operation_memo::retire_priority(score);
+            // Preserve results observed or learned this turn for the
+            // next turn. A subsequent unused turn ages them normally.
+            // This is a RAM admission policy only, not a numerical change.
+            for(auto& score:scores){
+                namespace om=roots::rax2::operation_memo;
+                if((score&om::observed_bit)&&(score&om::priority_mask))
+                    score=om::repeat_bit|om::retention_value(score);
+                else score=om::retire_priority(score);
+            }
             ck(cudaMemcpy(operation_scores_,scores.data(),count*4,cudaMemcpyHostToDevice));
         }
         if(!catalog_.adaptive_backfill)return;

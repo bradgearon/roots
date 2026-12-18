@@ -10,7 +10,7 @@ function(roots_rax_native_cache target)
   set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${src}/rax-runtime.cu" "${src}/rax-packed.cuh" "${src}/native-executable-cache.cmake"
-    "${src}/native-executable-cache.cuh" "${src}/native-fused-projection.cuh" "${src}/native-fused-dense.cuh" "${src}/native-fused-glu.cuh")
+    "${src}/native-executable-cache.cuh" "${src}/native-qualification-retry.h" "${src}/native-fused-projection.cuh" "${src}/native-fused-dense.cuh" "${src}/native-fused-glu.cuh")
   file(READ "${src}/rax-runtime.cu" runtime)
   file(READ "${src}/rax-packed.cuh" packed)
   string(REGEX REPLACE "#pragma once\n|#include [^\n]*\n" "" packed "${packed}")

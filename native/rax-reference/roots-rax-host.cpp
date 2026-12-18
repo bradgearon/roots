@@ -1,6 +1,7 @@
 // Native process transport for the retained C++ model API.
 // No HTTP socket, remote file loading, or raw pointer RPC here.
 #include "model-runtime-api.h"
+#include "model-cache-config.h"
 #include "model-cache-diagnostic.h"
 #include "cognition-bridge-replay.h"
 #include "cognition-mixed.h"
@@ -50,6 +51,7 @@ public:
             while(std::getline(std::cin,line)){
                 if(line.size()>512*1024)line="invalid_extent";
                 if(line.starts_with("knowledge ")){
+                    if(!roots::rax2::knowledge::enabled())continue;
                     std::istringstream in(line);std::string op,id,source,content,extra;
                     std::uint64_t seq=0;
                     auto active=active_.lock();
@@ -62,7 +64,7 @@ public:
                     continue;
                 }
                 LiveCommand cmd{std::move(line),{}};
-                if(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||cmd.line.starts_with("live_revise ")){
+                if(roots::rax2::knowledge::enabled()&&(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||cmd.line.starts_with("live_revise "))){
                     std::istringstream in(cmd.line);std::string op,id,rest;unsigned reserve=0;
                     auto active=active_.lock();
                     unsigned after=0;
@@ -88,6 +90,16 @@ public:
             }
         }catch(...){std::cerr<<"rax_knowledge_ingress=reader_failed"<<std::endl;}
         {std::lock_guard lock(mutex_);eof_=true;}cv_.notify_all();
+    }
+    template<class Idle> bool next_with_idle(LiveCommand& cmd,Idle&& idle){
+        std::unique_lock lock(mutex_);
+        while(!eof_&&commands_.empty()){
+            if(!cv_.wait_for(lock,std::chrono::milliseconds(25),[&]{return eof_||!commands_.empty();})){
+                lock.unlock();idle();lock.lock();
+            }
+        }
+        if(commands_.empty())return false;
+        cmd=std::move(commands_.front());commands_.pop_front();lock.unlock();cv_.notify_all();return true;
     }
     bool next(LiveCommand& cmd){
         std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return eof_||!commands_.empty();});
@@ -191,6 +203,12 @@ void reply(const Completion& c){
         <<" operation_memo_lookups="<<c.operation_memo_lookups<<" operation_memo_hits="<<c.operation_memo_hits
         <<" operation_memo_bypassed_nodes="<<c.operation_memo_bypassed_nodes
         <<" operation_memo_stores="<<c.operation_memo_stores<<" operation_memo_admission_rejected="<<c.operation_memo_admission_rejected
+        <<" restored_operation_hits="<<c.restored_operation_hits<<" restored_operation_overwrites="<<c.restored_operation_overwrites
+        <<" prior_turn_hits="<<c.prior_turn_hits<<" operation_live_records="<<c.live_operation_records
+        <<" operation_new_slots="<<c.operation_new_slots<<" operation_overwrites="<<c.operation_overwrites
+        <<" operation_submitted="<<c.operation_submitted<<" operation_written="<<c.operation_written
+        <<" operation_flushed="<<c.operation_flushed<<" operation_dirty="<<c.operation_dirty
+        <<" operation_writer_failed="<<(c.operation_writer_failed?"yes":"no")
         <<" prefill_operation_hits="<<c.prefill_operation_hits<<" prefill_operation_lookups="<<c.prefill_operation_lookups
         <<" request_setup_ms="<<c.request_setup_ms
         <<" routed_prepared_reuses="<<c.routed_prepared_reuses
@@ -296,6 +314,13 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
+        const auto path=std::filesystem::u8path(argv[2]);
+        need(std::filesystem::is_regular_file(path),"model file not found");
+        (void)roots::rax2::model_cache_config::kind(path);
+        roots::rax2::model_cache_config::apply(path);
+        return 0;
+    }
     if(argc==2&&std::string_view(argv[1])=="--verify-kv-vmm")return verify_kv_vmm();
     if((argc==4||argc==5)&&std::string_view(argv[1])=="--verify-model-cache")
         return rax_page::diagnostic::run(argv[2],arg_uint(argv[3],1,unsigned(INT32_MAX)),argc==5?argv[4]:nullptr);
@@ -311,6 +336,7 @@ int main(int argc,char** argv)try{
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
     need(argc==7||verify,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
+    roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
@@ -434,8 +460,12 @@ int main(int argc,char** argv)try{
             };
             if(!announced){
                 if(!reconcile(true))return;
+                executor.warm_ready_profile("startup");
+                next=model.plan(executor.pool_bytes());
                 model.status("rax_api_ready",executor,next);announced=true;
-                if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
+                // Input is independent of the owning CUDA thread. Retire
+                // dirty snapshots while the user reads/types their next turn.
+                reader=std::thread([transport]{transport->read();});
             }
             for(;;){
                 // Preserve the command across safe pool replacement.
@@ -443,7 +473,9 @@ int main(int argc,char** argv)try{
                 const bool resumed=bool(pending);
                 LiveCommand command;
                 if(resumed){command=std::move(*pending);pending.reset();}
-                else if(!(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line)))){done=true;return;}
+                else if(!transport->next_with_idle(command,[&]{
+                    if(executor.dirty_records())executor.persist_operations(false,16ull*1024*1024);
+                })){done=true;return;}
                 auto& line=command.line;
                 auto knowledge=command.session;
                 struct CloseKnowledge{std::shared_ptr<roots::rax2::knowledge::Session> s;
