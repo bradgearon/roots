@@ -45,7 +45,7 @@ struct Options {
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention,seed;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false;
+    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
@@ -53,7 +53,8 @@ static void help(){
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
-        <<"  --seed N (reproducible sampling) | --greedy (deterministic); default: fresh sampling, benchmarks greedy\n"
+        <<"  --seed N (reproducible variant) | --greedy (deterministic) | --sample (full stochastic sampling)\n"
+        <<"  Default: anchored variation, at most one branch per response; benchmarks greedy.\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
 static Options parse(int argc,wchar_t** argv){
@@ -79,6 +80,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--prompt-mode")o.mode=value();
         else if(key==L"--seed"){o.seed=value();integer(o.seed,UINT32_MAX-1,"sampling seed");}
         else if(!assigned&&key==L"--greedy")o.greedy=true;
+        else if(!assigned&&key==L"--sample")o.full_sample=true;
         else if(key==L"--gpu-layers")o.layers=number(1,INT_MAX,"GPU layers");
         else if(key==L"--context")o.context=number(128,131072,"context");
         else if(key==L"--threads")o.threads=number(1,128,"threads");
@@ -106,10 +108,10 @@ static Options parse(int argc,wchar_t** argv){
     if(o.selection.empty())throw std::runtime_error("empty selection");
     if(!o.context)o.context=o.elastic?8192:2048;
     if(o.tokens>o.context)throw std::runtime_error("token budget exceeds context");
-    if(!o.seed.empty()&&o.greedy)throw std::runtime_error("--seed conflicts with --greedy");
+    if(o.greedy&&(!o.seed.empty()||o.full_sample))throw std::runtime_error("--greedy conflicts with --seed or --sample");
     // Benchmarks retain the historical exact greedy continuation unless
     // a fixed sampling seed is explicitly requested.
-    if(o.benchmark&&o.seed.empty())o.greedy=true;
+    if(o.benchmark&&o.seed.empty()&&!o.full_sample)o.greedy=true;
     return o;
 }
 static void print_options(const Options& o){
@@ -117,7 +119,7 @@ static void print_options(const Options& o){
         <<"  |  context="<<o.context<<"  |  elastic_kv="<<(o.elastic?"yes":"no")
         <<"  |  prompt_mode="<<utf8(o.mode)<<"  |  explicit_prompt="<<(o.has_prompt?"yes":"no")
         <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())
-        <<"  |  sampling="<<(o.greedy?"greedy":o.seed.empty()?"random":"fixed_seed")
+        <<"  |  sampling="<<(o.greedy?"greedy":o.full_sample?"full_sample":"anchored")
         <<"  |  seed="<<(o.greedy?"none":o.seed.empty()?"auto":utf8(o.seed))<<"\n"<<std::flush;
 }
 // Report the actual UTF-16 argument, including invisible shell characters.
@@ -329,7 +331,7 @@ struct Child {
     void diagnostic(const std::string& s){
         write_all(log.h,s+"\r\n");
         if(prefix(s,"rax_persistent_archive_path "))operation_archive_path=s.substr(std::strlen("rax_persistent_archive_path "));
-        if(verbose&&!ready_announced)std::cerr<<s<<'\n';
+        if(verbose&&(!ready_announced||prefix(s,"rax_sampling ")||prefix(s,"rax_sampling_branch=")))std::cerr<<s<<'\n';
         else if(prefix(s,"rax_startup_phase="))std::cout<<" ROOTS / "<<s.substr(18)<<'\n'<<std::flush;
     }
     void send(const std::string& s){write_all(input.h,s+"\n");}
@@ -434,7 +436,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
     settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
-    settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":L"sample");
+    settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":o.full_sample?L"sample":L"anchored");
     settings.set(L"ROOTS_RAX_SEED",o.seed);
     ConsoleCP cp;
     std::cout<<"\n ROOTS / RAX  |  "<<utf8(o.model.stem().wstring())<<"\n Loading model (native C++)...\n"<<std::flush;
@@ -637,12 +639,14 @@ static int self_test(){
     const auto benchmark=parse_case({L"roots",L"run",L"--model=x.gguf",L"--benchmark",L"2"});
     if(benchmark.interactive||!benchmark.greedy)throw std::runtime_error("native benchmark option regression");
     const auto seeded=parse_case({L"roots",L"run",L"--model=x.gguf",L"--seed",L"42"});
-    if(prompt.greedy||interactive.greedy||seeded.greedy||seeded.seed!=L"42"||
+    if(prompt.greedy||prompt.full_sample||interactive.greedy||interactive.full_sample||seeded.greedy||seeded.full_sample||seeded.seed!=L"42"||
+        !parse_case({L"roots",L"run",L"--model=x.gguf",L"--sample"}).full_sample||
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--greedy"}).greedy)
         throw std::runtime_error("native sampling option regression");
     for(const auto& args:std::vector<std::vector<std::wstring>>{
         {L"roots",L"run",L"--model=x.gguf",L"--seed",L"4294967295"},
-        {L"roots",L"run",L"--model=x.gguf",L"--seed",L"42",L"--greedy"}}){
+        {L"roots",L"run",L"--model=x.gguf",L"--seed",L"42",L"--greedy"},
+        {L"roots",L"run",L"--model=x.gguf",L"--sample",L"--greedy"}}){
         bool rejected_sampling=false;
         try{(void)parse_case(args);}catch(const std::runtime_error&){rejected_sampling=true;}
         if(!rejected_sampling)throw std::runtime_error("native invalid sampling option accepted");
