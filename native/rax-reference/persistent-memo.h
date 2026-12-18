@@ -648,7 +648,7 @@ class Store {
     fs::path path_;
     std::uint64_t records_,record_bytes_,kv_cap_,profile_cap_;
     std::unique_ptr<IndexedArchive> archive_;
-    std::mutex mutex_;
+    std::mutex mutex_,archive_mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;
     std::size_t queued_=0,queue_budget_=queue_limit;
@@ -667,7 +667,8 @@ class Store {
             auto last=std::chrono::steady_clock::now();
             auto flush=[&]{
                 if(!dirty)return;
-                stage="flush";archive_->flush();archive_bytes_=archive_->size();
+                stage="flush";std::lock_guard archive_lock(archive_mutex_);
+                archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
                 kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
@@ -675,7 +676,7 @@ class Store {
                 Job job;
                 {
                     std::unique_lock lock(mutex_);
-                    cv_.wait_for(lock,std::chrono::seconds(1),[&]{return stopping_||!jobs_.empty();});
+                    cv_.wait_for(lock,std::chrono::milliseconds(250),[&]{return stopping_||!jobs_.empty();});
                     if(jobs_.empty()){
                         const bool stop=stopping_;lock.unlock();flush();if(stop)break;continue;
                     }
@@ -683,19 +684,20 @@ class Store {
                 }
                 index=job.index;bytes=job.data.size();
                 stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
-                if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
+                if(job.kind==Kind::operation){std::lock_guard lock(archive_mutex_);archive_->operation(job.index,job.data);++op_saved_;}
                 else if(job.kind==Kind::kv){
                     // Numerical route profile must be durable before a KV
                     // checkpoint produced using that profile can be published.
                     if(profile_saved_.load()!=profile_flushed_.load())flush();
-                    archive_->kv(job.index,job.data);++kv_saved_;
+                    std::lock_guard lock(archive_mutex_);archive_->kv(job.index,job.data);++kv_saved_;
                 }
-                else{archive_->profile(job.data);++profile_saved_;}
+                else{std::lock_guard lock(archive_mutex_);archive_->profile(job.data);++profile_saved_;}
                 dirty+=job.data.size();
-                bool idle=false;
-                {std::lock_guard lock(mutex_);queued_-=job.data.size();idle=jobs_.empty();}
+                {std::lock_guard lock(mutex_);queued_-=job.data.size();}
                 cv_.notify_all();
-                if(idle||dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::seconds(1))flush();
+                // Do not fsync every small GPU-token batch merely because
+                // the writer briefly catches up. Bound durability lag.
+                if(dirty>=32ull*1024*1024||std::chrono::steady_clock::now()-last>=std::chrono::milliseconds(250))flush();
             }
         }catch(const std::exception& e){
             {std::lock_guard lock(mutex_);failed_=true;jobs_.clear();queued_=0;}
@@ -752,8 +754,11 @@ public:
             <<" archive_bytes="<<archive_bytes_.load()<<std::endl;
     }
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
-    // Startup only; no producer submissions until restoration returns.
+    // Initial restore or a new mapped epoch. No live producers may run
+    // until this returns; finish prior epoch jobs before reading its table.
     void restore_operations(void* dst){
+        {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return failed_||queued_==0;});}
+        std::lock_guard archive_lock(archive_mutex_);
         op_restored_=archive_->restore_operations(dst,&op_restore_report_);
         std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
             <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed
