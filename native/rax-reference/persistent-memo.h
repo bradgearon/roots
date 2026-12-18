@@ -359,6 +359,18 @@ public:
     struct RestoreReport {
         std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
     };
+    bool has_indexed_operations(){
+        const auto bytes=file_.size();
+        const auto available=std::min(h_[2],bytes>h_[6]?(bytes-h_[6])/8:0);
+        std::array<std::uint64_t,4096> index{};
+        for(std::uint64_t first=0;first<available;){
+            const auto count=std::min<std::uint64_t>(index.size(),available-first);
+            if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8))return false;
+            if(std::any_of(index.begin(),index.begin()+count,[](auto x){return x!=0;}))return true;
+            first+=count;
+        }
+        return false;
+    }
     struct OperationBlock {
         std::uint64_t first=0,count=0;
         Bytes data,valid;
@@ -879,8 +891,9 @@ public:
             <<" record_capacity="<<records_<<" record_bytes="<<record_bytes_
             <<" archive_bytes="<<archive_->size()<<std::endl;
     }
-    bool has_operation_payload()const noexcept{
-        return records_&&record_bytes_&&archive_bytes_.load()>4096+records_*8;
+    bool has_operation_payload(){
+        std::lock_guard io(archive_io_);
+        return records_&&record_bytes_&&archive_->has_indexed_operations();
     }
     IndexedArchive::OperationBlock read_operation_block(std::uint64_t first,std::uint64_t count){
         std::lock_guard io(archive_io_);return archive_->read_operation_block(first,count);
