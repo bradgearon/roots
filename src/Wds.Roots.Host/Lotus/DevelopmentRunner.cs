@@ -93,7 +93,7 @@ internal sealed class DevelopmentRunner
     string CurrentInventory()=>ClipDiagnostics(string.Join("\n",workspace.Inventory().Take(80).Select(f=>f.Path)),1800);
     internal Func<string,string,int,CancellationToken,Task<(string Text,PoeticMetrics Metrics)>>? ResidentTurn {get;set;}
     DevelopmentAction ParseAction(string value,bool synthesis=false)=>ResidentProgramming?
-        synthesis?DevelopmentTextActionCodec.ParseSynthesis(value):DevelopmentTextActionCodec.Parse(value):
+        synthesis?DevelopmentTextActionCodec.ParseSynthesis(value):DevelopmentTextActionCodec.ParseCompleted(value):
         DevelopmentActionCodec.Parse(value);
     async Task<(string Text,PoeticMetrics Metrics)> GenerateTurnAsync(Generate generate,string full,string delta,int budget,CancellationToken ct)
         =>ResidentProgramming&&ResidentTurn!=null?await ResidentTurn(full,delta,budget,ct):await generate(full,budget,ct);

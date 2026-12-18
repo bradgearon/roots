@@ -48,6 +48,22 @@ internal static class DevelopmentGenerationChecks
         catch(InvalidDataException){}
         Check(DevelopmentOperations.SelectorFallback(true).SequenceEqual(new[]{DevelopmentOperations.Implement}),"authorized fallback");
         Check(DevelopmentOperations.SelectorFallback(false).SequenceEqual(new[]{DevelopmentOperations.Architecture}),"read-only fallback");
+        // A natural EOS after FINISH already delimits a complete summary.
+        // This is deliberately not a recovery path for incomplete writes.
+        const string finish="@@FINISH\nChatroom files created; build not run.";
+        var finished=DevelopmentTextActionCodec.ParseCompleted(finish);
+        Check(finished.Action=="finish"&&finished.Summary=="Chatroom files created; build not run.",
+            "natural-stop finish requires no repeated generation");
+        Check(finished==DevelopmentTextActionCodec.ParseCompleted(finish+"\n@@END"),"framed and unframed finish agree");
+        Check(DevelopmentTextActionCodec.ParseSynthesis("@@PLAN\nCreate CMakeLists.txt and server.cpp").Action=="finish",
+            "natural-stop plan accepted in synthesis");
+        foreach(string invalid in new[]{"@@CREATE file.cpp\nint main() {}",
+            "@@REPLACE file.cpp\n@@OLD\nold\n@@NEW\nnew","@@VALIDATE",
+            "@@FINISH\n","@@FINISH\nDone\n@@CREATE file.cpp\nsource",
+            "@@FINISH\nDone\n@@END\n@@FINISH\nAgain","@@PLAN\nNot a completion"}){
+            try{_=DevelopmentTextActionCodec.ParseCompleted(invalid);throw new Exception("Incomplete or mixed action accepted: "+invalid);}
+            catch(InvalidDataException){}
+        }
         Console.WriteLine("Development generation checks passed.");
     }
 }
