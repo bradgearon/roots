@@ -322,6 +322,53 @@ int main(int argc,char** argv)try{
         return 0;
     }
     if(argc==2&&std::string_view(argv[1])=="--verify-kv-vmm")return verify_kv_vmm();
+    if(argc==2&&std::string_view(argv[1])=="--verify-persistence-batch"){
+        namespace persist=roots::rax2::persist;
+        const auto dir=std::filesystem::temp_directory_path()/
+            ("roots-rax-write-test-"+std::to_string(std::random_device{}())+"-"+
+                std::to_string(std::random_device{}()));
+        need(std::filesystem::create_directory(dir),"create persistence test directory");
+        struct Cleanup{std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove_all(path,ec);}} cleanup{dir};
+        constexpr std::size_t count=128,stride=56356;
+        std::vector<persist::Bytes> records;
+        for(std::size_t i=0;i<count;++i)records.emplace_back(stride,std::uint8_t(i+1));
+        persist::Bytes replacement(stride,0xf1);
+        const auto path=dir/"model.rax";
+        {
+            persist::IndexedArchive archive(path,count,stride,0,0);
+            std::vector<persist::IndexedArchive::OperationWrite> batch;
+            for(std::size_t i=count;i>0;--i)batch.push_back({i-1,&records[i-1],0});
+            batch.push_back({42,&replacement,0});
+            archive.operations(batch);archive.flush();
+        }
+        {
+            persist::IndexedArchive archive(path,count,stride,0,0);
+            persist::IndexedArchive::RestoreReport report;
+            const auto restored=archive.visit_operations([&](auto index,const auto& data){
+                need(data==(index==42?replacement:records[index]),"batched archive payload mismatch");
+                return true;
+            },&report);
+            need(restored==count&&report.rejected==0,"batched archive restore coverage");
+        }
+        // Also exercise queued writes, including a replacement of an
+        // already valid slot, and destruction's normal durable drain.
+        {
+            persist::Store store(dir,count,stride,0,0);
+            for(std::size_t i=0;i<count;++i)need(store.operation(i,records[i].data(),true),"submit operation");
+            need(store.operation(42,replacement.data(),true),"submit replacement");
+        }
+        {
+            persist::IndexedArchive archive(path,count,stride,0,0);
+            persist::IndexedArchive::RestoreReport report;
+            const auto restored=archive.visit_operations([&](auto index,const auto& data){
+                need(data==(index==42?replacement:records[index]),"queued archive payload mismatch");
+                return true;
+            },&report);
+            need(restored==count&&report.rejected==0,"queued archive restore coverage");
+        }
+        std::cout<<"rax_verify_persistence_batch=yes archive_compatible=yes duplicate_slot_order=yes durable_drain=yes"<<std::endl;
+        return 0;
+    }
     if(argc==2&&std::string_view(argv[1])=="--verify-sampling"){
         // No model, GPU or memo required. Test the same sampler used by
         // production generation with a deliberately nondegenerate distribution.
