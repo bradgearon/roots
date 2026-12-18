@@ -1,5 +1,6 @@
 #pragma once
 #include "live-moe-runtime.h"
+#include "rax-command-options.h"
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
@@ -31,7 +32,7 @@ namespace dense_connector=roots::rax2::dense_connector;
 struct RequestError:std::runtime_error{using std::runtime_error::runtime_error;};
 struct ChatTemplateError:RequestError{using RequestError::RequestError;};
 inline bool recursive_attention_requested(){
-    const auto* setting=std::getenv("ROOTS_RAX_ATTENTION");
+    const auto* setting=roots::rax2::command::get("--attention");
     if(!setting||!*setting||std::string_view(setting)=="stock")return false;
     if(std::string_view(setting)=="recursive"||std::string_view(setting)=="mesh")return true;
     throw std::invalid_argument("ROOTS_RAX_ATTENTION must be stock, recursive or mesh");
@@ -146,7 +147,7 @@ class ResidentModel {
     // The owner outlives all ggml KV buffer views and physical mappings.
     // The request is immutable for the model lifetime, including context recreation.
     const bool elastic_kv_requested_=[]{
-        const auto* setting=std::getenv("ROOTS_RAX_KV_VMM");
+        const auto* setting=roots::rax2::command::get("--elastic-kv");
         return setting&&std::string_view(setting)=="1";
     }();
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
@@ -272,7 +273,7 @@ class ResidentModel {
     void probe_chat_template(){
         // Raw CLI execution needs neither a Jinja render nor a synthetic chat
         // prompt at startup. The HTTP chat service retains its capability probe.
-        if(const auto* skip=std::getenv("ROOTS_RAX_SKIP_CHAT_PROBE");skip&&std::string_view(skip)=="1")return;
+        if(const auto* skip=roots::rax2::command::get("--skip-chat-probe");skip&&std::string_view(skip)=="1")return;
         // Run once, before the API exposes status. Do not repeatedly
         // parse a Jinja program on every idle status poll. This sample
         // is not request content, so bounded error details are useful.
@@ -449,8 +450,8 @@ public:
             // Initially opt in: full content hashing and archive restore
             // have not yet passed the dense startup throughput gate.
             if(const auto* enabled=std::getenv("ROOTS_RAX_DENSE_PERSIST");enabled&&std::string_view(enabled)=="1"){
-                const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-                const auto* budget=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+                const auto* dir=roots::rax2::command::get("--persist-dir");
+                const auto* budget=roots::rax2::command::get("--operation-memo-mib");
                 if((!dir||std::string_view(dir)!="0")&&(!budget||std::string_view(budget)!="0")){
                     try{
                         if(dir&&*dir)dense_persist_directory_=std::filesystem::u8path(dir)/"dense";
@@ -535,14 +536,14 @@ public:
         std::cout<<"rax_paged_placement=yes gpu_layers="<<paged_gpu_layers_
             <<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers<<std::endl;
         const double model_load_ms=elapsed(start);
-        if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
+        if(const char* setting=roots::rax2::command::get("--prompt-memo-mib")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
             if(limit)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
         }
         {
-            const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
-            const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+            const auto* setting=roots::rax2::command::get("--operation-memo-mib");
+            const auto* package=roots::rax2::command::get("--persist-archive");
             const bool automatic=catalog_.ready_memo&&!(package&&*package)&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
             // The default local owner measures headroom and retains a
@@ -595,7 +596,7 @@ public:
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
-        if(const auto* setting=std::getenv("ROOTS_RAX_PARTIAL_MEMO_MIB")){
+        if(const auto* setting=roots::rax2::command::get("--partial-memo-mib")){
             const auto budget=policy::parse_memo_mib(setting);
             need(budget<=SIZE_MAX,"partial memo addressable extent");
             if(!catalog_.compact&&!roots::rax2::cognition::Trace::path()&&
@@ -632,7 +633,7 @@ public:
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
         // Explicit opt-in until the batch route passes on-device parity.
-        if(const auto* width=std::getenv("ROOTS_RAX_ROUTED_PREFILL_WIDTH");width&&*width)
+        if(const auto* width=roots::rax2::command::get("--routed-prefill-width");width&&*width)
             routed_prefill_width_=decimal(width,1,32);
         if(catalog_.compact)routed_prefill_width_=1;
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),routed_prefill_width_);
@@ -664,8 +665,8 @@ public:
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
 #ifdef _WIN32
-        const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-        const char* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const char* dir=roots::rax2::command::get("--persist-dir");
+        const char* explicit_archive=roots::rax2::command::get("--persist-archive");
         std::string default_dir;
         if(!dir&&(!explicit_archive||!*explicit_archive)){
             if(const auto* local=std::getenv("LOCALAPPDATA")){
@@ -809,10 +810,10 @@ public:
                 // and canonical IGF/Arc service as the dense model.
                 if(kv_owner_&&roots_rax_attention_mesh_enabled()&&dir&&*dir)try{
                     const auto root=std::filesystem::path(dir);
-                    if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
+                    if(const auto* canonical=roots::rax2::command::get("--kv-canonical");
                         canonical&&std::string_view(canonical)=="1")
                         native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
-                    if(const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
+                    if(const auto* setting=roots::rax2::command::get("--segment-memo-mib");
                         setting&&roots_rax_attention_tma_requested()){
                         const auto bytes=policy::parse_memo_mib(setting);
                         if(bytes&&bytes<=SIZE_MAX)
@@ -1489,7 +1490,7 @@ private:
                     "ROOTS_RAX_DENSE_MEMO_STORAGE","ROOTS_RAX_DENSE_MEMO_POLICY",
                     "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
                     "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
-                const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
+                const auto* v=std::string_view(name)=="ROOTS_RAX_OPERATION_MEMO_MIB"?roots::rax2::command::get("--operation-memo-mib"):std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
             }
             if(roots_rax_attention_mesh_enabled())key<<"|attention="<<roots_rax_attention_mesh_identity();
                     else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
@@ -1587,7 +1588,7 @@ private:
         // Keep exact operation/routing memo admission unchanged.
         if((kv_owner_&&!roots::rax2::knowledge::checkpoints_enabled())||dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
-        const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
+        const auto* setting=roots::rax2::command::get("--prompt-memo-mib");
         const auto cap=setting?policy::parse_memo_mib(setting):64*policy::mib;
         if(!cap||cap>SIZE_MAX)return;
         dense_startup_phase("prompt_kv_cache_qualification");
@@ -1629,7 +1630,7 @@ private:
            roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled()){
             stock_memo_reason_="ineligible_route";return;
         }
-        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto* setting=roots::rax2::command::get("--operation-memo-mib");
         const auto budget=setting?policy::parse_memo_mib(setting):64*policy::mib;
         if(!budget){stock_memo_reason_="explicit_zero_budget";return;}
         dense_startup_phase("stock_operation_cache_qualification");
@@ -1694,7 +1695,7 @@ private:
             for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_PREPARED_REUSE",
                     "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_FUSED_GLU","ROOTS_RAX_SPARSE_CACHE_MIB",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT","ROOTS_RAX_FIXED_PROFILE"}){
-                const auto* value=std::getenv(name);key<<'|'<<name<<'='<<(value?value:"default");
+                const auto* value=std::string_view(name)=="ROOTS_RAX_ATTENTION"?roots::rax2::command::get("--attention"):std::getenv(name);key<<'|'<<name<<'='<<(value?value:"default");
             }
             std::string_view build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
@@ -1715,7 +1716,7 @@ private:
         if(dense_memo_)return true;
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return false;
-        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto* setting=roots::rax2::command::get("--operation-memo-mib");
         // Routed-style independent tensor records, bounded initial window.
         // Grow only on real exact reuse.
         const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
@@ -2428,7 +2429,7 @@ private:
             // versus VRAM placement. Preserve existing routed identities.
             try{
                 namespace fs=std::filesystem;
-                const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+                const auto* dir=roots::rax2::command::get("--persist-dir");
                 const auto* local=std::getenv("LOCALAPPDATA");
                 fs::path root=dir&&*dir?fs::u8path(dir):
                     (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"RaxModelCache"/"v1";
@@ -2444,7 +2445,7 @@ private:
                 for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
                     "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT"}){
-                    const auto* value=std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
+                    const auto* value=std::string_view(name)=="ROOTS_RAX_ATTENTION"?roots::rax2::command::get("--attention"):std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
                 }
                 if(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested())
                     key<<"|attention="<<roots_rax_attention_mesh_identity();
@@ -2461,10 +2462,10 @@ private:
                 const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),numerical_build);
                 if(!dir||std::string_view(dir)!="0"){
                     dense_memo_->configure_partition_archive(root/"dense",id);
-                    if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
+                    if(const auto* canonical=roots::rax2::command::get("--kv-canonical");
                         canonical&&std::string_view(canonical)=="1")
                         native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
-                    if(const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
+                    if(const auto* setting=roots::rax2::command::get("--segment-memo-mib");
                         setting&&roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()){
                         const auto bytes=policy::parse_memo_mib(setting);
                         if(bytes&&bytes<=SIZE_MAX)
@@ -2936,7 +2937,7 @@ public:
                 // before admitting real traffic or restoring user records.
                 executor.clear_operations();
                 if(persistent_)try{
-                    const auto* async_setting=std::getenv("ROOTS_RAX_ASYNC_OPERATION_RESTORE");
+                    const auto* async_setting=roots::rax2::command::get("--async-operation-restore");
                     const bool stream_allowed=!(async_setting&&std::string_view(async_setting)=="0");
                     const bool stream_candidate=stream_allowed&&persistent_->has_operation_payload();
                     if(!stream_candidate)executor.restore_operations();
@@ -2953,7 +2954,7 @@ public:
                         }
                     }
                     if(!stream_candidate&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
-                        !(std::getenv("ROOTS_RAX_PERSIST_ARCHIVE")&&*std::getenv("ROOTS_RAX_PERSIST_ARCHIVE"))){
+                        !(roots::rax2::command::get("--persist-archive")&&*roots::rax2::command::get("--persist-archive"))){
                         try{executor.recover_legacy_operations();}
                         catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
                     }
