@@ -5,6 +5,7 @@
 #include "live-runtime-common.h"
 #include "../roots-llama/roots-kv-vmm.h"
 #include "fixture-source.h"
+#include "../roots-llama/roots-model-byte-source.h"
 #include "residency-policy.h"
 #include "adaptive-backfill.h"
 #include "ready-groups.h"
@@ -156,10 +157,10 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         need(first<=last,"page layer range bounds");
         explicit_range=std::make_pair(first,last);
     }
-    out.file_bytes=std::filesystem::file_size(path);
+    out.file_bytes=roots::model_bytes::logical_size(path);
     ggml_context* raw_tensors=nullptr;
     std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
-        gguf_init_from_file(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
+        roots::model_bytes::metadata(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
     std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
     if(explicit_range){

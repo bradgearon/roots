@@ -481,7 +481,7 @@ public:
         const auto* expand=std::getenv("ROOTS_RAX_PAGED_ALL_GPU");
         if(catalog_.auto_budget&&catalog_.elastic_workers&&(!expand||std::string_view(expand)!="0")){
             std::unique_ptr<gguf_context,decltype(&gguf_free)> metadata(
-                gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+                roots::model_bytes::metadata(path,gguf_init_params{true,nullptr}),gguf_free);
             if(metadata){
                 const auto layers=roots::model::describe(metadata.get()).blocks;
                 if(layers&&layers<unsigned(INT32_MAX)&&unsigned(mp.n_gpu_layers)<layers+1){
@@ -1672,7 +1672,7 @@ private:
         });
         try{
             std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
-                gguf_init_from_file(path,gguf_init_params{true,nullptr}),gguf_free);
+                roots::model_bytes::metadata(path,gguf_init_params{true,nullptr}),gguf_free);
             need(meta&&gguf_get_n_tensors(meta.get())<0x7fffffffull,"dense memo tensor directory");
             std::map<std::string,unsigned> ids;
             for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i)
@@ -1866,7 +1866,7 @@ private:
             const bool ram_tight=mem.ram_valid&&(cpu_estimate>mem.ram_available||cpu_estimate>mem.commit_available);
             // File-backed spill remains possible even when RAM cannot hold
             // all CPU weights at once. Don't force eager copies or page locks.
-            if(catalog_.auto_budget&&cpu_blocks&&ram_tight){mp.load_mode=LLAMA_LOAD_MODE_MMAP;}
+            if(catalog_.auto_budget&&cpu_blocks&&ram_tight&&!roots::model_bytes::is_map(path)){mp.load_mode=LLAMA_LOAD_MODE_MMAP;}
             std::cout<<"rax_dense_placement=yes requested_gpu_layers="<<requested_layers
                 <<" auto_fit="<<(catalog_.auto_budget?"yes":"no")<<" gpu_layers="<<dense_gpu_layers_
                 <<" cpu_layers="<<count-dense_gpu_layers_<<" loader_gpu_layers="<<mp.n_gpu_layers

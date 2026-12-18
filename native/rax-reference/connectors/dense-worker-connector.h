@@ -4,6 +4,7 @@
 #include "../../roots-llama/live-paged-weights.h"
 #include "../../roots-llama/model-topology.h"
 #include "gguf.h"
+#include "../../roots-llama/roots-model-byte-source.h"
 #include "../../roots-llama/roots-rct-omit.h"
 #include "../residency-policy.h"
 #include <filesystem>
@@ -100,7 +101,7 @@ inline void worker_decode(Owner& native,DensePager& page,Rax* rax,bool mapped_di
 }
 inline std::vector<std::string> dense_page_catalog(const std::filesystem::path& base,const roots_rct_omit_state& omit){
     const auto path=base.string();
-    std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(gguf_init_from_file(path.c_str(),gguf_init_params{true,nullptr}),gguf_free);
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(roots::model_bytes::metadata(path.c_str(),gguf_init_params{true,nullptr}),gguf_free);
     require(bool(meta),"dense worker metadata");
     const auto structure=roots::model::describe(meta.get());
     require(structure.topology==roots::model::Topology::dense_candidate,"dense worker requires supported dense topology");

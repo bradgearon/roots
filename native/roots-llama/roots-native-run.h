@@ -48,7 +48,7 @@ struct Options {
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
 };
 static void help(){
-    std::cout<<"roots run --model MODEL.gguf [--interactive | --prompt TEXT | --benchmark N]\n"
+    std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
@@ -93,7 +93,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
-    if(o.model.empty())throw std::runtime_error("--model GGUF is required");
+    if(o.model.empty())throw std::runtime_error("--model GGUF or RootsMap is required");
     if(o.interactive&&(o.has_prompt||o.benchmark))throw std::runtime_error("--interactive conflicts with --prompt or --benchmark");
     if(o.has_prompt&&o.prompt.empty())throw std::runtime_error("--prompt requires nonempty text");
     // Never silently generate the benchmark prompt for an ordinary run.
@@ -154,8 +154,8 @@ static ModelPathProbe probe_model_path(const std::wstring& value){
     std::error_code ec;
     result.absolute=fs::absolute(fs::path(value),ec);
     if(ec){result.error="cannot resolve absolute path: "+ec.message()+" ("+std::to_string(ec.value())+")";return result;}
-    if(_wcsicmp(result.absolute.extension().c_str(),L".gguf")){
-        result.error="expected .gguf extension; received "+path_display(result.absolute.extension().wstring());return result;
+    if(_wcsicmp(result.absolute.extension().c_str(),L".gguf")&&_wcsicmp(result.absolute.extension().c_str(),L".rootsmap")){
+        result.error="expected .gguf or .rootsmap extension; received "+path_display(result.absolute.extension().wstring());return result;
     }
     // Readable regular disk files are the actual requirement. Do not
     // reject a usable model solely on std::filesystem's classification
@@ -573,6 +573,11 @@ static int self_test(){
            resolve_model_path(fs::path(L" \t\""+cleanup.model.wstring()+L"\"\r\n"),false)!=expected||
            resolve_model_path(fs::path(cleanup.model.wstring()+wchar_t(0x60)),false)!=expected)
             throw std::runtime_error("native model path normalization regression");
+        const auto mapped=fs::path(std::wstring(name)+L" space.ROOTSMAP");
+        fs::rename(cleanup.model,mapped);cleanup.model=mapped;
+        if(resolve_model_path(mapped,false)!=fs::absolute(mapped)||
+           parse_case({L"roots",L"run",L"--model",mapped.wstring(),L"--elastic-kv"}).model!=mapped)
+            throw std::runtime_error("native RootsMap argument regression");
         auto missing=probe_model_path(cleanup.model.wstring()+L".missing.gguf");
         if(missing.ok||missing.error.find("Win32")==std::string::npos||
            probe_model_path(cleanup.original.wstring()).ok)

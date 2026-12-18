@@ -4,6 +4,7 @@
 // separately qualifies this route before it may serve user requests.
 #include "../roots-llama/roots-stock-memo-hook.h"
 #include "gguf.h"
+#include "../roots-llama/roots-model-byte-source.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -54,7 +55,7 @@ public:
         // Metadata only; no second weights allocation.
         ggml_context* tensors=nullptr;
         std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
-            gguf_init_from_file(path,gguf_init_params{true,&tensors}),gguf_free);
+            roots::model_bytes::metadata(path,gguf_init_params{true,&tensors}),gguf_free);
         std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(tensors,ggml_free);
         if(!meta||!ctx)throw std::runtime_error("stock memo tensor directory");
         std::size_t row_words=0;

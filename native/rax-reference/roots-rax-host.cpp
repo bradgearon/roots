@@ -310,7 +310,7 @@ int main(int argc,char** argv)try{
     if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
-    need(argc==7||verify,"usage: roots-rax-host model.gguf GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
+    need(argc==7||verify,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
     llama_log_set([](ggml_log_level l,const char* s,void*){if(l==GGML_LOG_LEVEL_ERROR||l==GGML_LOG_LEVEL_WARN)std::fputs(s,stderr);},nullptr);
@@ -319,6 +319,8 @@ int main(int argc,char** argv)try{
     ggml_backend_dev_t devices[]={ggml_backend_dev_by_name("CUDA0"),nullptr};
     need(devices[0]&&ggml_backend_dev_type(devices[0])==GGML_BACKEND_DEVICE_TYPE_GPU,"CUDA0 unavailable");
     auto mp=llama_model_default_params();mp.devices=devices;mp.split_mode=LLAMA_SPLIT_MODE_NONE;mp.main_gpu=0;mp.n_gpu_layers=int(layers);
+    if(roots::model_bytes::is_map(argv[1]))
+        std::cout<<"rax_model_storage=rootsmap logical_bytes="<<roots::model_bytes::logical_size(argv[1])<<std::endl;
     ResidentModel model(argv[1],argv[6],mp,capacity,threads,batch);
     auto transport=std::make_shared<LiveTransport>();
     std::thread reader;

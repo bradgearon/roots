@@ -556,3 +556,19 @@ rax-live-probe. It uses the same native graph, omission and packed
 worker backing API rather than reloading a probe for each request.
 See ../rax-reference/README.md for the actual scope and policies.
 The existing roots-llama dense and RootsMap routes remain unchanged.
+
+## Resident RAX from a RootsMap
+
+    .\roots run --model "R:\models\llm\model.gguf.rootsmap" --elastic-kv --interactive --context 8192 --verbose
+
+An ordinary complete ROOTS_STRIPE_1 map supplies the original logical GGUF
+metadata, ordinary tensors and paged expert ranges to the resident host.
+No plan, original GGUF or reconstructed file is required. Packed RCT
+omission maps are not standalone model sources. Do not replace or repair
+an active generation. CPU placement uses eager array reads rather than
+pretending the striped array is one mmap file.
+
+Rebuild roots and roots-rax-host, run roots --self-test-native-run and
+compare a short prompt and retained interactive requests against the matching
+GGUF. Confirm rax_model_storage=rootsmap in verbose output. GPU parity and
+startup performance require qualification on the target machine.

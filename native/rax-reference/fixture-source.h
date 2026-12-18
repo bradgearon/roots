@@ -12,6 +12,9 @@
 #include <system_error>
 #include <utility>
 #include <algorithm>
+#include "../memory-fabric/rootsmap-reader.h"
+#include <memory>
+#include <cctype>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -28,6 +31,7 @@ class Source {
     std::filesystem::path path_;
     bytes length_;
     mutable std::mutex mutex_;
+    std::unique_ptr<roots::memory::rootsmap_reader> map_;
 #ifdef _WIN32
     HANDLE file_=INVALID_HANDLE_VALUE;
     FILETIME stamp_{};
@@ -52,6 +56,7 @@ class Source {
             "; use the original GGUF matching the RFX fixture");
     }
     void check_unlocked()const{
+        if(map_)return; // Immutable shard handles retained by the reader.
 #ifdef _WIN32
         auto i=info();require_size(size(i),"open GGUF size changed during fixture");
         if(CompareFileTime(&i.ftLastWriteTime,&stamp_)!=0)
@@ -65,6 +70,16 @@ class Source {
 public:
     explicit Source(std::filesystem::path path,bytes expected):path_(std::filesystem::absolute(path)),length_(expected){
         if(!length_)throw std::invalid_argument("empty model extent");
+        auto ext=path_.extension().string();
+        for(auto& c:ext)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if(ext==".rootsmap"){
+#ifdef _WIN32
+            map_=std::make_unique<roots::memory::rootsmap_reader>(path_,true,true,4);
+#else
+            map_=std::make_unique<roots::memory::rootsmap_reader>(path_,true,true);
+#endif
+            require_size(map_->size(),"RootsMap logical model size mismatch");return;
+        }
 #ifdef _WIN32
         // Deny new ordinary write/delete opens for the full fixture lifetime.
         // A conflicting existing writer is reported as an OS sharing error,
@@ -98,6 +113,7 @@ public:
     // heat. Exact numeric/KV caches must retain the full content hash.
     std::string routing_profile_identity()const{
         std::lock_guard<std::mutex> lock(mutex_);check_unlocked();
+        if(map_)return {}; // Numeric identity hashes the logical model bytes.
         const auto i=info();
         if(!(i.nFileIndexHigh||i.nFileIndexLow))return {};
         return std::to_string(i.dwVolumeSerialNumber)+":"+std::to_string(i.nFileIndexHigh)+":"+
@@ -112,6 +128,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         check_unlocked();
         if(!n)return;
+        if(map_){map_->read_at(off,dst,static_cast<std::size_t>(n));return;}
         constexpr bytes chunk=8ull*1024*1024;
         auto* out=static_cast<char*>(dst);
 #ifdef _WIN32
