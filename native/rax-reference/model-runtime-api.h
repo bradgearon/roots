@@ -21,6 +21,7 @@
 #include <iomanip>
 #include <functional>
 #include <future>
+#include <random>
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
 #include "rax-persistent-build-id.h"
 #endif
@@ -30,6 +31,55 @@ namespace policy=roots::rax2::policy;
 namespace dense_connector=roots::rax2::dense_connector;
 struct RequestError:std::runtime_error{using std::runtime_error::runtime_error;};
 struct ChatTemplateError:RequestError{using RequestError::RequestError;};
+// Sampling is a request-local consumer of logits, never part of the
+// projection memo, KV identity, or numerical qualification contract.
+inline bool request_sampling_enabled(){
+    const auto* mode=std::getenv("ROOTS_RAX_SAMPLING");
+    return mode&&std::string_view(mode)=="sample";
+}
+inline std::uint32_t request_sampling_seed(){
+    const auto* value=std::getenv("ROOTS_RAX_SEED");
+    if(!value||!*value){
+        auto seed=std::uint32_t(std::random_device{}());
+        return seed==LLAMA_DEFAULT_SEED?0:seed;
+    }
+    std::uint64_t seed=0;
+    for(const char* p=value;*p;++p){
+        if(*p<'0'||*p>'9'||seed>(std::uint64_t(LLAMA_DEFAULT_SEED)-1-unsigned(*p-'0'))/10)
+            throw RequestError("invalid ROOTS_RAX_SEED");
+        seed=seed*10+unsigned(*p-'0');
+    }
+    return std::uint32_t(seed);
+}
+class RequestSampler{
+    std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> chain_{
+        llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free};
+    std::vector<llama_token_data> candidates_;
+public:
+    explicit RequestSampler(std::uint32_t seed){
+        need(bool(chain_),"request sampler initialization");
+        auto add=[&](llama_sampler* sampler){
+            need(sampler!=nullptr,"request sampler component");
+            llama_sampler_chain_add(chain_.get(),sampler);
+        };
+        add(llama_sampler_init_top_k(40));
+        add(llama_sampler_init_temp(0.8f));
+        add(llama_sampler_init_top_p(0.95f,1));
+        add(llama_sampler_init_dist(seed));
+    }
+    Token sample(const float* logits,unsigned nv){
+        need(logits&&nv,"native logits");
+        candidates_.resize(nv);
+        for(unsigned j=0;j<nv;++j){
+            need(std::isfinite(logits[j]),"nonfinite native logits");
+            candidates_[j]={llama_token(j),logits[j],0.f};
+        }
+        llama_token_data_array data{candidates_.data(),candidates_.size(),-1,false};
+        llama_sampler_apply(chain_.get(),&data);
+        need(data.selected>=0&&std::size_t(data.selected)<data.size,"invalid sampled token");
+        return Token(data.data[data.selected].id);
+    }
+};
 inline bool recursive_attention_requested(){
     const auto* setting=std::getenv("ROOTS_RAX_ATTENTION");
     if(!setting||!*setting||std::string_view(setting)=="stock")return false;
@@ -1235,8 +1285,14 @@ private:
     using TokenSink=std::function<void(std::string_view)>;
     Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
                         const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false,bool batch_prefill=false,
-                        roots::rax2::knowledge::Session* knowledge=nullptr){
+                        roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false){
         validate(input,n);
+        std::optional<RequestSampler> sampler;
+        if(sample_request&&!observe&&!roots::rax2::cognition::active){
+            const auto seed=request_sampling_seed();
+            sampler.emplace(seed);
+            std::cout<<"rax_sampling mode=sample seed="<<seed<<" temperature=0.8 top_k=40 top_p=0.95"<<std::endl;
+        }
         const auto attention_before=roots_rax_attention_query();
         roots_rax_mesh_memo_scope segment_scope(segment_memo_?segment_memo_->table():roots::rax2::kv_mesh::memo::Table{});
         const auto segment_before=segment_memo_?segment_memo_->stats():roots::rax2::kv_mesh::memo::Stats{};
@@ -1473,7 +1529,7 @@ private:
         for(unsigned i=0;i<n;++i){
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
-            auto next=Token(top_finite(logits,nv_));
+            auto next=sampler?sampler->sample(logits,nv_):Token(top_finite(logits,nv_));
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
@@ -2610,7 +2666,7 @@ private:
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
                                const Observer& observe={},const TokenSink& sink={},bool retain_chat=false,
-                               roots::rax2::knowledge::Session* knowledge=nullptr){
+                               roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false){
         validate(input,n);
         if(knowledge&&(knowledge->reconsider()||observe||roots::rax2::cognition::Trace::path()||
                 roots::rax2::cognition::bridges::capture_enabled()||
@@ -2634,7 +2690,7 @@ private:
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
         try{
-            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,false,knowledge);
+            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,false,knowledge,sample_request);
         }catch(const RequestError&){
             // Resource refusal occurs before a token begins. Retire the
             // request so a subsequent smaller request remains possible.
@@ -2743,7 +2799,7 @@ public:
         if(measure_delta){recreate_dense_context();dense_rax_->set_delta_tracker(&delta);context_=make_dense_context(capacity_);}
         if(dense_pager_)dense_pager_->reset_counts();
         auto result=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},memo_qualified_&&!measure_delta,sink,!measure_delta,dense_prefill_qualified_&&!measure_delta,knowledge);
+            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},memo_qualified_&&!measure_delta,sink,!measure_delta,dense_prefill_qualified_&&!measure_delta,knowledge,request_sampling_enabled()&&!measure_delta);
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
@@ -2919,7 +2975,7 @@ public:
                         roots::rax2::knowledge::Session* knowledge=nullptr){
         if(knowledge&&roots::rax2::cognition::Trace::path())throw RequestError("live knowledge incompatible with cognition trace");
         auto out=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat,knowledge);
+            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat,knowledge,request_sampling_enabled());
             if(epoch.active_experts()>8)throw RequestError("cognition diagnostic supports up to eight active experts");
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
