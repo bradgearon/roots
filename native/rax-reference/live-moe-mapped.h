@@ -614,12 +614,9 @@ public:
                 const auto record=packet[2*slots+2];
                 need(packet[2*slots+1]<=1&&record<=catalog_.operation_memo_slots&&
                     (!memo_hit||record<catalog_.operation_memo_slots),"operation memo audit");
-                // Guard the production retention invariant before the
-                // dirty slot can be handed to the persistent writer.
-                if(request_active_&&!memo_hit&&record<catalog_.operation_memo_slots&&!operation_slot_turn_.empty()){
-                    const auto at=i*std::size_t(catalog_.operation_memo_slots)+record;
-                    need(operation_slot_turn_[at]==UINT64_MAX,"non-destructive operation memo attempted occupied-slot admission");
-                }
+                // Adaptive admission can replace a cold occupied slot.
+                // The counters below distinguish new slots and overwrites,
+                // and the existing dirty-record writer persists either.
                 ++operation_lookups_;operation_hits_+=memo_hit;
                 if(request_active_&&memo_prefill_){++prefill_operation_lookups_;prefill_operation_hits_+=memo_hit;}
                 if(request_active_&&record<catalog_.operation_memo_slots&&!restored_record_slots_.empty()){

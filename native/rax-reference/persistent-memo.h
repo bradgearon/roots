@@ -725,7 +725,7 @@ inline std::vector<fs::path> legacy_operation_archives(const fs::path& current,
 struct OperationOwnerRef {
     std::string identity;
     unsigned slots=0;
-    std::string compatibility;
+    std::string compatibility; // legacy field; current writers store a structural schema ID
     explicit operator bool()const noexcept{return slots!=0;}
 };
 inline bool valid_operation_identity(std::string_view id){
@@ -760,8 +760,12 @@ public:
         if(!ref||!valid_operation_identity(ref.identity)||!valid_operation_identity(ref.compatibility))
             throw std::invalid_argument("RAX operation owner pin");
         if(const auto old=read();old){
-            if(old.identity==ref.identity&&old.slots==ref.slots&&old.compatibility==ref.compatibility)return;
-            if(!replace)throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
+            if(old.identity==ref.identity&&old.slots==ref.slots){
+                if(old.compatibility==ref.compatibility)return;
+                // Same archive and capacity: metadata-only upgrade.
+                // The caller opens the archive before updating the pin.
+            }else if(!replace)
+                throw std::runtime_error("RAX operation owner already pinned; refusing to fork cache");
         }
         Record record{};record[0]=magic;record[1]=ref.slots;
         std::memcpy(record.data()+2,ref.identity.data(),64);

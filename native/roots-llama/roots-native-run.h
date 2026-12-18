@@ -51,7 +51,6 @@ static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
-        <<"  --accept-cache-upgrade  Rebind the existing pinned archive once after a known-compatible update.\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
@@ -406,7 +405,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
     Environment settings;
-    if(o.accept_cache_upgrade)settings.set(L"ROOTS_RAX_ACCEPT_CACHE_UPGRADE",L"1");
+    // Legacy --accept-cache-upgrade is accepted as a no-op.
+    // The pinned operation owner is build-independent.
     if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
     // Unspecified budget is owned by the native adaptive policy.
     // Do not synthesize a fixed ceiling or override explicit zero.

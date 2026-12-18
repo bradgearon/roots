@@ -1,24 +1,30 @@
-# RAX operation archive upgrades
+# Model-owned RAX operation archives
 
-A linked library fingerprint is not proof that an archive is corrupt.
-The runtime now distinguishes binary identity (legacy/diagnostics) from
-the routed operation contract. The in-tree runtime contract hashes the
-CUDA source, recursively included local dependencies, generated kernel
-inputs, compiler configuration and selected host dispatch sources.
-Changes to the diagnostic-only retry helper or incidental library bytes
-do not rekey the contract. Other linked numerical libraries and prebuilt
-RAX libraries still use conservative binary hashes.
+Local pinned routed operation caches are independent of compiler, linked
+library, driver-build and kernel-source fingerprints. An existing owner
+selects its original archive identity and capacity. No build approval,
+synthetic verification or extra restore pass is performed.
 
-Old pins have no source contract. If their legacy compatibility matches
-the current exact binary, they migrate automatically. Otherwise, for a
-known-compatible update only, run the same model command once with
---accept-cache-upgrade (direct hosts can use ROOTS_RAX_ACCEPT_CACHE_UPGRADE=1).
-This keeps the exact same pinned archive and slots; it does not select
-an unrelated file or create a replacement. The new pin is written only
-after the existing archive header and all indexed record integrity checks
-pass. This is an explicit compatibility assertion, not mathematical
-requalification of every cached output. Do not use it after weight,
-arithmetic, key layout, or incompatible kernel policy changes.
+The V1 owner record retains its original physical format. Its former
+compatibility fingerprint field is now a structural schema ID. Existing
+V1 owners automatically update that metadata after ordinary archive open,
+retaining the same archive path and payloads. Fresh archives use the
+model/source-and-geometry schema identity; legacy lookup remains available
+for unpinned installations.
 
-Subsequent launches need no flag when the operation contract is unchanged.
-The numerical build hash remains available to other cache types.
+Model source generation and ordered projection geometry still identify
+the owner. Normal header/extent checks, record integrity and exact
+activation/ordered expert-ID equality remain part of reading data.
+Reusing records after arithmetic changes can yield stale numerical
+results; the runtime no longer attempts to detect such changes by build
+fingerprint for these pinned archives.
+
+Future serialized record layout changes require a versioned converter.
+Supported older formats may then be upgraded automatically. Unknown
+formats must be preserved rather than reinterpreted. No new record
+layout was introduced by this change. Other cache types retain their
+existing policies.
+
+The adaptive retention policy can overwrite cold occupied slots.
+The old host-side empty-only assertion has been removed. Normal bounds,
+status, overwrite accounting and dirty-record publication still apply.

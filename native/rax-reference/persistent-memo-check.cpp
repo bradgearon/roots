@@ -117,9 +117,8 @@ int main()try{
             bool refused=false;
             try{owner.pin({id,16,selected.compatibility});}catch(const std::exception&){refused=true;}
             need(refused&&owner.read().slots==8);
-            refused=false;
-            try{owner.pin({id,8,std::string(64,'c')});}catch(const std::exception&){refused=true;}
-            need(refused&&owner.read().compatibility==selected.compatibility);
+            owner.pin({id,8,std::string(64,'c')});
+            need(owner.read().compatibility==std::string(64,'c')&&owner.read().identity==id&&owner.read().slots==8);
         }
         {
             persist::OperationOwner owner(locator);
