@@ -49,11 +49,11 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         var output=new List<string>();
         var valueFlags=new HashSet<string>(StringComparer.Ordinal){
             "--attention","--routed-prefill-width","--mesh-tma-mma","--segment-memo-mib",
-            "--operation-memo-mib","--partial-memo-mib","--prompt-memo-mib","--persist-dir","--persist-archive","--rax-host"
+            "--operation-memo-mib","--partial-memo-mib","--prompt-memo-mib","--persist-dir","--persist-archive","--reuse-archive","--rax-host"
         };
         var switches=new HashSet<string>(StringComparer.Ordinal){
             "--async-operation-restore","--no-async-operation-restore","--kv-index","--kv-canonical",
-            "--mesh-tma","--mesh-trace","--mesh-residency","--no-mesh-residency"
+            "--mesh-tma","--mesh-trace","--mesh-residency","--no-mesh-residency","--accept-cache-upgrade"
         };
         for(int i=0;i<args.Length;i++){
             string raw=args[i];int eq=raw.IndexOf('=');string key=eq<0?raw:raw[..eq];
