@@ -160,6 +160,10 @@ class ResidentModel {
     roots::rax2::persist::Store* routing_store()const noexcept{
         return routing_persistent_?routing_persistent_.get():persistent_.get();
     }
+    std::unique_ptr<roots::rax2::persist::OperationOwner> operation_owner_;
+    roots::rax2::persist::OperationOwnerRef operation_owner_ref_;
+    std::filesystem::path operation_owner_root_;
+    bool operation_owner_explicit_=false;
     std::filesystem::path operation_import_archive_;
     std::string operation_family_identity_;
     unsigned operation_import_slots_=0;
@@ -294,6 +298,111 @@ class ResidentModel {
             std::cerr<<"rax_chat_template_probe=no renderer=pinned_jinja detail="<<detail<<std::endl;
         }
     }
+#ifdef _WIN32
+    // Resolve the owner before allocating its mapped RAM table. The
+    // stable locator uses the immutable source handle identity plus
+    // numerical build, ordered tensor geometry and arithmetic policy.
+    // Launch mode, context, thread counts, GPU pool and RAM pressure
+    // are not owner identity. Existing archive IDs remain unchanged.
+    void select_operation_owner(const char* selection,const llama_model_params& mp,unsigned context,
+            std::size_t stride,unsigned& slots,std::uint64_t available,bool memory_known,
+            bool explicit_budget,std::uint64_t budget){
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+        namespace persist=roots::rax2::persist;
+        namespace fs=std::filesystem;
+        if(memo_||!slots||!catalog_.ready_memo)return;
+        const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        if(package&&*package)return;
+        const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+        if(dir&&std::string_view(dir)=="0")return;
+        if(dir&&*dir)operation_owner_root_=fs::path(dir);
+        else if(const auto* local=std::getenv("LOCALAPPDATA"))
+            operation_owner_root_=fs::path(local)/"Roots"/"RaxModelCache"/"v1";
+        if(operation_owner_root_.empty())return;
+        const auto file_key=source_->routing_profile_identity();
+        if(file_key.empty())return;
+        const std::string_view build=persist::numerical_build_id;
+        int driver=0,version=0,device=0;cudaDeviceProp props{};
+        ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
+        ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+        const auto* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
+        const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
+        std::ostringstream arithmetic;
+        for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
+            const auto* value=std::getenv(env);arithmetic<<'|'<<env<<'='<<(value?value:"default");
+        }
+        for(const auto& spec:catalog_.specs)arithmetic<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
+        arithmetic<<"|resident-sequence-abi=1|ordered-routed-input-abi=1";
+        if(roots_rax_attention_mesh_enabled())arithmetic<<"|attention="<<roots_rax_attention_mesh_identity();
+        else if(roots_rax_attention_enabled())arithmetic<<"|attention=recursive-v2-parallel";
+        const auto suffix=arithmetic.str();
+        std::ostringstream owner_key;
+        owner_key<<"RAX-OPERATION-OWNER-V2|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor
+            <<'|'<<predictive<<'|'<<catalog_.compact<<'|'<<stride<<suffix;
+        const auto locator=persist::routing_identity(file_key,owner_key.str(),build);
+        const auto owner_dir=operation_owner_root_/"operation-owner-v2"/locator;
+        fs::create_directories(owner_dir);
+        operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
+        auto chosen=operation_owner_->read();
+        const bool already_pinned=bool(chosen);
+        // Recovery is deliberately explicit: old opaque archive IDs
+        // cannot prove model/build compatibility from file size alone.
+        // Only a user-selected known-good archive can override the pin.
+        if(const auto* reuse=std::getenv("ROOTS_RAX_REUSE_ARCHIVE");reuse&&*reuse){
+            const fs::path candidate(reuse);
+            const auto slot_name=candidate.parent_path().filename().string();
+            need(slot_name.starts_with("slots-"),"ROOTS_RAX_REUSE_ARCHIVE requires an operation slots-N/model.rax archive");
+            chosen={candidate.parent_path().parent_path().filename().string(),
+                decimal(std::string_view(slot_name).substr(6),1,UINT32_MAX)};
+            need(fs::is_regular_file(candidate)&&fs::equivalent(candidate,persist::operation_archive_path(operation_owner_root_,chosen)),
+                "ROOTS_RAX_REUSE_ARCHIVE must identify an existing archive under the configured cache root");
+            operation_owner_explicit_=true;
+            std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
+        }
+        if(!chosen){
+            // Bootstrap against the original full-content identity so
+            // an existing cache is opened in place, not copied/rekeyed.
+            auto old_key=[&](unsigned archive_context){
+                std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<archive_context<<'|'<<threads_<<'|'<<batch_threads_
+                    <<'|'<<mp.n_gpu_layers<<"|0|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
+                key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+                key<<suffix;return key.str();
+            };
+            // Honor the prior context-only alias when present.
+            const auto alias_id=persist::routing_identity(file_key,old_key(0),"operation-context-alias-v1|"+std::string(build));
+            const auto alias=operation_owner_root_/"operation-context-v1"/alias_id;
+            unsigned archive_context=context,prior_context=0;
+            std::error_code ec;
+            for(fs::directory_iterator it(alias,ec),end;!ec&&it!=end;it.increment(ec)){
+                const auto name=it->path().filename().string();
+                if(!name.starts_with("context-"))continue;
+                try{const auto n=decimal(std::string_view(name).substr(8),1,UINT32_MAX);
+                    if(!prior_context||n<prior_context)prior_context=n;
+                }catch(const std::exception&){}
+            }
+            if(prior_context)archive_context=prior_context;
+            const auto id=persist::identity(*source_,catalog_.file_bytes,
+                old_key(archive_context)+"|operation-capacity-family-v1|kv=0",build);
+            const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
+            chosen=persist::find_operation_owner(operation_owner_root_,id,slots,catalog_.file_bytes,
+                catalog_.specs.size(),stride,geometry.profile_bytes());
+            if(!chosen)chosen={id,slots};
+        }
+        const auto path=persist::operation_archive_path(operation_owner_root_,chosen);
+        if((already_pinned||operation_owner_explicit_)&&!fs::is_regular_file(path))
+            throw std::runtime_error("pinned RAX archive missing; refusing to create an empty replacement: "+path.string());
+        const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
+        if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
+            throw std::runtime_error("existing RAX operation archive requires "+std::to_string(bytes)+
+                " bytes of mapped RAM; refusing to create a smaller cache. Free RAM or increase the explicit memo budget.");
+        operation_owner_ref_=chosen;
+        slots=chosen.slots;
+        std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
+            <<" archive_exists="<<(fs::is_regular_file(path)?"yes":"no")<<" slots_per_tensor="<<slots
+            <<" locator="<<locator<<" path="<<path<<std::endl;
+#endif
+    }
+#endif
     void build_reference(){
         backing_->with_pool(0,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes){
             StockKernelExecutor oracle(catalog_,context,spans);
@@ -576,7 +685,10 @@ public:
                 const auto seed=measured_adaptive?std::min(limit,allowance):limit;
                 const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
                     catalog_.specs.size(),stride,capacity,!measured_adaptive);
-                const auto slots=fit.slots;
+                auto slots=fit.slots;
+#ifdef _WIN32
+                select_operation_owner(selection,mp,capacity,stride*4,slots,available,memory.ram_valid,setting!=nullptr,limit);
+#endif
                 catalog_.operation_memo_target_slots=fit.target_slots;
                 catalog_.operation_memo_pressure_limited=fit.pressure_limited||(memory.ram_valid&&
                     std::uint64_t(slots)*stride*4*catalog_.specs.size()>allowance);
@@ -753,7 +865,7 @@ public:
                 // context; exact model/build identity is still computed.
                 unsigned archive_context=capacity_;
                 std::filesystem::path operation_alias;
-                if(family&&!memo_&&!hint_key.empty()&&dir&&*dir){
+                if(family&&!operation_owner_ref_&&!memo_&&!hint_key.empty()&&dir&&*dir){
                     const auto alias_id=roots::rax2::persist::routing_identity(hint_key,
                         make_key(0,0),"operation-context-alias-v1|"+std::string(numerical_build));
                     operation_alias=std::filesystem::path(dir)/"operation-context-v1"/alias_id;
@@ -772,10 +884,13 @@ public:
                 const auto key=make_key(catalog_.operation_memo_slots,archive_context);
                 const auto family_key=family?make_key(0,archive_context)+"|operation-capacity-family-v1|kv="+
                     std::to_string(memo_?memo_->limit():0):key;
-                const auto id=hint_only?roots::rax2::persist::routing_identity(hint_key,key,numerical_build):
+                const auto id=operation_owner_ref_?operation_owner_ref_.identity:
+                    hint_only?roots::rax2::persist::routing_identity(hint_key,key,numerical_build):
                     roots::rax2::persist::identity(*source_,catalog_.file_bytes,family_key,numerical_build);
                 auto cache_dir=dir&&*dir?std::filesystem::path(dir)/id:std::filesystem::path{};
-                if(family){
+                if(operation_owner_ref_){
+                    cache_dir=roots::rax2::persist::operation_archive_path(operation_owner_root_,operation_owner_ref_).parent_path();
+                }else if(family){
                     operation_family_identity_=id;
                     const auto root=cache_dir;
                     cache_dir/="slots-"+std::to_string(catalog_.operation_memo_slots);
@@ -805,6 +920,10 @@ public:
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
+                if(operation_owner_&&operation_owner_ref_){
+                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_);
+                    std::cout<<"rax_operation_owner_pinned=yes archive="<<persistent_->archive_path()<<std::endl;
+                }
                 if(!operation_alias.empty()){
                     std::error_code alias_error;
                     std::filesystem::create_directories(operation_alias/("context-"+std::to_string(archive_context)),alias_error);
@@ -835,7 +954,7 @@ public:
                 std::cout<<"rax_persistent_archive_path "<<persistent_->archive_path()<<std::endl;
             }catch(const std::exception& e){
                 persistent_.reset();
-                if(explicit_owner)throw; // never silently discard a selected package
+                if(explicit_owner||operation_owner_ref_)throw; // never silently discard a selected/pinned archive
                 std::cerr<<"rax_persistent_cache=no reason=initialization_failed detail="<<e.what()<<std::endl;
             }
         }
