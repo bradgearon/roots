@@ -85,6 +85,19 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
+    using RestoreBlock=roots::rax2::persist::IndexedArchive::OperationBlock;
+    std::future<RestoreBlock> restore_job_;
+    std::uint64_t restore_next_=0,restore_conflicts_=0;
+    bool restore_active_=false;
+    void launch_restore_block(){
+        const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+        const auto first=restore_next_;
+        const auto count=std::max<std::size_t>(1,(8ull<<20)/stride);
+        auto* store=persistent_;
+        restore_job_=std::async(std::launch::async,[store,first,count]{
+            return store->read_operation_block(first,count);
+        });
+    }
     std::vector<unsigned char> predicted_,prefetch_intent_;
     std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
     std::size_t operation_layer_bytes_=0;
@@ -372,11 +385,17 @@ public:
             <<" elastic_pool="<<(catalog_.elastic?"yes":"no")<<" pool_segments="<<segments_.size()
             <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_<<std::endl;
     }
-    ~MappedExecutor()override{cleanup();}
+    ~MappedExecutor()override{
+        // A staging worker owns no GPU addresses. Join it before the
+        // archive or executor lease can disappear, even on exceptions.
+        if(restore_job_.valid())restore_job_.wait();
+        cleanup();
+    }
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
     void memo_prefill(bool value)override{memo_prefill_=value;}
     void begin_token()override{
         need(!active_,"previous mapped token not retired");
+        poll_operation_restore();
         service_promotions(true);
         active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
@@ -725,6 +744,67 @@ public:
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
         seed_restored_priorities();
     }
+    bool start_operation_restore(){
+        if(!persistent_||!operation_host_||!operation_scores_||!persistent_->has_operation_payload())return false;
+        need(!active_&&!restore_active_,"operation staging start boundary");
+        restore_next_=restore_conflicts_=0;restore_active_=true;
+        try{launch_restore_block();}catch(...){restore_active_=false;throw;}
+        std::cout<<"rax_operation_restore_stream=yes phase=started block_mib=8 concurrent_inference=yes"<<std::endl;
+        return true;
+    }
+    void poll_operation_restore(bool wait=false){
+        if(!restore_active_)return;
+        need(!active_,"operation restore publication requires retired graph");
+        if(!wait&&restore_job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        try{
+            auto block=restore_job_.get();
+            const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+            const auto total=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
+            need(block.first==restore_next_&&block.count&&block.count<=total-block.first,
+                "operation restore block extent");
+            restore_next_+=block.count;
+            // Start the next I/O while publishing this verified block.
+            if(restore_next_<total)launch_restore_block();
+            std::vector<std::uint32_t> scores(block.count),fingerprints(block.count);
+            ck(cudaMemcpy(scores.data(),operation_scores_+block.first,block.count*4,cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(fingerprints.data(),operation_fingerprints_+block.first,block.count*4,cudaMemcpyDeviceToHost));
+            std::uint64_t published=0;
+            for(std::size_t i=0;i<block.count;++i)if(block.valid[i]){
+                auto* dest=operation_host_+(block.first+i)*stride;
+                std::uint32_t existing=0,fp=0;
+                std::memcpy(&existing,dest,4);
+                // Newly generated records win, including dirty records
+                // whose retention score has aged to zero.
+                if(existing||fingerprints[i]){++restore_conflicts_;continue;}
+                const auto* source=block.data.data()+i*stride;
+                std::memcpy(&fp,source,4);
+                std::memcpy(dest,source,stride);
+                fingerprints[i]=fp;scores[i]=roots::rax2::operation_memo::key_priority(fp);
+                ++published;
+            }
+            if(published){
+                ck(cudaMemcpy(operation_scores_+block.first,scores.data(),block.count*4,cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(operation_fingerprints_+block.first,fingerprints.data(),block.count*4,cudaMemcpyHostToDevice));
+            }
+            persistent_->note_operation_block(block.report,published);
+            if(restore_next_==total){
+                restore_active_=false;
+                std::cout<<"rax_operation_restore_stream=yes phase=complete restored_records="<<persistent_->op_restored()
+                    <<" preserved_live_records="<<restore_conflicts_<<std::endl;
+            }
+        }catch(const std::exception& e){
+            if(restore_job_.valid())restore_job_.wait();
+            restore_active_=false;
+            std::cerr<<"rax_operation_restore_stream=no reason="<<e.what()<<std::endl;
+        }
+    }
+    void stop_operation_restore(){
+        // Do not delay process exit by scanning the entire remaining archive.
+        if(restore_active_)poll_operation_restore(true);
+        if(restore_job_.valid())restore_job_.wait();
+        if(restore_active_)std::cout<<"rax_operation_restore_stream=yes phase=stopped next_record="<<restore_next_<<std::endl;
+        restore_active_=false;
+    }
     std::uint64_t operation_stores()const noexcept{return operation_stores_;}
     std::uint64_t operation_admission_rejections()const noexcept{return operation_admission_rejections_;}
     std::uint64_t prefill_operation_hits()const noexcept{return prefill_operation_hits_;}
@@ -829,7 +909,7 @@ public:
             <<" imported_records="<<imported_operations_<<" source_retained=yes"<<std::endl;
     }
     void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
-        if(!persistent_||!operation_host_||active_)return;
+        if(!persistent_||!operation_host_||active_||restore_active_)return;
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         for(auto i=dirty_records_.begin();i!=dirty_records_.end();){
             if(!drain&&stride>budget)break;
@@ -1036,6 +1116,7 @@ public:
     // preserve its slots for observed demand, not arbitrary prefetch.
     void idle_backfill(){
         need(!active_,"idle backfill during token");
+        poll_operation_restore();
         service_promotions(false);
         rebalance();ready_refill();
         try{persist_operations();}catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_idle_checkpoint\n";}
