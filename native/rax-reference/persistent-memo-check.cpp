@@ -121,6 +121,26 @@ int main()try{
             need(serial.indexed==parallel.indexed&&serial.rejected==parallel.rejected&&
                 serial.unreadable_index_words==parallel.unreadable_index_words);
             need(actual[100*record_bytes]==0x5a&&actual[4096*record_bytes]==0x5a);
+            // Stream the same on-disk records in bounded immutable
+            // blocks. A live inference record at slot 4095 must win.
+            persist::Bytes streamed(records*record_bytes,0);
+            std::fill_n(streamed.data()+4095*record_bytes,record_bytes,std::uint8_t(77));
+            std::uint64_t published=0,conflicts=0,indexed=0,rejected=0;
+            for(std::uint64_t first=0;first<records;){
+                auto pending=std::async(std::launch::async,[&archive,first]{return archive.read_operation_block(first,1024);});
+                auto block=pending.get();
+                need(block.first==first&&block.count&&block.count<=1024);
+                indexed+=block.report.indexed;rejected+=block.report.rejected;
+                for(std::size_t i=0;i<block.count;++i)if(block.valid[i]){
+                    auto* target=streamed.data()+(first+i)*record_bytes;
+                    if(target[0]){++conflicts;continue;}
+                    std::memcpy(target,block.data.data()+i*record_bytes,record_bytes);++published;
+                }
+                first+=block.count;
+            }
+            need(indexed==serial.indexed&&rejected==serial.rejected);
+            need(published==visited-1&&conflicts==1&&streamed[4095*record_bytes]==77);
+            need(streamed[4096*record_bytes]==0&&streamed[8999*record_bytes]==23);
         }
         std::cout<<"rax_parallel_operation_restore=validated sparse_and_corrupt_slots=yes exact_bytes=yes\n";
     }
