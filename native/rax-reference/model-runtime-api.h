@@ -318,11 +318,11 @@ class ResidentModel {
         namespace persist=roots::rax2::persist;
         namespace fs=std::filesystem;
         if(memo_||!slots||!catalog_.ready_memo)return;
-        const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const auto* package=roots::rax2::command::get("--persist-archive");
         if(package&&*package)return;
         const auto identity_start=Clock::now();
         std::uint64_t source_scan_bytes=0;
-        const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+        const auto* dir=roots::rax2::command::get("--persist-dir");
         if(dir&&(!*dir||std::string_view(dir)=="0"))return;
         if(dir&&*dir)operation_owner_root_=fs::path(dir);
         else if(const auto* local=std::getenv("LOCALAPPDATA"))
@@ -359,8 +359,7 @@ class ResidentModel {
         }
         const auto legacy_compatibility=persist::routing_identity(file_key,compatibility_key.str(),build);
         const auto compatibility=persist::routing_identity(file_key,compatibility_key.str(),persist::operation_contract_id);
-        const auto* accept=std::getenv("ROOTS_RAX_ACCEPT_CACHE_UPGRADE");
-        const bool accept_upgrade=accept&&std::string_view(accept)=="1";
+        const bool accept_upgrade=roots::rax2::command::enabled("--accept-cache-upgrade");
         const auto owner_dir=operation_owner_root_/"operation-owner-v3"/locator;
         fs::create_directories(owner_dir);
         operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
@@ -369,15 +368,15 @@ class ResidentModel {
         // Recovery is deliberately explicit: old opaque archive IDs
         // cannot prove model/build compatibility from file size alone.
         // Only a user-selected known-good archive can override the pin.
-        if(const auto* reuse=std::getenv("ROOTS_RAX_REUSE_ARCHIVE");reuse&&*reuse){
+        if(const auto* reuse=roots::rax2::command::get("--reuse-archive");reuse&&*reuse){
             need(!accept_upgrade,"select either a pinned cache upgrade or an explicit archive, not both");
             const fs::path candidate(reuse);
             const auto slot_name=candidate.parent_path().filename().string();
-            need(slot_name.starts_with("slots-"),"ROOTS_RAX_REUSE_ARCHIVE requires an operation slots-N/model.rax archive");
+            need(slot_name.starts_with("slots-"),"--reuse-archive requires an operation slots-N/model.rax archive");
             chosen={candidate.parent_path().parent_path().filename().string(),
                 decimal(std::string_view(slot_name).substr(6),1,UINT32_MAX)};
             need(fs::is_regular_file(candidate)&&fs::equivalent(candidate,persist::operation_archive_path(operation_owner_root_,chosen)),
-                "ROOTS_RAX_REUSE_ARCHIVE must identify an existing archive under the configured cache root");
+                "--reuse-archive must identify an existing archive under the configured cache root");
             operation_owner_explicit_=true;
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
@@ -600,6 +599,8 @@ public:
         (void)policy::runtime_limits(limits_,rule_);
         cognition_model_=std::filesystem::u8path(path).filename().string();
         if(catalog_.fixed_resident()){
+            need(!roots::rax2::command::enabled("--accept-cache-upgrade")&&!roots::rax2::command::get("--reuse-archive"),
+                "cache upgrade/reuse currently applies to pinned routed operation archives only");
 #ifdef _WIN32
             // Open the immutable source before loading weights. Exact
             // records use full content identity, never the cheap route hint.
@@ -755,6 +756,8 @@ public:
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
+        if(roots::rax2::command::enabled("--accept-cache-upgrade")||roots::rax2::command::get("--reuse-archive"))
+            need(bool(operation_owner_ref_),"cache upgrade/reuse requires a selected routed operation owner (no prompt memo, disabled persistence or zero operation budget)");
         if(const auto* setting=roots::rax2::command::get("--partial-memo-mib")){
             const auto budget=policy::parse_memo_mib(setting);
             need(budget<=SIZE_MAX,"partial memo addressable extent");
@@ -926,8 +929,15 @@ public:
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{});
-                if(operation_owner_&&operation_owner_ref_&&!operation_owner_rebind_){
-                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_);
+                if(operation_owner_&&operation_owner_ref_){
+                    // Store has opened the original archive under its old
+                    // identity and validated its complete format/geometry
+                    // header. Rebind only the owner reference, never the
+                    // archive header or the records. Explicit approval is
+                    // scoped to this owner, not a global check bypass.
+                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_||operation_owner_rebind_);
+                    if(operation_owner_rebind_)
+                        std::cout<<"rax_operation_owner_upgrade=accepted existing_archive=yes archive="<<persistent_->archive_path()<<std::endl;
                     std::cout<<"rax_operation_owner_pinned=yes archive="<<persistent_->archive_path()<<std::endl;
                 }
                 if(!operation_alias.empty()){
