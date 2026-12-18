@@ -384,7 +384,25 @@ int main(int argc,char** argv)try{
             diverged|=a!=c;non_greedy|=a!=0;
         }
         need(diverged&&non_greedy,"request sampling diversity");
-        std::cout<<"rax_verify_sampling=yes fixed_seed_reproducible=yes different_seed_diverges=yes"<<std::endl;
+        AnchoredSampler anchored(0,512),same(3,512),later(1,512);
+        auto eligible=[](Token t){return t>=0&&t<8;};
+        unsigned branches=0;
+        for(unsigned i=0;i<512;++i){
+            const auto a=anchored.choose(logits.data(),unsigned(logits.size()),i,Token(0),eligible);
+            const auto b=same.choose(logits.data(),unsigned(logits.size()),i,Token(0),eligible);
+            const auto c=later.choose(logits.data(),unsigned(logits.size()),i,Token(0),eligible);
+            need(a==b,"anchored variant must be independent of unused seed entropy");
+            need(a==Token(i==64?1:0)&&c==Token(i==128?1:0),"anchored branch position and greedy continuation");
+            branches+=a!=0;
+        }
+        need(branches==1&&anchored.diverged(),"anchored single divergence");
+        const std::array<float,2> confident{5.f,0.f};
+        AnchoredSampler guarded(0,512);
+        need(guarded.choose(confident.data(),2,64,Token(0),eligible)==0&&!guarded.diverged(),
+            "anchored sampler must preserve confident predictions");
+        anchored.restart();
+        need(!anchored.diverged(),"anchored request restart");
+        std::cout<<"rax_verify_sampling=yes fixed_seed_reproducible=yes different_seed_diverges=yes anchored_prefix=yes single_divergence=yes stable_variant=yes confidence_guard=yes"<<std::endl;
         return 0;
     }
     if((argc==4||argc==5)&&std::string_view(argv[1])=="--verify-model-cache")
