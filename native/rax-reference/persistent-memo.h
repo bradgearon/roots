@@ -787,7 +787,13 @@ inline bool valid_operation_identity(std::string_view id){
 }
 inline fs::path operation_archive_path(const fs::path& root,const OperationOwnerRef& ref){
     if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner reference");
-    return root/ref.identity/("slots-"+std::to_string(ref.slots))/"model.rax";
+    const auto family=root/ref.identity;
+    const auto nested=family/("slots-"+std::to_string(ref.slots))/"model.rax";
+    // Older builds wrote the same v1 archive directly under the identity.
+    // Never relocate or rewrite it. Store still checks the complete header.
+    const auto flat=family/"model.rax";
+    if(!fs::exists(nested)&&fs::is_regular_file(flat))return flat;
+    return nested;
 }
 class OperationOwner {
     static constexpr std::uint64_t magic=0x32524e574f584152ull;
