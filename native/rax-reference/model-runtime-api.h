@@ -372,9 +372,24 @@ class ResidentModel {
             need(!accept_upgrade,"select either a pinned cache upgrade or an explicit archive, not both");
             const fs::path candidate(reuse);
             const auto slot_name=candidate.parent_path().filename().string();
-            need(slot_name.starts_with("slots-"),"--reuse-archive requires an operation slots-N/model.rax archive");
-            chosen={candidate.parent_path().parent_path().filename().string(),
-                decimal(std::string_view(slot_name).substr(6),1,UINT32_MAX)};
+            need(candidate.filename()=="model.rax"&&fs::is_regular_file(candidate),"--reuse-archive requires an existing model.rax");
+            if(slot_name.starts_with("slots-")){
+                chosen={candidate.parent_path().parent_path().filename().string(),
+                    decimal(std::string_view(slot_name).substr(6),1,UINT32_MAX)};
+            }else{
+                // Pre-capacity-family layout: obtain the slot count from
+                // the v1 header, not from the length of the archive.
+                persist::IndexedArchive::Header h{};
+                std::ifstream f(candidate,std::ios::binary);
+                const auto projections=catalog_.specs.size();
+                need(bool(f.read(reinterpret_cast<char*>(h.data()),sizeof(h)))&&
+                    h[0]==persist::IndexedArchive::magic&&h[1]==1&&
+                    h[22]==persist::checksum(h.data(),sizeof(h)-8)&&
+                    projections&&h[2]&&h[2]%projections==0&&h[2]/projections<=UINT32_MAX&&
+                    h[3]==stride&&h[4]==0&&h[13]==catalog_.file_bytes,
+                    "legacy operation archive layout does not match this model");
+                chosen={slot_name,unsigned(h[2]/projections)};
+            }
             need(fs::is_regular_file(candidate)&&fs::equivalent(candidate,persist::operation_archive_path(operation_owner_root_,chosen)),
                 "--reuse-archive must identify an existing archive under the configured cache root");
             operation_owner_explicit_=true;
