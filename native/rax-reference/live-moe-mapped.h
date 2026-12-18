@@ -23,7 +23,7 @@ class MappedExecutor final:public Executor {
     std::vector<rt::ExpertRegion> ram_table_;
     roots::rax2::backfill::Slots slots_ledger_;
     bool request_active_=false,rebalance_due_=false,profile_refresh_due_=true;
-    unsigned profile_checkpoint_tokens_=0,operation_checkpoint_tokens_=0;
+    unsigned profile_checkpoint_tokens_=0;
     std::uint64_t operation_stores_=0,operation_admission_rejections_=0;
     std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
     bool memo_prefill_=false;
@@ -653,16 +653,12 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
-        // Send small retired operation batches to the existing writer
-        // while generation is in progress. Previously only request/exit
-        // boundaries submitted these records, so an interrupted long
-        // completion could preserve routing heat but lose exact records.
-        // Avoid copying megabytes of mapped cache records during
-        // latency-sensitive prefill. Persistence is not lookup admission.
-        if(request_active_&&!memo_prefill_&&persistent_&&operation_host_&&
-            !dirty_records_.empty()&&++operation_checkpoint_tokens_>=128){
-            operation_checkpoint_tokens_=0;
-            try{persist_operations(false,32ull*1024*1024);}
+        // Publish retired records immediately, including prefill. Only
+        // immutable CPU snapshots cross to the disk worker; do not wait
+        // for queue space or disk IO on the decoder thread.
+        // A bounded copy budget keeps a backlog from monopolizing a token.
+        if(request_active_&&persistent_&&operation_host_&&!dirty_records_.empty()){
+            try{persist_operations(false,4ull*1024*1024);}
             catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
         }
         // The route memo exists from the first observed token. Periodic
@@ -912,7 +908,7 @@ public:
             ready_->begin();
         }
         request_active_=true;
-        operation_checkpoint_tokens_=0;memo_prefill_=true;
+        memo_prefill_=true;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);
