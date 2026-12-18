@@ -87,6 +87,12 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
+    // Track admission provenance for both disk-restored and live records.
+    std::vector<unsigned char> restored_record_slots_;
+    std::vector<std::uint64_t> operation_slot_turn_;
+    std::uint64_t operation_turn_=0,live_operation_records_=0,prior_turn_hits_=0,new_operation_slots_=0,operation_overwrites_=0;
+    std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
+    unsigned operation_checkpoint_tokens_=0;
     using RestoreBlock=roots::rax2::persist::IndexedArchive::OperationBlock;
     std::future<RestoreBlock> restore_job_;
     std::uint64_t restore_next_=0,restore_conflicts_=0;
@@ -648,7 +654,7 @@ public:
                 rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                     operation_layer_bytes_,catalog_.operation_memo_slots,
                     operation_scores_+i*std::size_t(catalog_.operation_memo_slots),
-                    request_active_?1u:0u,
+                    request_active_?roots::rax2::operation_memo::preserve_admission:0u,
                     operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots)};
                 ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                     x,p.input_bytes,ids,p.id_bytes,y,p.output_bytes,packet,p.status_bytes,
@@ -822,9 +828,13 @@ public:
         dirty_records_.clear();
         restored_record_slots_.clear();
         operation_slot_turn_.clear();live_operation_records_=0;
+        operation_checkpoint_tokens_=0;
         if(operation_scores_){
-            ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*8));
+            const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
+            ck(cudaMemset(operation_scores_,0,count*8));
             ck(cudaDeviceSynchronize());
+            operation_slot_turn_.assign(count,UINT64_MAX);
+            restored_record_slots_.assign(count,0);
         }
     }
     void seed_restored_priorities(const char* phase="restore"){
@@ -839,8 +849,8 @@ public:
         operation_slot_turn_.assign(count,UINT64_MAX);
         live_operation_records_=populated;
         for(std::size_t i=0;i<count;++i)if(metadata[count+i])operation_slot_turn_[i]=0;
+        restored_record_slots_.assign(count,0);
         if(std::string_view(phase)!="pool_bind"){
-            restored_record_slots_.assign(count,0);
             for(std::size_t i=0;i<count;++i)restored_record_slots_[i]=metadata[count+i]!=0;
         }
         ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
@@ -887,6 +897,9 @@ public:
                 std::memcpy(&fp,source,4);
                 std::memcpy(dest,source,stride);
                 fingerprints[i]=fp;scores[i]=roots::rax2::operation_memo::key_priority(fp);
+                const auto index=std::size_t(block.first)+i;
+                if(operation_slot_turn_[index]==UINT64_MAX)++live_operation_records_;
+                operation_slot_turn_[index]=0;restored_record_slots_[index]=1;
                 ++published;
             }
             if(published){
