@@ -89,6 +89,9 @@ struct Completion {
     std::uint64_t expert_memo_slots=0,operation_memo_lookups=0,operation_memo_hits=0,operation_memo_bypassed_nodes=0,routed_prepared_reuses=0;
     std::uint64_t operation_memo_stores=0,operation_memo_admission_rejected=0,prefill_operation_hits=0,prefill_operation_lookups=0;
     std::uint64_t restored_operation_hits=0,restored_operation_overwrites=0;
+    std::uint64_t prior_turn_hits=0,live_operation_records=0,operation_new_slots=0,operation_overwrites=0;
+    std::uint64_t operation_submitted=0,operation_written=0,operation_flushed=0,operation_dirty=0;
+    bool operation_writer_failed=false;
     double request_setup_ms=0;
     std::uint64_t partial_memo_bytes=0,partial_memo_tensors=0,partial_memo_calls=0,
         partial_unchanged_pairs=0,partial_delta_pairs=0,partial_eligible_pairs=0,partial_reused_experts=0;
@@ -2621,6 +2624,7 @@ private:
         const auto partial_before=executor.partial_counters();
         const auto stores=executor.operation_stores(),rejected=executor.operation_admission_rejections();
         const auto restored_hits=executor.restored_operation_hits(),restored_overwrites=executor.restored_operation_overwrites();
+        const auto prior_hits=executor.prior_turn_hits(),new_slots=executor.new_operation_slots(),overwrites=executor.operation_overwrites();
         const auto prefill_hits=executor.prefill_operation_hits(),prefill_lookups=executor.prefill_operation_lookups();
         const auto setup=Clock::now();executor.begin_request();
         const auto setup_ms=elapsed(setup);
@@ -2654,6 +2658,10 @@ private:
         out.operation_memo_stores=executor.operation_stores()-stores;
         out.restored_operation_hits=executor.restored_operation_hits()-restored_hits;
         out.restored_operation_overwrites=executor.restored_operation_overwrites()-restored_overwrites;
+        out.prior_turn_hits=executor.prior_turn_hits()-prior_hits;
+        out.live_operation_records=executor.live_operation_records();
+        out.operation_new_slots=executor.new_operation_slots()-new_slots;
+        out.operation_overwrites=executor.operation_overwrites()-overwrites;
         out.operation_memo_admission_rejected=executor.operation_admission_rejections()-rejected;
         out.prefill_operation_hits=executor.prefill_operation_hits()-prefill_hits;
         out.prefill_operation_lookups=executor.prefill_operation_lookups()-prefill_lookups;
@@ -2937,6 +2945,13 @@ public:
         ++completed_;
         if(persistent_)try{executor.persist_operations();}
         catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_checkpoint\n";}
+        out.operation_dirty=executor.dirty_records();
+        if(persistent_){
+            out.operation_submitted=persistent_->op_submitted();
+            out.operation_written=persistent_->op_saved();
+            out.operation_flushed=persistent_->op_flushed();
+            out.operation_writer_failed=persistent_->failed();
+        }
         if(ready_&&routing_store())try{(void)routing_store()->profile(ready_->profile());}
         catch(const std::exception&){std::cerr<<"rax_routing_profile_error=yes action=defer_checkpoint\n";}
         return out;
@@ -3153,6 +3168,8 @@ public:
             <<" persistent_operation_records_indexed="<<(persistent_?persistent_->operation_restore_report().indexed:0)
             <<" persistent_operation_records_rejected="<<(persistent_?persistent_->operation_restore_report().rejected:0)
             <<" persistent_operation_index_unreadable="<<(persistent_?persistent_->operation_restore_report().unreadable_index_words:0)
+            <<" operation_live_records="<<executor.live_operation_records()
+            <<" persistent_operation_records_submitted="<<(persistent_?persistent_->op_submitted():0)
             <<" persistent_operation_records_saved="<<(persistent_?persistent_->op_saved():0)
             <<" persistent_archive_bytes="<<(persistent_?persistent_->archive_bytes():0)
             <<" persistent_archive_bound="<<(persistent_?persistent_->archive_bound():0)
