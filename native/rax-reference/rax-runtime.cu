@@ -415,14 +415,15 @@ template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection
     using S=QSpec<T>;
     static_assert(T==6||T==8||T==12||T==13||T==14);
     constexpr unsigned PARTS=T==6?2:T==8?4:16,STEP=128/PARTS;
-    unsigned row=blockIdx.x,slot=blockIdx.y,tid=threadIdx.x,lane=tid%32,part=tid%PARTS;
+    const unsigned slot=blockIdx.y,tid=threadIdx.x,lane=tid%32,part=tid%PARTS;
     const int id=ids[slot];
     unsigned error=(id>=0&&unsigned(id)<experts)?0u:1u;
     if(memo_hit&&*memo_hit){
         // Lookup already copied an exact previously successful result.
         // Still audit ordered IDs. No weight or scratch reads on hits.
-        if(!tid&&!row)status[slot]=error;
-        if(error&&!tid)outputs[std::size_t(slot)*rows+row]=__int_as_float(0x7fc00000);
+        if(!tid&&!blockIdx.x)status[slot]=error;
+        if(error&&!tid)for(unsigned row=blockIdx.x;row<rows;row+=gridDim.x)
+            outputs[std::size_t(slot)*rows+row]=__int_as_float(0x7fc00000);
         return;
     }
     const std::uint8_t* w=nullptr;
@@ -436,10 +437,10 @@ template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection
             else w=reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(region.address));
         }else w=weights+std::size_t(id)*expert_bytes;
     }
-    if(!tid&&!row)status[slot]=error;
+    if(!tid&&!blockIdx.x)status[slot]=error;
     float* y=outputs+std::size_t(slot)*rows;
     if(error){
-        if(!tid)y[row]=__int_as_float(0x7fc00000);
+        if(!tid)for(unsigned row=blockIdx.x;row<rows;row+=gridDim.x)y[row]=__int_as_float(0x7fc00000);
         return;
     }
     const unsigned input_slot=input_vectors==1?0:slot;
@@ -449,6 +450,11 @@ template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection
     const auto* ds=reinterpret_cast<const float2*>(s+cols);
     const auto* sums=SHARED?reinterpret_cast<const std::int16_t*>(ds+cols/32):nullptr;
     const unsigned blocks=cols/S::n;
+    __shared__ float partials[96];
+    // A bounded grid processes rows independently on misses. Hits
+    // retire a much smaller grid; no thousands of empty CTAs per expert.
+    // Preserve the original per-row 128-thread accumulation order.
+    for(unsigned row=blockIdx.x;row<rows;row+=gridDim.x){
     float v=0;
     for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
         const auto* p=w+(std::size_t(row)*blocks+b)*S::stride;
@@ -456,15 +462,19 @@ template<int T,bool PAIRED,bool INDIRECT,bool SHARED> __global__ void projection
                  ds+std::size_t(b)*(S::n/32),x+std::size_t(b)*S::n,
                  SHARED?sums+std::size_t(b)*(S::n/8):nullptr);
     }
-    __shared__ float partials[96];
     if(tid>=32)partials[tid-32]=v;
     __syncthreads();
-    if(tid>=32)return;
-    v+=partials[lane];
-    v+=partials[lane+32];
-    v+=partials[lane+64];
-    for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
-    if(!lane)y[row]=v;
+    if(tid<32){
+        v+=partials[lane];
+        v+=partials[lane+32];
+        v+=partials[lane+64];
+        for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
+        if(!lane)y[row]=v;
+    }
+    // Do not overwrite shared partials before warp zero has consumed
+    // them. No extra barrier for the last row of a CTA.
+    if(row+gridDim.x<rows)__syncthreads();
+    }
 }
 // One cache bank for each active expert; match the prior expert identity
 // before assigning new banks. Slot order remains exactly the router's order.
@@ -638,7 +648,7 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
         auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     }
     if(preparation){preparation->materialized=true;preparation->reused=preparation->reuse;}
-    dim3 grid(m.rows,p.slots);
+    dim3 grid(memo_hit&&m.rows>128?128u:m.rows,p.slots);
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream))
         return cudaSuccess;
@@ -1252,12 +1262,19 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
         const auto b=operation_memo::bucket(hashes[0],count);
         first=b.first;width=operation_memo::probe_width(b,count,retain);candidates=0;mismatch=0;empty=count;
         fp=operation_memo::fingerprint(x,nx,ids,ni);
-        for(unsigned way=0;way<width;++way){
-            const auto at=operation_memo::probe_slot({first,width},way,count);
-            const auto header=fingerprints?fingerprints[at]:records[std::size_t(at)*stride];
-            if(!header&&empty==count)empty=at;
-            if(header==fp)candidates|=1u<<way;
+    }
+    __syncthreads();
+    // Probe all 32 candidate headers with one warp and two ballots.
+    // Full exact-key comparison below remains authoritative.
+    if(warp==0){
+        unsigned header=0;
+        if(lane<width){
+            const auto at=operation_memo::probe_slot({first,width},lane,count);
+            header=fingerprints?fingerprints[at]:records[std::size_t(at)*stride];
         }
+        const unsigned hits=__ballot_sync(0xffffffffu,lane<width&&header==fp);
+        const unsigned holes=__ballot_sync(0xffffffffu,lane<width&&!header);
+        if(!lane){candidates=hits;if(holes)empty=operation_memo::probe_slot({first,width},unsigned(__ffs(int(holes))-1),count);}
     }
     __syncthreads();
     // Fingerprints are only filters. Verify every exact key word for
@@ -1301,11 +1318,10 @@ __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t*
         const std::uint32_t* error,std::uint32_t* records,unsigned count,std::size_t stride,const std::uint32_t* state,std::uint32_t* scores,std::uint32_t retain,
         std::uint32_t* fingerprints){
     if(state[0]||*error||state[1]>=count)return;
-    __shared__ unsigned bad;
     const unsigned tid=threadIdx.x,n=nx+ni;
-    if(!tid)bad=0;__syncthreads();
-    for(unsigned i=tid;i<ni;i+=256)if(status[i])atomicOr(&bad,1u);
-    __syncthreads();if(bad)return;
+    bool bad=false;
+    for(unsigned i=tid;i<ni;i+=256)bad|=status[i]!=0;
+    if(__syncthreads_or(bad))return;
     auto* rec=records+std::size_t(state[1])*stride;
     // A second, physical-record guard: preserve mode may publish only
     // into an empty slot. Lookup and store share the exclusive stream.

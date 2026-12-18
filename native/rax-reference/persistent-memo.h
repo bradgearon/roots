@@ -431,16 +431,20 @@ public:
     struct OperationBlock {
         std::uint64_t first=0,count=0;
         Bytes data,valid;
+        std::vector<std::uint64_t> expected;
+        std::size_t stride=0;
         RestoreReport report{};
     };
     // Immutable staging only. Never touch the live device-visible table here.
-    OperationBlock read_operation_block(std::uint64_t first,std::uint64_t maximum){
+    // The file lock protects the read, not the CPU checksum calculation.
+    OperationBlock read_operation_block_raw(std::uint64_t first,std::uint64_t maximum){
         OperationBlock out;out.first=first;
         if(first>=h_[2]||!maximum)return out;
         const auto stride=h_[3];
         out.count=std::min(maximum,h_[2]-first);
         out.data.resize(std::size_t(out.count*stride));
         out.valid.resize(std::size_t(out.count),0);
+        out.expected.resize(std::size_t(out.count),0);out.stride=std::size_t(stride);
         const auto bytes=file_.size();
         const auto index_bytes=bytes>h_[6]?bytes-h_[6]:0;
         const auto available=std::min(h_[2],index_bytes/8);
@@ -462,11 +466,21 @@ public:
                 ++out.report.indexed;
                 auto* p=out.data.data()+j*stride;std::uint32_t fp=0;
                 if(read&&stride>=4)std::memcpy(&fp,p,4);
-                if(fp&&checksum(p,std::size_t(stride))==index[j])out.valid[j]=1;
+                if(fp){out.valid[j]=1;out.expected[j]=index[j];}
                 else ++out.report.rejected;
             }
         }
         return out;
+    }
+    static void verify_operation_block(OperationBlock& out){
+        for(std::size_t i=0;i<out.valid.size();++i)if(out.valid[i]&&
+            checksum(out.data.data()+i*out.stride,out.stride)!=out.expected[i]){
+            out.valid[i]=0;++out.report.rejected;
+        }
+        out.expected.clear();
+    }
+    OperationBlock read_operation_block(std::uint64_t first,std::uint64_t maximum){
+        auto block=read_operation_block_raw(first,maximum);verify_operation_block(block);return block;
     }
     template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
         if(report)*report={};
@@ -1070,7 +1084,9 @@ public:
         return records_&&record_bytes_&&archive_->has_indexed_operations();
     }
     IndexedArchive::OperationBlock read_operation_block(std::uint64_t first,std::uint64_t count){
-        std::lock_guard io(archive_io_);return archive_->read_operation_block(first,count);
+        IndexedArchive::OperationBlock block;
+        {std::lock_guard io(archive_io_);block=archive_->read_operation_block_raw(first,count);}
+        IndexedArchive::verify_operation_block(block);return block;
     }
     // Only the decoder owner publishes these counters, after GPU metadata.
     void note_operation_block(const IndexedArchive::RestoreReport& report,std::uint64_t published){

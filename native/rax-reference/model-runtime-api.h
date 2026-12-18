@@ -15,6 +15,7 @@
 #include "live-knowledge.h"
 #include "kv-mesh-memo-archive.h"
 #include "kv-native-index.h"
+#include "finite-argmax.h"
 #include "../roots-llama/roots-rax-attention-hook.h"
 #include <cstdlib>
 #include <optional>
@@ -207,10 +208,7 @@ class ResidentModel {
     static unsigned top_finite(const float* logits,unsigned nv){
         need(logits&&nv,"native logits");
         unsigned best=0;
-        for(unsigned j=0;j<nv;++j){
-            need(std::isfinite(logits[j]),"nonfinite native logits");
-            if(logits[j]>logits[best])best=j;
-        }
+        need(roots::rax2::finite_argmax(logits,nv,best),"nonfinite native logits");
         return best;
     }
     void reset(){

@@ -94,60 +94,71 @@ class MappedExecutor final:public Executor {
     std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
     unsigned operation_checkpoint_tokens_=0;
     using RestoreBlock=roots::rax2::persist::IndexedArchive::OperationBlock;
-    // One retained producer, independent of token cadence. Only the owner
-    // publishes to live mapped RAM and GPU metadata at retired boundaries.
-    static constexpr std::size_t restore_queue_depth_=4;
-    std::thread restore_reader_;
+    // Archive file reads are serialized by Store, but four retained
+    // workers overlap checksum validation with the next raw read.
+    // Only the decoder owner publishes in original archive order.
+    static constexpr std::size_t restore_queue_depth_=8,restore_workers_=4;
+    std::vector<std::thread> restore_readers_;
     std::mutex restore_mutex_;
     std::condition_variable restore_cv_;
-    std::deque<RestoreBlock> restore_queue_;
+    std::map<std::uint64_t,RestoreBlock> restore_queue_;
     std::exception_ptr restore_error_;
     bool restore_cancel_=false,restore_done_=false;
-    std::uint64_t restore_next_=0,restore_conflicts_=0;
+    std::uint64_t restore_issue_=0,restore_next_=0,restore_conflicts_=0;
+    std::size_t restore_inflight_=0,restore_remaining_workers_=0;
     bool restore_active_=false;
     void launch_restore_reader(){
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         const auto count=std::max<std::size_t>(1,(8ull<<20)/stride);
         const auto total=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
-        {std::lock_guard lock(restore_mutex_);restore_cancel_=restore_done_=false;restore_error_=nullptr;restore_queue_.clear();}
-        restore_reader_=std::thread([this,count,total]{
-            try{
-                for(std::uint64_t first=0;first<total;){
-                    {
-                        std::unique_lock lock(restore_mutex_);
-                        restore_cv_.wait(lock,[&]{return restore_cancel_||restore_queue_.size()<restore_queue_depth_;});
-                        if(restore_cancel_)break;
-                    }
-                    RestoreBlock block;
-                    {ROOTS_ORDER_SCOPE("memo.restore.read_worker",count);block=persistent_->read_operation_block(first,count);}
-                    if(block.first!=first||!block.count||block.count>total-first)
-                        throw std::runtime_error("operation restore reader extent");
-                    first+=block.count;
-                    {std::lock_guard lock(restore_mutex_);
-                        if(restore_cancel_)break;
-                        restore_queue_.push_back(std::move(block));}
+        {std::lock_guard lock(restore_mutex_);restore_cancel_=restore_done_=false;restore_error_=nullptr;
+            restore_queue_.clear();restore_issue_=0;restore_inflight_=0;restore_remaining_workers_=restore_workers_;}
+        try{
+            restore_readers_.reserve(restore_workers_);
+            for(std::size_t worker=0;worker<restore_workers_;++worker)
+                restore_readers_.emplace_back([this,count,total]{
+                    try{
+                        for(;;){
+                            std::uint64_t first;
+                            {
+                                std::unique_lock lock(restore_mutex_);
+                                restore_cv_.wait(lock,[&]{return restore_cancel_||restore_issue_>=total||
+                                    restore_queue_.size()+restore_inflight_<restore_queue_depth_;});
+                                if(restore_cancel_||restore_issue_>=total)break;
+                                first=restore_issue_;restore_issue_+=std::min<std::uint64_t>(count,total-first);++restore_inflight_;
+                            }
+                            RestoreBlock block;
+                            {ROOTS_ORDER_SCOPE("memo.restore.read_worker",count);block=persistent_->read_operation_block(first,count);}
+                            if(block.first!=first||!block.count||block.count!=std::min<std::uint64_t>(count,total-first))
+                                throw std::runtime_error("operation restore reader extent");
+                            {std::lock_guard lock(restore_mutex_);--restore_inflight_;
+                                if(restore_cancel_)break;
+                                restore_queue_.emplace(first,std::move(block));}
+                            restore_cv_.notify_all();
+                        }
+                    }catch(...){std::lock_guard lock(restore_mutex_);restore_error_=std::current_exception();restore_cancel_=true;}
+                    {std::lock_guard lock(restore_mutex_);if(!--restore_remaining_workers_)restore_done_=true;}
                     restore_cv_.notify_all();
-                }
-            }catch(...){std::lock_guard lock(restore_mutex_);restore_error_=std::current_exception();}
-            {std::lock_guard lock(restore_mutex_);restore_done_=true;}
-            restore_cv_.notify_all();
-        });
+                });
+        }catch(...){join_restore_reader();throw;}
     }
     void join_restore_reader(){
         {std::lock_guard lock(restore_mutex_);restore_cancel_=true;}
         restore_cv_.notify_all();
-        if(restore_reader_.joinable())restore_reader_.join();
+        for(auto& reader:restore_readers_)if(reader.joinable())reader.join();
+        restore_readers_.clear();
         {std::lock_guard lock(restore_mutex_);restore_queue_.clear();}
     }
     bool take_restore_block(RestoreBlock& block,bool wait){
         std::unique_lock lock(restore_mutex_);
-        if(wait)restore_cv_.wait(lock,[&]{return !restore_queue_.empty()||restore_done_;});
-        if(restore_queue_.empty()){
-            if(restore_error_)std::rethrow_exception(restore_error_);
+        if(wait)restore_cv_.wait(lock,[&]{return restore_queue_.count(restore_next_)||restore_done_||restore_error_;});
+        if(restore_error_)std::rethrow_exception(restore_error_);
+        const auto at=restore_queue_.find(restore_next_);
+        if(at==restore_queue_.end()){
             if(restore_done_)throw std::runtime_error("operation restore ended early");
             return false;
         }
-        block=std::move(restore_queue_.front());restore_queue_.pop_front();
+        block=std::move(at->second);restore_queue_.erase(at);
         lock.unlock();restore_cv_.notify_all();return true;
     }
     std::vector<unsigned char> predicted_,prefetch_intent_;
@@ -915,7 +926,7 @@ public:
         need(!active_&&!restore_active_,"operation staging start boundary");
         restore_next_=restore_conflicts_=0;restore_active_=true;
         try{launch_restore_reader();}catch(...){restore_active_=false;throw;}
-        std::cout<<"rax_operation_restore_stream=yes phase=started block_mib=8 concurrent_inference=yes retained_reader=yes queue_depth=4"<<std::endl;
+        std::cout<<"rax_operation_restore_stream=yes phase=started block_mib=8 concurrent_inference=yes retained_readers=4 queue_depth=8 integrity_overlaps_io=yes"<<std::endl;
         return true;
     }
     void poll_operation_restore(bool wait=false){
@@ -1086,7 +1097,7 @@ public:
     }
     void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
         ROOTS_ORDER_SCOPE("memo.persist",dirty_records_.size());
-        if(!persistent_||!operation_host_||active_||restore_active_)return;
+        if(!persistent_||!operation_host_||active_)return;
         if(persistent_->failed()){
             if(drain&&!dirty_records_.empty())throw std::runtime_error("RAX operation writer failed; dirty records remain");
             return;
@@ -1094,6 +1105,10 @@ public:
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         for(auto i=dirty_records_.begin();i!=dirty_records_.end();){
             if(!drain&&stride>budget)break;
+            // Publish only the retired archive prefix while readers run.
+            // Dirty slots not yet scanned retain their original archive
+            // until restore sees and preserves the newer live record.
+            if(restore_active_&&*i>=restore_next_)break;
             if(!persistent_->operation(*i,operation_host_+*i*stride,drain)){
                 if(drain)throw std::runtime_error("RAX operation writer failed to drain retained records");
                 break;
