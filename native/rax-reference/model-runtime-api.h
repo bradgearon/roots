@@ -35,8 +35,37 @@ struct ChatTemplateError:RequestError{using RequestError::RequestError;};
 // projection memo, KV identity, or numerical qualification contract.
 inline bool request_sampling_enabled(){
     const auto* mode=std::getenv("ROOTS_RAX_SAMPLING");
+    return mode&&(std::string_view(mode)=="sample"||std::string_view(mode)=="anchored");
+}
+inline bool request_full_sampling(){
+    const auto* mode=std::getenv("ROOTS_RAX_SAMPLING");
     return mode&&std::string_view(mode)=="sample";
 }
+// Keep a small, stable set of continuations instead of injecting entropy
+// at every token. A variant selects one branch point, not new math or a
+// different memo identity. After a plausible alternative, resume greedy.
+class AnchoredSampler{
+    unsigned variant_,branch_after_;
+    bool diverged_=false;
+public:
+    explicit AnchoredSampler(std::uint32_t seed,unsigned budget):
+        variant_(seed%3),branch_after_(std::min<unsigned>(64u<<variant_,budget/2)){}
+    unsigned variant()const noexcept{return variant_;}
+    unsigned branch_after()const noexcept{return branch_after_;}
+    bool diverged()const noexcept{return diverged_;}
+    void restart()noexcept{diverged_=false;}
+    template<class Eligible> Token choose(const float* logits,unsigned nv,unsigned position,Token greedy,Eligible&& eligible){
+        if(diverged_||position<branch_after_||!eligible(greedy))return greedy;
+        unsigned alternative=nv;
+        for(unsigned j=0;j<nv;++j){
+            if(Token(j)==greedy||logits[unsigned(greedy)]-logits[j]>1.0f||!eligible(Token(j)))continue;
+            if(alternative==nv||logits[j]>logits[alternative])alternative=j;
+        }
+        if(alternative==nv)return greedy;
+        diverged_=true;
+        return Token(alternative);
+    }
+};
 inline std::uint32_t request_sampling_seed(){
     const auto* value=std::getenv("ROOTS_RAX_SEED");
     if(!value||!*value){
@@ -1289,10 +1318,17 @@ private:
                         roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false){
         validate(input,n);
         std::optional<RequestSampler> sampler;
+        std::optional<AnchoredSampler> anchored;
         if(sample_request&&!observe&&!roots::rax2::cognition::active){
             const auto seed=request_sampling_seed();
-            sampler.emplace(seed);
-            std::cout<<"rax_sampling mode=sample seed="<<seed<<" temperature=0.8 top_k=40 top_p=0.95"<<std::endl;
+            if(request_full_sampling()){
+                sampler.emplace(seed);
+                std::cout<<"rax_sampling mode=sample seed="<<seed<<" temperature=0.8 top_k=40 top_p=0.95"<<std::endl;
+            }else{
+                anchored.emplace(seed,n);
+                std::cout<<"rax_sampling mode=anchored seed="<<seed<<" variant="<<anchored->variant()
+                    <<" branch_after="<<anchored->branch_after()<<" max_divergences=1"<<std::endl;
+            }
         }
         const auto attention_before=roots_rax_attention_query();
         roots_rax_mesh_memo_scope segment_scope(segment_memo_?segment_memo_->table():roots::rax2::kv_mesh::memo::Table{});
@@ -1471,6 +1507,7 @@ private:
                     out.knowledge_discarded_tokens=out.decoded_tokens;
                     ++out.knowledge_reconsiderations;
                     out.tokens.clear();out.content.clear();out.decoded_tokens=0;
+                    if(anchored)anchored->restart();
                     reset();position=0;knowledge_history=input;
                     if(checkpoints)position=restore_prompt(input);
                     if(!position||!memo_qualified_)
@@ -1531,6 +1568,14 @@ private:
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
             auto next=sampler?sampler->sample(logits,nv_):Token(top_finite(logits,nv_));
+            if(anchored){
+                const auto greedy=next;
+                next=anchored->choose(logits,nv_,i,greedy,[&](Token t){
+                    return !llama_vocab_is_eog(vocab_,t)&&!llama_vocab_is_control(vocab_,t);
+                });
+                if(next!=greedy)std::cout<<"rax_sampling_branch=yes position="<<i
+                    <<" variant="<<anchored->variant()<<" greedy="<<greedy<<" selected="<<next<<std::endl;
+            }
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
