@@ -13,23 +13,6 @@ static std::string utf8(std::wstring_view s){
         throw std::runtime_error("Unicode conversion failed");
     return out;
 }
-static std::wstring env(const wchar_t* name){
-    const auto n=GetEnvironmentVariableW(name,nullptr,0);
-    if(!n)return {};
-    std::wstring v(n,L'\0');const auto got=GetEnvironmentVariableW(name,v.data(),n);
-    if(got>=n)throw std::runtime_error("environment changed during read");
-    v.resize(got);return v;
-}
-struct Environment {
-    std::map<std::wstring,std::wstring> old;
-    void set(const wchar_t* key,const std::wstring& value){
-        if(!old.count(key))old.emplace(key,env(key));
-        if(value.empty()&&env(key).empty())return;
-        if(!SetEnvironmentVariableW(key,value.empty()?nullptr:value.c_str()))
-            throw std::runtime_error("cannot set native runtime environment");
-    }
-    ~Environment(){for(const auto& kv:old)SetEnvironmentVariableW(kv.first.c_str(),kv.second.empty()?nullptr:kv.second.c_str());}
-};
 static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const char* name){
     std::uint64_t n=0;
     if(s.empty())throw std::runtime_error(std::string("missing ")+name);
@@ -44,6 +27,7 @@ struct Options {
     fs::path model,host;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention;
+    std::vector<std::wstring> runtime_args;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
 };
@@ -52,7 +36,10 @@ static void help(){
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
-        <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
+        <<"  --operation-memo-mib N --partial-memo-mib N --prompt-memo-mib N --attention stock|recursive|mesh --verbose\n"
+        <<"  --routed-prefill-width N (1..32) --async-operation-restore | --no-async-operation-restore\n"
+        <<"  --kv-index --kv-canonical --mesh-tma --mesh-tma-mma off|on|auto --segment-memo-mib N\n"
+        <<"  --mesh-trace --mesh-residency | --no-mesh-residency --persist-dir PATH --persist-archive PATH\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
 static Options parse(int argc,wchar_t** argv){
@@ -85,6 +72,18 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--operation-memo-mib"){o.memo=value();integer(o.memo,UINT64_MAX/(1ull<<20),"operation memo MiB");o.has_memo=true;}
         else if(key==L"--partial-memo-mib"){o.partial=value();integer(o.partial,UINT64_MAX/(1ull<<20),"partial memo MiB");o.has_partial=true;}
         else if(key==L"--attention"){o.attention=value();if(o.attention!=L"stock"&&o.attention!=L"recursive"&&o.attention!=L"mesh")throw std::runtime_error("invalid attention policy");}
+        else if(key==L"--routed-prefill-width"){
+            auto n=number(1,32,"routed prefill width");o.runtime_args.insert(o.runtime_args.end(),{key,std::to_wstring(n)});
+        }else if(key==L"--segment-memo-mib"||key==L"--prompt-memo-mib"){
+            auto v=value();integer(v,UINT64_MAX/(1ull<<20),"memo MiB");o.runtime_args.insert(o.runtime_args.end(),{key,v});
+        }else if(key==L"--mesh-tma-mma"){
+            auto v=value();if(v!=L"off"&&v!=L"on"&&v!=L"auto")throw std::runtime_error("invalid mesh MMA policy");
+            o.runtime_args.insert(o.runtime_args.end(),{key,v});
+        }else if(key==L"--persist-dir"||key==L"--persist-archive"){
+            auto v=value();if(v.empty())throw std::runtime_error("empty archive path");o.runtime_args.insert(o.runtime_args.end(),{key,v});
+        }else if(!assigned&&(key==L"--async-operation-restore"||key==L"--no-async-operation-restore"||
+            key==L"--kv-index"||key==L"--kv-canonical"||key==L"--mesh-tma"||key==L"--mesh-trace"||
+            key==L"--mesh-residency"||key==L"--no-mesh-residency"))o.runtime_args.push_back(key);
         else if(key==L"--rax"){auto v=value();if(v!=L"plan"&&v!=L"all")throw std::runtime_error("raw RAX requires --rax plan or all");}
         else if(!assigned&&key==L"--check-args")o.check_args=true;
         else if(!assigned&&key==L"--check-model")o.check_model=true;
@@ -285,6 +284,12 @@ struct Child {
             throw std::runtime_error("cannot create native transport pipes");
         std::vector<std::wstring> arguments{host.wstring(),o.model.wstring(),std::to_wstring(o.layers),
             std::to_wstring(o.context),std::to_wstring(o.threads),std::to_wstring(o.batch),o.selection};
+        if(o.has_memo)arguments.insert(arguments.end(),{L"--operation-memo-mib",o.memo});
+        if(o.has_partial)arguments.insert(arguments.end(),{L"--partial-memo-mib",o.partial});
+        if(o.elastic)arguments.push_back(L"--elastic-kv");
+        if(!o.attention.empty())arguments.insert(arguments.end(),{L"--attention",o.attention});
+        if(o.mode!=L"chat")arguments.push_back(L"--skip-chat-probe");
+        arguments.insert(arguments.end(),o.runtime_args.begin(),o.runtime_args.end());
         std::vector<const wchar_t*> argv;for(const auto& a:arguments)argv.push_back(a.c_str());
         argv.push_back(nullptr);auto command=command_line(argv);
         STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESTDHANDLES;
@@ -402,14 +407,6 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" ROOTS / model path  |  "<<path_display(o.model.wstring())<<"  |  readable=yes\n"<<std::flush;
     if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
-    Environment settings;
-    if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
-    // Unspecified budget is owned by the native adaptive policy.
-    // Do not synthesize a fixed ceiling or override explicit zero.
-    if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
-    if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
-    if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
-    settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
     ConsoleCP cp;
     std::cout<<"\n ROOTS / RAX  |  "<<utf8(o.model.stem().wstring())<<"\n Loading model (native C++)...\n"<<std::flush;
     const auto start=Clock::now();
@@ -427,7 +424,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         throw std::runtime_error("native chat history or model chat template unavailable");
     const auto cap=unsigned(u64(status,"context_capacity"));
     if(cap!=o.context)throw std::runtime_error("unexpected native context capacity");
-    const auto memo=env(L"ROOTS_RAX_OPERATION_MEMO_MIB");
+    const auto& memo=o.memo;
     if(get(status,"model_route")=="paged_routed"&&!memo.empty()&&memo!=L"0"&&
         (!u64(status,"operation_memo_bytes")||get(status,"operation_memo_qualified")!="yes"))
         throw std::runtime_error("requested exact operation memo is not qualified");
@@ -527,7 +524,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
 // used by the real host. It never invokes a shell or interpreter.
 static int fixture(int argc,wchar_t** argv){
     if(argc!=7||std::wstring_view(argv[2])!=L"30"||std::wstring_view(argv[3])!=L"8192"||
-        std::wstring_view(argv[6])!=L"gpu@auto+elastic+workers"||env(L"ROOTS_NATIVE_FIXTURE")!=L"cpp-only")
+        std::wstring_view(argv[6])!=L"gpu@auto+elastic+workers")
         return 2;
     std::cout<<"rax_api_ready context_capacity=8192 token_streaming=yes automatic_prediction_budget=yes"<<std::endl;
     std::string s;
@@ -555,6 +552,11 @@ static int self_test(){
     const auto prompt=parse_case({L"roots",L"run",L"--model",L"R:\\a path\\model.gguf",L"--elastic-kv",L"--prompt",L"say \"hello\"",L"--context",L"8192",L"--check-args"});
     if(prompt.interactive||!prompt.elastic||!prompt.has_prompt||!prompt.check_args||prompt.context!=8192||prompt.prompt!=L"say \"hello\"")
         throw std::runtime_error("native prompt option regression");
+    const auto configured=parse_case({L"roots",L"run",L"--model=x.gguf",L"--elastic-kv",L"--attention",L"mesh",
+        L"--routed-prefill-width=32",L"--mesh-tma",L"--mesh-tma-mma",L"auto",L"--kv-index",L"--kv-canonical",L"--segment-memo-mib",L"128",L"--no-async-operation-restore"});
+    if(configured.attention!=L"mesh"||configured.runtime_args!=std::vector<std::wstring>{L"--routed-prefill-width",L"32",
+        L"--mesh-tma",L"--mesh-tma-mma",L"auto",L"--kv-index",L"--kv-canonical",L"--segment-memo-mib",L"128",L"--no-async-operation-restore"})
+        throw std::runtime_error("native runtime option forwarding regression");
     const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
     if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--check-model"}).check_model)
         throw std::runtime_error("native model diagnostic option regression");
@@ -595,7 +597,6 @@ static int self_test(){
         throw std::runtime_error("native protocol regression");
     fs::path log_path;
     {
-        Environment e;e.set(L"ROOTS_NATIVE_FIXTURE",L"cpp-only");
         Options f;f.model=L"--native-run-fixture";f.context=8192;
         Child child(module_path(),f,false);log_path=child.log_path;
         if(u64(child.status("rax_api_ready"),"context_capacity")!=8192)throw std::runtime_error("native pipe startup regression");
