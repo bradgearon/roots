@@ -41,6 +41,8 @@ def add_raw_rax_options(parser):
     parser.add_argument("--prompt-memo-mib",type=int)
     parser.add_argument("--persist-dir")
     parser.add_argument("--persist-archive")
+    parser.add_argument("--reuse-archive")
+    parser.add_argument("--accept-cache-upgrade",action="store_true")
 
 def raw_rax_arguments(args, *, skip_chat_probe=False):
     """The only configuration channel for the native run/serve options."""
@@ -54,10 +56,10 @@ def raw_rax_arguments(args, *, skip_chat_probe=False):
         if value is not None:
             if not 0<=value<=(2**64-1)//(1<<20):raise ValueError("invalid "+name)
             output.extend(("--"+name.replace("_","-"),str(value)))
-    for name in ("attention","routed_prefill_width","mesh_tma_mma","persist_dir","persist_archive"):
+    for name in ("attention","routed_prefill_width","mesh_tma_mma","persist_dir","persist_archive","reuse_archive"):
         value=getattr(args,name,None)
         if value is not None:output.extend(("--"+name.replace("_","-"),str(value)))
-    for name in ("elastic_kv","kv_index","kv_canonical","mesh_tma","mesh_trace"):
+    for name in ("elastic_kv","kv_index","kv_canonical","mesh_tma","mesh_trace","accept_cache_upgrade"):
         if getattr(args,name,False):output.append("--"+name.replace("_","-"))
     for name in ("async_operation_restore","mesh_residency"):
         value=getattr(args,name,None)
