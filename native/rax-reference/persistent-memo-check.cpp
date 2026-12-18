@@ -31,6 +31,13 @@ int main()try{
         need(writer.operation(0,three.data())); // latest version wins
         need(writer.kv(tokens,kv.data(),kv.size())&&writer.kv(tokens2,kv2.data(),kv2.size()));
         need(writer.profile(learner.profile()));
+        // A new mapped epoch can restore the same table while its owner
+        // remains alive, without waiting for Store destruction.
+        std::array<std::uint8_t,slots*stride> live_restore{};
+        writer.restore_operations(live_restore.data());
+        need(writer.op_restored()==2);
+        need(std::equal(three.begin(),three.end(),live_restore.begin()));
+        need(std::equal(two.begin(),two.end(),live_restore.begin()+5*stride));
     } // flush and close before reopening
     {
         persist::Store reader(dir,slots,stride,1024,learner.profile_bytes());
