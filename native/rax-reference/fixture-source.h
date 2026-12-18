@@ -113,7 +113,7 @@ public:
     // heat. Exact numeric/KV caches must retain the full content hash.
     std::string routing_profile_identity()const{
         std::lock_guard<std::mutex> lock(mutex_);check_unlocked();
-        if(map_)return {}; // Numeric identity hashes the logical model bytes.
+        if(map_)return map_->storage_generation(); // locate a previously bound numerical owner
         const auto i=info();
         if(!(i.nFileIndexHigh||i.nFileIndexLow))return {};
         return std::to_string(i.dwVolumeSerialNumber)+":"+std::to_string(i.nFileIndexHigh)+":"+
