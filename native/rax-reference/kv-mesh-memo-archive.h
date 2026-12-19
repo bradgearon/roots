@@ -81,21 +81,27 @@ public:
     void checkpoint(bool drain=false){
         if(!healthy()||!records_||!checkpoint_pending_)return;
         check(cudaDeviceSynchronize());
+        // Capture the bounded GPU table in one transfer rather than
+        // synchronously downloading each dirty record separately.
+        std::vector<Record> snapshot(slots_);
+        check(cudaMemcpy(snapshot.data(),records_,snapshot.size()*sizeof(Record),cudaMemcpyDeviceToHost));
         std::vector<unsigned> dirty(slots_);
+        for(unsigned s=0;s<slots_;++s)dirty[s]=snapshot[s].dirty;
         auto* flags=reinterpret_cast<unsigned char*>(records_)+offsetof(Record,dirty);
-        check(cudaMemcpy2D(dirty.data(),sizeof(unsigned),flags,sizeof(Record),sizeof(unsigned),slots_,cudaMemcpyDeviceToHost));
         std::size_t budget=drain?SIZE_MAX:8ull*1024*1024;
         for(unsigned visited=0;visited<slots_&&budget>=sizeof(Record);++visited){
             const auto slot=cursor_;cursor_=(cursor_+1)%slots_;
             if(!dirty[slot])continue;
-            Record r{};check(cudaMemcpy(&r,records_+slot,sizeof(r),cudaMemcpyDeviceToHost));
-            r.dirty=0;
-            if(!valid(r)||!belongs(r.key,slots_,slot))continue;
+            auto& r=snapshot[slot];r.dirty=0;
+            if(!valid(r)||!belongs(r.key,slots_,slot)){dirty[slot]=0;continue;}
             if(!store_->operation(slot,&r,drain)){cursor_=slot;break;}
             dirty[slot]=0;++queued_;budget-=sizeof(r);
         }
         check(cudaMemcpy2D(flags,sizeof(Record),dirty.data(),sizeof(unsigned),sizeof(unsigned),slots_,cudaMemcpyHostToDevice));
         checkpoint_pending_=std::any_of(dirty.begin(),dirty.end(),[](unsigned x){return x!=0;});
+        std::cout<<"rax_segment_memo_checkpoint=yes queued_total="<<queued_
+            <<" pending="<<std::count_if(dirty.begin(),dirty.end(),[](unsigned x){return x!=0;})
+            <<" healthy="<<(healthy()?"yes":"no")<<std::endl;
     }
 };
 }
