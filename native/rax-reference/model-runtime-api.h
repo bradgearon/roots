@@ -1326,6 +1326,18 @@ public:
         }
         return tokenize_formatted(rendered);
     }
+    // Read-only admission probe for Lotus. Render the exact canonical
+    // template without dropping turns, changing live KV, or touching weights.
+    unsigned history_probe_tokens(std::string_view json)const{
+        if(json.empty()||json.size()>65536||json.find('\0')!=std::string_view::npos)
+            throw RequestError("chat history extent");
+        std::string rendered;
+        try{rendered=roots::rax2::chat::render_history(loaded_.model.get(),std::string(json),0);}
+        catch(const std::exception&){throw ChatTemplateError("embedded history render failed");}
+        if(rendered.empty())throw RequestError("empty chat history");
+        try{return unsigned(tokenize_formatted(rendered).size());}
+        catch(const RequestError&){return 0;} // does not fit native extent/context
+    }
     std::vector<Token> tokenize_history(std::string_view json,unsigned requested){
         chat_render_candidate_.clear();
         auto history_tokens=[&](const std::string& rendered){
@@ -3340,7 +3352,7 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false,
@@ -3641,7 +3653,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format="<<catalog_.packed_format()<<" workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")
             <<" production_enabled=no"<<std::endl;
     }

@@ -32,6 +32,18 @@ std::string unhex(std::string_view h){
 }
 void error(const char* code){std::cout<<"rax_api_error code="<<code<<std::endl;}
 void delta(std::string_view text){std::cout<<"rax_api_delta content_hex="<<hex(text)<<std::endl;}
+// Optional, additive command; never reconcile GPU pools or evaluate tokens.
+template<class Model> bool history_probe(Model& model,const std::string& line){
+    if(!line.starts_with("history_probe "))return false;
+    try{
+        const auto count=model.history_probe_tokens(unhex(std::string_view(line).substr(14)));
+        const auto reserve=std::min(512u,model.context_capacity()/4);
+        const bool fits=count>0&&count<model.context_capacity()&&reserve<=model.context_capacity()-count;
+        std::cout<<"rax_api_history_probe tokens="<<count<<" fits="<<(fits?"yes":"no")<<std::endl;
+    }catch(const ChatTemplateError&){error("chat_template_unsupported");}
+    catch(const RequestError&){error("invalid_request");}
+    return true;
+}
 bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ")||line.starts_with("stream_history ");}
 // Trusted local parent routes results through the private child pipe.
 // The reader never touches CUDA, llama or physical KV addresses.
@@ -455,6 +467,7 @@ int main(int argc,char** argv)try{
                 ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
             if(line=="quit")break;
             if(line.size()>512*1024){error("request_extent");continue;}
+                if(history_probe(model,line))continue;
             if(line=="status"){model.dense_reconcile(argv[1],mp);model.dense_status("rax_api_status");continue;}
             if(!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
                !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!line.starts_with("history ")&&!streaming_command(line)){error("unknown_command");continue;}
@@ -579,6 +592,7 @@ int main(int argc,char** argv)try{
                     ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
+                if(history_probe(model,line))continue;
                 if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
                     !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!line.starts_with("history ")&&!streaming_command(line)){
                     error("unknown_command");continue;
