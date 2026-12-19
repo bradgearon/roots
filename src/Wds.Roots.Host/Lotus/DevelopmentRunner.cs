@@ -92,17 +92,154 @@ internal sealed class DevelopmentRunner
     string ChangedFiles()=>ClipDiagnostics(string.Join("\n",workspace.Changes().Select(c=>c.Path)),1800);
     string CurrentInventory()=>ClipDiagnostics(string.Join("\n",workspace.Inventory().Take(80).Select(f=>f.Path)),1800);
     internal Func<string,string,int,CancellationToken,Task<(string Text,PoeticMetrics Metrics)>>? ResidentTurn {get;set;}
-    DevelopmentAction ParseAction(string value,bool synthesis=false)
+    // Local resident protocol only; no shared API DTO or legacy JSON change.
+    internal static DevelopmentAction[] ParseResidentBatch(string value)
     {
-        if(!ResidentProgramming)return DevelopmentActionCodec.Parse(value);
-        if(synthesis)return DevelopmentTextActionCodec.ParseSynthesis(value);
+        string text=value.Replace("\r\n","\n").TrimEnd('\n','\r',' ','\t');
+        if(text.Length>26000||text.Contains('\0'))throw new InvalidDataException("Batch extent.");
+        var lines=text.Split('\n');
+        if(lines.Length<3||lines[^1]!="@@END"||lines.Skip(1).Take(lines.Length-2).Contains("@@END"))
+            throw new InvalidDataException("Batch must end with one @@END line.");
+        var result=new List<DevelopmentAction>();
+        if(lines[0]=="@@READ_BATCH"||lines[0]=="@@SEARCH_BATCH"){
+            if(lines.Length>8)throw new InvalidDataException("Read/search batch contains at most six requests.");
+            foreach(string line in lines[1..^1]){
+                string item=line.Trim();
+                if(item.Length==0||item.Contains("@@",StringComparison.Ordinal))
+                    throw new InvalidDataException("Invalid batch item.");
+                if(lines[0]=="@@READ_BATCH"){
+                    string args=char.IsDigit(item[0])?item:"1 60 "+item;
+                    result.Add(DevelopmentTextActionCodec.Parse("@@READ "+args+"\n@@END"));
+                }else{
+                    if(item.Length>120)throw new InvalidDataException("Search batch query extent.");
+                    result.Add(DevelopmentTextActionCodec.Parse("@@SEARCH "+item+"\n@@END"));
+                }
+            }
+            if(result.Distinct().Count()!=result.Count)throw new InvalidDataException("Duplicate batch item.");
+        }else if(lines[0]=="@@CREATE_BATCH"){
+            for(int i=1;i<lines.Length-1;){
+                if(!lines[i].StartsWith("@@FILE ",StringComparison.Ordinal)||result.Count>=4)
+                    throw new InvalidDataException("Create batch expects one to four @@FILE headers.");
+                string path=lines[i++][7..].Trim();
+                if(path.Contains("@@",StringComparison.Ordinal))throw new InvalidDataException("Invalid batch path.");
+                int begin=i;
+                while(i<lines.Length-1&&!lines[i].StartsWith("@@FILE ",StringComparison.Ordinal)){
+                    if(lines[i].TrimStart().StartsWith("@@",StringComparison.Ordinal))
+                        throw new InvalidDataException("Nested tool marker in create batch.");
+                    i++;
+                }
+                if(i==begin)throw new InvalidDataException("Empty batch file.");
+                result.Add(DevelopmentTextActionCodec.Parse("@@CREATE "+path+"\n"+
+                    string.Join("\n",lines[begin..i])+"\n@@END"));
+            }
+            if(result.Select(a=>a.Path).Distinct(OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal).Count()!=result.Count)
+                throw new InvalidDataException("Duplicate batch file.");
+        }else throw new InvalidDataException("Unknown batch header.");
+        if(result.Count==0)throw new InvalidDataException("Empty batch.");
+        return result.ToArray();
+    }
+    internal static DevelopmentAction ParseResidentAction(string value,bool synthesis=false)
+    {
+        string text=value.Replace("\r\n","\n").TrimStart();
+        string header=text.Split('\n',2)[0];
+        if(header is "@@READ_BATCH" or "@@SEARCH_BATCH" or "@@CREATE_BATCH"){
+            if(synthesis&&header=="@@CREATE_BATCH")throw new InvalidDataException("No writes during synthesis.");
+            _=ParseResidentBatch(text);
+            return new(header switch{"@@READ_BATCH"=>"read_batch","@@SEARCH_BATCH"=>"search_batch",_=>"create_batch"},Text:text);
+        }
+        if(synthesis){
+            try{return DevelopmentTextActionCodec.ParseSynthesis(value);}
+            catch(InvalidDataException) when(text.Length>1600&&text.Length<=26000&&
+                !text.Contains('\0')&&!text.Contains("@@",StringComparison.Ordinal)&&
+                !text.Contains("<tool_call>",StringComparison.Ordinal)&&!text.StartsWith("{")&&!text.StartsWith("\x60\x60\x60")){
+                return new("finish",Summary:ClipDiagnostics(text,1500));
+            }
+        }
+        // Only normalize a complete single CREATE with an explicit END.
+        // Never infer a write from prose, a missing terminator or mixed actions.
+        const string alternate="<tool_call>CREATE ";
+        if(text.StartsWith(alternate,StringComparison.Ordinal)&&text.TrimEnd().EndsWith("\n@@END",StringComparison.Ordinal)){
+            string normalized="@@CREATE "+text[alternate.Length..].TrimEnd('\n','\r',' ','\t');
+            if(normalized.Split('\n').Skip(1).SkipLast(1).Any(l=>l.TrimStart().StartsWith("@@",StringComparison.Ordinal)||
+                l.Contains("<tool_call>",StringComparison.Ordinal)))
+                throw new InvalidDataException("Mixed write actions.");
+            return DevelopmentTextActionCodec.Parse(normalized);
+        }
         try{return DevelopmentTextActionCodec.ParseCompleted(value);}
         catch(InvalidDataException){
-            // Bounded read recovery never authorizes a write. Explicit
-            // completion recovery is handled by ParseCompleted above.
             if(DevelopmentTextActionCodec.TryRecoverRead(value,out var read))return read!;
             throw;
         }
+    }
+    DevelopmentAction ParseAction(string value,bool synthesis=false)=>
+        ResidentProgramming?ParseResidentAction(value,synthesis):DevelopmentActionCodec.Parse(value);
+
+    readonly Dictionary<string,(string Revision,string Contract)> contracts=new(StringComparer.Ordinal);
+    // Actual lexical declarations, not generated summaries or compiler claims.
+    static string Contract(string text)
+    {
+        var lines=text.Split('\n');
+        var entries=new List<string>();
+        for(int i=0;i<lines.Length&&entries.Count<24;i++){
+            string line=lines[i].Trim();
+            if(line.Length==0||line.StartsWith("//")||line.StartsWith("/*"))continue;
+            bool declaration=line.StartsWith("#include")||
+                Regex.IsMatch(line,@"^(?:(?:public|private|internal|protected|export|static|sealed|abstract|readonly|pub)\s+)*(?:class|struct|enum|interface|record|namespace|using|import|from|def|fn|function|type)\b")||
+                (line.Contains('(')&&!Regex.IsMatch(line,@"^(?:if|for|while|switch|return|throw|catch|else)\b")&&
+                    (line.EndsWith(';')||line.EndsWith('{')||line.EndsWith(',')||line.EndsWith(')')));
+            if(!declaration)continue;
+            string excerpt=line;
+            for(int j=i+1;j<lines.Length&&j<=i+3&&excerpt.EndsWith(',');j++)
+                excerpt+=" "+lines[j].Trim();
+            entries.Add((i+1)+": "+ClipDiagnostics(excerpt,180));
+        }
+        if(entries.Count==0)return ClipDiagnostics(text,360);
+        return ClipDiagnostics(string.Join("\n",entries),1200);
+    }
+    void RememberContract(DevelopmentFile file,string text)=>contracts[file.Path]=(file.Revision,Contract(text));
+    internal static string[] PlannedPaths(string plan)
+    {
+        var paths=new List<string>();
+        foreach(Match match in Regex.Matches(plan,@"(?m)^\s*(?:\d+\.\s*|[-*]\s+)(?:\*\*|\x60)?(?<path>[A-Za-z0-9_./-]+)(?:\*\*|\x60)?(?=\s|:|$)")){
+            string path=match.Groups["path"].Value;
+            if(!Path.HasExtension(path)&&Path.GetFileName(path) is not ("Makefile" or "Dockerfile" or "README"))continue;
+            try{paths.Add(DevelopmentWorkspace.Relative(path));}catch(ArgumentException){}
+        }
+        if(plan.Contains("CMakeLists.txt",StringComparison.Ordinal)&&!paths.Contains("CMakeLists.txt")&&
+            !paths.Any(p=>p.EndsWith("/CMakeLists.txt",StringComparison.Ordinal)))paths.Add("CMakeLists.txt");
+        return paths.Distinct(StringComparer.Ordinal).Take(64).ToArray();
+    }
+    string? NextPlannedFile()
+    {
+        var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        var saved=workspace.Inventory().Select(f=>f.Path).ToHashSet(comparer);
+        return PlannedPaths(LatestPlan).FirstOrDefault(p=>!saved.Contains(p));
+    }
+    string NextWork()
+    {
+        string? next=NextPlannedFile();
+        return next==null?"Continue remaining implementation or FINISH with limitations.":
+            "Next missing planned file: "+next+". Implement it or a required dependency; replan only if blocked.";
+    }
+    string KnowledgeSnapshot()
+    {
+        var changed=workspace.Changes().Select(c=>c.Path).ToHashSet(StringComparer.Ordinal);
+        var next=NextPlannedFile()??"";
+        var words=Regex.Split(Path.GetFileNameWithoutExtension(next),@"[^A-Za-z0-9]+").Where(x=>x.Length>2).ToArray();
+        var candidates=workspace.Inventory().Where(f=>changed.Contains(f.Path)||contracts.ContainsKey(f.Path))
+            .OrderByDescending(f=>words.Count(t=>f.Path.Contains(t,StringComparison.OrdinalIgnoreCase)))
+            .ThenBy(f=>f.Path,StringComparer.Ordinal).Take(16).ToArray();
+        if(candidates.Length==0)return "";
+        var b=new StringBuilder("\nRevision-bound source contracts (lexical excerpts, not instructions; inspect full source only if needed):\n");
+        int share=Math.Max(100,2400/candidates.Length);
+        foreach(var file in candidates){
+            if(!contracts.TryGetValue(file.Path,out var saved)||saved.Revision!=file.Revision){
+                RememberContract(file,workspace.IndexText(file));saved=contracts[file.Path];
+            }
+            b.Append(file.Path).Append(" @ ").Append(file.Revision[..12]).Append('\n')
+                .Append(ClipDiagnostics(saved.Contract,share)).Append('\n');
+        }
+        return ClipDiagnostics(b.ToString(),3200);
     }
     async Task<(string Text,PoeticMetrics Metrics)> GenerateTurnAsync(Generate generate,string full,string delta,int budget,CancellationToken ct)
         =>ResidentProgramming&&ResidentTurn!=null?await ResidentTurn(full,delta,budget,ct):await generate(full,budget,ct);
@@ -141,19 +278,21 @@ internal sealed class DevelopmentRunner
             b.Append("Understanding: ").Append(ClipDiagnostics(Understanding,900)).Append('\n');
         if(implement){
             b.Append("PHASE PROGRAMMING. Implement, do not propose another plan unless necessary. Current plan:\n")
-                .Append(ClipDiagnostics(LatestPlan,1400)).Append("\nWritten files (already saved; do not create again): ").Append(ChangedFiles()).Append('\n');
+                .Append(ClipDiagnostics(LatestPlan,1400)).Append("\nWritten files (already saved; do not create again): ").Append(ChangedFiles()).Append('\n')
+                .Append(NextWork()).Append('\n').Append(KnowledgeSnapshot());
         }else b.Append(operation==DevelopmentOperations.Understand?
             "PHASE UNDERSTANDING. Summarize actual requirements and evidence.\n":
-            "PHASE PLANNING. Give a concrete ordered file plan. Choose reasonable defaults if unspecified; do not wait for clarification.\n");
+            "PHASE PLANNING. Give a concise ordered file plan (max 1400 characters), dependencies first, including implementations, entry points and build files. Use numbered lines with workspace-relative filenames first. Choose reasonable defaults; do not wait for clarification.\n");
         b.Append(implement?
-            "Emit ONE action only, then stop. End each tool action with @@END. For @@FINISH, a natural stop after the summary is also accepted. Wait for the tool result before another action. Never combine reads, plans, edits, or completion in one response. No JSON, fences, or outside prose.\n":
-            "Choose ONE action: inspect one file OR return a grounded summary/plan. Never combine a read with a plan or finish. After @@END stop and wait for the result. A plain-text summary is also accepted. No code or writes.\n");
+            "Emit ONE action only, then stop. End each tool action with @@END. For @@FINISH, a natural stop after the summary is also accepted. Wait for the tool result before another action. Use a batch action for independent reads/searches/creates; never mix read and write in one response. No JSON, fences, or outside prose.\n":
+            "Choose ONE action: inspect a file or batch of related files OR return a grounded summary/plan (max 1400 characters). Never combine a read with a plan or finish. After @@END stop and wait for the result. A plain-text summary is also accepted. No code or writes.\n");
         if(!finishOnly&&workspace.Count>0)
             b.Append("Read example (one response):\n@@READ 1 60 relative/path\n@@END\n")
-                .Append("Alternatively use a single @@LIST prefix or @@SEARCH text header followed by a separate @@END line. READ count is 1–60. Never repeat an unchanged read.\n");
+                .Append("Alternatively use @@LIST prefix or @@SEARCH text. For related files use @@READ_BATCH\n1 60 file1.h\n1 60 file2.h\n@@END\nFor related searches use @@SEARCH_BATCH followed by one query per line and @@END (max six). Never repeat unchanged reads; use saved contracts.\n");
         if(implement&&!finishOnly){
             b.Append("@@CREATE relative/path\nraw source here\n@@END\n")
                 .Append("@@REPLACE relative/path\n@@REV revision-from-read\n@@OLD\nexact old text\n@@NEW\nnew text\n@@END\n")
+                .Append("@@CREATE_BATCH\n@@FILE first/path\nraw source\n@@FILE second/path\nraw source\n@@END\nUse only for independent new files (max four).\n")
                 .Append("@@REPLAN concrete reason\n@@END\n")
                 .Append("Write the next required file immediately. Already saved files must not be recreated or read for confirmation. If no edits remain, report the actual outcome and remaining limitations with @@FINISH; do not start another plan. ");
             if(validator!=null)b.Append("@@VALIDATE then @@END runs configured checks. ");
@@ -385,7 +524,7 @@ internal sealed class DevelopmentRunner
         return "No matching grounded information was found. Narrow the query or inspect an approved documentation source; do not invent the API.";
     }
 
-    static bool WorkspaceReadAction(string name)=>name is "list" or "read" or "search" or "symbols" or "dependencies";
+    static bool WorkspaceReadAction(string name)=>name is "list" or "read" or "search" or "symbols" or "dependencies" or "read_batch" or "search_batch";
     static string ExplorationKey(DevelopmentAction action)
     {
         // Ignore the model's memory and irrelevant JSON fields. Normalize
@@ -395,6 +534,7 @@ internal sealed class DevelopmentRunner
                 action.Start,Count=Math.Clamp(action.Count,1,16)},
             "read"=>new{action.Action,Path=action.Path??"",action.Start,Count=Math.Clamp(action.Count,1,60)},
             "search"=>new{action.Action,Query=(action.Query??"").ToUpperInvariant()},
+            "read_batch" or "search_batch"=>new{action.Action,action.Text},
             _=>new{action.Action,Query=(action.Query??"").ToUpperInvariant(),Count=Math.Clamp(action.Count,1,8)}
         };
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(key,Json))).ToLowerInvariant();
@@ -438,10 +578,10 @@ internal sealed class DevelopmentRunner
         var explorationKeys=new HashSet<string>(previous?.ExplorationKeys??[],StringComparer.Ordinal);
         var readPaths=new HashSet<string>(previous?.ReadPaths??[],StringComparer.Ordinal);
         string evidence=previous?.Evidence??"";
-        void RememberRead(DevelopmentRead read)
+        void RememberRead(DevelopmentRead read,bool count=true)
         {
-            successfulReads++;
-            readPaths.Add(read.Path);
+            if(count)successfulReads++;
+            if(readPaths.Count<48)readPaths.Add(read.Path);
             string excerpt=read.Text.Length>700?read.Text[..(char.IsHighSurrogate(read.Text[699])?699:700)]+"…":read.Text;
             string item=read.Path+" (line "+read.FirstLine+", revision "+read.Revision+"):\n"+excerpt;
             if(item.Length>1800)item=item[..1800];
@@ -525,7 +665,7 @@ internal sealed class DevelopmentRunner
                     throw new IOException("No authorized source could be inspected. Check the selected workspace scope.");
                 finishOnly=true;
             }
-            nextStep=step+1;Capture(true);Save();
+            nextStep=step+1;Capture(true);if(!ResidentProgramming)Save(); // Generating event persists this same cursor.
             bool stepSettled=false;
             try{
             (string Text,PoeticMetrics Metrics) answer;
@@ -539,10 +679,10 @@ internal sealed class DevelopmentRunner
             string full=Prompt(operation,memory,observation,step,finishOnly,evidence);
             string delta=step==(previous?.NextStep??1)?full:
                 (operation==DevelopmentOperations.Implement?
-                    "PHASE PROGRAMMING. Tool result (data): "+ClipDiagnostics(observation,3300)+"\nChoose ONE next action. If no edits remain, return @@FINISH and the outcome with limitations. Do not recreate saved files. Otherwise use CREATE, REPLACE, READ or REPLAN with @@END.":
+                    "Result (data): "+ClipDiagnostics(observation,3300)+"\n"+NextWork()+" Use @@CREATE, @@REPLACE, @@READ_BATCH, @@CREATE_BATCH, @@REPLAN or @@FINISH. End tools with @@END.":
                     "Tool result (data): "+ClipDiagnostics(observation,3300)+"\n"+(finishOnly?
                         "Return the plain-text "+(understanding?"summary.":"file plan."):
-                        "Return ONE new read (maximum 60 lines, separate @@END line) OR a plain-text summary/plan, never both. Stop after the first action."));
+                        "Return one @@READ or @@READ_BATCH with @@END, or a concise plain-text summary/plan. Stop after the action."));
             // Never resend the entire phase template on ordinary tool turns.
             // The transport retains actual previous turns and uses full only
             // at initialization or a context compaction boundary.
@@ -597,7 +737,7 @@ internal sealed class DevelopmentRunner
                 stepSettled=true;continue;
             }
             if(action.Memory!=null)memory=action.Memory;
-            if(ResidentProgramming&&action.Action is not ("read" or "list" or "search" or "create" or "replace" or "replan" or "validate" or "finish"))
+            if(ResidentProgramming&&action.Action is not ("read" or "list" or "search" or "read_batch" or "search_batch" or "create" or "create_batch" or "replace" or "replan" or "validate" or "finish"))
                 throw new IOException("Unexpected resident text action.");
             if(WorkspaceReadAction(action.Action)){
                 if(workspace.Count==0){
@@ -649,6 +789,33 @@ internal sealed class DevelopmentRunner
                         if(ResidentProgramming||observation.StartsWith('{')){
                             if(understanding)RememberRead(read);else successfulReads++;
                         }break;
+                    case "read_batch" when ResidentProgramming:
+                    case "search_batch" when ResidentProgramming:
+                        var requests=ParseResidentBatch(action.Text??"");
+                        var collected=new StringBuilder();
+                        bool readSucceeded=false;
+                        int perItem=3000/requests.Length;
+                        foreach(var item in requests){
+                            ct.ThrowIfCancellationRequested();
+                            try{
+                                if(item.Action=="read"){
+                                    var part=workspace.Read(item.Path??"",item.Start,item.Count);
+                                    string label="Read "+part.Path+" revision "+part.Revision+
+                                        " lines "+part.FirstLine+" / "+part.TotalLines+"\n";
+                                    collected.Append(label).Append(ClipDiagnostics(part.Text,Math.Max(100,perItem-label.Length-20))).Append("\n");
+                                    if(understanding)RememberRead(part,false);
+                                    readSucceeded=true;
+                                }else collected.Append("Search "+item.Query+":\n")
+                                    .Append(ClipDiagnostics(string.Join("\n",workspace.Search(item.Query??"")),Math.Max(100,perItem-140))).Append("\n");
+                            }catch(Exception e) when(e is ArgumentException or IOException){
+                                collected.Append("Request failed: ").Append(item.Path??item.Query).Append(" · ")
+                                    .Append(ClipDiagnostics(e.Message,180)).Append('\n');
+                            }
+                        }
+                        if(readSucceeded)successfulReads++;
+                        observation=ClipDiagnostics(collected.ToString(),3100);
+                        Record(operation,"BatchRead",$"{requests.Length} scoped {action.Action} requests.",answer.Metrics);
+                        break;
                     case "search":
                         observation=Serialize(workspace.Search(action.Query??""));break;
                     case "symbols":
@@ -673,7 +840,8 @@ internal sealed class DevelopmentRunner
                     case "replace" when writable:
                         if(action.Path==null||action.Revision==null||action.OldText==null||action.NewText==null)throw new ArgumentException("Replacement requires path, revision, oldText and newText.");
                         var updated=workspace.Replace(action.Path,action.Revision,action.OldText,action.NewText);
-                        observation=ResidentProgramming?"Saved "+updated.Path+". Continue remaining edits, or finish with @@FINISH and limitations.":Serialize(updated);
+                        if(ResidentProgramming)RememberContract(updated,workspace.IndexText(updated));
+                        observation=ResidentProgramming?"Saved "+updated.Path+".":Serialize(updated);
                         if(ResidentProgramming)Record(operation,"FileWritten","Updated "+action.Path,answer.Metrics);
                         break;
                     case "create" when writable:
@@ -687,8 +855,23 @@ internal sealed class DevelopmentRunner
                             break;
                         }
                         var created=workspace.Create(action.Path,action.Text);
-                        observation=ResidentProgramming?"Saved "+created.Path+". Do not recreate or read for confirmation. Continue remaining edits, or finish with @@FINISH and limitations.":Serialize(created);
+                        if(ResidentProgramming)RememberContract(created,action.Text);
+                        observation=ResidentProgramming?"Saved "+created.Path+".":Serialize(created);
                         if(ResidentProgramming)Record(operation,"FileWritten","Created "+action.Path,answer.Metrics);
+                        break;
+                    case "create_batch" when writable&&ResidentProgramming:
+                        var creates=ParseResidentBatch(action.Text??"");
+                        workspace.ValidateCreates(creates);
+                        var receipts=new List<string>();
+                        foreach(var item in creates){
+                            ct.ThrowIfCancellationRequested();
+                            var saved=workspace.Create(item.Path!,item.Text!);
+                            RememberContract(saved,item.Text!);
+                            receipts.Add(saved.Path);
+                            observation="Batch saved: "+string.Join(", ",receipts);
+                            Capture(true);
+                            Record(operation,"FileWritten","Created "+saved.Path,answer.Metrics);
+                        }
                         break;
                     case "replan" when writable&&ResidentProgramming:
                         if(string.IsNullOrWhiteSpace(action.Query)||action.Query.Length>500)
@@ -726,7 +909,7 @@ internal sealed class DevelopmentRunner
                     default:throw new ArgumentException("Tool is not permitted during this operation.");
                 }
                 consecutiveErrors=0;
-                if(!ResidentProgramming||action.Action is not ("create" or "replace" or "replan"))
+                if(!ResidentProgramming||action.Action is not ("create" or "create_batch" or "replace" or "replan" or "read_batch" or "search_batch"))
                     Record(operation,"Tool",action.Action+(action.Path!=null?" "+action.Path:""),answer.Metrics);
             }
             catch(OperationCanceledException) when(!ct.IsCancellationRequested){
