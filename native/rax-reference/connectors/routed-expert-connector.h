@@ -30,7 +30,7 @@ inline bool accepts(const gguf_context* meta,int64_t index,bool extended=false){
         (type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K);
     const unsigned block=(type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K||type==GGML_TYPE_Q6_K)?256:32;
     return name_ok&&ne&&type_ok&&ne[0]>0&&ne[0]<=65536&&ne[0]%block==0&&
-        ne[1]>0&&ne[1]<=65536&&ne[2]>0&&ne[2]<=1024&&ne[3]==1&&
+        ne[1]>0&&ne[1]<=65536&&ne[2]>1&&ne[2]<=1024&&ne[3]==1&&
         slots&&slots<=max_active_experts&&slots<=ne[2];
 }
 inline std::string gate_up_name(unsigned layer){

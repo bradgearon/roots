@@ -20,6 +20,9 @@ struct roots_rax_backend_hook {
     // group, run stock fusion and report the real authoritative output.
     int (*claim_pair)(void*,ggml_backend_buffer_type_t,ggml_tensor*,ggml_tensor*,ggml_tensor*,cudaStream_t) noexcept=nullptr;
     void (*after_pair_shadow)(void*,ggml_tensor*,int,cudaStream_t) noexcept=nullptr;
+    // Consecutive Q/K/V producers, each output remains graph-visible.
+    // Return consumed node count, zero for stock, -1 on launch failure.
+    int (*claim_qkv)(void*,ggml_backend_buffer_type_t,ggml_tensor* const*,int,cudaStream_t) noexcept=nullptr;
 };
 extern "C" roots_rax_backend_hook* roots_rax_backend_set(roots_rax_backend_hook*) noexcept;
 

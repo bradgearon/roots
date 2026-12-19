@@ -56,8 +56,8 @@ template<class Owner> class BasicRaxLive {
     bool auditing_=true;
     unsigned mode_=1; // 1=isolated RAX, 2=isolated stock, 3=grouped, 4=backend
     std::uint64_t jit_revision_=0;
-    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node,backend_claim_pair,backend_after_pair_shadow};
-    bool backend_reuse_=false,backend_pairs_=false,backend_glu_=false,backend_glu_audit_=false;
+    roots_rax_backend_hook backend_hook_{this,backend_submit,backend_needs_direct,backend_after_shadow,backend_begin_node,backend_claim_pair,backend_after_pair_shadow,backend_claim_qkv};
+    bool backend_reuse_=false,backend_pairs_=false,backend_glu_=false,backend_glu_audit_=false,backend_qkv_=false;
     // Local JIT arithmetic qualification is necessary but insufficient.
     // Bind stock-fusion parity to the actual ordered weight pair, not
     // merely to its shape. No device addresses persist to disk.
@@ -74,7 +74,7 @@ template<class Owner> class BasicRaxLive {
     };
     PreparedInput previous_prepared_{},current_prepared_{};
     const ggml_tensor* prepared_node_=nullptr;
-    std::uint64_t backend_prepared_reuses_=0,backend_pair_claims_=0,backend_glu_groups_=0;
+    std::uint64_t backend_prepared_reuses_=0,backend_pair_claims_=0,backend_glu_groups_=0,backend_qkv_groups_=0;
     bool backend_shadow_=false;
     std::uint64_t backend_shadow_samples_=0,backend_shadow_exact_=0;
     roots_rax_backend_hook* previous_backend_=nullptr;
@@ -231,6 +231,58 @@ template<class Owner> class BasicRaxLive {
         s.previous_prepared_=ordered&&adjacent?s.current_prepared_:PreparedInput{};
         s.current_prepared_={};
         s.prepared_node_=ordered?t:nullptr;
+    }
+    static int backend_claim_qkv(void* u,ggml_backend_buffer_type_t buft,
+            ggml_tensor* const* nodes,int count,cudaStream_t stream)noexcept{
+        auto& s=*static_cast<BasicRaxLive*>(u);
+        if(!s.backend_qkv_||!s.backend_active_||s.auditing_||s.backend_shadow_||s.backend_glu_audit_||
+            s.delta_tracker_||roots::rax2::cognition::active||!stream||
+            (s.backend_stream_&&s.backend_stream_!=stream)||count<2)return 0;
+        try{
+            namespace rt=roots::rax2::runtime;
+            std::array<rt::QkvProjection,3> plans{};
+            std::array<Record*,3> records{};
+            std::string_view layer;const ggml_tensor* input=nullptr;
+            unsigned roles=0,n=0;
+            for(int i=0;i<count&&i<3;++i){
+                auto* t=nodes[i];Plan p{};
+                if(!t||t->op!=GGML_OP_MUL_MAT||!(t->flags&GGML_TENSOR_FLAG_COMPUTE)||
+                    !geometry_owned(buft,t,p,true)||!rt::prepared_layout(p.route)||s.owner_.match(t)!=SIZE_MAX)break;
+                const std::string_view name(t->src[0]->name);
+                const auto pos=name.rfind(".attn_");
+                if(!name.starts_with("blk.")||pos==std::string_view::npos)break;
+                const auto suffix=name.substr(pos);
+                const unsigned role=suffix==".attn_q.weight"?1u:suffix==".attn_k.weight"?2u:suffix==".attn_v.weight"?4u:0u;
+                if(!role||(roles&role))break;
+                if(!n){layer=name.substr(0,pos);input=t->src[1];}
+                if(layer!=name.substr(0,pos)||input!=t->src[1]||
+                    (n&&(p.type!=plans[0].plan.type||p.route!=plans[0].plan.route||
+                         !rt::prepared_compatible(plans[0].plan,p))))break;
+                auto it=s.records_.find(t->src[0]->data);
+                if(it==s.records_.end())break;
+                auto& r=it->second;
+                if(r.plan!=p||r.exact!=3||!s.qualified(r)||r.name!=name||
+                    !s.profile_accepts(r)||!filter_accepts(s.backend_filter_,r)||
+                    s.sparse_.count(t->src[0]->data)||(r.memo_id&&(r.local_memo.records||s.memo_.records)))break;
+                bool alias=overlaps(t->data,ggml_nbytes(t),input->data,ggml_nbytes(input))||
+                    overlaps(t->data,ggml_nbytes(t),t->src[0]->data,p.weight_bytes);
+                for(unsigned j=0;j<n;++j){
+                    const auto* prior=nodes[j];
+                    alias|=overlaps(t->data,ggml_nbytes(t),prior->data,ggml_nbytes(prior))||
+                        overlaps(t->data,ggml_nbytes(t),prior->src[0]->data,plans[j].plan.weight_bytes)||
+                        overlaps(prior->data,ggml_nbytes(prior),t->src[0]->data,p.weight_bytes);
+                }
+                if(alias)break;
+                plans[n]={p,t->src[0]->data,static_cast<float*>(t->data)};
+                records[n]=&r;++n;roles|=role;
+            }
+            if(n<2)return 0;
+            cuda_ok(rt::submit_qkv_group(plans.data(),n,static_cast<const float*>(input->data),s.work_,work_bytes_,stream));
+            s.backend_stream_=stream;s.launched_+=n;++s.backend_qkv_groups_;
+            for(unsigned i=0;i<n;++i){++records[i]->backend_seen;++records[i]->backend_submitted;}
+            s.previous_prepared_={};s.current_prepared_={};s.prepared_node_=nullptr;
+            return int(n);
+        }catch(...){s.owner_.failure=std::current_exception();return -1;}
     }
     static int backend_claim_pair(void* u,ggml_backend_buffer_type_t buft,ggml_tensor* a,ggml_tensor* b,ggml_tensor* glu,cudaStream_t stream)noexcept{
         auto& s=*static_cast<BasicRaxLive*>(u);
@@ -743,6 +795,8 @@ public:
         const char* pairs=std::getenv("ROOTS_RAX_FIXED_NATIVE_PAIRS");
         const char* glu=std::getenv("ROOTS_RAX_FIXED_FUSED_GLU");
         backend_glu_=glu&&std::string_view(glu)=="1";
+        const auto* qkv=std::getenv("ROOTS_RAX_FUSED_QKV");
+        backend_qkv_=qkv&&std::string_view(qkv)=="1";
         backend_pairs_=backend_glu_||(pairs?std::string_view(pairs)=="1":prefer_reuse);
         backend_reuse_=backend_pairs_||(reuse?std::string_view(reuse)=="1":prefer_reuse);
         previous_backend_=roots_rax_backend_set(&backend_hook_);
@@ -950,7 +1004,8 @@ public:
             <<" native_pairs_enabled="<<(backend_pairs_?"yes":"no")
             <<" fused_glu_enabled="<<(backend_glu_?"yes":"no")
             <<" prepared_reuses="<<backend_prepared_reuses_<<" pair_claims="<<backend_pair_claims_
-            <<" glu_groups="<<backend_glu_groups_<<" count_scope=host_only_excludes_graph_replay\n";
+            <<" glu_groups="<<backend_glu_groups_<<" fused_qkv_enabled="<<(backend_qkv_?"yes":"no")
+            <<" qkv_groups="<<backend_qkv_groups_<<" count_scope=host_only_excludes_graph_replay\n";
         require(submissions+routed_submissions_==launched_,"RAX backend coverage submission accounting");
         std::cerr<<"rax_backend_coverage=yes filter="<<backend_filter_<<" qualified_matrices="<<qualified_count
             <<" observed_matrices="<<seen<<" submitted_matrices="<<used<<" distinct_weight_bytes="<<bytes

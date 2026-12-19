@@ -1473,7 +1473,8 @@ private:
         BackendTopKScope backend_sampler(context_.get());
         const bool backend_top_k=sampler&&!observe&&!knowledge&&qualified_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&
-            sampler->candidate_limit(nv_)<nv_&&backend_sampler.enable(sampler->candidate_limit(nv_));
+            sampler->candidate_limit(nv_)>1&&sampler->candidate_limit(nv_)<nv_&&
+            backend_sampler.enable(sampler->candidate_limit(nv_));
         if(sampler)std::cout<<"rax_sampling_backend="<<(backend_top_k?"graph_top_k":"host_top_k")
             <<" seed_owner=request candidate_limit="<<sampler->candidate_limit(nv_)<<std::endl;
         progress("prefill",position,input.size(),true);
@@ -1811,7 +1812,7 @@ private:
                 <<"|"<<driver<<"|"<<capacity_<<"|"<<dense_gpu_layers_<<"|"<<dense_prefill_width_
                 <<"|"<<threads_<<"|"<<batch_threads_<<"|"<<requested_;
             key.write(reinterpret_cast<const char*>(&gpu.uuid),sizeof(gpu.uuid));
-            for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_NATIVE_PAIRS",
+            for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FUSED_QKV",
                     "ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_SPARSE_CACHE_MIB","ROOTS_RAX_OPERATION_MEMO_MIB",
                     "ROOTS_RAX_DENSE_MEMO_STORAGE","ROOTS_RAX_DENSE_MEMO_POLICY",
                     "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
@@ -2019,7 +2020,7 @@ private:
                 <<'|'<<(roots_rax_attention_mesh_enabled()?roots_rax_attention_mesh_identity():roots_rax_attention_enabled()?"recursive-v2-parallel":"stock");
             key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
             for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_PREPARED_REUSE",
-                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_FUSED_GLU","ROOTS_RAX_SPARSE_CACHE_MIB",
+                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FUSED_QKV","ROOTS_RAX_FIXED_FUSED_GLU","ROOTS_RAX_SPARSE_CACHE_MIB",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT","ROOTS_RAX_FIXED_PROFILE"}){
                 const auto* value=std::getenv(name);key<<'|'<<name<<'='<<(value?value:"default");
             }
@@ -2786,7 +2787,7 @@ private:
                     <<"|"<<dense_rax_->sparse_matrices()<<"|"<<dense_rax_->hybrid_percent();
                 key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
                 for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
-                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION",
+                    "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FUSED_QKV","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT"}){
                     const auto* value=std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
                 }

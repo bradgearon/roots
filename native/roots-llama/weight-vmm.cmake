@@ -124,7 +124,19 @@ if(rax_loop_found EQUAL -1)
 endif()
 string(REPLACE "${rax_loop_old}" "${rax_loop_new}" source "${source}")
 set(rax_fuse_old [=[                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);]=])
-set(rax_fuse_new [=[                bool roots_pair_shadow = false;
+set(rax_fuse_new [=[                // Native QKV materializes all producer outputs. The
+                // subsequent graph keeps original norm, RoPE, KV update
+                // and attention consumers and their stream dependencies.
+                if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_qkv &&
+                    cuda_ctx->device == 0 && cuda_ctx->curr_stream_no == 0 && !is_concurrent_event_active &&
+                    node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
+                    const int consumed=roots_rax_current->claim_qkv(roots_rax_current->user,
+                        ggml_backend_cuda_buffer_type(cuda_ctx->device), cgraph->nodes+i,
+                        cgraph->n_nodes-i,cuda_ctx->stream());
+                    GGML_ASSERT(consumed>=0);
+                    if (consumed>=2) { i += consumed-1; continue; }
+                }
+                bool roots_pair_shadow = false;
                 if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_pair &&
                     cuda_ctx->device == 0 && cuda_ctx->curr_stream_no == 0 && !is_concurrent_event_active &&
                     i + 2 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT &&

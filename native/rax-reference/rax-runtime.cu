@@ -404,6 +404,38 @@ template<int T,bool SHARED=false,bool PAIRED=false> __global__ void projection_o
     for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
     if(!lane)y[row]=v;
 }
+// Q/K/V producers share a single prepared activation and one flattened
+// launch grid, but every output row retains the canonical ordered sum.
+struct QkvGroupDevice{
+    const std::uint8_t* weights[3]{};
+    float* outputs[3]{};
+    unsigned rows[3]{},count=0;
+};
+template<int T,bool SHARED,bool PAIRED>
+__global__ void projection_qkv_group(QkvGroupDevice group,const float* x,
+        const std::uint32_t* q,const float2* ds,unsigned blocks,const std::int16_t* sums){
+    using S=QSpec<T>;
+    constexpr unsigned PARTS=T==6?2:T==8?4:16,STEP=128/PARTS;
+    unsigned row=blockIdx.x,g=0;
+    while(g<group.count&&row>=group.rows[g]){row-=group.rows[g];++g;}
+    if(g>=group.count)return;
+    const auto* w=group.weights[g];
+    const unsigned tid=threadIdx.x,lane=tid%32,part=tid%PARTS;
+    float v=0;
+    for(unsigned b=tid/PARTS;b<blocks;b+=STEP){
+        const auto* p=w+(std::size_t(row)*blocks+b)*S::stride;
+        v=ordered_accumulate<T,SHARED,PAIRED>(v,p,part,q+std::size_t(b)*(S::n/4),
+            ds+std::size_t(b)*(S::n/32),x+std::size_t(b)*S::n,
+            SHARED?sums+std::size_t(b)*(S::n/8):nullptr);
+    }
+    __shared__ float partials[96];
+    if(tid>=32)partials[tid-32]=v;
+    __syncthreads();
+    if(tid>=32)return;
+    v+=partials[lane];v+=partials[lane+32];v+=partials[lane+64];
+    for(unsigned step=16;step;step>>=1)v+=__shfl_xor_sync(0xffffffffu,v,step);
+    if(!lane)group.outputs[g][row]=v;
+}
 // One block per output row and routed slot. All threads in a block
 // observe the same immutable ID, including the invalid-ID branch.
 // Preserve the verified single-vector ordered reduction schedule.
@@ -786,6 +818,61 @@ static cudaError_t submit_impl(const Plan& p,unsigned expert,const void* weights
     }
     if(result==cudaSuccess&&memo)return generic_memo::save(*memo,tensor,2,x,p.cols,y,p.rows,stream);
     return result;
+}
+cudaError_t submit_qkv_group(const QkvProjection* projections,unsigned count,
+        const float* input,void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept{
+    if(!projections||count<2||count>3||!stream)return cudaErrorInvalidValue;
+    const auto& first=projections[0].plan;
+    if(!prepared_layout(first.route)||!routed_quant_supported(first.type)||
+       !first.cols||first.experts!=1)return cudaErrorInvalidValue;
+    const auto xn=std::size_t(first.cols)*4,sn=first.workspace_bytes;
+    if(scratch_bytes<sn||!span_ok(input,xn,4)||!span_ok(scratch,sn,alignof(float2))||
+        overlaps(input,xn,scratch,sn))return cudaErrorInvalidValue;
+    QkvGroupDevice group{};group.count=count;
+    unsigned total=0;
+    for(unsigned i=0;i<count;++i){
+        const auto& item=projections[i];const auto& p=item.plan;
+        Plan canonical{};
+        if(p.type!=first.type||p.route!=first.route||p.experts!=1||
+            !prepared_compatible(first,p)||!prepare(canonical,p.type,p.rows,p.cols,1,p.route)||canonical!=p||
+            !span_ok(item.weights,p.weight_bytes,p.route==Route::q8_1_paired?4:1)||
+            !span_ok(item.output,std::size_t(p.rows)*4,4)||total>UINT32_MAX-p.rows)return cudaErrorInvalidValue;
+        const auto yn=std::size_t(p.rows)*4;
+        if(overlaps(item.output,yn,input,xn)||overlaps(item.output,yn,scratch,sn)||
+            overlaps(item.weights,p.weight_bytes,scratch,sn))return cudaErrorInvalidValue;
+        for(unsigned j=0;j<count;++j){
+            const auto& other=projections[j];
+            if(overlaps(item.output,yn,other.weights,other.plan.weight_bytes)||
+                (i!=j&&overlaps(item.output,yn,other.output,std::size_t(other.plan.rows)*4)))return cudaErrorInvalidValue;
+        }
+        group.weights[i]=static_cast<const std::uint8_t*>(item.weights);
+        group.outputs[i]=item.output;group.rows[i]=p.rows;total+=p.rows;
+    }
+    auto* bytes=static_cast<std::uint8_t*>(scratch);
+    auto* q=reinterpret_cast<std::uint32_t*>(bytes+first.high_offset);
+    auto* ds=reinterpret_cast<float2*>(bytes+first.scale_offset);
+    const bool shared=shared_policy(first.route);
+    auto* sums=shared?reinterpret_cast<std::int16_t*>(ds+first.cols/32):nullptr;
+    if(shared)prepare_q8_1<true,true><<<(first.cols+127)/128,128,0,stream>>>(input,first.cols,q,ds,sums,nullptr);
+    else prepare_q8_1<true><<<(first.cols+127)/128,128,0,stream>>>(input,first.cols,q,ds,nullptr,nullptr);
+    auto rc=cudaPeekAtLastError();if(rc!=cudaSuccess)return rc;
+    switch(first.type){
+        case 6:projection_qkv_group<6,false,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<6>::n,nullptr);break;
+        case 8:projection_qkv_group<8,false,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<8>::n,nullptr);break;
+        case 14:projection_qkv_group<14,false,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<14>::n,nullptr);break;
+        case 12:
+            if(first.route==Route::q8_1_paired)projection_qkv_group<12,true,true><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<12>::n,sums);
+            else if(shared)projection_qkv_group<12,true,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<12>::n,sums);
+            else projection_qkv_group<12,false,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<12>::n,nullptr);
+            break;
+        case 13:
+            if(first.route==Route::q8_1_paired)projection_qkv_group<13,true,true><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<13>::n,sums);
+            else if(shared)projection_qkv_group<13,true,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<13>::n,sums);
+            else projection_qkv_group<13,false,false><<<total,128,0,stream>>>(group,input,q,ds,first.cols/QSpec<13>::n,nullptr);
+            break;
+        default:return cudaErrorInvalidValue;
+    }
+    return cudaPeekAtLastError();
 }
 // Exact sparsity in integer activation-code space. Maintain a compact
 // per-row/part dot dictionary. Reuse unchanged words even if their

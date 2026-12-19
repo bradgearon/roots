@@ -75,6 +75,16 @@ cudaError_t submit_sparse_q6(const Plan& p,const void* weights,std::size_t weigh
     const float* input,std::size_t input_bytes,float* output,std::size_t output_bytes,
     void* workspace,std::size_t workspace_bytes,void* cache,std::size_t cache_bytes,
     cudaStream_t stream,generic_memo::View memo={},unsigned tensor=0) noexcept;
+// Fused attention producer group. All two/three matrices use the same
+// input and quantization layout; the canonical ordered row arithmetic
+// is preserved. The original GGML graph still owns norm/RoPE/KV writes.
+struct QkvProjection{
+    Plan plan{};
+    const void* weights=nullptr;
+    float* output=nullptr;
+};
+cudaError_t submit_qkv_group(const QkvProjection* projections,unsigned count,
+    const float* input,void* scratch,std::size_t scratch_bytes,cudaStream_t stream) noexcept;
 // Experimental persisted homogeneous two-projection GLU program.
 // Returns false when no exact qualified group image is available;
 // caller retains the ordinary projection/GLU route. All buffers borrowed.
