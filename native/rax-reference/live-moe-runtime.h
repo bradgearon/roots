@@ -25,6 +25,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <cstdlib>
 
 namespace rax_page {
 namespace mem=roots::memory;
@@ -203,19 +204,34 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 group.push_back(std::move(spec));
             }
         }
-        std::uint64_t best=0;
+        std::uint64_t best=0,total_candidate_bytes=0;
+        std::size_t selected_group=0,group_index=0,total_candidate_tensors=0;
+        std::optional<unsigned> requested_group;
+        if(const auto* setting=std::getenv("ROOTS_RAX_ROUTED_GEOMETRY_GROUP");setting&&*setting){
+            need(!groups.empty()&&groups.size()<=UINT32_MAX,"routed geometry group unavailable");
+            requested_group=decimal(setting,0,unsigned(groups.size()-1));
+        }
         for(const auto& [geometry,group]:groups){
+            const auto index=group_index++;
             const auto count=group.size();
             need(count&&count<=UINT64_MAX/group.front().weight_bytes,"routed projection group extent");
             const auto bytes=group.front().weight_bytes*count;
-            need(bytes<=out.file_bytes,"routed projection group exceeds model file");
-            if(bytes<=best)continue;
-            best=bytes;names.clear();
+            need(bytes<=out.file_bytes-total_candidate_bytes,"routed projection group exceeds model file");
+            total_candidate_bytes+=bytes;total_candidate_tensors+=count;
+            const auto& spec=group.front();
+            std::cout<<"rax_routed_geometry_candidate=yes group="<<index
+                <<" tensors="<<count<<" bytes="<<bytes<<" type="<<spec.type
+                <<" rows="<<spec.rows<<" cols="<<spec.cols<<" experts="<<spec.experts
+                <<" active_experts="<<spec.ready_plan.slots<<" expert_bytes="<<spec.expert_bytes<<std::endl;
+            if(requested_group?index!=*requested_group:bytes<=best)continue;
+            best=bytes;selected_group=index;names.clear();
             for(const auto& spec:group)names.push_back(spec.name);
         }
         std::cout<<"rax_routed_catalog=yes geometry_groups="<<groups.size()
             <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
-            <<" mixed_geometry_policy=largest_uniform_group"<<std::endl;
+            <<" candidate_tensors="<<total_candidate_tensors<<" candidate_bytes="<<total_candidate_bytes
+            <<" selected_group="<<selected_group<<" remaining_backed_bytes="<<total_candidate_bytes-best
+            <<" mixed_geometry_policy="<<(requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
             structure.topology==roots::model::Topology::routed,names.size(),allow_dense);

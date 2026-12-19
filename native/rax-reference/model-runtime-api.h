@@ -8,6 +8,7 @@
 #include "dense-placement.h"
 #include "dense-memory.h"
 #include "dense-negative-profile.h"
+#include "positive-profile-registry.h"
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
@@ -1704,7 +1705,7 @@ private:
             cudaDeviceProp gpu{};int driver=0;
             if(cudaGetDeviceProperties(&gpu,0)!=cudaSuccess||cudaDriverGetVersion(&driver)!=cudaSuccess)return {};
             std::ostringstream key;
-            key<<"dense-reject-v3-cache-aware|"<<__DATE__<<"|"<<__TIME__<<"|";
+            key<<"dense-profile-v4-auto-search|"<<__DATE__<<"|"<<__TIME__<<"|";
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
             key<<roots::rax2::persist::numerical_build_id<<"|";
 #endif
@@ -2436,9 +2437,18 @@ private:
             unsigned preferred_hybrid=0;
             bool tested_sparse=false;
             const auto* profile_search=std::getenv("ROOTS_RAX_FIXED_SEARCH_PROFILES");
-            const auto profile_limit=(profile_search&&std::string_view(profile_search)=="1")||dense_pager_||catalog_.routed_resident?admission::profiles.size():std::size_t(1);
+            // Default to a bounded subset search instead of rejecting a
+            // model just because its all-projection profile is slow.
+            const bool search_all=!(profile_search&&std::string_view(profile_search)=="0")||dense_pager_||catalog_.routed_resident;
+            const auto profile_limit=search_all?admission::profiles.size():std::size_t(1);
+            namespace registry=roots::rax2::profile_registry;
+            const auto registry_dir=registry::root();
+            const auto preferred=search_all?registry::load(registry_dir,reject_key):std::optional<registry::Evidence>{};
+            const auto candidates=admission::ordered_profiles(preferred?std::optional<admission::Profile>{preferred->profile}:std::nullopt);
+            if(preferred)std::cout<<"rax_dense_profile_hint=hit profile="<<admission::name(preferred->profile)
+                <<" stock_ms="<<preferred->stock_ms<<" native_ms="<<preferred->native_ms<<" requalify=yes"<<std::endl;
             for(std::size_t trial=0;trial<profile_limit;){
-                const auto profile=admission::profiles[trial++];
+                const auto profile=candidates[trial++];
                 fresh_context(); // retire graphs and stream bindings before changing eligibility
                 dense_rax_->clear_sparse();
                 dense_rax_->reset_backend_coverage();
@@ -2609,6 +2619,11 @@ private:
                 dense_profile_=admission::name(profile);dense_admission_reason_=cache_win?(dense_exact_cache_requested()?"explicit_exact_cache_trial":"cache_qualified"):"admitted";admitted=true;
                 std::cout<<"rax_dense_admitted=yes token_parity=yes profile="<<dense_profile_
                     <<" host_submissions="<<submissions<<" reason="<<dense_admission_reason_<<std::endl;
+                // Never persist trace-only or forced cache admission as a
+                // measured winner. A hint cannot skip live validation.
+                if(native_win&&!roots::rax2::cognition::Trace::path()&&registry::save(registry_dir,reject_key,
+                    {profile,long_stock.decode_ms,sustained.decode_ms}))
+                    std::cout<<"rax_dense_profile_hint=saved profile="<<admission::name(profile)<<std::endl;
                 break;
             }
             if(!admitted)fallback(saw_slow_profile?"minimum_throughput":saw_submission?"native_token_parity":"no_native_submission");
@@ -2646,7 +2661,10 @@ private:
             }
         }
         // Memo hits must never replace hybrid arithmetic with a different route.
-        if(!dense_rax_&&dense_admission_reason_=="minimum_throughput")roots::rax2::dense_profile::remember(reject_key);
+        const auto* search_override=std::getenv("ROOTS_RAX_FIXED_SEARCH_PROFILES");
+        if(!dense_rax_&&dense_admission_reason_=="minimum_throughput"&&
+            !(search_override&&std::string_view(search_override)=="0"))
+            roots::rax2::dense_profile::remember(reject_key);
         qualify_dense_prefill();qualify_dense_prompt_memo();
         if(!dense_rax_||!dense_rax_->hybrid_percent())qualify_dense_memo(path);
         qualify_native_evidence_batch();

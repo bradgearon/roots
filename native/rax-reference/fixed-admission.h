@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <optional>
 #include <string_view>
 namespace roots::rax2::fixed_admission {
 // Require a measurable win over the same stock decode, not merely parity.
@@ -20,6 +21,22 @@ constexpr const char* name(Profile p) noexcept {
         case Profile::exact_only:return "exact_only";
     }
     return "unknown";
+}
+constexpr std::optional<Profile> parse(std::string_view value) noexcept {
+    for(const auto p:profiles)if(value==name(p))return p;
+    return std::nullopt;
+}
+// A previous winner is only an ordering hint. Every attempted profile still
+// goes through the current graph's numerical and performance gates.
+constexpr auto ordered_profiles(std::optional<Profile> preferred={}) noexcept {
+    auto ordered=profiles;
+    if(preferred){
+        for(std::size_t i=0;i<ordered.size();++i)if(ordered[i]==*preferred){
+            for(;i>0;--i)ordered[i]=ordered[i-1];
+            ordered[0]=*preferred;break;
+        }
+    }
+    return ordered;
 }
 constexpr bool attention_input(std::string_view t) noexcept {
     return t.find(".attn_q")!=std::string_view::npos||t.find(".attn_k")!=std::string_view::npos||
