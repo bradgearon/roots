@@ -32,7 +32,10 @@ public:
         slots_=unsigned(std::min<std::size_t>(UINT32_MAX,budget/sizeof(Record)));
         slots_=slots_/ways*ways;
         if(!slots_)throw std::invalid_argument("native segment memo budget");
-        const auto key=model+"|native-tma-recursive-v2-tree-4way|"+std::to_string(slots_)+"|"+std::to_string(sizeof(Record));
+        // Preserve SHA-era archives; their keys cannot be converted
+        // without the original input bytes.
+        const auto key=model+"|native-tma-recursive-v3-tree-4way|"+fingerprint_contract+
+            "|"+std::to_string(slots_)+"|"+std::to_string(sizeof(Record));
         roots::mobile::Sha256 sha;sha.add(key.data(),key.size());const auto id=sha.finish();
         try{
             check(cudaMalloc(reinterpret_cast<void**>(&records_),std::size_t(slots_)*sizeof(Record)));
@@ -48,7 +51,8 @@ public:
             });
             check(cudaMemcpy(records_,records.data(),records.size()*sizeof(Record),cudaMemcpyHostToDevice));
             std::cout<<"rax_native_segment_memo=ready slots="<<slots_<<" bytes="<<std::size_t(slots_)*sizeof(Record)
-                <<" restored="<<restored_<<" archive="<<(root/id).string()<<std::endl;
+                <<" restored="<<restored_<<" fingerprint="<<fingerprint_contract
+                <<" archive="<<(root/id).string()<<std::endl;
         }catch(...){release();throw;}
     }
     ~Archive(){try{checkpoint(true);}catch(...){}release();}

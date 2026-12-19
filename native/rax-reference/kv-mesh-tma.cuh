@@ -109,8 +109,8 @@ inline bool supported(int device){
         previous=device;major=value;}
     return major>=9;
 }
-inline int tile_size(int d,bool quant){return d==512&&!quant?8:16;}
-inline int group_size(int ratio){return ratio<=4?ratio:ratio%4==0?4:ratio%2==0?2:1;}
+// Geometry policy is shared with the portable mesh service layer.
+inline int group_size(int ratio){return int(roots::rax2::mesh::services::query_group(unsigned(ratio)));}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 namespace ptx=cuda::ptx;
@@ -301,7 +301,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }
     // Segment keys include the actual guarded/TMA/MMA decision. The
     // content identity excludes Q but includes native masks and row bits.
-    // SHA is evaluated only for bounded nonempty segments; unknown
+    // Fingerprints are evaluated only for bounded nonempty segments; unknown
     // residency keeps the original visible-only access contract.
     if constexpr(MemoEnabled){
         if(threadIdx.x==0){memo_record=nullptr;memo_hit=0;}
@@ -314,17 +314,17 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         const unsigned tid=threadIdx.x,rows=unsigned(end-begin),row_chunks=(rows+7)/8;
         if(tid<rows)hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(tid),blockIdx.x,row_cache,row_digests[tid],reused);
         const unsigned hashed_count=__syncthreads_count(hashed),reused_count=__syncthreads_count(reused);
-        // Parallel domain-separated SHA tree; every visible bit is still
+        // Parallel domain-separated numeric fingerprint tree; every visible bit is still
         // covered, but the serial root folds at most 16 digests.
         if(tid<row_chunks){
-            memo::ShaWords leaf;leaf.word(0x52434832u);
+            memo::VectorWords leaf;leaf.word(0x52434832u);
             const unsigned n=min(8u,rows-tid*8);leaf.word(n);
             for(unsigned i=0;i<n;++i)leaf.digest(row_digests[tid*8+i]);
             chunks[tid]=leaf.finish();
         }
         __syncthreads();
         if(tid==0){
-            memo::ShaWords content;content.word(0x4b565332u);
+            memo::VectorWords content;content.word(0x4b565332u);
             content.word(D);content.word(Quant);content.word(unsigned(kh));content.word(unsigned(begin));content.word(unsigned(end));
             for(unsigned i=0;i<row_chunks;++i)content.digest(chunks[i]);
             memo_content=content.finish();
@@ -333,7 +333,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         if(table.records&&table.stats&&table.slots>=memo::ways){
             const unsigned query_chunks=unsigned(group)*D/32;
             if(tid<query_chunks){
-                memo::ShaWords leaf;leaf.word(0x51434832u);
+                memo::VectorWords leaf;leaf.word(0x51434832u);
                 const unsigned head=tid/(D/32),offset=(tid%(D/32))*32;
                 const auto* data=reinterpret_cast<const float*>(p.query+std::size_t(h0+head)*p.query_head_stride);
                 for(unsigned j=0;j<32;++j)leaf.word(__float_as_uint(data[offset+j]));
@@ -342,14 +342,14 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             __syncthreads();
             const unsigned query_roots=(query_chunks+7)/8;
             if(tid<query_roots){
-                memo::ShaWords leaf;leaf.word(0x51525432u);
+                memo::VectorWords leaf;leaf.word(0x51525432u);
                 const unsigned n=min(8u,query_chunks-tid*8);leaf.word(n);
                 for(unsigned j=0;j<n;++j)leaf.digest(chunks[tid*8+j]);
                 roots[tid]=leaf.finish();
             }
             __syncthreads();
             if(tid==0){
-                memo::ShaWords key;key.word(0x544d4132u);key.digest(memo_content);
+                memo::VectorWords key;key.word(0x544d4132u);key.digest(memo_content);
                 key.word(unsigned(group));key.word(unsigned(h0));key.word(Tile);
                 key.word(__float_as_uint(p.scale));key.word(__float_as_uint(p.softcap));
                 key.word(Mma);key.word(matrix_ok);
@@ -404,17 +404,27 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     }else{
     if(threadIdx.x==0){
         init(&ready[0],1);init(&ready[1],1);
-        // Each of four warps contributes one arrival after its last read.
-        init(&retired[0],4);init(&retired[1],4);
+        // One credit per consumer warp; the supply warp never reads a tile.
+        init(&retired[0],group);init(&retired[1],group);
         if constexpr(Mma){init(&scored[0],1);init(&scored[1],1);}
         ptx::fence_proxy_async(ptx::space_shared);
     }
     __syncthreads();
-    if(threadIdx.x==0){
-        if(tiles>0)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin,end,keys[0],values[0],ready[0],bulk[0],counters,kr,vr);
-        if(tiles>1)supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin+Tile,end,keys[1],values[1],ready[1],bulk[1],counters,kr,vr);
-    }
-    for(int t=0;t<tiles;++t){
+    // Dedicated supply warp is independent of scoring/integration.
+    // The two initial credits need no wait; subsequent reuse waits
+    // only for the previous consumers of that physical slot.
+    if(warp==group){
+        if(lane==0)for(int t=0;t<tiles;++t){
+            const int slot=t&1;
+            if(t>=2){
+                const int previous_phase=((t-2)>>1)&1;
+                while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
+                        cuda::device::barrier_native_handle(retired[slot]),previous_phase)){}
+            }
+            supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin+t*Tile,end,
+                keys[slot],values[slot],ready[slot],bulk[slot],counters,kr,vr);
+        }
+    }else if(active)for(int t=0;t<tiles;++t){
         const int slot=t&1,phase=(t>>1)&1,first=begin+t*Tile;
         while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
                 cuda::device::barrier_native_handle(ready[slot]),phase)){}
@@ -488,15 +498,9 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         }
         // Warp retirement is independent of the other slot. The warp
         // barrier orders every lane's final shared read before lane zero
-        // releases its credit. Only the producer waits for all four credits.
+        // releases its credit. The independent supplier consumes it.
         __syncwarp();
         if(lane==0)(void)retired[slot].arrive();
-        if(threadIdx.x==0&&t+2<tiles){
-            while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
-                cuda::device::barrier_native_handle(retired[slot]),phase)){}
-            supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,first+2*Tile,end,
-                keys[slot],values[slot],ready[slot],bulk[slot],counters,kr,vr);
-        }
     }
     // One final CTA barrier ensures all slots/credits are retired before
     // invalidating the mbarriers. No block-wide barrier in the tile loop.
@@ -602,12 +606,12 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
     TensorMapPair maps{};
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
-    // Ordinary decode should not reserve SHA/memo shared memory.
+    // Ordinary decode should not reserve fingerprint/memo shared memory.
     if((table.records&&table.stats&&table.slots)||trace)
-        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),std::max(128,(plan.group+1)*32),0,stream>>>(maps,p,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
     else
-        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),std::max(128,(plan.group+1)*32),0,stream>>>(maps,p,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
@@ -629,8 +633,11 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
     const bool quant=p.k.format==Format::q8_0;
     const int row=quant?p.dk/32*q8_block_bytes:2*p.dk;
     if(row%16)return false;
-    Plan next{};next.group=detail::group_size(p.heads/p.key_heads);next.tile=detail::tile_size(p.dk,quant);
-    next.mma=mma&&!quant;
+    const auto tiles=roots::rax2::mesh::services::plan_tiles(
+        {unsigned(p.tokens),unsigned(p.heads),unsigned(p.key_heads),unsigned(p.dk),unsigned(p.dv)},
+        {0,32,32768,true,mma},quant);
+    Plan next{};next.group=int(tiles.group);next.tile=int(tiles.rows);
+    next.mma=tiles.matrix_score;
     const auto key=[&](const View& v){return detail::MapKey{v.data,v.token_stride,v.head_stride,device,p.tokens,p.key_heads,row,next.tile};};
     if(!detail::encode(key(p.k),next.keys,next.key_head_first)||
        !detail::encode(key(p.v),next.values,next.value_head_first))return false;
@@ -652,6 +659,10 @@ inline cudaError_t launch(const Params& p,const Plan& plan,float* partial,cudaSt
                 if(p.dk==256)return detail::launch_width<256,false,16,true>(p,plan,partial,stream,counters,table,trace,row_cache);
             }
             if(p.dk==512&&plan.tile==8)return detail::launch_width<512,false,8,true>(p,plan,partial,stream,counters,table,trace,row_cache);
+        }
+        if(plan.tile==32){
+            if(p.dk==64)return detail::launch_width<64,false,32>(p,plan,partial,stream,counters,table,trace,row_cache);
+            if(p.dk==128)return detail::launch_width<128,false,32>(p,plan,partial,stream,counters,table,trace,row_cache);
         }
         if(plan.tile==16){
             if(p.dk==64)return detail::launch_width<64,false,16>(p,plan,partial,stream,counters,table,trace,row_cache);

@@ -2,7 +2,10 @@
 #include <cstdint>
 namespace roots::rax2::kv_mesh::memo {
 inline constexpr unsigned max_width=512,max_group=4,max_rows=128;
+// Canonical 32-byte numeric fingerprint: eight ordered uint32 lanes.
 struct Digest {std::uint32_t words[8];};
+static_assert(sizeof(Digest)==32,"mesh fingerprint ABI");
+inline constexpr char fingerprint_contract[]="mesh-vector32x8-v1";
 struct Record {
     unsigned lock,valid,dirty,group,width;
     Digest key,content;

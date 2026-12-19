@@ -1,6 +1,7 @@
 // Included in the pinned GGML Vulkan translation unit before build_graph.
 // All commands use the owner's existing graph/descriptor allocator and
 // queue. Never map a model tensor, create a second VkDevice, or wait per op.
+#include "../rax-reference/mesh-services.h"
 static int roots_vk_math_mode(const char* name) {
     const char* v=std::getenv(name);
     return v&&v[0]&&v[1]=='\0'?(v[0]=='1'?1:v[0]=='2'?2:0):0;
@@ -131,13 +132,9 @@ static void roots_vk_mesh_barrier(vk_context& sub,const vk_subbuffer& range,
     sub->s->buffer->buf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
         vk::PipelineStageFlagBits::eComputeShader,{}, {}, {barrier}, {});
 }
-static uint32_t roots_vk_mesh_segments(uint32_t tokens,uint32_t kh,uint32_t cores){
-    // Do not fan 256 padded rows out to 42 tiny CTAs. Keep 32-64 rows
-    // per segment; bound occupancy by the actual operand extent.
-    // The shader still examines exact mask bits, never guesses occupancy.
-    const uint32_t minimum=(tokens+63u)/64u;
-    const uint32_t occupancy=cores?std::max(1u,(cores+kh-1u)/kh):32u;
-    uint32_t target=std::min(occupancy,std::max(1u,(tokens+31u)/32u));
+static uint32_t roots_vk_mesh_segments(uint32_t tokens,uint32_t heads,uint32_t kh,uint32_t dv,uint32_t cores){
+    // Same geometry/scratch service as CUDA; Vulkan's existing shader
+    // has a 64-row workgroup extent and a distinct occupancy target.
     static const uint32_t override_count=[]{
         if(const char* env=std::getenv("ROOTS_VK_RAX_MESH_SEGMENTS")){
             char* end=nullptr;const auto count=std::strtoul(env,&end,10);
@@ -145,8 +142,8 @@ static uint32_t roots_vk_mesh_segments(uint32_t tokens,uint32_t kh,uint32_t core
         }
         return 0u;
     }();
-    if(override_count)target=override_count;
-    return std::min({tokens,128u,std::max(target,minimum)});
+    return roots::rax2::mesh::services::segments({tokens,heads,kh,0,dv},kh,cores,32,64,128,
+        roots_vk_mesh_slot_bytes,override_count);
 }
 struct roots_vk_mesh_push {
     uint32_t dk,dv,tokens,heads,kh,vh,mh,segments,kfmt,vfmt,krow,vrow,has_sink;
@@ -183,7 +180,7 @@ static bool roots_vk_live_mesh(ggml_backend_vk_context* ctx,vk_context& sub,ggml
     // Sparse masks/index arrays need their own semantic contract.
     for(unsigned i=5;i<GGML_MAX_SRC;++i)if(dst->src[i])return false;
     uint32_t tokens=uint32_t(k->ne[1]),heads=uint32_t(q->ne[2]),kh=uint32_t(k->ne[2]);
-    const uint32_t segments=roots_vk_mesh_segments(tokens,kh,ctx->device->shader_core_count);
+    const uint32_t segments=roots_vk_mesh_segments(tokens,heads,kh,uint32_t(v->ne[0]),ctx->device->shader_core_count);
     if((tokens+segments-1)/segments>64||kh>ctx->device->properties.limits.maxComputeWorkGroupCount[0]||
         segments>ctx->device->properties.limits.maxComputeWorkGroupCount[1]||
         heads>ctx->device->properties.limits.maxComputeWorkGroupCount[0])return false;

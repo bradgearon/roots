@@ -1,5 +1,6 @@
 #pragma once
 #include "kv-live-cache.h"
+#include "kv-mesh-fingerprint.h"
 #include "../roots-llama/roots-kv-vmm.h"
 #include <map>
 #include <tuple>
@@ -14,60 +15,36 @@ class NativeIndex {
     std::map<Key,Location> current_;
     std::uint64_t pages_=0,rows_=0,rejected_=0,observations_=0;
     double priority_=0;
-    static void word(roots::mobile::Sha256& sha,unsigned x){
-        const unsigned char bytes[4]={static_cast<unsigned char>(x>>24),static_cast<unsigned char>(x>>16),
-            static_cast<unsigned char>(x>>8),static_cast<unsigned char>(x)};
-        sha.add(bytes,4);
-    }
-    static std::string hex(const unsigned* words){
-        constexpr char digits[]="0123456789abcdef";
-        std::string out;out.reserve(64);
-        for(unsigned i=0;i<8;++i)for(int shift=28;shift>=0;shift-=4)out.push_back(digits[(words[i]>>shift)&15]);
-        return out;
-    }
     static bool verify(const roots_kv_vmm_head_sample& s){
+        namespace memo=roots::rax2::kv_mesh::memo;
         if(!s.owner||!s.group||!s.generation||s.end<=s.begin||s.end-s.begin>128||
             !s.count||s.count>s.end-s.begin||!s.width||s.width>512||!s.keys||!s.values||!s.positions)return false;
-        roots::mobile::Sha256 content;word(content,0x4b565332u);
-        word(content,s.width);word(content,0);word(content,s.head);word(content,s.begin);word(content,s.end);
+        memo::VectorWords content;content.word(0x4b565332u);
+        content.word(s.width);content.word(0);content.word(s.head);content.word(s.begin);content.word(s.end);
         unsigned row=0;
         for(unsigned first=s.begin;first<s.end;first+=8){
-            roots::mobile::Sha256 chunk;word(chunk,0x52434832u);
-            const auto end=std::min(s.end,first+8);word(chunk,end-first);
-        for(unsigned cell=first;cell<end;++cell){
-            const unsigned offset=cell-s.begin;
-            const bool visible=s.visible[offset/32]&(1u<<(offset%32));
-            roots::mobile::Sha256 sha;word(sha,0x524f5731u);word(sha,visible?0:0xfc00u);
-            if(visible){
+            memo::VectorWords chunk;chunk.word(0x52434832u);
+            const auto end=std::min(s.end,first+8);chunk.word(end-first);
+            for(unsigned cell=first;cell<end;++cell){
+                const unsigned offset=cell-s.begin;
+                const bool visible=s.visible[offset/32]&(1u<<(offset%32));
+                if(!visible){chunk.digest(memo::masked_row_fingerprint());continue;}
                 if(row>=s.count)return false;
+                memo::VectorWords hash;hash.word(0x524f5731u);hash.word(0);
                 const auto* k=s.keys+std::size_t(row)*s.width;
                 const auto* v=s.values+std::size_t(row)*s.width;
                 for(unsigned i=0;i<s.width;i+=2){
                     unsigned x=k[i],y=v[i];
                     if(i+1<s.width){x|=unsigned(k[i+1])<<16;y|=unsigned(v[i+1])<<16;}
-                    word(sha,x);word(sha,y);
+                    hash.word(x);hash.word(y);
                 }
-                ++row;
+                ++row;chunk.digest(hash.finish());
             }
-            const auto digest=sha.finish();
-            for(unsigned i=0;i<8;++i){
-                unsigned value=0;
-                for(unsigned j=0;j<8;++j){
-                    const auto c=digest[i*8+j];value=(value<<4)|unsigned(c<='9'?c-'0':c-'a'+10);
-                }
-                word(chunk,value);
-            }
+            content.digest(chunk.finish());
         }
-        const auto digest=chunk.finish();
-        for(unsigned i=0;i<8;++i){
-            unsigned value=0;
-            for(unsigned j=0;j<8;++j){
-                const auto ch=digest[i*8+j];value=(value<<4)|unsigned(ch<='9'?ch-'0':ch-'a'+10);
-            }
-            word(content,value);
-        }
-        }
-        return row==s.count&&content.finish()==hex(s.digest);
+        memo::Digest expected{};
+        for(unsigned i=0;i<8;++i)expected.words[i]=s.digest[i];
+        return row==s.count&&memo::fingerprint_equal(content.finish(),expected);
     }
     static double half(unsigned x){
         const unsigned exponent=(x>>10)&31,mantissa=x&1023;

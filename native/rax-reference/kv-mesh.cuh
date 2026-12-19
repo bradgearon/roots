@@ -7,6 +7,7 @@
 #include <math_constants.h>
 #include <cstdint>
 #include <cstddef>
+#include "mesh-services.h"
 
 namespace roots::rax2::kv_mesh {
 enum class Format : int { f16, f32, q8_0 };
@@ -44,16 +45,10 @@ struct Params {
 };
 
 inline int segment_count(int tokens,int heads,int dv,int sms) {
-    // Scheduling and scratch budget, not a context or page-retention cap.
-    // Split long histories across CTAs; short contexts need no merge launch.
-    const int useful=1+(tokens-1)/128;
-    const int occupancy=1+(2*sms-1)/heads;
-    const std::size_t state_bytes=std::size_t(heads)*(dv+2)*sizeof(float);
-    const int budget=state_bytes ? int((16u*1024u*1024u)/state_bytes) : 1;
-    int count=useful<occupancy?useful:occupancy;
-    if(count>budget)count=budget;
-    if(count>64)count=64;
-    return count>0?count:1;
+    if(tokens<=0||heads<=0||dv<=0||sms<=0)return 1;
+    return int(roots::rax2::mesh::services::segments(
+        {unsigned(tokens),unsigned(heads),0,0,unsigned(dv)},unsigned(heads),
+        unsigned(sms)*2,128,0,64,16u*1024u*1024u));
 }
 inline std::size_t scratch_floats(const Params& p) {
     return p.segments>1?std::size_t(p.heads)*p.segments*(p.dv+2):0;

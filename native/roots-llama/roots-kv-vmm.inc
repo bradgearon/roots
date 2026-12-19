@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include "../rax-reference/kv-row-directory.h"
+#include "../rax-reference/mesh-services.h"
 
 struct roots_kv_vmm_buffer;
 struct roots_kv_vmm_owner {
@@ -113,7 +114,7 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
         k->ne[1]!=v->ne[1]||k->ne[1]<=0||k->ne[1]>131072)return;
     auto& entry=inserted.first->second;
     const unsigned cells=unsigned(k->ne[1]),ratio=query_heads/key_heads;
-    const unsigned groups=query_heads/(ratio<=4?ratio:ratio%4==0?4:ratio%2==0?2:1);
+    const unsigned groups=query_heads/roots::rax2::mesh::services::query_group(ratio);
     const std::size_t bytes=std::size_t(cells)*groups*sizeof(roots::rax2::kv_mesh::memo::CachedRow);
     if(bytes>64ull*1024*1024)return;
     int previous=0;CUDA_CHECK(cudaGetDevice(&previous));ggml_cuda_set_device(kb->device);
