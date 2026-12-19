@@ -26,7 +26,9 @@ set(pre_new [=[    int prev_backend_id = -1;
                 // original consumer restrictions. The hook must still
                 // preflight the exact source; stock never runs it.
                 const auto * w = t->src[k];
-                const bool routed = w->ne[2] > 1 && w->ne[3] == 1 && w->type == GGML_TYPE_Q4_K;
+                const bool routed = w->ne[2] > 1 && w->ne[3] == 1 &&
+                    (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
+                     w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q5_0);
                 if (!roots_hook || k != 0 || w->view_src ||
                     (routed ? t->op != GGML_OP_MUL_MAT_ID :
                         (w->ne[2] != 1 || w->ne[3] != 1 ||

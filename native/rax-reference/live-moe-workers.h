@@ -106,12 +106,11 @@ public:
             report_memo();
             need(catalog_.specs.front().type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");prepare_compact();return;
         }
-        const auto one=catalog_.specs.front().expert_bytes;
         const bool striped=std::filesystem::path(path_).extension()==".rootsmap";
         const auto start=Clock::now();
         std::vector<mem::fabric::native_binding> fill;
         for(const auto& spec:catalog_.specs){
-            need(spec.expert_bytes==one&&spec.weight_bytes==std::uint64_t(spec.experts)*one,"worker slab geometry");
+            need(spec.expert_bytes&&spec.weight_bytes==std::uint64_t(spec.experts)*spec.expert_bytes,"worker slab geometry");
             slabs_.push_back(fabric_.allocate("ram",spec.weight_bytes));
             fill.push_back({slabs_.back(),spec.weight_bytes,true});
         }
@@ -140,6 +139,7 @@ public:
             // drained the inner queues before issuing the next range.
             // Raw GGUF retains the prior bounded buffered reader path.
             const unsigned batch=striped?64u:8u;
+            const auto one=spec.expert_bytes;
             for(unsigned e=0;e<spec.experts;e+=batch)
                 jobs.push_back({spec.offset+e*one,std::min<unsigned>(batch,spec.experts-e)*one,base+mem::host_size(e*one)});
         }
@@ -188,8 +188,10 @@ public:
         read_bytes_=stored_bytes_=read_bytes;preload_ms_=preload_ms;
         ready_bindings_.reserve(catalog_.specs.size()*catalog_.experts());
         for(std::size_t i=0;i<slabs_.size();++i)
-            for(unsigned e=0;e<catalog_.specs[i].experts;++e)
+            for(unsigned e=0;e<catalog_.specs[i].experts;++e){
+                const auto one=catalog_.specs[i].expert_bytes;
                 ready_bindings_.push_back({mem::fabric::offset(slabs_[i],e*one),one,false});
+            }
         std::cout<<"rax_moe_ram_ready=yes packed_format="<<catalog_.packed_format()<<" ready_bytes="<<read_bytes_
             <<" logical_expert_bindings="<<ready_bindings_.size()
             <<" prepared_projection_plans="<<catalog_.specs.size()
@@ -224,7 +226,7 @@ public:
     void check()const{source_->check();}
     template<class F> void with_pool(std::uint64_t capacity,F&& run){
         mem::native_cuda_context::scope scope(*context_);
-        const auto one=catalog_.specs.front().expert_bytes;
+        const auto one=catalog_.pool_slot_bytes();
         need(capacity<=catalog_.weight_bytes&&capacity%one==0,"worker device pool capacity");
         auto bindings=ready_bindings_;
         if(memo_ram_)bindings.push_back({*memo_ram_,catalog_.operation_memo_bytes,true});
@@ -252,7 +254,7 @@ public:
 template<class F> static void with_worker_backing(const Catalog& catalog,const std::shared_ptr<Source>& source,
         const char* path,F&& run){
     WorkerBacking backing(catalog,source,path);
-    const auto one=catalog.specs.front().expert_bytes;
+    const auto one=catalog.pool_slot_bytes();
     backing.with_pool(catalog.budget/one*one,std::forward<F>(run));
     backing.report();
 }

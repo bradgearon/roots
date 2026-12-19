@@ -199,6 +199,9 @@ struct OperationMemoView{
     // Optional GPU-local directory, derived from the exact record header.
     // It only filters candidates; the complete key is still verified.
     std::uint32_t* fingerprints=nullptr;
+    // Optional padded physical record stride; each operation still
+    // compares and returns its own canonical key/output extents.
+    std::size_t stride_words=0;
 };
 cudaError_t submit_routed_indirect_memo(const RoutedPlan& plan,
     const ExpertRegion* table,std::size_t table_bytes,

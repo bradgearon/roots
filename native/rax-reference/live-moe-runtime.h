@@ -36,18 +36,22 @@ struct Spec{
     unsigned type{},rows{},cols{},experts{};
     rt::RoutedPlan ready_plan{};
 };
-static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char* tensor){
+static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char* tensor,bool extended=false){
     Spec s;s.name=tensor;s.file_bytes=file_bytes;
-    need(roots::rax2::routed_connector::projection_name(s.name),"select a routed gate/up projection");
+    const auto role=roots::rax2::routed_inventory::role(s.name);
+    need(extended?role!=roots::rax2::routed_inventory::Role::other:
+        roots::rax2::routed_connector::projection_name(s.name),"select a routed projection");
     auto i=gguf_find_tensor(meta,tensor);need(i>=0,"selected tensor not in GGUF");
     const auto* ne=gguf_get_tensor_ne(meta,i);
     s.type=unsigned(gguf_get_tensor_type(meta,i));
     // Every selected geometry is separately qualified against the stock CUDA kernel.
-    need(roots::rax2::routed_connector::accepts(meta,i),
+    need(roots::rax2::routed_connector::accepts(meta,i,extended),
         "unsupported routed gate/up tensor geometry or quantization");
     s.cols=unsigned(ne[0]);s.rows=unsigned(ne[1]);s.experts=unsigned(ne[2]);
     rt::RoutedPlan p;
-    need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,roots::rax2::routed_connector::route_slots(meta),1,rt::Route::q8_1_shared),"catalog plan");
+    const auto slots=roots::rax2::routed_connector::route_slots(meta);
+    need(rt::prepare_routed(p,s.type,s.rows,s.cols,s.experts,slots,
+        roots::rax2::routed_inventory::vectors(role,slots),rt::routed_quant_route(s.type)),"catalog plan");
     need(p.workspace_bytes&&p.output_bytes&&p.status_bytes,"routed catalog workspace extent");
     s.expert_bytes=p.matrix.expert_bytes;s.weight_bytes=p.matrix.weight_bytes;s.ready_plan=p;
     auto base=gguf_get_data_offset(meta),off=gguf_get_tensor_offset(meta,i);
@@ -61,7 +65,7 @@ struct Catalog {
     std::vector<Spec> specs;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
-    bool elastic_workers=false;
+    bool elastic_workers=false,heterogeneous=false;
     bool dense=false;
     bool routed_resident=false;
     bool fixed_resident()const noexcept{return dense||routed_resident;}
@@ -73,7 +77,21 @@ struct Catalog {
     std::uint64_t operation_memo_bytes=0,partial_memo_budget=0;
     unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
     unsigned active_experts()const noexcept{return specs.empty()?0:specs.front().ready_plan.slots;}
-    std::size_t workspace_bytes()const noexcept{return specs.empty()?0:specs.front().ready_plan.workspace_bytes;}
+    std::size_t workspace_bytes()const noexcept{
+        std::size_t bytes=0;for(const auto& s:specs)bytes=std::max(bytes,s.ready_plan.workspace_bytes);return bytes;
+    }
+    std::uint64_t pool_slot_bytes()const noexcept{
+        std::uint64_t bytes=0;for(const auto& s:specs)bytes=std::max(bytes,s.expert_bytes);return bytes;
+    }
+    std::size_t memo_record_words()const noexcept{
+        std::size_t words=0;
+        for(const auto& s:specs){
+            const auto& p=s.ready_plan;
+            const auto n=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+            if(!n)return 0;words=std::max(words,n);
+        }
+        return words;
+    }
     std::uint64_t mapped_overhead()const{
         if(specs.empty())return 0;
         // Account for two device address tables, the token audit,
@@ -95,7 +113,8 @@ struct Catalog {
         }
         return bytes;
     }
-    const char* packed_format()const noexcept{return specs.empty()?"none":specs.front().type==GGML_TYPE_Q4_K?"Q4_K":"Q5_K";}
+    const char* packed_format()const noexcept{return specs.empty()?"none":heterogeneous?"mixed_routed":
+        specs.front().type==GGML_TYPE_Q4_K?"Q4_K":"Q5_K";}
     const Spec* find(const ggml_tensor* w)const{
         if(!w)return nullptr;
         const std::string_view name=ggml_get_name(w);
@@ -184,8 +203,11 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         // Group compatible tensors before omitting anything. A mapped pool has
         // uniform slot and operation-memo strides; other groups stay resident.
         // Preserve graph order (up before gate for separate projections).
-        using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned>;
+        using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
         std::map<Geometry,std::vector<Spec>> groups;
+        const auto* mixed_setting=std::getenv("ROOTS_RAX_HETEROGENEOUS_PAGING");
+        const bool extended=selector=="gpu"&&out.elastic_workers&&!out.compact&&
+            mixed_setting&&std::string_view(mixed_setting)=="1";
         // P1 discovery only: identify executable plan candidates without
         // omitting weights that the uniform paging owner cannot yet bind.
         // Down projections consume one distinct activation per expert.
@@ -223,19 +245,21 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         }
         for(unsigned l=first;selector=="gpu"&&l<layers;++l){
             const auto prefix="blk."+std::to_string(l);
-            for(const auto* suffix:{".ffn_gate_up_exps.weight",".ffn_up_exps.weight",".ffn_gate_exps.weight"}){
+            for(const auto* suffix:{".ffn_gate_up_exps.weight",".ffn_up_exps.weight",".ffn_gate_exps.weight",".ffn_down_exps.weight"}){
                 const auto name=prefix+suffix;
                 const auto index=gguf_find_tensor(meta.get(),name.c_str());
-                if(!roots::rax2::routed_connector::accepts(meta.get(),index))continue;
+                if(!roots::rax2::routed_connector::accepts(meta.get(),index,extended))continue;
                 // The optional RCP1 codec is a Q4_K codec, not a generic quantizer.
                 if(out.compact&&gguf_get_tensor_type(meta.get(),index)!=GGML_TYPE_Q4_K)continue;
                 const auto* ne=gguf_get_tensor_ne(meta.get(),index);
                 rt::RoutedPlan trial;
-                if(!rt::prepare_routed(trial,unsigned(gguf_get_tensor_type(meta.get(),index)),unsigned(ne[1]),unsigned(ne[0]),
-                        unsigned(ne[2]),roots::rax2::routed_connector::route_slots(meta.get()),1,rt::Route::q8_1_shared)||
+                const auto type=unsigned(gguf_get_tensor_type(meta.get(),index));
+                const auto slots=roots::rax2::routed_connector::route_slots(meta.get());
+                if(!rt::prepare_routed(trial,type,unsigned(ne[1]),unsigned(ne[0]),unsigned(ne[2]),slots,
+                        inventory::vectors(inventory::role(name),slots),rt::routed_quant_route(type))||
                     trial.matrix.expert_bytes%4||trial.matrix.expert_bytes>out.budget/trial.slots)continue;
-                auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
-                auto& group=groups[{spec.type,spec.rows,spec.cols,spec.experts,spec.ready_plan.slots}];
+                auto spec=inspect(meta.get(),out.file_bytes,name.c_str(),extended);
+                auto& group=groups[{spec.type,spec.rows,spec.cols,spec.experts,spec.ready_plan.slots,spec.ready_plan.input_vectors}];
                 group.push_back(std::move(spec));
             }
         }
@@ -262,11 +286,30 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             best=bytes;selected_group=index;names.clear();
             for(const auto& spec:group)names.push_back(spec.name);
         }
+        if(extended&&!names.empty()){
+            out.heterogeneous=true;
+            if(!requested_group){
+                const auto& base=std::next(groups.begin(),selected_group)->second.front();
+                std::vector<std::string> mixed;std::uint64_t bytes=0;
+                for(const auto& [geometry,group]:groups)
+                    if(group.front().experts==base.experts&&group.front().ready_plan.slots==base.ready_plan.slots)
+                        for(const auto& spec:group){mixed.push_back(spec.name);bytes+=spec.weight_bytes;}
+                // The retained hook still bounds its per-token catalog.
+                if(mixed.size()<=256){
+                    std::sort(mixed.begin(),mixed.end(),[](const std::string& a,const std::string& b){
+                        const auto layer=[](const std::string& s){return std::stoul(s.substr(4,s.find('.',4)-4));};
+                        const auto rank=[](const std::string& s){return unsigned(inventory::role(s));};
+                        return std::pair{layer(a),rank(a)}<std::pair{layer(b),rank(b)};
+                    });
+                    names=std::move(mixed);best=bytes;
+                }
+            }
+        }
         std::cout<<"rax_routed_catalog=yes geometry_groups="<<groups.size()
             <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
             <<" candidate_tensors="<<total_candidate_tensors<<" candidate_bytes="<<total_candidate_bytes
             <<" selected_group="<<selected_group<<" remaining_backed_bytes="<<total_candidate_bytes-best
-            <<" mixed_geometry_policy="<<(requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
+            <<" mixed_geometry_policy="<<(out.heterogeneous?"shared_padded_slots":requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
             structure.topology==roots::model::Topology::routed,names.size(),allow_dense);
@@ -348,12 +391,14 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
     if(out.fixed_resident())return out;
     std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
     for(const auto& name:names){
-        auto spec=inspect(meta.get(),out.file_bytes,name.c_str());
+        auto spec=inspect(meta.get(),out.file_bytes,name.c_str(),out.heterogeneous);
         need(!out.compact||spec.type==GGML_TYPE_Q4_K,"compact RCP1 requires Q4_K");
         need(spec.file_bytes==out.file_bytes&&spec.expert_bytes<=out.budget/spec.ready_plan.slots&&spec.expert_bytes%4==0,"page source or routed group budget");
         if(!out.specs.empty()){
             const auto& first=out.specs.front();
-            need(spec.type==first.type&&spec.rows==first.rows&&spec.cols==first.cols&&spec.experts==first.experts&&spec.ready_plan.slots==first.ready_plan.slots,"mixed explicit paging geometry requires separate catalog");
+            need(spec.experts==first.experts&&spec.ready_plan.slots==first.ready_plan.slots&&
+                (out.heterogeneous||(spec.type==first.type&&spec.rows==first.rows&&spec.cols==first.cols)),
+                "mixed paging requires compatible expert and route counts");
         }
         need(spec.weight_bytes<=UINT64_MAX-out.weight_bytes,"page catalog size");
         out.weight_bytes+=spec.weight_bytes;
@@ -611,7 +656,7 @@ class Hook{
             w->ne[1]==spec.rows&&w->ne[2]==spec.experts&&w->ne[3]==1,"paged weight geometry");
         if(!cache_){
             rt::RoutedPlan p;need(!moe_eligibility(b,t,p,false),"stock control routed layout");
-            need(p.slots==spec.ready_plan.slots&&p.input_vectors==1,"stock qualified route shape");
+            need(p==spec.ready_plan,"stock qualified route shape");
             return p;
         }
         need(roots_rct_omitted(w)&&w->buffer&&w->data&&roots_cuda_weight_vmm_backed(w->buffer)==0,
@@ -620,7 +665,7 @@ class Hook{
         need(ggml_backend_buffer_get_type(w->buffer)==bt&&ggml_backend_buffer_get_base(w->buffer)==w->data&&
             ggml_backend_buffer_get_size(w->buffer)>=spec.weight_bytes,"paged virtual binding");
         need(x->type==GGML_TYPE_F32&&ids->type==GGML_TYPE_I32&&t->type==GGML_TYPE_F32&&
-            x->ne[0]==spec.cols&&x->ne[1]==1&&x->ne[2]==1&&x->ne[3]==1&&
+            x->ne[0]==spec.cols&&x->ne[1]==spec.ready_plan.input_vectors&&x->ne[2]==1&&x->ne[3]==1&&
             ids->ne[0]==spec.ready_plan.slots&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
             t->ne[0]==spec.rows&&t->ne[1]==spec.ready_plan.slots&&t->ne[2]==1&&t->ne[3]==1,"paged single-token geometry");
         for(unsigned i=3;i<GGML_MAX_SRC;++i)need(!t->src[i],"extra paged projection source");
@@ -631,8 +676,8 @@ class Hook{
         // and extents. The runtime itself validates canonical geometry.
         const auto& p=spec.ready_plan;
         need(p.matrix.type==spec.type&&p.matrix.rows==spec.rows&&p.matrix.cols==spec.cols&&
-            p.matrix.experts==spec.experts&&p.slots==spec.ready_plan.slots&&p.input_vectors==1&&
-            p.matrix.route==rt::Route::q8_1_shared,"paged ready plan");
+            p.matrix.experts==spec.experts&&p.slots==spec.ready_plan.slots&&p.input_vectors==x->ne[1]&&
+            p.matrix.route==rt::routed_quant_route(spec.type),"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
             ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&
             ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact extents");

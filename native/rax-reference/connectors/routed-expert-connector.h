@@ -18,14 +18,19 @@ inline bool projection_name(std::string_view name){
     const auto r=routed_inventory::role(name);
     return r!=routed_inventory::Role::other&&r!=routed_inventory::Role::down;
 }
-inline bool accepts(const gguf_context* meta,int64_t index){
+inline bool accepts(const gguf_context* meta,int64_t index,bool extended=false){
     if(index<0)return false;
     const auto* ne=gguf_get_tensor_ne(meta,index);
     const auto type=gguf_get_tensor_type(meta,index);
     const auto slots=route_slots(meta);
-    return projection_name(gguf_get_tensor_name(meta,index))&&ne&&
-        (type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K)&&ne[0]>0&&ne[0]<=65536&&ne[0]%256==0&&
-        ne[1]>0&&ne[1]<=65536&&ne[2]>0&&ne[2]<=max_experts&&ne[3]==1&&
+    const auto name=std::string_view(gguf_get_tensor_name(meta,index));
+    const auto role=routed_inventory::role(name);
+    const bool name_ok=extended?role!=routed_inventory::Role::other:projection_name(name);
+    const bool type_ok=extended?runtime::routed_quant_supported(unsigned(type)):
+        (type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K);
+    const unsigned block=(type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K||type==GGML_TYPE_Q6_K)?256:32;
+    return name_ok&&ne&&type_ok&&ne[0]>0&&ne[0]<=65536&&ne[0]%block==0&&
+        ne[1]>0&&ne[1]<=65536&&ne[2]>0&&ne[2]<=1024&&ne[3]==1&&
         slots&&slots<=max_active_experts&&slots<=ne[2];
 }
 inline std::string gate_up_name(unsigned layer){

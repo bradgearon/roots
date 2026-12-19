@@ -1304,6 +1304,8 @@ __global__ void operation_memo_store(const std::uint32_t* x,const std::uint32_t*
     __syncthreads();
     for(unsigned i=tid;i<n;i+=256)rec[1+i]=operation_memo::key_word(x,nx,ids,i);
     for(unsigned i=tid;i<ny;i+=256)rec[1+n+i]=y[i];
+    // Canonicalize physical padding for deterministic disk checksums.
+    for(std::size_t i=std::size_t(1)+n+ny+tid;i<stride;i+=256)rec[i]=0;
     // Records can be mapped pinned RAM. Publish validity only after
     // every thread's system-visible writes; the stream is exclusive.
     __threadfence_system();__syncthreads();
@@ -1327,8 +1329,10 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
        input_bytes<p.input_bytes||id_bytes<p.id_bytes||output_bytes<p.output_bytes||
        status_bytes<p.status_bytes||scratch_bytes<p.workspace_bytes||
        table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion))return cudaErrorInvalidValue;
-    const auto stride=operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
-    if(!stride||stride>SIZE_MAX/4/memo.slots||memo.bytes<stride*4*memo.slots)return cudaErrorInvalidValue;
+    const auto canonical_stride=operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+    const auto stride=memo.stride_words?memo.stride_words:canonical_stride;
+    if(!canonical_stride||stride<canonical_stride||stride>SIZE_MAX/4/memo.slots||
+        memo.bytes<stride*4*memo.slots)return cudaErrorInvalidValue;
     const bool compact=materialized!=nullptr;
     if(compact){
         if(m.expert_bytes%4||m.expert_bytes/4>0xffffffffu||m.expert_bytes>SIZE_MAX/p.slots||

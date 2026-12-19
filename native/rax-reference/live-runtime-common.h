@@ -72,7 +72,7 @@ static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::Rou
     if(!cuda0(b)||!t||t->op!=GGML_OP_MUL_MAT_ID)return "not_cuda_moe";
     const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
     if(!w||!x||!ids)return "missing_source";
-    if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K)return "unsupported_type";
+    if(!rt::routed_quant_supported(unsigned(w->type)))return "unsupported_type";
     if(x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||ids->type!=GGML_TYPE_I32)return "unsupported_activation_or_id_type";
     for(unsigned i=3;i<GGML_MAX_SRC;++i)if(t->src[i])return "extra_source";
     if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||
@@ -85,7 +85,7 @@ static const char* moe_eligibility(ggml_backend_t b,const ggml_tensor* t,rt::Rou
     if(!ggml_is_contiguous(w)||!ggml_is_contiguous(x)||!ggml_is_contiguous(ids)||!ggml_is_contiguous(t))
         return "noncontiguous";
     if(!rt::prepare_routed(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),
-                           unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),rt::Route::q8_1_shared))
+                           unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),rt::routed_quant_route(unsigned(w->type))))
         return "invalid_routed_plan";
     if(diagnostic_buffers&&(p.workspace_bytes>moe_workspace_cap||p.output_bytes>moe_output_cap||p.slots>moe_status_cap))
         return "diagnostic_capacity";

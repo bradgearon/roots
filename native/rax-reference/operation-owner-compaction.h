@@ -7,11 +7,12 @@ namespace roots::rax2::persist {
 // Never remove or modify the source archive.
 inline OperationOwnerRef compact_operation_owner(const fs::path& root,
         const OperationOwnerRef& source,unsigned slots,std::size_t projections,
-        std::size_t stride,unsigned nx,unsigned ni,std::uint64_t profile_bytes,
+        std::size_t stride,const std::vector<std::pair<unsigned,unsigned>>& geometry,std::uint64_t profile_bytes,
         std::uint64_t source_bytes){
     namespace om=roots::rax2::operation_memo;
     if(!source||!slots||slots>=source.slots||!projections||!stride||stride%4||
-        projections>SIZE_MAX/source.slots||slots>SIZE_MAX/stride)
+        geometry.size()!=projections||projections>SIZE_MAX/source.slots||slots>SIZE_MAX/stride||
+        projections>SIZE_MAX/8/slots)
         throw std::invalid_argument("RAX compact geometry");
     OperationOwnerRef result{source.identity,slots,source.compatibility};
     const auto old_path=operation_archive_path(root,source);
@@ -60,7 +61,8 @@ inline OperationOwnerRef compact_operation_owner(const fs::path& root,
                 if(!old.read_operation(at,data))continue;
                 std::memcpy(record.data(),data.data(),stride);
                 unsigned inserted=0;
-                if(!om::import_record(table.data(),slots,stride/4,record.data(),nx,ni,inserted,om::adaptive_admission))continue;
+                if(!om::import_record(table.data(),slots,stride/4,record.data(),geometry[layer].first,
+                    geometry[layer].second,inserted,om::adaptive_admission))continue;
                 const auto dest=layer*slots+inserted;
                 target.operation(dest,data);++added;++imported;
                 new_heat[new_count+dest]=record[0];

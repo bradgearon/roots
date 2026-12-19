@@ -78,6 +78,8 @@ public:
         // Retire the actual graph producers before the independent
         // backend reads their activations and routing IDs.
         ggml_backend_synchronize(b);
+        if(weights_&&(weight_.type!=t->src[0]->type||
+            !ggml_are_same_shape(&weight_,t->src[0])||!ggml_are_same_stride(&weight_,t->src[0])))cleanup();
         if(!weights_)bind(b,t->src[0]);
         // b11960 exposes shape and stride comparisons separately.
         // Preserve the exact original type, dimensions, strides and extent.

@@ -521,6 +521,7 @@ inline int run(const char* path,unsigned gpu_layers,const char* explicit_archive
     ck(cudaSetDevice(0));
     const auto catalog=inspect_catalog(path,"gpu@auto+elastic+workers",gpu_layers,false);
     need(!catalog.fixed_resident()&&!catalog.specs.empty(),"diagnostic requires a paged routed model");
+    need(!catalog.heterogeneous,"legacy archive diagnostic requires uniform geometry");
     const auto& p=catalog.specs.front().ready_plan;
     const auto stride=om::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4)*4;
     need(stride!=0,"diagnostic operation record geometry");

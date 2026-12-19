@@ -482,7 +482,7 @@ class ResidentModel {
         ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
         ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
         const auto* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
-        const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
+        const bool predictive=catalog_.elastic_workers&&!catalog_.heterogeneous&&prediction&&std::string_view(prediction)=="1";
         std::ostringstream arithmetic;
         for(const auto* env:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION"}){
             const auto* value=std::getenv(env);arithmetic<<'|'<<env<<'='<<(value?value:"default");
@@ -560,10 +560,12 @@ class ResidentModel {
             const auto target=roots::rax2::operation_memo::slots_for(cap,catalog_.specs.size(),stride/4);
             if(cap&&!target)throw RequestError("compact budget cannot hold one record per projection");
             if(target&&target<chosen.slots&&fs::is_regular_file(path)){
-                const auto& p=catalog_.specs.front().ready_plan;
+                std::vector<std::pair<unsigned,unsigned>> record_geometry;
+                for(const auto& spec:catalog_.specs)record_geometry.emplace_back(
+                    unsigned(spec.ready_plan.input_bytes/4),unsigned(spec.ready_plan.id_bytes/4));
                 const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
                 chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
-                    stride,unsigned(p.input_bytes/4),unsigned(p.id_bytes/4),geometry.profile_bytes(),catalog_.file_bytes);
+                    stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
                 operation_owner_compacted_=true;
                 path=persist::operation_archive_path(operation_owner_root_,chosen);
             }
@@ -878,8 +880,7 @@ public:
             need(limit<=SIZE_MAX,"operation memo addressable extent");
             if(limit){
                 need(catalog_.ready_memo,"operation memo requires retained ready mode");
-                const auto& p=catalog_.specs.front().ready_plan;
-                const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+                const auto stride=catalog_.memo_record_words();
                 // Respect the exact user budget; never pin another context's
                 // worth of operation results merely because RAM is available.
                 // Expert slabs have not been allocated yet. Reserve their
@@ -924,14 +925,14 @@ public:
         if(const auto* setting=std::getenv("ROOTS_RAX_PARTIAL_MEMO_MIB")){
             const auto budget=policy::parse_memo_mib(setting);
             need(budget<=SIZE_MAX,"partial memo addressable extent");
-            if(!catalog_.compact&&!roots::rax2::cognition::Trace::path()&&
+            if(!catalog_.compact&&!catalog_.heterogeneous&&!roots::rax2::cognition::Trace::path()&&
                 !roots::rax2::cognition::bridges::capture_enabled())
                 catalog_.partial_memo_budget=budget;
         }
         capacity_=capacity;
         const auto archive_open_start=Clock::now();
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
-        const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
+        const bool predictive=catalog_.elastic_workers&&!catalog_.heterogeneous&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
 #ifdef _WIN32
         const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
@@ -1209,7 +1210,7 @@ public:
     unsigned vocab_size()const noexcept{return nv_;}
     bool dense()const noexcept{return catalog_.dense;}
     bool fixed_resident()const noexcept{return catalog_.fixed_resident();}
-    std::uint64_t expert_bytes()const noexcept{return catalog_.fixed_resident()?0:catalog_.specs.front().expert_bytes;}
+    std::uint64_t expert_bytes()const noexcept{return catalog_.fixed_resident()?0:catalog_.pool_slot_bytes();}
     std::uint64_t source_bytes()const noexcept{return backing_?backing_->source_bytes():0;}
     std::uint64_t qualification_values()const noexcept{return qualification_values_;}
     std::vector<Token> tokenize(std::string_view prompt)const{
@@ -1325,7 +1326,7 @@ public:
     policy::Plan plan(std::uint64_t current_pool=0)const{
         auto limits=policy::runtime_limits(limits_,rule_);
         return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.weight_bytes,
-            catalog_.specs.front().expert_bytes,requested_,limits,current_pool?0:
+            catalog_.pool_slot_bytes(),requested_,limits,current_pool?0:
                 std::max(overhead_,policy::add_saturated(catalog_.mapped_overhead(),16*policy::mib)));
     }
 
@@ -1372,7 +1373,7 @@ private:
             const auto margin=(64ull<<20)*(attempt+1);
             const auto target_free=policy::add_saturated(limits.floor,policy::add_saturated(required,margin));
             if(free<target_free&&mapped&&mapped->elastic_pool()){
-                const auto one=catalog_.specs.front().expert_bytes;
+                const auto one=catalog_.pool_slot_bytes();
                 const auto pool=mapped->pool_bytes();
                 const auto deficit=target_free-free;
                 const auto slots=deficit/one+(deficit%one!=0);
@@ -3238,7 +3239,7 @@ public:
     // retain a pointer to a fabric allocation beyond this epoch.
     template<class F> void with_epoch(std::uint64_t ceiling,F&& fn){
         const auto next=plan();
-        const auto pool=policy::epoch_pool(next,ceiling,catalog_.specs.front().expert_bytes);
+        const auto pool=policy::epoch_pool(next,ceiling,catalog_.pool_slot_bytes());
         std::cout<<"rax_api_pool_admission=yes requested_ceiling_bytes="<<ceiling
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
@@ -3343,7 +3344,7 @@ public:
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()
             <<" ram_packed_bytes="<<backing_->stored_bytes()<<" ram_logical_bytes="<<catalog_.weight_bytes
             <<" rcp_compressed_experts="<<backing_->compressed_experts()
-            <<" ram_encoding="<<(catalog_.compact?"RCP1_mixed":catalog_.specs.front().type==GGML_TYPE_Q4_K?"raw_Q4_K":"raw_Q5_K")
+            <<" ram_encoding="<<(catalog_.compact?"RCP1_mixed":catalog_.heterogeneous?"raw_mixed":catalog_.specs.front().type==GGML_TYPE_Q4_K?"raw_Q4_K":"raw_Q5_K")
             <<" source_read_bytes="<<backing_->source_bytes()
             <<" trial_source_bytes=0 gpu_free_bytes="<<free<<" floor_bytes="<<next.floor
             <<" effective_cap_bytes="<<next.cap<<" requests="<<completed_<<" pool_epochs="<<epochs_

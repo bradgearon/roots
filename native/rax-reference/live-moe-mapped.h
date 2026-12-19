@@ -136,7 +136,7 @@ class MappedExecutor final:public Executor {
     std::size_t used_=0;
     bool active_=false;
     std::uint64_t token_count_=0,host_slots_=0,gpu_slots_=0,table_upload_bytes_=0;
-    std::uint64_t promotion_batches_=0,promotion_bytes_=0,distinct_host_uses_=0;
+    std::uint64_t promotion_batches_=0,promotion_bytes_=0,promoted_count_=0,distinct_host_uses_=0,host_selected_bytes_=0;
     std::uint64_t published_batches_=0,tokens_pending_at_entry_=0,pending_at_finish_=0;
     double audit_ms_=0,promotion_ms_=0,submit_ms_=0,promotion_event_ms_=0,final_drain_ms_=0;
     void retire()noexcept{
@@ -238,15 +238,16 @@ class MappedExecutor final:public Executor {
             need(slot<capacity_,"mapped slot extent");
             auto* dst=slot_address(slot);
             auto stream=lane_&&(ordinal++%2)?lane_:transfer_;
-            if(ram_table_[index].length<one_){
+            const auto bytes=catalog_.specs[index/experts].expert_bytes;
+            if(ram_table_[index].length<bytes){
                 need(promotion_error_!=nullptr,"compressed promotion state");
-                ck(rt::expand_ready_rcp1(ram_table_[index],dst,one_,promotion_error_,stream));
+                ck(rt::expand_ready_rcp1(ram_table_[index],dst,bytes,promotion_error_,stream));
                 rcp_promotion_bytes_+=ram_table_[index].length;
-            }else ck(cudaMemcpyAsync(dst,hosts_[index],one_,cudaMemcpyHostToDevice,stream));
-            if(stream==lane_)lane_bytes_+=one_;
-            host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),one_};
-            ++used_;promotion_bytes_+=one_;
-            if(prefetch_intent_[index]){ready_prefetch_bytes_+=one_;prefetch_intent_[index]=0;}
+            }else ck(cudaMemcpyAsync(dst,hosts_[index],bytes,cudaMemcpyHostToDevice,stream));
+            if(stream==lane_)lane_bytes_+=bytes;
+            host_table_[index]={std::uint64_t(reinterpret_cast<std::uintptr_t>(dst)),bytes};
+            ++used_;++promoted_count_;promotion_bytes_+=bytes;
+            if(prefetch_intent_[index]){ready_prefetch_bytes_+=bytes;prefetch_intent_[index]=0;}
         }
         if(lane_){ck(cudaEventRecord(lane_ready_,lane_));ck(cudaStreamWaitEvent(transfer_,lane_ready_,0));}
         ck(cudaMemcpyAsync(tables_[pending_table_],host_table_,table_bytes_,cudaMemcpyHostToDevice,transfer_));
@@ -277,7 +278,7 @@ public:
         bool initial_archive_restore=false):
         catalog_(catalog),ready_(ready),experts(catalog.experts()),slots(catalog.active_experts()),packet_words(2*slots+3),
          entries_(catalog.specs.size()*experts),
-        one_(mem::host_size(catalog.specs.front().expert_bytes)),
+        one_(mem::host_size(catalog.pool_slot_bytes())),
         table_bytes_(entries_*sizeof(rt::ExpertRegion)),
         audit_bytes_(catalog.specs.size()*packet_words*sizeof(std::uint32_t)),
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
@@ -318,8 +319,9 @@ public:
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_));
             for(std::size_t i=0;i<entries_;++i){
                 const auto& r=spans[i];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
-                need(ram&&ram->context()==&context&&r.length&&r.length%4==0&&r.length<=one_&&
-                    (catalog_.compact||r.length==one_),"mapped RAM binding");
+                const auto bytes=catalog_.specs[i/experts].expert_bytes;
+                need(ram&&ram->context()==&context&&r.length&&r.length%4==0&&r.length<=bytes&&
+                    (catalog_.compact||r.length==bytes),"mapped RAM binding");
                 auto* host=ram->mapped_write(r.offset,r.length);CUdeviceptr alias=0;
                 // cuMemAllocHost allocations are directly accessible in
                 // UVA contexts. Query the actual device alias instead of
@@ -328,7 +330,7 @@ public:
                 need(alias&&r.offset<=UINT64_MAX-alias,"mapped host offset");alias+=r.offset;
                 need(alias%4==0&&r.length<=UINT64_MAX-alias,"mapped host address extent");
                 hosts_[i]=host;ram_table_[i]={std::uint64_t(alias),r.length};host_table_[i]=ram_table_[i];
-                ram_stored_bytes_+=r.length;compact_entries_+=r.length<one_;
+                ram_stored_bytes_+=r.length;compact_entries_+=r.length<bytes;
             }
             if(catalog_.operation_memo_bytes){
                 const auto& r=spans[entries_];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
@@ -340,8 +342,7 @@ public:
                 operation_records_=reinterpret_cast<std::uint32_t*>(alias);
                 operation_host_=static_cast<std::uint8_t*>(ram->mapped_write(0,r.length));
                 operation_layer_bytes_=mem::host_size(r.length)/catalog_.specs.size();
-                const auto& p=catalog_.specs.front().ready_plan;
-                const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
+                const auto stride=catalog_.memo_record_words();
                 need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots&&
                     operation_layer_bytes_*catalog_.specs.size()==r.length,"operation memo geometry");
                 const auto score_bytes=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*4;
@@ -397,7 +398,7 @@ public:
         const auto begin=Clock::now();
         const auto i=layer(spec);
         need(active_&&!seen_[i]&&p.slots==slots&&p.matrix.experts==experts&&
-             p.matrix.expert_bytes==one_&&p.id_bytes==slots*sizeof(std::int32_t)&&
+             p.matrix.expert_bytes==spec.expert_bytes&&p.matrix.expert_bytes<=one_&&p.id_bytes==slots*sizeof(std::int32_t)&&
              p.status_bytes==slots*sizeof(std::uint32_t),"mapped routed geometry");
         auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
         need(stream&&(!compute_||compute_==stream),"mapped token must use one ordered CUDA stream");
@@ -475,13 +476,14 @@ public:
         if(measure_partial)ck(cudaEventRecord(partial->begin,stream));
         if(token_operation_memo_){
             const auto stride=roots::rax2::operation_memo::record_words(p.input_bytes/4,p.id_bytes/4,p.output_bytes/4);
-            need(operation_layer_bytes_==stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
+            need(stride&&operation_layer_bytes_>=stride*4*catalog_.operation_memo_slots,"operation memo live geometry");
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
                 request_active_?(memo_prefill_?roots::rax2::operation_memo::adaptive_admission:
                     roots::rax2::operation_memo::scan_resistant_admission):0u,
-                operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr};
+                operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
+                operation_layer_bytes_/catalog_.operation_memo_slots/4};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,
                 static_cast<const std::int32_t*>(t->src[2]->data),p.id_bytes,static_cast<float*>(t->data),p.output_bytes,
@@ -681,7 +683,9 @@ public:
                 if(memo_hit)++memo_slots_;
                 else if(resident_[index]){++gpu_slots_;if(catalog_.elastic_workers&&request_active_)++recent_gpu_;}
                 else{
-                    ++host_slots_;if(catalog_.elastic_workers&&request_active_)++recent_host_;rcp_materialized_slots_+=ram_table_[index].length<one_;
+                    ++host_slots_;host_selected_bytes_+=catalog_.specs[i].expert_bytes;
+                    if(catalog_.elastic_workers&&request_active_)++recent_host_;
+                    rcp_materialized_slots_+=ram_table_[index].length<catalog_.specs[i].expert_bytes;
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
@@ -796,7 +800,7 @@ public:
     // A checksum or a key match alone never authorizes a numerical hit.
     void recover_legacy_operations(){
         need(!active_&&!request_active_,"legacy operation recovery boundary");
-        if(!persistent_||!operation_host_||compact_entries_)return;
+        if(!persistent_||!operation_host_||compact_entries_||catalog_.heterogeneous)return;
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
         const auto candidates=roots::rax2::persist::legacy_operation_archives(persistent_->archive_path(),
@@ -867,13 +871,13 @@ public:
     }
     void import_operations(roots::rax2::persist::IndexedArchive& old,unsigned old_slots){
         need(!active_&&!request_active_&&operation_host_&&old_slots,"operation capacity import boundary");
-        const auto& p=catalog_.specs.front().ready_plan;
-        const auto nx=unsigned(p.input_bytes/4),ni=unsigned(p.id_bytes/4);
         const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
         std::vector<std::uint32_t> record(stride/4);
         const auto scanned=old.visit_operations([&](std::uint64_t index,const auto& data){
             const auto layer=index/old_slots;
             need(layer<catalog_.specs.size()&&data.size()==stride,"operation capacity import geometry");
+            const auto& p=catalog_.specs[layer].ready_plan;
+            const auto nx=unsigned(p.input_bytes/4),ni=unsigned(p.id_bytes/4);
             std::memcpy(record.data(),data.data(),stride);
             auto* dst=reinterpret_cast<std::uint32_t*>(operation_host_+layer*operation_layer_bytes_);
             unsigned inserted=0;
@@ -1219,7 +1223,7 @@ public:
     }
     bool allocate_partial_candidates(bool diagnostics=true){
         need(!active_&&!request_active_&&partial_banks_.empty(),"partial candidate boundary");
-        if(!catalog_.partial_memo_budget||catalog_.compact)return false;
+        if(!catalog_.partial_memo_budget||catalog_.compact||catalog_.heterogeneous)return false;
         const auto bytes=rt::routed_partial_memo_bytes(catalog_.specs.front().ready_plan);
         if(!bytes||bytes>catalog_.partial_memo_budget)return false;
         const auto n=std::min<std::size_t>(catalog_.specs.size(),mem::host_size(catalog_.partial_memo_budget)/bytes);
@@ -1312,7 +1316,7 @@ public:
         need(!active_&&token_count_&&stats.nodes==token_count_*catalog_.specs.size()&&
              stats.slots==stats.nodes*slots&&stats.slots==host_slots_+gpu_slots_+memo_slots_&&
              operation_hits_<=operation_lookups_&&memo_slots_==operation_hits_*slots&&
-             promotion_bytes_/one_==used_+evictions_&&promotion_bytes_%one_==0&&used_==slots_ledger_.size()&&used_<=capacity_&&
+             promoted_count_==used_+evictions_&&used_==slots_ledger_.size()&&used_<=capacity_&&
              used_==std::count(resident_.begin(),resident_.end(),static_cast<unsigned char>(1)),
              "mapped session byte/count conservation");
         for(const auto& spec:catalog_.specs)
@@ -1321,7 +1325,7 @@ public:
             <<" selected_slots="<<stats.slots<<" gpu_slots="<<gpu_slots_<<" mapped_host_slots="<<host_slots_
             <<" memo_slots="<<memo_slots_<<" operation_memo_lookups="<<operation_lookups_
             <<" operation_memo_hits="<<operation_hits_
-            <<" logical_mapped_selected_bytes="<<host_slots_*one_<<" unique_host_requests_per_token_sum="<<distinct_host_uses_
+            <<" logical_mapped_selected_bytes="<<host_selected_bytes_<<" unique_host_requests_per_token_sum="<<distinct_host_uses_
             <<" promoted_experts="<<used_<<" gpu_evictions="<<evictions_<<" gpu_pool_bytes="<<capacity_*one_
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
             <<" rebalance_batches="<<rebalance_batches_<<" rebalance_ms="<<rebalance_ms_
