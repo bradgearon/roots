@@ -537,6 +537,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         if(first>=0)std::cout<<"  |  first "<<std::setprecision(2)<<first<<"s";
         std::cout<<"\n\n KV reused "<<u64(result,"prefill_tokens_reused")<<" / "<<u64(result,"prompt_tokens")<<" prompt tokens  |  new prefill "
             <<std::setprecision(0)<<real(result,"prefill_ms")<<" ms";
+        if(u64(result,"prefill_batches"))std::cout<<"  |  batched "<<u64(result,"prefill_batch_tokens")<<" tokens / "<<u64(result,"prefill_batches")<<" graphs";
         if(slots)std::cout<<"  |  GPU expert hits "<<std::setprecision(1)<<hit<<"%";
         std::cout<<"  |  operation memo "<<u64(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits")
             <<"/"<<u64(result,result.count("operation_memo_lookups")?"operation_memo_lookups":"dense_memo_lookups")

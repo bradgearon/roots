@@ -1,4 +1,7 @@
 #include "routed-prefill.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 int main(){
     using namespace roots::rax2::routed_prefill;

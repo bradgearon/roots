@@ -2082,7 +2082,7 @@ private:
         if(epoch.prefill_width<=1)return;
         const auto* setting=std::getenv("ROOTS_RAX_ROUTED_PREPARED_REUSE");
         const bool prepared=!(setting&&std::string_view(setting)=="0");
-        executor.set_qualification_paths(false,false);
+        executor.set_qualification_paths(false,prepared);
         executor.memo_prefill(true);
         bool parity=true;
         double serial_ms=0,batch_ms=0;

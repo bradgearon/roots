@@ -94,6 +94,7 @@ class MappedExecutor final:public Executor {
     std::vector<unsigned char> restored_record_slots_,operation_persisted_;
     bool audit_queued_=false;
     unsigned active_width_=1,slice_index_=0;
+    std::uint64_t audit_reads_=0;
     std::vector<std::uint64_t> operation_slot_turn_;
     std::uint64_t operation_turn_=0,live_operation_records_=0,prior_turn_hits_=0,new_operation_slots_=0,operation_overwrites_=0;
     std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
@@ -651,7 +652,7 @@ public:
             "mapped token coverage");
         // Queue the status copy before the model's retirement fence.
         ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_*active_width_,cudaMemcpyDeviceToHost,compute_));
-        audit_queued_=true;
+        audit_queued_=true;++audit_reads_;
     }
     void finish_token()override{
         const auto begin=Clock::now();
@@ -666,6 +667,9 @@ public:
         }
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
         for(unsigned token=0;token<active_width_;++token){
+         // Count unique misses per logical token, even when the batch
+         // combines their admissions into a single retirement boundary.
+         std::size_t token_host_uses=0;
          for(std::size_t i=0;i<catalog_.specs.size();++i){
             const auto* packet=host_audit_+roots::rax2::routed_prefill::packet(token,i,catalog_.specs.size(),packet_words);
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
@@ -745,6 +749,9 @@ public:
                     ++host_slots_;host_selected_bytes_+=catalog_.specs[i].expert_bytes;
                     if(catalog_.elastic_workers&&request_active_)++recent_host_;
                     rcp_materialized_slots_+=ram_table_[index].length<catalog_.specs[i].expert_bytes;
+                    bool duplicate=false;
+                    for(std::size_t earlier=0;earlier<j;++earlier)duplicate|=packet[slots+earlier]==packet[slots+j];
+                    if(!duplicate)++token_host_uses;
                     if(std::find(missing.begin(),missing.end(),index)==missing.end())missing.push_back(index);
                 }
             }
@@ -752,10 +759,11 @@ public:
                 trace->finish_routed(cognition_events_[i],packet+slots,slots,memo_hit);
             if(request_active_&&ready_)ready_->observe(i,packet+slots,slots);
         }
+         distinct_host_uses_+=token_host_uses;
         }
         stats.id_read_bytes+=active_width_*catalog_.specs.size()*slots*sizeof(std::int32_t);
         stats.status_read_bytes+=active_width_*catalog_.specs.size()*slots*sizeof(std::uint32_t);
-        distinct_host_uses_+=missing.size();audit_ms_+=elapsed(begin);
+        audit_ms_+=elapsed(begin);
         // The just-retired token used exactly the old published table.
         // Queue observed misses before attempting any new publication.
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
@@ -1423,7 +1431,7 @@ public:
             <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_
             <<" metadata_upload_bytes="<<table_upload_bytes_<<" id_read_bytes="<<stats.id_read_bytes
             <<" extended_audit_bytes="<<token_count_*catalog_.specs.size()*3*sizeof(std::uint32_t)
-            <<" status_read_bytes="<<stats.status_read_bytes<<" audit_reads="<<token_count_
+            <<" status_read_bytes="<<stats.status_read_bytes<<" audit_reads="<<audit_reads_
             <<" adapter_projection_host_waits=0 token_boundary_audit_ms="<<audit_ms_
             <<" token_boundary_promotion_ms="<<promotion_ms_<<" dispatch_submit_ms="<<submit_ms_
             <<" async_promotions="<<(catalog_.async_promotions?"yes":"no")

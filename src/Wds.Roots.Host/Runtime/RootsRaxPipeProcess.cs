@@ -112,6 +112,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         start.Environment["ROOTS_RAX_KV_VMM"]="1";
         if(prefillBatch is <1 or >32)throw new ArgumentOutOfRangeException(nameof(prefillBatch));
         start.Environment["ROOTS_RAX_PREFILL_WIDTH"]=prefillBatch.ToString(CultureInfo.InvariantCulture);
+        // Keep the established dense auto policy when Lotus has no routed
+        // batch request; an explicit CLI width also controls dense admission.
         if(prefillBatch>1)start.Environment["ROOTS_RAX_DENSE_PREFILL_WIDTH"]=prefillBatch.ToString(CultureInfo.InvariantCulture);
         // Lotus defaults to mesh, unless the owner explicitly selects a
         // different policy. Do not force an incompatible numerical archive.
