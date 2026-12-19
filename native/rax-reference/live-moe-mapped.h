@@ -31,7 +31,7 @@ class MappedExecutor final:public Executor {
     std::uint64_t token_memo_hits_before_=0;
     bool lookup_only_token_=false,adaptive_store_=false;
     unsigned decode_prefix_tokens_=0;
-    std::size_t decode_prefix_disk_bytes_=0;
+    std::size_t decode_prefix_disk_bytes_=0,decode_tail_disk_bytes_=0;
     bool decode_prefix_disk_allowed_=false;
      bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
@@ -370,7 +370,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=adaptive_cross_request decode_full_table_admission=one_in_eight_candidates disk_admission=prefill_or_exact_reuse overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=adaptive_cross_request decode_full_table_admission=adaptive_first32_then_sampled disk_admission=prefill_exact_reuse_or_bounded_novel_decode decode_prefix_budget_mib=16 decode_tail_budget_mib=32 overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -500,8 +500,7 @@ public:
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
                 request_active_?(memo_prefill_?roots::rax2::operation_memo::prefill_admission:
-                    lookup_only_token_?roots::rax2::operation_memo::lookup_only_admission:
-                    roots::rax2::operation_memo::scan_resistant_admission):0u,
+                    roots::rax2::operation_memo::decode_admission_mode(decode_prefix_tokens_,lookup_only_token_)):0u,
                 operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
                 operation_layer_bytes_/catalog_.operation_memo_slots/4};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
@@ -660,11 +659,9 @@ public:
                         else{++restored_operation_overwrites_;restored_record_slots_[index]=0;}
                     }
                 }
-                bool newly_occupied=false;
                 if(request_active_&&record<catalog_.operation_memo_slots&&!operation_slot_turn_.empty()){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
                     auto& learned=operation_slot_turn_[index];
-                    newly_occupied=!memo_hit&&learned==UINT64_MAX;
                     if(memo_hit){
                         if(learned&&learned!=UINT64_MAX&&learned<operation_turn_)++prior_turn_hits_;
                     }else{
@@ -677,20 +674,25 @@ public:
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
                     if(!memo_hit){
                         // Drop stale unsnapshotted dirty markers, not the
-                        // older disk payload. Only proven reuse replaces it.
+                        // older disk payload until a retained replacement
+                        // is accepted by the bounded persistence policy.
                         dirty_records_.erase(index);
                         operation_persisted_[index]=0;
                     }
-                    // Keep a small prefix of novel generated branches.
-                    // Only truly empty slots of a fully restored archive
-                    // qualify; no cold disk record is displaced by this.
+                    // Persist admitted novel decode records even on a
+                    // saturated table. Early continuations and sparse
+                    // later candidates get separate bounded write budgets.
                     const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
-                    constexpr std::size_t prefix_budget=8ull*1024*1024;
-                    const bool prefix=decode_prefix_disk_allowed_&&!memo_prefill_&&newly_occupied&&
-                        decode_prefix_tokens_<32&&stride<=prefix_budget-decode_prefix_disk_bytes_;
-                    if((memo_hit||memo_prefill_||prefix)&&!operation_persisted_[index]){
+                    const bool novel=roots::rax2::operation_memo::novel_decode_persistence(
+                        decode_prefix_disk_allowed_,memo_prefill_,memo_hit,decode_prefix_tokens_,
+                        stride,decode_prefix_disk_bytes_,decode_tail_disk_bytes_);
+                    if((memo_hit||memo_prefill_||novel)&&!operation_persisted_[index]){
                         dirty_records_.insert(index);operation_persisted_[index]=1;
-                        if(prefix)decode_prefix_disk_bytes_+=stride;
+                        if(novel){
+                            auto& bytes=decode_prefix_tokens_<roots::rax2::operation_memo::decode_learning_tokens?
+                                decode_prefix_disk_bytes_:decode_tail_disk_bytes_;
+                            bytes+=stride;
+                        }
                     }
                 }
                 if(request_active_&&!memo_hit){
@@ -735,7 +737,7 @@ public:
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
         if(request_active_&&!memo_prefill_&&token_operation_memo_){
-            if(decode_prefix_tokens_<32)++decode_prefix_tokens_;
+            if(decode_prefix_tokens_<roots::rax2::operation_memo::decode_learning_tokens)++decode_prefix_tokens_;
             if(operation_hits_!=token_memo_hits_before_){
                 cold_decode_tokens_=decode_admission_clock_=0;
             }else if(cold_decode_tokens_<8)++cold_decode_tokens_;
@@ -1024,7 +1026,7 @@ public:
         ++operation_turn_;
         memo_prefill_=true;
         cold_decode_tokens_=decode_admission_clock_=0;
-        decode_prefix_tokens_=0;decode_prefix_disk_bytes_=0;
+        decode_prefix_tokens_=0;decode_prefix_disk_bytes_=decode_tail_disk_bytes_=0;
         decode_prefix_disk_allowed_=persistent_&&
             persistent_->operation_restore_report().deferred==0&&
             persistent_->operation_restore_report().rejected==0&&
@@ -1132,6 +1134,9 @@ public:
     void finish_request(){
         need(request_active_&&!active_,"mapped request retirement");
         request_active_=false;
+        if(operation_records_)std::cout<<"rax_operation_decode_learning prefix_bytes="<<decode_prefix_disk_bytes_
+            <<" tail_bytes="<<decode_tail_disk_bytes_
+            <<" complete_restore="<<(decode_prefix_disk_allowed_?"yes":"no")<<std::endl;
         if(operation_scores_){
             const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
             std::vector<std::uint32_t> metadata(count*2);
