@@ -176,7 +176,9 @@ set(rax_graph_new [=[    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_ke
     if (rax_direct) {
         for (auto & item : cuda_ctx->cuda_graphs) item.second->warmup_complete = false;
     }
-    if (!rax_direct && graph->is_enabled()) {
+    const bool mesh_memo_direct = roots_mesh_memo.records && roots_mesh_memo.enabled &&
+        roots_mesh_memo.device == cuda_ctx->device;
+    if (!rax_direct && !mesh_memo_direct && graph->is_enabled()) {
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);]=])
 string(FIND "${source}" "${rax_graph_old}" rax_graph_found)
 if(rax_graph_found EQUAL -1)

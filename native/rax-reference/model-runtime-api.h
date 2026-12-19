@@ -315,7 +315,8 @@ class ResidentModel {
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
     std::unique_ptr<roots::rax2::prompt::MultiMemo> memo_;
     std::unique_ptr<roots::rax2::persist::OperationOwner> operation_owner_;
-    std::unique_ptr<roots::rax2::persist::Store> persistent_,routing_persistent_;
+    std::unique_ptr<roots::rax2::persist::Store> persistent_,routing_persistent_,prompt_persistent_;
+    bool independent_prompt_memo_=false;
     roots::rax2::persist::Store* routing_store()const noexcept{
         return routing_persistent_?routing_persistent_.get():persistent_.get();
     }
@@ -374,6 +375,9 @@ class ResidentModel {
     bool capture_prompt(const std::vector<Token>& input,std::size_t count){
         if(!memo_||!count||count>=input.size())return false;
         auto* ctx=context_.get();
+        // Compact backend sampling may leave work pending even when
+        // no CPU logits were requested. State capture must be retired.
+        llama_synchronize(ctx);
         need(llama_memory_seq_pos_max(llama_get_memory(ctx),0)==llama_pos(count-1),
             "prompt memo save position");
         try{
@@ -383,22 +387,27 @@ class ResidentModel {
             if(roots::rax2::knowledge::checkpoints_enabled()&&memo_->touch_exact(input,count,bytes))return true;
             if(!memo_->prepare(input,count,bytes))return false;
             const bool saved=memo_->commit(llama_state_seq_get_data(ctx,memo_->write_data(),memo_->state_size(),0));
-            if(saved&&memo_qualified_&&persistent_){
+            auto* store=independent_prompt_memo_?prompt_persistent_.get():persistent_.get();
+            if(saved&&memo_qualified_&&store){
                 const auto* entry=memo_->selected();
-                if(entry)try{(void)persistent_->kv(entry->prefix(),entry->data(),entry->state_size());}catch(const std::exception&){}
+                if(entry)try{
+                    const bool queued=store->kv(entry->prefix(),entry->data(),entry->state_size());
+                    if(independent_prompt_memo_)std::cout<<"rax_prompt_checkpoint_save="<<(queued?"queued":"ram_only")
+                        <<" tokens="<<count<<" bytes="<<entry->state_size()<<std::endl;
+                }catch(const std::exception&){}
             }
             return saved;
         }catch(const std::bad_alloc&){
             memo_->clear();return false;
         }
     }
-    std::size_t restore_prompt(const std::vector<Token>& input){
+    std::size_t restore_prompt(const std::vector<Token>& input,Executor* executor=nullptr){
         if(!memo_)return 0;
         const auto count=memo_->match(input);
         if(!count)return 0;
         // Full sequence snapshots may restore more rows than the current
         // elastic allocation. Publish physical mappings before scatter.
-        if(kv_owner_&&catalog_.fixed_resident())grow_live_kv(nullptr,count);
+        if(kv_owner_)grow_live_kv(executor,count);
         auto* ctx=context_.get();
         const auto bytes=llama_state_seq_set_data(ctx,memo_->data(),memo_->state_size(),0);
         llama_synchronize(ctx);
@@ -1252,6 +1261,7 @@ public:
             <<" backing_join_ms="<<join_ms<<" overlapped_phase_ms="<<overlap_ms
             <<" total_before_qualification_ms="<<elapsed(start)<<std::endl;
         configure_segment_memo(path);
+        configure_independent_prompt_memo();
         probe_chat_template();
         // Stock-oracle replays are explicit diagnostics, not an admission
         // requirement for an existing exact numerical archive.
@@ -1426,6 +1436,55 @@ private:
             std::cerr<<"rax_segment_memo_admission=no reason="<<e.what()<<std::endl;
         }
     }
+    void configure_independent_prompt_memo(){
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+        if(!kv_owner_||memo_||!persistent_||!operation_owner_ref_||operation_owner_explicit_||
+            routed_startup_verification_||!source_||roots::rax2::cognition::Trace::path()||
+            roots::rax2::cognition::bridges::capture_enabled())return;
+        const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
+        // Explicit zero is respected. Existing nonelastic snapshot owners
+        // are not migrated or resized by this service.
+        if(setting&&policy::parse_memo_mib(setting)==0)return;
+        try{
+            namespace persist=roots::rax2::persist;
+            const auto ram=roots::rax2::dense_memory::sample(free_gpu());
+            constexpr std::size_t cap=64ull*1024*1024;
+            if(ram.ram_valid&&std::min(ram.ram_available,ram.commit_available)<8*cap)return;
+            const auto file_key=source_->routing_profile_identity();
+            if(file_key.empty()||operation_owner_root_.empty())return;
+            int driver=0,runtime=0,device=0;cudaDeviceProp props{};
+            ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&runtime));
+            ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+            std::ostringstream key;
+            key<<"elastic-full-sequence-prompt-v1|"<<operation_owner_ref_.identity
+                <<"|"<<capacity_<<"|"<<nv_<<"|"<<paged_gpu_layers_<<"|"<<threads_<<"|"<<batch_threads_
+                <<"|"<<driver<<"|"<<runtime<<"|"<<props.major<<"|"<<props.minor
+                <<"|"<<roots_rax_attention_mesh_identity();
+            key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+            for(const auto* env:{"ROOTS_RAX_ATTENTION","ROOTS_RAX_MESH_TMA","ROOTS_RAX_MESH_TMA_MMA",
+                    "ROOTS_RAX_MESH_RESIDENCY","ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
+                    "ROOTS_RAX_ROUTED_PREPARED_REUSE"}){
+                const auto* value=std::getenv(env);key<<"|"<<env<<"="<<(value?value:"default");
+            }
+            // Bind the immutable model owner's identity, source generation,
+            // full numerical build and sequence geometry. No new GGUF scan.
+            const auto id=persist::routing_identity(file_key,key.str(),persist::numerical_build_id);
+            auto store=std::make_unique<persist::Store>(operation_owner_root_/"prompt-sequences"/id,
+                0,0,cap,0,id,catalog_.file_bytes);
+            auto cache=std::make_unique<roots::rax2::prompt::MultiMemo>(cap);
+            store->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+                if(!cache->prepare(input,count,n))return false;
+                std::memcpy(cache->write_data(),data,n);return cache->commit(n);
+            });
+            memo_=std::move(cache);prompt_persistent_=std::move(store);independent_prompt_memo_=true;
+            std::cout<<"rax_prompt_checkpoint_admission=yes bytes="<<cap
+                <<" restored="<<prompt_persistent_->kv_restored()
+                <<" archive="<<prompt_persistent_->archive_path()<<std::endl;
+        }catch(const std::exception& e){
+            std::cerr<<"rax_prompt_checkpoint_admission=no reason="<<e.what()<<std::endl;
+        }
+#endif
+    }
     static void initialize_kv_owner(roots_kv_vmm_owner* owner,const char* route){
         const auto initial=roots_kv_vmm_query(owner);
         if(!initial.buffers||initial.fallback_buffers){
@@ -1513,7 +1572,9 @@ private:
             }
         }
         const auto attention_before=roots_rax_attention_query();
-        roots_rax_mesh_memo_scope segment_scope(segment_memo_?segment_memo_->table():roots::rax2::kv_mesh::memo::Table{});
+        // Captured decode graphs must never retain a memo-enabled kernel.
+        // Bind the segment table only during the direct final prompt step.
+        roots_rax_mesh_memo_scope segment_scope(roots::rax2::kv_mesh::memo::Table{});
         // Graph captures retain the same table pointer. A device flag
         // gates hashing, so a stochastic continuation does not rebuild
         // the key tree on every token or require graph recapture.
@@ -1565,9 +1626,10 @@ private:
         Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
         out.prefill_tokens_reused=unsigned(position);
         out.live_chat_reused=unsigned(position);
-        if(!position&&use_memo&&memo_qualified_){
+        if(!position&&use_memo&&memo_qualified_&&(!independent_prompt_memo_||(!observe&&!knowledge&&
+                !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()))){
             const auto begin=Clock::now();
-            position=restore_prompt(input);
+            position=restore_prompt(input,executor);
             out.prompt_memo_restore_ms=elapsed(begin);
             out.prefill_tokens_reused=unsigned(position);
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
@@ -1600,7 +1662,9 @@ private:
             // The final prompt position is most likely to recur across
             // independent samples. Avoid evicting it with a whole prompt's
             // worth of segment results in a small four-way table.
-            if(segment_window&&!segment_tail_active&&position+1==input.size()){
+            const bool memo_tail=segment_window&&!segment_tail_active&&position+1==input.size();
+            roots_rax_mesh_memo_scope tail_scope(memo_tail?segment_memo_->table():roots::rax2::kv_mesh::memo::Table{});
+            if(memo_tail){
                 llama_synchronize(context_.get());
                 roots_kv_vmm_memo_window(kv_owner_.get(),true);
                 segment_memo_->set_window(true);segment_tail_active=true;
@@ -1618,6 +1682,13 @@ private:
              grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
             const auto* result=decode(hook,token,backend_top_k);
+            if(memo_tail){
+                // No graph capture on this step. Retire before removing
+                // the table binding and switching to normal decode.
+                llama_synchronize(context_.get());
+                segment_memo_->set_window(false);
+                roots_kv_vmm_memo_window(kv_owner_.get(),false);
+            }
             if(auto* trace=roots::rax2::cognition::active;
                trace&&trace->intervention.enabled()&&position==input.size()-1){
                 // First answer-token distribution, before sampling. Include
@@ -1687,7 +1758,9 @@ private:
         while(position<input.size()){
             logits=feed(input[position]);
             progress("prefill",position,input.size());
-            if(use_memo&&memo_qualified_&&position==input.size()-1&&position>out.prefill_tokens_reused){
+            if(use_memo&&memo_qualified_&&position==input.size()-1&&position>out.prefill_tokens_reused&&
+                (!independent_prompt_memo_||(!observe&&!knowledge&&!roots::rax2::cognition::active&&
+                    !roots::rax2::cognition::bridges::capture_enabled()))){
                 const auto begin=Clock::now();
                 (void)capture_prompt(input,position);
                 out.prompt_memo_save_ms=elapsed(begin);
@@ -1695,13 +1768,6 @@ private:
         }
         out.prompt_memo_enabled=use_memo&&memo_qualified_;
         out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
-        if(segment_tail_active){
-            // Last prefill may have captured a compact-logit graph;
-            // retire it before changing its device-side window flag.
-            llama_synchronize(context_.get());
-            segment_memo_->set_window(false);
-            roots_kv_vmm_memo_window(kv_owner_.get(),false);
-        }
         out.prefill_ms=elapsed(start);start=Clock::now();
         progress("decode",0,n,true);
         if(knowledge){out.knowledge_reserved=knowledge->reserve();out.knowledge_request=knowledge->id();}
@@ -3433,7 +3499,7 @@ public:
                         try{executor.recover_legacy_operations();}
                         catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
                     }
-                    if(first_epoch&&memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+                    if(first_epoch&&memo_qualified_&&memo_&&!independent_prompt_memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
@@ -3448,7 +3514,7 @@ public:
                 const auto pending=executor.dirty_records();
                 if(pending)std::cout<<"rax_shutdown_checkpoint=yes phase=enqueue pending_records="<<pending<<std::endl;
                 executor.persist_operations(true);
-                if(memo_qualified_&&memo_)memo_->visit([&](const auto& entry){
+                if(memo_qualified_&&memo_&&!independent_prompt_memo_)memo_->visit([&](const auto& entry){
                     (void)persistent_->kv(entry.prefix(),entry.data(),entry.state_size(),true);
                 });
                 std::cout<<"rax_shutdown_checkpoint=yes phase=enqueued pending_records="<<executor.dirty_records()
@@ -3535,6 +3601,8 @@ public:
             <<" prompt_memo_bytes="<<(memo_?memo_->bytes():0)
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
             <<" prompt_memo_entries="<<(memo_?memo_->entry_count():0)
+            <<" independent_prompt_archive="<<(independent_prompt_memo_?"yes":"no")
+            <<" prompt_checkpoint_restored="<<(prompt_persistent_?prompt_persistent_->kv_restored():0)
             <<" prompt_memo_evictions="<<(memo_?memo_->evictions():0)
             <<" prompt_memo_hits="<<memo_hits_
             <<" prompt_memo_reused_tokens="<<memo_reused_tokens_

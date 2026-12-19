@@ -687,7 +687,7 @@ public:
                     const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
                     constexpr std::size_t prefix_budget=8ull*1024*1024;
                     const bool prefix=decode_prefix_disk_allowed_&&!memo_prefill_&&newly_occupied&&
-                        decode_prefix_tokens_<8&&stride<=prefix_budget-decode_prefix_disk_bytes_;
+                        decode_prefix_tokens_<32&&stride<=prefix_budget-decode_prefix_disk_bytes_;
                     if((memo_hit||memo_prefill_||prefix)&&!operation_persisted_[index]){
                         dirty_records_.insert(index);operation_persisted_[index]=1;
                         if(prefix)decode_prefix_disk_bytes_+=stride;
@@ -735,7 +735,7 @@ public:
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
         if(request_active_&&!memo_prefill_&&token_operation_memo_){
-            if(decode_prefix_tokens_<8)++decode_prefix_tokens_;
+            if(decode_prefix_tokens_<32)++decode_prefix_tokens_;
             if(operation_hits_!=token_memo_hits_before_){
                 cold_decode_tokens_=decode_admission_clock_=0;
             }else if(cold_decode_tokens_<8)++cold_decode_tokens_;

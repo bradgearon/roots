@@ -86,7 +86,7 @@ extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
 // even between requests. No device generation upload during cold decode.
 static thread_local bool roots_kv_auto_index=false;
 extern "C" void roots_kv_vmm_configure_memo(roots_kv_vmm_owner* o,std::size_t bytes){
-    if(o){o->memo_budget=bytes;if(bytes)roots_kv_auto_index=true;}
+    if(o)o->memo_budget=bytes;
 }
 extern "C" void roots_kv_vmm_memo_window(roots_kv_vmm_owner* o,bool enabled){
     if(!o)return;
@@ -128,9 +128,9 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
     }
     auto& entry=inserted.first->second;
     auto* owner=kb->owner;
-    // Allocate bounded row storage before the first attention graph
-    // can capture its address, even when lookup is initially bypassed.
-    if(entry.digest_attempted||!owner->memo_budget||!query_heads||!key_heads||
+    // Memo tail executes directly, so row storage can be allocated
+    // lazily without changing any captured ordinary decode graph.
+    if(entry.digest_attempted||!owner->memo_window||!owner->memo_budget||!query_heads||!key_heads||
         query_heads>128||query_heads%key_heads||kb->device!=vb->device||
         k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||
         k->ne[1]!=v->ne[1]||k->ne[1]<=0||k->ne[1]>131072)return;

@@ -66,7 +66,7 @@ inline MemoPlan plan_memo(std::uint64_t available,std::uint64_t floor,
     return {segment,std::min(16*MiB,spare/64)};
 }
 inline constexpr bool memo_prefill(std::size_t tokens)noexcept{
-    return tokens>=384;
+    return tokens>=16;
 }
 // One visibility directory per query row, not per query-head group.
 struct VisibilityRange {int begin=0,end=0;};
