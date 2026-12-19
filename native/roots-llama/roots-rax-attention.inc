@@ -126,8 +126,12 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         // layouts or quantization. Explicit controls retain old behavior.
         if(automatic){++roots_attention_stats.mesh_tma_stock;return 0;}
     }
-    p.segments=mesh::segment_count(p.tokens,use_tma?p.heads/tma_plan.group:p.heads,p.dv,
-        ggml_cuda_info().devices[ctx.device].nsm);
+    // Grouped query heads reduce CTA count, not the number of partial
+    // states. Charge scratch against ALL query heads, not the CTA groups.
+    p.segments=int(roots::rax2::mesh::services::segments(
+        {unsigned(p.tokens),unsigned(p.heads),unsigned(p.key_heads),unsigned(p.dk),unsigned(p.dv)},
+        unsigned(use_tma?p.heads/tma_plan.group:p.heads),
+        unsigned(ggml_cuda_info().devices[ctx.device].nsm)*2,128,0,64,16u*1024u*1024u));
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);

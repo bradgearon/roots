@@ -19,6 +19,9 @@ struct TilePlan {
 inline constexpr unsigned query_group(unsigned ratio)noexcept{
     return !ratio?1:ratio<=4?ratio:ratio%4==0?4:ratio%2==0?2:1;
 }
+inline constexpr unsigned supply_threads(unsigned group)noexcept{
+    return (group+1)*32<128?128:(group+1)*32;
+}
 inline constexpr unsigned row_bytes(unsigned width,bool quant)noexcept{
     return quant?width/32*34:width*2;
 }
@@ -27,7 +30,7 @@ inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant)noexcept{
     if(!g.key_heads||!g.heads||g.heads%g.key_heads||!g.width||!c.async_tiles)return p;
     p.group=query_group(g.heads/g.key_heads);
     p.consumer_warps=p.group; // exactly the consumers with a live head
-    p.threads=(p.consumer_warps+1)*32; // independent supply warp
+    p.threads=supply_threads(p.consumer_warps); // retain 128 lanes for fingerprint work
     // Retain the proven MMA tile ABI. Scalar 32-row tiles are bounded
     // by warp width and a conservative 32 KiB K/V double-buffer budget.
     p.matrix_score=c.matrix_score&&!quant;

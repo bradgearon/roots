@@ -103,12 +103,20 @@ inline bool encode(const MapKey& key,CUtensorMap& out,bool& head_first){
     auto& e=cache.entries[cache.cursor++%cache.entries.size()];
     e={key,out,head_first};++cache.stats.encodes;return true;
 }
-inline bool supported(int device){
-    static thread_local int previous=-1,major=0;
-    if(previous!=device){int value=0;if(cudaDeviceGetAttribute(&value,cudaDevAttrComputeCapabilityMajor,device)!=cudaSuccess)return false;
-        previous=device;major=value;}
-    return major>=9;
+struct DeviceCaps {int device=-1,major=0,sms=0,shared=0;};
+inline DeviceCaps capabilities(int device){
+    static thread_local DeviceCaps cache{};
+    if(cache.device!=device){
+        DeviceCaps next{};
+        if(cudaDeviceGetAttribute(&next.major,cudaDevAttrComputeCapabilityMajor,device)!=cudaSuccess||
+            cudaDeviceGetAttribute(&next.sms,cudaDevAttrMultiProcessorCount,device)!=cudaSuccess||
+            cudaDeviceGetAttribute(&next.shared,cudaDevAttrMaxSharedMemoryPerBlock,device)!=cudaSuccess)
+            return {};
+        next.device=device;cache=next;
+    }
+    return cache;
 }
+inline bool supported(int device){return capabilities(device).major>=9;}
 // Geometry policy is shared with the portable mesh service layer.
 inline int group_size(int ratio){return int(roots::rax2::mesh::services::query_group(unsigned(ratio)));}
 
@@ -608,10 +616,10 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
     // Ordinary decode should not reserve fingerprint/memo shared memory.
     if((table.records&&table.stats&&table.slots)||trace)
-        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),std::max(128,(plan.group+1)*32),0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
     else
-        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),std::max(128,(plan.group+1)*32),0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
@@ -633,9 +641,10 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
     const bool quant=p.k.format==Format::q8_0;
     const int row=quant?p.dk/32*q8_block_bytes:2*p.dk;
     if(row%16)return false;
+    const auto caps=detail::capabilities(device);
     const auto tiles=roots::rax2::mesh::services::plan_tiles(
         {unsigned(p.tokens),unsigned(p.heads),unsigned(p.key_heads),unsigned(p.dk),unsigned(p.dv)},
-        {0,32,32768,true,mma},quant);
+        {unsigned(caps.sms),32,unsigned(caps.shared),true,mma},quant);
     Plan next{};next.group=int(tiles.group);next.tile=int(tiles.rows);
     next.mma=tiles.matrix_score;
     const auto key=[&](const View& v){return detail::MapKey{v.data,v.token_stride,v.head_stride,device,p.tokens,p.key_heads,row,next.tile};};

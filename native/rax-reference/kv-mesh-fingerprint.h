@@ -18,9 +18,20 @@ struct VectorWords {
         return (x<<n)|(x>>(32-n));
     }
     ROOTS_MESH_HD inline void word(std::uint32_t x)noexcept{
-        const unsigned i=count&3u,j=4u+((count+(count>>2))&3u);
-        v[i]=(v[i]^x)*0x9e3779b1u;
-        v[j]=rot(v[j]+x,13)*0x85ebca77u;
+        // Fixed-index accesses permit scalar register allocation on
+        // CUDA; a dynamically indexed local array may spill into memory.
+        switch(count&3u){
+            case 0:v[0]=(v[0]^x)*0x9e3779b1u;break;
+            case 1:v[1]=(v[1]^x)*0x9e3779b1u;break;
+            case 2:v[2]=(v[2]^x)*0x9e3779b1u;break;
+            default:v[3]=(v[3]^x)*0x9e3779b1u;break;
+        }
+        switch((count+(count>>2))&3u){
+            case 0:v[4]=rot(v[4]+x,13)*0x85ebca77u;break;
+            case 1:v[5]=rot(v[5]+x,13)*0x85ebca77u;break;
+            case 2:v[6]=rot(v[6]+x,13)*0x85ebca77u;break;
+            default:v[7]=rot(v[7]+x,13)*0x85ebca77u;break;
+        }
         ++count;
     }
     ROOTS_MESH_HD inline void digest(const Digest& value)noexcept{
@@ -30,10 +41,12 @@ struct VectorWords {
         x^=x>>16;x*=0x85ebca6bu;x^=x>>13;x*=0xc2b2ae35u;return x^(x>>16);
     }
     ROOTS_MESH_HD inline Digest finish()const noexcept{
-        Digest out{};
-        for(unsigned i=0;i<8;++i)
-            out.words[i]=avalanche(v[i]^rot(v[(i+3)&7u],11)^count*0x9e3779b1u^i);
-        return out;
+        const auto n=count*0x9e3779b1u;
+        return {{avalanche(v[0]^rot(v[3],11)^n^0u),
+            avalanche(v[1]^rot(v[4],11)^n^1u),avalanche(v[2]^rot(v[5],11)^n^2u),
+            avalanche(v[3]^rot(v[6],11)^n^3u),avalanche(v[4]^rot(v[7],11)^n^4u),
+            avalanche(v[5]^rot(v[0],11)^n^5u),avalanche(v[6]^rot(v[1],11)^n^6u),
+            avalanche(v[7]^rot(v[2],11)^n^7u)}};
     }
 };
 ROOTS_MESH_HD inline bool fingerprint_equal(const Digest& a,const Digest& b)noexcept{
