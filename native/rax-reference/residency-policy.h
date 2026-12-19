@@ -89,8 +89,8 @@ inline std::uint64_t epoch_pool(const Plan& fresh,std::uint64_t ceiling,std::uin
 // Whole-pool replacement is expensive and CUDA/WDDM free-memory
 // estimates can change across allocation and release. Shrink promptly,
 // allow growth only after a cooldown and sustained useful headroom.
-// Each pending command has a monotone shrink sequence; under unstable
-// pressure it reaches mapped-only rather than terminating the service.
+// Each pending command has a monotone shrink sequence. Only actual
+// budget exhaustion (or segment granularity) selects mapped-only.
 class PoolResize {
     std::uint64_t hold_until_=0,stable_since_=0,stable_target_=0;
     unsigned shrink_attempts_=0;
@@ -109,9 +109,16 @@ public:
             auto target=next.pool;
             // A cap-only reduction needs no extra margin. If free
             // memory is the binding constraint, leave extra headroom.
-            if(next.available<next.cap)
-                target=(target>slack_?target-slack_:0)/one*one;
-            if(++shrink_attempts_>=3)target=0;
+            // WDDM may revise the free-memory estimate after releasing
+            // a segment. Increase headroom across consecutive pressure
+            // samples instead of throwing away the entire safe pool.
+            // Preserve at least half the observed budget before rounding;
+            // explicit cap-only changes remain exact.
+            if(next.available<next.cap){
+                const auto margin=slack_<<std::min(shrink_attempts_,2u);
+                target=(target-std::min(margin,target/2))/one*one;
+                if(shrink_attempts_<3)++shrink_attempts_;
+            }
             return target;
         }
         if(resumed||now<hold_until_){clear_growth();return std::nullopt;}

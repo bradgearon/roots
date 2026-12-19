@@ -53,16 +53,32 @@ int main()try{
     need(!resize.decide(0,fresh,one,65999,false));
     auto grow=resize.decide(0,fresh,one,66000,false);
     need(grow&&*grow==catalog);
-    // Persistent pressure within one pending request settles at zero.
+    // Repeated cap reductions cannot evict unrelated safe capacity.
     PoolResize retries;
     auto current=catalog;
     for(unsigned i=0;i<3;++i){
         Plan smaller{current-one,current-one,current-one,1500*mib};
         auto shrink=retries.decide(current,smaller,one,1000+i,true);
-        need(shrink&&*shrink<current);
+        need(shrink&&*shrink==current-one);
         current=epoch_pool(fresh,*shrink,one);
     }
-    need(current==0&&!retries.decide(current,empty,one,1004,true));
+    need(current==catalog-3*one);
+    // Reproduce the observed 5.11 -> 4.92 -> 4.25 GiB startup.
+    // The third pressure sample still permits several GiB of experts.
+    PoolResize fluctuating;
+    current=round(5488699392ull);
+    for(auto budget:{5341501440ull,4587669504ull,4282122240ull}){
+        const auto usable=round(budget);
+        Plan observed{usable,usable,total,1500*mib};
+        if(usable>=current)continue;
+        auto shrink=fluctuating.decide(current,observed,one,1000,true);
+        need(shrink&&*shrink<current&&*shrink>0&&*shrink<=usable);
+        current=*shrink;
+    }
+    need(current>3ull*1024*mib);
+    need(!fluctuating.decide(current,fresh,one,1001,true));
+    auto exhaust=fluctuating.decide(current,empty,one,1002,true);
+    need(exhaust&&*exhaust==0&&!fluctuating.decide(0,empty,one,1003,true));
     // Explicit cap reduction is honored without margin or cooldown.
     PoolResize cap_change;
     Plan capped_live{round(512*mib),catalog,512*mib,1500*mib};
@@ -77,7 +93,7 @@ int main()try{
             ++epoch_cases;
         }
     std::cout<<"rax_pool_resize_validated=yes epoch_bound_cases="<<epoch_cases
-        <<" monotone_shrink=yes mapped_only_fallback=yes growth_cooldown=yes\n";
+        <<" monotone_shrink=yes preserves_safe_capacity=yes mapped_only_fallback=yes growth_cooldown=yes\n";
     std::cout<<"rax_residency_policy_validated=yes cases="<<cases<<" full_and_zero_pool=yes owner_limits=yes\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

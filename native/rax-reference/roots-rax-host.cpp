@@ -536,6 +536,10 @@ int main(int argc,char** argv)try{
                     next=model.plan(executor.pool_bytes());
                     const auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),resumed);
                     if(!target){resize.settled();return true;}
+                    std::cout<<"rax_pool_budget_decision=yes current_bytes="<<executor.pool_bytes()
+                        <<" observed_pool_bytes="<<next.pool<<" available_bytes="<<next.available
+                        <<" cap_bytes="<<next.cap<<" floor_bytes="<<next.floor
+                        <<" target_bytes="<<*target<<std::endl;
                     if(!executor.elastic_pool()){resize_to(*target);return false;}
                     executor.resize_pool(*target);
                     resumed=true; // monotone shrink only during this command

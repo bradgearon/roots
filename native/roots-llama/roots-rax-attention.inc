@@ -97,12 +97,17 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     p.scale=params[0];p.softcap=params[2];
     (void)parallel; // merged test-only launch_parallel is now mesh::launch
     const bool requested=roots_rax_attention_tma_requested();
+    const bool automatic=roots_rax_attention_tma_auto();
+    // Short decode and multi-row prefill use the stock CUDA dispatch.
+    // The mesh launches one query row at a time, and no host-side timing
+    // or device synchronization belongs inside a captured graph.
+    if(roots::rax2::mesh_dispatch::prefer_stock(roots_rax_attention_mesh_mode(),p.tokens,int(q->ne[1])))return 0;
     mesh::tma::Plan tma_plan{};
     const auto before=mesh::tma::map_stats();
     // SM120 measurements favor MMA for F16 128/256, not 512. Auto is
     // deliberately shape-specific and keeps other geometries scalar.
     const bool mma=roots_rax_attention_tma_mma_requested()||
-        (roots_rax_attention_tma_mma_auto()&&(p.dk==128||p.dk==256)&&p.heads/p.key_heads>=2);
+        (roots_rax_attention_tma_mma_auto()&&roots::rax2::mesh_dispatch::mma_geometry(p.dk,p.heads,p.key_heads));
     const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan,mma);
     if(use_tma&&roots_rax_attention_tma_residency_requested()){
         tma_plan.key_residency=roots_kv_tma_residency(k);
@@ -111,7 +116,13 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const auto after=mesh::tma::map_stats();
     roots_attention_stats.tma_map_hits+=after.hits-before.hits;
     roots_attention_stats.tma_map_encodes+=after.encodes-before.encodes;
-    if(requested&&!use_tma)++roots_attention_stats.tma_fallback_nodes;
+    if(requested&&!use_tma){
+        ++roots_attention_stats.tma_fallback_nodes;
+        // In automatic mode never replace an optimized stock operation
+        // with the old barrier-heavy scalar mesh on unsupported hardware,
+        // layouts or quantization. Explicit controls retain old behavior.
+        if(automatic)return 0;
+    }
     p.segments=mesh::segment_count(p.tokens,use_tma?p.heads/tma_plan.group:p.heads,p.dv,
         ggml_cuda_info().devices[ctx.device].nsm);
     const auto count=mesh::scratch_floats(p);
