@@ -921,7 +921,9 @@ public:
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
-            if(limit)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
+            // The separate elastic snapshot owner is opened only after
+            // the projection archive has bound its original geometry.
+            if(limit&&!elastic_kv_requested_)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
         }
         {
             const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
@@ -1448,8 +1450,9 @@ private:
         try{
             namespace persist=roots::rax2::persist;
             const auto ram=roots::rax2::dense_memory::sample(free_gpu());
-            constexpr std::size_t cap=64ull*1024*1024;
-            if(ram.ram_valid&&std::min(ram.ram_available,ram.commit_available)<8*cap)return;
+            constexpr std::size_t maximum=64ull*1024*1024;
+            const auto cap=setting?std::size_t(std::min<std::uint64_t>(maximum,policy::parse_memo_mib(setting))):maximum;
+            if(cap<1024*1024||(ram.ram_valid&&std::min(ram.ram_available,ram.commit_available)<8*cap))return;
             const auto file_key=source_->routing_profile_identity();
             if(file_key.empty()||operation_owner_root_.empty())return;
             int driver=0,runtime=0,device=0;cudaDeviceProp props{};
@@ -1457,7 +1460,7 @@ private:
             ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
             std::ostringstream key;
             key<<"elastic-full-sequence-prompt-v1|"<<operation_owner_ref_.identity
-                <<"|"<<capacity_<<"|"<<nv_<<"|"<<paged_gpu_layers_<<"|"<<threads_<<"|"<<batch_threads_
+                <<"|"<<capacity_<<"|"<<nv_<<"|"<<cap<<"|"<<paged_gpu_layers_<<"|"<<threads_<<"|"<<batch_threads_
                 <<"|"<<driver<<"|"<<runtime<<"|"<<props.major<<"|"<<props.minor
                 <<"|"<<roots_rax_attention_mesh_identity();
             key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
@@ -3487,7 +3490,7 @@ public:
                             roots::rax2::persist::IndexedArchive old(operation_import_archive_,
                                 std::uint64_t(operation_import_slots_)*catalog_.specs.size(),
                                 catalog_.operation_memo_bytes/(std::uint64_t(catalog_.operation_memo_slots)*catalog_.specs.size()),
-                                memo_?memo_->limit():0,ready_?ready_->profile_bytes():0,
+                                memo_&&!independent_prompt_memo_?memo_->limit():0,ready_?ready_->profile_bytes():0,
                                 operation_family_identity_,catalog_.file_bytes);
                             executor.import_operations(old,operation_import_slots_);
                         }catch(const std::exception& e){

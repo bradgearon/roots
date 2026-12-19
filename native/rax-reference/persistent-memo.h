@@ -588,6 +588,13 @@ public:
                     continue;
                 }
                 std::fill(readable.begin(),readable.end(),0);
+                // Trade small random reads for bounded sequential IO.
+                // Charge every additional hole against the real indexed
+                // bytes in THIS worker block, not the entire archive.
+                std::uint64_t indexed_in_block=0;
+                if(!bounded)for(std::uint64_t i=0;i<count&&first+i<complete_payloads;++i)
+                    indexed_in_block+=index[first+i]!=0;
+                auto hole_budget=indexed_in_block*2; // <=3x useful payload
                 for(std::uint64_t i=0;i<count;){
                     if(!index[first+i]||first+i>=complete_payloads){++i;continue;}
                     const auto begin=i++;
@@ -596,25 +603,40 @@ public:
                         // Merge short holes in sparse slot tables. Full
                         // restore extent already fits the configured budget.
                         // Limit extra bytes per gap and never cross EOF.
-                        const auto gap_limit=std::min<std::uint64_t>(4,256*1024/stride);
+                        const auto gap_limit=std::min<std::uint64_t>({16,512*1024/stride,hole_budget});
                         for(;;){
                             auto end=i;
                             while(end<count&&first+end<complete_payloads&&end-i<gap_limit&&!index[first+end])++end;
-                            if(end==i||end>=count||first+end>=complete_payloads||!index[first+end])break;
+                            if(end==i||end>=count||first+end>=complete_payloads||!index[first+end]||end-i>hole_budget)break;
+                            hole_budget-=end-i;
                             i=end+1;
                             while(i<count&&index[first+i]&&first+i<complete_payloads)++i;
                         }
                     }
-                    const auto length=std::size_t((i-begin)*stride);
-                    const auto read_start=std::chrono::steady_clock::now();
-                    ++result.report.read_calls;
-                    if(reader.read(h_[7]+(first+begin)*stride,
-                        destination+std::size_t((first+begin)*stride),length)){
-                        result.report.payload_read_bytes+=length;
-                        std::fill(readable.begin()+begin,readable.begin()+i,1);
+                    auto read_run=[&](std::uint64_t lo,std::uint64_t hi){
+                        const auto length=std::size_t((hi-lo)*stride);
+                        const auto read_start=std::chrono::steady_clock::now();
+                        ++result.report.read_calls;
+                        const bool ok=reader.read(h_[7]+(first+lo)*stride,
+                            destination+std::size_t((first+lo)*stride),length);
+                        if(ok){
+                            result.report.payload_read_bytes+=length;
+                            std::fill(readable.begin()+lo,readable.begin()+hi,1);
+                        }
+                        result.report.read_ms+=std::chrono::duration<double,std::milli>(
+                            std::chrono::steady_clock::now()-read_start).count();
+                        return ok;
+                    };
+                    // A failed coalesced read must not discard every
+                    // good indexed record in the span. Retry actual runs.
+                    if(!read_run(begin,i)){
+                        for(auto j=begin;j<i;){
+                            if(!index[first+j]){++j;continue;}
+                            const auto lo=j++;
+                            while(j<i&&index[first+j])++j;
+                            (void)read_run(lo,j);
+                        }
                     }
-                    result.report.read_ms+=std::chrono::duration<double,std::milli>(
-                        std::chrono::steady_clock::now()-read_start).count();
                 }
                 const auto integrity_start=std::chrono::steady_clock::now();
                 for(std::uint64_t i=0;i<count;++i){
