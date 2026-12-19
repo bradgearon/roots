@@ -4,13 +4,15 @@
 #include "portable-sha256.h"
 #include <cuda_runtime_api.h>
 #include <vector>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <memory>
 namespace roots::rax2::kv_mesh::memo {
 class Archive {
     Record* records_=nullptr;Stats* stats_=nullptr;unsigned* enabled_=nullptr;
-    bool window_=false;
+    bool window_=false,checkpoint_pending_=false;
+    int device_=-1;
     unsigned slots_=0,cursor_=0;
     std::unique_ptr<persist::Store> store_;
     std::uint64_t restored_=0,queued_=0;
@@ -40,6 +42,7 @@ public:
             "|"+std::to_string(slots_)+"|"+std::to_string(sizeof(Record));
         roots::mobile::Sha256 sha;sha.add(key.data(),key.size());const auto id=sha.finish();
         try{
+            check(cudaGetDevice(&device_));
             check(cudaMalloc(reinterpret_cast<void**>(&records_),std::size_t(slots_)*sizeof(Record)));
             check(cudaMalloc(reinterpret_cast<void**>(&stats_),sizeof(Stats)));
             check(cudaMemset(stats_,0,sizeof(Stats)));
@@ -61,13 +64,14 @@ public:
     }
     ~Archive(){try{checkpoint(true);}catch(...){}release();}
     Archive(const Archive&)=delete;Archive& operator=(const Archive&)=delete;
-    Table table()const noexcept{return {records_,slots_,stats_,enabled_};}
+    Table table()const noexcept{return {records_,slots_,stats_,enabled_,device_};}
     void set_window(bool on){
         if(window_==on)return;
         const unsigned flag=on?1u:0u;
         check(cudaMemcpy(enabled_,&flag,sizeof(flag),cudaMemcpyHostToDevice));
         // One request-phase transition, not a per-token fence.
         check(cudaStreamSynchronize(nullptr));window_=on;
+        if(on)checkpoint_pending_=true;
     }
     std::size_t bytes()const noexcept{return std::size_t(slots_)*sizeof(Record);}
     Stats stats()const{Stats s{};check(cudaMemcpy(&s,stats_,sizeof(s),cudaMemcpyDeviceToHost));return s;}
@@ -75,7 +79,7 @@ public:
     std::uint64_t queued()const noexcept{return queued_;}
     bool healthy()const noexcept{return store_&&!store_->failed();}
     void checkpoint(bool drain=false){
-        if(!healthy()||!records_)return;
+        if(!healthy()||!records_||!checkpoint_pending_)return;
         check(cudaDeviceSynchronize());
         std::vector<unsigned> dirty(slots_);
         auto* flags=reinterpret_cast<unsigned char*>(records_)+offsetof(Record,dirty);
@@ -91,6 +95,7 @@ public:
             dirty[slot]=0;++queued_;budget-=sizeof(r);
         }
         check(cudaMemcpy2D(flags,sizeof(Record),dirty.data(),sizeof(unsigned),sizeof(unsigned),slots_,cudaMemcpyHostToDevice));
+        checkpoint_pending_=std::any_of(dirty.begin(),dirty.end(),[](unsigned x){return x!=0;});
     }
 };
 }

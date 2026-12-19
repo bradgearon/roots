@@ -25,6 +25,7 @@ inline constexpr unsigned ways=4;
 struct Table {Record* records=nullptr;unsigned slots=0;Stats* stats=nullptr;
     // Optional stable device-side window flag for captured graphs.
     const unsigned* enabled=nullptr;
+    int device=-1; // standalone callers retain the original unspecified-device ABI
 };
 // Retired last-query observation, not a second KV cache. Fixed trace
 // geometry bounds diagnostics only, not the live context or memo extent.

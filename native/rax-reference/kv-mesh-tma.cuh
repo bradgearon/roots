@@ -218,13 +218,13 @@ static __global__ void build_visibility(Params p){
         p.visibility[seg]={lo,max(lo,hi+1)};
     }
 }
-template<int D,bool Quant,int Tile,bool Mma=false,bool MemoEnabled=true>
+template<int D,bool Quant,int Tile,bool Mma=false,bool MemoEnabled=true,bool ValueMma=false>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
         bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr,
         memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
-    constexpr bool ValueMma=Mma&&!Quant&&D==128&&Tile==16;
+    static_assert(!ValueMma||(Mma&&!Quant&&D==128&&Tile==16),"matrix value geometry");
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
     __shared__ alignas(128) unsigned char keys[2][Tile*Row];
     __shared__ alignas(128) unsigned char values[2][Tile*Row];
@@ -691,6 +691,18 @@ static __global__ void trace_mass(Params p,const float* partial,memo::Trace* tra
             s.mass=s.denominator*expf(s.maximum-maximum)/mass;
     }
 }
+// Compile distinct score-only and score+value kernels so the common
+// short-context route does not reserve dormant value matrix scratch.
+template<int D,bool Quant,int Tile,bool Mma,bool ValueMma>
+inline void launch_evaluate(const Params& p,const Plan& plan,const TensorMapPair& maps,float* partial,
+        cudaStream_t stream,Counters* counters,memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
+    if((table.records&&table.stats&&table.slots)||trace)
+        evaluate<D,Quant,Tile,Mma,true,ValueMma><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
+            plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
+    else
+        evaluate<D,Quant,Tile,Mma,false,ValueMma><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group),false),0,stream>>>(maps,p,
+            plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
+}
 template<int D,bool Quant,int Tile,bool Mma=false>
 inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,cudaStream_t stream,Counters* counters,memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
     TensorMapPair maps{};
@@ -700,14 +712,11 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
         build_visibility<<<p.segments,128,0,stream>>>(p);
         const auto status=cudaGetLastError();if(status!=cudaSuccess)return status;
     }
-    // Ordinary decode should not reserve fingerprint/memo shared memory.
     Params args=p;args.matrix_value=plan.matrix_value;
-    if((table.records&&table.stats&&table.slots)||trace)
-        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,args,
-            plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
-    else
-        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group),false),0,stream>>>(maps,args,
-            plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
+    if constexpr(Mma&&!Quant&&D==128&&Tile==16){
+        if(plan.matrix_value)launch_evaluate<D,Quant,Tile,Mma,true>(args,plan,maps,partial,stream,counters,table,trace,row_cache);
+        else launch_evaluate<D,Quant,Tile,Mma,false>(args,plan,maps,partial,stream,counters,table,trace,row_cache);
+    }else launch_evaluate<D,Quant,Tile,Mma,false>(args,plan,maps,partial,stream,counters,table,trace,row_cache);
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
     if(p.segments>=4&&p.segments<=64)

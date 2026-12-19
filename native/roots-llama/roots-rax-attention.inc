@@ -142,6 +142,8 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         visibility.alloc(p.segments);p.visibility=visibility.get();
     }
     auto* trace=use_tma?roots_kv_vmm_head_trace(k,v,p):nullptr;
+    const auto table=(roots_mesh_memo.device<0||roots_mesh_memo.device==ctx.device)?
+        roots_mesh_memo:mesh::memo::Table{};
     // Disjoint segments of one query group execute on the serial stream.
     const auto row_cache=use_tma&&ctx.curr_stream_no==0?roots_kv_vmm_row_cache(k,v,p,unsigned(p.heads/tma_plan.group)):mesh::memo::RowCache{};
     for(int64_t row=0;row<q->ne[1];++row){
@@ -150,7 +152,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         p.output=reinterpret_cast<float*>(static_cast<char*>(dst->data)+row*dst->nb[2]);
         if(use_tma){
             CUDA_CHECK(mesh::tma::launch(p,tma_plan,count?scratch.get():nullptr,ctx.stream(),
-                roots_kv_vmm_tma_counters(k),roots_mesh_memo,trace,row_cache));
+                roots_kv_vmm_tma_counters(k),table,trace,row_cache));
             ++roots_attention_stats.tma_nodes;
             if(tma_plan.mma)++roots_attention_stats.tma_mma_nodes;
         }else CUDA_CHECK(mesh::launch(p,count?scratch.get():nullptr,ctx.stream()));

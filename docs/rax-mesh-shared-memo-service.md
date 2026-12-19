@@ -25,3 +25,11 @@ segment stats. Matrix-value admission is narrowed to >=4096 padded rows
 to avoid imposing its extra barriers on common short decode.
 No builds or benchmarks run. Full async generation publication, cache
 hit-rate/throughput qualification and broader matrix integration remain.
+
+Follow-up: compile separate score-only and score/value kernels, so the
+short-context path does not reserve dormant value scratch. Allocate
+bounded row storage before first graph capture and reserve its budget in
+paged pool sizing; defer generation publication until the actual lookup.
+Default memo window is the final prompt position rather than all prefill
+positions, to avoid thrashing a small result table. The archive table is
+not passed to a different CUDA device. No-op shutdown checkpoint skipped.

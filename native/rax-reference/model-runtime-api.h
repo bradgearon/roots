@@ -16,6 +16,7 @@
 #include "cognition-trace.h"
 #include "live-knowledge.h"
 #include "kv-mesh-memo-archive.h"
+#include "mesh-services.h"
 #include "kv-native-index.h"
 #include "../roots-llama/roots-rax-attention-hook.h"
 #include <cstdlib>
@@ -1378,7 +1379,8 @@ public:
         auto limits=policy::runtime_limits(limits_,rule_);
         return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.pool_budget_bytes(),
             catalog_.pool_slot_bytes(),requested_,limits,current_pool?0:
-                std::max(overhead_,policy::add_saturated(catalog_.mapped_overhead(),16*policy::mib)));
+                policy::add_saturated(std::max(overhead_,policy::add_saturated(catalog_.mapped_overhead(),16*policy::mib)),
+                    segment_row_budget_));
     }
 
 private:
@@ -1519,8 +1521,9 @@ private:
             !roots::rax2::cognition::active&&
             (segment_explicit_||roots::rax2::mesh::services::memo_prefill(input.size()));
         roots_kv_vmm_configure_memo(kv_owner_.get(),segment_row_budget_);
-        roots_kv_vmm_memo_window(kv_owner_.get(),segment_window);
-        if(segment_memo_)segment_memo_->set_window(segment_window);
+        roots_kv_vmm_memo_window(kv_owner_.get(),false);
+        if(segment_memo_)segment_memo_->set_window(false);
+        bool segment_tail_active=false;
         const auto segment_before=segment_window?segment_memo_->stats():roots::rax2::kv_mesh::memo::Stats{};
         const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
         auto rendered_candidate=std::move(chat_render_candidate_);
@@ -1594,6 +1597,14 @@ private:
         const bool full_scope=(qualified_||native_evidence_batch_trial_)&&full_dense_memo&&roots::rax2::knowledge::full_memo_requested();
         out.full_memo_scope=full_scope;
         auto feed=[&](Token token){
+            // The final prompt position is most likely to recur across
+            // independent samples. Avoid evicting it with a whole prompt's
+            // worth of segment results in a small four-way table.
+            if(segment_window&&!segment_tail_active&&position+1==input.size()){
+                llama_synchronize(context_.get());
+                roots_kv_vmm_memo_window(kv_owner_.get(),true);
+                segment_memo_->set_window(true);segment_tail_active=true;
+            }
             // Retain the answer-producing window, not early prompt work
             // the sequence KV cache skips. Prior token decode is synchronized.
             if(dense_memo_&&dense_memo_->tensor_local())
@@ -1684,7 +1695,7 @@ private:
         }
         out.prompt_memo_enabled=use_memo&&memo_qualified_;
         out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
-        if(segment_window){
+        if(segment_tail_active){
             // Last prefill may have captured a compact-logit graph;
             // retire it before changing its device-side window flag.
             llama_synchronize(context_.get());
@@ -1852,7 +1863,7 @@ private:
             out.segment_memo_checkpoint_ms=elapsed(timer);
             out.segment_memo_queued=segment_memo_->queued();
         }
-        if(!observe&&qualified_)std::cout<<"rax_segment_memo_request="<<(segment_window?"prefill":"bypassed")
+        if(!observe&&qualified_)std::cout<<"rax_segment_memo_request="<<(segment_tail_active?"prompt_tail":"bypassed")
             <<" lookups="<<out.segment_memo_lookups<<" hits="<<out.segment_memo_hits
             <<" stores="<<out.segment_memo_stores<<" hashed_rows="<<out.segment_memo_hashed_rows
             <<" row_digest_hits="<<out.segment_memo_row_digest_hits
