@@ -221,7 +221,7 @@ inline CapacityPlan context_capacity(std::uint64_t requested,std::uint64_t avail
 // model/ABI changes capacity. Never overwrite a record already in the
 // destination table; the old archive is retained for other capacities.
 inline bool import_record(std::uint32_t* table,unsigned count,std::size_t stride,
-        const std::uint32_t* record,unsigned nx,unsigned ni,unsigned& inserted)noexcept{
+        const std::uint32_t* record,unsigned nx,unsigned ni,unsigned& inserted,unsigned mode=0)noexcept{
     if(!table||!record||!count||!nx||!ni||stride<=std::size_t(nx)+ni||!record[0])return false;
     const auto* x=record+1;const auto* ids=x+nx;
     if(record[0]!=fingerprint(x,nx,ids,ni))return false;
@@ -229,8 +229,8 @@ inline bool import_record(std::uint32_t* table,unsigned count,std::size_t stride
     for(unsigned j=0;j<nx+ni;++j)hash^=mix(key_word(x,nx,ids,j),j);
     const auto b=bucket(hash,count);
     unsigned free=count;
-    for(unsigned j=0;j<b.width;++j){
-        const auto at=b.first+j;auto* dst=table+std::size_t(at)*stride;
+    for(unsigned j=0;j<probe_width(b,count,mode);++j){
+        const auto at=probe_slot(b,j,count);auto* dst=table+std::size_t(at)*stride;
         if(!dst[0]){if(free==count)free=at;continue;}
         if(dst[0]!=record[0])continue;
         bool equal=true;

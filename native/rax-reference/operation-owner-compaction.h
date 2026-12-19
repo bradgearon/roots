@@ -1,0 +1,88 @@
+#pragma once
+#include "persistent-memo.h"
+#include "operation-memo-layout.h"
+namespace roots::rax2::persist {
+// Caller owns the exclusive model owner lock. Create a smaller sibling
+// and publish only after all checksum-verified records have been written.
+// Never remove or modify the source archive.
+inline OperationOwnerRef compact_operation_owner(const fs::path& root,
+        const OperationOwnerRef& source,unsigned slots,std::size_t projections,
+        std::size_t stride,unsigned nx,unsigned ni,std::uint64_t profile_bytes,
+        std::uint64_t source_bytes){
+    namespace om=roots::rax2::operation_memo;
+    if(!source||!slots||slots>=source.slots||!projections||!stride||stride%4||
+        projections>SIZE_MAX/source.slots||slots>SIZE_MAX/stride)
+        throw std::invalid_argument("RAX compact geometry");
+    OperationOwnerRef result{source.identity,slots,source.compatibility};
+    const auto old_path=operation_archive_path(root,source);
+    const auto new_path=operation_archive_path(root,result);
+    if(fs::exists(new_path))throw std::runtime_error("compact destination already exists; preserve it or choose another budget");
+    fs::create_directories(new_path.parent_path());
+    auto temp=new_path;temp+=".compacting";
+    if(fs::exists(temp))throw std::runtime_error("unfinished compact archive exists; inspect or remove it before retry");
+    struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove(p,ec);}} cleanup{temp};
+    const auto old_count=projections*std::size_t(source.slots);
+    std::vector<std::uint32_t> heat;
+    if(old_count<=SIZE_MAX/8){
+        auto hp=old_path;hp+=".heat";std::ifstream f(hp,std::ios::binary);
+        std::array<std::uint64_t,2> hdr{};
+        if(f.read(reinterpret_cast<char*>(hdr.data()),sizeof(hdr))&&
+            hdr[0]==0x3154414548584152ull&&hdr[1]==old_count){
+            heat.resize(old_count*2);
+            if(!f.read(reinterpret_cast<char*>(heat.data()),std::streamsize(heat.size()*4)))heat.clear();
+        }
+    }
+    std::uint64_t imported=0,inspected=0;
+    const auto new_count=projections*std::size_t(slots);
+    std::vector<std::uint32_t> new_heat(new_count*2,0);
+    {
+        IndexedArchive old(old_path,old_count,stride,0,profile_bytes,source.identity,source_bytes);
+        IndexedArchive target(temp,new_count,stride,0,profile_bytes,result.identity,source_bytes);
+        if(old.packaged())throw std::runtime_error("cannot compact packaged RAX archives");
+        Bytes data;
+        std::vector<std::uint32_t> record(stride/4),table(std::size_t(slots)*(stride/4));
+        std::vector<unsigned> order(source.slots);
+        for(std::size_t layer=0;layer<projections;++layer){
+            std::fill(table.begin(),table.end(),0);
+            for(unsigned i=0;i<source.slots;++i)order[i]=i;
+            if(!heat.empty())std::stable_sort(order.begin(),order.end(),[&](unsigned a,unsigned b){
+                const auto rank=[&](unsigned i){
+                    const auto s=heat[layer*source.slots+i];
+                    return std::pair{(s&om::repeat_bit)!=0,
+                        (s&om::priority_mask)?(4u-((s&om::age_mask)>>28)):0u};
+                };
+                return rank(a)>rank(b);
+            });
+            unsigned added=0;
+            for(auto slot:order){
+                if(added==slots)break;
+                const auto at=layer*source.slots+slot;++inspected;
+                if(!old.read_operation(at,data))continue;
+                std::memcpy(record.data(),data.data(),stride);
+                unsigned inserted=0;
+                if(!om::import_record(table.data(),slots,stride/4,record.data(),nx,ni,inserted,om::adaptive_admission))continue;
+                const auto dest=layer*slots+inserted;
+                target.operation(dest,data);++added;++imported;
+                new_heat[new_count+dest]=record[0];
+                new_heat[dest]=!heat.empty()&&heat[old_count+at]==record[0]?
+                    heat[at]&~om::observed_bit:om::key_priority(record[0]);
+            }
+        }
+        if(!imported)throw std::runtime_error("compact source contains no usable exact records");
+        if(auto profile=old.restore_profile(profile_bytes);!profile.empty())target.profile(profile);
+        target.flush();
+    }
+    fs::rename(temp,new_path);
+    // The sidecar is advisory; archive validity does not depend on it.
+    try{
+        auto hp=new_path;hp+=".heat";std::ofstream f(hp,std::ios::binary|std::ios::trunc);
+        const std::array<std::uint64_t,2> hdr{0x3154414548584152ull,new_count};
+        f.write(reinterpret_cast<const char*>(hdr.data()),sizeof(hdr));
+        f.write(reinterpret_cast<const char*>(new_heat.data()),std::streamsize(new_heat.size()*4));
+    }catch(...){}
+    std::cout<<"rax_operation_compacted=yes source_slots="<<source.slots<<" target_slots="<<slots
+        <<" imported="<<imported<<" inspected="<<inspected<<" source_retained=yes old_path="<<old_path
+        <<" new_path="<<new_path<<std::endl;
+    return result;
+}
+}

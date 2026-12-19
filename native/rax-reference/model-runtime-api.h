@@ -10,6 +10,7 @@
 #include "dense-negative-profile.h"
 #include "positive-profile-registry.h"
 #include "request-sampling.h"
+#include "operation-owner-compaction.h"
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
@@ -107,15 +108,71 @@ public:
         add(llama_sampler_init_dist(seed));
     }
     void restart()noexcept{llama_sampler_reset(chain_.get());}
-    Token sample(const float* logits,unsigned nv){
-        need(logits&&nv,"native logits");
-        roots::rax2::sampling::select(logits,nv,config_.temperature==0?1:config_.top_k,candidates_);
+    unsigned candidate_limit(unsigned nv)const noexcept{
+        return config_.temperature==0?1:config_.top_k?std::min(config_.top_k,nv):nv;
+    }
+    Token choose_candidates(bool sorted){
+        need(!candidates_.empty(),"native sampling candidates");
         if(config_.temperature==0)return candidates_.front().id;
-        llama_token_data_array data{candidates_.data(),candidates_.size(),-1,config_.top_k>0&&config_.top_k<nv};
+        llama_token_data_array data{candidates_.data(),candidates_.size(),-1,sorted};
         llama_sampler_apply(chain_.get(),&data);
         need(data.selected>=0&&std::size_t(data.selected)<data.size,"invalid sampled token");
         return Token(data.data[data.selected].id);
     }
+    Token sample(const float* logits,unsigned nv){
+        need(logits&&nv,"native logits");
+        roots::rax2::sampling::select(logits,nv,candidate_limit(nv),candidates_);
+        return choose_candidates(candidate_limit(nv)<nv);
+    }
+    Token sample_backend(llama_context* ctx,unsigned nv){
+        const auto* logits=llama_get_sampled_logits_ith(ctx,-1);
+        const auto count=llama_get_sampled_logits_count_ith(ctx,-1);
+        const auto* ids=llama_get_sampled_candidates_ith(ctx,-1);
+        const auto id_count=llama_get_sampled_candidates_count_ith(ctx,-1);
+        // The pinned backend exports the original logits as sampled
+        // logits when the top-k op is not admitted. Never consume stale
+        // raw-logit buffers while a backend sampler is installed.
+        need(logits&&count&&count<=nv,"backend sampling logits missing");
+        if(count==nv&&!id_count)return sample(logits,nv);
+        need(ids&&id_count==count&&count==candidate_limit(nv),"backend sampling candidate extent");
+        candidates_.clear();candidates_.reserve(count);
+        for(unsigned j=0;j<count;++j){
+            need(ids[j]>=0&&unsigned(ids[j])<nv&&std::isfinite(logits[j]),"backend sampling candidate");
+            candidates_.push_back({ids[j],logits[j],0.f});
+        }
+        std::sort(candidates_.begin(),candidates_.end(),[](const auto& a,const auto& b){
+            return a.logit>b.logit||(a.logit==b.logit&&a.id<b.id);
+        });
+        return choose_candidates(true);
+    }
+};
+// The GPU graph owns top-k only. Entropy is consumed exactly once per
+// emitted token by RequestSampler, never by prefill or KV replay.
+class BackendTopKScope{
+    llama_context* ctx_;
+    std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> chain_{nullptr,llama_sampler_free};
+    bool installed_=false;
+public:
+    explicit BackendTopKScope(llama_context* ctx):ctx_(ctx){}
+    bool enable(unsigned k){
+        const auto* setting=std::getenv("ROOTS_RAX_BACKEND_TOP_K");
+        if(!k||(setting&&std::string_view(setting)=="0"))return false;
+        chain_.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        if(!chain_)return false;
+        auto* top=llama_sampler_init_top_k(int(k));
+        if(!top)return false;
+        llama_sampler_chain_add(chain_.get(),top);
+        installed_=llama_set_sampler(ctx_,0,chain_.get());
+        return installed_;
+    }
+    ~BackendTopKScope(){
+        if(installed_){
+            llama_synchronize(ctx_);
+            (void)llama_set_sampler(ctx_,0,nullptr);
+        }
+    }
+    BackendTopKScope(const BackendTopKScope&)=delete;
+    BackendTopKScope& operator=(const BackendTopKScope&)=delete;
 };
 inline bool recursive_attention_requested(){
     const auto* setting=std::getenv("ROOTS_RAX_ATTENTION");
@@ -254,7 +311,7 @@ class ResidentModel {
     }
     roots::rax2::persist::OperationOwnerRef operation_owner_ref_;
     std::filesystem::path operation_owner_root_;
-    bool operation_owner_explicit_=false;
+    bool operation_owner_explicit_=false,operation_owner_compacted_=false;
     std::filesystem::path operation_import_archive_;
     std::string operation_family_identity_;
     unsigned operation_import_slots_=0;
@@ -346,14 +403,14 @@ class ResidentModel {
         std::cout<<"rax_prompt_memo_disabled=yes reason=restore_failed"<<std::endl;
         return 0;
     }
-    const float* decode(Hook& hook,Token token){
+    const float* decode(Hook& hook,Token token,bool compact_logits=false){
         if(dense_pager_){
             dense_connector::worker_decode(dense_owner_,*dense_pager_,dense_rax_.get(),dense_worker_mapped_&&!dense_audit_,
                 [&]{dense_owner_.decode(context_.get(),token,dense_audit_,true);});
         }else if(catalog_.fixed_resident())dense_owner_.decode(context_.get(),token,dense_audit_);
         else hook.decode(context_.get(),token);
-        auto* result=llama_get_logits_ith(context_.get(),-1);
-        need(result!=nullptr,"native logits missing");
+        auto* result=compact_logits?nullptr:llama_get_logits_ith(context_.get(),-1);
+        need(compact_logits||result!=nullptr,"native logits missing");
         // The logits getter synchronizes the graph. No extra DMA/readback.
         if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
         return result;
@@ -493,11 +550,24 @@ class ResidentModel {
                 catalog_.specs.size(),stride,geometry.profile_bytes());
             if(!chosen)chosen={schema,slots};
         }
-        const auto path=persist::operation_archive_path(operation_owner_root_,chosen);
+        auto path=persist::operation_archive_path(operation_owner_root_,chosen);
         if((already_pinned||operation_owner_explicit_)&&!fs::is_regular_file(path))
             throw std::runtime_error("pinned RAX archive missing; refusing to create an empty replacement: "+path.string());
         need(stride&&catalog_.specs.size()&&stride<=UINT64_MAX/catalog_.specs.size()/chosen.slots,
             "pinned RAX operation table extent");
+        if(const auto* compact=std::getenv("ROOTS_RAX_COMPACT_ARCHIVE_MIB");compact&&*compact&&!operation_owner_explicit_){
+            const auto cap=policy::parse_memo_mib(compact);
+            const auto target=roots::rax2::operation_memo::slots_for(cap,catalog_.specs.size(),stride/4);
+            if(cap&&!target)throw RequestError("compact budget cannot hold one record per projection");
+            if(target&&target<chosen.slots&&fs::is_regular_file(path)){
+                const auto& p=catalog_.specs.front().ready_plan;
+                const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
+                chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
+                    stride,unsigned(p.input_bytes/4),unsigned(p.id_bytes/4),geometry.profile_bytes(),catalog_.file_bytes);
+                operation_owner_compacted_=true;
+                path=persist::operation_archive_path(operation_owner_root_,chosen);
+            }
+        }
         const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
         if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
             throw std::runtime_error("existing RAX operation archive requires "+std::to_string(bytes)+
@@ -1019,7 +1089,7 @@ public:
                     // Store has opened the existing header and geometry.
                     // Only metadata changes; no replay, extra restore
                     // pass, or build approval.
-                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_);
+                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_||operation_owner_compacted_);
                     std::cout<<"rax_operation_owner_pinned=yes build_independent=yes archive="<<persistent_->archive_path()<<std::endl;
                 }
                 if(!operation_alias.empty()){
@@ -1396,6 +1466,15 @@ private:
             out.prefill_tokens_reused=unsigned(position);
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
+        // Install after any state restore. Observers, cognition and
+        // knowledge retain the full-logit path; only ordinary sampling
+        // requests can suppress the full vocabulary transfer.
+        BackendTopKScope backend_sampler(context_.get());
+        const bool backend_top_k=sampler&&!observe&&!knowledge&&qualified_&&!dense_audit_&&
+            !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&
+            sampler->candidate_limit(nv_)<nv_&&backend_sampler.enable(sampler->candidate_limit(nv_));
+        if(sampler)std::cout<<"rax_sampling_backend="<<(backend_top_k?"graph_top_k":"host_top_k")
+            <<" seed_owner=request candidate_limit="<<sampler->candidate_limit(nv_)<<std::endl;
         progress("prefill",position,input.size(),true);
         struct MemoWindowEnd{
             DenseMemo* memo;
@@ -1423,7 +1502,7 @@ private:
             if(executor)executor->memo_prefill(position<input.size());
              grow_live_kv(executor,position+1);
             if(auto* trace=roots::rax2::cognition::active)trace->step(position);
-            const auto* result=decode(hook,token);
+            const auto* result=decode(hook,token,backend_top_k);
             if(auto* trace=roots::rax2::cognition::active;
                trace&&trace->intervention.enabled()&&position==input.size()-1){
                 // First answer-token distribution, before sampling. Include
@@ -1584,7 +1663,8 @@ private:
         for(unsigned i=0;i<n;++i){
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
-            auto next=sampler?sampler->sample(logits,nv_):Token(top_finite(logits,nv_));
+            auto next=sampler?(backend_top_k?sampler->sample_backend(context_.get(),nv_):sampler->sample(logits,nv_)):
+                Token(top_finite(logits,nv_));
             if(anchored){
                 const auto greedy=next;
                 next=anchored->choose(logits,nv_,i,greedy,[&](Token t){

@@ -401,6 +401,15 @@ public:
     }
     std::uint64_t size()const{return file_.size();}
     std::uint64_t bound()const{return h_[12];}
+    bool read_operation(std::uint64_t i,Bytes& data){
+        if(i>=h_[2])return false;
+        std::uint64_t hash=0;
+        if(!file_.read(h_[6]+i*8,&hash,8)||!hash)return false;
+        data.resize(std::size_t(h_[3]));
+        if(!file_.read(h_[7]+i*h_[3],data.data(),data.size())||checksum(data.data(),data.size())!=hash)return false;
+        std::uint32_t valid=0;if(data.size()>=4)std::memcpy(&valid,data.data(),4);
+        return valid!=0;
+    }
     bool packaged()const noexcept{return packaged_;}
     std::uint64_t source_offset()const noexcept{return source_offset_;}
     std::size_t kv_entries()const{return kv_.size();}
