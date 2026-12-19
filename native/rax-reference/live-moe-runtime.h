@@ -322,10 +322,10 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 // Laguna's Q6 down tensors inflate every Q4 slot by 46%.
                 // Retain the largest uniform catalog and its existing cache
                 // when padding exceeds 12.5% of useful payload.
-                const bool efficient=bounded&&padded>=bytes&&padded-bytes<=bytes/8;
+                const bool efficient=bounded&&padded>=bytes&&(out.elastic||padded-bytes<=bytes/8);
                 std::cout<<"rax_mixed_admission="<<(efficient||force_mixed?"eligible":"uniform")
                     <<" raw_bytes="<<bytes<<" padded_bytes="<<padded
-                    <<" padding_limit_percent=12.5 largest_uniform_bytes="<<best<<std::endl;
+                    <<" physical_pool="<<(out.elastic?"size_classes":"uniform")<<" largest_uniform_bytes="<<best<<std::endl;
                 if(mixed.size()>names.size()&&mixed.size()<=256&&(efficient||force_mixed)){
                     out.heterogeneous=true;
                     std::sort(mixed.begin(),mixed.end(),[](const std::string& a,const std::string& b){
@@ -341,7 +341,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
             <<" candidate_tensors="<<total_candidate_tensors<<" candidate_bytes="<<total_candidate_bytes
             <<" selected_group="<<selected_group<<" remaining_backed_bytes="<<total_candidate_bytes-best
-            <<" mixed_geometry_policy="<<(out.heterogeneous?"shared_padded_slots":requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
+            <<" mixed_geometry_policy="<<(out.heterogeneous?"size_class_segments":requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
             structure.topology==roots::model::Topology::routed,names.size(),allow_dense);

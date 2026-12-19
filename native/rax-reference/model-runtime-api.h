@@ -1534,7 +1534,7 @@ private:
                 const auto pool=mapped->pool_bytes();
                 const auto deficit=target_free-free;
                 const auto slots=deficit/one+(deficit%one!=0);
-                const auto target=slots>=pool/one?0:pool-slots*one;
+                const auto target=catalog_.heterogeneous?(deficit>=pool?0:pool-deficit):(slots>=pool/one?0:pool-slots*one);
                 if(target<pool)mapped->resize_pool(target);
                 free=roots::rax2::dense_memory::sample(free_gpu()).available();
             }

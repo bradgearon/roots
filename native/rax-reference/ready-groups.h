@@ -151,11 +151,16 @@ public:
     // First select the hottest fitting experts, then arrange that same
     // set into historically co-accessed batches. Group hints never
     // decide actual execution IDs or introduce unobserved experts.
-    std::vector<std::size_t> refill_order(std::size_t capacity)const{
+    std::vector<std::size_t> refill_order(std::size_t capacity,const std::vector<std::size_t>* classes=nullptr,
+            const std::vector<std::size_t>* quotas=nullptr)const{
         if(active_||capacity>heat_.size())throw std::invalid_argument("ready group refill extent");
         std::vector<unsigned char> wanted(heat_.size(),0);
-        const auto n=std::min(capacity,ranked_.size());
-        for(std::size_t i=0;i<n;++i)wanted[ranked_[i]]=1;
+        std::size_t n=0;
+        if(classes&&quotas){
+            if(classes->size()!=heat_.size())throw std::invalid_argument("ready class extent");
+            auto left=*quotas;
+            for(auto e:ranked_){auto& q=left.at((*classes)[e]);if(q){--q;wanted[e]=1;++n;}}
+        }else{n=std::min(capacity,ranked_.size());for(std::size_t i=0;i<n;++i)wanted[ranked_[i]]=1;}
         struct Rank{std::size_t layer,index;std::uint64_t heat;};
         std::vector<Rank> ranks;
         for(std::size_t l=0;l<groups_.size();++l)for(std::size_t g=0;g<groups_[l].size();++g)
@@ -165,7 +170,7 @@ public:
         auto append=[&](std::size_t e){if(wanted[e]){wanted[e]=0;out.push_back(e);}};
         for(const auto& r:ranks)for(auto id:groups_[r.layer][r.index].mask)
             append(r.layer*experts+id);
-        for(std::size_t i=0;i<n;++i)append(ranked_[i]);
+        for(auto e:ranked_){append(e);if(out.size()==n)break;}
         if(out.size()!=n)throw std::logic_error("ready group refill coverage");
         return out;
     }
