@@ -6,6 +6,8 @@
 #include <chrono>
 #include <future>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <vector>
 #include <iostream>
 #include "ordered-trace.h"
@@ -30,15 +32,17 @@ class NativeIndex {
         double priority=0;
         bool healthy=true;
     };
-    std::future<Result> job_;
-    Result published_{};
-    std::uint64_t skipped_=0;
+    std::thread worker_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Snapshot> pending_;
+    bool has_pending_=false,stopping_=false;
+    Result latest_{},published_{};
+    std::uint64_t queued_=0,completed_sequence_=0,seen_sequence_=0;
     bool completed_=false;
-    void harvest(bool wait){
-        completed_=false;
-        if(!job_.valid()||(!wait&&job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready))return;
-        try{published_=job_.get();completed_=true;}
-        catch(const std::exception& e){published_.healthy=false;std::cerr<<"rax_canonical_worker_failed="<<e.what()<<std::endl;}
+    void harvest_locked(){
+        completed_=completed_sequence_!=seen_sequence_;
+        if(completed_){published_=latest_;seen_sequence_=completed_sequence_;}
     }
     static void word(roots::mobile::Sha256& sha,unsigned x){
         const unsigned char bytes[4]={static_cast<unsigned char>(x>>24),static_cast<unsigned char>(x>>16),
@@ -128,53 +132,67 @@ class NativeIndex {
             ++pages_;rows_+=s.count;
         }catch(const std::invalid_argument&){++rejected_;}
     }
+    Result process(std::vector<Snapshot>& snapshots){
+        ROOTS_ORDER_SCOPE("kv.canonical.worker",snapshots.size());
+        for(auto& x:snapshots)x.rebind();
+        std::vector<unsigned char> verified(snapshots.size());
+        const auto workers=std::min<std::size_t>(4,snapshots.size());
+        std::vector<std::future<void>> tasks;
+        for(std::size_t w=0;w<workers;++w)tasks.push_back(std::async(std::launch::async,[&,w]{
+            ROOTS_ORDER_SCOPE("kv.canonical.verify_worker",w);
+            for(std::size_t i=w;i<snapshots.size();i+=workers)verified[i]=verify(snapshots[i].sample);
+        }));
+        for(auto& task:tasks)task.get();
+        current_.clear();pages_=rows_=rejected_=observations_=0;priority_=0;
+        const auto before=service_.index_hits();
+        {ROOTS_ORDER_SCOPE("kv.canonical.bind",snapshots.size());
+            for(std::size_t i=0;i<snapshots.size();++i)observe(snapshots[i].sample,verified[i]!=0);}
+        ROOTS_ORDER_CALL("kv.canonical.checkpoint",service_.checkpoint(512));
+        return {pages_,rows_,rejected_,observations_,service_.index_hits()-before,
+            service_.index_restored(),service_.arc_restored(),priority_,service_.healthy()};
+    }
+    void run(){
+        for(;;){
+            std::vector<Snapshot> snapshots;
+            {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return stopping_||has_pending_;});
+             if(!has_pending_&&stopping_)return;
+             snapshots=std::move(pending_);has_pending_=false;}
+            cv_.notify_all();
+            Result result{};
+            try{result=process(snapshots);std::cerr<<"rax_canonical_worker=complete pages="<<result.pages<<" rows="<<result.rows<<" rejected="<<result.rejected<<" index_hits="<<result.hits<<std::endl;}
+            catch(const std::exception& e){result.healthy=false;std::cerr<<"rax_canonical_worker_failed="<<e.what()<<std::endl;}
+            catch(...){result.healthy=false;}
+            {std::lock_guard lock(mutex_);latest_=result;++completed_sequence_;}
+        }
+    }
 public:
     NativeIndex(const std::filesystem::path& root,const std::string& model):
         service_(root,index::PageIdentity{model,1,1},512,4096,1,16384){
         published_.healthy=service_.healthy();published_.restored=service_.index_restored();published_.arc_restored=service_.arc.restored();
+        worker_=std::thread([this]{run();});
     }
-    ~NativeIndex(){harvest(true);}
+    ~NativeIndex(){
+        {std::lock_guard lock(mutex_);stopping_=true;}
+        cv_.notify_all();if(worker_.joinable())worker_.join();
+    }
     void collect(const roots_kv_vmm_owner* owner){
-        harvest(false);
-        // Bound staging to one immutable snapshot. Never hold the owner
-        // or live device pointers in a CPU worker.
-        if(job_.valid()){++skipped_;std::cout<<"rax_canonical_snapshot=deferred reason=worker_busy skipped="<<skipped_<<std::endl;return;}
+        {std::unique_lock lock(mutex_);
+         if(has_pending_){ROOTS_ORDER_SCOPE("kv.canonical.queue.backpressure",1);cv_.wait(lock,[&]{return !has_pending_;});}
+         harvest_locked();}
         std::vector<Snapshot> snapshots;
         ROOTS_ORDER_CALL("kv.canonical.snapshot",roots_kv_vmm_visit_head_samples(owner,&snapshots,[](void* u,const roots_kv_vmm_head_sample& s){
             if(!s.count||s.count>128||!s.width||s.width>512||!s.positions||!s.keys||!s.values)return;
-            auto& out=*static_cast<std::vector<Snapshot>*>(u);
-            Snapshot x;x.sample=s;
+            auto& out=*static_cast<std::vector<Snapshot>*>(u);Snapshot x;x.sample=s;
             const auto n=std::size_t(s.count)*s.width;
             x.positions.assign(s.positions,s.positions+s.count);
             x.keys.assign(s.keys,s.keys+n);x.values.assign(s.values,s.values+n);
             out.push_back(std::move(x));
         }));
         std::cout<<"rax_canonical_snapshot=queued pages="<<snapshots.size()<<std::endl;
-        job_=std::async(std::launch::async,[this,snapshots=std::move(snapshots)]() mutable {
-            ROOTS_ORDER_SCOPE("kv.canonical.worker",snapshots.size());
-            for(auto& x:snapshots)x.rebind();
-            // SHA verification is independent per page. Index and Arc
-            // mutation remains deterministic and single-owner.
-            std::vector<unsigned char> verified(snapshots.size());
-            const auto workers=std::min<std::size_t>(4,snapshots.size());
-            std::vector<std::future<void>> tasks;
-            for(std::size_t w=0;w<workers;++w)tasks.push_back(std::async(std::launch::async,[&,w]{
-                ROOTS_ORDER_SCOPE("kv.canonical.verify_worker",w);
-                for(std::size_t i=w;i<snapshots.size();i+=workers)verified[i]=verify(snapshots[i].sample);
-            }));
-            for(auto& task:tasks)task.get();
-            current_.clear();pages_=rows_=rejected_=observations_=0;priority_=0;
-            const auto before=service_.index_hits();
-            {ROOTS_ORDER_SCOPE("kv.canonical.bind",snapshots.size());
-                for(std::size_t i=0;i<snapshots.size();++i)observe(snapshots[i].sample,verified[i]!=0);}
-            ROOTS_ORDER_CALL("kv.canonical.checkpoint",service_.checkpoint(512));
-            Result result{pages_,rows_,rejected_,observations_,service_.index_hits()-before,
-                service_.index_restored(),service_.arc.restored(),priority_,service_.healthy()};
-            std::cout<<"rax_canonical_worker=complete pages="<<result.pages<<" rows="<<result.rows
-                <<" rejected="<<result.rejected<<" index_hits="<<result.hits<<std::endl;
-            return result;
-        });
+        {std::lock_guard lock(mutex_);pending_=std::move(snapshots);has_pending_=true;++queued_;}
+        cv_.notify_all();
     }
+    std::uint64_t queued()const{return queued_;}
     bool completed()const{return completed_;}
     std::uint64_t pages()const{return completed_?published_.pages:0;}
     std::uint64_t rows()const{return completed_?published_.rows:0;}

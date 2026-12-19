@@ -65,14 +65,28 @@ public:
         auto* flags=reinterpret_cast<unsigned char*>(records_)+offsetof(Record,dirty);
         check(cudaMemcpy2D(dirty.data(),sizeof(unsigned),flags,sizeof(Record),sizeof(unsigned),slots_,cudaMemcpyDeviceToHost));
         std::size_t budget=drain?SIZE_MAX:8ull*1024*1024;
-        for(unsigned visited=0;visited<slots_&&budget>=sizeof(Record);++visited){
-            const auto slot=cursor_;cursor_=(cursor_+1)%slots_;
-            if(!dirty[slot])continue;
-            Record r{};check(cudaMemcpy(&r,records_+slot,sizeof(r),cudaMemcpyDeviceToHost));
-            r.dirty=0;
-            if(!valid(r)||!belongs(r.key,slots_,slot))continue;
-            if(!store_->operation(slot,&r,drain)){cursor_=slot;break;}
-            dirty[slot]=0;++queued_;budget-=sizeof(r);
+        // Coalesce adjacent dirty records into bounded transfers, retaining
+        // the cursor and dirty flags if persistence applies backpressure.
+        constexpr unsigned max_run=64;
+        std::vector<Record> batch;
+        unsigned visited=0;
+        bool blocked=false;
+        while(visited<slots_&&budget>=sizeof(Record)&&!blocked){
+            const auto slot=cursor_;
+            if(!dirty[slot]){cursor_=(slot+1)%slots_;++visited;continue;}
+            unsigned run=1;
+            while(run<max_run&&run<slots_-visited&&slot+run<slots_&&dirty[slot+run]&&
+                std::size_t(run+1)<=budget/sizeof(Record))++run;
+            batch.resize(run);
+            check(cudaMemcpy(batch.data(),records_+slot,std::size_t(run)*sizeof(Record),cudaMemcpyDeviceToHost));
+            for(unsigned i=0;i<run;++i){
+                auto& record=batch[i];const auto at=slot+i;record.dirty=0;
+                if(valid(record)&&belongs(record.key,slots_,at)){
+                    if(!store_->operation(at,&record,drain)){blocked=true;break;}
+                    dirty[at]=0;++queued_;budget-=sizeof(Record);
+                }
+                cursor_=(at+1)%slots_;++visited;
+            }
         }
         check(cudaMemcpy2D(flags,sizeof(Record),dirty.data(),sizeof(unsigned),sizeof(unsigned),slots_,cudaMemcpyHostToDevice));
     }

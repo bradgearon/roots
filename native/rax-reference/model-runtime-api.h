@@ -54,6 +54,8 @@ struct Completion {
     std::uint64_t canonical_pages=0,canonical_rows=0,canonical_rejected=0,canonical_index_hits=0,
         canonical_restored=0,arc_observations=0,arc_restored=0;
     double canonical_index_ms=0,arc_priority=0;
+    bool canonical_previous_completed=false;
+    std::uint64_t canonical_snapshots_queued=0;
     bool full_memo_scope=false;
     unsigned knowledge_reused_tokens=0,knowledge_checkpoint_saves=0,knowledge_discarded_tokens=0,
         knowledge_replayed_prompt_tokens=0,knowledge_reconsiderations=0;
@@ -1588,6 +1590,7 @@ private:
         if(native_index_&&kv_owner_){
             const auto timer=Clock::now();
             ROOTS_ORDER_CALL("kv.canonical.collect",native_index_->collect(kv_owner_.get()));
+            out.canonical_previous_completed=native_index_->completed();out.canonical_snapshots_queued=native_index_->queued();
             out.canonical_pages=native_index_->pages();out.canonical_rows=native_index_->rows();
             out.canonical_rejected=native_index_->rejected();out.canonical_index_hits=native_index_->index_hits();
             out.canonical_restored=native_index_->restored();out.arc_observations=native_index_->observations();

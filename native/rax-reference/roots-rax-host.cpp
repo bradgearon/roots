@@ -268,11 +268,12 @@ void reply(const Completion& c){
         <<" segment_memo_content_digest_hits="<<c.segment_memo_content_digest_hits
         <<" segment_memo_row_digest_hits="<<c.segment_memo_row_digest_hits<<" segment_memo_restored="<<c.segment_memo_restored
         <<" segment_memo_queued="<<c.segment_memo_queued<<" segment_memo_checkpoint_ms="<<c.segment_memo_checkpoint_ms;
-    if(c.canonical_pages||c.canonical_rejected)std::cout<<" canonical_pages="<<c.canonical_pages
+    if(c.canonical_snapshots_queued)std::cout<<" canonical_snapshots_queued="<<c.canonical_snapshots_queued
+        <<" canonical_previous_completed="<<(c.canonical_previous_completed?"yes":"no")<<" canonical_pages="<<c.canonical_pages
         <<" canonical_rows="<<c.canonical_rows<<" canonical_rejected="<<c.canonical_rejected
         <<" canonical_index_hits="<<c.canonical_index_hits<<" canonical_restored="<<c.canonical_restored
         <<" arc_observations="<<c.arc_observations<<" arc_restored="<<c.arc_restored
-        <<" arc_priority="<<c.arc_priority<<" canonical_index_ms="<<c.canonical_index_ms;
+        <<" arc_priority="<<c.arc_priority<<" canonical_snapshot_ms="<<c.canonical_index_ms;
     if(c.kv_index.groups)std::cout<<" kv_index_groups="<<c.kv_index.groups
         <<" kv_index_layers="<<c.kv_index.layers<<" kv_index_ready_rows="<<c.kv_index.ready_rows
         <<" kv_index_retired_rows="<<c.kv_index.retired_rows<<" kv_index_invalidated_rows="<<c.kv_index.invalidated_rows;
