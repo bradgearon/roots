@@ -850,7 +850,14 @@ public:
         // multi-GiB source passes. The worker owns a geometry snapshot.
         const auto* serial_start=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
         const auto early_memory=roots::rax2::dense_memory::sample(free_gpu());
-        const bool early_allowed=!routed_startup_verification_&&!catalog_.compact&&
+        // Both core and expert reads traverse the same RootsMap shards.
+        // Overlapping the two multi-GiB passes can starve the core loader
+        // (and pin RAM while it is still allocating). Until disjoint
+        // source lanes are proven, use the context-overlap route for maps.
+        const auto* early_override=std::getenv("ROOTS_RAX_EARLY_EXPERT_PRELOAD");
+        const bool striped_source=std::filesystem::path(path).extension()==".rootsmap";
+        const bool early_io=early_override?std::string_view(early_override)=="1":!striped_source;
+        const bool early_allowed=early_io&&!routed_startup_verification_&&!catalog_.compact&&
             !(serial_start&&std::string_view(serial_start)=="1")&&
             early_memory.ram_valid&&
             std::min(early_memory.ram_available,early_memory.commit_available)>=
@@ -858,6 +865,7 @@ public:
                 // not two. Reserve its full extent plus core/OS headroom.
                 policy::add_saturated(catalog_.weight_bytes,8ull*1024*policy::mib);
         std::cout<<"rax_early_expert_admission="<<(early_allowed?"yes":"no")
+            <<" io_policy="<<(early_io?"overlap_core":"overlap_context")
             <<" available_ram="<<std::min(early_memory.ram_available,early_memory.commit_available)
             <<" required_ram="<<policy::add_saturated(catalog_.weight_bytes,8ull*1024*policy::mib)<<std::endl;
         std::future<std::unique_ptr<WorkerBacking>> early_backing;

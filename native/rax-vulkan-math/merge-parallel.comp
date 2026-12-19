@@ -10,6 +10,7 @@ layout(push_constant) uniform P {
     uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;
 } p;
 shared float factors[128],reduce_m[128],reduce_bad[128],maximum,den;
+shared float numerator[128];
 float neginf(){return uintBitsToFloat(0xff800000u);}
 void main(){
     uint h=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,base=h*p.segments*(p.dv+2u);
@@ -17,7 +18,10 @@ void main(){
     if(lane<p.segments){
         uint at=base+lane*(p.dv+2u);mass=partial[at+1u];
         if(isnan(mass)||isinf(mass)||mass<0.0)bad=1.0;
-        else if(mass>0.0)m=partial[at];
+        else if(mass>0.0){
+            m=partial[at];
+            if(isnan(m)||isinf(m)){bad=1.0;m=neginf();}
+        }
     }
     float sink=p.has_sink!=0u?sinks[h]:neginf();
     if(lane==0u){
@@ -48,7 +52,25 @@ void main(){
         den=invalid?uintBitsToFloat(0x7fc00000u):sum;
     }
     barrier();
-    for(uint d=lane;d<p.dv;d+=128u){
+    // Same four-way weighted numerator contract as CUDA. Use one
+    // shared stripe at a time to keep scratch independent of head width.
+    // Short segment counts avoid the extra cross-subgroup barriers.
+    if(gl_SubgroupSize==32u&&p.segments>=4u&&p.dv<=64u){
+        for(uint d0=0u;d0<p.dv;d0+=32u){
+            uint d=d0+gl_SubgroupInvocationID;
+            float n=0.0;
+            if(d<p.dv)for(uint i=gl_SubgroupID;i<p.segments;i+=4u)
+                if(factors[i]!=0.0)n=fma(factors[i],partial[base+i*(p.dv+2u)+2u+d],n);
+            numerator[lane]=n;
+            barrier();
+            if(gl_SubgroupID==0u&&d<p.dv){
+                uint j=gl_SubgroupInvocationID;
+                float total=(numerator[j]+numerator[32u+j])+(numerator[64u+j]+numerator[96u+j]);
+                output_values[h*p.dv+d]=den>0.0?total/den:uintBitsToFloat(0x7fc00000u);
+            }
+            barrier();
+        }
+    }else for(uint d=lane;d<p.dv;d+=128u){
         float n=0.0;
         for(uint i=0u;i<p.segments;++i)if(factors[i]!=0.0)
             n=fma(factors[i],partial[base+i*(p.dv+2u)+2u+d],n);

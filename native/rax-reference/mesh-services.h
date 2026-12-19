@@ -19,8 +19,15 @@ struct TilePlan {
 inline constexpr unsigned query_group(unsigned ratio)noexcept{
     return !ratio?1:ratio<=4?ratio:ratio%4==0?4:ratio%2==0?2:1;
 }
-inline constexpr unsigned supply_threads(unsigned group)noexcept{
-    return (group+1)*32<128?128:(group+1)*32;
+inline constexpr unsigned supply_threads(unsigned group,bool fingerprint=true)noexcept{
+    const unsigned live=(group+1)*32;
+    return fingerprint&&live<128?128:live;
+}
+// A compact tile directory entry is published with the native copy-ready
+// fence. Bits correspond to logical rows, not physical residency.
+struct TileVisibility {std::uint32_t rows;};
+inline constexpr bool row_visible(std::uint32_t rows,unsigned row)noexcept{
+    return row<32&&((rows>>row)&1u)!=0;
 }
 inline constexpr unsigned row_bytes(unsigned width,bool quant)noexcept{
     return quant?width/32*34:width*2;

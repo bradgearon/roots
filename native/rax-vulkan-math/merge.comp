@@ -9,32 +9,68 @@ layout(push_constant) uniform P {
     uint dk;uint dv;uint tokens;uint heads;uint kh;uint vh;uint mh;uint segments;
     uint kfmt;uint vfmt;uint krow;uint vrow;uint has_sink;float scale;float softcap;
 } p;
-shared float factors[128],maximum,den;
+shared float factors[128],reduce_m[128],reduce_bad[128],maximum,den;
+shared float numerator[128];
 float neginf(){return uintBitsToFloat(0xff800000u);}
 void main(){
-    uint h=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
-    uint base=h*p.segments*(p.dv+2u);
-    // Segment count is bounded by 64, so each factor is computed once.
-    if(lane==0u){
-        maximum=p.has_sink!=0u?sinks[h]:neginf();
-        bool invalid=isnan(maximum)||maximum==uintBitsToFloat(0x7f800000u);
-        for(uint i=0u;i<p.segments;++i){
-            float l=partial[base+i*(p.dv+2u)+1u];
-            invalid=invalid||isnan(l)||isinf(l);
-            if(l>0.0)maximum=max(maximum,partial[base+i*(p.dv+2u)]);
-        }
-        den=invalid?uintBitsToFloat(0x7fc00000u):0.0;
-        if(!invalid&&p.has_sink!=0u&&sinks[h]!=neginf())den=exp(sinks[h]-maximum);
-    }
-    barrier();
+    uint h=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,base=h*p.segments*(p.dv+2u);
+    float mass=0.0,m=neginf(),bad=0.0;
     if(lane<p.segments){
-        uint at=base+lane*(p.dv+2u);
-        factors[lane]=partial[at+1u]>0.0?exp(partial[at]-maximum):0.0;
+        uint at=base+lane*(p.dv+2u);mass=partial[at+1u];
+        if(isnan(mass)||isinf(mass)||mass<0.0)bad=1.0;
+        else if(mass>0.0){
+            m=partial[at];
+            if(isnan(m)||isinf(m)){bad=1.0;m=neginf();}
+        }
+    }
+    float sink=p.has_sink!=0u?sinks[h]:neginf();
+    if(lane==0u){
+        if(isnan(sink)||sink==uintBitsToFloat(0x7f800000u))bad=1.0;
+        else m=max(m,sink);
+    }
+    float mx=subgroupMax(m),fail=subgroupMax(bad);
+    if(subgroupElect()){reduce_m[gl_SubgroupID]=mx;reduce_bad[gl_SubgroupID]=fail;}
+    barrier();
+    if(lane==0u){
+        maximum=neginf();den=0.0;
+        for(uint i=0u;i<gl_NumSubgroups;++i){
+            maximum=max(maximum,reduce_m[i]);den=max(den,reduce_bad[i]);
+        }
     }
     barrier();
-    if(lane==0u)for(uint i=0u;i<p.segments;++i)den=fma(factors[i],partial[base+i*(p.dv+2u)+1u],den);
+    bool invalid=den!=0.0;
+    float factor=0.0;
+    if(lane<p.segments&&!invalid&&mass>0.0)factor=exp(partial[base+lane*(p.dv+2u)]-maximum);
+    factors[lane]=factor;
+    float contribution=factor!=0.0?factor*mass:0.0;
+    if(lane==0u&&!invalid&&sink!=neginf())contribution+=exp(sink-maximum);
+    float subtotal=subgroupAdd(contribution);
+    if(subgroupElect())reduce_m[gl_SubgroupID]=subtotal;
     barrier();
-    for(uint d=lane;d<p.dv;d+=128u){
+    if(lane==0u){
+        float sum=0.0;for(uint i=0u;i<gl_NumSubgroups;++i)sum+=reduce_m[i];
+        den=invalid?uintBitsToFloat(0x7fc00000u):sum;
+    }
+    barrier();
+    // Same four-way weighted numerator contract as CUDA. Use one
+    // shared stripe at a time to keep scratch independent of head width.
+    // Short segment counts avoid the extra cross-subgroup barriers.
+    if(gl_SubgroupSize==32u&&p.segments>=4u&&p.dv<=64u){
+        for(uint d0=0u;d0<p.dv;d0+=32u){
+            uint d=d0+gl_SubgroupInvocationID;
+            float n=0.0;
+            if(d<p.dv)for(uint i=gl_SubgroupID;i<p.segments;i+=4u)
+                if(factors[i]!=0.0)n=fma(factors[i],partial[base+i*(p.dv+2u)+2u+d],n);
+            numerator[lane]=n;
+            barrier();
+            if(gl_SubgroupID==0u&&d<p.dv){
+                uint j=gl_SubgroupInvocationID;
+                float total=(numerator[j]+numerator[32u+j])+(numerator[64u+j]+numerator[96u+j]);
+                output_values[h*p.dv+d]=den>0.0?total/den:uintBitsToFloat(0x7fc00000u);
+            }
+            barrier();
+        }
+    }else for(uint d=lane;d<p.dv;d+=128u){
         float n=0.0;
         for(uint i=0u;i<p.segments;++i)if(factors[i]!=0.0)
             n=fma(factors[i],partial[base+i*(p.dv+2u)+2u+d],n);

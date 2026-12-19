@@ -201,16 +201,10 @@ __device__ __forceinline__ bool covers(const Residency& r,const View& v,int head
 template<int D,bool Quant,int Tile>
 __device__ __forceinline__ void supply(const Params& p,const void* km,const void* vm,
         bool khf,bool vhf,int head,int first,int end,unsigned char* k,unsigned char* v,
-        Barrier& ready,int& bulk,Counters* counters,const Residency& kr,const Residency& vr){
+        Barrier& ready,int& bulk,unsigned visible_bits,Counters* counters,const Residency& kr,const Residency& vr){
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
     const bool full=end-first>=Tile;
-    const auto* mask=reinterpret_cast<const __half*>(p.mask);
-    int visible=full?Tile:0;
-    if(full&&mask){
-        visible=0;
-        #pragma unroll
-        for(int t=0;t<Tile;++t)visible+=__half2float(mask[first+t])!=-CUDART_INF_F;
-    }
+    const int visible=__popc(visible_bits);
     const bool kc_ok=!kr.bytes||covers(kr,p.k,head,first,Tile,Row);
     const bool vc_ok=!vr.bytes||covers(vr,p.v,head,first,Tile,Row);
     const bool safe=full&&visible>0&&kc_ok&&vc_ok&&(visible==Tile||(kr.bytes&&vr.bytes));
@@ -287,6 +281,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     auto* retired=reinterpret_cast<Barrier*>(retired_storage);
     auto* scored=reinterpret_cast<Barrier*>(scored_storage);
     __shared__ int bulk[2],first_visible,last_visible;
+    __shared__ unsigned visible_rows[2];
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
     __shared__ float matrix_scores[2][Mma?4*Tile:1];
     __shared__ memo::Digest row_digests[MemoEnabled?memo::max_rows:1],
@@ -469,21 +464,30 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     // The two initial credits need no wait; subsequent reuse waits
     // only for the previous consumers of that physical slot.
     if(warp==group){
-        if(lane==0)for(int t=0;t<tiles;++t){
-            const int slot=t&1;
-            if(t>=2){
+        for(int t=0;t<tiles;++t){
+            const int slot=t&1,first=begin+t*Tile;
+            if(lane==0&&t>=2){
                 const int previous_phase=((t-2)>>1)&1;
                 while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
                         cuda::device::barrier_native_handle(retired[slot]),previous_phase)){}
             }
-            supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,begin+t*Tile,end,
-                keys[slot],values[slot],ready[slot],bulk[slot],counters,kr,vr);
+            // One coalesced mask read and ballot per tile. The supplier
+            // publishes the bits alongside the existing DMA-ready credit.
+            __syncwarp();
+            const unsigned bits=__ballot_sync(0xffffffffu,lane<Tile&&first+lane<end&&
+                (!mask||__half2float(mask[first+lane])!=-CUDART_INF_F));
+            if(lane==0){
+                visible_rows[slot]=bits;
+                supply<D,Quant,Tile>(p,maps.keys,maps.values,khf,vhf,kh,first,end,
+                    keys[slot],values[slot],ready[slot],bulk[slot],bits,counters,kr,vr);
+            }
         }
     }else if(active)for(int t=0;t<tiles;++t){
         const int slot=t&1,phase=(t>>1)&1,first=begin+t*Tile;
         while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
                 cuda::device::barrier_native_handle(ready[slot]),phase)){}
         const bool cached=bulk[slot]!=0;
+        const unsigned visible=visible_rows[slot];
         const bool use_mma=Mma&&matrix_ok&&cached;
         if constexpr(Mma){
             // The scoring warp publishes only this slot. Other warps need
@@ -502,20 +506,17 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         if(active){
             float score=-CUDART_INF_F;
             if(use_mma){
-                if(lane<Tile){
+                if(lane<Tile&&((visible>>lane)&1u)){
                     const float dot=matrix_scores[slot][warp*Tile+lane];
                     const float bias=mask?__half2float(mask[first+lane]):0.0f;
-                    // Masked committed rows may contain arbitrary data,
-                    // including NaNs. Never combine their dot with -inf.
-                    if(bias!=-CUDART_INF_F)
-                        score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
+                    score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
                 }
             }else {
             #pragma unroll
             for(int r=0;r<Tile;++r){
+                if(!((visible>>r)&1u))continue;
                 const int token=first+r;
-                const float bias=token<end?(mask?__half2float(mask[token]):0.0f):-CUDART_INF_F;
-                if(bias==-CUDART_INF_F)continue;
+                const float bias=mask?__half2float(mask[token]):0.0f;
                 const auto* row=cached?keys[slot]+r*Row:
                     reinterpret_cast<const unsigned char*>(p.k.data+std::size_t(kh)*p.k.head_stride+
                     std::size_t(token)*p.k.token_stride);
@@ -670,7 +671,7 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
         evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
     else
-        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group),false),0,stream>>>(maps,p,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
