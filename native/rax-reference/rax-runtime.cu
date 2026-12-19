@@ -1318,16 +1318,17 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
         std::uint32_t* y,unsigned nx,unsigned ni,unsigned ny,
         std::uint32_t* records,unsigned count,std::size_t stride,std::uint32_t* state,std::uint32_t* scores,std::uint32_t retain,
         const std::uint32_t* fingerprints){
-    __shared__ std::uint32_t hashes[256],index,first,width,candidates,mismatch,empty,fp;
+    __shared__ std::uint32_t hashes[8],index,first,width,candidates,mismatch,empty,fp;
     const unsigned tid=threadIdx.x,n=nx+ni;
     std::uint32_t h=0;
     for(unsigned i=tid;i<n;i+=256)h^=operation_memo::mix(operation_memo::key_word(x,nx,ids,i),i);
-    hashes[tid]=h;__syncthreads();
-    for(unsigned step=128;step;step>>=1){
-        if(tid<step)hashes[tid]^=hashes[tid+step];
-        __syncthreads();
-    }
+    // XOR is associative and bit-exact: reduce in warps instead of
+    // synchronizing the entire CTA at each of eight reduction steps.
+    for(unsigned step=16;step;step>>=1)h^=__shfl_xor_sync(0xffffffffu,h,step);
+    if((tid&31u)==0)hashes[tid/32]=h;
+    __syncthreads();
     if(!tid){
+        for(unsigned j=1;j<8;++j)hashes[0]^=hashes[j];
         const auto b=operation_memo::bucket(hashes[0],count);
         first=b.first;width=operation_memo::probe_width(b,count,retain);candidates=0;mismatch=0;empty=count;
         fp=operation_memo::fingerprint(x,nx,ids,ni);
@@ -1356,7 +1357,11 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
             index=operation_memo::probe_slot({first,width},unsigned(__ffs(int(hits))-1),count);
             if(retain)operation_memo::priority_reward(scores,index,operation_memo::key_priority(fp));
             else operation_memo::reward(scores,index);
-        }else if(retain==operation_memo::scan_resistant_admission)
+        }else if(retain==operation_memo::lookup_only_admission)
+            index=count;
+        else if(retain==operation_memo::prefill_admission)
+            index=operation_memo::adaptive_slot({first,width},width,count,empty,scores,operation_memo::key_priority(fp),true);
+        else if(retain==operation_memo::scan_resistant_admission)
             index=operation_memo::sampled_decode_slot({first,width},width,count,empty,scores,operation_memo::key_priority(fp),hashes[0]);
         else if(retain==operation_memo::adaptive_admission)
             index=operation_memo::adaptive_slot({first,width},width,count,empty,scores,operation_memo::key_priority(fp));
@@ -1459,7 +1464,10 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
     err=submit_routed_impl<true>(p,compact?materialized:table,compact?materialized_table_bytes:table_bytes,
         x,input_bytes,ids,id_bytes,y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,state,nullptr,partial);
     if(err!=cudaSuccess)return err;
-    operation_memo_store<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,status,error,memo.records,memo.slots,stride,state,memo.reuse_scores,memo.admission_priority,memo.fingerprints);
+    // On a low-yield sampled continuation still perform every exact
+    // lookup, but avoid a store launch whose only outcome is rejection.
+    if(memo.admission_priority!=operation_memo::lookup_only_admission)
+        operation_memo_store<<<1,256,0,stream>>>(xx,ii,yy,nx,ni,ny,status,error,memo.records,memo.slots,stride,state,memo.reuse_scores,memo.admission_priority,memo.fingerprints);
     return cudaPeekAtLastError();
 }
 } // namespace roots::rax2::runtime

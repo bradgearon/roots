@@ -19,6 +19,10 @@ inline constexpr unsigned adaptive_admission=3;
 // Novel sampled decode should not rewrite a saturated archive on every
 // token. Keep identical lookup geometry and hit handling.
 inline constexpr unsigned scan_resistant_admission=4;
+// Lookup-only decode retains the full exact comparison and all hits.
+// Only miss admission is suspended; no result record is discarded.
+inline constexpr unsigned lookup_only_admission=5;
+inline constexpr unsigned prefill_admission=6;
 inline constexpr unsigned preserve_ways=32;
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
@@ -43,7 +47,8 @@ ROOTS_MEMO_HD inline Bucket bucket(std::uint32_t hash,unsigned count){
 // neighborhood. Existing four-way records remain reachable in place.
 // No modulo overflow at UINT32_MAX, and each slot is visited once.
 ROOTS_MEMO_HD inline unsigned probe_width(Bucket b,unsigned count,unsigned mode){
-    return (mode==preserve_admission||mode==adaptive_admission||mode==scan_resistant_admission)?(count<preserve_ways?count:preserve_ways):b.width;
+    return (mode==preserve_admission||mode==adaptive_admission||mode==scan_resistant_admission||
+        mode==lookup_only_admission||mode==prefill_admission)?(count<preserve_ways?count:preserve_ways):b.width;
 }
 ROOTS_MEMO_HD inline unsigned probe_slot(Bucket b,unsigned way,unsigned count){
     const auto tail=count-b.first;
@@ -127,7 +132,7 @@ ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
 // Favor older, unobserved, low-priority entries; a recent repeated hit
 // is protected until a later request retires its unused protection.
 ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned count,
-        unsigned empty,const std::uint32_t* scores,std::uint32_t priority){
+        unsigned empty,const std::uint32_t* scores,std::uint32_t priority,bool prefer_prompt=false){
     if(empty<count)return empty;
     if(!scores)return count;
     unsigned choice=count;std::uint32_t best_age=0,best_priority=0;
@@ -142,7 +147,10 @@ ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned cou
     // Aging ranks candidates, but is not a blanket eviction permit.
     // Require a stable admission advantage until a record expires.
     // This avoids streaming one-off misses rewriting an entire archive.
-    return choice<count&&priority>best_priority?choice:count;
+    // Prompt records are reusable across independently sampled
+    // continuations. Prefer them over unobserved cold decode records,
+    // without evicting an observed/repeated key.
+    return choice<count&&(prefer_prompt||priority>best_priority)?choice:count;
 }
 ROOTS_MEMO_HD inline unsigned sampled_decode_slot(Bucket b,unsigned width,unsigned count,
         unsigned empty,const std::uint32_t* scores,std::uint32_t priority,std::uint32_t hash){

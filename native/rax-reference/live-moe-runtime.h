@@ -317,9 +317,15 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 const auto count=std::uint64_t(mixed.size())*base.experts;
                 const bool bounded=count&&max_slot<=UINT64_MAX/count;
                 const auto padded=bounded?count*max_slot:UINT64_MAX;
-                const bool efficient=bounded&&padded-bytes<=bytes/2;
+                // A shared max-sized pool is only useful if it does not
+                // materially displace resident expert weights. In particular
+                // Laguna's Q6 down tensors inflate every Q4 slot by 46%.
+                // Retain the largest uniform catalog and its existing cache
+                // when padding exceeds 12.5% of useful payload.
+                const bool efficient=bounded&&padded>=bytes&&padded-bytes<=bytes/8;
                 std::cout<<"rax_mixed_admission="<<(efficient||force_mixed?"eligible":"uniform")
-                    <<" raw_bytes="<<bytes<<" padded_bytes="<<padded<<std::endl;
+                    <<" raw_bytes="<<bytes<<" padded_bytes="<<padded
+                    <<" padding_limit_percent=12.5 largest_uniform_bytes="<<best<<std::endl;
                 if(mixed.size()>names.size()&&mixed.size()<=256&&(efficient||force_mixed)){
                     out.heterogeneous=true;
                     std::sort(mixed.begin(),mixed.end(),[](const std::string& a,const std::string& b){

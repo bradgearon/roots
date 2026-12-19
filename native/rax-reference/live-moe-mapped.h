@@ -27,6 +27,9 @@ class MappedExecutor final:public Executor {
     std::uint64_t operation_stores_=0,operation_admission_rejections_=0;
     std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
     bool memo_prefill_=false;
+    unsigned cold_decode_tokens_=0,decode_admission_clock_=0;
+    std::uint64_t token_memo_hits_before_=0;
+    bool lookup_only_token_=false,adaptive_store_=false;
      bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
     const void* prepared_data_=nullptr;
@@ -104,8 +107,14 @@ class MappedExecutor final:public Executor {
     std::uint8_t* slot_address(std::size_t slot)const{
         need(slot<capacity_,"pool slot extent");
         if(!catalog_.elastic)return pool_+slot*one_;
-        for(const auto& s:segments_)if(slot>=s.first&&slot-s.first<s.count)
-            return s.base+(slot-s.first)*one_;
+        // Segments are in ascending contiguous slot order. Avoid a
+        // linear search through hundreds of allocations per promotion.
+        const auto it=std::upper_bound(segments_.begin(),segments_.end(),slot,
+            [](std::size_t i,const Segment& s){return i<s.first;});
+        if(it!=segments_.begin()){
+            const auto& s=*(it-1);
+            if(slot-s.first<s.count)return s.base+(slot-s.first)*one_;
+        }
         throw std::runtime_error("elastic slot not allocated");
     }
     void free_segments()noexcept{
@@ -392,6 +401,9 @@ public:
         // uncached path. No miss streak or token window disables reuse.
         token_operation_memo_=roots::rax2::operation_memo::use_exact_memo(
             operation_records_!=nullptr,request_active_,qualification_memo_);
+        token_memo_hits_before_=operation_hits_;
+        lookup_only_token_=token_operation_memo_&&request_active_&&!memo_prefill_&&adaptive_store_&&
+            cold_decode_tokens_>=8&&(++decode_admission_clock_%16)!=0;
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
@@ -480,7 +492,8 @@ public:
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
-                request_active_?(memo_prefill_?roots::rax2::operation_memo::adaptive_admission:
+                request_active_?(memo_prefill_?roots::rax2::operation_memo::prefill_admission:
+                    lookup_only_token_?roots::rax2::operation_memo::lookup_only_admission:
                     roots::rax2::operation_memo::scan_resistant_admission):0u,
                 operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
                 operation_layer_bytes_/catalog_.operation_memo_slots/4};
@@ -703,6 +716,11 @@ public:
         ++token_count_;active_=false;compute_=nullptr;
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
+        if(request_active_&&!memo_prefill_&&token_operation_memo_){
+            if(operation_hits_!=token_memo_hits_before_){
+                cold_decode_tokens_=decode_admission_clock_=0;
+            }else if(cold_decode_tokens_<8)++cold_decode_tokens_;
+        }
         // Publish retired records immediately, including prefill. Only
         // immutable CPU snapshots cross to the disk worker; do not wait
         // for queue space or disk IO on the decoder thread.
@@ -986,6 +1004,12 @@ public:
         request_active_=true;
         ++operation_turn_;
         memo_prefill_=true;
+        cold_decode_tokens_=decode_admission_clock_=0;
+        const auto* store=std::getenv("ROOTS_RAX_ADAPTIVE_MEMO_STORE");
+        const auto* verify=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
+        adaptive_store_=catalog_.elastic_workers&&(!store||std::string_view(store)!="0")&&
+            !(verify&&std::string_view(verify)=="1")&&!roots::rax2::cognition::active&&
+            !roots::rax2::cognition::bridges::capture_enabled();
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);

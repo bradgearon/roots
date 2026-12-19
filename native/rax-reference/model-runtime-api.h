@@ -576,8 +576,13 @@ class ResidentModel {
             const bool override_cap=compact&&*compact;
             // One-time migration only. Retain explicitly budgeted larger
             // owners and never compact diagnostic/package archives.
+            // Automatic creation is bounded, but an existing owner is
+            // evidence of useful reusable work. Do not silently rehash
+            // it to 1 GiB on every return to a previously used catalog.
+            // Migrate only on explicit request or real RAM pressure.
+            const auto existing_bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
             auto cap=override_cap?policy::parse_memo_mib(compact):
-                (explicit_budget?budget:1024*policy::mib);
+                (explicit_budget?budget:(memory_known&&existing_bytes>available?available:0));
             if(cap&&memory_known)cap=std::min(cap,available);
             if(cap&&explicit_budget)cap=std::min(cap,budget);
             const auto target=roots::rax2::operation_memo::slots_for(cap,catalog_.specs.size(),stride/4);
@@ -1748,6 +1753,13 @@ private:
             attention_after.tma_map_hits-attention_before.tma_map_hits,
             attention_after.tma_map_encodes-attention_before.tma_map_encodes,
             attention_after.tma_mma_nodes-attention_before.tma_mma_nodes};
+        if(!observe&&qualified_)
+            std::cout<<"rax_attention_request=yes host_submissions="<<out.attention_stats.submitted_nodes
+                <<" stock_fallbacks="<<out.attention_stats.fallback_nodes
+                <<" mesh_nodes="<<out.attention_stats.mesh_nodes
+                <<" tma_nodes="<<out.attention_stats.tma_nodes
+                <<" tma_mma_nodes="<<out.attention_stats.tma_mma_nodes
+                <<" scope=host_submissions_not_graph_replays"<<std::endl;
         if(segment_memo_){
             const auto s=segment_memo_->stats();
             out.segment_memo_lookups=s.lookups-segment_before.lookups;
