@@ -44,6 +44,7 @@ struct Options {
     fs::path model,host;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
+    bool kv_publish_async=false,mesh_value_early=false;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false,anchored=false;
 };
@@ -53,6 +54,7 @@ static void help(){
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
+        <<"  --kv-publish-async --mesh-value-early (independent experimental mesh switches)\n"
         <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
         <<"  --greedy | --sample (default) | --anchored (legacy deterministic variants)\n"
         <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
@@ -113,6 +115,8 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&key==L"--accept-cache-upgrade")o.accept_cache_upgrade=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
+        else if(!assigned&&key==L"--kv-publish-async")o.kv_publish_async=true;
+        else if(!assigned&&key==L"--mesh-value-early")o.mesh_value_early=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
@@ -453,6 +457,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
+    settings.set(L"ROOTS_RAX_KV_PUBLISH_ASYNC",o.kv_publish_async?L"1":L"0");
+    settings.set(L"ROOTS_RAX_MESH_VALUE_EARLY",o.mesh_value_early?L"1":L"0");
     settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
     settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":o.anchored?L"anchored":L"sample");
     settings.set(L"ROOTS_RAX_SEED",o.seed);

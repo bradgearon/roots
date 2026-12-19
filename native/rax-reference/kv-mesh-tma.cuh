@@ -729,7 +729,7 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
 } // detail
 inline MapStats map_stats(){return detail::directory().stats;}
 // Plan is prepared before any kernel submission. No fallback after launch.
-inline bool prepare(const Params& p,Plan& plan,bool mma=false){
+inline bool prepare(const Params& p,Plan& plan,bool mma=false,unsigned value_min_tokens=4096){
     int device=-1;
     if(p.dk!=p.dv||p.dk<64||p.dk>512||(p.dk&(p.dk-1))||
         p.key_heads<=0||p.key_heads!=p.value_heads||p.heads<=0||p.heads%p.key_heads||
@@ -742,7 +742,7 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
     const auto caps=detail::capabilities(device);
     const auto tiles=roots::rax2::mesh::services::plan_tiles(
         {unsigned(p.tokens),unsigned(p.heads),unsigned(p.key_heads),unsigned(p.dk),unsigned(p.dv)},
-        {unsigned(caps.sms),32,unsigned(caps.shared),true,mma},quant);
+        {unsigned(caps.sms),32,unsigned(caps.shared),true,mma},quant,value_min_tokens);
     Plan next{};next.group=int(tiles.group);next.tile=int(tiles.rows);
     next.mma=tiles.matrix_score;next.matrix_value=tiles.matrix_value;
     const auto key=[&](const View& v){return detail::MapKey{v.data,v.token_stride,v.head_stride,device,p.tokens,p.key_heads,row,next.tile};};

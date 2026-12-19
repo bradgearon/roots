@@ -2,6 +2,7 @@
 #include "kv-activity.h"
 #include "kv-retrieval.h"
 #include "kv-quantized-page.h"
+#include "mesh-services.h"
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -14,6 +15,14 @@ static void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg
 static void near(double x,double y,double tolerance){require(std::abs(x-y)<=tolerance,"numeric mismatch");}
 static double decoded(const q8::Block* row,std::size_t d){return double(row[d/q8::block_width].scale)*row[d/q8::block_width].codes[d%q8::block_width];}
 int main()try{
+    namespace svc=roots::rax2::mesh::services;
+    const svc::Capabilities caps{84,32,32768,true,true};
+    require(!svc::plan_tiles({2048,16,4,128,128},caps,false).matrix_value,"baseline value threshold changed");
+    require(svc::plan_tiles({2048,16,4,128,128},caps,false,2048).matrix_value,"early matrix value not admitted");
+    require(!svc::plan_tiles({2047,16,4,128,128},caps,false,2048).matrix_value,"early threshold underflow");
+    require(!svc::plan_tiles({4096,16,4,128,128},caps,true,2048).matrix_value,"quantized value admitted");
+    require(!svc::plan_tiles({4096,16,4,256,256},caps,false,2048).matrix_value,"unsupported width admitted");
+    require(!svc::plan_tiles({4096,16,8,128,128},caps,false,2048).matrix_value,"unsupported grouping admitted");
     kv::PageId id{1,7,2,4,0,0};auto changed=id;++changed.generation;
     kv::PageDescriptor page{id,4,32,32,kv::Encoding::f16,kv::Encoding::f16,true,{100,256},{1000,256}},resolved;
     require(kv::retrieval::resolve(page,id,resolved),"sealed page resolution");
