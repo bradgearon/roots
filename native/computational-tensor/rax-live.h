@@ -246,14 +246,18 @@ template<class Owner> class BasicRaxLive {
             unsigned roles=0,n=0;
             for(int i=0;i<count&&i<3;++i){
                 auto* t=nodes[i];Plan p{};
-                if(!t||t->op!=GGML_OP_MUL_MAT||!(t->flags&GGML_TENSOR_FLAG_COMPUTE)||
-                    !geometry_owned(buft,t,p,true)||!rt::prepared_layout(p.route)||s.owner_.match(t)!=SIZE_MAX)break;
+                if(!t||t->op!=GGML_OP_MUL_MAT||!t->src[0]||
+                    !(t->flags&GGML_TENSOR_FLAG_COMPUTE))break;
                 const std::string_view name(t->src[0]->name);
                 const auto pos=name.rfind(".attn_");
                 if(!name.starts_with("blk.")||pos==std::string_view::npos)break;
                 const auto suffix=name.substr(pos);
                 const unsigned role=suffix==".attn_q.weight"?1u:suffix==".attn_k.weight"?2u:suffix==".attn_v.weight"?4u:0u;
                 if(!role||(roles&role))break;
+                // Cheap name/role filter before preparing plans for
+                // unrelated matmuls on every direct dispatch.
+                if(!geometry_owned(buft,t,p,true)||!rt::prepared_layout(p.route)||
+                    !rt::routed_quant_supported(p.type)||s.owner_.match(t)!=SIZE_MAX)break;
                 if(!n){layer=name.substr(0,pos);input=t->src[1];}
                 if(layer!=name.substr(0,pos)||input!=t->src[1]||
                     (n&&(p.type!=plans[0].plan.type||p.route!=plans[0].plan.route||
@@ -796,7 +800,7 @@ public:
         const char* glu=std::getenv("ROOTS_RAX_FIXED_FUSED_GLU");
         backend_glu_=glu&&std::string_view(glu)=="1";
         const auto* qkv=std::getenv("ROOTS_RAX_FUSED_QKV");
-        backend_qkv_=qkv&&std::string_view(qkv)=="1";
+        backend_qkv_=!qkv||std::string_view(qkv)!="0";
         backend_pairs_=backend_glu_||(pairs?std::string_view(pairs)=="1":prefer_reuse);
         backend_reuse_=backend_pairs_||(reuse?std::string_view(reuse)=="1":prefer_reuse);
         previous_backend_=roots_rax_backend_set(&backend_hook_);

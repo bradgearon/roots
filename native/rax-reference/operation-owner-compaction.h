@@ -17,7 +17,18 @@ inline OperationOwnerRef compact_operation_owner(const fs::path& root,
     OperationOwnerRef result{source.identity,slots,source.compatibility};
     const auto old_path=operation_archive_path(root,source);
     const auto new_path=operation_archive_path(root,result);
-    if(fs::exists(new_path))throw std::runtime_error("compact destination already exists; preserve it or choose another budget");
+    if(fs::exists(new_path)){
+        // A previous migration may have published its complete archive
+        // but not yet switched the locator (e.g. interrupted startup).
+        IndexedArchive existing(new_path,projections*std::uint64_t(slots),stride,0,profile_bytes,
+            source.identity,source_bytes);
+        if(existing.packaged())throw std::runtime_error("compact destination is packaged");
+        bool found=false;
+        existing.visit_operations([&](std::uint64_t,const Bytes&){found=true;return false;});
+        if(!found)throw std::runtime_error("compact destination has no valid operations");
+        std::cout<<"rax_operation_compact_reuse=yes path="<<new_path<<std::endl;
+        return result;
+    }
     fs::create_directories(new_path.parent_path());
     auto temp=new_path;temp+=".compacting";
     if(fs::exists(temp))throw std::runtime_error("unfinished compact archive exists; inspect or remove it before retry");

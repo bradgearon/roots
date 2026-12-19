@@ -83,6 +83,12 @@ struct Catalog {
     std::uint64_t pool_slot_bytes()const noexcept{
         std::uint64_t bytes=0;for(const auto& s:specs)bytes=std::max(bytes,s.expert_bytes);return bytes;
     }
+    // The residency planner takes a slot-aligned byte ceiling. Raw
+    // tensor bytes are not divisible by the largest slot for mixed catalogs.
+    std::uint64_t pool_budget_bytes()const noexcept{
+        const auto one=pool_slot_bytes();
+        return one?weight_bytes/one*one:0;
+    }
     std::size_t memo_record_words()const noexcept{
         std::size_t words=0;
         for(const auto& s:specs){
@@ -206,8 +212,15 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
         std::map<Geometry,std::vector<Spec>> groups;
         const auto* mixed_setting=std::getenv("ROOTS_RAX_HETEROGENEOUS_PAGING");
-        const bool extended=selector=="gpu"&&out.elastic_workers&&!out.compact&&
-            mixed_setting&&std::string_view(mixed_setting)=="1";
+        const bool force_mixed=mixed_setting&&std::string_view(mixed_setting)=="1";
+        const auto* verify=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
+        const auto* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const auto* reuse_archive=std::getenv("ROOTS_RAX_REUSE_ARCHIVE");
+        const bool extended=selector=="gpu"&&out.elastic_workers&&!out.compact&&allow_dense&&
+            !(mixed_setting&&std::string_view(mixed_setting)=="0")&&
+            !(verify&&std::string_view(verify)=="1")&&
+            !(explicit_archive&&*explicit_archive)&&!(reuse_archive&&*reuse_archive)&&
+            !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
         // P1 discovery only: identify executable plan candidates without
         // omitting weights that the uniform paging owner cannot yet bind.
         // Down projections consume one distinct activation per expert.
@@ -287,15 +300,28 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             for(const auto& spec:group)names.push_back(spec.name);
         }
         if(extended&&!names.empty()){
-            out.heterogeneous=true;
+            const auto& base=std::next(groups.begin(),selected_group)->second.front();
+            // A single extended group may still require the expanded
+            // connector (down projections or non-K4/K5 formats).
+            out.heterogeneous=base.ready_plan.input_vectors!=1||
+                (base.type!=GGML_TYPE_Q4_K&&base.type!=GGML_TYPE_Q5_K)||
+                !roots::rax2::routed_connector::projection_name(base.name);
             if(!requested_group){
-                const auto& base=std::next(groups.begin(),selected_group)->second.front();
-                std::vector<std::string> mixed;std::uint64_t bytes=0;
+                std::vector<std::string> mixed;std::uint64_t bytes=0,max_slot=0;
                 for(const auto& [geometry,group]:groups)
                     if(group.front().experts==base.experts&&group.front().ready_plan.slots==base.ready_plan.slots)
-                        for(const auto& spec:group){mixed.push_back(spec.name);bytes+=spec.weight_bytes;}
-                // The retained hook still bounds its per-token catalog.
-                if(mixed.size()<=256){
+                        for(const auto& spec:group){mixed.push_back(spec.name);bytes+=spec.weight_bytes;max_slot=std::max(max_slot,spec.expert_bytes);}
+                // Avoid a huge max-sized slot for a small projection.
+                // Admission is a conservative capacity heuristic, not a
+                // measured speed claim. Keep uniform if padding dominates.
+                const auto count=std::uint64_t(mixed.size())*base.experts;
+                const bool bounded=count&&max_slot<=UINT64_MAX/count;
+                const auto padded=bounded?count*max_slot:UINT64_MAX;
+                const bool efficient=bounded&&padded-bytes<=bytes/2;
+                std::cout<<"rax_mixed_admission="<<(efficient||force_mixed?"eligible":"uniform")
+                    <<" raw_bytes="<<bytes<<" padded_bytes="<<padded<<std::endl;
+                if(mixed.size()>names.size()&&mixed.size()<=256&&(efficient||force_mixed)){
+                    out.heterogeneous=true;
                     std::sort(mixed.begin(),mixed.end(),[](const std::string& a,const std::string& b){
                         const auto layer=[](const std::string& s){return std::stoul(s.substr(4,s.find('.',4)-4));};
                         const auto rank=[](const std::string& s){return unsigned(inventory::role(s));};

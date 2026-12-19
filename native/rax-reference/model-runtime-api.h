@@ -125,10 +125,12 @@ public:
         return choose_candidates(candidate_limit(nv)<nv);
     }
     Token sample_backend(llama_context* ctx,unsigned nv){
-        const auto* logits=llama_get_sampled_logits_ith(ctx,-1);
-        const auto count=llama_get_sampled_logits_count_ith(ctx,-1);
-        const auto* ids=llama_get_sampled_candidates_ith(ctx,-1);
-        const auto id_count=llama_get_sampled_candidates_count_ith(ctx,-1);
+        // decode() already retired every graph split. Public getters
+        // would each synchronize the scheduler again.
+        const auto* logits=ctx->get_sampled_logits_ith(-1);
+        const auto count=ctx->get_sampled_logits_count(-1);
+        const auto* ids=ctx->get_sampled_candidates_ith(-1);
+        const auto id_count=ctx->get_sampled_candidates_count(-1);
         // The pinned backend exports the original logits as sampled
         // logits when the top-k op is not admitted. Never consume stale
         // raw-logit buffers while a backend sampler is installed.
@@ -148,31 +150,35 @@ public:
 };
 // The GPU graph owns top-k only. Entropy is consumed exactly once per
 // emitted token by RequestSampler, never by prefill or KV replay.
-class BackendTopKScope{
-    llama_context* ctx_;
+class BackendTopKOwner{
+    llama_context* ctx_=nullptr;
     std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> chain_{nullptr,llama_sampler_free};
-    bool installed_=false;
+    unsigned k_=0;
 public:
-    explicit BackendTopKScope(llama_context* ctx):ctx_(ctx){}
-    bool enable(unsigned k){
-        const auto* setting=std::getenv("ROOTS_RAX_BACKEND_TOP_K");
-        if(!k||(setting&&std::string_view(setting)=="0"))return false;
-        chain_.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
-        if(!chain_)return false;
-        auto* top=llama_sampler_init_top_k(int(k));
-        if(!top)return false;
-        llama_sampler_chain_add(chain_.get(),top);
-        installed_=llama_set_sampler(ctx_,0,chain_.get());
-        return installed_;
-    }
-    ~BackendTopKScope(){
-        if(installed_){
+    void detach()noexcept{
+        if(ctx_){
             llama_synchronize(ctx_);
             (void)llama_set_sampler(ctx_,0,nullptr);
         }
+        ctx_=nullptr;k_=0;chain_.reset();
     }
-    BackendTopKScope(const BackendTopKScope&)=delete;
-    BackendTopKScope& operator=(const BackendTopKScope&)=delete;
+    bool configure(llama_context* ctx,unsigned k){
+        const auto* setting=std::getenv("ROOTS_RAX_BACKEND_TOP_K");
+        if(setting&&std::string_view(setting)=="0")k=0;
+        if(ctx_==ctx&&k_==k&&k)return true;
+        // Context replacement must detach before destroying its graph.
+        detach();
+        if(!k)return false;
+        chain_.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        if(!chain_)return false;
+        auto* top=llama_sampler_init_top_k(int(k));
+        if(!top){chain_.reset();return false;}
+        llama_sampler_chain_add(chain_.get(),top);
+        if(!llama_set_sampler(ctx,0,chain_.get())){chain_.reset();return false;}
+        ctx_=ctx;k_=k;return true;
+    }
+    bool installed()const noexcept{return ctx_!=nullptr;}
+    // Declared before the context so the chain survives graph destruction.
 };
 inline bool recursive_attention_requested(){
     const auto* setting=std::getenv("ROOTS_RAX_ATTENTION");
@@ -300,6 +306,7 @@ class ResidentModel {
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
     std::unique_ptr<roots::rax2::kv_mesh::memo::Archive> segment_memo_;
     std::unique_ptr<roots::rax2::kv::live_cache::NativeIndex> native_index_;
+    BackendTopKOwner backend_top_k_;
     Context context_{nullptr,llama_free};
     std::unique_ptr<WorkerBacking> backing_;
     std::unique_ptr<roots::rax2::ready::Groups> ready_;
@@ -404,6 +411,7 @@ class ResidentModel {
         return 0;
     }
     const float* decode(Hook& hook,Token token,bool compact_logits=false){
+        if(!compact_logits&&backend_top_k_.installed())backend_top_k_.detach();
         if(dense_pager_){
             dense_connector::worker_decode(dense_owner_,*dense_pager_,dense_rax_.get(),dense_worker_mapped_&&!dense_audit_,
                 [&]{dense_owner_.decode(context_.get(),token,dense_audit_,true);});
@@ -555,19 +563,33 @@ class ResidentModel {
             throw std::runtime_error("pinned RAX archive missing; refusing to create an empty replacement: "+path.string());
         need(stride&&catalog_.specs.size()&&stride<=UINT64_MAX/catalog_.specs.size()/chosen.slots,
             "pinned RAX operation table extent");
-        if(const auto* compact=std::getenv("ROOTS_RAX_COMPACT_ARCHIVE_MIB");compact&&*compact&&!operation_owner_explicit_){
-            const auto cap=policy::parse_memo_mib(compact);
+        if(!operation_owner_explicit_&&!routed_startup_verification_){
+            const auto* compact=std::getenv("ROOTS_RAX_COMPACT_ARCHIVE_MIB");
+            const bool override_cap=compact&&*compact;
+            // One-time migration only. Retain explicitly budgeted larger
+            // owners and never compact diagnostic/package archives.
+            auto cap=override_cap?policy::parse_memo_mib(compact):
+                (explicit_budget?budget:1024*policy::mib);
+            if(cap&&memory_known)cap=std::min(cap,available);
+            if(cap&&explicit_budget)cap=std::min(cap,budget);
             const auto target=roots::rax2::operation_memo::slots_for(cap,catalog_.specs.size(),stride/4);
-            if(cap&&!target)throw RequestError("compact budget cannot hold one record per projection");
+            if(override_cap&&cap&&!target)throw RequestError("compact budget cannot hold one record per projection");
             if(target&&target<chosen.slots&&fs::is_regular_file(path)){
                 std::vector<std::pair<unsigned,unsigned>> record_geometry;
                 for(const auto& spec:catalog_.specs)record_geometry.emplace_back(
                     unsigned(spec.ready_plan.input_bytes/4),unsigned(spec.ready_plan.id_bytes/4));
                 const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-                chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
-                    stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
-                operation_owner_compacted_=true;
-                path=persist::operation_archive_path(operation_owner_root_,chosen);
+                try{
+                    chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
+                        stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
+                    operation_owner_compacted_=true;
+                    path=persist::operation_archive_path(operation_owner_root_,chosen);
+                }catch(const std::exception& ex){
+                    // A failed automatic migration must not replace the
+                    // live owner or prevent it from running if RAM permits.
+                    if(override_cap)throw;
+                    std::cerr<<"rax_operation_compact_deferred=yes reason="<<ex.what()<<std::endl;
+                }
             }
         }
         const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
@@ -1325,7 +1347,7 @@ public:
     }
     policy::Plan plan(std::uint64_t current_pool=0)const{
         auto limits=policy::runtime_limits(limits_,rule_);
-        return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.weight_bytes,
+        return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.pool_budget_bytes(),
             catalog_.pool_slot_bytes(),requested_,limits,current_pool?0:
                 std::max(overhead_,policy::add_saturated(catalog_.mapped_overhead(),16*policy::mib)));
     }
@@ -1470,11 +1492,11 @@ private:
         // Install after any state restore. Observers, cognition and
         // knowledge retain the full-logit path; only ordinary sampling
         // requests can suppress the full vocabulary transfer.
-        BackendTopKScope backend_sampler(context_.get());
-        const bool backend_top_k=sampler&&!observe&&!knowledge&&qualified_&&!dense_audit_&&
+        const bool compact_allowed=sampler&&!observe&&!knowledge&&qualified_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&
-            sampler->candidate_limit(nv_)>1&&sampler->candidate_limit(nv_)<nv_&&
-            backend_sampler.enable(sampler->candidate_limit(nv_));
+            sampler->candidate_limit(nv_)>1&&sampler->candidate_limit(nv_)<nv_;
+        const bool backend_top_k=backend_top_k_.configure(context_.get(),
+            compact_allowed?sampler->candidate_limit(nv_):0);
         if(sampler)std::cout<<"rax_sampling_backend="<<(backend_top_k?"graph_top_k":"host_top_k")
             <<" seed_owner=request candidate_limit="<<sampler->candidate_limit(nv_)<<std::endl;
         progress("prefill",position,input.size(),true);
@@ -1746,7 +1768,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();kv_owner_.reset();segment_memo_.reset();native_index_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
+        backend_top_k_.detach();context_.reset();kv_owner_.reset();segment_memo_.reset();native_index_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -1857,7 +1879,7 @@ private:
     }
     void recreate_dense_context(){
         if(context_)llama_synchronize(context_.get());
-        context_.reset();
+        backend_top_k_.detach();context_.reset();
         kv_owner_.reset();
         live_chat_prefix_.clear();live_chat_all_tokens_.clear();live_chat_rendered_.clear();
         if(dense_rax_)dense_rax_->reset_backend_stream();
@@ -2291,7 +2313,7 @@ private:
             // Back off by the measured deficit rather than loading each layer count.
             const auto observed=roots::rax2::dense_memory::sample(free_gpu());
             const auto deficit=overhead>observed.available()?overhead-observed.available():driver_margin;
-            context_.reset();kv_owner_.reset();loaded_.model.reset();
+            backend_top_k_.detach();context_.reset();kv_owner_.reset();loaded_.model.reset();
             auto reduced=dense_gpu_layers_;std::uint64_t reclaimed=0;
             // Deficit already includes all observed driver overhead. Do
             // not charge the full preflight allowance a second time.
@@ -2483,14 +2505,14 @@ private:
         const bool shadow_parity=shadow.tokens==stock.tokens&&shadow.stopped==stock.stopped&&positions==ref.inputs.size();
         qualification_values_=exact;
         auto fresh_context=[&](){
-            llama_synchronize(context_.get());context_.reset();
+            llama_synchronize(context_.get());backend_top_k_.detach();context_.reset();
             if(dense_rax_)dense_rax_->reset_backend_stream();
             context_=make_dense_context(capacity);
         };
         auto fallback=[&](const char* why){
             if(dense_admission_reason_=="not_evaluated"||dense_admission_reason_=="admitted")dense_admission_reason_=why;
             dense_profile_="stock";
-            llama_synchronize(context_.get());context_.reset();dense_memo_.reset();dense_rax_.reset();
+            llama_synchronize(context_.get());backend_top_k_.detach();context_.reset();dense_memo_.reset();dense_rax_.reset();
             context_=make_dense_context(capacity);
             std::cout<<"rax_dense_admitted=no reason="<<why<<" route=stock_projection"<<std::endl;
         };

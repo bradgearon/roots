@@ -1197,7 +1197,11 @@ public:
             <<" segments="<<segments_.size()<<" table_retained=yes"<<std::endl;
     }
     std::uint64_t pool_bytes()const noexcept{return capacity_*one_;}
-    std::uint64_t populated_bytes()const noexcept{return std::uint64_t(std::count(resident_.begin(),resident_.end(),static_cast<unsigned char>(1)))*one_;}
+    std::uint64_t populated_bytes()const noexcept{
+        std::uint64_t bytes=0;
+        for(std::size_t i=0;i<resident_.size();++i)if(resident_[i])bytes+=catalog_.specs[i/experts].expert_bytes;
+        return bytes;
+    }
     std::uint64_t selected_slots()const noexcept{return stats.slots;}
     std::uint64_t gpu_slots()const noexcept{return gpu_slots_;}
     std::uint64_t upload_bytes()const noexcept{return promotion_bytes_;}
@@ -1333,7 +1337,7 @@ public:
             <<" online_worker_batches="<<worker_batches_<<" online_worker_replacements="<<worker_replacements_
             <<" async_demotion_batches="<<async_demotions_<<" compute_demotion_event_waits="<<demotion_waits_
             <<" worker_dma_batch_limit="<<(catalog_.elastic_workers?worker_dma_batch_:0)
-            <<" gpu_populated_bytes="<<used_*one_<<" gpu_budget_bytes="<<capacity_*one_
+            <<" gpu_populated_bytes="<<populated_bytes()<<" gpu_budget_bytes="<<capacity_*one_
             <<" original_omitted_bytes="<<catalog_.weight_bytes
             <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-capacity_*one_
             <<" uploaded_weight_bytes="<<promotion_bytes_<<" promotion_batches="<<promotion_batches_

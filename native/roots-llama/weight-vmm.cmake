@@ -43,6 +43,7 @@ set(rax_old [=[static bool ggml_cuda_compute_forward(ggml_backend_cuda_context &
     switch (dst->op) {]=])
 set(rax_new [=[#include "roots-rax-backend-hook.h"
 #include "roots-rax-attention.inc"
+#include "roots-sampling-top-k.inc"
 static thread_local bool roots_batch_active = false;
 extern "C" bool roots_rax_batch_set(bool enabled) noexcept {
     const bool old=roots_batch_active;roots_batch_active=enabled;return old;
@@ -73,6 +74,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     return ok;
 }
 static bool roots_cuda_compute_forward_impl(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (dst->op == GGML_OP_TOP_K && roots_sampling_cuda::submit(ctx,dst)) return true;
+#endif
     if (roots_rax_attention_enabled() && dst->op == GGML_OP_FLASH_ATTN_EXT) {
         if (roots_rax_attention_submit(ctx, dst)) return true;
     }
@@ -211,6 +215,7 @@ roots_cuda_generated_dependency_stamp(source
   "${CMAKE_CURRENT_LIST_DIR}/roots-kv-vmm.h"
   "${CMAKE_CURRENT_LIST_DIR}/roots-rax-backend-hook.h"
   "${CMAKE_CURRENT_LIST_DIR}/roots-rax-attention.inc"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-sampling-top-k.inc"
   "${CMAKE_CURRENT_LIST_DIR}/roots-rax-attention-hook.h"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/kv-row-directory.h"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/attention-evaluation.h"
