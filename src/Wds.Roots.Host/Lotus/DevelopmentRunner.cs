@@ -197,6 +197,12 @@ internal sealed class DevelopmentRunner
         return ClipDiagnostics(string.Join("\n",entries),1200);
     }
     void RememberContract(DevelopmentFile file,string text)=>contracts[file.Path]=(file.Revision,Contract(text));
+    void RememberReadContract(DevelopmentRead read)
+    {
+        if(contracts.TryGetValue(read.Path,out var known)&&known.Revision==read.Revision)return;
+        var file=workspace.Inventory().FirstOrDefault(f=>f.Path==read.Path&&f.Revision==read.Revision);
+        if(file!=null)RememberContract(file,workspace.IndexText(file));
+    }
     internal static string[] PlannedPaths(string plan)
     {
         var paths=new List<string>();
@@ -286,7 +292,7 @@ internal sealed class DevelopmentRunner
         b.Append(implement?
             "Emit ONE action only, then stop. End each tool action with @@END. For @@FINISH, a natural stop after the summary is also accepted. Wait for the tool result before another action. Use a batch action for independent reads/searches/creates; never mix read and write in one response. No JSON, fences, or outside prose.\n":
             "Choose ONE action: inspect a file or batch of related files OR return a grounded summary/plan (max 1400 characters). Never combine a read with a plan or finish. After @@END stop and wait for the result. A plain-text summary is also accepted. No code or writes.\n");
-        if(!finishOnly&&workspace.Count>0)
+        if(!finishOnly&&(workspace.Count>0||implement))
             b.Append("Read example (one response):\n@@READ 1 60 relative/path\n@@END\n")
                 .Append("Alternatively use @@LIST prefix or @@SEARCH text. For related files use @@READ_BATCH\n1 60 file1.h\n1 60 file2.h\n@@END\nFor related searches use @@SEARCH_BATCH followed by one query per line and @@END (max six). Never repeat unchanged reads; use saved contracts.\n");
         if(implement&&!finishOnly){
@@ -318,7 +324,13 @@ internal sealed class DevelopmentRunner
         new DevelopmentPersistence(1,workspace.Baseline(),workspace.Inventory(),workspace.Revision(),attempts,
             knowledgeCalls,documentation.Searches,adaptive.Reserved,adaptive.AdvisorCalls,validationAttempts,cursor,documentation.Sources),
         remoteOperations.ToArray());
-    void Save()=>PoeticProvider.Atomic(journal,Result());
+    double journalMs;
+    void Save()
+    {
+        var start=System.Diagnostics.Stopwatch.GetTimestamp();
+        PoeticProvider.Atomic(journal,Result());
+        journalMs+=System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    }
     internal void Record(string operation,string kind,string detail,PoeticMetrics? metrics=null)
     {
         if(events.Count>=512)throw new InvalidOperationException("Development journal event limit.");
@@ -672,7 +684,8 @@ internal sealed class DevelopmentRunner
             if(ResidentProgramming)Record(operation,"Generating",$"Step {step}: "+(operation==DevelopmentOperations.Implement?
                 "Choosing the next file edit or deciding whether to reassess.":operation==DevelopmentOperations.Understand?
                 "Inspecting requirements and source.":"Preparing the implementation plan."));
-            Diagnostics?.Write(operation,$"Action {step}/{budget.Steps}; generating to natural stop (no output token cap).");
+            Diagnostics?.Write(operation,$"Action {step}/{budget.Steps}; journal_ms={journalMs:F1}; generating to EOS or framed tool stop (no output token cap).");
+            journalMs=0;
             // A provider's incomplete output or invalid native response is
             // not a valid action. Never relabel it as a generic context
             // limit and silently spend another action on discarded data.
@@ -778,6 +791,7 @@ internal sealed class DevelopmentRunner
             }
             try{
                 bool writable=operation==DevelopmentOperations.Implement&&request.Implement;
+                var toolStart=System.Diagnostics.Stopwatch.GetTimestamp();
                 switch(action.Action){
                     case "list":
                         observation=Serialize(workspace.List(action.Prefix,action.Start,Math.Clamp(action.Count,1,16)));break;
@@ -788,6 +802,7 @@ internal sealed class DevelopmentRunner
                             Serialize(read);
                         if(ResidentProgramming||observation.StartsWith('{')){
                             if(understanding)RememberRead(read);else successfulReads++;
+                            if(ResidentProgramming)RememberReadContract(read);
                         }break;
                     case "read_batch" when ResidentProgramming:
                     case "search_batch" when ResidentProgramming:
@@ -804,6 +819,7 @@ internal sealed class DevelopmentRunner
                                         " lines "+part.FirstLine+" / "+part.TotalLines+"\n";
                                     collected.Append(label).Append(ClipDiagnostics(part.Text,Math.Max(100,perItem-label.Length-20))).Append("\n");
                                     if(understanding)RememberRead(part,false);
+                                    RememberReadContract(part);
                                     readSucceeded=true;
                                 }else collected.Append("Search "+item.Query+":\n")
                                     .Append(ClipDiagnostics(string.Join("\n",workspace.Search(item.Query??"")),Math.Max(100,perItem-140))).Append("\n");
@@ -908,6 +924,7 @@ internal sealed class DevelopmentRunner
                         Record(operation,"Completed",action.Summary,answer.Metrics);return;
                     default:throw new ArgumentException("Tool is not permitted during this operation.");
                 }
+                Diagnostics?.Write(operation,$"Tool timing: {action.Action} elapsed_ms={System.Diagnostics.Stopwatch.GetElapsedTime(toolStart).TotalMilliseconds:F1}");
                 consecutiveErrors=0;
                 if(!ResidentProgramming||action.Action is not ("create" or "create_batch" or "replace" or "replan" or "read_batch" or "search_batch"))
                     Record(operation,"Tool",action.Action+(action.Path!=null?" "+action.Path:""),answer.Metrics);

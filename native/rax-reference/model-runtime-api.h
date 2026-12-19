@@ -10,6 +10,7 @@
 #include "dense-negative-profile.h"
 #include "positive-profile-registry.h"
 #include "request-sampling.h"
+#include "lotus-action-stop.h"
 #include "operation-owner-compaction.h"
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
@@ -208,7 +209,7 @@ struct Completion {
     std::vector<KnowledgeReceipt> knowledge_receipts;
     std::string knowledge_request;
     double prefill_ms=0,decode_ms=0;
-    bool stopped=false,cache_telemetry=false;
+    bool stopped=false,cache_telemetry=false,action_stopped=false;
     bool dense_worker_telemetry=false,dense_memo_telemetry=false;
     double worker_dma_wait_ms=0;
     std::uint64_t worker_direct_gpu_sources=0,worker_direct_mapped_sources=0,hybrid_calls=0,hybrid_cpu_rows=0;
@@ -1569,7 +1570,7 @@ private:
     using TokenSink=std::function<void(std::string_view)>;
     Completion generate(const Catalog& epoch,Executor* executor,const std::vector<Token>& input,unsigned n,
                         const Observer& observe={},bool use_memo=false,const TokenSink& sink={},bool retain_chat=false,bool batch_prefill=false,
-                        roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false){
+                        roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false,bool stop_on_action_end=false){
         validate(input,n);
         std::optional<RequestSampler> sampler;
         std::optional<AnchoredSampler> anchored;
@@ -1886,13 +1887,18 @@ private:
                 if(knowledge)knowledge_history.push_back(next);
             }
             progress("decode",out.tokens.size(),n);
+            // Lotus-only, after publishing and feeding the sampled token.
+            // No graph, attention, memo or sampling changes for other requests.
+            if(stop_on_action_end&&!knowledge&&!observe&&roots::rax2::lotus::action_end(out.content)){
+                out.action_stopped=true;out.stopped=true;break;
+            }
         }
         if(knowledge){
             const auto retired=knowledge->finish();
             out.knowledge_pending=retired.pending;out.knowledge_rejected+=retired.rejected;
         }
         out.decode_ms=elapsed(start);
-        progress(out.stopped?"eos":"complete",out.tokens.size(),n,true);
+        progress(out.action_stopped?"action_end":out.stopped?"eos":"complete",out.tokens.size(),n,true);
         if(live){
             if(knowledge)live_chat_prefix_=std::move(knowledge_history);
             else{
@@ -3050,7 +3056,7 @@ private:
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
                                const Observer& observe={},const TokenSink& sink={},bool retain_chat=false,
-                               roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false){
+                               roots::rax2::knowledge::Session* knowledge=nullptr,bool sample_request=false,bool stop_on_action_end=false){
         validate(input,n);
         if(knowledge&&(knowledge->reconsider()||observe||roots::rax2::cognition::Trace::path()||
                 roots::rax2::cognition::bridges::capture_enabled()||
@@ -3074,7 +3080,7 @@ private:
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
         try{
-            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,false,knowledge,sample_request);
+            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,false,knowledge,sample_request,stop_on_action_end);
         }catch(const RequestError&){
             // Resource refusal occurs before a token begins. Retire the
             // request so a subsequent smaller request remains possible.
@@ -3139,7 +3145,7 @@ private:
     }
 public:
     Completion complete_dense(const std::vector<Token>& input,unsigned n,const TokenSink& sink={},
-                              roots::rax2::knowledge::Session* knowledge=nullptr){
+                              roots::rax2::knowledge::Session* knowledge=nullptr,bool stop_on_action_end=false){
         need(catalog_.fixed_resident()&&qualified_,"dense model not ready");
         if(dense_memo_&&dense_memo_retire_pending_){
             // Graphs reference the cache allocations. Retire their owner
@@ -3183,7 +3189,7 @@ public:
         if(measure_delta){recreate_dense_context();dense_rax_->set_delta_tracker(&delta);context_=make_dense_context(capacity_);}
         if(dense_pager_)dense_pager_->reset_counts();
         auto result=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},memo_qualified_&&!measure_delta,sink,!measure_delta,dense_prefill_qualified_&&!measure_delta,knowledge,request_sampling_enabled()&&!measure_delta);
+            if(!roots::rax2::cognition::Trace::path())return generate(catalog_,nullptr,input,n,{},memo_qualified_&&!measure_delta,sink,!measure_delta,dense_prefill_qualified_&&!measure_delta,knowledge,request_sampling_enabled()&&!measure_delta,stop_on_action_end&&!measure_delta);
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
             catch(const std::exception& e){throw RequestError(e.what());}
@@ -3352,14 +3358,14 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes lotus_action_stop=yes"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false,
-                        roots::rax2::knowledge::Session* knowledge=nullptr){
+                        roots::rax2::knowledge::Session* knowledge=nullptr,bool stop_on_action_end=false){
         if(knowledge&&roots::rax2::cognition::Trace::path())throw RequestError("live knowledge incompatible with cognition trace");
         auto out=[&]{
-            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat,knowledge,request_sampling_enabled());
+            if(!roots::rax2::cognition::Trace::path())return generate_mapped(epoch,executor,input,n,{},sink,retain_chat,knowledge,request_sampling_enabled(),stop_on_action_end);
             if(epoch.active_experts()>8)throw RequestError("cognition diagnostic supports up to eight active experts");
             roots::rax2::cognition::Trace trace(input.size());
             try{trace.intervention=roots::rax2::cognition::Intervention::local();}
@@ -3653,7 +3659,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format="<<catalog_.packed_format()<<" workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes lotus_action_stop=yes"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")
             <<" production_enabled=no"<<std::endl;
     }

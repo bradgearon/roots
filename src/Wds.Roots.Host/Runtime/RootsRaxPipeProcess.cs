@@ -13,7 +13,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
 {
     const int DefaultContext=8192;
     readonly int context;
-    bool historyProbe;
+    bool historyProbe,actionStop;
     const string Selection="gpu@auto+elastic+workers";
     readonly Process child;
     readonly ChildProcessJob job;
@@ -54,6 +54,17 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         string sibling=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(rootsExecutable??RootsRuntimeExecutable.Resolve()))!,name);
         if(File.Exists(sibling))return sibling;
         throw new FileNotFoundException("Build roots-rax-host alongside roots.exe or set ROOTS_RAX_HOST_EXE.",sibling);
+    }
+
+    // Owner-local setting only. Remote requests and the model cannot change native capacity.
+    internal static int ReadContextCapacity(string path)
+    {
+        if(!File.Exists(path))return DefaultContext;
+        if(new FileInfo(path).Length>4096)throw new InvalidDataException("Lotus programming settings extent.");
+        using var document=JsonDocument.Parse(File.ReadAllBytes(path));
+        if(!document.RootElement.TryGetProperty("contextCapacity",out var value)||!value.TryGetInt32(out int context)||context is <2048 or >32768)
+            throw new InvalidDataException("Set contextCapacity to a supported integer between 2048 and 32768.");
+        return context;
     }
 
     internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
@@ -135,6 +146,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             if(Number(status,"context_capacity")!=context)
                 throw new IOException("Native host did not allocate the requested "+context+" context.");
             session.historyProbe=status.GetValueOrDefault("history_probe")=="yes";
+            session.actionStop=status.GetValueOrDefault("lotus_action_stop")=="yes";
+            log("Protocol action stop: "+(session.actionStop?"enabled":"native EOS compatibility mode"));
             log("Exact native history admission: "+(session.historyProbe?"enabled":"unavailable; conservative compatibility mode"));
             if(Get(status,"kv_owner")!="rax_vmm")
                 throw new IOException("Elastic RAX KV unavailable: "+Get(status,"model_route")+" / "+Get(status,"kv_owner"));
@@ -225,6 +238,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             // probe neither evaluates tokens nor mutates the live session.
             // Never allow native history eviction to silently drop the task.
             byte[] Encode()=>JsonSerializer.SerializeToUtf8Bytes(history,HistoryJson);
+            int? admittedTokens=null;
             async Task<bool> Fits(byte[] bytes)
             {
                 if(bytes.Length>65536)return false;
@@ -236,7 +250,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     throw new IOException("Unexpected native history admission: "+Summary(line));
                 var fields=Fields(line);
                 Log("History admission: "+Get(fields,"tokens")+"/"+context+" tokens · fits="+Get(fields,"fits"));
-                return Get(fields,"fits")=="yes";
+                bool fits=Get(fields,"fits")=="yes";
+                admittedTokens=fits?checked((int)Number(fields,"tokens")):null;
+                return fits;
             }
             bool legacyRebase=!historyProbe&&history.Count>0&&lastContextTokens+Encoding.UTF8.GetByteCount(delta)+1024>=context;
             history.Add(new("user",history.Count==0?full:delta));
@@ -259,7 +275,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             Log($"Turn input: {Encoding.UTF8.GetByteCount(history[^1].content)} UTF-8 bytes · {history.Count} history messages.");
             var watch=Stopwatch.StartNew();
             output("\n\n── Native generation ──\n");
-            await child.StandardInput.WriteLineAsync(("stream_history 0 "+Convert.ToHexString(payload).ToLowerInvariant()).AsMemory(),ct);
+            await child.StandardInput.WriteLineAsync(((actionStop?"stream_history_action 0 ":"stream_history 0 ")+Convert.ToHexString(payload).ToLowerInvariant()).AsMemory(),ct);
             await child.StandardInput.FlushAsync(ct);
             using var streamed=new MemoryStream();
             var decoder=Encoding.UTF8.GetDecoder();
@@ -307,6 +323,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 if(Get(result,"stopped")!="yes")
                     throw new DevelopmentGenerationException("Native RAX did not reach natural stop; increase context or narrow the task.");
                 int promptTokens=checked((int)Number(result,"prompt_tokens"));
+                if(admittedTokens is int expected&&promptTokens!=expected)
+                    throw new IOException("Native history changed after exact admission; refusing action.");
                 int generated=checked((int)Number(result,"generated"));
                 int reused=checked((int)Number(result,"prefill_tokens_reused"));
                 if(promptTokens<=0||generated<0||promptTokens+generated>context||reused<0||reused>promptTokens)
