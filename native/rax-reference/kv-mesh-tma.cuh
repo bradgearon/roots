@@ -4,6 +4,7 @@
 // No new KV allocation, CPU wait or archive I/O in the decode kernel.
 #include "kv-mesh.cuh"
 #include "kv-mesh-memo.cuh"
+#include "kv-mesh-matrix.cuh"
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda/barrier>
@@ -30,9 +31,9 @@ struct Plan {
     CUtensorMap keys{},values{};
     Residency key_residency{},value_residency{};
     int group=1,tile=0;
-    bool key_head_first=false,value_head_first=false,mma=false;
+    bool key_head_first=false,value_head_first=false,mma=false,matrix_value=false;
 };
-struct Counters { unsigned long long bulk=0, guarded=0, mma=0, masked_rows=0, masked_bulk=0; };
+struct Counters { unsigned long long bulk=0, guarded=0, mma=0, masked_rows=0, masked_bulk=0, value_mma=0; };
 struct MapStats { std::uint64_t hits=0,encodes=0; };
 namespace detail {
 // The driver type's alignment has varied between toolkit releases and
@@ -132,50 +133,6 @@ template<int D,bool Quant> __device__ __forceinline__ float component(const unsi
             float(reinterpret_cast<const std::int8_t*>(b+2)[d%32]);
     }
 }
-// Native warp tensor scoring: A is a 16-token K tile, B is up to
-// eight Q columns (unused columns zero). Split F32 Q into two F16
-// components rather than silently discarding its low bits. Accumulate
-// the two products independently in F32. This is a distinct numerical
-// route and must pass model parity; the scalar route remains available.
-__device__ __forceinline__ void mma_pair(float (&c)[4],unsigned a0,unsigned a1,unsigned a2,unsigned a3,
-        unsigned b0,unsigned b1){
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3])
-        : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
-}
-template<int D,int Tile>
-__device__ __forceinline__ void mma_scores(const unsigned char* k,const __half* qhi,const __half* qlo,
-        int group,int lane,float* scores){
-    const int g=lane>>2,c=2*(lane&3);
-    const auto* key=reinterpret_cast<const __half*>(k);
-    float hi[4]={},lo[4]={};
-    #pragma unroll 2
-    for(int d=0;d<D;d+=16){
-        const auto* ka=key+g*D+d+c;
-        const unsigned a0=*reinterpret_cast<const unsigned*>(ka);
-        const unsigned a2=*reinterpret_cast<const unsigned*>(ka+8);
-        unsigned a1=0,a3=0;
-        if constexpr(Tile==16){
-            a1=*reinterpret_cast<const unsigned*>(ka+8*D);
-            a3=*reinterpret_cast<const unsigned*>(ka+8*D+8);
-        }
-        unsigned b0=0,b1=0,b2=0,b3=0;
-        if(g<group){
-            const auto* h=qhi+g*D+d+c;
-            const auto* l=qlo+g*D+d+c;
-            b0=*reinterpret_cast<const unsigned*>(h);b1=*reinterpret_cast<const unsigned*>(h+8);
-            b2=*reinterpret_cast<const unsigned*>(l);b3=*reinterpret_cast<const unsigned*>(l+8);
-        }
-        mma_pair(hi,a0,a1,a2,a3,b0,b1);
-        mma_pair(lo,a0,a1,a2,a3,b2,b3);
-    }
-    #pragma unroll
-    for(int i=0;i<4;++i){
-        const int row=g+(i>=2?8:0),head=c+(i&1);
-        if(row<Tile&&head<group)scores[head*Tile+row]=hi[i]+lo[i];
-    }
-}
 // Conservative physical span proof: for interleaved views this includes
 // the gaps between rows, which can reject a safe tile but cannot admit an
 // unmapped page. No host pointers or query-dependent residency snapshots.
@@ -267,6 +224,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int Row=Quant?(D/32)*q8_block_bytes:2*D;
+    constexpr bool ValueMma=Mma&&!Quant&&D==128&&Tile==16;
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
     __shared__ alignas(128) unsigned char keys[2][Tile*Row];
     __shared__ alignas(128) unsigned char values[2][Tile*Row];
@@ -284,6 +242,14 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     __shared__ unsigned visible_rows[2];
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
     __shared__ float matrix_scores[2][Mma?4*Tile:1];
+    __shared__ alignas(Barrier) unsigned char weights_storage[(ValueMma?2:1)*sizeof(Barrier)];
+    __shared__ alignas(Barrier) unsigned char integrated_storage[(ValueMma?2:1)*sizeof(Barrier)];
+    auto* weights_ready=reinterpret_cast<Barrier*>(weights_storage);
+    auto* integrated=reinterpret_cast<Barrier*>(integrated_storage);
+    __shared__ __align__(4) __half weights_hi[2][ValueMma?4*16:1],weights_lo[2][ValueMma?4*16:1];
+    __shared__ float value_result[2][ValueMma?4*D:1];
+    __shared__ int weight_bad[2][ValueMma?4:1],value_ok[2];
+    unsigned value_phase[2]={0,0};
     __shared__ memo::Digest row_digests[MemoEnabled?memo::max_rows:1],
         chunks[MemoEnabled?64:1],roots[MemoEnabled?8:1],memo_key,memo_content;
     __shared__ memo::Record* memo_record;
@@ -395,7 +361,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                 memo::VectorWords key;key.word(0x544d4132u);key.digest(memo_content);
                 key.word(unsigned(group));key.word(unsigned(h0));key.word(Tile);
                 key.word(__float_as_uint(p.scale));key.word(__float_as_uint(p.softcap));
-                key.word(Mma);key.word(matrix_ok);
+                key.word(Mma);key.word(matrix_ok);key.word(p.matrix_value);
                 for(int first=begin;first<end;first+=Tile){
                     const bool full=end-first>=Tile;
                     int visible=full?Tile:0;
@@ -456,6 +422,12 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         if constexpr(Mma){
             ::new (static_cast<void*>(scored_storage)) Barrier(1);
             ::new (static_cast<void*>(scored_storage+sizeof(Barrier))) Barrier(1);
+        }
+        if constexpr(ValueMma) if(p.matrix_value&&group==4){
+            ::new (static_cast<void*>(weights_storage)) Barrier(group);
+            ::new (static_cast<void*>(weights_storage+sizeof(Barrier))) Barrier(group);
+            ::new (static_cast<void*>(integrated_storage)) Barrier(1);
+            ::new (static_cast<void*>(integrated_storage+sizeof(Barrier))) Barrier(1);
         }
         ptx::fence_proxy_async(ptx::space_shared);
     }
@@ -528,17 +500,73 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                 if(lane==r)score=(p.softcap>0?p.softcap*tanhf(dot*(p.scale/p.softcap)):dot*p.scale)+bias;
             }
             }
+            float w=0;
+            bool accumulate=false;
             if(__any_sync(0xffffffffu,isnan(score)||score==CUDART_INF_F))l=CUDART_NAN_F;
             else if(__any_sync(0xffffffffu,score!=-CUDART_INF_F)&&!isnan(l)){
                 float mx=score;
                 for(int offset=16;offset>0;offset>>=1)mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,offset));
                 const float next=l==0?mx:fmaxf(m,mx);
-                const float w=score==-CUDART_INF_F?0.0f:expf(score-next);
+                w=score==-CUDART_INF_F?0.0f:expf(score-next);
                 float mass=w;
                 for(int offset=16;offset>0;offset>>=1)mass+=__shfl_xor_sync(0xffffffffu,mass,offset);
                 const float a=l==0?0.0f:m==next?1.0f:expf(m-next);
                 #pragma unroll
                 for(int j=0;j<D/32;++j)o[j]*=a;
+                l=fmaf(a,l,mass);m=next;accumulate=true;
+            }
+            bool matrix_integrated=false;
+            if constexpr(ValueMma) if(p.matrix_value&&group==4&&use_mma&&visible==0xffffu){
+                // All four query warps publish their normalized tile
+                // weights, including zeros for an inactive/invalid state.
+                // Separate per-slot phases count only admitted full tiles.
+                const unsigned phase=value_phase[slot]&1u;
+                bool bad=false;
+                if(lane<Tile){
+                    const __half hi=__float2half_rn(w);
+                    const __half lo=__float2half_rn(w-__half2float(hi));
+                    const float reconstructed=__half2float(hi)+__half2float(lo);
+                    // Never round a nonzero weight all the way to zero.
+                    // Keep the scalar route for poorly represented tails.
+                    bad=w!=0&&(reconstructed==0||
+                        fabsf(reconstructed-w)>fmaxf(1.0e-8f,1.0e-4f*w));
+                    weights_hi[slot][warp*Tile+lane]=hi;
+                    weights_lo[slot][warp*Tile+lane]=lo;
+                }
+                const bool bad_weights=__any_sync(0xffffffffu,bad);
+                if(lane==0)weight_bad[slot][warp]=bad_weights;
+                __syncwarp();
+                if(lane==0)(void)weights_ready[slot].arrive();
+                if(warp==0){
+                    while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
+                            cuda::device::barrier_native_handle(weights_ready[slot]),phase)){}
+                    // Finite V is required: scalar integration deliberately
+                    // skips zero-weight values even when they are NaN/Inf.
+                    const auto* v=reinterpret_cast<const __half*>(values[slot]);
+                    bool invalid=weight_bad[slot][0]||weight_bad[slot][1]||
+                        weight_bad[slot][2]||weight_bad[slot][3];
+                    for(int i=lane;i<Tile*D;i+=32)
+                        invalid|=!isfinite(__half2float(v[i]));
+                    const bool ok=!__any_sync(0xffffffffu,invalid);
+                    if(ok)mma_values<D>(values[slot],weights_hi[slot],weights_lo[slot],
+                        group,lane,value_result[slot]);
+                    if(lane==0){
+                        value_ok[slot]=ok;
+                        if(ok&&counters)atomicAdd(&counters->value_mma,1ull);
+                    }
+                    __syncwarp();
+                    if(lane==0)(void)integrated[slot].arrive();
+                }
+                while(!ptx::mbarrier_try_wait_parity(ptx::sem_acquire,ptx::scope_cta,
+                        cuda::device::barrier_native_handle(integrated[slot]),phase)){}
+                matrix_integrated=value_ok[slot]!=0;
+                if(accumulate&&matrix_integrated){
+                    #pragma unroll
+                    for(int j=0;j<D/32;++j)o[j]+=value_result[slot][warp*D+j*32+lane];
+                }
+                ++value_phase[slot];
+            }
+            if(accumulate&&!matrix_integrated){
                 #pragma unroll
                 for(int r=0;r<Tile;++r){
                     const float wv=__shfl_sync(0xffffffffu,w,r);
@@ -549,7 +577,6 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
                     #pragma unroll
                     for(int j=0;j<D/32;++j)o[j]=fmaf(wv,component<D,Quant>(row,j*32+lane),o[j]);
                 }
-                l=fmaf(a,l,mass);m=next;
             }
         }
         // Warp retirement is independent of the other slot. The warp
@@ -565,6 +592,10 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         ready[0].~Barrier();ready[1].~Barrier();
         retired[0].~Barrier();retired[1].~Barrier();
         if constexpr(Mma){scored[0].~Barrier();scored[1].~Barrier();}
+        if constexpr(ValueMma) if(p.matrix_value&&group==4){
+            weights_ready[0].~Barrier();weights_ready[1].~Barrier();
+            integrated[0].~Barrier();integrated[1].~Barrier();
+        }
     }
     if constexpr(MemoEnabled) if(memo_record){
         // The lock is owned for this miss until every output lane has
@@ -667,11 +698,12 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
         const auto status=cudaGetLastError();if(status!=cudaSuccess)return status;
     }
     // Ordinary decode should not reserve fingerprint/memo shared memory.
+    Params args=p;args.matrix_value=plan.matrix_value;
     if((table.records&&table.stats&&table.slots)||trace)
-        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,args,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
     else
-        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group),false),0,stream>>>(maps,p,
+        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group),false),0,stream>>>(maps,args,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
@@ -700,7 +732,7 @@ inline bool prepare(const Params& p,Plan& plan,bool mma=false){
         {unsigned(p.tokens),unsigned(p.heads),unsigned(p.key_heads),unsigned(p.dk),unsigned(p.dv)},
         {unsigned(caps.sms),32,unsigned(caps.shared),true,mma},quant);
     Plan next{};next.group=int(tiles.group);next.tile=int(tiles.rows);
-    next.mma=tiles.matrix_score;
+    next.mma=tiles.matrix_score;next.matrix_value=tiles.matrix_value;
     const auto key=[&](const View& v){return detail::MapKey{v.data,v.token_stride,v.head_stride,device,p.tokens,p.key_heads,row,next.tile};};
     if(!detail::encode(key(p.k),next.keys,next.key_head_first)||
        !detail::encode(key(p.v),next.values,next.value_head_first))return false;

@@ -44,6 +44,7 @@ struct Params {
     float scale,softcap;
     // Optional device directory produced on this query's ordered stream.
     roots::rax2::mesh::services::VisibilityRange* visibility=nullptr;
+    bool matrix_value=false;
 };
 
 inline int segment_count(int tokens,int heads,int dv,int sms) {

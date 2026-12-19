@@ -14,7 +14,7 @@ struct Capabilities {
 };
 struct TilePlan {
     unsigned group=1,rows=0,slots=2,consumer_warps=0,threads=0;
-    bool matrix_score=false;
+    bool matrix_score=false,matrix_value=false;
 };
 inline constexpr unsigned query_group(unsigned ratio)noexcept{
     return !ratio?1:ratio<=4?ratio:ratio%4==0?4:ratio%2==0?2:1;
@@ -42,6 +42,10 @@ inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant)noexcept{
     // by warp width and a conservative 32 KiB K/V double-buffer budget.
     p.matrix_score=c.matrix_score&&!quant;
     p.rows=g.width==512&&!quant?8:16;
+    // Four heads share a single value matrix. Bound extra shared
+    // memory to the 128-wide first implementation.
+    p.matrix_value=p.matrix_score&&p.group==4&&g.width==128&&g.value_width==128&&
+        c.shared_bytes>=32768;
     const auto budget=std::min(c.shared_bytes?c.shared_bytes:32768u,32768u);
     if(!p.matrix_score&&!quant&&g.width<=128&&g.tokens>=2048&&
         std::uint64_t(32)*row_bytes(g.width,quant)*2*p.slots<=budget)

@@ -35,6 +35,7 @@ struct roots_kv_vmm_head_sample {
 using roots_kv_vmm_sample_visitor=void(*)(void*,const roots_kv_vmm_head_sample&);
 struct roots_kv_vmm_activity_stats {
     std::uint64_t bulk_tiles=0,guarded_tiles=0,mma_tiles=0,masked_rows=0,enabled_buffers=0,masked_bulk_tiles=0;
+    std::uint64_t value_mma_tiles=0;
 };
 
 extern "C" {

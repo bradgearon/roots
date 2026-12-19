@@ -61,7 +61,7 @@ void main(){
             float n=0.0;
             if(d<p.dv)for(uint i=gl_SubgroupID;i<p.segments;i+=4u)
                 if(factors[i]!=0.0)n=fma(factors[i],partial[base+i*(p.dv+2u)+2u+d],n);
-            numerator[lane]=n;
+            numerator[gl_SubgroupID*32u+gl_SubgroupInvocationID]=n;
             barrier();
             if(gl_SubgroupID==0u&&d<p.dv){
                 uint j=gl_SubgroupInvocationID;

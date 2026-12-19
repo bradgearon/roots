@@ -362,7 +362,8 @@ extern "C" roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv
         roots::rax2::kv_mesh::tma::Counters value{};
         CUDA_CHECK(cudaMemcpy(&value,b->attention_activity,sizeof(value),cudaMemcpyDeviceToHost));
         total.bulk_tiles+=value.bulk;total.guarded_tiles+=value.guarded;total.masked_bulk_tiles+=value.masked_bulk;
-        total.mma_tiles+=value.mma;total.masked_rows+=value.masked_rows;++total.enabled_buffers;
+        total.mma_tiles+=value.mma;total.value_mma_tiles+=value.value_mma;
+        total.masked_rows+=value.masked_rows;++total.enabled_buffers;
     }
     if(previous>=0)ggml_cuda_set_device(previous);
     return total;

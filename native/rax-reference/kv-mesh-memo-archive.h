@@ -34,7 +34,7 @@ public:
         if(!slots_)throw std::invalid_argument("native segment memo budget");
         // Preserve SHA-era archives; their keys cannot be converted
         // without the original input bytes.
-        const auto key=model+"|native-tma-recursive-v3-tree-4way|"+fingerprint_contract+
+        const auto key=model+"|native-tma-recursive-v4-value-mma-4way|"+fingerprint_contract+
             "|"+std::to_string(slots_)+"|"+std::to_string(sizeof(Record));
         roots::mobile::Sha256 sha;sha.add(key.data(),key.size());const auto id=sha.finish();
         try{
