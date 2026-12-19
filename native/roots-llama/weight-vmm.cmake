@@ -129,6 +129,7 @@ set(rax_fuse_new [=[                // Native QKV materializes all producer outp
                 // and attention consumers and their stream dependencies.
                 if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_qkv &&
                     cuda_ctx->device == 0 && cuda_ctx->curr_stream_no == 0 && !is_concurrent_event_active &&
+                    stream_ctx.concurrent_events.empty() &&
                     node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
                     const int consumed=roots_rax_current->claim_qkv(roots_rax_current->user,
                         ggml_backend_cuda_buffer_type(cuda_ctx->device), cgraph->nodes+i,
