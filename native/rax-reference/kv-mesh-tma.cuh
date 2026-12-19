@@ -234,7 +234,7 @@ __device__ __forceinline__ void supply(const Params& p,const void* km,const void
 }
 #endif
 
-template<int D,bool Quant,int Tile,bool Mma=false>
+template<int D,bool Quant,int Tile,bool Mma=false,bool MemoEnabled=true>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
         bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr,
         memo::Table table,memo::Trace* trace,memo::RowCache row_cache){
@@ -247,7 +247,8 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     __shared__ int bulk[2],first_visible,last_visible;
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
     __shared__ float matrix_scores[2][Mma?4*Tile:1];
-    __shared__ memo::Digest row_digests[memo::max_rows],chunks[64],roots[8],memo_key,memo_content;
+    __shared__ memo::Digest row_digests[MemoEnabled?memo::max_rows:1],
+        chunks[MemoEnabled?64:1],roots[MemoEnabled?8:1],memo_key,memo_content;
     __shared__ memo::Record* memo_record;
     __shared__ int memo_hit;
     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
@@ -302,11 +303,13 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     // content identity excludes Q but includes native masks and row bits.
     // SHA is evaluated only for bounded nonempty segments; unknown
     // residency keeps the original visible-only access contract.
-    if(threadIdx.x==0){memo_record=nullptr;memo_hit=0;}
-    __syncthreads();
-    const bool can_hash=end>begin&&end-begin<=int(memo::max_rows)&&
+    if constexpr(MemoEnabled){
+        if(threadIdx.x==0){memo_record=nullptr;memo_hit=0;}
+        __syncthreads();
+    }
+    const bool can_hash=MemoEnabled&&end>begin&&end-begin<=int(memo::max_rows)&&
         ((table.records&&table.stats&&table.slots)||trace);
-    if(can_hash){
+    if constexpr(MemoEnabled) if(can_hash){
         bool hashed=false,reused=false;
         const unsigned tid=threadIdx.x,rows=unsigned(end-begin),row_chunks=(rows+7)/8;
         if(tid<rows)hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(tid),blockIdx.x,row_cache,row_digests[tid],reused);
@@ -390,7 +393,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             __syncthreads();
         }
     }
-    if(memo_hit){
+    if(MemoEnabled&&memo_hit){
         if(active){
             const auto* state=memo_record->state[warp];m=state[0];l=state[1];
             #pragma unroll
@@ -503,7 +506,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         retired[0].~Barrier();retired[1].~Barrier();
         if constexpr(Mma){scored[0].~Barrier();scored[1].~Barrier();}
     }
-    if(memo_record){
+    if constexpr(MemoEnabled) if(memo_record){
         // The lock is owned for this miss until every output lane has
         // published. A racing CTA computes independently, never waits.
         if(active){
@@ -522,12 +525,12 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         }
     }
     }
-    if(trace&&threadIdx.x==0&&blockIdx.x==0&&blockIdx.y==0){
+    if constexpr(MemoEnabled) if(trace&&threadIdx.x==0&&blockIdx.x==0&&blockIdx.y==0){
         trace->heads=p.heads;trace->key_heads=p.key_heads;trace->width=D;
         trace->segments=p.segments;trace->tokens=p.tokens;
     }
     if(!active)return;
-    if(trace&&lane==0){
+    if constexpr(MemoEnabled) if(trace&&lane==0){
         auto& s=trace->samples[std::size_t(h)*memo::trace_segments+seg];
         s.begin=unsigned(begin);s.end=unsigned(end);s.valid=can_hash&&!Quant;
         for(unsigned i=0;i<4;++i)s.visible[i]=0;
@@ -599,8 +602,13 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
     TensorMapPair maps{};
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
-    evaluate<D,Quant,Tile,Mma><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
-        plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
+    // Ordinary decode should not reserve SHA/memo shared memory.
+    if((table.records&&table.stats&&table.slots)||trace)
+        evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
+            plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,table,trace,row_cache);
+    else
+        evaluate<D,Quant,Tile,Mma,false><<<dim3(p.heads/plan.group,p.segments),128,0,stream>>>(maps,p,
+            plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
     merge<D><<<p.heads,32,0,stream>>>(p,partial);

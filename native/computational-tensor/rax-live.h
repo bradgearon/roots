@@ -164,8 +164,7 @@ template<class Owner> class BasicRaxLive {
         const auto* w=t->src[0];const auto* x=t->src[1];const auto* ids=t->src[2];
         if(!w||!x||!ids||roots_rct_omitted(w)||w->view_src||w->op!=GGML_OP_NONE||
            x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||ids->type!=GGML_TYPE_I32)return false;
-        if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q5_K&&w->type!=GGML_TYPE_Q6_K&&
-           w->type!=GGML_TYPE_Q8_0&&w->type!=GGML_TYPE_Q5_0)return false;
+        if(!roots::rax2::runtime::routed_quant_supported(unsigned(w->type)))return false;
         for(unsigned i=3;i<GGML_MAX_SRC;++i)if(t->src[i])return false;
         if(w->ne[0]<=0||w->ne[0]>65536||w->ne[1]<=0||w->ne[1]>65536||w->ne[2]<=0||w->ne[2]>1024||w->ne[3]!=1||
            x->ne[0]!=w->ne[0]||x->ne[2]!=1||x->ne[3]!=1||
@@ -182,7 +181,7 @@ template<class Owner> class BasicRaxLive {
             return base&&ptr>=base&&ptr-base<=n&&ggml_nbytes(a)<=n-(ptr-base);
         };
         if(!owned(w)||!owned(x)||!owned(ids)||!owned(t))return false;
-        const auto route=(w->type==GGML_TYPE_Q4_K||w->type==GGML_TYPE_Q5_K)?Route::q8_1_shared:Route::q8_1_ordered;
+        const auto route=roots::rax2::runtime::routed_quant_route(unsigned(w->type));
         if(!roots::rax2::runtime::prepare_routed(p,unsigned(w->type),unsigned(w->ne[1]),unsigned(w->ne[0]),
                 unsigned(w->ne[2]),unsigned(ids->ne[0]),unsigned(x->ne[1]),route))return false;
         if(p.workspace_bytes>routed_work_bytes_||p.output_bytes>routed_shadow_bytes_||p.slots>1024||

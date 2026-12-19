@@ -85,7 +85,8 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
-    std::vector<unsigned char> restored_record_slots_;
+    std::vector<unsigned char> restored_record_slots_,operation_persisted_;
+    bool audit_queued_=false;
     std::vector<std::uint64_t> operation_slot_turn_;
     std::uint64_t operation_turn_=0,live_operation_records_=0,prior_turn_hits_=0,new_operation_slots_=0,operation_overwrites_=0;
     std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
@@ -356,7 +357,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=adaptive_cross_request decode_full_table_admission=one_in_eight_candidates overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=adaptive_cross_request decode_full_table_admission=one_in_eight_candidates disk_admission=prefill_or_exact_reuse overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -383,7 +384,7 @@ public:
     void begin_token()override{
         need(!active_,"previous mapped token not retired");
         service_promotions(true);
-        active_=true;compute_=nullptr;std::fill(seen_.begin(),seen_.end(),0);
+        active_=true;compute_=nullptr;audit_queued_=false;std::fill(seen_.begin(),seen_.end(),0);
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
         // Exact memo participates in every real routed projection.
         // Only qualification can deliberately select the independent
@@ -594,14 +595,20 @@ public:
         // fabric lookup at this graph boundary. All selected IDs have
         // a valid mapped host or device entry.
     }
-    void finish_token()override{
+    void queue_token_audit()override{
+        if(audit_queued_)return;
         need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),
             "mapped token coverage");
-        const auto begin=Clock::now();
-        // Called only after llama_synchronize on the owning context.
-        // One contiguous status/ID read for the entire token.
+        // Queue the status copy before the model's retirement fence.
         ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_));
-        ck(cudaStreamSynchronize(compute_));
+        audit_queued_=true;
+    }
+    void finish_token()override{
+        const auto begin=Clock::now();
+        queue_token_audit();
+        const auto status=cudaStreamQuery(compute_);
+        if(status==cudaErrorNotReady)ck(cudaStreamSynchronize(compute_));
+        else ck(status);
         if(partial_trial_)for(auto& bank:partial_banks_)if(bank.view.data){
             float ms=0;ck(cudaEventElapsedTime(&ms,bank.begin,bank.end));
             if(partial_trial_==1){bank.baseline+=ms;++bank.baseline_calls;}
@@ -641,12 +648,21 @@ public:
                         learned=operation_turn_;
                     }
                 }
+                if(request_active_&&record<catalog_.operation_memo_slots&&persistent_&&!operation_persisted_.empty()){
+                    const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
+                    if(!memo_hit){
+                        // Drop stale unsnapshotted dirty markers, not the
+                        // older disk payload. Only proven reuse replaces it.
+                        dirty_records_.erase(index);
+                        operation_persisted_[index]=0;
+                    }
+                    if((memo_hit||memo_prefill_)&&!operation_persisted_[index]){
+                        dirty_records_.insert(index);operation_persisted_[index]=1;
+                    }
+                }
                 if(request_active_&&!memo_hit){
                     if(record==catalog_.operation_memo_slots)++operation_admission_rejections_;
-                    else{
-                        ++operation_stores_;
-                        if(persistent_)dirty_records_.insert(i*std::size_t(catalog_.operation_memo_slots)+record);
-                    }
+                    else ++operation_stores_;
                 }
             }
             for(std::size_t j=0;j<slots;++j){
@@ -729,7 +745,7 @@ public:
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
-        restored_record_slots_.clear();
+        restored_record_slots_.clear();operation_persisted_.clear();
         operation_slot_turn_.clear();live_operation_records_=0;
         if(operation_scores_){
             ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*8));
@@ -747,8 +763,11 @@ public:
         const auto populated=roots::rax2::operation_memo::restore_metadata(operation_host_,count,stride,metadata.data());
         if(persistent_)persistent_->load_operation_heat(metadata);
         operation_slot_turn_.assign(count,UINT64_MAX);
+        operation_persisted_.assign(count,0);
         live_operation_records_=populated;
-        for(std::size_t i=0;i<count;++i)if(metadata[count+i])operation_slot_turn_[i]=0;
+        for(std::size_t i=0;i<count;++i)if(metadata[count+i]){
+            operation_slot_turn_[i]=0;operation_persisted_[i]=1;
+        }
         if(std::string_view(phase)!="pool_bind"){
             restored_record_slots_.assign(count,0);
             for(std::size_t i=0;i<count;++i)restored_record_slots_[i]=metadata[count+i]!=0;
@@ -1069,7 +1088,13 @@ public:
             for(std::size_t i=0;i<count;++i)
                 metadata[i]=roots::rax2::operation_memo::retire_priority(metadata[i]);
             ck(cudaMemcpy(operation_scores_,metadata.data(),count*4,cudaMemcpyHostToDevice));
-            if(persistent_)persistent_->save_operation_heat(metadata);
+            if(persistent_){
+                if(operation_persisted_.size()==count)
+                    for(std::size_t i=0;i<count;++i)if(!operation_persisted_[i]){
+                        metadata[i]=0;metadata[count+i]=0;
+                    }
+                persistent_->save_operation_heat(metadata);
+            }
         }
         if(!catalog_.adaptive_backfill)return;
         if(ready_){

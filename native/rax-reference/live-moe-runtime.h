@@ -206,7 +206,8 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                     ne[2]<=0||ne[2]>rt::max_routed_experts||ne[3]!=1)continue;
                 const auto vectors=inventory::vectors(role,slots);
                 rt::RoutedPlan p{};
-                const auto route=(type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K)?rt::Route::q8_1_shared:rt::Route::q8_1_ordered;
+                if(!rt::routed_quant_supported(type))continue;
+                const auto route=rt::routed_quant_route(type);
                 if(!rt::prepare_routed(p,type,unsigned(ne[1]),unsigned(ne[0]),unsigned(ne[2]),slots,vectors,route)||
                     p.matrix.weight_bytes!=gguf_get_tensor_size(meta.get(),index))continue;
                 auto& count=extra[{unsigned(role),type,p.matrix.rows,p.matrix.cols,p.matrix.experts,slots,vectors}];
@@ -389,6 +390,7 @@ struct Executor {
      virtual void memo_prefill(bool){}
      virtual void begin_token(){}
     virtual void execute(const Spec&,ggml_backend_t,ggml_tensor*,const rt::RoutedPlan&)=0;
+    virtual void queue_token_audit(){}
     virtual void finish_token(){}
 };
 class Cache final:public Executor{
@@ -693,7 +695,9 @@ public:
             roots::rax2::cognition::bridges::native_capture(true));
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
-        auto status=llama_decode(ctx,llama_batch_get_one(&token,1));llama_synchronize(ctx);
+        auto status=llama_decode(ctx,llama_batch_get_one(&token,1));
+        if(status==0&&!failure_&&cache_)cache_->queue_token_audit();
+        llama_synchronize(ctx);
         if(failure_)std::rethrow_exception(failure_);
         capture.check();
         need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),

@@ -27,6 +27,14 @@ struct Plan {
 // of experts in an immutable bank or projections in a model.
 inline constexpr std::uint32_t max_routed_experts=std::uint32_t(INT32_MAX);
 inline constexpr std::uint32_t max_routed_slots=65535u;
+// Common arithmetic capability; live layout and backend ownership
+// remain independent admission checks.
+inline constexpr bool routed_quant_supported(std::uint32_t type) noexcept {
+    return type==6||type==8||type==12||type==13||type==14;
+}
+inline constexpr Route routed_quant_route(std::uint32_t type) noexcept {
+    return type==12||type==13?Route::q8_1_shared:Route::q8_1_ordered;
+}
 inline constexpr bool plan_shared_policy(Route r){return r==Route::q8_1_shared||r==Route::q8_1_paired;}
 inline constexpr bool plan_q8_policy(Route r){return r==Route::q8_1_compat||r==Route::q8_1_ordered||plan_shared_policy(r);}
 inline bool prepare_plan(Plan& out,std::uint32_t type,std::uint32_t rows,std::uint32_t cols,std::uint32_t experts,Route route) noexcept {
@@ -42,7 +50,7 @@ inline bool prepare_plan(Plan& out,std::uint32_t type,std::uint32_t rows,std::ui
        (route!=Route::fp32&&route!=Route::digit8&&route!=Route::digit8_residual&&!plan_q8_policy(route)))return false;
     if(plan_shared_policy(route)&&type!=12&&type!=13)return false;
     if(plan_q8_policy(route)){
-        if(type!=6&&type!=8&&type!=12&&type!=13&&type!=14)return false;
+        if(!routed_quant_supported(type))return false;
         gw=32;
     }
     std::uint64_t one=std::uint64_t(rows)*(cols/block)*stride;

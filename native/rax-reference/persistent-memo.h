@@ -457,7 +457,7 @@ public:
     }
     struct RestoreReport {
         std::uint64_t indexed=0,rejected=0,unreadable_index_words=0;
-        std::uint64_t read_calls=0,payload_read_bytes=0;
+        std::uint64_t read_calls=0,payload_read_bytes=0,deferred=0;
         double read_ms=0,integrity_ms=0;
     };
     template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
@@ -494,14 +494,20 @@ public:
         }
         return restored;
     }
-    std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr){
+    std::uint64_t restore_operations(void* dst,RestoreReport* report=nullptr,
+            std::uint64_t budget=UINT64_MAX,const std::vector<std::uint32_t>* heat=nullptr){
         if(report)*report={};
         if(!dst||!h_[2])return 0;
         // Read the compact slot index once, then schedule independent
         // contiguous payload ranges. The archive stays exclusively owned
         // and GPU consumers cannot see the slab until every reader joins.
-        constexpr std::uint64_t block_bytes=8ull*1024*1024;
         const auto stride=h_[3];
+        // Pinned host allocations need not be zero-filled. Explicitly
+        // invalidate empty, truncated and deferred slots before publication.
+        auto* slab=static_cast<std::uint8_t*>(dst);
+        for(std::uint64_t i=0;i<h_[2];++i)std::memset(slab+std::size_t(i*stride),0,4);
+        const bool bounded=budget/stride<h_[2];
+        const std::uint64_t block_bytes=bounded?1024ull*1024:8ull*1024*1024;
         const auto block=std::min<std::uint64_t>(4096,std::max<std::uint64_t>(1,block_bytes/stride));
         const auto file_bytes=file_.size();
         const auto index_present=file_bytes>h_[6]?file_bytes-h_[6]:0;
@@ -514,6 +520,39 @@ public:
         if(!file_.read(h_[6],index.data(),index.size()*8)){
             if(report)report->unreadable_index_words+=available;
             return 0;
+        }
+        std::vector<unsigned char> selected;
+        if(bounded){
+            // Prioritize small contiguous IO blocks by observed reuse.
+            // Heat is advisory; it never authorizes a numerical hit.
+            struct Rank{std::uint64_t block,records,hot,recent,tie;};
+            const auto blocks=1+(available-1)/block;
+            selected.resize(std::size_t(blocks),0);
+            std::vector<Rank> ranked;ranked.reserve(std::size_t(blocks));
+            const bool known=heat&&h_[2]<=SIZE_MAX/2&&heat->size()==std::size_t(h_[2])*2;
+            for(std::uint64_t b=0;b<blocks;++b){
+                Rank r{b,0,0,0,(b+1)*11400714819323198485ull};
+                const auto first=b*block,end=first+std::min(block,available-first);
+                for(auto i=first;i<end;++i)if(index[std::size_t(i)]&&i<complete_payloads){
+                    ++r.records;
+                    if(known&&(*heat)[std::size_t(h_[2]+i)]){
+                        const auto score=(*heat)[std::size_t(i)];
+                        r.hot+=(score&0x80000000u)!=0;
+                        if(score&0x0fffffffu)r.recent+=4-((score>>28)&3u);
+                    }
+                }
+                if(r.records)ranked.push_back(r);
+            }
+            std::sort(ranked.begin(),ranked.end(),[](const Rank& a,const Rank& b){
+                if(a.hot!=b.hot)return a.hot>b.hot;
+                if(a.recent!=b.recent)return a.recent>b.recent;
+                return a.tie<b.tie;
+            });
+            auto left=budget/stride;
+            for(const auto& r:ranked)if(r.records<=left){selected[std::size_t(r.block)]=1;left-=r.records;}
+            if(report)for(std::uint64_t i=0;i<available;++i)
+                if(index[std::size_t(i)]&&i<complete_payloads&&!selected[std::size_t(i/block)])
+                    ++report->deferred;
         }
         const auto workers=unsigned(std::min<std::uint64_t>({
             4,std::max(1u,std::thread::hardware_concurrency()),
@@ -532,6 +571,13 @@ public:
                 const auto first=next.fetch_add(block);
                 if(first>=available)break;
                 const auto count=std::min(block,available-first);
+                if(bounded&&!selected[std::size_t(first/block)]){
+                    for(std::uint64_t i=0;i<count;++i)if(index[first+i]){
+                        ++result.report.indexed;
+                        if(first+i>=complete_payloads)++result.report.rejected;
+                    }
+                    continue;
+                }
                 std::fill(readable.begin(),readable.end(),0);
                 for(std::uint64_t i=0;i<count;){
                     if(!index[first+i]||first+i>=complete_payloads){++i;continue;}
@@ -584,7 +630,8 @@ public:
         std::cout<<"rax_operation_restore_pipeline=yes workers="<<workers
             <<" block_records="<<block<<" block_bytes="<<block*stride
             <<" checksum_workers="<<workers<<" independent_readers="<<independent.load()
-            <<" io_serialized="<<(independent.load()==workers?"no":independent.load()?"fallback_only":"yes")<<std::endl;
+            <<" io_serialized="<<(independent.load()==workers?"no":independent.load()?"fallback_only":"yes")
+            <<" restore_budget_bytes="<<budget<<" bounded_working_set="<<(bounded?"yes":"no")<<std::endl;
         return restored;
     }
     void kv(std::uint64_t key,const Bytes& data){
@@ -928,7 +975,7 @@ class Store {
     static constexpr std::size_t queue_limit=IndexedArchive::max_payload;
     static constexpr std::size_t operation_queue_limit=256ull*1024*1024;
     fs::path path_;
-    std::uint64_t records_,record_bytes_,kv_cap_,profile_cap_;
+    std::uint64_t records_,record_bytes_,kv_cap_,profile_cap_,restore_budget_;
     std::unique_ptr<IndexedArchive> archive_;
     std::mutex mutex_,archive_mutex_;
     std::condition_variable cv_;
@@ -1025,8 +1072,9 @@ class Store {
 public:
     Store(fs::path dir,std::uint64_t records,std::uint64_t record_bytes,std::uint64_t kv_cap,
           std::uint64_t profile_cap=queue_limit,std::string_view identity={},std::uint64_t source_bytes=0,
-          const fs::path& explicit_archive={},std::size_t queue_budget=queue_limit):
-        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap),
+          const fs::path& explicit_archive={},std::size_t queue_budget=queue_limit,
+          std::uint64_t restore_budget=UINT64_MAX):
+        records_(records),record_bytes_(record_bytes),kv_cap_(kv_cap),profile_cap_(profile_cap),restore_budget_(restore_budget),
         queue_budget_(std::clamp<std::size_t>(queue_budget,32,records?operation_queue_limit:queue_limit)){
         const std::uint16_t endian_probe=1;
         if(*reinterpret_cast<const std::uint8_t*>(&endian_probe)!=1)
@@ -1055,9 +1103,12 @@ public:
     void restore_operations(void* dst){
         {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return failed_||queued_==0;});}
         std::lock_guard archive_lock(archive_mutex_);
-        op_restored_=archive_->restore_operations(dst,&op_restore_report_);
+        std::vector<std::uint32_t> heat;
+        if(records_&&record_bytes_&&restore_budget_/record_bytes_<records_)read_operation_heat(heat);
+        op_restored_=archive_->restore_operations(dst,&op_restore_report_,restore_budget_,heat.empty()?nullptr:&heat);
         std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
             <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed
+            <<" deferred_cold_records="<<op_restore_report_.deferred
             <<" rejected_records="<<op_restore_report_.rejected
             <<" unreadable_index_words="<<op_restore_report_.unreadable_index_words
             <<" record_capacity="<<records_<<" record_bytes="<<record_bytes_
@@ -1069,21 +1120,28 @@ public:
     // A small owner-local sidecar; not part of the numerical archive.
     // Only the existing record's fingerprint can carry its prior heat.
     // Missing/truncated data simply falls back to ordinary admission.
-    void load_operation_heat(std::vector<std::uint32_t>& metadata)const noexcept{
+    void read_operation_heat(std::vector<std::uint32_t>& out)const noexcept{
+        out.clear();
         try{
-            if(!records_||records_>SIZE_MAX/8||metadata.size()!=std::size_t(records_)*2)return;
+            if(!records_||records_>SIZE_MAX/8)return;
             auto path=path_;path+=".heat";
             std::ifstream f(path,std::ios::binary);
             std::array<std::uint64_t,2> header{};
             if(!f.read(reinterpret_cast<char*>(header.data()),sizeof(header))||
                 header[0]!=0x3154414548584152ull||header[1]!=records_)return;
-            std::vector<std::uint32_t> old(metadata.size());
+            std::vector<std::uint32_t> old(std::size_t(records_)*2);
             if(!f.read(reinterpret_cast<char*>(old.data()),std::streamsize(old.size()*4)))return;
-            const auto n=std::size_t(records_);
-            for(std::size_t i=0;i<n;++i)
-                if(metadata[n+i]&&metadata[n+i]==old[n+i])
-                    metadata[i]=old[i]&~0x40000000u; // no prior in-flight observation
+            out.swap(old);
         }catch(...){}
+    }
+    void load_operation_heat(std::vector<std::uint32_t>& metadata)const noexcept{
+        if(!records_||records_>SIZE_MAX/8||metadata.size()!=std::size_t(records_)*2)return;
+        std::vector<std::uint32_t> old;read_operation_heat(old);
+        if(old.size()!=metadata.size())return;
+        const auto n=std::size_t(records_);
+        for(std::size_t i=0;i<n;++i)
+            if(metadata[n+i]&&metadata[n+i]==old[n+i])
+                metadata[i]=old[i]&~0x40000000u;
     }
     void save_operation_heat(const std::vector<std::uint32_t>& metadata)const noexcept{
         try{
@@ -1091,10 +1149,19 @@ public:
             auto path=path_;path+=".heat";
             // This advisory file is cheap and disposable. No fsync or
             // blocking archive writer drain at a request boundary.
+            // A deferred disk slot can still have useful heat.
+            auto merged=metadata;
+            std::vector<std::uint32_t> old;read_operation_heat(old);
+            if(old.size()==merged.size()){
+                const auto n=std::size_t(records_);
+                for(std::size_t i=0;i<n;++i)if(!merged[n+i]){
+                    merged[i]=old[i]&~0x40000000u;merged[n+i]=old[n+i];
+                }
+            }
             std::ofstream f(path,std::ios::binary|std::ios::trunc);
             const std::array<std::uint64_t,2> header{0x3154414548584152ull,records_};
             f.write(reinterpret_cast<const char*>(header.data()),sizeof(header));
-            f.write(reinterpret_cast<const char*>(metadata.data()),std::streamsize(metadata.size()*4));
+            f.write(reinterpret_cast<const char*>(merged.data()),std::streamsize(merged.size()*4));
         }catch(...){}
     }
     const fs::path& archive_path()const noexcept{return path_;}

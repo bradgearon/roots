@@ -106,6 +106,7 @@ public:
         add(llama_sampler_init_top_p(config_.top_p,1));
         add(llama_sampler_init_dist(seed));
     }
+    void restart()noexcept{llama_sampler_reset(chain_.get());}
     Token sample(const float* logits,unsigned nv){
         need(logits&&nv,"native logits");
         roots::rax2::sampling::select(logits,nv,config_.temperature==0?1:config_.top_k,candidates_);
@@ -744,7 +745,7 @@ public:
         const auto early_memory=roots::rax2::dense_memory::sample(free_gpu());
         const bool early_allowed=!routed_startup_verification_&&!catalog_.compact&&
             !(serial_start&&std::string_view(serial_start)=="1")&&
-            std::filesystem::u8path(path).extension()==".rootsmap"&&early_memory.ram_valid&&
+            early_memory.ram_valid&&
             std::min(early_memory.ram_available,early_memory.commit_available)>=
                 policy::add_saturated(policy::add_saturated(catalog_.weight_bytes,catalog_.weight_bytes),8ull*1024*policy::mib);
         std::future<std::unique_ptr<WorkerBacking>> early_backing;
@@ -820,7 +821,9 @@ public:
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
                 const bool measured_adaptive=adaptive&&memory.ram_valid;
-                const auto allowance=measured_adaptive?available/4:available;
+                // Bound newly sized automatic owners; the existing
+                // pinned archive keeps its original geometry.
+                const auto allowance=measured_adaptive?std::min<std::uint64_t>(available/4,1024*policy::mib):available;
                 const auto seed=measured_adaptive?std::min(limit,allowance):limit;
                 const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
                     catalog_.specs.size(),stride,capacity,!measured_adaptive);
@@ -1002,12 +1005,16 @@ public:
                         }
                     }
                 }
+                const auto* restore_setting=std::getenv("ROOTS_RAX_OPERATION_RESTORE_MIB");
+                const auto requested_restore=restore_setting?policy::parse_memo_mib(restore_setting):1024*policy::mib;
+                const auto restore_budget=records&&!explicit_owner&&!operation_owner_explicit_&&!routed_startup_verification_&&requested_restore?
+                    requested_restore:UINT64_MAX;
                 persistent_=std::make_unique<roots::rax2::persist::Store>(
                     cache_dir,records,
                     records?catalog_.operation_memo_bytes/records:0,memo_?memo_->limit():0,
                     ready_?ready_->profile_bytes():0,id,catalog_.file_bytes,
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{},
-                    records?256ull*1024*1024:roots::rax2::persist::IndexedArchive::max_payload);
+                    records?256ull*1024*1024:roots::rax2::persist::IndexedArchive::max_payload,restore_budget);
                 if(operation_owner_&&operation_owner_ref_){
                     // Store has opened the existing header and geometry.
                     // Only metadata changes; no replay, extra restore
@@ -1517,6 +1524,7 @@ private:
                     ++out.knowledge_reconsiderations;
                     out.tokens.clear();out.content.clear();out.decoded_tokens=0;
                     if(anchored)anchored->restart();
+                    if(sampler)sampler->restart();
                     reset();position=0;knowledge_history=input;
                     if(checkpoints)position=restore_prompt(input);
                     if(!position||!memo_qualified_)
