@@ -80,8 +80,19 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         return policy;
     }
 
+    internal static int ReadPrefillBatch(string path)
+    {
+        if(!File.Exists(path))return 1;
+        if(new FileInfo(path).Length>4096)throw new InvalidDataException("Lotus programming settings extent.");
+        using var document=JsonDocument.Parse(File.ReadAllBytes(path));
+        if(!document.RootElement.TryGetProperty("prefillBatch",out var value))return 1;
+        if(!value.TryGetInt32(out int width)||width is <1 or >32)
+            throw new InvalidDataException("prefillBatch must be between 1 and 32.");
+        return width;
+    }
+
     internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
-        Action<string> log,Action<string> output,CancellationToken ct,int context=DefaultContext,string? attentionPolicy=null)
+        Action<string> log,Action<string> output,CancellationToken ct,int context=DefaultContext,string? attentionPolicy=null,int prefillBatch=1)
     {
         if(context is <2048 or >32768)throw new ArgumentOutOfRangeException(nameof(context));
         ct.ThrowIfCancellationRequested();
@@ -99,6 +110,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         // Match roots.exe run --elastic-kv --context 8192 defaults.
         foreach(string arg in new[]{Path.GetFullPath(model),"30",context.ToString(CultureInfo.InvariantCulture),"20","24",Selection})start.ArgumentList.Add(arg);
         start.Environment["ROOTS_RAX_KV_VMM"]="1";
+        if(prefillBatch is <1 or >32)throw new ArgumentOutOfRangeException(nameof(prefillBatch));
+        start.Environment["ROOTS_RAX_PREFILL_WIDTH"]=prefillBatch.ToString(CultureInfo.InvariantCulture);
+        if(prefillBatch>1)start.Environment["ROOTS_RAX_DENSE_PREFILL_WIDTH"]=prefillBatch.ToString(CultureInfo.InvariantCulture);
         // Lotus defaults to mesh, unless the owner explicitly selects a
         // different policy. Do not force an incompatible numerical archive.
         start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
@@ -116,7 +130,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
         log("Model cache config: "+Path.GetFullPath(model)+".conf · resolved by native host; not overridden by Lotus.");
-        log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context "+context+" --attention "+attention);
+        log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context "+context+" --attention "+attention+" --prefill-batch "+prefillBatch);
         log("Effective native policy: attention="+attention+" elastic_kv=1 operation_memo_mib="+
             (memoBudget??"native-default")+
             " memo_policy="+(memoBudget==null?"native-owned":"explicit-environment")+
@@ -354,7 +368,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 long slots=Counter("expert_slots"),memoSlots=Counter("expert_memo_slots");
                 double gpuHit=slots>memoSlots?100.0*Counter("expert_gpu_slots")/(slots-memoSlots):0;
                 Log($"CLI metrics: {Real(result,"tokens_per_second"):F1} tok/s · new prefill {promptTokens-reused} tokens / {Real(result,"prefill_ms"):F0} ms · GPU expert hits {gpuHit:F1}% · operation memo {Counter("operation_memo_hits")}/{Counter("operation_memo_lookups")} · attention {attention}");
-                Log($"KV/cache metrics: live_chat={Counter("live_chat_reused")} · restored_op_hits={Counter("restored_operation_hits")} · prior_turn_op_hits={Counter("prior_turn_hits")} · memo_overwrites={Counter("operation_overwrites")} · prefill={promptTokens-reused} new tokens · total_ms={watch.Elapsed.TotalMilliseconds:F0}");
+                Log($"KV/cache metrics: live_chat={Counter("live_chat_reused")} · restored_op_hits={Counter("restored_operation_hits")} · prior_turn_op_hits={Counter("prior_turn_hits")} · memo_overwrites={Counter("operation_overwrites")} · prefill={promptTokens-reused} new tokens · batched_prefill={Counter("prefill_batch_tokens")} tokens/{Counter("prefill_batches")} graphs · total_ms={watch.Elapsed.TotalMilliseconds:F0}");
                 if(history.Count>2&&reused==0)Log("KV reuse warning: native prefix was not retained (template change, context compaction or resource replan).");
                 output($"\n\n[{Real(result,"tokens_per_second"):F1} tok/s · {generated} tokens · KV reused {reused}/{promptTokens} · mesh nodes {Number(result,"rax_kv_mesh_nodes")}]\n");
                 return(text,new PoeticMetrics(reused,promptTokens,generated,Real(result,"prefill_ms"),Real(result,"decode_ms")));

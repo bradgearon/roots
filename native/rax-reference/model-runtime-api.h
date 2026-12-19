@@ -334,6 +334,7 @@ class ResidentModel {
     unsigned threads_,batch_threads_;
     unsigned dense_requested_threads_=0,dense_prefill_width_=1;
     bool dense_prefill_qualified_=false,native_evidence_batch_qualified_=false;
+    bool routed_prefill_qualified_=false;
     bool native_evidence_batch_trial_=false;
     const char* dense_startup_phase_="initializing";
     void dense_startup_phase(const char* phase){
@@ -1239,7 +1240,12 @@ public:
             kv_owner_.reset(roots_kv_vmm_create());
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
+        // Batched prompt snapshots must never alias the old serial checkpoint archive.
+        // Restrict the first routed implementation to elastic KV, which owns
+        // an independently namespaced full-sequence prompt archive.
+        if(!kv_owner_||routed_startup_verification_||roots::rax2::cognition::Trace::path()||
+            roots::rax2::cognition::bridges::capture_enabled())catalog_.prefill_width=1;
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),catalog_.prefill_width);
         if(kv_owner_){
             initialize_kv_owner(kv_owner_.get(),"paged_routed");
         }
@@ -1476,6 +1482,7 @@ private:
                 <<"|"<<capacity_<<"|"<<nv_<<"|"<<cap<<"|"<<paged_gpu_layers_<<"|"<<threads_<<"|"<<batch_threads_
                 <<"|"<<driver<<"|"<<runtime<<"|"<<props.major<<"|"<<props.minor
                 <<"|"<<roots_rax_attention_mesh_identity();
+            if(catalog_.prefill_width>1)key<<"|routed_prefill_v1="<<catalog_.prefill_width;
             key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
             for(const auto* env:{"ROOTS_RAX_ATTENTION","ROOTS_RAX_MESH_TMA","ROOTS_RAX_MESH_TMA_MMA",
                     "ROOTS_RAX_MESH_RESIDENCY","ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
@@ -1775,6 +1782,21 @@ private:
                 progress("prefill",position,input.size());
             }
         }
+        if(executor&&routed_prefill_qualified_&&catalog_.prefill_width>1&&!observe&&!knowledge&&
+            !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()){
+            const unsigned tail=use_memo&&memo_qualified_?2u:1u;
+            while(const auto count=roots::rax2::routed_prefill::chunk(input.size()-position,catalog_.prefill_width,tail)){
+                // Commit all physical KV cells before the graph can publish
+                // them. Retire the full batch before changing expert tables.
+                grow_live_kv(executor,position+count);
+                executor->memo_prefill(true);
+                std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
+                hook.decode_batch(context_.get(),batch.data(),count);
+                if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+                position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
+                progress("prefill",position,input.size());
+            }
+        }
         while(position<input.size()){
             logits=feed(input[position]);
             progress("prefill",position,input.size());
@@ -2052,6 +2074,65 @@ private:
                     else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
             return key.str();
         }catch(...){return {};}
+    }
+    // Explicitly requested routed widths are tested once in the actual
+    // resident context. Do not populate/clear the user's operation archive
+    // during the test. Compare boundary and one continuation distribution.
+    void qualify_routed_prefill(const Catalog& epoch,MappedExecutor& executor){
+        if(epoch.prefill_width<=1)return;
+        const auto* setting=std::getenv("ROOTS_RAX_ROUTED_PREPARED_REUSE");
+        const bool prepared=!(setting&&std::string_view(setting)=="0");
+        executor.set_qualification_paths(false,false);
+        executor.memo_prefill(true);
+        bool parity=true;
+        double serial_ms=0,batch_ms=0;
+        unsigned tested=0;
+        for(const auto* prompt:{"The small program reads a file and reports its length. Explain how it works.",
+                                "Describe the steps of a network connection and why buffering helps performance."}){
+            auto ids=tokenize(prompt);
+            if(ids.size()<4||ids.size()+2>=capacity_)continue;
+            std::vector<float> reference,follow;
+            Token next=0;
+            auto run=[&](bool batch){
+                reset();Hook hook(epoch,&executor);
+                grow_live_kv(&executor,ids.size()+1);
+                auto start=Clock::now();
+                std::size_t pos=0;
+                if(batch){
+                    while(const auto count=roots::rax2::routed_prefill::chunk(ids.size()-pos,epoch.prefill_width,1)){
+                        hook.decode_batch(context_.get(),ids.data()+pos,count);
+                        if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+                        pos+=count;
+                    }
+                }
+                const float* logits=nullptr;
+                for(;pos<ids.size();++pos)logits=decode(hook,ids[pos]);
+                const auto ms=elapsed(start);
+                auto compare=[&](const float* values,const std::vector<float>& expected){
+                    bool ok=expected.size()==nv_&&top_finite(values,nv_)==top_finite(expected.data(),nv_);
+                    for(unsigned j=0;ok&&j<nv_;++j)
+                        ok=std::isfinite(values[j])&&std::abs(values[j]-expected[j])<=0.002f+0.002f*std::abs(expected[j]);
+                    return ok;
+                };
+                if(!batch){
+                    reference.assign(logits,logits+nv_);next=Token(top_finite(logits,nv_));
+                    const auto* following=decode(hook,next);follow.assign(following,following+nv_);
+                }else{
+                    parity=compare(logits,reference)&&parity;
+                    parity=compare(decode(hook,next),follow)&&parity;
+                }
+                return ms;
+            };
+            // Both modes use the same resident weights and single-token
+            // tail. The serial run also warms the graph for the candidate.
+            serial_ms+=run(false);batch_ms+=run(true);++tested;
+            if(!parity)break;
+        }
+        reset();executor.set_qualification_paths(true,prepared);
+        routed_prefill_qualified_=tested>0&&parity&&batch_ms>0&&batch_ms<serial_ms*0.95;
+        std::cout<<"rax_routed_prefill_qualification="<<(routed_prefill_qualified_?"admitted":"disabled")
+            <<" width="<<epoch.prefill_width<<" greedy_and_bounded_logits="<<(parity&&tested?"yes":"no")
+            <<" tested_prompts="<<tested<<" serial_ms="<<serial_ms<<" batch_ms="<<batch_ms<<std::endl;
     }
     void qualify_dense_prefill(){
         if(dense_prefill_width_<=1||dense_pager_||!catalog_.dense||
@@ -3533,6 +3614,7 @@ public:
                 std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;
                 if(operation_owner_ref_)throw;
             }
+            if(first_epoch&&catalog_.prefill_width>1)qualify_routed_prefill(epoch,executor);
             fn(epoch,executor);
             if(persistent_)try{
                 const auto checkpoint_start=Clock::now();
@@ -3573,6 +3655,7 @@ public:
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
             <<" kv_buffers="<<kv.buffers<<" kv_fallback_buffers="<<kv.fallback_buffers
             <<" context_capacity="<<capacity_<<" vocab="<<nv_
+            <<" routed_prefill_width="<<catalog_.prefill_width<<" routed_prefill_admitted="<<(routed_prefill_qualified_?"yes":"no")
             <<" model_route=paged_routed expert_count="<<catalog_.experts()<<" active_experts="<<catalog_.active_experts()
             <<" gpu_layers="<<paged_gpu_layers_<<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()

@@ -473,7 +473,8 @@ internal sealed partial class DesktopMeshService
                 string programmingSettings=Path.Combine(_directory,"development-programming.json");
                 await using(var engine=await RootsRaxPipeProcess.StartAsync(spark.Settings.EnginePath,
                     spark.Settings.ModelPath,line=>diagnostics.Write("roots",line,16000),text=>generation.Write(text),lease.Token,
-                    RootsRaxPipeProcess.ReadContextCapacity(programmingSettings),RootsRaxPipeProcess.ReadAttentionPolicy(programmingSettings))){
+                    RootsRaxPipeProcess.ReadContextCapacity(programmingSettings),RootsRaxPipeProcess.ReadAttentionPolicy(programmingSettings),
+                    RootsRaxPipeProcess.ReadPrefillBatch(programmingSettings))){
                     runner.ResidentTurn=engine.GenerateTurnAsync;
                     runner.Record("runtime","ModelReady","Resident model ready. All phases share this process and its RAX memo.");
                     if(!runner.Understood)
