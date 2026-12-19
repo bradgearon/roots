@@ -42,18 +42,18 @@ inline const char* roots_rax_attention_mesh_identity() noexcept {
     // Hybrid stock/TMA arithmetic must not alias an earlier forced route.
     if(roots_rax_attention_tma_auto()){
         if(roots_rax_attention_tma_residency_requested()){
-            if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-512-value-v4-resident-auto-v1";
-            return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-512-value-v4-resident-mma-v1":"mesh-hybrid-512-value-v4-resident-scalar-v1";
+            if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-512-value4096-v5-resident-auto-v1";
+            return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-512-value4096-v5-resident-mma-v1":"mesh-hybrid-512-value4096-v5-resident-scalar-v1";
         }
-        if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-512-value-v4-auto-v1";
-        return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-512-value-v4-mma-v1":"mesh-hybrid-512-value-v4-scalar-v1";
+        if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-512-value4096-v5-auto-v1";
+        return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-512-value4096-v5-mma-v1":"mesh-hybrid-512-value4096-v5-scalar-v1";
     }
     if(roots_rax_attention_tma_residency_requested()){
-        if(roots_rax_attention_tma_mma_auto())return "mesh-tma-value-v5-resident-auto-v2";
-        return roots_rax_attention_tma_mma_requested()?"mesh-tma-value-v5-resident-mma-v2":"mesh-tma-value-v5-resident-v2";
+        if(roots_rax_attention_tma_mma_auto())return "mesh-tma-value4096-v6-resident-auto-v2";
+        return roots_rax_attention_tma_mma_requested()?"mesh-tma-value4096-v6-resident-mma-v2":"mesh-tma-value4096-v6-resident-v2";
     }
-    if(roots_rax_attention_tma_mma_auto())return "mesh-tma-value-auto-v5";
-    return roots_rax_attention_tma_mma_requested()?"mesh-tma-value-mma-v5":"mesh-tma-value-v5";
+    if(roots_rax_attention_tma_mma_auto())return "mesh-tma-value4096-auto-v6";
+    return roots_rax_attention_tma_mma_requested()?"mesh-tma-value4096-mma-v6":"mesh-tma-value4096-v6";
 }
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept;
 extern "C" bool roots_rax_attention_enabled() noexcept;

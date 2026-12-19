@@ -51,6 +51,8 @@ roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner*);
 roots_kv_vmm_activity_stats roots_kv_vmm_read_activity(const roots_kv_vmm_owner*);
 bool roots_kv_vmm_prepare_tensor(const ggml_tensor*, unsigned cells);
 bool roots_kv_vmm_index_enabled();
+void roots_kv_vmm_configure_memo(roots_kv_vmm_owner*,std::size_t bytes);
+void roots_kv_vmm_memo_window(roots_kv_vmm_owner*,bool);
 void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const ggml_tensor* k,const ggml_tensor* v,
     unsigned query_heads=0,unsigned key_heads=0);
 void roots_kv_vmm_index_publish(const void* cache,const ggml_tensor* k);

@@ -316,13 +316,12 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     // content identity excludes Q but includes native masks and row bits.
     // Fingerprints are evaluated only for bounded nonempty segments; unknown
     // residency keeps the original visible-only access contract.
-    if constexpr(MemoEnabled){
+    const bool lookup=MemoEnabled&&table.records&&table.stats&&table.slots>=memo::ways&&
+        (!table.enabled||*table.enabled);
+    const bool can_hash=MemoEnabled&&end>begin&&end-begin<=int(memo::max_rows)&&(lookup||trace);
+    if constexpr(MemoEnabled) if(can_hash){
         if(threadIdx.x==0){memo_record=nullptr;memo_hit=0;}
         __syncthreads();
-    }
-    const bool can_hash=MemoEnabled&&end>begin&&end-begin<=int(memo::max_rows)&&
-        ((table.records&&table.stats&&table.slots)||trace);
-    if constexpr(MemoEnabled) if(can_hash){
         bool hashed=false,reused=false;
         const unsigned tid=threadIdx.x,rows=unsigned(end-begin),row_chunks=(rows+7)/8;
         if(tid<rows)hashed=memo::cached_row_digest<D,Quant>(p,kh,begin+int(tid),blockIdx.x,row_cache,row_digests[tid],reused);
@@ -343,7 +342,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             memo_content=content.finish();
         }
         __syncthreads();
-        if(table.records&&table.stats&&table.slots>=memo::ways){
+        if(lookup){
             const unsigned query_chunks=unsigned(group)*D/32;
             if(tid<query_chunks){
                 memo::VectorWords leaf;leaf.word(0x51434832u);
@@ -406,7 +405,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             __syncthreads();
         }
     }
-    if(MemoEnabled&&memo_hit){
+    if(can_hash&&memo_hit){
         if(active){
             const auto* state=memo_record->state[warp];m=state[0];l=state[1];
             #pragma unroll
@@ -601,7 +600,7 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
             integrated[0].~Barrier();integrated[1].~Barrier();
         }
     }
-    if constexpr(MemoEnabled) if(memo_record){
+    if constexpr(MemoEnabled) if(can_hash&&memo_record){
         // The lock is owned for this miss until every output lane has
         // published. A racing CTA computes independently, never waits.
         if(active){

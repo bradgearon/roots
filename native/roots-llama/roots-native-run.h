@@ -349,7 +349,7 @@ struct Child {
         write_all(log.h,s+"\r\n");
         if(prefix(s,"rax_persistent_archive_path "))operation_archive_path=s.substr(std::strlen("rax_persistent_archive_path "));
         if(verbose&&(!ready_announced||prefix(s,"rax_sampling ")||prefix(s,"rax_sampling_branch=")||
-            prefix(s,"rax_sampling_backend=")||prefix(s,"rax_attention_request=")))std::cerr<<s<<'\n';
+            prefix(s,"rax_sampling_backend=")||prefix(s,"rax_attention_request=")||prefix(s,"rax_segment_memo_request=")))std::cerr<<s<<'\n';
         else if(prefix(s,"rax_startup_phase="))std::cout<<" ROOTS / "<<s.substr(18)<<'\n'<<std::flush;
     }
     void send(const std::string& s){write_all(input.h,s+"\n");}

@@ -45,12 +45,28 @@ inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant)noexcept{
     // Four heads share a single value matrix. Bound extra shared
     // memory to the 128-wide first implementation.
     p.matrix_value=p.matrix_score&&p.group==4&&g.width==128&&g.value_width==128&&
-        c.shared_bytes>=32768;
+        c.shared_bytes>=32768&&g.tokens>=4096;
     const auto budget=std::min(c.shared_bytes?c.shared_bytes:32768u,32768u);
     if(!p.matrix_score&&!quant&&g.width<=128&&g.tokens>=2048&&
         std::uint64_t(32)*row_bytes(g.width,quant)*2*p.slots<=budget)
         p.rows=32;
     return p;
+}
+// Model-wide admission, before expert pool sizing. Never reserve a
+// second virtual-context-sized cache. Defaults are intentionally small.
+struct MemoPlan {std::uint64_t segment_bytes=0,row_bytes=0;};
+inline MemoPlan plan_memo(std::uint64_t available,std::uint64_t floor,
+        std::uint64_t requested)noexcept{
+    constexpr std::uint64_t MiB=1024*1024;
+    if(available<=floor||!requested)return {};
+    const auto spare=available-floor;
+    if(spare<128*MiB)return {};
+    const auto segment=std::min(requested,spare/64);
+    if(segment<MiB)return {};
+    return {segment,std::min(16*MiB,spare/64)};
+}
+inline constexpr bool memo_prefill(std::size_t tokens)noexcept{
+    return tokens>=384;
 }
 // One visibility directory per query row, not per query-head group.
 struct VisibilityRange {int begin=0,end=0;};

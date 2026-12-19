@@ -22,7 +22,8 @@ struct roots_kv_vmm_owner {
         roots::rax2::kv_mesh::memo::Trace* trace=nullptr;
         int device=0;
         roots::rax2::kv_mesh::memo::CachedRow* digests=nullptr;
-        unsigned digest_groups=0;
+        unsigned digest_groups=0,digest_cells=0;
+        bool digest_attempted=false;
     };
     std::uint64_t identity=0;
     struct IndexGroup {
@@ -40,6 +41,8 @@ struct roots_kv_vmm_owner {
     };
     std::map<const void*,IndexGroup> index;
     std::uint64_t next_group=0;
+    std::size_t memo_budget=0,memo_used=0;
+    bool memo_window=false;
 };
 struct roots_kv_vmm_buffer {
     struct tensor_range {size_t offset,row,cells;};
@@ -79,7 +82,18 @@ extern "C" bool roots_kv_vmm_set_allocating(bool enabled){
 extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
     return o?o->stats:roots_kv_vmm_stats{};
 }
-extern "C" bool roots_kv_vmm_index_enabled(){
+// Keep invalidation/staging enabled after a memo window has been opened,
+// even between requests. No device generation upload during cold decode.
+static thread_local bool roots_kv_auto_index=false;
+extern "C" void roots_kv_vmm_configure_memo(roots_kv_vmm_owner* o,std::size_t bytes){
+    if(o)o->memo_budget=bytes;
+}
+extern "C" void roots_kv_vmm_memo_window(roots_kv_vmm_owner* o,bool enabled){
+    if(!o)return;
+    o->memo_window=enabled;
+    if(enabled&&o->memo_budget)roots_kv_auto_index=true;
+}
+static bool roots_kv_explicit_index(){
     static const bool enabled=[]{
         const auto* index=std::getenv("ROOTS_RAX_KV_INDEX");
         const auto* live=std::getenv("ROOTS_RAX_LIVE_KNOWLEDGE");
@@ -88,6 +102,7 @@ extern "C" bool roots_kv_vmm_index_enabled(){
     }();
     return enabled;
 }
+extern "C" bool roots_kv_vmm_index_enabled(){return roots_kv_auto_index||roots_kv_explicit_index();}
 static roots_kv_vmm_buffer* roots_kv_index_buffer(const ggml_tensor* t){
     if(!t||!t->buffer||!ggml_backend_buffer_is_cuda(t->buffer))return nullptr;
     return static_cast<ggml_backend_cuda_buffer_context*>(t->buffer->context)->roots_kv;
@@ -107,16 +122,25 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&entry.trace),sizeof(*entry.trace)));
         CUDA_CHECK(cudaMemset(entry.trace,0,sizeof(*entry.trace)));
     }
-    const auto* memo=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
-    if(!inserted.second||!memo||std::strcmp(memo,"0")==0||!query_heads||!key_heads||
+    auto& entry=inserted.first->second;
+    auto* owner=kb->owner;
+    if(entry.digest_attempted||!owner->memo_window||!owner->memo_budget||!query_heads||!key_heads||
         query_heads>128||query_heads%key_heads||kb->device!=vb->device||
         k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||
         k->ne[1]!=v->ne[1]||k->ne[1]<=0||k->ne[1]>131072)return;
-    auto& entry=inserted.first->second;
+    entry.digest_attempted=true;
     const unsigned cells=unsigned(k->ne[1]),ratio=query_heads/key_heads;
     const unsigned groups=query_heads/roots::rax2::mesh::services::query_group(ratio);
-    const std::size_t bytes=std::size_t(cells)*groups*sizeof(roots::rax2::kv_mesh::memo::CachedRow);
-    if(bytes>64ull*1024*1024)return;
+    // Cache a bounded historical prefix, not the entire virtual context.
+    // No modulo aliases: concurrent segments write disjoint row slots.
+    const auto remaining=owner->memo_budget-owner->memo_used;
+    const auto generation_bytes=group.device_generations?0:std::size_t(cells)*sizeof(std::uint64_t);
+    if(remaining<=generation_bytes)return;
+    const auto per_cell=std::size_t(groups)*sizeof(roots::rax2::kv_mesh::memo::CachedRow);
+    const auto available=std::min<std::size_t>(512ull*1024,remaining-generation_bytes);
+    const unsigned cached=unsigned(std::min<std::size_t>({cells,1024,available/per_cell}));
+    if(cached<128)return;
+    const std::size_t bytes=std::size_t(cached)*per_cell;
     int previous=0;CUDA_CHECK(cudaGetDevice(&previous));ggml_cuda_set_device(kb->device);
     struct RestoreDevice {int device;~RestoreDevice(){ggml_cuda_set_device(device);}} restore{previous};
     if(!group.device_generations){
@@ -124,13 +148,18 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
             group.device_generations=nullptr;(void)cudaGetLastError();return;
         }
         group.generations.resize(cells);group.digest_device=kb->device;
+        owner->memo_used+=generation_bytes;
+        // The directory may have been created before this first eligible
+        // request. Republish all existing live cells before hashing them.
+        group.recover=true;
         CUDA_CHECK(cudaMemset(group.device_generations,0,std::size_t(cells)*sizeof(std::uint64_t)));
     }
     if(group.digest_device!=kb->device||group.generations.size()!=cells)return;
     if(cudaMalloc(reinterpret_cast<void**>(&entry.digests),bytes)!=cudaSuccess){
         entry.digests=nullptr;(void)cudaGetLastError();return;
     }
-    entry.digest_groups=groups;CUDA_CHECK(cudaMemset(entry.digests,0,bytes));
+    entry.digest_groups=groups;entry.digest_cells=cached;owner->memo_used+=bytes;
+    CUDA_CHECK(cudaMemset(entry.digests,0,bytes));
 }
 extern "C" void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position){
     auto* b=roots_kv_index_buffer(k);if(!b)return;
@@ -163,7 +192,8 @@ extern "C" void roots_kv_vmm_index_publish(const void* cache,const ggml_tensor* 
     auto* b=roots_kv_index_buffer(k);if(!b)return;
     auto it=b->owner->index.find(cache);if(it==b->owner->index.end())return;
     auto& g=it->second;
-    if(!g.device_generations||g.dirty_first>=g.dirty_end)return;
+    if(!g.device_generations||g.dirty_first>=g.dirty_end||
+        (!b->owner->memo_window&&!roots_kv_explicit_index()))return;
     int previous=0;CUDA_CHECK(cudaGetDevice(&previous));ggml_cuda_set_device(g.digest_device);
     // Serial decode has already retired. Multiple unretired ubatches
     // require a fence before changing the captured generation buffer.
@@ -244,7 +274,7 @@ static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_te
             layer.k->data==k->data&&layer.v->data==v->data&&layer.k->nb[1]==p.k.token_stride&&
             layer.v->nb[1]==p.v.token_stride&&layer.k->ne[0]==std::int64_t(p.dk)*p.key_heads&&
             layer.v->ne[0]==std::int64_t(p.dv)*p.value_heads)
-            return {g.device_generations,layer.digests,unsigned(g.generations.size()),groups};
+            return {g.device_generations,layer.digests,unsigned(g.generations.size()),groups,layer.digest_cells};
     }
     return {};
 }
@@ -391,7 +421,7 @@ static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
         }
     }
     ggml_cuda_set_device(b->device);
-    b->owner->index.clear();
+    b->owner->index.clear();b->owner->memo_used=0;
     auto& list=b->owner->buffers;
     list.erase(std::remove(list.begin(),list.end(),b),list.end());
     b->owner->stats.reserved_bytes-=b->reserved;

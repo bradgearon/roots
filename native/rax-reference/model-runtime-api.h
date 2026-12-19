@@ -305,6 +305,8 @@ class ResidentModel {
     }();
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
     std::unique_ptr<roots::rax2::kv_mesh::memo::Archive> segment_memo_;
+    std::size_t segment_row_budget_=0;
+    bool segment_explicit_=false;
     std::unique_ptr<roots::rax2::kv::live_cache::NativeIndex> native_index_;
     BackendTopKOwner backend_top_k_;
     Context context_{nullptr,llama_free};
@@ -1248,6 +1250,7 @@ public:
             <<" context_ms="<<context_ms<<" expert_backing_ms="<<prepared.second
             <<" backing_join_ms="<<join_ms<<" overlapped_phase_ms="<<overlap_ms
             <<" total_before_qualification_ms="<<elapsed(start)<<std::endl;
+        configure_segment_memo(path);
         probe_chat_template();
         // Stock-oracle replays are explicit diagnostics, not an admission
         // requirement for an existing exact numerical archive.
@@ -1379,6 +1382,48 @@ public:
     }
 
 private:
+    // One admission service for paged and dense models. The archive key
+    // is a namespace, not a substitute for hashing actual Q/K/V bytes.
+    // Never scan the entire GGUF again just to open this optional cache.
+    void configure_segment_memo(const char* path){
+        if(segment_memo_||!roots_rax_attention_mesh_enabled()||
+            !roots_rax_attention_tma_requested()||routed_startup_verification_)return;
+        try{
+            const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
+            segment_explicit_=setting&&*setting;
+            const auto requested=segment_explicit_?policy::parse_memo_mib(setting):8ull*policy::mib;
+            if(!requested)return;
+            const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+            if(dir&&std::string_view(dir)=="0")return;
+            int device=0;cudaDeviceProp props{};
+            ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+            if(props.major<9)return;
+            const auto available=roots::rax2::dense_memory::sample(free_gpu()).available();
+            const auto limits=policy::runtime_limits(limits_,rule_);
+            const auto budget=roots::rax2::mesh::services::plan_memo(available,limits.floor,requested);
+            if(!budget.segment_bytes){
+                std::cout<<"rax_segment_memo_admission=no reason=memory_headroom"<<std::endl;return;
+            }
+            namespace fs=std::filesystem;
+            const auto* local=std::getenv("LOCALAPPDATA");
+            const fs::path root=dir&&*dir?fs::u8path(dir):
+                (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"RaxModelCache"/"v1";
+            const auto file=fs::absolute(fs::u8path(path)).lexically_normal();
+            std::ostringstream key;key<<"mesh-content-namespace-v1|"<<file.string()<<"|"<<catalog_.file_bytes
+                <<"|"<<fs::last_write_time(file).time_since_epoch().count()
+                <<"|"<<props.major<<"|"<<props.minor<<"|"<<roots_rax_attention_mesh_identity();
+            segment_memo_=std::make_unique<roots::rax2::kv_mesh::memo::Archive>(
+                root/"recursive-segments",key.str(),std::size_t(budget.segment_bytes));
+            segment_row_budget_=std::size_t(budget.row_bytes);
+            roots_kv_vmm_configure_memo(kv_owner_.get(),segment_row_budget_);
+            std::cout<<"rax_segment_memo_admission=yes bytes="<<segment_memo_->bytes()
+                <<" row_budget_bytes="<<segment_row_budget_<<" policy="<<(segment_explicit_?"explicit_prefill":"adaptive_prefill")
+                <<" route="<<(catalog_.fixed_resident()?"dense":"paged")<<std::endl;
+        }catch(const std::exception& e){
+            segment_memo_.reset();segment_row_budget_=0;
+            std::cerr<<"rax_segment_memo_admission=no reason="<<e.what()<<std::endl;
+        }
+    }
     static void initialize_kv_owner(roots_kv_vmm_owner* owner,const char* route){
         const auto initial=roots_kv_vmm_query(owner);
         if(!initial.buffers||initial.fallback_buffers){
@@ -1467,7 +1512,16 @@ private:
         }
         const auto attention_before=roots_rax_attention_query();
         roots_rax_mesh_memo_scope segment_scope(segment_memo_?segment_memo_->table():roots::rax2::kv_mesh::memo::Table{});
-        const auto segment_before=segment_memo_?segment_memo_->stats():roots::rax2::kv_mesh::memo::Stats{};
+        // Graph captures retain the same table pointer. A device flag
+        // gates hashing, so a stochastic continuation does not rebuild
+        // the key tree on every token or require graph recapture.
+        const bool segment_window=segment_memo_&&!observe&&!knowledge&&
+            !roots::rax2::cognition::active&&
+            (segment_explicit_||roots::rax2::mesh::services::memo_prefill(input.size()));
+        roots_kv_vmm_configure_memo(kv_owner_.get(),segment_row_budget_);
+        roots_kv_vmm_memo_window(kv_owner_.get(),segment_window);
+        if(segment_memo_)segment_memo_->set_window(segment_window);
+        const auto segment_before=segment_window?segment_memo_->stats():roots::rax2::kv_mesh::memo::Stats{};
         const bool live=retain_chat&&!observe&&!roots::rax2::cognition::active;
         auto rendered_candidate=std::move(chat_render_candidate_);
         chat_render_candidate_.clear();
@@ -1630,6 +1684,13 @@ private:
         }
         out.prompt_memo_enabled=use_memo&&memo_qualified_;
         out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
+        if(segment_window){
+            // Last prefill may have captured a compact-logit graph;
+            // retire it before changing its device-side window flag.
+            llama_synchronize(context_.get());
+            segment_memo_->set_window(false);
+            roots_kv_vmm_memo_window(kv_owner_.get(),false);
+        }
         out.prefill_ms=elapsed(start);start=Clock::now();
         progress("decode",0,n,true);
         if(knowledge){out.knowledge_reserved=knowledge->reserve();out.knowledge_request=knowledge->id();}
@@ -1779,7 +1840,7 @@ private:
                 <<" unsupported_shape_stock="<<out.attention_stats.mesh_shape_stock
                 <<" unsupported_tma_stock="<<out.attention_stats.mesh_tma_stock
                 <<" scope=host_submissions_not_graph_replays"<<std::endl;
-        if(segment_memo_){
+        if(segment_window){
             const auto s=segment_memo_->stats();
             out.segment_memo_lookups=s.lookups-segment_before.lookups;
             out.segment_memo_hits=s.hits-segment_before.hits;
@@ -1791,6 +1852,11 @@ private:
             out.segment_memo_checkpoint_ms=elapsed(timer);
             out.segment_memo_queued=segment_memo_->queued();
         }
+        if(!observe&&qualified_)std::cout<<"rax_segment_memo_request="<<(segment_window?"prefill":"bypassed")
+            <<" lookups="<<out.segment_memo_lookups<<" hits="<<out.segment_memo_hits
+            <<" stores="<<out.segment_memo_stores<<" hashed_rows="<<out.segment_memo_hashed_rows
+            <<" row_digest_hits="<<out.segment_memo_row_digest_hits
+            <<" checkpoint_ms="<<out.segment_memo_checkpoint_ms<<std::endl;
         if(native_index_&&kv_owner_){
             const auto timer=Clock::now();const auto before=native_index_->index_hits();
             native_index_->collect(kv_owner_.get());
@@ -1807,7 +1873,7 @@ private:
     }
     void retire_dense_model(){
         if(context_)llama_synchronize(context_.get());
-        backend_top_k_.detach();context_.reset();kv_owner_.reset();segment_memo_.reset();native_index_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
+        backend_top_k_.detach();context_.reset();kv_owner_.reset();segment_memo_.reset();segment_row_budget_=0;native_index_.reset();stock_memo_.reset();dense_memo_.reset();dense_rax_.reset();dense_memo_retire_pending_=false;
         if(dense_pager_)dense_pager_->restore_bindings();
         dense_pager_.reset();loaded_.model.reset();
         dense_worker_core_charge_=0;dense_worker_mapped_=false;
@@ -2870,21 +2936,24 @@ private:
                     if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
                         canonical&&std::string_view(canonical)=="1")
                         native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
-                    if(const auto* setting=std::getenv("ROOTS_RAX_SEGMENT_MEMO_MIB");
-                        setting&&roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()){
-                        const auto bytes=policy::parse_memo_mib(setting);
-                        if(bytes&&bytes<=SIZE_MAX)
-                            segment_memo_=std::make_unique<roots::rax2::kv_mesh::memo::Archive>(root/"recursive-segments",id,std::size_t(bytes));
-                    }
+                    // Segment cache admission is independent of dense
+                    // projection archive admission, below.
                 }
                 else std::cerr<<"rax_dense_memo_persistence=disabled reason=explicit_directory_opt_out"<<std::endl;
             }catch(const std::exception& e){
                 std::cerr<<"rax_dense_memo_persistence=unavailable reason="<<e.what()<<std::endl;
             }
             dense_memo_->admit();
-            if(segment_memo_||native_index_){recreate_dense_context();context_=make_dense_context(capacity_);}
+            if(native_index_){recreate_dense_context();context_=make_dense_context(capacity_);}
         }
         if(!dense_rax_)qualify_stock_memo(path);
+        configure_segment_memo(path);
+        if(segment_memo_){
+            // A qualification graph may have captured a null table.
+            // Retire it once before real requests bind the stable table.
+            recreate_dense_context();context_=make_dense_context(capacity_);
+            roots_kv_vmm_configure_memo(kv_owner_.get(),segment_row_budget_);
+        }
         reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
@@ -3440,7 +3509,9 @@ public:
             <<" operation_memo_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
             <<" operation_memo_policy="<<(catalog_.operation_memo_slots?"all_projections_all_tokens":"disabled")
             <<" segment_memo_enabled="<<(segment_memo_&&segment_memo_->healthy()?"yes":"no")
-            <<" segment_memo_policy="<<(segment_memo_?"segment_table":"not_configured_for_paged_route")
+            <<" segment_memo_policy="<<(segment_memo_?"adaptive_prefill":"not_admitted")
+            <<" segment_memo_bytes="<<(segment_memo_?segment_memo_->bytes():0)
+            <<" segment_row_budget_bytes="<<segment_row_budget_
             <<" segment_memo_restored="<<(segment_memo_?segment_memo_->restored():0)
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()

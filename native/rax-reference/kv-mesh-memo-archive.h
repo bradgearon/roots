@@ -9,7 +9,8 @@
 #include <memory>
 namespace roots::rax2::kv_mesh::memo {
 class Archive {
-    Record* records_=nullptr;Stats* stats_=nullptr;
+    Record* records_=nullptr;Stats* stats_=nullptr;unsigned* enabled_=nullptr;
+    bool window_=false;
     unsigned slots_=0,cursor_=0;
     std::unique_ptr<persist::Store> store_;
     std::uint64_t restored_=0,queued_=0;
@@ -26,7 +27,8 @@ class Archive {
         }
         return true;
     }
-    void release()noexcept{if(records_)cudaFree(records_);if(stats_)cudaFree(stats_);records_=nullptr;stats_=nullptr;}
+    void release()noexcept{if(records_)cudaFree(records_);if(stats_)cudaFree(stats_);if(enabled_)cudaFree(enabled_);
+        records_=nullptr;stats_=nullptr;enabled_=nullptr;}
 public:
     Archive(const std::filesystem::path& root,const std::string& model,std::size_t budget){
         slots_=unsigned(std::min<std::size_t>(UINT32_MAX,budget/sizeof(Record)));
@@ -41,6 +43,8 @@ public:
             check(cudaMalloc(reinterpret_cast<void**>(&records_),std::size_t(slots_)*sizeof(Record)));
             check(cudaMalloc(reinterpret_cast<void**>(&stats_),sizeof(Stats)));
             check(cudaMemset(stats_,0,sizeof(Stats)));
+            check(cudaMalloc(reinterpret_cast<void**>(&enabled_),sizeof(unsigned)));
+            check(cudaMemset(enabled_,0,sizeof(unsigned)));
             std::vector<Record> records(slots_);
             store_=std::make_unique<persist::Store>(root/id,slots_,sizeof(Record),0,0,id,0);
             store_->visit_operations([&](std::uint64_t slot,const persist::Bytes& bytes){
@@ -57,7 +61,15 @@ public:
     }
     ~Archive(){try{checkpoint(true);}catch(...){}release();}
     Archive(const Archive&)=delete;Archive& operator=(const Archive&)=delete;
-    Table table()const noexcept{return {records_,slots_,stats_};}
+    Table table()const noexcept{return {records_,slots_,stats_,enabled_};}
+    void set_window(bool on){
+        if(window_==on)return;
+        const unsigned flag=on?1u:0u;
+        check(cudaMemcpy(enabled_,&flag,sizeof(flag),cudaMemcpyHostToDevice));
+        // One request-phase transition, not a per-token fence.
+        check(cudaStreamSynchronize(nullptr));window_=on;
+    }
+    std::size_t bytes()const noexcept{return std::size_t(slots_)*sizeof(Record);}
     Stats stats()const{Stats s{};check(cudaMemcpy(&s,stats_,sizeof(s),cudaMemcpyDeviceToHost));return s;}
     std::uint64_t restored()const noexcept{return restored_;}
     std::uint64_t queued()const noexcept{return queued_;}

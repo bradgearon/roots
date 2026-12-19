@@ -42,10 +42,12 @@ template<int D,bool Quant> __device__ bool cached_row_digest(const Params& p,int
     // One disjoint slot per query group and physical row. The owner
     // publishes new generations before graph execution, including replay.
     // Nonbinary masks retain the full direct hash path.
-    if(!Quant&&!bits&&cache.generations&&cache.rows&&unsigned(token)<cache.cells&&group<cache.groups){
+    const unsigned cached=cache.cached_cells?cache.cached_cells:cache.cells;
+    if(!Quant&&!bits&&cache.generations&&cache.rows&&unsigned(token)<cache.cells&&
+        unsigned(token)<cached&&group<cache.groups){
         const auto generation=cache.generations[token];
         if(generation){
-            auto& entry=cache.rows[std::size_t(group)*cache.cells+token];
+            auto& entry=cache.rows[std::size_t(group)*cached+token];
             if(entry.generation==generation){out=entry.digest;reused=true;return false;}
             row_digest<D,Quant>(p,kh,token,out);
             entry.digest=out;entry.generation=generation;
