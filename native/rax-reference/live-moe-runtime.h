@@ -100,6 +100,28 @@ struct Catalog {
         const auto alignment=pool_alignment();
         return alignment?weight_bytes/alignment*alignment:0;
     }
+    // Retain the exact original order, not a reconstructed geometry
+    // order: the persistent numerical owner's projection indices depend on it.
+    bool select_uniform_profile(){
+        if(uniform_profile_names.empty())return false;
+        std::vector<Spec> selected;selected.reserve(uniform_profile_names.size());
+        std::uint64_t bytes=0;
+        for(const auto& name:uniform_profile_names){
+            const auto it=std::find_if(specs.begin(),specs.end(),[&](const Spec& s){return s.name==name;});
+            if(it==specs.end()||it->weight_bytes>UINT64_MAX-bytes)return false;
+            selected.push_back(*it);bytes+=it->weight_bytes;
+        }
+        const auto& first=selected.front();
+        for(const auto& s:selected)
+            if(s.type!=first.type||s.rows!=first.rows||s.cols!=first.cols||
+                s.experts!=first.experts||s.ready_plan.slots!=first.ready_plan.slots||
+                s.ready_plan.input_vectors!=1||
+                (s.type!=GGML_TYPE_Q4_K&&s.type!=GGML_TYPE_Q5_K)||
+                !roots::rax2::routed_connector::projection_name(s.name))return false;
+        specs=std::move(selected);weight_bytes=bytes;budget=std::min(budget,bytes);
+        heterogeneous=false;uniform_profile_names.clear();
+        return true;
+    }
     // Select a stable subset of complete projection geometries under a
     // host backing limit. Omitted tensors not selected here remain with
     // the normal llama weight owner (GPU on an all-GPU placement).

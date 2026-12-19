@@ -473,6 +473,52 @@ class ResidentModel {
         }
     }
 #ifdef _WIN32
+    static std::filesystem::path configured_operation_root(){
+        if(const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR")){
+            if(!*dir||std::string_view(dir)=="0")return {};
+            return std::filesystem::path(dir);
+        }
+        if(const auto* local=std::getenv("LOCALAPPDATA"))
+            return std::filesystem::path(local)/"Roots"/"RaxModelCache"/"v1";
+        return {};
+    }
+    static std::string operation_owner_geometry_key(const Catalog& catalog,std::size_t stride){
+        const auto* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
+        const bool predictive=catalog.elastic_workers&&!catalog.heterogeneous&&prediction&&std::string_view(prediction)=="1";
+        std::ostringstream geometry;
+        geometry<<"RAX-OPERATION-OWNER-V3|"<<predictive<<'|'<<stride;
+        for(const auto& s:catalog.specs)geometry<<'|'<<s.name<<':'<<s.offset<<':'<<s.weight_bytes;
+        return geometry.str();
+    }
+    // Admission-time metadata probe only. It never creates a new owner,
+    // reads tensor payloads, changes a pin, or imports unverified records.
+    std::uint64_t pinned_operation_bytes(const Catalog& catalog)const{
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+        namespace persist=roots::rax2::persist;
+        namespace fs=std::filesystem;
+        if(!source_||!catalog.ready_memo)return 0;
+        const auto root=configured_operation_root();
+        if(root.empty())return 0;
+        try{
+            const auto file_key=source_->routing_profile_identity();
+            const auto words=catalog.memo_record_words();
+            if(file_key.empty()||!words||catalog.specs.empty())return 0;
+            const auto stride=words*4;
+            const auto key=operation_owner_geometry_key(catalog,stride);
+            const auto locator=persist::routing_identity(file_key,key,"owner-v3");
+            const auto ref_path=root/"operation-owner-v3"/locator/"owner.raxref";
+            if(!fs::is_regular_file(ref_path))return 0;
+            persist::OperationOwner owner(ref_path);
+            const auto ref=owner.read();
+            if(!ref||!fs::is_regular_file(persist::operation_archive_path(root,ref)))return 0;
+            if(stride>UINT64_MAX/catalog.specs.size()/ref.slots)return 0;
+            return std::uint64_t(stride)*catalog.specs.size()*ref.slots;
+        }catch(const std::exception& e){
+            std::cerr<<"rax_operation_owner_probe=no reason="<<e.what()<<std::endl;
+        }
+#endif
+        return 0;
+    }
     // Resolve the owner before allocating its mapped RAM table. The
     // stable locator uses the immutable source handle identity plus
     // numerical build, ordered tensor geometry and arithmetic policy.
@@ -489,11 +535,7 @@ class ResidentModel {
         if(package&&*package)return;
         const auto identity_start=Clock::now();
         std::uint64_t source_scan_bytes=0;
-        const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-        if(dir&&(!*dir||std::string_view(dir)=="0"))return;
-        if(dir&&*dir)operation_owner_root_=fs::path(dir);
-        else if(const auto* local=std::getenv("LOCALAPPDATA"))
-            operation_owner_root_=fs::path(local)/"Roots"/"RaxModelCache"/"v1";
+        operation_owner_root_=configured_operation_root();
         if(operation_owner_root_.empty())return;
         const auto file_key=source_->routing_profile_identity();
         if(file_key.empty())return;
@@ -514,13 +556,11 @@ class ResidentModel {
         const auto suffix=arithmetic.str();
         // Keep the existing owner locator independent of build/driver
         // changes. Archive identity and capacity remain pinned.
-        std::ostringstream geometry_key;
-        geometry_key<<"RAX-OPERATION-OWNER-V3|"<<predictive<<'|'<<stride;
-        for(const auto& spec:catalog_.specs)geometry_key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
-        const auto locator=persist::routing_identity(file_key,geometry_key.str(),"owner-v3");
+        const auto geometry_key=operation_owner_geometry_key(catalog_,stride);
+        const auto locator=persist::routing_identity(file_key,geometry_key,"owner-v3");
         // The former build fingerprint field now identifies the record
         // schema. Existing V1 payloads retain their archive identity.
-        const auto schema=persist::routing_identity(file_key,geometry_key.str(),"RAX-INDEXED-OPERATION-RECORDS-V1");
+        const auto schema=persist::routing_identity(file_key,geometry_key,"RAX-INDEXED-OPERATION-RECORDS-V1");
         const auto owner_dir=operation_owner_root_/"operation-owner-v3"/locator;
         fs::create_directories(owner_dir);
         operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
@@ -528,14 +568,15 @@ class ResidentModel {
         const bool already_pinned=bool(chosen);
         // No host capacity for even a small live table. Resolve only the
         // already-known identity; do not scan, compact or repin the archive.
-        if(!slots){
+        if(!slots&&!chosen){
             if((std::getenv("ROOTS_RAX_REUSE_ARCHIVE")&&*std::getenv("ROOTS_RAX_REUSE_ARCHIVE"))||
                 routed_startup_verification_)throw RequestError("selected operation archive has insufficient host memory");
-            if(chosen)deferred_operation_identity_=chosen.identity;
-            else if(catalog_.heterogeneous)deferred_operation_identity_=schema;
+            if(catalog_.heterogeneous)deferred_operation_identity_=schema;
             operation_owner_.reset();
             return;
         }
+        // A small automatic seed must not hide an already pinned owner
+        // that fits the actual available bytes. Its geometry is authoritative.
         // Recovery is deliberately explicit: old opaque archive IDs
         // cannot prove model/build compatibility from file size alone.
         // Only a user-selected known-good archive can override the pin.
@@ -851,6 +892,73 @@ public:
             !(explicit_package&&*explicit_package)&&!(explicit_reuse&&*explicit_reuse)&&
             !(explicit_group&&*explicit_group)&&!(explicit_mixed&&std::string_view(explicit_mixed)=="1")&&
             !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
+        // Reserve the operation table BEFORE choosing which immutable
+        // weights to duplicate in pinned RAM. In particular, avoid
+        // switching to a new 97/117-tensor archive on small changes in
+        // Windows available memory. The original uniform catalog can
+        // retain its existing numerical owner and leave other weights
+        // on the ordinary GPU model path.
+        const auto* memo_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto* fixed_memo_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_FIXED");
+        const auto* adaptive_memo_setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_ADAPTIVE");
+        const auto memo_requested=memo_setting?policy::parse_memo_mib(memo_setting):
+            ((fixed_memo_setting&&std::string_view(fixed_memo_setting)=="1")||
+             (adaptive_memo_setting&&std::string_view(adaptive_memo_setting)=="0")?256:1024)*policy::mib;
+        constexpr std::uint64_t memo_loader_slack=512*policy::mib;
+        auto plan_host_catalog=[&](Catalog& candidate){
+            if(!adaptive_host)return true;
+            if(!candidate.ready_memo||!memo_requested)return candidate.fit_host_backing(host_budget);
+            auto pinned_bytes=[&](const Catalog& value)->std::uint64_t{
+#ifdef _WIN32
+                return pinned_operation_bytes(value);
+#else
+                return 0;
+#endif
+            };
+            auto required_memo=[&](const Catalog& value,std::uint64_t pinned){
+                return pinned?pinned:std::max<std::uint64_t>(memo_requested,
+                    std::uint64_t(value.memo_record_words())*4*value.specs.size());
+            };
+            auto fits=[&](const Catalog& value,std::uint64_t pinned){
+                if(memo_setting&&pinned>memo_requested)return false;
+                return policy::add_saturated(value.weight_bytes,
+                    policy::add_saturated(required_memo(value,pinned),memo_loader_slack))<=host_budget;
+            };
+            const auto full_pinned=pinned_bytes(candidate);
+            const bool full_fits=fits(candidate,full_pinned);
+            Catalog uniform=candidate;
+            if(uniform.select_uniform_profile()){
+                const auto uniform_pinned=pinned_bytes(uniform);
+                // Prefer an existing compatible numerical owner over a
+                // cold expanded catalog, and never drop a fitting owner
+                // merely to admit more backing bytes.
+                if(fits(uniform,uniform_pinned)&&(!full_fits||(uniform_pinned&&!full_pinned))){
+                    std::cout<<"rax_host_cache_priority=yes selected_tensors="<<uniform.specs.size()
+                        <<" selected_weight_bytes="<<uniform.weight_bytes
+                        <<" selected_memo_bytes="<<required_memo(uniform,uniform_pinned)
+                        <<" previous_tensors="<<candidate.specs.size()
+                        <<" previous_memo_bytes="<<required_memo(candidate,full_pinned)
+                        <<" existing_owner="<<(uniform_pinned?"yes":"no")
+                        <<" reason="<<(full_fits?"retain_warm_owner":"reserve_operation_memo")<<std::endl;
+                    candidate=std::move(uniform);return true;
+                }
+            }
+            if(full_fits)return true;
+            // Other architectures may not have a usable uniform profile.
+            // Keep a memo allowance while trying a bounded geometry subset.
+            const auto reserved=policy::add_saturated(memo_requested,memo_loader_slack);
+            if(host_budget>reserved){
+                Catalog subset=candidate;
+                if(subset.fit_host_backing(host_budget-reserved)&&fits(subset,pinned_bytes(subset))){
+                    candidate=std::move(subset);return true;
+                }
+            }
+            // Only when no feasible memo-capable backing is found may
+            // the existing pressure fallback run without the memo.
+            std::cout<<"rax_host_cache_priority=no reason=no_feasible_memo_backing"
+                <<" host_budget_bytes="<<host_budget<<" requested_memo_bytes="<<memo_requested<<std::endl;
+            return candidate.fit_host_backing(host_budget);
+        };
         auto fallback_fixed=[&](const char* reason){
             std::cout<<"rax_host_backing_fallback=yes reason="<<reason<<" archive_retained=yes"<<std::endl;
             loaded_=LoadedModel{};
@@ -873,7 +981,7 @@ public:
                 if(layers&&layers<unsigned(INT32_MAX)&&unsigned(mp.n_gpu_layers)<layers+1){
                     auto candidate=inspect_catalog(path,selection,layers+1,true);
                     if(!candidate.fixed_resident()&&candidate.weight_bytes>=catalog_.weight_bytes&&
-                        (!adaptive_host||candidate.fit_host_backing(host_budget))){
+                        plan_host_catalog(candidate)){
                         std::set<std::string> omitted;
                         for(const auto& spec:candidate.specs)omitted.insert(spec.name);
                         std::uint64_t core=0;
@@ -899,11 +1007,11 @@ public:
                 }
             }
         }
-        if(adaptive_host&&!expanded_placement&&!catalog_.fit_host_backing(host_budget)){
+        if(!expanded_placement&&!plan_host_catalog(catalog_)){
             fallback_fixed("no_complete_projection_geometry_fits_host");return;
         }
         // Keep the retry catalog consistent with the same host limit.
-        const bool original_host_fit=!adaptive_host||original_catalog.fit_host_backing(host_budget);
+        const bool original_host_fit=expanded_placement?plan_host_catalog(original_catalog):true;
         // On a RootsMap with ample host headroom, begin immutable expert
         // reads before loading core tensors instead of serializing two
         // multi-GiB source passes. The worker owns a geometry snapshot.
