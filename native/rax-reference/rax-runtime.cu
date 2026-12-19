@@ -665,8 +665,12 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     auto* sums=reinterpret_cast<std::int16_t*>(ds+m.cols/32);
     if(!preparation||!preparation->reuse){
         dim3 prep((m.cols+127)/128,p.input_vectors);
-        if(shared_policy(m.route))prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,memo_hit);
-        else prepare_q8_1<true,false,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,nullptr,memo_hit);
+        // If a sibling may consume this scratch, produce it even when
+        // this projection hits its result memo. Never advertise scratch
+        // that was skipped by a device-side hit.
+        const auto* preparation_gate=preparation?nullptr:memo_hit;
+        if(shared_policy(m.route))prepare_q8_1<true,true,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,sums,preparation_gate);
+        else prepare_q8_1<true,false,true><<<prep,128,0,stream>>>(x,m.cols,q,ds,nullptr,preparation_gate);
         auto err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     }
     if(preparation){preparation->materialized=true;preparation->reused=preparation->reuse;}
@@ -1169,7 +1173,7 @@ template<bool INDIRECT> static cudaError_t submit_routed_impl(const RoutedPlan& 
         std::uint32_t* status,std::size_t status_bytes,
         void* scratch,std::size_t scratch_bytes,cudaStream_t stream,const std::uint32_t* memo_hit=nullptr,
         RoutedPreparation* preparation=nullptr,RoutedPartialMemo partial={}) noexcept {
-    if(preparation&&(memo_hit||p.input_vectors!=1))return cudaErrorInvalidValue;
+    if(preparation&&(p.input_vectors!=1||(memo_hit&&!prepared_layout(p.matrix.route))))return cudaErrorInvalidValue;
     if(partial.data&&(!INDIRECT||preparation))return cudaErrorInvalidValue;
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||
@@ -1414,7 +1418,8 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         float* y,std::size_t output_bytes,std::uint32_t* status,std::size_t status_bytes,
         void* scratch,std::size_t scratch_bytes,OperationMemoView memo,std::uint32_t* state,
         ExpertRegion* materialized,std::size_t materialized_table_bytes,
-        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream,RoutedPartialMemo partial) noexcept{
+        void* staged,std::size_t staged_bytes,std::uint32_t* error,cudaStream_t stream,RoutedPartialMemo partial,
+        RoutedPreparation* preparation) noexcept{
     RoutedPlan canonical;const auto& m=p.matrix;
     if(!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||!(p==canonical)||
        !memo.slots||p.input_bytes%4||p.id_bytes%4||p.output_bytes%4||
@@ -1426,6 +1431,8 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
     if(!canonical_stride||stride<canonical_stride||stride>SIZE_MAX/4/memo.slots||
         memo.bytes<stride*4*memo.slots)return cudaErrorInvalidValue;
     const bool compact=materialized!=nullptr;
+    if(preparation&&(compact||partial.data||p.input_vectors!=1||!prepared_layout(m.route)))
+        return cudaErrorInvalidValue;
     if(compact){
         if(m.expert_bytes%4||m.expert_bytes/4>0xffffffffu||m.expert_bytes>SIZE_MAX/p.slots||
             materialized_table_bytes<std::size_t(m.experts)*sizeof(ExpertRegion)||staged_bytes<m.expert_bytes*p.slots)
@@ -1462,7 +1469,7 @@ cudaError_t submit_routed_indirect_memo(const RoutedPlan& p,const ExpertRegion* 
         err=cudaPeekAtLastError();if(err!=cudaSuccess)return err;
     }
     err=submit_routed_impl<true>(p,compact?materialized:table,compact?materialized_table_bytes:table_bytes,
-        x,input_bytes,ids,id_bytes,y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,state,nullptr,partial);
+        x,input_bytes,ids,id_bytes,y,output_bytes,status,status_bytes,scratch,scratch_bytes,stream,state,preparation,partial);
     if(err!=cudaSuccess)return err;
     // On a low-yield sampled continuation still perform every exact
     // lookup, but avoid a store launch whose only outcome is rejection.

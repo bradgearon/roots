@@ -30,6 +30,9 @@ class MappedExecutor final:public Executor {
     unsigned cold_decode_tokens_=0,decode_admission_clock_=0;
     std::uint64_t token_memo_hits_before_=0;
     bool lookup_only_token_=false,adaptive_store_=false;
+    unsigned decode_prefix_tokens_=0;
+    std::size_t decode_prefix_disk_bytes_=0;
+    bool decode_prefix_disk_allowed_=false;
      bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
     const void* prepared_data_=nullptr;
@@ -475,7 +478,11 @@ public:
         // A fused kernel, memo hit or intervention invalidates scratch.
         const auto block=std::string_view(spec.name).substr(0,spec.name.find(".ffn_"));
         rt::RoutedPreparation prep;
-        const bool allow_preparation=prepared_reuse_enabled_&&!token_operation_memo_&&
+        const bool sibling=spec.name.find(".ffn_gate_exps")!=std::string::npos||
+            spec.name.find(".ffn_up_exps")!=std::string::npos;
+        const bool allow_preparation=prepared_reuse_enabled_&&
+            (!token_operation_memo_||(request_active_&&!memo_prefill_&&cold_decode_tokens_>=8&&
+                sibling&&!compact_entries_&&rt::prepared_layout(p.matrix.route)))&&
             !trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled()&&p.input_vectors==1;
         prep.reuse=allow_preparation&&prepared_input_==t->src[1]&&prepared_data_==projection_input&&
             prepared_block_==block&&rt::prepared_compatible(prepared_plan_,p.matrix);
@@ -503,7 +510,8 @@ public:
                 packet,p.status_bytes,scratch_,catalog_.workspace_bytes(),memo,packet+2*slots+1,
                 materialized_table_,compact_entries_?experts*sizeof(rt::ExpertRegion):0,
                 materialized_weights_,compact_entries_?slots*one_:0,packet+2*slots,stream,
-                use_partial?partial->view:rt::RoutedPartialMemo{}));
+                use_partial?partial->view:rt::RoutedPartialMemo{},
+                allow_preparation&&!use_partial?&prep:nullptr));
             if(use_partial)++partial_calls_; // dispatches; exact hits skip lower-tier math on device
         }else if(use_partial){
             ck(rt::submit_routed_indirect_partial(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
@@ -652,9 +660,11 @@ public:
                         else{++restored_operation_overwrites_;restored_record_slots_[index]=0;}
                     }
                 }
+                bool newly_occupied=false;
                 if(request_active_&&record<catalog_.operation_memo_slots&&!operation_slot_turn_.empty()){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
                     auto& learned=operation_slot_turn_[index];
+                    newly_occupied=!memo_hit&&learned==UINT64_MAX;
                     if(memo_hit){
                         if(learned&&learned!=UINT64_MAX&&learned<operation_turn_)++prior_turn_hits_;
                     }else{
@@ -671,8 +681,16 @@ public:
                         dirty_records_.erase(index);
                         operation_persisted_[index]=0;
                     }
-                    if((memo_hit||memo_prefill_)&&!operation_persisted_[index]){
+                    // Keep a small prefix of novel generated branches.
+                    // Only truly empty slots of a fully restored archive
+                    // qualify; no cold disk record is displaced by this.
+                    const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
+                    constexpr std::size_t prefix_budget=8ull*1024*1024;
+                    const bool prefix=decode_prefix_disk_allowed_&&!memo_prefill_&&newly_occupied&&
+                        decode_prefix_tokens_<8&&stride<=prefix_budget-decode_prefix_disk_bytes_;
+                    if((memo_hit||memo_prefill_||prefix)&&!operation_persisted_[index]){
                         dirty_records_.insert(index);operation_persisted_[index]=1;
+                        if(prefix)decode_prefix_disk_bytes_+=stride;
                     }
                 }
                 if(request_active_&&!memo_hit){
@@ -717,6 +735,7 @@ public:
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
         if(request_active_&&!memo_prefill_&&token_operation_memo_){
+            if(decode_prefix_tokens_<8)++decode_prefix_tokens_;
             if(operation_hits_!=token_memo_hits_before_){
                 cold_decode_tokens_=decode_admission_clock_=0;
             }else if(cold_decode_tokens_<8)++cold_decode_tokens_;
@@ -1005,6 +1024,11 @@ public:
         ++operation_turn_;
         memo_prefill_=true;
         cold_decode_tokens_=decode_admission_clock_=0;
+        decode_prefix_tokens_=0;decode_prefix_disk_bytes_=0;
+        decode_prefix_disk_allowed_=persistent_&&
+            persistent_->operation_restore_report().deferred==0&&
+            persistent_->operation_restore_report().rejected==0&&
+            persistent_->operation_restore_report().indexed==persistent_->operation_restore_report().restored;
         const auto* store=std::getenv("ROOTS_RAX_ADAPTIVE_MEMO_STORE");
         const auto* verify=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
         adaptive_store_=catalog_.elastic_workers&&(!store||std::string_view(store)!="0")&&

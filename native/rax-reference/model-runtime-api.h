@@ -854,7 +854,12 @@ public:
             !(serial_start&&std::string_view(serial_start)=="1")&&
             early_memory.ram_valid&&
             std::min(early_memory.ram_available,early_memory.commit_available)>=
-                policy::add_saturated(policy::add_saturated(catalog_.weight_bytes,catalog_.weight_bytes),8ull*1024*policy::mib);
+                // WorkerBacking allocates one immutable pinned slab set,
+                // not two. Reserve its full extent plus core/OS headroom.
+                policy::add_saturated(catalog_.weight_bytes,8ull*1024*policy::mib);
+        std::cout<<"rax_early_expert_admission="<<(early_allowed?"yes":"no")
+            <<" available_ram="<<std::min(early_memory.ram_available,early_memory.commit_available)
+            <<" required_ram="<<policy::add_saturated(catalog_.weight_bytes,8ull*1024*policy::mib)<<std::endl;
         std::future<std::unique_ptr<WorkerBacking>> early_backing;
         const auto early_start=Clock::now();
         if(early_allowed){
@@ -3304,10 +3309,11 @@ public:
                     // Only a diagnostic run has synthetic records to clear.
                     executor.clear_operations();
                 }else{
-                    // Use the ordinary routed kernel and its exact memo;
-                    // do not enable speculative preparation/partial paths
-                    // that require an independent numerical qualification.
-                    executor.set_qualification_paths(true,false);
+                    // Same canonical activation quantization, reused only
+                    // for identical gate/up input on the ordered stream.
+                    // Partial-dot candidates retain separate qualification.
+                    const auto* prepared=std::getenv("ROOTS_RAX_ROUTED_PREPARED_REUSE");
+                    executor.set_qualification_paths(true,!(prepared&&std::string_view(prepared)=="0"));
                     memo_qualified_=bool(memo_);
                     qualified_=true;
                     std::cout<<"rax_api_qualification=skipped reason=normal_runtime startup_verification=no"<<std::endl;
