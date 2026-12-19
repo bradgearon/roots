@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstddef>
 #include <cstdio>
+#include <new>
 
 namespace roots::rax2::kv_mesh::tma {
 // Physical access proof, independent of logical visibility. A zero extent
@@ -275,7 +276,16 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     static_assert((Tile*Row)%128==0,"TMA slot alignment");
     __shared__ alignas(128) unsigned char keys[2][Tile*Row];
     __shared__ alignas(128) unsigned char values[2][Tile*Row];
-    __shared__ Barrier ready[2],retired[2],scored[2];
+    // Shared storage is intentionally trivial: NVCC cannot dynamically
+    // initialize a function-scope __shared__ cuda::barrier array.
+    // The elected lane constructs each barrier before the CTA publishes
+    // it, and the existing retirement fence precedes destruction.
+    __shared__ alignas(Barrier) unsigned char ready_storage[2*sizeof(Barrier)];
+    __shared__ alignas(Barrier) unsigned char retired_storage[2*sizeof(Barrier)];
+    __shared__ alignas(Barrier) unsigned char scored_storage[(Mma?2:1)*sizeof(Barrier)];
+    auto* ready=reinterpret_cast<Barrier*>(ready_storage);
+    auto* retired=reinterpret_cast<Barrier*>(retired_storage);
+    auto* scored=reinterpret_cast<Barrier*>(scored_storage);
     __shared__ int bulk[2],first_visible,last_visible;
     __shared__ __align__(4) __half qhi[Mma?4*D:1],qlo[Mma?4*D:1];
     __shared__ float matrix_scores[2][Mma?4*Tile:1];
@@ -441,10 +451,17 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
         if(threadIdx.x==0){cuda::atomic_ref<unsigned,cuda::thread_scope_device>(memo_record->lock).store(0u,cuda::memory_order_release);}
     }else{
     if(threadIdx.x==0){
-        init(&ready[0],1);init(&ready[1],1);
+        // Placement construction uses the same expected arrival counts
+        // as init(), without any implicit shared-memory initialization.
+        ::new (static_cast<void*>(ready_storage)) Barrier(1);
+        ::new (static_cast<void*>(ready_storage+sizeof(Barrier))) Barrier(1);
         // One credit per consumer warp; the supply warp never reads a tile.
-        init(&retired[0],group);init(&retired[1],group);
-        if constexpr(Mma){init(&scored[0],1);init(&scored[1],1);}
+        ::new (static_cast<void*>(retired_storage)) Barrier(group);
+        ::new (static_cast<void*>(retired_storage+sizeof(Barrier))) Barrier(group);
+        if constexpr(Mma){
+            ::new (static_cast<void*>(scored_storage)) Barrier(1);
+            ::new (static_cast<void*>(scored_storage+sizeof(Barrier))) Barrier(1);
+        }
         ptx::fence_proxy_async(ptx::space_shared);
     }
     __syncthreads();

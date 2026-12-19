@@ -1028,7 +1028,8 @@ public:
         decode_prefix_disk_allowed_=persistent_&&
             persistent_->operation_restore_report().deferred==0&&
             persistent_->operation_restore_report().rejected==0&&
-            persistent_->operation_restore_report().indexed==persistent_->operation_restore_report().restored;
+            persistent_->operation_restore_report().unreadable_index_words==0&&
+            persistent_->operation_restore_report().indexed==persistent_->op_restored();
         const auto* store=std::getenv("ROOTS_RAX_ADAPTIVE_MEMO_STORE");
         const auto* verify=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
         adaptive_store_=catalog_.elastic_workers&&(!store||std::string_view(store)!="0")&&
