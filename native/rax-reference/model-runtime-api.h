@@ -528,6 +528,14 @@ class ResidentModel {
             operation_owner_explicit_=true;
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
+        if(!chosen&&catalog_.heterogeneous){
+            // The old capacity-family archives predate this mixed
+            // catalog. Its structural owner is already derived from the
+            // immutable source identity and ordered tensor directory.
+            // Do not reread an entire multi-GB model just to search for
+            // a legacy uniform archive that cannot match this catalog.
+            chosen={schema,slots};
+        }
         if(!chosen){
             // Bootstrap against the original full-content identity so
             // an existing cache is opened in place, not copied/rekeyed.
