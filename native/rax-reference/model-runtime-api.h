@@ -3090,16 +3090,10 @@ public:
                 // Qualify a single full batch and a causal tail per fixture.
                 // A rejected shape must not spend the rest of the prompt serially.
                 ids.resize(std::min<std::size_t>(ids.size(),routed_prefill_width_+1));
-                reset();Hook serial(epoch,&executor);
-                auto start=Clock::now();const float* result=nullptr;
-                for(auto id:ids)result=decode(serial,id);
-                const Token next=Token(top_finite(result,nv_));
-                std::vector<float> expected(result,result+nv_);
-                const auto* after=decode(serial,next);
-                std::vector<float> expected_after(after,after+nv_);
-                serial_ms+=elapsed(start);
+                // Test batch admission first: an unsupported graph shape must
+                // not pay for the complete serial reference before rejecting.
                 reset();Hook batch(epoch,&executor);
-                start=Clock::now();
+                auto start=Clock::now();const float* result=nullptr;
                 std::size_t at=0;
                 while(ids.size()-at>routed_prefill_width_){
                     const auto count=routed_prefill_width_;
@@ -3108,10 +3102,19 @@ public:
                     at+=count;tested+=count;
                 }
                 for(;at<ids.size();++at)result=decode(batch,ids[at]);
-                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected[j]);
+                const Token next=Token(top_finite(result,nv_));
+                std::vector<float> expected(result,result+nv_);
                 result=decode(batch,next);
-                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected_after[j]);
+                std::vector<float> expected_after(result,result+nv_);
                 batch_ms+=elapsed(start);
+                reset();Hook serial(epoch,&executor);
+                start=Clock::now();
+                for(auto id:ids)result=decode(serial,id);
+                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected[j]);
+                exact&=Token(top_finite(result,nv_))==next;
+                result=decode(serial,next);
+                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected_after[j]);
+                serial_ms+=elapsed(start);
             }
         }catch(const std::exception& e){
             exact=false;std::cerr<<"rax_routed_prefill_trial_failed="<<e.what()<<std::endl;
