@@ -1024,6 +1024,47 @@ public:
                 ready_->profile_bytes(),route_id,catalog_.file_bytes);
             auto profile=routing_persistent_->restore_profile(ready_->profile_bytes());
             bool restored=roots::rax2::persist::has_routing_heat(profile)&&ready_->restore_profile(profile);
+            if(!restored&&!file_key.empty()&&!catalog_.uniform_profile_names.empty()){
+                // Locate the original source-bound uniform routing owner
+                // by its exact ordered tensor directory. Transfer only
+                // measured heat; adjacent-layer transition counts and
+                // numerical operation/KV records have different geometry.
+                const auto& names=catalog_.uniform_profile_names;
+                std::vector<std::size_t> indices;indices.reserve(names.size());
+                for(const auto& name:names){
+                    const auto it=std::find_if(catalog_.specs.begin(),catalog_.specs.end(),
+                        [&](const Spec& s){return s.name==name;});
+                    if(it==catalog_.specs.end()){indices.clear();break;}
+                    indices.push_back(std::size_t(it-catalog_.specs.begin()));
+                }
+                if(indices.size()==names.size()){
+                    for(bool predict:{false,true}){
+                        const roots::rax2::ready::Groups old_geometry(indices.size(),predict,
+                            catalog_.experts(),catalog_.active_experts());
+                        if(old_geometry.predictive()!=predict)continue;
+                        std::ostringstream old_key;
+                        old_key<<"RAX_ROUTE_GEOMETRY_V2|"<<catalog_.experts()<<'|'<<catalog_.active_experts()
+                            <<'|'<<old_geometry.profile_bytes()<<'|'<<predict;
+                        for(auto i:indices){const auto& s=catalog_.specs[i];old_key<<'|'<<s.name<<':'<<s.offset<<':'<<s.weight_bytes;}
+                        const auto old_id=roots::rax2::persist::routing_identity(file_key,old_key.str(),"routing-only-v2");
+                        const auto old_path=std::filesystem::path(dir)/"routing-v2"/old_id/"model.rax";
+                        const auto old=roots::rax2::persist::legacy_routing_profile(old_path,catalog_.file_bytes,old_geometry.profile_bytes());
+                        if(old.empty())continue;
+                        auto expanded=ready_->profile();
+                        const auto bytes=std::size_t(catalog_.experts())*sizeof(std::uint64_t);
+                        for(std::size_t j=0;j<indices.size();++j)
+                            std::memcpy(expanded.data()+indices[j]*bytes,old.data()+j*bytes,bytes);
+                        restored=ready_->restore_profile(expanded);
+                        if(restored){
+                            (void)routing_persistent_->profile(ready_->profile(),true);
+                            std::cout<<"rax_routing_profile_expanded=yes matched_tensors="<<indices.size()
+                                <<" total_tensors="<<catalog_.specs.size()
+                                <<" numerical_records=no source_retained=yes path="<<old_path<<std::endl;
+                            break;
+                        }
+                    }
+                }
+            }
             if(!restored){
                 // Old archives do not expose the source hash separately.
                 // Recover ONLY advisory heat from size/geometry-compatible

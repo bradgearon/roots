@@ -63,6 +63,9 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 }
 struct Catalog {
     std::vector<Spec> specs;
+    // Original ordered uniform subset, retained only to locate its
+    // source-bound advisory routing profile on catalog expansion.
+    std::vector<std::string> uniform_profile_names;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
     bool elastic_workers=false,heterogeneous=false;
@@ -311,22 +314,20 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 for(const auto& [geometry,group]:groups)
                     if(group.front().experts==base.experts&&group.front().ready_plan.slots==base.ready_plan.slots)
                         for(const auto& spec:group){mixed.push_back(spec.name);bytes+=spec.weight_bytes;max_slot=std::max(max_slot,spec.expert_bytes);}
-                // Avoid a huge max-sized slot for a small projection.
-                // Admission is a conservative capacity heuristic, not a
-                // measured speed claim. Keep uniform if padding dominates.
+                // Nonelastic pools still use maximum-sized slots.
+                // Elastic pools use actual size classes; this arithmetic
+                // reports the avoided padding, not a throughput claim.
                 const auto count=std::uint64_t(mixed.size())*base.experts;
                 const bool bounded=count&&max_slot<=UINT64_MAX/count;
                 const auto padded=bounded?count*max_slot:UINT64_MAX;
-                // A shared max-sized pool is only useful if it does not
-                // materially displace resident expert weights. In particular
-                // Laguna's Q6 down tensors inflate every Q4 slot by 46%.
-                // Retain the largest uniform catalog and its existing cache
-                // when padding exceeds 12.5% of useful payload.
+                // Do not use a max-slot padding test to reject a pool
+                // whose allocations are physically size-classed.
                 const bool efficient=bounded&&padded>=bytes&&(out.elastic||padded-bytes<=bytes/8);
                 std::cout<<"rax_mixed_admission="<<(efficient||force_mixed?"eligible":"uniform")
                     <<" raw_bytes="<<bytes<<" padded_bytes="<<padded
                     <<" physical_pool="<<(out.elastic?"size_classes":"uniform")<<" largest_uniform_bytes="<<best<<std::endl;
                 if(mixed.size()>names.size()&&mixed.size()<=256&&(efficient||force_mixed)){
+                    out.uniform_profile_names=names;
                     out.heterogeneous=true;
                     std::sort(mixed.begin(),mixed.end(),[](const std::string& a,const std::string& b){
                         const auto layer=[](const std::string& s){return std::stoul(s.substr(4,s.find('.',4)-4));};

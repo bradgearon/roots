@@ -176,6 +176,9 @@ class MappedExecutor final:public Executor {
             slots_ledger_.append(count,kind);
             capacity_+=count;class_capacity_[kind]+=count;allocated_bytes_+=std::uint64_t(count)*stride;
         }
+        // Prefer low addresses in each class so the hottest initial
+        // placements survive reclamation of the newest segments.
+        slots_ledger_.resize(capacity_);
     }
     cudaStream_t transfer_=nullptr,compute_=nullptr;
     std::size_t used_=0;
