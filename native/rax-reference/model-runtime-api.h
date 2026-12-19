@@ -324,7 +324,7 @@ class ResidentModel {
     std::filesystem::path operation_owner_root_;
     bool operation_owner_explicit_=false,operation_owner_compacted_=false;
     std::filesystem::path operation_import_archive_;
-    std::string operation_family_identity_;
+    std::string operation_family_identity_,deferred_operation_identity_;
     unsigned operation_import_slots_=0;
     bool memo_qualified_=false;
     std::uint64_t memo_hits_=0,memo_reused_tokens_=0;
@@ -484,7 +484,7 @@ class ResidentModel {
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
         namespace persist=roots::rax2::persist;
         namespace fs=std::filesystem;
-        if(memo_||!slots||!catalog_.ready_memo)return;
+        if(memo_||!catalog_.ready_memo)return;
         const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
         if(package&&*package)return;
         const auto identity_start=Clock::now();
@@ -526,6 +526,16 @@ class ResidentModel {
         operation_owner_=std::make_unique<persist::OperationOwner>(owner_dir/"owner.raxref");
         auto chosen=operation_owner_->read();
         const bool already_pinned=bool(chosen);
+        // No host capacity for even a small live table. Resolve only the
+        // already-known identity; do not scan, compact or repin the archive.
+        if(!slots){
+            if((std::getenv("ROOTS_RAX_REUSE_ARCHIVE")&&*std::getenv("ROOTS_RAX_REUSE_ARCHIVE"))||
+                routed_startup_verification_)throw RequestError("selected operation archive has insufficient host memory");
+            if(chosen)deferred_operation_identity_=chosen.identity;
+            else if(catalog_.heterogeneous)deferred_operation_identity_=schema;
+            operation_owner_.reset();
+            return;
+        }
         // Recovery is deliberately explicit: old opaque archive IDs
         // cannot prove model/build compatibility from file size alone.
         // Only a user-selected known-good archive can override the pin.
@@ -591,10 +601,9 @@ class ResidentModel {
             // Automatic creation is bounded, but an existing owner is
             // evidence of useful reusable work. Do not silently rehash
             // it to 1 GiB on every return to a previously used catalog.
-            // Migrate only on explicit request or real RAM pressure.
-            const auto existing_bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
-            auto cap=override_cap?policy::parse_memo_mib(compact):
-                (explicit_budget?budget:(memory_known&&existing_bytes>available?available:0));
+            // Transient RAM pressure is not permission to shrink the
+            // durable owner. Only an explicit compaction request migrates it.
+            auto cap=override_cap?policy::parse_memo_mib(compact):0;
             if(cap&&memory_known)cap=std::min(cap,available);
             if(cap&&explicit_budget)cap=std::min(cap,budget);
             const auto target=roots::rax2::operation_memo::slots_for(cap,catalog_.specs.size(),stride/4);
@@ -618,12 +627,17 @@ class ResidentModel {
             }
         }
         const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
-        if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
-            throw std::runtime_error("existing RAX operation archive requires "+std::to_string(bytes)+
-                " bytes of mapped RAM; refusing to create a smaller cache. archive="+path.string()+
-                " available_ram_after_reserve="+std::to_string(available)+
-                " explicit_budget="+(explicit_budget?std::to_string(budget):std::string("none"))+
-                "; free RAM or increase an explicitly configured memo budget.");
+        if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget)){
+            if(operation_owner_explicit_||routed_startup_verification_)
+                throw std::runtime_error("explicit RAX operation archive requires "+std::to_string(bytes)+
+                    " bytes of mapped RAM; available="+std::to_string(available));
+            deferred_operation_identity_=chosen.identity;
+            std::cout<<"rax_operation_owner_deferred=yes required_bytes="<<bytes
+                <<" available_bytes="<<available<<" archive_retained=yes path="<<path<<std::endl;
+            // A low-memory session must neither overwrite the pin nor
+            // invent a smaller durable archive for the same owner.
+            slots=0;operation_owner_.reset();return;
+        }
         const bool legacy_metadata=already_pinned&&!operation_owner_explicit_&&chosen.compatibility!=schema;
         chosen.compatibility=schema;
         if(legacy_metadata)
@@ -781,13 +795,13 @@ class ResidentModel {
 public:
     ResidentModel(const char* path,const char* selection,llama_model_params mp,unsigned capacity,unsigned threads,unsigned batch_threads):
         catalog_(inspect_catalog(path,selection,unsigned(mp.n_gpu_layers),true)),source_(catalog_.fixed_resident()?nullptr:std::make_shared<Source>(path,catalog_.file_bytes)),
-        threads_(threads),batch_threads_(batch_threads),requested_(catalog_.budget),
+        threads_(threads),batch_threads_(batch_threads),requested_(catalog_.auto_budget?policy::unlimited:catalog_.budget),
         limits_(policy::local_limits()),rule_(policy::rule_path()){
         need(catalog_.workers&&!catalog_.reference_layers,"retained API requires +workers and no reference placement override");
         // Validate policy before allocating a model.
         (void)policy::runtime_limits(limits_,rule_);
         cognition_model_=std::filesystem::u8path(path).filename().string();
-        if(catalog_.fixed_resident()){
+        auto initialize_fixed=[&]{
 #ifdef _WIN32
             // Open the immutable source before loading weights. Exact
             // records use full content identity, never the cheap route hint.
@@ -817,8 +831,33 @@ public:
                 qualified_=false;dense_profile_="stock";dense_admission_reason_="not_evaluated";
                 initialize_dense(path,mp,capacity,std::numeric_limits<unsigned>::max(),false);
             }
-            return;
-        }
+        };
+        if(catalog_.fixed_resident()){initialize_fixed();return;}
+        // Plan physical RAM and GPU together before omitting weights.
+        // Account for context/loader staging separately from durable
+        // expert bytes; never treat free VRAM as available pinned RAM.
+        const auto* host_reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
+        const auto host_reserve=host_reserve_setting?policy::parse_memo_mib(host_reserve_setting):2048*policy::mib;
+        constexpr std::uint64_t host_startup_margin=512*policy::mib;
+        const auto host_floor=policy::add_saturated(host_reserve,host_startup_margin);
+        const auto host_initial=roots::rax2::dense_memory::sample(free_gpu());
+        const auto physical_initial=std::min(host_initial.ram_available,host_initial.commit_available);
+        const auto host_budget=host_initial.ram_valid?(physical_initial>host_floor?physical_initial-host_floor:0):UINT64_MAX;
+        const auto* explicit_package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const auto* explicit_reuse=std::getenv("ROOTS_RAX_REUSE_ARCHIVE");
+        const auto* explicit_group=std::getenv("ROOTS_RAX_ROUTED_GEOMETRY_GROUP");
+        const auto* explicit_mixed=std::getenv("ROOTS_RAX_HETEROGENEOUS_PAGING");
+        const bool adaptive_host=catalog_.auto_budget&&!routed_startup_verification_&&!catalog_.compact&&
+            !(explicit_package&&*explicit_package)&&!(explicit_reuse&&*explicit_reuse)&&
+            !(explicit_group&&*explicit_group)&&!(explicit_mixed&&std::string_view(explicit_mixed)=="1")&&
+            !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
+        auto fallback_fixed=[&](const char* reason){
+            std::cout<<"rax_host_backing_fallback=yes reason="<<reason<<" archive_retained=yes"<<std::endl;
+            loaded_=LoadedModel{};
+            catalog_=inspect_catalog(path,"resident@auto+elastic+workers",unsigned(mp.n_gpu_layers),true);
+            need(catalog_.fixed_resident(),"host backing fallback model route");
+            source_.reset();initialize_fixed();
+        };
         // @auto may use all transformer layers when omission frees enough
         // space. The old 30-layer suffix otherwise leaves ten Laguna blocks
         // on CPU even though their large routed weights can be paged.
@@ -833,7 +872,8 @@ public:
                 const auto layers=roots::model::describe(metadata.get()).blocks;
                 if(layers&&layers<unsigned(INT32_MAX)&&unsigned(mp.n_gpu_layers)<layers+1){
                     auto candidate=inspect_catalog(path,selection,layers+1,true);
-                    if(!candidate.fixed_resident()&&candidate.weight_bytes>=catalog_.weight_bytes){
+                    if(!candidate.fixed_resident()&&candidate.weight_bytes>=catalog_.weight_bytes&&
+                        (!adaptive_host||candidate.fit_host_backing(host_budget))){
                         std::set<std::string> omitted;
                         for(const auto& spec:candidate.specs)omitted.insert(spec.name);
                         std::uint64_t core=0;
@@ -851,12 +891,19 @@ public:
                         const bool fit=required<=free&&min_pool<=std::min(limits.cap,requested_);
                         std::cout<<"rax_paged_placement_preflight=yes gpu_layers="<<layers
                             <<" core_bytes="<<core<<" reserve_bytes="<<reserve<<" min_pool_bytes="<<min_pool
-                            <<" available_bytes="<<free<<" fits="<<(fit?"yes":"no")<<std::endl;
+                            <<" available_bytes="<<free<<" fits="<<(fit?"yes":"no")
+                            <<" host_available_bytes="<<physical_initial<<" host_budget_bytes="<<host_budget
+                            <<" host_backing_bytes="<<candidate.weight_bytes<<std::endl;
                         if(fit){catalog_=std::move(candidate);mp.n_gpu_layers=int(layers+1);expanded_placement=true;}
                     }
                 }
             }
         }
+        if(adaptive_host&&!expanded_placement&&!catalog_.fit_host_backing(host_budget)){
+            fallback_fixed("no_complete_projection_geometry_fits_host");return;
+        }
+        // Keep the retry catalog consistent with the same host limit.
+        const bool original_host_fit=!adaptive_host||original_catalog.fit_host_backing(host_budget);
         // On a RootsMap with ample host headroom, begin immutable expert
         // reads before loading core tensors instead of serializing two
         // multi-GiB source passes. The worker owns a geometry snapshot.
@@ -904,6 +951,7 @@ public:
                 try{early_backing.get();}catch(const std::exception&){}
             }
             loaded_=LoadedModel{};
+            if(!original_host_fit){mp=original_mp;fallback_fixed("expanded_placement_failed");return;}
             catalog_=std::move(original_catalog);mp=original_mp;
             std::cout<<"rax_paged_placement_retry=yes reason="<<e.what()<<std::endl;
             loaded_=load_omitted(path,catalog_,mp);
@@ -917,6 +965,26 @@ public:
         if(early_backing.valid()&&early_backing.wait_for(std::chrono::milliseconds(0))==std::future_status::ready){
             try{completed_early=early_backing.get();}
             catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
+        }
+        // An in-flight early worker may already own some of the slabs.
+        // Resolve it under pressure instead of charging those bytes twice.
+        auto host_after_load=roots::rax2::dense_memory::sample(free_gpu());
+        auto physical_after_load=std::min(host_after_load.ram_available,host_after_load.commit_available);
+        if(early_backing.valid()&&host_after_load.ram_valid&&
+            physical_after_load<policy::add_saturated(catalog_.weight_bytes,host_floor)){
+            try{completed_early=early_backing.get();}
+            catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
+            host_after_load=roots::rax2::dense_memory::sample(free_gpu());
+            physical_after_load=std::min(host_after_load.ram_available,host_after_load.commit_available);
+        }
+        const auto pending_host_bytes=completed_early?0:catalog_.weight_bytes;
+        const auto host_required=policy::add_saturated(pending_host_bytes,host_floor);
+        std::cout<<"rax_host_backing_preflight=yes available_bytes="<<physical_after_load
+            <<" pending_expert_bytes="<<pending_host_bytes<<" reserve_bytes="<<host_floor
+            <<" required_bytes="<<host_required<<" memory_known="<<(host_after_load.ram_valid?"yes":"no")<<std::endl;
+        if(adaptive_host&&host_after_load.ram_valid&&physical_after_load<host_required&&!early_backing.valid()){
+            completed_early.reset();mp=original_mp;
+            fallback_fixed("post_load_host_headroom");return;
         }
         if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
             const auto limit=policy::parse_memo_mib(setting);
@@ -950,14 +1018,17 @@ public:
                 const auto memory=roots::rax2::dense_memory::sample(free_gpu());
                 const auto* reserve_setting=std::getenv("ROOTS_RAX_MEMO_RAM_RESERVE_MIB");
                 const auto reserve=policy::add_saturated(completed_early?0:catalog_.weight_bytes,
-                    reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib);
+                    policy::add_saturated(reserve_setting?policy::parse_memo_mib(reserve_setting):2048*policy::mib,
+                        host_startup_margin));
                 const auto physical=std::min(memory.ram_available,memory.commit_available);
                 const auto available=memory.ram_valid&&physical>reserve?physical-reserve:0;
                 const bool measured_adaptive=adaptive&&memory.ram_valid;
                 // Bound newly sized automatic owners; the existing
                 // pinned archive keeps its original geometry.
                 const auto allowance=measured_adaptive?std::min<std::uint64_t>(available/4,1024*policy::mib):available;
-                const auto seed=measured_adaptive?std::min(limit,allowance):limit;
+                // A configured budget is a ceiling, not permission to
+                // allocate beyond current host/commit headroom.
+                const auto seed=memory.ram_valid?std::min(limit,allowance):limit;
                 const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
                     catalog_.specs.size(),stride,capacity,!measured_adaptive);
                 auto slots=fit.slots;
@@ -968,7 +1039,13 @@ public:
                 catalog_.operation_memo_pressure_limited=fit.pressure_limited||(memory.ram_valid&&
                     std::uint64_t(slots)*stride*4*catalog_.specs.size()>allowance);
                 if(!slots){
-                    throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
+                    if((package&&*package)||routed_startup_verification_)
+                        throw std::runtime_error("explicit operation memo geometry exceeds available host memory");
+                    catalog_.operation_memo_pressure_limited=true;
+                    std::cout<<"rax_operation_memo_configured=no reason=host_memory_pressure"
+                        <<" available_ram_after_experts="<<available<<" adaptive_allowance_bytes="<<allowance
+                        <<" minimum_record_set_bytes="<<std::uint64_t(stride)*4*catalog_.specs.size()
+                        <<" archive_retained=yes inference_enabled=yes"<<std::endl;
                 }else{
                     catalog_.operation_memo_slots=slots;
                     catalog_.operation_memo_bytes=std::uint64_t(slots)*stride*4*catalog_.specs.size();
@@ -1088,7 +1165,7 @@ public:
             routing_persistent_.reset();
             std::cerr<<"rax_routing_profile_store=no reason="<<e.what()<<std::endl;
         }
-        if((dir&&*dir)||explicit_owner){
+        if(((dir&&*dir)||explicit_owner)&&(catalog_.operation_memo_slots||memo_||!routing_persistent_||explicit_owner)){
             try{
                 int driver=0,version=0,device=0;cudaDeviceProp props{};
                 ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&version));
@@ -1482,7 +1559,7 @@ private:
     }
     void configure_independent_prompt_memo(){
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
-        if(!kv_owner_||memo_||!persistent_||!operation_owner_ref_||operation_owner_explicit_||
+        if(!kv_owner_||memo_||(!operation_owner_ref_&&deferred_operation_identity_.empty())||operation_owner_explicit_||
             routed_startup_verification_||!source_||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
         const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
@@ -1501,7 +1578,7 @@ private:
             ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&runtime));
             ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
             std::ostringstream key;
-            key<<"elastic-full-sequence-prompt-v1|"<<operation_owner_ref_.identity
+            key<<"elastic-full-sequence-prompt-v1|"<<(operation_owner_ref_?operation_owner_ref_.identity:deferred_operation_identity_)
                 <<"|"<<capacity_<<"|"<<nv_<<"|"<<cap<<"|"<<paged_gpu_layers_<<"|"<<threads_<<"|"<<batch_threads_
                 <<"|"<<driver<<"|"<<runtime<<"|"<<props.major<<"|"<<props.minor
                 <<"|"<<roots_rax_attention_mesh_identity();

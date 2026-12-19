@@ -100,6 +100,78 @@ struct Catalog {
         const auto alignment=pool_alignment();
         return alignment?weight_bytes/alignment*alignment:0;
     }
+    // Select a stable subset of complete projection geometries under a
+    // host backing limit. Omitted tensors not selected here remain with
+    // the normal llama weight owner (GPU on an all-GPU placement).
+    // Never partially omit a tensor or alter an expert's quantization.
+    bool fit_host_backing(std::uint64_t limit){
+        if(weight_bytes<=limit)return true;
+        using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
+        struct Group{std::uint64_t bytes=0;std::vector<std::size_t> indices;};
+        std::map<Geometry,Group> grouped;
+        for(std::size_t i=0;i<specs.size();++i){
+            const auto& s=specs[i];
+            auto& g=grouped[{s.type,s.rows,s.cols,s.experts,s.ready_plan.slots,s.ready_plan.input_vectors}];
+            g.bytes+=s.weight_bytes;g.indices.push_back(i);
+        }
+        std::vector<const Group*> groups;
+        for(const auto& item:grouped)groups.push_back(&item.second);
+        std::stable_sort(groups.begin(),groups.end(),[](auto a,auto b){return a->bytes>b->bytes;});
+        std::vector<unsigned char> keep(specs.size(),0);
+        std::uint64_t selected=0;
+        // Small geometry inventories are typical. Find the maximum
+        // useful subset rather than rounding down to one arbitrary group.
+        if(groups.size()<=16){
+            unsigned best=0;
+            for(unsigned mask=1;mask<(1u<<groups.size());++mask){
+                std::uint64_t bytes=0;
+                for(std::size_t k=0;k<groups.size();++k)if(mask&(1u<<k))bytes+=groups[k]->bytes;
+                if(bytes<=limit&&bytes>selected){selected=bytes;best=mask;}
+            }
+            for(std::size_t k=0;k<groups.size();++k)if(best&(1u<<k))
+                for(auto i:groups[k]->indices)keep[i]=1;
+        }else{
+            for(auto g:groups)if(g->bytes<=limit-selected){
+                selected+=g->bytes;for(auto i:g->indices)keep[i]=1;
+            }
+        }
+        if(!selected)return false;
+        const auto original_bytes=weight_bytes;
+        const auto original_count=specs.size();
+        std::vector<Spec> admitted;admitted.reserve(specs.size());
+        for(std::size_t i=0;i<specs.size();++i)if(keep[i])admitted.push_back(std::move(specs[i]));
+        specs=std::move(admitted);weight_bytes=selected;budget=std::min(budget,selected);
+        // A return to the original uniform projection set can reuse
+        // its exact owner directory and routing identity.
+        const auto& first=specs.front();
+        heterogeneous=false;
+        for(const auto& s:specs)
+            if(s.type!=first.type||s.rows!=first.rows||s.cols!=first.cols||
+                s.ready_plan.input_vectors!=1||
+                (s.type!=GGML_TYPE_Q4_K&&s.type!=GGML_TYPE_Q5_K)||
+                !roots::rax2::routed_connector::projection_name(s.name))heterogeneous=true;
+        if(!heterogeneous&&!uniform_profile_names.empty()){
+            std::vector<Spec> ordered;ordered.reserve(specs.size());
+            if(uniform_profile_names.size()==specs.size()){
+                bool match=true;
+                for(const auto& name:uniform_profile_names)
+                    if(std::none_of(specs.begin(),specs.end(),[&](const Spec& s){return s.name==name;})){match=false;break;}
+                if(match){
+                    for(const auto& name:uniform_profile_names){
+                        auto it=std::find_if(specs.begin(),specs.end(),[&](const Spec& s){return s.name==name;});
+                        ordered.push_back(std::move(*it));
+                    }
+                    specs=std::move(ordered);
+                }
+            }
+            uniform_profile_names.clear();
+        }
+        std::cout<<"rax_host_backing_selection=yes previous_bytes="<<original_bytes
+            <<" selected_bytes="<<weight_bytes<<" resident_weight_bytes="<<original_bytes-weight_bytes
+            <<" previous_tensors="<<original_count<<" selected_tensors="<<specs.size()
+            <<" host_budget_bytes="<<limit<<" complete_geometries=yes"<<std::endl;
+        return true;
+    }
     std::size_t memo_record_words()const noexcept{
         std::size_t words=0;
         for(const auto& s:specs){
