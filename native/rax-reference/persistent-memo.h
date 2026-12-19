@@ -592,6 +592,19 @@ public:
                     if(!index[first+i]||first+i>=complete_payloads){++i;continue;}
                     const auto begin=i++;
                     while(i<count&&index[first+i]&&first+i<complete_payloads)++i;
+                    if(!bounded){
+                        // Merge short holes in sparse slot tables. Full
+                        // restore extent already fits the configured budget.
+                        // Limit extra bytes per gap and never cross EOF.
+                        const auto gap_limit=std::min<std::uint64_t>(4,256*1024/stride);
+                        for(;;){
+                            auto end=i;
+                            while(end<count&&first+end<complete_payloads&&end-i<gap_limit&&!index[first+end])++end;
+                            if(end==i||end>=count||first+end>=complete_payloads||!index[first+end])break;
+                            i=end+1;
+                            while(i<count&&index[first+i]&&first+i<complete_payloads)++i;
+                        }
+                    }
                     const auto length=std::size_t((i-begin)*stride);
                     const auto read_start=std::chrono::steady_clock::now();
                     ++result.report.read_calls;
@@ -604,9 +617,15 @@ public:
                         std::chrono::steady_clock::now()-read_start).count();
                 }
                 const auto integrity_start=std::chrono::steady_clock::now();
-                for(std::uint64_t i=0;i<count;++i)if(index[first+i]){
-                    ++result.report.indexed;
+                for(std::uint64_t i=0;i<count;++i){
                     auto* record=destination+std::size_t((first+i)*stride);
+                    if(!index[first+i]){
+                        // Coalesced IO may cover an obsolete payload with
+                        // no index entry. Never publish that stale header.
+                        std::memset(record,0,std::min<std::size_t>(4,stride));
+                        continue;
+                    }
+                    ++result.report.indexed;
                     std::uint32_t valid=0;
                     if(readable[i]&&stride>=sizeof(valid))std::memcpy(&valid,record,sizeof(valid));
                     if(valid&&checksum(record,std::size_t(stride))==index[first+i])++result.restored;

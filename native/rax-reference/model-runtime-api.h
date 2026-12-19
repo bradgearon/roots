@@ -1752,13 +1752,19 @@ private:
             attention_after.tma_fallback_nodes-attention_before.tma_fallback_nodes,
             attention_after.tma_map_hits-attention_before.tma_map_hits,
             attention_after.tma_map_encodes-attention_before.tma_map_encodes,
-            attention_after.tma_mma_nodes-attention_before.tma_mma_nodes};
+            attention_after.tma_mma_nodes-attention_before.tma_mma_nodes,
+            attention_after.mesh_short_stock-attention_before.mesh_short_stock,
+            attention_after.mesh_shape_stock-attention_before.mesh_shape_stock,
+            attention_after.mesh_tma_stock-attention_before.mesh_tma_stock};
         if(!observe&&qualified_)
             std::cout<<"rax_attention_request=yes host_submissions="<<out.attention_stats.submitted_nodes
                 <<" stock_fallbacks="<<out.attention_stats.fallback_nodes
                 <<" mesh_nodes="<<out.attention_stats.mesh_nodes
                 <<" tma_nodes="<<out.attention_stats.tma_nodes
                 <<" tma_mma_nodes="<<out.attention_stats.tma_mma_nodes
+                <<" short_or_batch_stock="<<out.attention_stats.mesh_short_stock
+                <<" unsupported_shape_stock="<<out.attention_stats.mesh_shape_stock
+                <<" unsupported_tma_stock="<<out.attention_stats.mesh_tma_stock
                 <<" scope=host_submissions_not_graph_replays"<<std::endl;
         if(segment_memo_){
             const auto s=segment_memo_->stats();

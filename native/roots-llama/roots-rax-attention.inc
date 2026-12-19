@@ -57,6 +57,7 @@ static bool roots_mesh_view(const ggml_tensor* t,roots::rax2::kv_mesh::View& out
 }
 static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst,bool parallel=false) {
     namespace mesh=roots::rax2::kv_mesh;
+    const auto shape_stock=[](){++roots_attention_stats.mesh_shape_stock;return 0;};
     auto* q=dst->src[0];auto* k=dst->src[1];auto* v=dst->src[2];auto* mask=dst->src[3];auto* sinks=dst->src[4];
     if(!q||!k||!v||!mask||q->type!=GGML_TYPE_F32||
        mask->type!=GGML_TYPE_F16||dst->type!=GGML_TYPE_F32||
@@ -64,14 +65,14 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
        mask->ne[1]<q->ne[1]||k->ne[1]!=v->ne[1]||mask->ne[0]!=k->ne[1]||
        q->ne[0]!=k->ne[0]||dst->ne[0]!=v->ne[0]||dst->ne[1]!=q->ne[2]||
        dst->ne[2]!=q->ne[1]||dst->ne[3]!=1||!ggml_is_contiguous(dst)||
-       q->nb[0]!=sizeof(float)||mask->nb[0]!=sizeof(__half))return 0;
+       q->nb[0]!=sizeof(float)||mask->nb[0]!=sizeof(__half))return shape_stock();
     const auto bt=ggml_backend_cuda_buffer_type(ctx.device);
     for(const auto* t:{static_cast<const ggml_tensor*>(q),static_cast<const ggml_tensor*>(k),
                        static_cast<const ggml_tensor*>(v),static_cast<const ggml_tensor*>(mask),
                        static_cast<const ggml_tensor*>(dst),static_cast<const ggml_tensor*>(sinks)}){
         if(!t)continue;
-        if(!t->data||!t->buffer||ggml_backend_buffer_get_type(t->buffer)!=bt)return 0;
-        for(int i=0;i<4;++i)if(t->ne[i]<=0||t->ne[i]>INT_MAX)return 0;
+        if(!t->data||!t->buffer||ggml_backend_buffer_get_type(t->buffer)!=bt)return shape_stock();
+        for(int i=0;i<4;++i)if(t->ne[i]<=0||t->ne[i]>INT_MAX)return shape_stock();
     }
     if(q->ne[0]>512||v->ne[0]>512||q->ne[2]>65535||k->ne[1]>INT_MAX-4||
        q->ne[2]%k->ne[2]||q->ne[2]%v->ne[2]||q->ne[2]%mask->ne[2]||
@@ -80,14 +81,14 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
        reinterpret_cast<std::uintptr_t>(q->data)%sizeof(float)||
        reinterpret_cast<std::uintptr_t>(mask->data)%sizeof(__half)||
        (sinks&&(sinks->type!=GGML_TYPE_F32||sinks->ne[0]!=q->ne[2]||
-           ggml_nelements(sinks)!=q->ne[2]||!ggml_is_contiguous(sinks))))return 0;
+           ggml_nelements(sinks)!=q->ne[2]||!ggml_is_contiguous(sinks))))return shape_stock();
     float params[3]{};
     std::memcpy(params,dst->op_params,sizeof(params));
     const auto precision=ggml_flash_attn_ext_get_prec(dst);
     if(params[1]!=0||!std::isfinite(params[0])||!std::isfinite(params[2])||params[2]<0||
-       (precision!=GGML_PREC_DEFAULT&&precision!=GGML_PREC_F32))return 0;
+       (precision!=GGML_PREC_DEFAULT&&precision!=GGML_PREC_F32))return shape_stock();
     mesh::Params p{};
-    if(!roots_mesh_view(k,p.k)||!roots_mesh_view(v,p.v))return 0;
+    if(!roots_mesh_view(k,p.k)||!roots_mesh_view(v,p.v))return shape_stock();
     p.query=static_cast<const char*>(q->data);p.mask=static_cast<const char*>(mask->data);
     p.sinks=sinks?static_cast<const float*>(sinks->data):nullptr;
     p.output=static_cast<float*>(dst->data);
@@ -101,7 +102,9 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     // Short decode and multi-row prefill use the stock CUDA dispatch.
     // The mesh launches one query row at a time, and no host-side timing
     // or device synchronization belongs inside a captured graph.
-    if(roots::rax2::mesh_dispatch::prefer_stock(roots_rax_attention_mesh_mode(),p.tokens,int(q->ne[1])))return 0;
+    if(roots::rax2::mesh_dispatch::prefer_stock(roots_rax_attention_mesh_mode(),p.tokens,int(q->ne[1]))){
+        ++roots_attention_stats.mesh_short_stock;return 0;
+    }
     mesh::tma::Plan tma_plan{};
     const auto before=mesh::tma::map_stats();
     // SM120 measurements favor MMA for F16 128/256, not 512. Auto is
@@ -121,7 +124,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         // In automatic mode never replace an optimized stock operation
         // with the old barrier-heavy scalar mesh on unsupported hardware,
         // layouts or quantization. Explicit controls retain old behavior.
-        if(automatic)return 0;
+        if(automatic){++roots_attention_stats.mesh_tma_stock;return 0;}
     }
     p.segments=mesh::segment_count(p.tokens,use_tma?p.heads/tma_plan.group:p.heads,p.dv,
         ggml_cuda_info().devices[ctx.device].nsm);
