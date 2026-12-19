@@ -111,6 +111,7 @@ internal static class DevelopmentGenerationChecks
         try{_=Wds.Roots.Host.DevelopmentRunner.ParseResidentAction("@@CREATE_BATCH\n@@FILE a.h\nint a;\n@@END",true);throw new Exception("Synthesis batch wrote");}
         catch(InvalidDataException){}
         Check(Wds.Roots.Host.DevelopmentRunner.PlannedPaths("1. **a.h** - interface\n2. **b.cpp** - implementation\nBuild: CMakeLists.txt").SequenceEqual(new[]{"a.h","b.cpp","CMakeLists.txt"}),"ordered plan queue");
+        Check(Wds.Roots.Host.DevelopmentRunner.PlannedPaths("1. \x60src/quic_server.h/cpp\x60 - server\n2. \x60src/main.cpp\x60 - entry").SequenceEqual(new[]{"src/quic_server.h","src/quic_server.cpp","src/main.cpp"}),"paired header and implementation plan expansion");
         Console.WriteLine("Development generation checks passed.");
     }
 }

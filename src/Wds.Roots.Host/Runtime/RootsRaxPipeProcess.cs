@@ -62,13 +62,26 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         if(!File.Exists(path))return DefaultContext;
         if(new FileInfo(path).Length>4096)throw new InvalidDataException("Lotus programming settings extent.");
         using var document=JsonDocument.Parse(File.ReadAllBytes(path));
-        if(!document.RootElement.TryGetProperty("contextCapacity",out var value)||!value.TryGetInt32(out int context)||context is <2048 or >32768)
+        if(!document.RootElement.TryGetProperty("contextCapacity",out var value))return DefaultContext;
+        if(!value.TryGetInt32(out int context)||context is <2048 or >32768)
             throw new InvalidDataException("Set contextCapacity to a supported integer between 2048 and 32768.");
         return context;
     }
 
+    internal static string? ReadAttentionPolicy(string path)
+    {
+        if(!File.Exists(path))return null;
+        if(new FileInfo(path).Length>4096)throw new InvalidDataException("Lotus programming settings extent.");
+        using var document=JsonDocument.Parse(File.ReadAllBytes(path));
+        if(!document.RootElement.TryGetProperty("attentionPolicy",out var value))return null;
+        string? policy=value.ValueKind==JsonValueKind.String?value.GetString():null;
+        if(policy is not ("stock" or "recursive" or "mesh"))
+            throw new InvalidDataException("attentionPolicy must be stock, recursive or mesh.");
+        return policy;
+    }
+
     internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
-        Action<string> log,Action<string> output,CancellationToken ct,int context=DefaultContext)
+        Action<string> log,Action<string> output,CancellationToken ct,int context=DefaultContext,string? attentionPolicy=null)
     {
         if(context is <2048 or >32768)throw new ArgumentOutOfRangeException(nameof(context));
         ct.ThrowIfCancellationRequested();
@@ -86,14 +99,16 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         // Match roots.exe run --elastic-kv --context 8192 defaults.
         foreach(string arg in new[]{Path.GetFullPath(model),"30",context.ToString(CultureInfo.InvariantCulture),"20","24",Selection})start.ArgumentList.Add(arg);
         start.Environment["ROOTS_RAX_KV_VMM"]="1";
-        // Exactly the interactive CLI's default: inherit attention and
-        // numerical settings. Forcing mesh here changes the numerical
-        // archive identity relative to an ordinary roots run.
+        // Lotus defaults to mesh, unless the owner explicitly selects a
+        // different policy. Do not force an incompatible numerical archive.
         start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
         string? Env(string name)=>start.Environment.TryGetValue(name,out var value)?value:null;
-        string attention=string.IsNullOrEmpty(Env("ROOTS_RAX_ATTENTION"))?"stock":Env("ROOTS_RAX_ATTENTION")!;
+        string? inherited=Env("ROOTS_RAX_ATTENTION");
+        string attention=attentionPolicy??(string.IsNullOrEmpty(inherited)?"mesh":inherited);
+        start.Environment["ROOTS_RAX_ATTENTION"]=attention;
         if(attention is not ("stock" or "recursive" or "mesh"))
-            throw new ArgumentException("ROOTS_RAX_ATTENTION must be stock, recursive or mesh.");
+            throw new ArgumentException("Attention policy must be stock, recursive or mesh.");
+        log("Lotus attention selection: "+attention+" · source="+(attentionPolicy!=null?"owner-settings":!string.IsNullOrEmpty(inherited)?"inherited":"lotus-default"));
         // Match the current native CLI: never manufacture a fixed memo
         // budget. The native owner resolves archive geometry and RAM
         // headroom. Preserve explicit settings, including zero opt-outs.
@@ -188,7 +203,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     line.StartsWith("rax_api_error ",StringComparison.Ordinal)||
                     line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)||
                     line.StartsWith("rax_api_status ",StringComparison.Ordinal)||
-                    line.StartsWith("rax_api_history_probe ",StringComparison.Ordinal)){
+                    line.StartsWith("rax_api_history_probe ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_progress ",StringComparison.Ordinal)){
                     if(Volatile.Read(ref disposed)==0)records.Writer.TryWrite(line);
                 }else if(line.Length>0)Log("[stdout] "+line);
             }
@@ -297,7 +313,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     int n=decoder.GetChars(bytes,0,bytes.Length,chars,0,false);
                     pending.Append(chars,0,n);Publish();continue;
                 }
-                if(line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)){Log(Summary(line));continue;}
+                if(line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_progress ",StringComparison.Ordinal)){Log(Summary(line));continue;}
                 if(line.StartsWith("rax_api_error ",StringComparison.Ordinal)){
                     Publish(true);Log(Summary(line));
                     string code=Get(Fields(line),"code");
@@ -337,6 +354,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 long slots=Counter("expert_slots"),memoSlots=Counter("expert_memo_slots");
                 double gpuHit=slots>memoSlots?100.0*Counter("expert_gpu_slots")/(slots-memoSlots):0;
                 Log($"CLI metrics: {Real(result,"tokens_per_second"):F1} tok/s · new prefill {promptTokens-reused} tokens / {Real(result,"prefill_ms"):F0} ms · GPU expert hits {gpuHit:F1}% · operation memo {Counter("operation_memo_hits")}/{Counter("operation_memo_lookups")} · attention {attention}");
+                Log($"KV/cache metrics: live_chat={Counter("live_chat_reused")} · restored_op_hits={Counter("restored_operation_hits")} · prior_turn_op_hits={Counter("prior_turn_hits")} · memo_overwrites={Counter("operation_overwrites")} · prefill={promptTokens-reused} new tokens · total_ms={watch.Elapsed.TotalMilliseconds:F0}");
                 if(history.Count>2&&reused==0)Log("KV reuse warning: native prefix was not retained (template change, context compaction or resource replan).");
                 output($"\n\n[{Real(result,"tokens_per_second"):F1} tok/s · {generated} tokens · KV reused {reused}/{promptTokens} · mesh nodes {Number(result,"rax_kv_mesh_nodes")}]\n");
                 return(text,new PoeticMetrics(reused,promptTokens,generated,Real(result,"prefill_ms"),Real(result,"decode_ms")));

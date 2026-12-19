@@ -1614,11 +1614,15 @@ private:
         const bool report_startup=epoch.fixed_resident()&&!qualified_;
         auto last_progress=start;
         auto progress=[&](const char* stage,std::size_t done,std::size_t total,bool force=false){
-            if(!report_startup)return;
+            const bool lotus_prefill=stop_on_action_end&&std::string_view(stage)=="prefill";
+            if(!report_startup&&!lotus_prefill)return;
             const auto now=Clock::now();
             if(!force&&std::chrono::duration_cast<std::chrono::milliseconds>(now-last_progress).count()<1500)return;
             last_progress=now;
-            std::cout<<"rax_startup_progress=yes phase="<<dense_startup_phase_<<" stage="<<stage
+            if(lotus_prefill){
+                std::cout<<"rax_api_progress stage=prefill completed="<<done<<" total="<<total
+                    <<" elapsed_ms="<<elapsed(start)<<std::endl;
+            }else std::cout<<"rax_startup_progress=yes phase="<<dense_startup_phase_<<" stage="<<stage
                 <<" completed="<<done<<" total="<<total<<std::endl;
         };
         // Only reuse an exact, fully decoded prefix. No partial SWA rollback,

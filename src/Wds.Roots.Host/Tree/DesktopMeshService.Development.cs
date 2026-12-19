@@ -470,9 +470,10 @@ internal sealed partial class DesktopMeshService
                 RequireCognitive(lease);
                 runner.Record("runtime","LoadingModel","Starting roots-rax-host directly over local pipes for all phases.");
                 using var generation=diagnostics.OpenGeneration();
+                string programmingSettings=Path.Combine(_directory,"development-programming.json");
                 await using(var engine=await RootsRaxPipeProcess.StartAsync(spark.Settings.EnginePath,
                     spark.Settings.ModelPath,line=>diagnostics.Write("roots",line,16000),text=>generation.Write(text),lease.Token,
-                    RootsRaxPipeProcess.ReadContextCapacity(Path.Combine(_directory,"development-programming.json")))){
+                    RootsRaxPipeProcess.ReadContextCapacity(programmingSettings),RootsRaxPipeProcess.ReadAttentionPolicy(programmingSettings))){
                     runner.ResidentTurn=engine.GenerateTurnAsync;
                     runner.Record("runtime","ModelReady","Resident model ready. All phases share this process and its RAX memo.");
                     if(!runner.Understood)

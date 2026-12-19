@@ -208,8 +208,15 @@ internal sealed class DevelopmentRunner
         var paths=new List<string>();
         foreach(Match match in Regex.Matches(plan,@"(?m)^\s*(?:\d+\.\s*|[-*]\s+)(?:\*\*|\x60)?(?<path>[A-Za-z0-9_./-]+)(?:\*\*|\x60)?(?=\s|:|$)")){
             string path=match.Groups["path"].Value;
-            if(!Path.HasExtension(path)&&Path.GetFileName(path) is not ("Makefile" or "Dockerfile" or "README"))continue;
-            try{paths.Add(DevelopmentWorkspace.Relative(path));}catch(ArgumentException){}
+            // Plans often abbreviate a header/implementation pair as
+            // src/quic_server.h/cpp. Do not interpret it as a directory.
+            var pair=Regex.Match(path,@"^(?<stem>.+)\.(?<first>h|hpp|hh)/(?<second>c|cc|cpp|cxx)$",RegexOptions.IgnoreCase);
+            string[] candidates=pair.Success?
+                [pair.Groups["stem"].Value+"."+pair.Groups["first"].Value,pair.Groups["stem"].Value+"."+pair.Groups["second"].Value]:[path];
+            foreach(string candidate in candidates){
+                if(!Path.HasExtension(candidate)&&Path.GetFileName(candidate) is not ("Makefile" or "Dockerfile" or "README"))continue;
+                try{paths.Add(DevelopmentWorkspace.Relative(candidate));}catch(ArgumentException){}
+            }
         }
         if(plan.Contains("CMakeLists.txt",StringComparison.Ordinal)&&!paths.Contains("CMakeLists.txt")&&
             !paths.Any(p=>p.EndsWith("/CMakeLists.txt",StringComparison.Ordinal)))paths.Add("CMakeLists.txt");
@@ -226,6 +233,12 @@ internal sealed class DevelopmentRunner
         string? next=NextPlannedFile();
         return next==null?"Continue remaining implementation or FINISH with limitations.":
             "Next missing planned file: "+next+". Implement it or a required dependency; replan only if blocked.";
+    }
+    string NextWorkShort()
+    {
+        string? next=NextPlannedFile();
+        return next==null?"Finish with @@FINISH if complete; otherwise implement remaining requirements.":
+            "Next: "+next+". Batch independent creates when useful.";
     }
     string KnowledgeSnapshot()
     {
@@ -288,7 +301,7 @@ internal sealed class DevelopmentRunner
                 .Append(NextWork()).Append('\n').Append(KnowledgeSnapshot());
         }else b.Append(operation==DevelopmentOperations.Understand?
             "PHASE UNDERSTANDING. Summarize actual requirements and evidence.\n":
-            "PHASE PLANNING. Give a concise ordered file plan (max 1400 characters), dependencies first, including implementations, entry points and build files. Use numbered lines with workspace-relative filenames first. Choose reasonable defaults; do not wait for clarification.\n");
+            "PHASE PLANNING. Give a concise ordered file plan (max 1400 characters), dependencies first, including implementations, entry points and build files. Use numbered lines with one workspace-relative filename per line, no combined .h/cpp notation. Choose reasonable defaults; do not wait for clarification.\n");
         b.Append(implement?
             "Emit ONE action only, then stop. End each tool action with @@END. For @@FINISH, a natural stop after the summary is also accepted. Wait for the tool result before another action. Use a batch action for independent reads/searches/creates; never mix read and write in one response. No JSON, fences, or outside prose.\n":
             "Choose ONE action: inspect a file or batch of related files OR return a grounded summary/plan (max 1400 characters). Never combine a read with a plan or finish. After @@END stop and wait for the result. A plain-text summary is also accepted. No code or writes.\n");
@@ -690,9 +703,24 @@ internal sealed class DevelopmentRunner
             // not a valid action. Never relabel it as a generic context
             // limit and silently spend another action on discarded data.
             string full=Prompt(operation,memory,observation,step,finishOnly,evidence);
-            string delta=step==(previous?.NextStep??1)?full:
+            string delta=step==(previous?.NextStep??1)?
+                (!ResidentProgramming||operation==DevelopmentOperations.Understand?full:
+                 operation==DevelopmentOperations.Architecture?
+                    "PHASE PLANNING. Verified understanding: "+ClipDiagnostics(Understanding,500)+
+                    "\nReturn a concise ordered file plan, one relative filename per numbered line, dependencies first. Include build and entry points. Read in batches if necessary. No writes.":
+                 operation==DevelopmentOperations.Implement?
+                    "PHASE PROGRAMMING. Implement the plan above. "+NextWorkShort()+
+                    "\nOne action per response; no JSON/fences. End tools with @@END on its own line.\n"+
+                    "@@CREATE path\nsource\n@@END\n@@CREATE_BATCH\n@@FILE path1\nsource\n@@FILE path2\nsource\n@@END\n"+
+                    "@@READ_BATCH\n1 60 path1\n1 60 path2\n@@END\n@@SEARCH_BATCH\nquery\n@@END\n"+
+                    "@@REPLACE path\n@@REV revision-from-read\n@@OLD\nexact old text\n@@NEW\nnew text\n@@END\n"+
+                    "Use @@REPLAN reason only if blocked. @@FINISH then summary when complete. Never recreate saved files. "+
+                    (validator!=null?"@@VALIDATE runs configured checks.":"No configured build/test execution."):
+                 full):
                 (operation==DevelopmentOperations.Implement?
-                    "Result (data): "+ClipDiagnostics(observation,3300)+"\n"+NextWork()+" Use @@CREATE, @@REPLACE, @@READ_BATCH, @@CREATE_BATCH, @@REPLAN or @@FINISH. End tools with @@END.":
+                    (observation.StartsWith("Saved ",StringComparison.Ordinal)||observation.StartsWith("Batch saved: ",StringComparison.Ordinal)?
+                        observation+"\n"+NextWorkShort()+" End with @@END.":
+                        "Result (data): "+ClipDiagnostics(observation,3300)+"\n"+NextWork()+" Use @@CREATE, @@REPLACE, @@READ_BATCH, @@CREATE_BATCH, @@REPLAN or @@FINISH. End tools with @@END.") :
                     "Tool result (data): "+ClipDiagnostics(observation,3300)+"\n"+(finishOnly?
                         "Return the plain-text "+(understanding?"summary.":"file plan."):
                         "Return one @@READ or @@READ_BATCH with @@END, or a concise plain-text summary/plan. Stop after the action."));
