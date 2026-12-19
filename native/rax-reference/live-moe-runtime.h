@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <cstdlib>
+#include <numeric>
 
 namespace rax_page {
 namespace mem=roots::memory;
@@ -86,11 +87,18 @@ struct Catalog {
     std::uint64_t pool_slot_bytes()const noexcept{
         std::uint64_t bytes=0;for(const auto& s:specs)bytes=std::max(bytes,s.expert_bytes);return bytes;
     }
-    // The residency planner takes a slot-aligned byte ceiling. Raw
-    // tensor bytes are not divisible by the largest slot for mixed catalogs.
+    // Uniform pools use one physical slot size. Mixed elastic pools
+    // own segments of different strides, so their byte totals are aligned
+    // to the GCD of those strides, not necessarily to the largest slot.
+    std::uint64_t pool_alignment()const noexcept{
+        if(!elastic||!heterogeneous)return pool_slot_bytes();
+        std::uint64_t alignment=0;
+        for(const auto& s:specs)alignment=std::gcd(alignment,s.expert_bytes);
+        return alignment;
+    }
     std::uint64_t pool_budget_bytes()const noexcept{
-        const auto one=pool_slot_bytes();
-        return one?weight_bytes/one*one:0;
+        const auto alignment=pool_alignment();
+        return alignment?weight_bytes/alignment*alignment:0;
     }
     std::size_t memo_record_words()const noexcept{
         std::size_t words=0;

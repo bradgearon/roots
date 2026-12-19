@@ -1316,6 +1316,7 @@ public:
     bool dense()const noexcept{return catalog_.dense;}
     bool fixed_resident()const noexcept{return catalog_.fixed_resident();}
     std::uint64_t expert_bytes()const noexcept{return catalog_.fixed_resident()?0:catalog_.pool_slot_bytes();}
+    std::uint64_t pool_alignment()const noexcept{return catalog_.fixed_resident()?0:catalog_.pool_alignment();}
     std::uint64_t source_bytes()const noexcept{return backing_?backing_->source_bytes():0;}
     std::uint64_t qualification_values()const noexcept{return qualification_values_;}
     std::vector<Token> tokenize(std::string_view prompt)const{
@@ -1431,7 +1432,7 @@ public:
     policy::Plan plan(std::uint64_t current_pool=0)const{
         auto limits=policy::runtime_limits(limits_,rule_);
         return policy::plan(policy::add_saturated(free_gpu(),current_pool),catalog_.pool_budget_bytes(),
-            catalog_.pool_slot_bytes(),requested_,limits,current_pool?0:
+            catalog_.pool_alignment(),requested_,limits,current_pool?0:
                 policy::add_saturated(std::max(overhead_,policy::add_saturated(catalog_.mapped_overhead(),16*policy::mib)),
                     segment_row_budget_));
     }
@@ -3491,7 +3492,7 @@ public:
     // retain a pointer to a fabric allocation beyond this epoch.
     template<class F> void with_epoch(std::uint64_t ceiling,F&& fn){
         const auto next=plan();
-        const auto pool=policy::epoch_pool(next,ceiling,catalog_.pool_slot_bytes());
+        const auto pool=policy::epoch_pool(next,ceiling,catalog_.pool_alignment());
         std::cout<<"rax_api_pool_admission=yes requested_ceiling_bytes="<<ceiling
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;

@@ -1,5 +1,6 @@
 #include "residency-policy.h"
 #include <iostream>
+#include <numeric>
 using namespace roots::rax2::policy;
 static void need(bool ok){if(!ok)throw std::runtime_error("policy regression");}
 int main()try{
@@ -84,6 +85,37 @@ int main()try{
     Plan capped_live{round(512*mib),catalog,512*mib,1500*mib};
     auto limit=cap_change.decide(catalog,capped_live,one,1000,false);
     need(limit&&*limit==capped_live.pool);
+    // Laguna mixed Q4_K/Q6_K pool: the actual physical allocation
+    // below caused the initial host reconcile to throw "unaligned resize".
+    constexpr std::uint64_t q4=589824,q6=860160;
+    constexpr auto mixed_alignment=std::gcd(q4,q6);
+    constexpr std::uint64_t mixed_total=25088*q4+4864*q6;
+    constexpr std::uint64_t mixed_actual=16776*q4+3264*q6;
+    static_assert(mixed_alignment==24576&&mixed_total==18981322752ull);
+    static_assert(mixed_actual==12702449664ull&&mixed_actual%q6!=0);
+    static_assert(mixed_actual%mixed_alignment==0);
+    PoolResize mixed;
+    const auto same=plan(mixed_actual+1500*mib,mixed_total,mixed_alignment,unlimited,{unlimited,1500*mib});
+    need(same.pool==mixed_actual&&!mixed.decide(mixed_actual,same,mixed_alignment,1000,true));
+    const auto full_mixed=plan(UINT64_MAX,mixed_total,mixed_alignment,unlimited,{unlimited,0});
+    need(full_mixed.pool==mixed_total&&epoch_pool(full_mixed,unlimited,mixed_alignment)==mixed_total);
+    const auto cap_bytes=mixed_actual-q4;
+    const auto cap_plan=plan(UINT64_MAX,mixed_total,mixed_alignment,cap_bytes,{unlimited,0});
+    const auto cap_target=mixed.decide(mixed_actual,cap_plan,mixed_alignment,1001,true);
+    need(cap_target&&*cap_target==cap_bytes);
+    const auto pressure_mixed=plan(8ull*1024*mib,mixed_total,mixed_alignment,unlimited,{unlimited,1500*mib});
+    const auto pressure_target=mixed.decide(cap_bytes,pressure_mixed,mixed_alignment,1002,true);
+    need(pressure_target&&*pressure_target<=pressure_mixed.pool&&*pressure_target%mixed_alignment==0);
+    need(mixed.decide(*pressure_target,empty,mixed_alignment,1003,true)==std::optional<std::uint64_t>{0});
+    // Keep the invariant for uniform pools; do not simply remove the guard.
+    bool rejected_uniform=false;
+    try{(void)mixed.decide(mixed_actual,same,q6,1004,true);}
+    catch(const std::invalid_argument&){rejected_uniform=true;}
+    need(rejected_uniform);
+    PoolResize mixed_growth;
+    need(!mixed_growth.decide(mixed_actual,full_mixed,mixed_alignment,1000,false));
+    need(mixed_growth.decide(mixed_actual,full_mixed,mixed_alignment,6000,false)==std::optional<std::uint64_t>{mixed_total});
+    std::cout<<"rax_mixed_pool_resize_validated=yes alignment="<<mixed_alignment<<" actual_bytes="<<mixed_actual<<" full_bytes="<<mixed_total<<"\n";
     std::uint64_t epoch_cases=0;
     for(std::uint64_t old=0;old<=catalog;old+=one*17)
         for(std::uint64_t sample=0;sample<=catalog;sample+=one*29){

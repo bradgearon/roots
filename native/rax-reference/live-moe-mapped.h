@@ -340,7 +340,9 @@ public:
             need(ready_->heat().size()==entries_,"ready group catalog identity");
             heat_=ready_->heat();refresh_refill();
         }
-        need(entries_&&pool_bytes%one_==0&&pool_bytes/one_<=entries_&&
+        const auto alignment=catalog_.pool_alignment();
+        need(entries_&&alignment&&pool_bytes%alignment==0&&
+            (typed_pool()?pool_bytes<=catalog_.weight_bytes:pool_bytes/one_<=entries_)&&
             spans.size()==entries_+(catalog_.operation_memo_bytes?1:0)+(!catalog_.elastic&&capacity_?1:0),"mapped session geometry");
         if(catalog_.elastic)segments_.reserve(entries_);
         CUdevice device=0;int uva=0,can_map=0;
