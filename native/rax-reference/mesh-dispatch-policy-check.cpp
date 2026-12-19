@@ -6,7 +6,7 @@ int main(){
         mode(nullptr,"recursive")!=Mode::scalar||mode(nullptr,"mesh")!=Mode::automatic)return 1;
     if(mode("0","mesh")!=Mode::scalar||mode("1","mesh")!=Mode::forced_tma||
         mode("auto","mesh")!=Mode::automatic)return 2;
-    if(!prefer_stock(Mode::automatic,1024,1)||prefer_stock(Mode::automatic,2048,1)||
+    if(!prefer_stock(Mode::automatic,256,1)||prefer_stock(Mode::automatic,512,1)||
         !prefer_stock(Mode::automatic,8192,8)||prefer_stock(Mode::scalar,256,1)||
         prefer_stock(Mode::forced_tma,256,1))return 3;
     if(!auto_mma(nullptr,Mode::automatic)||auto_mma(nullptr,Mode::forced_tma)||

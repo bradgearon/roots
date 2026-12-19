@@ -4,7 +4,9 @@ namespace roots::rax2::mesh_dispatch {
 // A conservative initial crossover, not a measured stock-vs-TMA result.
 // GGML publishes padded KV extents; never read a mask on the host to
 // choose a kernel or introduce a graph replay synchronization.
-inline constexpr int auto_min_extent=2048;
+// The independent supply and grouped reduction can serve short decode.
+// This is a policy heuristic, not a measured crossover.
+inline constexpr int auto_min_extent=512;
 enum class Mode { scalar, forced_tma, automatic };
 inline Mode mode(const char* setting,const char* attention) noexcept {
     if(setting){

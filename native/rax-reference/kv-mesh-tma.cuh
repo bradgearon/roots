@@ -242,6 +242,30 @@ __device__ __forceinline__ void supply(const Params& p,const void* km,const void
 }
 #endif
 
+// Scan the exact mask once for all head groups. This kernel is captured
+// and replayed with the attention node, so no stale host bounds or waits.
+static __global__ void build_visibility(Params p){
+    const int seg=int(blockIdx.x),tid=int(threadIdx.x),lane=tid&31;
+    const int begin=int(std::int64_t(p.tokens)*seg/p.segments);
+    const int end=int(std::int64_t(p.tokens)*(seg+1)/p.segments);
+    const auto* mask=reinterpret_cast<const __half*>(p.mask);
+    __shared__ int lows[4],highs[4];
+    int lo=end,hi=begin-1;
+    for(int i=begin+tid;i<end;i+=128)if(!mask||__half2float(mask[i])!=-CUDART_INF_F){
+        lo=min(lo,i);hi=max(hi,i);
+    }
+    for(int off=16;off;off>>=1){
+        lo=min(lo,__shfl_xor_sync(0xffffffffu,lo,off));
+        hi=max(hi,__shfl_xor_sync(0xffffffffu,hi,off));
+    }
+    if(!lane){lows[tid/32]=lo;highs[tid/32]=hi;}
+    __syncthreads();
+    if(!tid){
+        lo=min(min(lows[0],lows[1]),min(lows[2],lows[3]));
+        hi=max(max(highs[0],highs[1]),max(highs[2],highs[3]));
+        p.visibility[seg]={lo,max(lo,hi+1)};
+    }
+}
 template<int D,bool Quant,int Tile,bool Mma=false,bool MemoEnabled=true>
 static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Params p,
         bool khf,bool vhf,int group,float* partial,Counters* counters,Residency kr,Residency vr,
@@ -268,7 +292,13 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     const auto* mask=reinterpret_cast<const __half*>(p.mask);
     // Device visibility index: recompute at each graph replay. Padded
     // context extent and SWA holes do not imply committed payload.
-    if(mask){
+    if(p.visibility){
+        const int original=end-begin;
+        const auto range=p.visibility[seg];
+        begin=range.begin;end=range.end;
+        if(counters&&threadIdx.x==0&&original>end-begin)
+            atomicAdd(&counters->masked_rows,static_cast<unsigned long long>(original-(end-begin)));
+    }else if(mask){
         if(threadIdx.x==0){first_visible=end;last_visible=begin-1;}
         __syncthreads();
         int lo=end,hi=begin-1;
@@ -614,6 +644,10 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
     TensorMapPair maps{};
     std::memcpy(maps.keys,&plan.keys,sizeof(plan.keys));
     std::memcpy(maps.values,&plan.values,sizeof(plan.values));
+    if(p.visibility){
+        build_visibility<<<p.segments,128,0,stream>>>(p);
+        const auto status=cudaGetLastError();if(status!=cudaSuccess)return status;
+    }
     // Ordinary decode should not reserve fingerprint/memo shared memory.
     if((table.records&&table.stats&&table.slots)||trace)
         evaluate<D,Quant,Tile,Mma,true><<<dim3(p.heads/plan.group,p.segments),roots::rax2::mesh::services::supply_threads(unsigned(plan.group)),0,stream>>>(maps,p,
@@ -623,7 +657,9 @@ inline cudaError_t launch_width(const Params& p,const Plan& plan,float* partial,
             plan.key_head_first,plan.value_head_first,plan.group,partial,counters,plan.key_residency,plan.value_residency,{},nullptr,{});
     auto rc=cudaGetLastError();
     if(rc!=cudaSuccess||p.segments==1)return rc;
-    merge<D><<<p.heads,32,0,stream>>>(p,partial);
+    if(p.segments>=4&&p.segments<=64)
+        merge_parallel<D><<<p.heads,128,0,stream>>>(p,partial);
+    else merge<D><<<p.heads,32,0,stream>>>(p,partial);
     rc=cudaGetLastError();
     if(rc==cudaSuccess&&trace){trace_mass<<<p.heads,memo::trace_segments,0,stream>>>(p,partial,trace);rc=cudaGetLastError();}
     return rc;

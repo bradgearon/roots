@@ -99,7 +99,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     (void)parallel; // merged test-only launch_parallel is now mesh::launch
     const bool requested=roots_rax_attention_tma_requested();
     const bool automatic=roots_rax_attention_tma_auto();
-    // Short decode and multi-row prefill use the stock CUDA dispatch.
+    // Very short decode and multi-row prefill use the stock CUDA dispatch.
     // The mesh launches one query row at a time, and no host-side timing
     // or device synchronization belongs inside a captured graph.
     if(roots::rax2::mesh_dispatch::prefer_stock(roots_rax_attention_mesh_mode(),p.tokens,int(q->ne[1]))){
@@ -135,6 +135,12 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     const auto count=mesh::scratch_floats(p);
     ggml_cuda_pool_alloc<float> scratch(ctx.pool());
     if(count)scratch.alloc(count);
+    using VisibilityRange=roots::rax2::mesh::services::VisibilityRange;
+    ggml_cuda_pool_alloc<VisibilityRange> visibility(ctx.pool());
+    if(use_tma&&roots::rax2::mesh::services::share_visibility(unsigned(p.tokens),
+        unsigned(p.heads/tma_plan.group),unsigned(p.segments))){
+        visibility.alloc(p.segments);p.visibility=visibility.get();
+    }
     auto* trace=use_tma?roots_kv_vmm_head_trace(k,v,p):nullptr;
     // Disjoint segments of one query group execute on the serial stream.
     const auto row_cache=use_tma&&ctx.curr_stream_no==0?roots_kv_vmm_row_cache(k,v,p,unsigned(p.heads/tma_plan.group)):mesh::memo::RowCache{};

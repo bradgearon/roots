@@ -41,6 +41,11 @@ inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant)noexcept{
         p.rows=32;
     return p;
 }
+// One visibility directory per query row, not per query-head group.
+struct VisibilityRange {int begin=0,end=0;};
+inline constexpr bool share_visibility(unsigned tokens,unsigned groups,unsigned segments)noexcept{
+    return tokens>=1024&&groups>=4&&segments>0;
+}
 inline unsigned segments(Geometry g,unsigned groups,unsigned processors,
         unsigned target_rows,unsigned max_rows,unsigned max_segments,
         std::size_t scratch_budget,unsigned override_count=0)noexcept{

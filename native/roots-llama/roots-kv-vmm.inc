@@ -426,6 +426,12 @@ static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>
     auto prop=roots_weight_prop(b.device);
     CUmemAccessDesc access{};access.location=prop.location;access.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     bool changed=false;
+    // Batch zeroing on one ordered stream. Retirement also runs on
+    // exceptional exit: never leave an outstanding write to a mapping.
+    struct RetireZeroes {
+        bool pending=false;
+        ~RetireZeroes(){if(pending&&cuStreamSynchronize(nullptr)!=CUDA_SUCCESS)std::abort();}
+    } retire;
     for(size_t i=0;i<wanted.size();){
         if(!wanted[i]||b.mapped[i]){++i;continue;}
         const size_t first=i;
@@ -442,10 +448,9 @@ static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>
             CU_CHECK(cuMemUnmap(b.address+offset,bytes));return false;
         }
         // Masked padding must be zero, including newly committed pages.
-        if(cuMemsetD8(b.address+offset,0,bytes)!=CUDA_SUCCESS||
-            cuStreamSynchronize(nullptr)!=CUDA_SUCCESS){
-            std::abort(); // do not release memory while work is unretired
-        }
+        if(cuMemsetD8Async(b.address+offset,0,bytes,nullptr)!=CUDA_SUCCESS)
+            std::abort();
+        retire.pending=true;
         b.mappings.push_back({offset,bytes});
         std::fill(b.mapped.begin()+first,b.mapped.begin()+i,1);
         b.owner->stats.committed_bytes+=bytes;changed=true;
@@ -454,8 +459,13 @@ static bool roots_kv_map(roots_kv_vmm_buffer& b,const std::vector<unsigned char>
     // Commitment is monotonic for this buffer; old captured graphs
     // see the same pointer and new bitmap contents on their next replay.
     if(changed&&b.device_residency){
-        CUDA_CHECK(cudaMemcpy(b.device_residency,b.mapped.data(),b.mapped.size(),cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        // Same ordered stream: zeroes precede bitmap publication. The
+        // host bitmap remains alive until the one retirement fence.
+        CUDA_CHECK(cudaMemcpyAsync(b.device_residency,b.mapped.data(),b.mapped.size(),cudaMemcpyHostToDevice,nullptr));
+        retire.pending=true;
+    }
+    if(retire.pending){
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));retire.pending=false;
     }
     return true;
 }

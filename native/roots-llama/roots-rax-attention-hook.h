@@ -42,18 +42,18 @@ inline const char* roots_rax_attention_mesh_identity() noexcept {
     // Hybrid stock/TMA arithmetic must not alias an earlier forced route.
     if(roots_rax_attention_tma_auto()){
         if(roots_rax_attention_tma_residency_requested()){
-            if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-2048-supply-v2-resident-auto-v1";
-            return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-2048-supply-v2-resident-mma-v1":"mesh-hybrid-2048-supply-v2-resident-scalar-v1";
+            if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-512-merge-v3-resident-auto-v1";
+            return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-512-merge-v3-resident-mma-v1":"mesh-hybrid-512-merge-v3-resident-scalar-v1";
         }
-        if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-2048-supply-v2-auto-v1";
-        return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-2048-supply-v2-mma-v1":"mesh-hybrid-2048-supply-v2-scalar-v1";
+        if(roots_rax_attention_tma_mma_auto())return "mesh-hybrid-512-merge-v3-auto-v1";
+        return roots_rax_attention_tma_mma_requested()?"mesh-hybrid-512-merge-v3-mma-v1":"mesh-hybrid-512-merge-v3-scalar-v1";
     }
     if(roots_rax_attention_tma_residency_requested()){
-        if(roots_rax_attention_tma_mma_auto())return "mesh-tma-supply-v3-resident-auto-v2";
-        return roots_rax_attention_tma_mma_requested()?"mesh-tma-supply-v3-resident-mma-v2":"mesh-tma-supply-v3-resident-v2";
+        if(roots_rax_attention_tma_mma_auto())return "mesh-tma-merge-v4-resident-auto-v2";
+        return roots_rax_attention_tma_mma_requested()?"mesh-tma-merge-v4-resident-mma-v2":"mesh-tma-merge-v4-resident-v2";
     }
-    if(roots_rax_attention_tma_mma_auto())return "mesh-tma-supply-auto-v3";
-    return roots_rax_attention_tma_mma_requested()?"mesh-tma-supply-mma-v3":"mesh-tma-supply-v3";
+    if(roots_rax_attention_tma_mma_auto())return "mesh-tma-merge-auto-v4";
+    return roots_rax_attention_tma_mma_requested()?"mesh-tma-merge-mma-v4":"mesh-tma-merge-v4";
 }
 extern "C" bool roots_rax_attention_set(bool recursive) noexcept;
 extern "C" bool roots_rax_attention_enabled() noexcept;

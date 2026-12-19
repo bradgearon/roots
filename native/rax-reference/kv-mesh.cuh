@@ -42,6 +42,8 @@ struct Params {
     std::size_t query_head_stride, output_head_stride, mask_head_stride; // bytes
     int dk,dv,tokens,heads,key_heads,value_heads,mask_heads,segments;
     float scale,softcap;
+    // Optional device directory produced on this query's ordered stream.
+    roots::rax2::mesh::services::VisibilityRange* visibility=nullptr;
 };
 
 inline int segment_count(int tokens,int heads,int dv,int sms) {
@@ -303,6 +305,76 @@ static __global__ void merge(Params p,const float* partial) {
         std::size_t(h)*p.output_head_stride);
     for(int j=0;j<MaxD/32;++j)if(j*32+lane<p.dv)
         out[j*32+lane]=l==0.0f?CUDART_NAN_F:numerator[j]/l;
+}
+
+// GPU reduction service: calculate the shared maximum and normalization
+// factors once, then distribute numerator integration across four warps.
+// Empty states are identities. Nonfinite states keep the NaN contract.
+// Floating addition order differs from the legacy serial merge.
+template<int MaxD>
+static __global__ void merge_parallel(Params p,const float* partial){
+    const int h=int(blockIdx.x),tid=int(threadIdx.x),lane=tid&31,warp=tid>>5;
+    const auto* states=partial+std::size_t(h)*p.segments*(p.dv+2);
+    __shared__ float maxima[4],masses[4],factors[64],maximum,denominator;
+    __shared__ float numerators[4][MaxD];
+    __shared__ int invalid;
+    float m=-CUDART_INF_F,mass=0;
+    bool bad=false;
+    if(tid<p.segments){
+        const auto* s=states+std::size_t(tid)*(p.dv+2);
+        mass=s[1];bad=!isfinite(mass)||mass<0||(mass>0&&!isfinite(s[0]));
+        if(mass>0&&!bad)m=s[0];
+    }
+    const bool failed=__syncthreads_or(bad)!=0;
+    for(int off=16;off;off>>=1)m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,off));
+    if(!lane)maxima[warp]=m;
+    __syncthreads();
+    if(!tid){
+        maximum=fmaxf(fmaxf(maxima[0],maxima[1]),fmaxf(maxima[2],maxima[3]));
+        invalid=failed;
+        if(p.sinks){
+            const float sink=p.sinks[h];
+            if(isnan(sink)||sink==CUDART_INF_F)invalid=1;
+            else maximum=fmaxf(maximum,sink);
+        }
+    }
+    __syncthreads();
+    float weight=0;
+    if(tid<p.segments){
+        if(!invalid&&mass>0)weight=expf(states[std::size_t(tid)*(p.dv+2)]-maximum);
+        factors[tid]=weight;
+    }
+    float total=weight==0?0:weight*mass;
+    for(int off=16;off;off>>=1)total+=__shfl_xor_sync(0xffffffffu,total,off);
+    if(!lane)masses[warp]=total;
+    __syncthreads();
+    if(!tid){
+        denominator=(masses[0]+masses[1])+(masses[2]+masses[3]);
+        if(!invalid&&p.sinks&&p.sinks[h]!=-CUDART_INF_F)
+            denominator+=expf(p.sinks[h]-maximum);
+    }
+    #pragma unroll
+    for(int j=0;j<MaxD/32;++j){
+        const int d=j*32+lane;
+        float n=0;
+        if(d<p.dv)for(int i=warp;i<p.segments;i+=4){
+            const float factor=factors[i];
+            if(factor!=0)n=fmaf(factor,states[std::size_t(i)*(p.dv+2)+2+d],n);
+        }
+        numerators[warp][d]=n;
+    }
+    __syncthreads();
+    if(!warp){
+        auto* out=reinterpret_cast<float*>(reinterpret_cast<char*>(p.output)+std::size_t(h)*p.output_head_stride);
+        #pragma unroll
+        for(int j=0;j<MaxD/32;++j){
+            const int d=j*32+lane;
+            if(d<p.dv){
+                const float n=(numerators[0][d]+numerators[1][d])+(numerators[2][d]+numerators[3][d]);
+                out[d]=invalid||denominator==0?CUDART_NAN_F:n/denominator;
+            }
+        }
+    }
 }
 
 template<int MaxD,bool Projected=false,bool TileReduce=true>
