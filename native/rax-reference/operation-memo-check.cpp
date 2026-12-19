@@ -126,6 +126,14 @@ int main()try{
             need(adaptive_slot(b,4,4,4,scores,25)==0);
             scores[0]=repeat_bit|age_step|20;
             need(adaptive_slot(b,4,4,4,scores,25)==1);
+            unsigned admitted=0;
+            for(unsigned h=0;h<4096;++h){
+                const auto selected=sampled_decode_slot(b,4,4,4,scores,25,h);
+                need(selected==1||selected==4);admitted+=selected==1;
+                need(sampled_decode_slot(b,4,4,2,scores,25,h)==2);
+            }
+            need(admitted>350&&admitted<700);
+            need(probe_width(b,64,scan_resistant_admission)==32);
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";

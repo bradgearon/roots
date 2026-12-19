@@ -1269,7 +1269,9 @@ __global__ void operation_memo_lookup(const std::uint32_t* x,const std::uint32_t
             index=operation_memo::probe_slot({first,width},unsigned(__ffs(int(hits))-1),count);
             if(retain)operation_memo::priority_reward(scores,index,operation_memo::key_priority(fp));
             else operation_memo::reward(scores,index);
-        }else if(retain==operation_memo::adaptive_admission)
+        }else if(retain==operation_memo::scan_resistant_admission)
+            index=operation_memo::sampled_decode_slot({first,width},width,count,empty,scores,operation_memo::key_priority(fp),hashes[0]);
+        else if(retain==operation_memo::adaptive_admission)
             index=operation_memo::adaptive_slot({first,width},width,count,empty,scores,operation_memo::key_priority(fp));
         else if(retain==operation_memo::preserve_admission)
             index=operation_memo::miss_admission(retain,empty,count);

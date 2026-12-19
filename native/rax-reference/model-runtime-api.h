@@ -9,6 +9,7 @@
 #include "dense-memory.h"
 #include "dense-negative-profile.h"
 #include "positive-profile-registry.h"
+#include "request-sampling.h"
 #include "llama-context.h"
 #include "connectors/dense-worker-connector.h"
 #include "cognition-trace.h"
@@ -81,30 +82,35 @@ inline std::uint32_t request_sampling_seed(){
     }
     return std::uint32_t(seed);
 }
+inline roots::rax2::sampling::Config request_sampling_config(){
+    namespace s=roots::rax2::sampling;
+    s::Config c;
+    if(const auto* v=std::getenv("ROOTS_RAX_TEMPERATURE");v&&*v)c.temperature=s::decimal(v,0,100);
+    if(const auto* v=std::getenv("ROOTS_RAX_TOP_P");v&&*v)c.top_p=s::decimal(v,0.000001f,1);
+    if(const auto* v=std::getenv("ROOTS_RAX_TOP_K");v&&*v)c.top_k=s::integer(v);
+    return c;
+}
 class RequestSampler{
+    roots::rax2::sampling::Config config_;
     std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> chain_{
         llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free};
     std::vector<llama_token_data> candidates_;
 public:
-    explicit RequestSampler(std::uint32_t seed){
+    explicit RequestSampler(std::uint32_t seed,roots::rax2::sampling::Config config={}):config_(config){
         need(bool(chain_),"request sampler initialization");
         auto add=[&](llama_sampler* sampler){
             need(sampler!=nullptr,"request sampler component");
             llama_sampler_chain_add(chain_.get(),sampler);
         };
-        add(llama_sampler_init_top_k(40));
-        add(llama_sampler_init_temp(0.8f));
-        add(llama_sampler_init_top_p(0.95f,1));
+        add(llama_sampler_init_temp(config_.temperature));
+        add(llama_sampler_init_top_p(config_.top_p,1));
         add(llama_sampler_init_dist(seed));
     }
     Token sample(const float* logits,unsigned nv){
         need(logits&&nv,"native logits");
-        candidates_.resize(nv);
-        for(unsigned j=0;j<nv;++j){
-            need(std::isfinite(logits[j]),"nonfinite native logits");
-            candidates_[j]={llama_token(j),logits[j],0.f};
-        }
-        llama_token_data_array data{candidates_.data(),candidates_.size(),-1,false};
+        roots::rax2::sampling::select(logits,nv,config_.temperature==0?1:config_.top_k,candidates_);
+        if(config_.temperature==0)return candidates_.front().id;
+        llama_token_data_array data{candidates_.data(),candidates_.size(),-1,config_.top_k>0&&config_.top_k<nv};
         llama_sampler_apply(chain_.get(),&data);
         need(data.selected>=0&&std::size_t(data.selected)<data.size,"invalid sampled token");
         return Token(data.data[data.selected].id);
@@ -1323,8 +1329,10 @@ private:
         if(sample_request&&!observe&&!roots::rax2::cognition::active){
             const auto seed=request_sampling_seed();
             if(request_full_sampling()){
-                sampler.emplace(seed);
-                std::cout<<"rax_sampling mode=sample seed="<<seed<<" temperature=0.8 top_k=40 top_p=0.95"<<std::endl;
+                const auto config=request_sampling_config();
+                sampler.emplace(seed,config);
+                std::cout<<"rax_sampling mode=sample seed="<<seed<<" temperature="<<config.temperature
+                    <<" top_k="<<config.top_k<<" top_p="<<config.top_p<<" exact_top_k=yes"<<std::endl;
             }else{
                 anchored.emplace(seed,n);
                 std::cout<<"rax_sampling mode=anchored seed="<<seed<<" variant="<<anchored->variant()

@@ -16,6 +16,9 @@ inline constexpr unsigned preserve_admission=2;
 // Normal production: retain the same overflow neighborhood, but allow
 // cold records to make room for new activity when the table fills.
 inline constexpr unsigned adaptive_admission=3;
+// Novel sampled decode should not rewrite a saturated archive on every
+// token. Keep identical lookup geometry and hit handling.
+inline constexpr unsigned scan_resistant_admission=4;
 inline constexpr unsigned preserve_ways=32;
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
@@ -40,7 +43,7 @@ ROOTS_MEMO_HD inline Bucket bucket(std::uint32_t hash,unsigned count){
 // neighborhood. Existing four-way records remain reachable in place.
 // No modulo overflow at UINT32_MAX, and each slot is visited once.
 ROOTS_MEMO_HD inline unsigned probe_width(Bucket b,unsigned count,unsigned mode){
-    return (mode==preserve_admission||mode==adaptive_admission)?(count<preserve_ways?count:preserve_ways):b.width;
+    return (mode==preserve_admission||mode==adaptive_admission||mode==scan_resistant_admission)?(count<preserve_ways?count:preserve_ways):b.width;
 }
 ROOTS_MEMO_HD inline unsigned probe_slot(Bucket b,unsigned way,unsigned count){
     const auto tail=count-b.first;
@@ -140,6 +143,15 @@ ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned cou
     // Require a stable admission advantage until a record expires.
     // This avoids streaming one-off misses rewriting an entire archive.
     return choice<count&&priority>best_priority?choice:count;
+}
+ROOTS_MEMO_HD inline unsigned sampled_decode_slot(Bucket b,unsigned width,unsigned count,
+        unsigned empty,const std::uint32_t* scores,std::uint32_t priority,std::uint32_t hash){
+    if(empty<count)return empty;
+    // Independent full-key hash gate: approximately one in eight novel
+    // full-table decode misses may compete. Every hit is still exact and
+    // rewarded, and prefill retains ordinary adaptive admission.
+    if((mix(hash,0x51ed270bu)&7u)!=0)return count;
+    return adaptive_slot(b,width,count,empty,scores,priority);
 }
 ROOTS_MEMO_HD inline void priority_reward(std::uint32_t* scores,unsigned index,std::uint32_t priority){
     if(scores)scores[index]=repeat_bit|observed_bit|priority;

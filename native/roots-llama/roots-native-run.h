@@ -43,9 +43,9 @@ static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const cha
 struct Options {
     fs::path model,host;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
-    std::wstring memo,partial,attention,seed;
+    std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false;
+    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false,anchored=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
@@ -53,8 +53,9 @@ static void help(){
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
-        <<"  --seed N (reproducible variant) | --greedy (deterministic) | --sample (full stochastic sampling)\n"
-        <<"  Default: anchored variation, at most one branch per response; benchmarks greedy.\n"
+        <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
+        <<"  --greedy | --sample (default) | --anchored (legacy deterministic variants)\n"
+        <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
 static Options parse(int argc,wchar_t** argv){
@@ -79,6 +80,22 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--prompt"){o.prompt=value();o.has_prompt=true;}
         else if(key==L"--prompt-mode")o.mode=value();
         else if(key==L"--seed"){o.seed=value();integer(o.seed,UINT32_MAX-1,"sampling seed");}
+        else if(key==L"--temperature"||key==L"--top-p"){
+            const auto v=value();
+            // Validate decimal syntax without depending on the user's locale.
+            bool digit=false,point=false;double n=0,scale=1;
+            for(auto c:v){
+                if(c==L'.'&&!point){point=true;continue;}
+                if(c<L'0'||c>L'9')throw std::runtime_error("invalid sampling decimal");
+                digit=true;
+                if(point){scale*=0.1;n+=(c-L'0')*scale;}else n=n*10+(c-L'0');
+                if(n>100)throw std::runtime_error("sampling decimal out of range");
+            }
+            if(!digit||(key==L"--top-p"&&(n<0.000001||n>1)))throw std::runtime_error("invalid sampling decimal");
+            (key==L"--temperature"?o.temperature:o.top_p)=v;
+        }
+        else if(key==L"--top-k"){o.top_k=value();integer(o.top_k,1048576,"top-k");}
+        else if(!assigned&&key==L"--anchored")o.anchored=true;
         else if(!assigned&&key==L"--greedy")o.greedy=true;
         else if(!assigned&&key==L"--sample")o.full_sample=true;
         else if(key==L"--gpu-layers")o.layers=number(1,INT_MAX,"GPU layers");
@@ -108,10 +125,10 @@ static Options parse(int argc,wchar_t** argv){
     if(o.selection.empty())throw std::runtime_error("empty selection");
     if(!o.context)o.context=o.elastic?8192:2048;
     if(o.tokens>o.context)throw std::runtime_error("token budget exceeds context");
-    if(o.greedy&&(!o.seed.empty()||o.full_sample))throw std::runtime_error("--greedy conflicts with --seed or --sample");
-    // Benchmarks retain the historical exact greedy continuation unless
-    // a fixed sampling seed is explicitly requested.
-    if(o.benchmark&&o.seed.empty()&&!o.full_sample)o.greedy=true;
+    const bool custom=!o.temperature.empty()||!o.top_p.empty()||!o.top_k.empty();
+    if((o.greedy&&(!o.seed.empty()||o.full_sample||o.anchored||custom))||
+       (o.anchored&&(o.full_sample||custom)))throw std::runtime_error("conflicting sampling modes");
+    if(o.benchmark&&o.seed.empty()&&!o.full_sample&&!o.anchored&&!custom)o.greedy=true;
     return o;
 }
 static void print_options(const Options& o){
@@ -119,7 +136,7 @@ static void print_options(const Options& o){
         <<"  |  context="<<o.context<<"  |  elastic_kv="<<(o.elastic?"yes":"no")
         <<"  |  prompt_mode="<<utf8(o.mode)<<"  |  explicit_prompt="<<(o.has_prompt?"yes":"no")
         <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())
-        <<"  |  sampling="<<(o.greedy?"greedy":o.full_sample?"full_sample":"anchored")
+        <<"  |  sampling="<<(o.greedy?"greedy":o.anchored?"anchored":"sample")
         <<"  |  seed="<<(o.greedy?"none":o.seed.empty()?"auto":utf8(o.seed))<<"\n"<<std::flush;
 }
 // Report the actual UTF-16 argument, including invisible shell characters.
@@ -436,8 +453,11 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
     settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
-    settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":o.full_sample?L"sample":L"anchored");
+    settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":o.anchored?L"anchored":L"sample");
     settings.set(L"ROOTS_RAX_SEED",o.seed);
+    if(!o.temperature.empty())settings.set(L"ROOTS_RAX_TEMPERATURE",o.temperature);
+    if(!o.top_p.empty())settings.set(L"ROOTS_RAX_TOP_P",o.top_p);
+    if(!o.top_k.empty())settings.set(L"ROOTS_RAX_TOP_K",o.top_k);
     ConsoleCP cp;
     std::cout<<"\n ROOTS / RAX  |  "<<utf8(o.model.stem().wstring())<<"\n Loading model (native C++)...\n"<<std::flush;
     const auto start=Clock::now();
@@ -643,7 +663,13 @@ static int self_test(){
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--sample"}).full_sample||
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--greedy"}).greedy)
         throw std::runtime_error("native sampling option regression");
+    const auto tuned=parse_case({L"roots",L"run",L"--model=x.gguf",L"--temperature",L"0.7",L"--top-p",L"0.9",L"--top-k",L"0",L"--seed",L"123"});
+    if(tuned.greedy||tuned.anchored||tuned.temperature!=L"0.7"||tuned.top_p!=L"0.9"||tuned.top_k!=L"0"||
+        !parse_case({L"roots",L"run",L"--model=x.gguf",L"--anchored"}).anchored)throw std::runtime_error("native configurable sampling regression");
     for(const auto& args:std::vector<std::vector<std::wstring>>{
+        {L"roots",L"run",L"--model=x.gguf",L"--temperature",L"nan"},
+        {L"roots",L"run",L"--model=x.gguf",L"--top-p",L"0"},
+        {L"roots",L"run",L"--model=x.gguf",L"--anchored",L"--temperature",L"0.7"},
         {L"roots",L"run",L"--model=x.gguf",L"--seed",L"4294967295"},
         {L"roots",L"run",L"--model=x.gguf",L"--seed",L"42",L"--greedy"},
         {L"roots",L"run",L"--model=x.gguf",L"--sample",L"--greedy"}}){

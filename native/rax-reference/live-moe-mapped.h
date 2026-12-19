@@ -356,7 +356,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=adaptive_cross_request overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=adaptive_cross_request decode_full_table_admission=one_in_eight_candidates overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -478,7 +478,8 @@ public:
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
-                request_active_?roots::rax2::operation_memo::adaptive_admission:0u,
+                request_active_?(memo_prefill_?roots::rax2::operation_memo::adaptive_admission:
+                    roots::rax2::operation_memo::scan_resistant_admission):0u,
                 operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
                 projection_input,p.input_bytes,

@@ -186,6 +186,40 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         // Preserve graph order (up before gate for separate projections).
         using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned>;
         std::map<Geometry,std::vector<Spec>> groups;
+        // P1 discovery only: identify executable plan candidates without
+        // omitting weights that the uniform paging owner cannot yet bind.
+        // Down projections consume one distinct activation per expert.
+        namespace inventory=roots::rax2::routed_inventory;
+        std::map<std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>,std::uint64_t> extra;
+        for(unsigned l=first;selector=="gpu"&&l<layers;++l){
+            const auto prefix="blk."+std::to_string(l);
+            for(const auto* suffix:{".ffn_gate_up_exps.weight",".ffn_up_exps.weight",".ffn_gate_exps.weight",".ffn_down_exps.weight"}){
+                const auto name=prefix+suffix;
+                const auto index=gguf_find_tensor(meta.get(),name.c_str());
+                if(index<0)continue;
+                const auto type=unsigned(gguf_get_tensor_type(meta.get(),index));
+                const auto role=inventory::role(name);
+                if(role!=inventory::Role::down&&(type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K))continue;
+                const auto* ne=gguf_get_tensor_ne(meta.get(),index);
+                const auto slots=roots::rax2::routed_connector::route_slots(meta.get());
+                if(!ne||ne[0]<=0||ne[0]>65536||ne[1]<=0||ne[1]>65536||
+                    ne[2]<=0||ne[2]>rt::max_routed_experts||ne[3]!=1)continue;
+                const auto vectors=inventory::vectors(role,slots);
+                rt::RoutedPlan p{};
+                const auto route=(type==GGML_TYPE_Q4_K||type==GGML_TYPE_Q5_K)?rt::Route::q8_1_shared:rt::Route::q8_1_ordered;
+                if(!rt::prepare_routed(p,type,unsigned(ne[1]),unsigned(ne[0]),unsigned(ne[2]),slots,vectors,route)||
+                    p.matrix.weight_bytes!=gguf_get_tensor_size(meta.get(),index))continue;
+                auto& count=extra[{unsigned(role),type,p.matrix.rows,p.matrix.cols,p.matrix.experts,slots,vectors}];
+                ++count;
+            }
+        }
+        for(const auto& [geometry,count]:extra){
+            const auto [role,type,rows,cols,experts,slots,vectors]=geometry;
+            std::cout<<"rax_p1_routed_candidate=yes role="<<inventory::name(inventory::Role(role))
+                <<" type="<<type<<" rows="<<rows<<" cols="<<cols<<" experts="<<experts
+                <<" active_experts="<<slots<<" input_vectors="<<vectors<<" tensors="<<count
+                <<" admission=resident_stock_pending_live_qualification"<<std::endl;
+        }
         for(unsigned l=first;selector=="gpu"&&l<layers;++l){
             const auto prefix="blk."+std::to_string(l);
             for(const auto* suffix:{".ffn_gate_up_exps.weight",".ffn_up_exps.weight",".ffn_gate_exps.weight"}){

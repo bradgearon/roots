@@ -384,6 +384,11 @@ int main(int argc,char** argv)try{
             diverged|=a!=c;non_greedy|=a!=0;
         }
         need(diverged&&non_greedy,"request sampling diversity");
+        RequestSampler zero(42,{0.f,0.95f,40}),one(42,{1.f,1.f,1});
+        for(unsigned i=0;i<8;++i){
+            need(zero.sample(logits.data(),unsigned(logits.size()))==0,"temperature zero is greedy");
+            need(one.sample(logits.data(),unsigned(logits.size()))==0,"top-k one is greedy");
+        }
         AnchoredSampler anchored(0,512),same(3,512),later(1,512);
         auto eligible=[](Token t){return t>=0&&t<8;};
         unsigned branches=0;

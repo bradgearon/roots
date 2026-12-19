@@ -3,6 +3,7 @@
 // not the name of an architecture. Keep unsupported types fully backed.
 #include "gguf.h"
 #include "../rax-plan.h"
+#include "../routed-projection-inventory.h"
 #include <string>
 #include <string_view>
 namespace roots::rax2::routed_connector {
@@ -14,8 +15,8 @@ inline unsigned route_slots(const gguf_context* meta){
     return k>=0&&gguf_get_kv_type(meta,k)==GGUF_TYPE_UINT32?gguf_get_val_u32(meta,k):0;
 }
 inline bool projection_name(std::string_view name){
-    return name.starts_with("blk.")&&(name.ends_with(".ffn_gate_up_exps.weight")||
-        name.ends_with(".ffn_gate_exps.weight")||name.ends_with(".ffn_up_exps.weight"));
+    const auto r=routed_inventory::role(name);
+    return r!=routed_inventory::Role::other&&r!=routed_inventory::Role::down;
 }
 inline bool accepts(const gguf_context* meta,int64_t index){
     if(index<0)return false;
