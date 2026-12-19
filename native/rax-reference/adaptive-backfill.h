@@ -37,24 +37,6 @@ inline std::vector<Replacement> choose(const std::vector<std::uint64_t>& heat,
     }
     return result;
 }
-inline std::vector<Replacement> choose_typed(const std::vector<std::uint64_t>& heat,
-        const std::vector<unsigned char>& resident,const std::vector<std::size_t>& classes,
-        std::size_t limit=32,std::uint64_t min_gain=2){
-    if(heat.size()!=classes.size()||resident.size()!=classes.size())throw std::invalid_argument("typed ranking extent");
-    if(classes.empty())return {};
-    std::vector<std::vector<std::size_t>> ids(*std::max_element(classes.begin(),classes.end())+1);
-    for(std::size_t i=0;i<classes.size();++i)ids[classes[i]].push_back(i);
-    std::vector<Replacement> out;
-    for(const auto& group:ids){
-        std::vector<std::uint64_t> scores;std::vector<unsigned char> flags;
-        for(auto i:group){scores.push_back(heat[i]);flags.push_back(resident[i]);}
-        for(auto x:choose(scores,flags,limit,min_gain))out.push_back({group[x.incoming],group[x.outgoing]});
-    }
-    std::stable_sort(out.begin(),out.end(),[&](auto x,auto y){
-        return heat[x.incoming]-heat[x.outgoing]>heat[y.incoming]-heat[y.outgoing];});
-    if(out.size()>limit)out.resize(limit);
-    return out;
-}
 // Hybrid scheduling: short-window executed demand complements the
 // retained request-level profile. Require repeated current demand for
 // new admissions; a single miss cannot displace a resident expert.
@@ -78,7 +60,7 @@ inline std::vector<Replacement> choose_workers(const std::vector<std::uint64_t>&
 // meaningful margin over a resident before spending PCIe bandwidth.
 inline std::vector<Replacement> choose_interleaved(const std::vector<std::uint64_t>& historical,
         const std::vector<std::uint64_t>& recent,const std::vector<unsigned char>& resident,
-        const std::vector<unsigned char>& protected_slots,std::size_t limit,bool online,const std::vector<std::size_t>* classes=nullptr){
+        const std::vector<unsigned char>& protected_slots,std::size_t limit,bool online){
     if(historical.size()!=recent.size()||recent.size()!=resident.size()||resident.size()!=protected_slots.size())
         throw std::invalid_argument("interleaved worker ranking geometry");
     std::vector<std::uint64_t> scores(recent.size());
@@ -87,7 +69,7 @@ inline std::vector<Replacement> choose_interleaved(const std::vector<std::uint64
         else if(resident[i]||!online||recent[i]>=2)
             scores[i]=worker_score(historical[i],recent[i]);
     }
-    auto swaps=classes?choose_typed(scores,resident,*classes,limit,8):choose(scores,resident,limit,8);
+    auto swaps=choose(scores,resident,limit,8);
     std::vector<Replacement> out;
     for(auto change:swaps){
         const auto h=scores[change.incoming],c=scores[change.outgoing];
@@ -165,45 +147,18 @@ inline ProfileMoves reconcile_profile(const std::vector<std::size_t>& order,
     out.outgoing.assign(cold.begin(),cold.begin()+victims);
     return out;
 }
-inline ProfileMoves reconcile_typed(const std::vector<std::size_t>& order,
-        const std::vector<std::uint64_t>& heat,const std::vector<unsigned char>& resident,
-        const std::vector<std::size_t>& classes,const std::vector<std::size_t>& quotas){
-    if(heat.size()!=classes.size()||resident.size()!=classes.size())throw std::invalid_argument("typed profile extent");
-    std::vector<std::vector<std::size_t>> ids(quotas.size()),wanted(quotas.size());
-    std::vector<std::size_t> local(classes.size());
-    for(std::size_t i=0;i<classes.size();++i){auto& v=ids.at(classes[i]);local[i]=v.size();v.push_back(i);}
-    for(auto e:order)wanted.at(classes.at(e)).push_back(local[e]);
-    ProfileMoves out;
-    for(std::size_t k=0;k<quotas.size();++k){
-        std::vector<std::uint64_t> scores;std::vector<unsigned char> flags;
-        for(auto i:ids[k]){scores.push_back(heat[i]);flags.push_back(resident[i]);}
-        auto moves=reconcile_profile(wanted[k],scores,flags,quotas[k]);out.retained+=moves.retained;
-        for(auto i:moves.incoming)out.incoming.push_back(ids[k][i]);
-        for(auto i:moves.outgoing)out.outgoing.push_back(ids[k][i]);
-    }
-    return out;
-}
 // A claim is an allocated or in-flight slot, not proof that its
 // address has been published. The caller must retire the old table
 // before releasing a slot, and both copy lanes before publishing it.
 class Slots {
-    std::vector<std::size_t> expert_slot_,owner_,expert_class_,slot_class_;
-    std::vector<std::vector<std::size_t>> free_{1};
-    std::size_t used_=0;
+    std::vector<std::size_t> expert_slot_,owner_,free_;
 public:
-    Slots(std::size_t entries,std::size_t capacity):expert_slot_(entries,none),expert_class_(entries,0){append(capacity,0);}
-    void set_classes(const std::vector<std::size_t>& classes,std::size_t count){
-        if(!owner_.empty()||classes.size()!=expert_slot_.size()||!count)throw std::invalid_argument("slot classes");
-        for(auto c:classes)if(c>=count)throw std::invalid_argument("expert class");
-        expert_class_=classes;free_.resize(count);
+    Slots(std::size_t entries,std::size_t capacity):expert_slot_(entries,none),owner_(capacity,none){
+        if(capacity>entries)throw std::invalid_argument("backfill slot capacity");
+        free_.reserve(capacity);
+        for(std::size_t i=capacity;i>0;--i)free_.push_back(i-1);
     }
-    void append(std::size_t count,std::size_t kind){
-        const auto first=owner_.size();
-        if(kind>=free_.size()||count>expert_slot_.size()-first)throw std::invalid_argument("slot capacity");
-        owner_.resize(first+count,none);slot_class_.resize(first+count,kind);
-        for(std::size_t s=first+count;s>first;--s)free_[kind].push_back(s-1);
-    }
-    std::size_t size()const noexcept{return used_;}
+    std::size_t size()const noexcept{return owner_.size()-free_.size();}
     std::size_t capacity()const noexcept{return owner_.size();}
     // Caller retires every owner in the removed suffix before shrinking.
     // Keep all retained slot identities unchanged. Rebuild only free list.
@@ -211,36 +166,33 @@ public:
         if(capacity>expert_slot_.size())throw std::invalid_argument("backfill resize capacity");
         for(std::size_t s=capacity;s<owner_.size();++s)
             if(owner_[s]!=none)throw std::logic_error("backfill live tail slot");
-        if(capacity>owner_.size()){append(capacity-owner_.size(),0);return;}
-        owner_.resize(capacity);slot_class_.resize(capacity);
-        for(auto& f:free_)f.clear();
-        for(std::size_t s=capacity;s>0;--s)if(owner_[s-1]==none)free_[slot_class_[s-1]].push_back(s-1);
+        owner_.resize(capacity,none);free_.clear();free_.reserve(capacity);
+        for(std::size_t s=capacity;s>0;--s)if(owner_[s-1]==none)free_.push_back(s-1);
     }
     std::size_t slot(std::size_t expert)const{return expert_slot_.at(expert);}
     std::size_t claim(std::size_t expert){
-        auto& f=free_.at(expert_class_.at(expert));
-        if(expert_slot_.at(expert)!=none||f.empty())throw std::logic_error("backfill slot claim");
-        const auto s=f.back();
+        if(expert_slot_.at(expert)!=none||free_.empty())throw std::logic_error("backfill slot claim");
+        const auto s=free_.back();
         if(owner_.at(s)!=none)throw std::logic_error("backfill occupied free slot");
-        f.pop_back();owner_[s]=expert;expert_slot_[expert]=s;++used_;return s;
+        free_.pop_back();owner_[s]=expert;expert_slot_[expert]=s;return s;
     }
     void release(std::size_t expert){
         const auto s=expert_slot_.at(expert);
         if(s==none||owner_.at(s)!=expert)throw std::logic_error("backfill slot release");
-        owner_[s]=none;expert_slot_[expert]=none;free_[slot_class_[s]].push_back(s);--used_;
+        owner_[s]=none;expert_slot_[expert]=none;free_.push_back(s);
     }
     void check(const std::vector<unsigned char>& resident)const{
         if(resident.size()!=expert_slot_.size())throw std::logic_error("backfill slot coverage");
         std::vector<unsigned char> free(owner_.size(),0);
-        for(std::size_t k=0;k<free_.size();++k)for(auto s:free_[k]){
-            if(s>=owner_.size()||free[s]||owner_[s]!=none||slot_class_[s]!=k)throw std::logic_error("backfill free list");
+        for(auto s:free_){
+            if(s>=owner_.size()||free[s]||owner_[s]!=none)throw std::logic_error("backfill free list");
             free[s]=1;
         }
         std::size_t n=0;
         for(std::size_t e=0;e<expert_slot_.size();++e){
             const auto s=expert_slot_[e];
             if(s==none){if(resident[e])throw std::logic_error("resident without slot");continue;}
-            if(!resident[e]||s>=owner_.size()||owner_[s]!=e||free[s]||slot_class_[s]!=expert_class_[e])throw std::logic_error("backfill slot bijection");
+            if(!resident[e]||s>=owner_.size()||owner_[s]!=e||free[s])throw std::logic_error("backfill slot bijection");
             ++n;
         }
         for(std::size_t s=0;s<owner_.size();++s){

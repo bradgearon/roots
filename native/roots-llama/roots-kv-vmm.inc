@@ -33,10 +33,6 @@ struct roots_kv_vmm_owner {
         // Stable device generations shared by all layers of this group.
         std::vector<std::uint64_t> generations;
         std::uint64_t* device_generations=nullptr;
-        std::uint64_t* publish_staging=nullptr;
-        cudaStream_t publish_stream=nullptr,waited_stream=nullptr;
-        cudaEvent_t publish_ready=nullptr;
-        bool publish_pending=false,wait_inserted=false,staging_busy=false;
         std::uint64_t generation=0;
         unsigned dirty_first=UINT_MAX,dirty_end=0;
         int digest_device=-1;
@@ -162,21 +158,14 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
         // The directory may have been created before this first eligible
         // request. Republish all existing live cells before hashing them.
         group.recover=true;
-        CUDA_CHECK(cudaStreamCreateWithFlags(&group.publish_stream,cudaStreamNonBlocking));
-        CUDA_CHECK(cudaEventCreateWithFlags(&group.publish_ready,cudaEventDisableTiming));
-        CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&group.publish_staging),std::size_t(cells)*sizeof(std::uint64_t)));
-        CUDA_CHECK(cudaMemsetAsync(group.device_generations,0,std::size_t(cells)*sizeof(std::uint64_t),group.publish_stream));
-        CUDA_CHECK(cudaEventRecord(group.publish_ready,group.publish_stream));
-        group.publish_pending=true;group.wait_inserted=false;
+        CUDA_CHECK(cudaMemset(group.device_generations,0,std::size_t(cells)*sizeof(std::uint64_t)));
     }
     if(group.digest_device!=kb->device||group.generations.size()!=cells)return;
     if(cudaMalloc(reinterpret_cast<void**>(&entry.digests),bytes)!=cudaSuccess){
         entry.digests=nullptr;(void)cudaGetLastError();return;
     }
     entry.digest_groups=groups;entry.digest_cells=cached;owner->memo_used+=bytes;
-    CUDA_CHECK(cudaMemsetAsync(entry.digests,0,bytes,group.publish_stream));
-    CUDA_CHECK(cudaEventRecord(group.publish_ready,group.publish_stream));
-    group.publish_pending=true;group.wait_inserted=false;
+    CUDA_CHECK(cudaMemset(entry.digests,0,bytes));
 }
 extern "C" void roots_kv_vmm_index_stage(const void* cache,const ggml_tensor* k,unsigned cell,std::int64_t position){
     auto* b=roots_kv_index_buffer(k);if(!b)return;
@@ -216,20 +205,9 @@ extern "C" void roots_kv_vmm_index_publish(const void* cache,const ggml_tensor* 
     // require a fence before changing the captured generation buffer.
     if(g.in_flight)CUDA_CHECK(cudaDeviceSynchronize());
     const auto first=g.dirty_first,count=g.dirty_end-first;
-    // Reuse staging only after its previous copy has retired. This
-    // event is normally already complete at the retired token boundary.
-    if(g.staging_busy)CUDA_CHECK(cudaEventSynchronize(g.publish_ready));
-    std::copy_n(g.generations.data()+first,count,g.publish_staging+first);
-    CUDA_CHECK(cudaMemcpyAsync(g.device_generations+first,g.publish_staging+first,
-        std::size_t(count)*sizeof(std::uint64_t),cudaMemcpyHostToDevice,g.publish_stream));
-    CUDA_CHECK(cudaEventRecord(g.publish_ready,g.publish_stream));
-    g.publish_pending=true;g.wait_inserted=false;g.staging_busy=true;
-    // The normal memo tail is direct execution: its actual consumer
-    // stream waits on the event. Preserve synchronous publication for
-    // explicit indexing outside the direct memo window (graph replay).
-    if(!b->owner->memo_window){
-        CUDA_CHECK(cudaEventSynchronize(g.publish_ready));g.publish_pending=false;g.staging_busy=false;
-    }
+    CUDA_CHECK(cudaMemcpy(g.device_generations+first,g.generations.data()+first,
+        std::size_t(count)*sizeof(std::uint64_t),cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
     g.dirty_first=UINT_MAX;g.dirty_end=0;g.in_flight=true;
     ggml_cuda_set_device(previous);
 }
@@ -290,24 +268,19 @@ static roots::rax2::kv_mesh::memo::Trace* roots_kv_vmm_head_trace(const ggml_ten
     return nullptr;
 }
 static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_tensor* k,const ggml_tensor* v,
-        const roots::rax2::kv_mesh::Params& p,unsigned groups,cudaStream_t stream){
+        const roots::rax2::kv_mesh::Params& p,unsigned groups){
     const auto* b=roots_kv_index_buffer(k);
     if(!b||!roots_kv_index_buffer(v)||p.dk!=p.dv||p.k.format!=roots::rax2::kv_mesh::Format::f16||
         p.v.format!=roots::rax2::kv_mesh::Format::f16||p.key_heads!=p.value_heads||
         p.k.head_stride!=std::size_t(p.dk)*2||p.v.head_stride!=std::size_t(p.dv)*2)return {};
-    for(auto& group:b->owner->index)for(const auto& item:group.second.layers){
-        auto& g=group.second;const auto& layer=item.second;
+    for(const auto& group:b->owner->index)for(const auto& item:group.second.layers){
+        const auto& g=group.second;const auto& layer=item.second;
         if(g.device_generations&&layer.digests&&layer.device==g.digest_device&&
             layer.digest_groups==groups&&g.generations.size()>=unsigned(p.tokens)&&
             layer.k->data==k->data&&layer.v->data==v->data&&layer.k->nb[1]==p.k.token_stride&&
             layer.v->nb[1]==p.v.token_stride&&layer.k->ne[0]==std::int64_t(p.dk)*p.key_heads&&
-            layer.v->ne[0]==std::int64_t(p.dv)*p.value_heads){
-            if(g.publish_pending&&(!g.wait_inserted||g.waited_stream!=stream)){
-                CUDA_CHECK(cudaStreamWaitEvent(stream,g.publish_ready,0));
-                g.waited_stream=stream;g.wait_inserted=true;
-            }
+            layer.v->ne[0]==std::int64_t(p.dv)*p.value_heads)
             return {g.device_generations,layer.digests,unsigned(g.generations.size()),groups,layer.digest_cells};
-        }
     }
     return {};
 }
@@ -444,23 +417,13 @@ static void roots_kv_vmm_release(roots_kv_vmm_buffer* b){
     CU_CHECK(cuMemAddressFree(b->address,b->reserved));
     // Destruction invalidates all observed tensor pointers before release.
     for(auto& group:b->owner->index){
-        // Retire the publication lane before releasing any digest storage.
-        if(group.second.publish_stream){
-            ggml_cuda_set_device(group.second.digest_device);
-            CUDA_CHECK(cudaStreamSynchronize(group.second.publish_stream));
-        }
         for(auto& item:group.second.layers){
             ggml_cuda_set_device(item.second.device);
             if(item.second.trace)CUDA_CHECK(cudaFree(item.second.trace));
             if(item.second.digests)CUDA_CHECK(cudaFree(item.second.digests));
         }
         if(group.second.device_generations){
-            auto& g=group.second;
-            ggml_cuda_set_device(g.digest_device);
-            if(g.publish_ready)CUDA_CHECK(cudaEventDestroy(g.publish_ready));
-            if(g.publish_stream)CUDA_CHECK(cudaStreamDestroy(g.publish_stream));
-            if(g.publish_staging)CUDA_CHECK(cudaFreeHost(g.publish_staging));
-            CUDA_CHECK(cudaFree(g.device_generations));
+            ggml_cuda_set_device(group.second.digest_device);CUDA_CHECK(cudaFree(group.second.device_generations));
         }
     }
     ggml_cuda_set_device(b->device);

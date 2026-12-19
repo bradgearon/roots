@@ -26,7 +26,6 @@
 #include <mutex>
 #include <optional>
 #include <cstdlib>
-#include <numeric>
 
 namespace rax_page {
 namespace mem=roots::memory;
@@ -64,9 +63,6 @@ static Spec inspect(const gguf_context* meta,std::uint64_t file_bytes,const char
 }
 struct Catalog {
     std::vector<Spec> specs;
-    // Original ordered uniform subset, retained only to locate its
-    // source-bound advisory routing profile on catalog expansion.
-    std::vector<std::string> uniform_profile_names;
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
     bool elastic_workers=false,heterogeneous=false;
@@ -87,112 +83,11 @@ struct Catalog {
     std::uint64_t pool_slot_bytes()const noexcept{
         std::uint64_t bytes=0;for(const auto& s:specs)bytes=std::max(bytes,s.expert_bytes);return bytes;
     }
-    // Uniform pools use one physical slot size. Mixed elastic pools
-    // own segments of different strides, so their byte totals are aligned
-    // to the GCD of those strides, not necessarily to the largest slot.
-    std::uint64_t pool_alignment()const noexcept{
-        if(!elastic||!heterogeneous)return pool_slot_bytes();
-        std::uint64_t alignment=0;
-        for(const auto& s:specs)alignment=std::gcd(alignment,s.expert_bytes);
-        return alignment;
-    }
+    // The residency planner takes a slot-aligned byte ceiling. Raw
+    // tensor bytes are not divisible by the largest slot for mixed catalogs.
     std::uint64_t pool_budget_bytes()const noexcept{
-        const auto alignment=pool_alignment();
-        return alignment?weight_bytes/alignment*alignment:0;
-    }
-    // Retain the exact original order, not a reconstructed geometry
-    // order: the persistent numerical owner's projection indices depend on it.
-    bool select_uniform_profile(){
-        if(uniform_profile_names.empty())return false;
-        std::vector<Spec> selected;selected.reserve(uniform_profile_names.size());
-        std::uint64_t bytes=0;
-        for(const auto& name:uniform_profile_names){
-            const auto it=std::find_if(specs.begin(),specs.end(),[&](const Spec& s){return s.name==name;});
-            if(it==specs.end()||it->weight_bytes>UINT64_MAX-bytes)return false;
-            selected.push_back(*it);bytes+=it->weight_bytes;
-        }
-        const auto& first=selected.front();
-        for(const auto& s:selected)
-            if(s.type!=first.type||s.rows!=first.rows||s.cols!=first.cols||
-                s.experts!=first.experts||s.ready_plan.slots!=first.ready_plan.slots||
-                s.ready_plan.input_vectors!=1||
-                (s.type!=GGML_TYPE_Q4_K&&s.type!=GGML_TYPE_Q5_K)||
-                !roots::rax2::routed_connector::projection_name(s.name))return false;
-        specs=std::move(selected);weight_bytes=bytes;budget=std::min(budget,bytes);
-        heterogeneous=false;uniform_profile_names.clear();
-        return true;
-    }
-    // Select a stable subset of complete projection geometries under a
-    // host backing limit. Omitted tensors not selected here remain with
-    // the normal llama weight owner (GPU on an all-GPU placement).
-    // Never partially omit a tensor or alter an expert's quantization.
-    bool fit_host_backing(std::uint64_t limit){
-        if(weight_bytes<=limit)return true;
-        using Geometry=std::tuple<unsigned,unsigned,unsigned,unsigned,unsigned,unsigned>;
-        struct Group{std::uint64_t bytes=0;std::vector<std::size_t> indices;};
-        std::map<Geometry,Group> grouped;
-        for(std::size_t i=0;i<specs.size();++i){
-            const auto& s=specs[i];
-            auto& g=grouped[{s.type,s.rows,s.cols,s.experts,s.ready_plan.slots,s.ready_plan.input_vectors}];
-            g.bytes+=s.weight_bytes;g.indices.push_back(i);
-        }
-        std::vector<const Group*> groups;
-        for(const auto& item:grouped)groups.push_back(&item.second);
-        std::stable_sort(groups.begin(),groups.end(),[](auto a,auto b){return a->bytes>b->bytes;});
-        std::vector<unsigned char> keep(specs.size(),0);
-        std::uint64_t selected=0;
-        // Small geometry inventories are typical. Find the maximum
-        // useful subset rather than rounding down to one arbitrary group.
-        if(groups.size()<=16){
-            unsigned best=0;
-            for(unsigned mask=1;mask<(1u<<groups.size());++mask){
-                std::uint64_t bytes=0;
-                for(std::size_t k=0;k<groups.size();++k)if(mask&(1u<<k))bytes+=groups[k]->bytes;
-                if(bytes<=limit&&bytes>selected){selected=bytes;best=mask;}
-            }
-            for(std::size_t k=0;k<groups.size();++k)if(best&(1u<<k))
-                for(auto i:groups[k]->indices)keep[i]=1;
-        }else{
-            for(auto g:groups)if(g->bytes<=limit-selected){
-                selected+=g->bytes;for(auto i:g->indices)keep[i]=1;
-            }
-        }
-        if(!selected)return false;
-        const auto original_bytes=weight_bytes;
-        const auto original_count=specs.size();
-        std::vector<Spec> admitted;admitted.reserve(specs.size());
-        for(std::size_t i=0;i<specs.size();++i)if(keep[i])admitted.push_back(std::move(specs[i]));
-        specs=std::move(admitted);weight_bytes=selected;budget=std::min(budget,selected);
-        // A return to the original uniform projection set can reuse
-        // its exact owner directory and routing identity.
-        const auto& first=specs.front();
-        heterogeneous=false;
-        for(const auto& s:specs)
-            if(s.type!=first.type||s.rows!=first.rows||s.cols!=first.cols||
-                s.ready_plan.input_vectors!=1||
-                (s.type!=GGML_TYPE_Q4_K&&s.type!=GGML_TYPE_Q5_K)||
-                !roots::rax2::routed_connector::projection_name(s.name))heterogeneous=true;
-        if(!heterogeneous&&!uniform_profile_names.empty()){
-            std::vector<Spec> ordered;ordered.reserve(specs.size());
-            if(uniform_profile_names.size()==specs.size()){
-                bool match=true;
-                for(const auto& name:uniform_profile_names)
-                    if(std::none_of(specs.begin(),specs.end(),[&](const Spec& s){return s.name==name;})){match=false;break;}
-                if(match){
-                    for(const auto& name:uniform_profile_names){
-                        auto it=std::find_if(specs.begin(),specs.end(),[&](const Spec& s){return s.name==name;});
-                        ordered.push_back(std::move(*it));
-                    }
-                    specs=std::move(ordered);
-                }
-            }
-            uniform_profile_names.clear();
-        }
-        std::cout<<"rax_host_backing_selection=yes previous_bytes="<<original_bytes
-            <<" selected_bytes="<<weight_bytes<<" resident_weight_bytes="<<original_bytes-weight_bytes
-            <<" previous_tensors="<<original_count<<" selected_tensors="<<specs.size()
-            <<" host_budget_bytes="<<limit<<" complete_geometries=yes"<<std::endl;
-        return true;
+        const auto one=pool_slot_bytes();
+        return one?weight_bytes/one*one:0;
     }
     std::size_t memo_record_words()const noexcept{
         std::size_t words=0;
@@ -416,20 +311,22 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
                 for(const auto& [geometry,group]:groups)
                     if(group.front().experts==base.experts&&group.front().ready_plan.slots==base.ready_plan.slots)
                         for(const auto& spec:group){mixed.push_back(spec.name);bytes+=spec.weight_bytes;max_slot=std::max(max_slot,spec.expert_bytes);}
-                // Nonelastic pools still use maximum-sized slots.
-                // Elastic pools use actual size classes; this arithmetic
-                // reports the avoided padding, not a throughput claim.
+                // Avoid a huge max-sized slot for a small projection.
+                // Admission is a conservative capacity heuristic, not a
+                // measured speed claim. Keep uniform if padding dominates.
                 const auto count=std::uint64_t(mixed.size())*base.experts;
                 const bool bounded=count&&max_slot<=UINT64_MAX/count;
                 const auto padded=bounded?count*max_slot:UINT64_MAX;
-                // Do not use a max-slot padding test to reject a pool
-                // whose allocations are physically size-classed.
-                const bool efficient=bounded&&padded>=bytes&&(out.elastic||padded-bytes<=bytes/8);
+                // A shared max-sized pool is only useful if it does not
+                // materially displace resident expert weights. In particular
+                // Laguna's Q6 down tensors inflate every Q4 slot by 46%.
+                // Retain the largest uniform catalog and its existing cache
+                // when padding exceeds 12.5% of useful payload.
+                const bool efficient=bounded&&padded>=bytes&&padded-bytes<=bytes/8;
                 std::cout<<"rax_mixed_admission="<<(efficient||force_mixed?"eligible":"uniform")
                     <<" raw_bytes="<<bytes<<" padded_bytes="<<padded
-                    <<" physical_pool="<<(out.elastic?"size_classes":"uniform")<<" largest_uniform_bytes="<<best<<std::endl;
+                    <<" padding_limit_percent=12.5 largest_uniform_bytes="<<best<<std::endl;
                 if(mixed.size()>names.size()&&mixed.size()<=256&&(efficient||force_mixed)){
-                    out.uniform_profile_names=names;
                     out.heterogeneous=true;
                     std::sort(mixed.begin(),mixed.end(),[](const std::string& a,const std::string& b){
                         const auto layer=[](const std::string& s){return std::stoul(s.substr(4,s.find('.',4)-4));};
@@ -444,7 +341,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
             <<" selected_tensors="<<names.size()<<" selected_bytes="<<best
             <<" candidate_tensors="<<total_candidate_tensors<<" candidate_bytes="<<total_candidate_bytes
             <<" selected_group="<<selected_group<<" remaining_backed_bytes="<<total_candidate_bytes-best
-            <<" mixed_geometry_policy="<<(out.heterogeneous?"size_class_segments":requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
+            <<" mixed_geometry_policy="<<(out.heterogeneous?"shared_padded_slots":requested_group?"explicit_uniform_group":"largest_uniform_group")<<std::endl;
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
             structure.topology==roots::model::Topology::routed,names.size(),allow_dense);

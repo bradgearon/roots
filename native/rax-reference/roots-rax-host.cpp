@@ -539,7 +539,7 @@ int main(int argc,char** argv)try{
                 // pressure. For elastic mode retain all safe segments.
                 for(;;){
                     next=model.plan(executor.pool_bytes());
-                    const auto target=resize.decide(executor.pool_bytes(),next,model.pool_alignment(),now_ms(),resumed);
+                    const auto target=resize.decide(executor.pool_bytes(),next,model.expert_bytes(),now_ms(),resumed);
                     if(!target){resize.settled();return true;}
                     std::cout<<"rax_pool_budget_decision=yes current_bytes="<<executor.pool_bytes()
                         <<" observed_pool_bytes="<<next.pool<<" available_bytes="<<next.available

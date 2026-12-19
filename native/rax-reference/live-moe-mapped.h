@@ -103,34 +103,7 @@ class MappedExecutor final:public Executor {
     std::uint64_t rcp_promotion_bytes_=0,rcp_materialized_slots_=0,ram_stored_bytes_=0;
     void* scratch_=nullptr;
     std::uint8_t* pool_=nullptr;
-    struct Segment{std::uint8_t* base;std::size_t first,count,stride,kind;};
-    std::vector<std::size_t> entry_class_,class_stride_,class_entries_,class_capacity_,class_requested_;
-    std::uint64_t allocated_bytes_=0;
-    bool typed_pool()const noexcept{return catalog_.elastic&&catalog_.heterogeneous;}
-    void configure_pool_classes(){
-        allocated_bytes_=std::uint64_t(capacity_)*one_;
-        entry_class_.resize(entries_,0);
-        if(typed_pool()){
-            for(std::size_t e=0;e<entries_;++e){
-                const auto bytes=std::size_t(catalog_.specs[e/experts].expert_bytes);
-                auto it=std::find(class_stride_.begin(),class_stride_.end(),bytes);
-                const auto k=std::size_t(it-class_stride_.begin());
-                if(it==class_stride_.end()){class_stride_.push_back(bytes);class_entries_.push_back(0);}
-                entry_class_[e]=k;++class_entries_[k];
-            }
-            slots_ledger_.set_classes(entry_class_,class_stride_.size());
-        }else{class_stride_.push_back(one_);class_entries_.push_back(entries_);}
-        class_capacity_.assign(class_stride_.size(),0);class_requested_=class_capacity_;
-        if(!typed_pool())class_capacity_[0]=capacity_;
-    }
-    void refresh_refill(){
-        if(ready_)refill_order_=typed_pool()?ready_->refill_order(capacity_,&entry_class_,&class_capacity_):ready_->refill_order(capacity_);
-    }
-    void clear_requested(std::size_t e){
-        auto& count=class_requested_[entry_class_[e]];
-        need(requested_[e]&&count,"mapped reservation retirement");
-        requested_[e]=0;--count;
-    }
+    struct Segment{std::uint8_t* base;std::size_t first,count;};
     std::vector<Segment> segments_;
     std::uint64_t resize_count_=0,resize_retired_=0,resize_preserved_=0;
     static constexpr std::size_t segment_slots_=64;
@@ -143,7 +116,7 @@ class MappedExecutor final:public Executor {
             [](std::size_t i,const Segment& s){return i<s.first;});
         if(it!=segments_.begin()){
             const auto& s=*(it-1);
-            if(slot-s.first<s.count)return s.base+(slot-s.first)*s.stride;
+            if(slot-s.first<s.count)return s.base+(slot-s.first)*one_;
         }
         throw std::runtime_error("elastic slot not allocated");
     }
@@ -154,30 +127,21 @@ class MappedExecutor final:public Executor {
     // Called under the long-lived Fabric RAM lease, in its retained
     // native CUDA context. Only the executor owns these raw allocations.
     // No re-entry into the locked fabric; no addresses escape the session.
-    void grow_segments(std::uint64_t target){
-        need(catalog_.elastic&&target<=catalog_.weight_bytes&&target>=allocated_bytes_,"elastic grow bounds");
-        while(allocated_bytes_<target){
-            const auto left=target-allocated_bytes_;
-            std::size_t kind=class_stride_.size();
-            for(std::size_t k=0;k<class_stride_.size();++k){
-                if(class_capacity_[k]==class_entries_[k]||class_stride_[k]>left)continue;
-                if(kind==class_stride_.size()||std::uint64_t(class_capacity_[k])*class_entries_[kind]<
-                    std::uint64_t(class_capacity_[kind])*class_entries_[k])kind=k;
-            }
-            if(kind==class_stride_.size())break;
-            const auto stride=class_stride_[kind];
-            const auto count=std::min({segment_slots_,class_entries_[kind]-class_capacity_[kind],std::size_t(left/stride)});
-            void* ptr=nullptr;const auto status=cudaMalloc(&ptr,count*stride);
+    void grow_segments(std::size_t target){
+        need(catalog_.elastic&&target<=entries_&&target>=capacity_,"elastic grow bounds");
+        while(capacity_<target){
+            const auto count=std::min(segment_slots_,target-capacity_);
+            void* ptr=nullptr;
+            const auto status=cudaMalloc(&ptr,count*one_);
             if(status==cudaErrorMemoryAllocation){
                 (void)cudaGetLastError();
-                std::cout<<"rax_elastic_allocation_pressure=yes requested_bytes="<<target<<" admitted_bytes="<<allocated_bytes_<<std::endl;break;
+                std::cout<<"rax_elastic_allocation_pressure=yes requested_slots="<<target
+                    <<" admitted_slots="<<capacity_<<std::endl;break;
             }
-            ck(status);segments_.push_back({static_cast<std::uint8_t*>(ptr),capacity_,count,stride,kind});
-            slots_ledger_.append(count,kind);
-            capacity_+=count;class_capacity_[kind]+=count;allocated_bytes_+=std::uint64_t(count)*stride;
+            ck(status);
+            segments_.push_back({static_cast<std::uint8_t*>(ptr),capacity_,count});
+            capacity_+=count;
         }
-        // Prefer low addresses in each class so the hottest initial
-        // placements survive reclamation of the newest segments.
         slots_ledger_.resize(capacity_);
     }
     cudaStream_t transfer_=nullptr,compute_=nullptr;
@@ -255,10 +219,9 @@ class MappedExecutor final:public Executor {
         return true;
     }
     void enqueue(std::size_t index){
-        auto& count=class_requested_[entry_class_[index]];
-        if(requested_[index]||count==class_capacity_[entry_class_[index]])return;
+        if(requested_[index]||used_+queued_.size()==capacity_)return;
         need(used_+queued_.size()<capacity_&&!resident_[index]&&hosts_[index],"mapped queued admission");
-        requested_[index]=1;++count;queued_.push_back(index);
+        requested_[index]=1;queued_.push_back(index);
     }
     void submit_queued(bool profile_boundary=false){
         need(!active_&&(!profile_boundary||!request_active_),"mapped promotion submission during token");
@@ -333,16 +296,13 @@ public:
         capacity_(catalog.elastic?0:mem::host_size(pool_bytes)/one_),
         hosts_(entries_,nullptr),resident_(entries_,0),seen_(catalog.specs.size(),0),requested_(entries_,0),demand_(entries_,0),
         heat_(entries_,0),request_demand_(entries_,0),ram_table_(entries_),slots_ledger_(entries_,capacity_),temporal_(entries_),recent_(entries_,0),protected_slots_(entries_,0),persistent_(persistent),routing_persistent_(routing?routing:persistent),predicted_(entries_,0),prefetch_intent_(entries_,0){
-        configure_pool_classes();
         queued_.reserve(entries_);pending_.reserve(entries_);
          need(bool(ready_)==catalog_.ready_memo,"ready group ownership");
         if(ready_){
             need(ready_->heat().size()==entries_,"ready group catalog identity");
-            heat_=ready_->heat();refresh_refill();
+            heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
         }
-        const auto alignment=catalog_.pool_alignment();
-        need(entries_&&alignment&&pool_bytes%alignment==0&&
-            (typed_pool()?pool_bytes<=catalog_.weight_bytes:pool_bytes/one_<=entries_)&&
+        need(entries_&&pool_bytes%one_==0&&pool_bytes/one_<=entries_&&
             spans.size()==entries_+(catalog_.operation_memo_bytes?1:0)+(!catalog_.elastic&&capacity_?1:0),"mapped session geometry");
         if(catalog_.elastic)segments_.reserve(entries_);
         CUdevice device=0;int uva=0,can_map=0;
@@ -420,13 +380,10 @@ public:
                 ck(cudaMalloc(&materialized_weights_,slots*one_));
             }
             publish_initial(); // every entry has a valid immutable RAM fallback
-            if(catalog_.elastic){grow_segments(pool_bytes);refresh_refill();
-                for(std::size_t k=0;k<class_stride_.size();++k)
-                    std::cout<<"rax_expert_pool_class=yes stride="<<class_stride_[k]<<" capacity="<<class_capacity_[k]
-                        <<" entries="<<class_entries_[k]<<" bytes="<<std::uint64_t(class_capacity_[k])*class_stride_[k]<<std::endl;}
+            if(catalog_.elastic){grow_segments(mem::host_size(pool_bytes)/one_);if(ready_)refill_order_=ready_->refill_order(capacity_);}
         }catch(...){cleanup();throw;}
         std::cout<<"rax_moe_mapped_session=yes entries="<<entries_<<" gpu_slot_capacity="<<capacity_
-            <<" gpu_pool_bytes="<<allocated_bytes_<<" table_bytes="<<table_bytes_<<" token_audit_bytes="<<audit_bytes_
+            <<" gpu_pool_bytes="<<capacity_*one_<<" table_bytes="<<table_bytes_<<" token_audit_bytes="<<audit_bytes_
             <<" all_entries_bound=yes uva=yes can_map_host=yes immutable_backing=yes"
             <<" table_buffers=2 async_promotions="<<(catalog_.async_promotions?"yes":"no")
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
@@ -999,7 +956,7 @@ public:
         for(auto e:refill_order_){
             if(used_+queued_.size()==capacity_||admitted==64)break;
             if(requested_[e])continue;
-            enqueue(e);if(requested_[e]){prefetch_intent_[e]=1;++admitted;}
+            enqueue(e);prefetch_intent_[e]=1;++admitted;
         }
         if(admitted)submit_queued();
     }
@@ -1015,12 +972,11 @@ public:
         // Old unsubmitted demand hints no longer outrank the final profile.
         for(auto e:queued_){
             need(!resident_[e],"profile queued resident");
-            clear_requested(e);prefetch_intent_[e]=0;
+            requested_[e]=0;prefetch_intent_[e]=0;
         }
         queued_.clear();
         slots_ledger_.check(resident_);
-        const auto moves=typed_pool()?roots::rax2::backfill::reconcile_typed(refill_order_,heat_,resident_,entry_class_,class_capacity_):
-            roots::rax2::backfill::reconcile_profile(refill_order_,heat_,resident_,capacity_);
+        const auto moves=roots::rax2::backfill::reconcile_profile(refill_order_,heat_,resident_,capacity_);
         if(!moves.outgoing.empty()){
             for(auto e:moves.outgoing){
                 need(resident_[e]&&requested_[e],"profile victim identity");
@@ -1033,7 +989,7 @@ public:
             ck(cudaStreamSynchronize(transfer_));
             table_upload_bytes_+=table_bytes_;active_table_=next;
             for(auto e:moves.outgoing){
-                resident_[e]=0;clear_requested(e);
+                resident_[e]=requested_[e]=0;
                 slots_ledger_.release(e);--used_;++evictions_;ready_->retire(1);
                 predicted_[e]=0;prefetch_intent_[e]=0;
             }
@@ -1119,7 +1075,7 @@ public:
         }
         const auto changes=catalog_.elastic_workers?
             roots::rax2::backfill::choose_interleaved(online?normalized_heat_:heat_,ranked_recent,resident_,protected_slots_,
-                online?std::min(batch,worker_request_cap()-worker_swaps_):32u,online,typed_pool()?&entry_class_:nullptr):
+                online?std::min(batch,worker_request_cap()-worker_swaps_):32u,online):
             roots::rax2::backfill::choose(heat_,resident_);
         if(changes.empty())return;
         slots_ledger_.check(resident_);
@@ -1152,7 +1108,7 @@ public:
         }
         table_upload_bytes_+=table_bytes_;active_table_=demotion_table;
         for(const auto& change:changes){
-            resident_[change.outgoing]=0;clear_requested(change.outgoing);
+            resident_[change.outgoing]=0;requested_[change.outgoing]=0;
             predicted_[change.outgoing]=0;prefetch_intent_[change.outgoing]=0;
             slots_ledger_.release(change.outgoing);--used_;++evictions_;
             if(ready_)ready_->retire(1);
@@ -1195,7 +1151,7 @@ public:
         }
         if(!catalog_.adaptive_backfill)return;
         if(ready_){
-            ready_->finish();heat_=ready_->heat();refresh_refill();
+            ready_->finish();heat_=ready_->heat();refill_order_=ready_->refill_order(capacity_);
             profile_refresh_due_=true;
         }else for(std::size_t i=0;i<entries_;++i)
             heat_[i]=roots::rax2::backfill::update_heat(heat_[i],request_demand_[i]);
@@ -1238,23 +1194,21 @@ public:
         // KV page growth may reclaim clean expert copies between retired
         // tokens of a live request. Never grow or remap during a token.
         need(catalog_.elastic&&!active_&&(!request_active_||bytes<=pool_bytes())&&
-            bytes<=catalog_.weight_bytes&&(typed_pool()||bytes%one_==0),"elastic pool resize boundary");
-        const auto target=bytes;
-        const auto previous=allocated_bytes_;
+            bytes%one_==0&&bytes/one_<=entries_,"elastic pool resize boundary");
+        const auto target=mem::host_size(bytes)/one_;
+        const auto previous=capacity_;
         if(target==previous)return;
         // Retire in-flight transfers. Drop unsubmitted hints; they can
         // be recovered from the persistent ready profile. Never change
         // an address used by a live token.
         (void)publish_pending(true);
-        for(auto e:queued_){need(!resident_[e],"elastic queued resident");clear_requested(e);prefetch_intent_[e]=0;}
+        for(auto e:queued_){need(!resident_[e],"elastic queued resident");requested_[e]=0;prefetch_intent_[e]=0;}
         queued_.clear();
         slots_ledger_.check(resident_);
         const auto old_used=used_;
-        if(target<allocated_bytes_){
+        if(target<capacity_){
             std::size_t keep=segments_.size(),new_capacity=capacity_;
-            auto retained_bytes=allocated_bytes_;
-            while(retained_bytes>target){--keep;const auto& s=segments_[keep];new_capacity=s.first;
-                retained_bytes-=std::uint64_t(s.count)*s.stride;}
+            while(new_capacity>target){--keep;new_capacity=segments_[keep].first;}
             std::vector<std::size_t> victims;
             for(std::size_t e=0;e<entries_;++e)
                 if(resident_[e]&&slots_ledger_.slot(e)>=new_capacity){
@@ -1267,32 +1221,31 @@ public:
                 ck(cudaStreamSynchronize(transfer_));
                 table_upload_bytes_+=table_bytes_;active_table_=next;
                 for(auto e:victims){
-                    resident_[e]=0;clear_requested(e);slots_ledger_.release(e);
+                    resident_[e]=requested_[e]=0;slots_ledger_.release(e);
                     --used_;++evictions_;++resize_retired_;
                     if(ready_)ready_->retire(1);
                 }
             }
             slots_ledger_.resize(new_capacity);
             while(segments_.size()>keep){
-                const auto& s=segments_.back();
-                ck(cudaFree(s.base));class_capacity_[s.kind]-=s.count;segments_.pop_back();
+                ck(cudaFree(segments_.back().base));segments_.pop_back();
             }
-            capacity_=new_capacity;allocated_bytes_=retained_bytes;
+            capacity_=new_capacity;
         }else grow_segments(target);
         slots_ledger_.check(resident_);
         ++resize_count_;resize_preserved_+=std::min(old_used,used_);
         // The active ready-group accumulator is finalized at finish_request.
         if(ready_){
             profile_refresh_due_=true;
-            if(!request_active_)refresh_refill();
+            if(!request_active_)refill_order_=ready_->refill_order(capacity_);
         }
-        std::cout<<"rax_elastic_resize=yes old_pool_bytes="<<previous
-            <<" target_bytes="<<bytes<<" actual_pool_bytes="<<allocated_bytes_
+        std::cout<<"rax_elastic_resize=yes old_pool_bytes="<<previous*one_
+            <<" target_bytes="<<bytes<<" actual_pool_bytes="<<capacity_*one_
             <<" preserved_experts="<<std::min(old_used,used_)
             <<" retired_experts="<<old_used-std::min(old_used,used_)
             <<" segments="<<segments_.size()<<" table_retained=yes"<<std::endl;
     }
-    std::uint64_t pool_bytes()const noexcept{return allocated_bytes_;}
+    std::uint64_t pool_bytes()const noexcept{return capacity_*one_;}
     std::uint64_t populated_bytes()const noexcept{
         std::uint64_t bytes=0;
         for(std::size_t i=0;i<resident_.size();++i)if(resident_[i])bytes+=catalog_.specs[i/experts].expert_bytes;
@@ -1426,16 +1379,16 @@ public:
             <<" memo_slots="<<memo_slots_<<" operation_memo_lookups="<<operation_lookups_
             <<" operation_memo_hits="<<operation_hits_
             <<" logical_mapped_selected_bytes="<<host_selected_bytes_<<" unique_host_requests_per_token_sum="<<distinct_host_uses_
-            <<" promoted_experts="<<used_<<" gpu_evictions="<<evictions_<<" gpu_pool_bytes="<<allocated_bytes_
+            <<" promoted_experts="<<used_<<" gpu_evictions="<<evictions_<<" gpu_pool_bytes="<<capacity_*one_
             <<" adaptive_backfill="<<(catalog_.adaptive_backfill?"yes":"no")
             <<" rebalance_batches="<<rebalance_batches_<<" rebalance_ms="<<rebalance_ms_
             <<" elastic_workers="<<(catalog_.elastic_workers?"yes":"no")
             <<" online_worker_batches="<<worker_batches_<<" online_worker_replacements="<<worker_replacements_
             <<" async_demotion_batches="<<async_demotions_<<" compute_demotion_event_waits="<<demotion_waits_
             <<" worker_dma_batch_limit="<<(catalog_.elastic_workers?worker_dma_batch_:0)
-            <<" gpu_populated_bytes="<<populated_bytes()<<" gpu_budget_bytes="<<allocated_bytes_
+            <<" gpu_populated_bytes="<<populated_bytes()<<" gpu_budget_bytes="<<capacity_*one_
             <<" original_omitted_bytes="<<catalog_.weight_bytes
-            <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-allocated_bytes_
+            <<" bounded_payload_saving_bytes="<<catalog_.weight_bytes-capacity_*one_
             <<" uploaded_weight_bytes="<<promotion_bytes_<<" promotion_batches="<<promotion_batches_
             <<" rcp_promotion_source_bytes="<<rcp_promotion_bytes_<<" rcp_materialized_slots="<<rcp_materialized_slots_
             <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_
