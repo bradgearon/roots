@@ -3439,6 +3439,9 @@ public:
             <<" operation_memo_target_slots="<<catalog_.operation_memo_target_slots
             <<" operation_memo_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
             <<" operation_memo_policy="<<(catalog_.operation_memo_slots?"all_projections_all_tokens":"disabled")
+            <<" segment_memo_enabled="<<(segment_memo_&&segment_memo_->healthy()?"yes":"no")
+            <<" segment_memo_policy="<<(segment_memo_?"segment_table":"not_configured_for_paged_route")
+            <<" segment_memo_restored="<<(segment_memo_?segment_memo_->restored():0)
             <<" operation_memo_lookups="<<executor.operation_lookups()
             <<" operation_memo_hits="<<executor.operation_hits()
             <<" operation_memo_bypassed_nodes="<<executor.memo_bypassed_nodes()

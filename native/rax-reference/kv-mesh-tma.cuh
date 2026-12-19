@@ -251,7 +251,11 @@ static __global__ void evaluate(const __grid_constant__ TensorMapPair maps,Param
     __shared__ int weight_bad[2][ValueMma?4:1],value_ok[2];
     unsigned value_phase[2]={0,0};
     __shared__ memo::Digest row_digests[MemoEnabled?memo::max_rows:1],
-        chunks[MemoEnabled?64:1],roots[MemoEnabled?8:1],memo_key,memo_content;
+        chunks[MemoEnabled?64:1],roots[MemoEnabled?8:1],memo_content;
+    // Only thread zero creates, probes and stores the segment key.
+    // Keep it lane-local across the miss path; the no-memo specialization
+    // intentionally eliminates it. Content is still shared for tracing.
+    [[maybe_unused]] memo::Digest memo_key{};
     __shared__ memo::Record* memo_record;
     __shared__ int memo_hit;
     const int lane=int(threadIdx.x)&31,warp=int(threadIdx.x)>>5;
