@@ -621,8 +621,12 @@ class ResidentModel {
                 // of measured post-expert headroom for other runtime use.
                 namespace om=roots::rax2::operation_memo;
                 const auto count=std::uint64_t(chosen.slots)*catalog_.specs.size();
-                persist::LegacyOperations index(path,catalog_.file_bytes,count,stride);
-                const auto inventory=index?index.inventory(0,count):persist::LegacyOperations::IndexReport{};
+                // Close the read-only inventory handle before the Windows
+                // migration opens its exclusive archive writer handle.
+                const auto inventory=[&]{
+                    persist::LegacyOperations index(path,catalog_.file_bytes,count,stride);
+                    return index?index.inventory(0,count):persist::LegacyOperations::IndexReport{};
+                }();
                 const auto maximum=om::slots_for(available/2,catalog_.specs.size(),stride/4);
                 auto grown=om::growth_slots(chosen.slots,maximum,inventory.indexed,count);
                 // Do not replace or trust an unrelated capacity sibling.
@@ -1009,7 +1013,8 @@ public:
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
                         <<" adaptive_allowance_bytes="<<allowance
-                        <<" budget_policy="<<(measured_adaptive?"adaptive_context_headroom":"fixed_owner_bytes")
+                        <<" growth_allowance_bytes="<<(measured_adaptive?available/2:0)
+                        <<" budget_policy="<<(measured_adaptive?"bootstrap_then_occupancy_growth":"fixed_owner_bytes")
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
