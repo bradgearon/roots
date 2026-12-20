@@ -42,6 +42,8 @@ struct Completion {
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
+    unsigned meow_thoughts=0,meow_thought_tokens=0,meow_thought_kv=0,meow_observed=0,meow_budget=0;
+    double meow_thought_ms=0;
     double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
     unsigned knowledge_batch_tokens=0,knowledge_batches=0;
     bool native_evidence_batch=false;
@@ -1429,6 +1431,19 @@ private:
         out.prefill_ms=elapsed(start);start=Clock::now();
         progress("decode",0,n,true);
         if(knowledge){out.knowledge_reserved=knowledge->reserve();out.knowledge_request=knowledge->id();}
+        namespace meow=roots::rax2::meow;
+        const bool autonomous=knowledge&&knowledge->steering()&&roots::rax2::command::enabled("--meow-think");
+        out.meow_budget=autonomous?meow::thought_budget(knowledge->reserve()):0;
+        const unsigned user_reserve=out.knowledge_reserved-out.meow_budget;
+        std::optional<meow::Controller> thinker;
+        std::vector<Token> thought_open,thought_close;
+        if(autonomous&&out.meow_budget){
+            thought_open=tokenize_knowledge("\n[Internal check: briefly consider the next useful step.]\n");
+            thought_close=tokenize_knowledge("\n[End check. Continue the response without repeating.]\n");
+            if(!thought_open.empty()&&!thought_close.empty()&&
+                thought_open.size()+thought_close.size()+1<=out.meow_budget)
+                thinker.emplace(capacity_);
+        }
         auto ingest=[&]{
             if(!knowledge)return;
             // Previous decode has retired. The same model and KV owner
@@ -1436,7 +1451,7 @@ private:
             for(const auto& payload:knowledge->take(unsigned(out.tokens.size()))){
                 auto ids=tokenize_knowledge(knowledge->steering()?roots::rax2::knowledge::user_frame(payload):
                     roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
-                if(ids.empty()||ids.size()>out.knowledge_reserved-out.knowledge_tokens){
+                if(ids.empty()||ids.size()>user_reserve-out.knowledge_tokens){
                     ++out.knowledge_rejected;continue;
                 }
                 const auto generated_before=out.tokens.size();
@@ -1497,6 +1512,7 @@ private:
                 }
                 knowledge_history=std::move(extended);
                 if(knowledge->steering()){
+                    if(thinker)thinker->user(unsigned(out.tokens.size()));
                     // The event is acknowledged only after all its tokens
                     // have been decoded by the owning model thread.
                     std::cout<<"rax_meow_applied sequence="<<payload.sequence
@@ -1514,10 +1530,48 @@ private:
                     <<" generated_before="<<generated_before<<std::endl;
             }
         };
+        bool thought_boundary=false;
+        auto think=[&]{
+            if(!thinker||knowledge->pending())return;
+            const auto visible=unsigned(out.tokens.size());
+            const auto reason=thinker->trigger(visible,thought_boundary);
+            if(reason==meow::Trigger::none)return;
+            const auto remaining=out.meow_budget-out.meow_thought_kv;
+            const auto frame=thought_open.size()+thought_close.size();
+            if(remaining<=frame)return;
+            const auto count=unsigned(std::min<std::size_t>(12,remaining-frame));
+            const auto begin=position;
+            const auto started=Clock::now();
+            const auto state=thinker->state();
+            const auto origin=thinker->region();
+            thinker->fired(visible);
+            auto hidden=[&](Token token){
+                logits=feed(token);knowledge_history.push_back(token);++out.meow_thought_kv;
+            };
+            // Same model owner; no raw KV mutation. A pending user update
+            // interrupts optional sampling at the next retired token.
+            for(auto token:thought_open)hidden(token);
+            unsigned generated=0;
+            for(;generated<count&&!knowledge->pending();++generated){
+                const auto token=Token(top_finite(logits,nv_));
+                if(llama_vocab_is_eog(vocab_,token))break;
+                hidden(token);++out.meow_thought_tokens;
+            }
+            for(auto token:thought_close)hidden(token);
+            ++out.meow_thoughts;out.meow_thought_ms+=elapsed(started);
+            std::cout<<"rax_meow_thought event="<<out.meow_thoughts<<" reason="<<meow::trigger_name(reason)
+                <<" region="<<origin<<" origin="<<begin<<" revision="<<position
+                <<" activation="<<unsigned(state.activation)<<" novelty="<<unsigned(state.novelty)
+                <<" uncertainty="<<unsigned(state.uncertainty)<<" priority="<<unsigned(state.priority)
+                <<" sampled="<<generated<<" kv_tokens="<<position-begin<<std::endl;
+        };
         for(unsigned i=0;i<n;++i){
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
+            if(thinker){think();ingest();}
             auto next=Token(top_finite(logits,nv_));
+            const bool sample_uncertainty=thinker&&i%8==0;
+            const auto ambiguity=sample_uncertainty?meow::uncertainty(logits,nv_,unsigned(next)):std::uint8_t(0);
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
@@ -1526,9 +1580,14 @@ private:
             if(i+1<n){
                 logits=feed(next);++out.decoded_tokens;
                 if(knowledge)knowledge_history.push_back(next);
+                if(thinker){
+                    thinker->observe(unsigned(position-1),std::uint32_t(next),ambiguity,sample_uncertainty);
+                    thought_boundary=text.find('\n')!=std::string::npos;
+                }
             }
             progress("decode",out.tokens.size(),n);
         }
+        if(thinker)out.meow_observed=thinker->observed();
         if(knowledge){
             const auto retired=knowledge->finish();
             out.knowledge_pending=retired.pending;out.knowledge_rejected+=retired.rejected;
@@ -2956,7 +3015,7 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes meow_protocol=1"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes meow_protocol=1 meow_think=1"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false,
@@ -3285,7 +3344,7 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format="<<catalog_.packed_format()<<" workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
-            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes meow_protocol=1"
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes meow_protocol=1 meow_think=1"
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")
             <<" production_enabled=no"<<std::endl;
     }
