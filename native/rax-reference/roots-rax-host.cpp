@@ -50,6 +50,17 @@ public:
             std::string line;
             while(std::getline(std::cin,line)){
                 if(line.size()>512*1024)line="invalid_extent";
+                if(line.starts_with("steer ")){
+                    if(!roots::rax2::command::enabled("--meow"))continue;
+                    std::istringstream in(line);std::string op,id,content,extra;
+                    std::uint64_t seq=0;auto active=active_.lock();bool ok=false;
+                    try{
+                        if((in>>op>>id>>seq>>content)&&!(in>>extra)&&active&&active->steering()&&active->id()==id)
+                            ok=active->publish(seq,"local-user",unhex(content));
+                    }catch(const RequestError&){}
+                    if(!ok)std::cerr<<"rax_meow_ingress=rejected"<<std::endl;
+                    continue;
+                }
                 if(line.starts_with("knowledge ")){
                     if(!roots::rax2::knowledge::enabled())continue;
                     std::istringstream in(line);std::string op,id,source,content,extra;
@@ -57,27 +68,29 @@ public:
                     auto active=active_.lock();
                     bool ok=false;
                     try{
-                        if((in>>op>>id>>seq>>source>>content)&&!(in>>extra)&&active&&active->id()==id)
+                        if((in>>op>>id>>seq>>source>>content)&&!(in>>extra)&&active&&!active->steering()&&active->id()==id)
                             ok=active->publish(seq,unhex(source),unhex(content));
                     }catch(const RequestError&){}
                     if(!ok)std::cerr<<"rax_knowledge_ingress=rejected"<<std::endl;
                     continue;
                 }
                 LiveCommand cmd{std::move(line),{}};
-                if(roots::rax2::knowledge::enabled()&&(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||cmd.line.starts_with("live_revise "))){
+                const bool steer=roots::rax2::command::enabled("--meow")&&cmd.line.starts_with("live_steer ");
+                if(steer||(roots::rax2::knowledge::enabled()&&(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||cmd.line.starts_with("live_revise ")))){
                     std::istringstream in(cmd.line);std::string op,id,rest;unsigned reserve=0;
                     auto active=active_.lock();
                     unsigned after=0;
-                    if((in>>op>>id>>reserve)&&(op=="live"||(in>>after))&&after<=131072&&
+                    if((in>>op>>id>>reserve)&&(op=="live"||steer||(in>>after))&&after<=131072&&
                             roots::rax2::knowledge::request_id_valid(id)&&reserve&&
                             reserve<=131072&&(!active||!active->open())&&std::getline(in,rest)&&
                             !rest.empty()&&rest.front()==' '){
-                        cmd.session=std::make_shared<roots::rax2::knowledge::Session>(id,reserve,after,op=="live_revise");
+                        cmd.session=std::make_shared<roots::rax2::knowledge::Session>(id,reserve,after,op=="live_revise",steer);
                         active_=cmd.session;cmd.line=rest.substr(1);
                         // Only completion commands may carry knowledge. Do
                         // not permit wrapped quit/status to alter reader lifecycle.
                         if(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||
-                            cmd.line.starts_with("live_revise ")||cmd.line=="quit"||cmd.line=="status"){
+                            cmd.line.starts_with("live_revise ")||cmd.line.starts_with("live_steer ")||
+                            (steer&&!streaming_command(cmd.line))||cmd.line=="quit"||cmd.line=="status"){
                             cmd.session->finish();cmd.session.reset();cmd.line="invalid_live_command";
                         }
                     }else cmd.line="invalid_live_command";
@@ -359,7 +372,7 @@ int main(int argc,char** argv)try{
         model.dense_reconcile(argv[1],mp);
         model.dense_status("rax_api_ready");
         std::string line;
-        if(roots::rax2::knowledge::enabled())reader=std::thread([transport]{transport->read();});
+        if(roots::rax2::knowledge::enabled()||roots::rax2::command::enabled("--meow"))reader=std::thread([transport]{transport->read();});
         LiveCommand command;
         while(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line))){
             line=std::move(command.line);
@@ -389,7 +402,7 @@ int main(int argc,char** argv)try{
                 }else{
                     std::string h,extra;
                     if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
-                    tokens=op=="history"?model.tokenize_history(unhex(h),n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
+                    tokens=op=="history"?model.tokenize_history(unhex(h),n&&knowledge&&knowledge->steering()?n+knowledge->reserve():n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                 }
                 const auto reserve=knowledge?knowledge->reserve():0;
                 if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
@@ -506,7 +519,7 @@ int main(int argc,char** argv)try{
                     if(op=="complete"||op=="chat"||op=="formatted"||op=="history"){
                         std::string h,extra;
                         if(!(in>>h)||(in>>extra))throw RequestError("prompt encoding");
-                        tokens=op=="history"?model.tokenize_history(unhex(h),n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
+                        tokens=op=="history"?model.tokenize_history(unhex(h),n&&knowledge&&knowledge->steering()?n+knowledge->reserve():n):model.tokenize_mode(unhex(h),op=="complete"?"raw":op);
                     }else{
                         long long t=0;
                         while(in>>t){
