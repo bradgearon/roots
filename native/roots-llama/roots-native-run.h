@@ -44,7 +44,7 @@ struct Options {
     fs::path model,host,persist_dir;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
-    bool kv_publish_async=false,mesh_value_early=false,prism_memo=false;
+    bool kv_publish_async=false,mesh_value_early=false,prism_memo=false,prism_prefetch=false,prism_baseline=false;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false,anchored=false;
 };
@@ -56,6 +56,7 @@ static void help(){
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
         <<"  --kv-publish-async --mesh-value-early (independent experimental mesh switches)\n"
         <<"  --prism-memo --persist-dir PATH (native packed Prism memo trial)\n"
+        <<"  --prism-prefetch --prism-baseline (disable grouped/fused/tiled optimization for A/B)\n"
         <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
         <<"  --greedy | --sample (default) | --anchored (legacy deterministic variants)\n"
         <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
@@ -119,6 +120,8 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&key==L"--kv-publish-async")o.kv_publish_async=true;
         else if(!assigned&&key==L"--mesh-value-early")o.mesh_value_early=true;
         else if(!assigned&&key==L"--prism-memo")o.prism_memo=true;
+        else if(!assigned&&key==L"--prism-prefetch")o.prism_prefetch=true;
+        else if(!assigned&&key==L"--prism-baseline")o.prism_baseline=true;
         else if(key==L"--persist-dir")o.persist_dir=value();
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
@@ -463,6 +466,10 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     // The pinned operation owner is build-independent.
     if(o.has_memo)settings.set(L"ROOTS_RAX_OPERATION_MEMO_MIB",o.memo);
     if(o.prism_memo)settings.set(L"ROOTS_RAX_STOCK_MEMO",L"1");
+    settings.set(L"ROOTS_RAX_PRISM_PREFETCH",o.prism_prefetch?L"1":L"0");
+    settings.set(L"ROOTS_RAX_PRISM_SHARED_PREP",o.prism_baseline?L"0":L"1");
+    settings.set(L"ROOTS_RAX_PRISM_FUSED_FWHT",o.prism_baseline?L"0":L"1");
+    settings.set(L"ROOTS_RAX_PRISM_TILED",o.prism_baseline?L"0":L"1");
     if(!o.persist_dir.empty())settings.set(L"ROOTS_RAX_PERSIST_DIR",o.persist_dir.wstring());
     // Unspecified budget is owned by the native adaptive policy.
     // Do not synthesize a fixed ceiling or override explicit zero.
