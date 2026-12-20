@@ -29,10 +29,11 @@ struct Options {
     std::wstring memo,partial,attention;
     std::vector<std::wstring> runtime_args;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
+    bool interactive=false,meow=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
+        <<"  --meow: docked interactive input; send user updates during generation\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
@@ -89,6 +90,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&key==L"--check-args")o.check_args=true;
         else if(!assigned&&key==L"--check-model")o.check_model=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
+        else if(!assigned&&key==L"--meow"){o.meow=true;o.interactive=true;o.runtime_args.push_back(key);}
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
@@ -270,7 +272,7 @@ struct Child {
     Handle input,output,process,log;
     fs::path log_path;
     std::string pending;
-    bool verbose=false,closed=false;
+    bool verbose=false,closed=false,docked=false;
     Child(const fs::path& host,const Options& o,bool show):verbose(show){
         wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
         const auto n=GetTempPathW(MAX_PATH,temp);
@@ -324,14 +326,16 @@ struct Child {
     }
     void diagnostic(const std::string& s){
         write_all(log.h,s+"\r\n");
+        if(docked)return;
         if(verbose)std::cerr<<s<<'\n';
         else if(prefix(s,"rax_startup_phase="))std::cout<<" ROOTS / "<<s.substr(18)<<'\n'<<std::flush;
     }
     void send(const std::string& s){write_all(input.h,s+"\n");}
-    template<class Sink> Fields receive(const char* expected,Sink&& sink){
+    template<class Sink,class Event> Fields receive_events(const char* expected,Sink&& sink,Event&& event){
         std::string s;
         while(line(s)){
             if(prefix(s,"rax_api_delta ")){sink(unhex(get(fields(s),"content_hex")));continue;}
+            event(s);
             if(prefix(s,"rax_api_error ")){
                 diagnostic(s);throw RequestRejected(get(fields(s),"code","unknown native request error"));
             }
@@ -344,6 +348,7 @@ struct Child {
         DWORD code=0;GetExitCodeProcess(process.h,&code);
         throw std::runtime_error("native RAX host exited ("+std::to_string(code)+"); diagnostics: "+utf8(log_path.wstring()));
     }
+    template<class Sink> Fields receive(const char* expected,Sink&& sink){return receive_events(expected,sink,[](const std::string&){});}
     Fields status(const char* expected){return receive(expected,[](const std::string&){});}
     int close(){
         send("quit");input.close();
@@ -408,6 +413,7 @@ static bool ready_route(const std::wstring& s){
     }
     return false;
 }
+#include "roots-meow-console.h"
 static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root){
     for(int i=2;i<argc;++i)if(std::wstring_view(argv[i])==L"--help"||std::wstring_view(argv[i])==L"-h"){help();return 0;}
     auto o=parse(argc,argv);
@@ -459,6 +465,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         <<" MiB physical  |  "<<double(u64(status,"kv_reserved_bytes"))/(1ull<<20)
         <<" MiB virtual  |  "<<u64(status,"kv_prepared_cells")<<" cells committed\n";
     std::cout<<" RAX attention  |  "<<get(status,"rax_attention_policy","not_reported")<<'\n';
+    if(o.meow){meow_console(child,o,cap);return child.close();}
     Fields last;std::vector<std::string> history;
     auto complete=[&](const std::string& prompt){
         std::vector<std::string> next=history;
