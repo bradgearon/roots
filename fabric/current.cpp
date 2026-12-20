@@ -152,12 +152,12 @@ static void json_text(std::ostream& out,const char* p,unsigned n) {
     }
     out.put('"');
 }
-static Record make_record(std::uint64_t seq,const std::string& line) {
+static Record make_record(std::uint64_t seq,const std::string& line,bool preserve_case) {
     Record r{}; r.sequence=seq;
     r.length=static_cast<unsigned>(std::min(line.size(),std::size_t(capacity)));
     for(unsigned i=0;i<r.length;i++) {
         char c=line[i];
-        r.text[i]=(c>='A'&&c<='Z')?char(c-'A'+'a'):c;
+        r.text[i]=(!preserve_case&&c>='A'&&c<='Z')?char(c-'A'+'a'):c;
     }
     return r;
 }
@@ -168,7 +168,7 @@ static Continuation enrich(const Scored& item) {
     return {item.record.sequence,digest,item.result.score};
 }
 int main(int argc,char** argv) {
-    bool gpu=false, quiet=false, show_all=false, escalate_all=false;
+    bool gpu=false, quiet=false, show_all=false, escalate_all=false, preserve_case=false;
     bool publish_gpu=false, surface=false, event_bus=false, observe_all=false, observe_append=false;
     std::string filter_path, observe_path;
     unsigned observe_ms=100;
@@ -198,6 +198,7 @@ int main(int argc,char** argv) {
             }
             else if(a=="--quiet") quiet=true;
             else if(a=="--show-all") show_all=true;
+            else if(a=="--preserve-case") preserve_case=true;
             else if(a=="--escalate-all") escalate_all=true;
             else if(a=="--slots" && i+1<argc) {
                 auto v=std::stoull(argv[++i]);
@@ -215,7 +216,7 @@ int main(int argc,char** argv) {
                 cpu_delay=static_cast<unsigned>(v);
             }
             else if(a=="--synthetic" && i+1<argc) synthetic=std::stoull(argv[++i]);
-            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--event-bus] [--filter-file FILE] [--observe FILE] [--observe-all] [--observe-append] [--observe-ms N] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--pace-us N] [--synthetic COUNT]");
+            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--event-bus] [--filter-file FILE] [--observe FILE] [--observe-all] [--observe-append] [--observe-ms N] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--preserve-case] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--pace-us N] [--synthetic COUNT]");
         }
     } catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 2; }
 #ifndef FABRIC_CUDA
@@ -397,7 +398,16 @@ int main(int argc,char** argv) {
                 else {++gpu_batches; gpu_bytes+=b.n*(sizeof(Record)+sizeof(Result));}
             }
 #endif
-            if(!done) for(unsigned i=0;i<b.n;i++) b.output[i]={cpu_score(b.input[i],b.filter),b.filter.revision,b.input[i].sequence};
+            if(!done) for(unsigned i=0;i<b.n;i++) {
+                if(preserve_case) {
+                    auto normalized=b.input[i];
+                    for(unsigned j=0;j<normalized.length;j++) {
+                        auto& ch=normalized.text[j];
+                        if(ch>='A'&&ch<='Z') ch=char(ch-'A'+'a');
+                    }
+                    b.output[i]={cpu_score(normalized,b.filter),b.filter.revision,b.input[i].sequence};
+                } else b.output[i]={cpu_score(b.input[i],b.filter),b.filter.revision,b.input[i].sequence};
+            }
             if(latency.size()<1000000)
                 latency.push_back(std::chrono::duration<double,std::micro>(Clock::now()-b.first_admitted).count());
             ++batches;
@@ -442,7 +452,7 @@ int main(int argc,char** argv) {
             while(b.n<batch_size && ingress.try_pop(item)) b.input[b.n++]=item.record;
 #ifdef FABRIC_CUDA
             if(gpu_ok) {
-                b.submitted=gpu_submit(next,b.input.data(),b.n,b.filter);
+                b.submitted=gpu_submit(next,b.input.data(),b.n,b.filter,preserve_case);
                 if(!b.submitted) {++failures; gpu_ok=false;}
             }
 #endif
@@ -464,7 +474,7 @@ int main(int argc,char** argv) {
         cpu.close();
     });
     auto admit=[&](const std::string& line) {
-        ingress.push({make_record(received.load()+1,line),Clock::now()}); ++received;
+        ingress.push({make_record(received.load()+1,line,preserve_case),Clock::now()}); ++received;
     };
     if(synthetic) {
         for(std::uint64_t i=0;i<synthetic;i++) {
