@@ -327,6 +327,9 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==2&&std::string_view(argv[1])=="--meow-version"){
+        std::cout<<"rax_meow_protocol=1"<<std::endl;return 0;
+    }
     if(argc==2&&std::string_view(argv[1])=="--self-test-meow"){
         using namespace roots::rax2::knowledge;
         const std::string id(32,'a');
@@ -369,7 +372,7 @@ int main(int argc,char** argv)try{
     if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc>=11&&std::string_view(argv[7])=="--verify-completion";
-    need(argc>=7,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
+    need(argc>=7,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--meow] [--verify-completion COUNT raw|chat|formatted PROMPT]; diagnostics: --meow-version | --self-test-meow; interactive console: roots.exe run --model MODEL --meow");
     roots::rax2::command::parse(argc,argv,verify?11:7);
     roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
