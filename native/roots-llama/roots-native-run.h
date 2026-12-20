@@ -470,7 +470,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" RAX paged experts  |  "<<double(u64(status,"pool_bytes"))/(1ull<<30)<<" GiB GPU pool  |  "<<get(status,"workers","?")<<" workers  |  live KV "<<get(status,"live_chat_kv","no")<<'\n';
         std::cout<<" Operation memo  |  "<<(u64(status,"operation_memo_bytes")?"enabled":"disabled")
             <<"  |  "<<double(u64(status,"operation_memo_bytes"))/(1ull<<20)<<" MiB RAM  |  "
-            <<u64(status,"persistent_operation_records_restored")+u64(status,"persistent_operation_records_imported")<<" restored records\n";
+            <<u64(status,"persistent_operation_records_restored")+u64(status,"persistent_operation_records_imported")<<" restored records"
+            <<(get(status,"operation_restore_active")=="yes"?" (restore streaming in background)":"")<<"\n";
         std::cout<<" Memo coverage  |  "<<u64(status,"operation_memo_slots_per_tensor")<<" slots/projection  |  "<<get(status,"operation_memo_policy","legacy")<<'\n';
         std::cout<<" Routing memo  |  restored "<<get(status,"persistent_profile_restored","no")<<"  |  persistence "<<get(status,"persistent_routing_cache",get(status,"persistent_cache","no").c_str())<<'\n';
     }else{
