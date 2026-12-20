@@ -53,11 +53,11 @@ def read_archive(data):
         files.sort(key=priority)
         listing = "Archive file listing ("+str(len(files))+" readable entries before filtering):\n"
         listing += "\n".join(bounded(x.filename,200) for x in files[:100])
-        sections = [listing]
+        sections = []
         total = 0
         for x in files:
             name = pathlib.PurePosixPath(x.filename)
-            if len(sections)>=33 or total>=MAX_OUTPUT//2:
+            if len(sections)>=32 or total>=MAX_OUTPUT//2:
                 break
             if x.file_size>256*1024 or (name.suffix.lower() not in TEXT_EXT and
                     not name.name.lower().startswith(("readme","license","cmakelists"))):
@@ -70,7 +70,7 @@ def read_archive(data):
             text = bounded(text, min(8192,MAX_OUTPUT//2-total))
             total += len(text.encode())
             sections.append("File: "+bounded(x.filename,200)+"\n"+text)
-        return bounded("\n\n".join(sections))
+        return bounded("\n\n".join(sections+[listing]))
 
 def convert_document(data, ext):
     # Isolate expensive converter work from the long-lived retrieval worker.
