@@ -30,6 +30,16 @@ inline constexpr unsigned preserve_ways=32;
 inline constexpr unsigned live_admission_mode(bool request_active) noexcept {
     return request_active?prefill_admission:0u;
 }
+// Fourfold growth gives a full table room for multiple continuations.
+// Bound the mapped allocation by measured RAM headroom, not a fixed
+// archive size or a speculative estimate of which keys will recur.
+inline constexpr unsigned growth_slots(unsigned current,unsigned maximum,
+        std::uint64_t indexed,std::uint64_t capacity)noexcept{
+    if(!current||maximum<=current||!capacity||
+        indexed<capacity-capacity/4)return current;
+    const auto desired=std::uint64_t(current)*4;
+    return unsigned(desired<maximum?desired:maximum);
+}
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
 ROOTS_MEMO_HD inline std::uint32_t mix(std::uint32_t value,unsigned index){

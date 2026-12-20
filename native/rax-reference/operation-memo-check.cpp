@@ -143,6 +143,12 @@ int main()try{
             need(adaptive_slot(b,4,4,4,scores,1,true)==1);
             for(auto& score:scores)score=observed_bit|1;
             need(adaptive_slot(b,4,4,4,scores,1,true)==4);
+            // The admission-only merge must retain the owner growth API.
+            need(growth_slots(556,4000,43368,43368)==2224);
+            need(growth_slots(556,1500,43368,43368)==1500);
+            need(growth_slots(556,4000,32525,43368)==556);
+            need(growth_slots(556,4000,32526,43368)==2224);
+            need(growth_slots(556,555,43368,43368)==556);
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";
