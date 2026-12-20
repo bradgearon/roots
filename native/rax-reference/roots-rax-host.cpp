@@ -323,6 +323,7 @@ void reply(const Completion& c){
         <<" delta_relative_l2="<<c.delta_relative_l2;
     if(!c.execution_route.empty())std::cout<<" execution_route="<<c.execution_route<<" rax_profile="<<c.rax_profile
         <<" rax_host_submissions="<<c.rax_host_submissions;
+    roots::rax2::runtime::native_compute_report();
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
 }
 }
