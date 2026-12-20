@@ -138,3 +138,42 @@ Proposed next steps, not implemented:
 - Verify no model reload and no live GPU pointer access by ingress.
 - Autonomous numerical thinking and GPU integer kernels remain
   follow-up work. Windows/CUDA qualification has not been run here.
+
+## Phase 2: experimental autonomous MEOW
+
+Use `--meow --meow-think` together. Ordinary MEOW remains human-driven.
+Rebuild both executables. This is a discrete-token internal check, not
+Soft Thinking or online weight training. The same owner and RAX forward
+path append exact causal KV rows. No raw KV mutation from another thread.
+
+The controller observes retired visible-token positions in logical groups
+of 16. Each group's eight-byte integer record is updated in O(1) with an
+integer recurrence. A 256-entry direct-mapped exact trigram table tracks
+repetition (collisions replace records, not false matches). A top-two
+logit margin sampled every eight visible tokens is quantized to U8;
+it is an ambiguity proxy, not a calibrated correctness estimate. Relevance
+is unset. No physical KV scan, GPU kernel launch, or float state array.
+At newline boundaries after at least 24 visible tokens, repeated trigrams
+or high ambiguity may trigger a thought; a 96-token checkpoint also permits
+a check. Cooldown is 48 visible tokens, at most three checks, at most 12
+hidden sampled tokens per check. Framing tokens also count toward the
+internal KV budget. Defaults are experimental.
+
+At 8192 context the console reserves 640 positions: 512 for human updates
+and 128 for internal checks. A user update clears the repetition table,
+defers checks for 24 visible tokens, and interrupts optional sampling at a
+token boundary (the short closing frame still retires). New user updates
+are ingested before visible sampling, with stronger instructions not to
+repeat unchanged material. Hidden checks are not emitted as visible output;
+next-turn canonical chat may require re-prefill because internal rows are
+not represented in the displayed transcript. Quality is not guaranteed,
+especially in code blocks. Extra forwards consume time and context.
+
+Diagnostics: `rax_meow_thought` reports trigger, logical region, origin,
+revision, U8 metrics and actual internal KV cost. Final result includes
+`meow_thoughts`, `meow_thought_tokens`, `meow_thought_kv`, `meow_budget`,
+`meow_observed` and `meow_thought_ms`. Compare task quality and visible
+tok/s with and without the flag. A short response may have zero thoughts.
+The host self-test checks quantization, repetition, cooldown and user
+precedence. GPU tensor scheduling, physical region association, soft
+embeddings and concurrent branches remain follow-up work.
