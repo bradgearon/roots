@@ -52,11 +52,17 @@ void gpu_publication_release() {
     if(publication) {cudaFree(publication); publication=nullptr;}
 }
 
+template<bool fold>
 __device__ bool matches(const Record& r,unsigned i,const char* w,unsigned n) {
     if(i+n>r.length) return false;
-    for(unsigned j=0;j<n;j++) if(r.text[i+j]!=w[j]) return false;
+    for(unsigned j=0;j<n;j++) {
+        char c=r.text[i+j];
+        if constexpr(fold) if(c>='A'&&c<='Z') c=char(c-'A'+'a');
+        if(c!=w[j]) return false;
+    }
     return true;
 }
+template<bool fold>
 __global__ void score_kernel(const Record* records,Result* results,unsigned n,PublicationShard* state,Event* ring,Filter filter) {
     unsigned warp=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     unsigned lane=threadIdx.x%32;
@@ -64,10 +70,10 @@ __global__ void score_kernel(const Record* records,Result* results,unsigned n,Pu
     const Record& r=records[warp]; unsigned score=0;
     for(unsigned i=lane;i<r.length;i+=32) {
         if(!filter.count)
-            score+=matches(r,i,"gpu",3)+matches(r,i,"cuda",4)+
-                   matches(r,i,"vulkan",6)+matches(r,i,"model",5)+matches(r,i,"kernel",6);
+            score+=matches<fold>(r,i,"gpu",3)+matches<fold>(r,i,"cuda",4)+
+                   matches<fold>(r,i,"vulkan",6)+matches<fold>(r,i,"model",5)+matches<fold>(r,i,"kernel",6);
         else for(unsigned k=0;k<filter.count;k++)
-            score+=matches(r,i,filter.terms[k],filter.lengths[k]);
+            score+=matches<fold>(r,i,filter.terms[k],filter.lengths[k]);
     }
     for(int d=16;d;d/=2) score+=__shfl_down_sync(0xffffffffu,score,d);
     if(lane==0) {
@@ -145,10 +151,13 @@ static Buffers<Record,Result>* score_slot(unsigned slot) {
     static Buffers<Record,Result> slots[max_slots];
     return slot<max_slots ? &slots[slot] : nullptr;
 }
-bool gpu_submit(unsigned slot,const Record* input,unsigned n,const Filter& filter) {
+bool gpu_submit(unsigned slot,const Record* input,unsigned n,const Filter& filter,bool preserve_case) {
     auto* b=score_slot(slot);
     if(!b || !b->upload(input,n)) return false;
-    score_kernel<<<(n+3)/4,128,0,b->stream>>>(b->device_in,b->device_out,n,publication,event_ring,filter);
+    if(preserve_case)
+        score_kernel<true><<<(n+3)/4,128,0,b->stream>>>(b->device_in,b->device_out,n,publication,event_ring,filter);
+    else
+        score_kernel<false><<<(n+3)/4,128,0,b->stream>>>(b->device_in,b->device_out,n,publication,event_ring,filter);
     return b->publish();
 }
 bool gpu_collect(unsigned slot,Result* output,unsigned n) {
