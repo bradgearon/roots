@@ -16,6 +16,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
 #endif
 
 namespace roots::rax2::model_cache_config {
@@ -24,7 +28,7 @@ inline std::string utf8(const fs::path& p){
     const auto s=p.u8string();return std::string(s.begin(),s.end());
 }
 inline fs::path sidecar(const fs::path& model){
-    auto p=fs::absolute(model);p+=L".conf";return p;
+    auto p=fs::absolute(model);p+=".conf";return p;
 }
 inline std::string trim(std::string s){
     const auto first=s.find_first_not_of(" \t\r\n");
@@ -69,13 +73,13 @@ inline std::optional<std::string> read(const fs::path& model){
     if(!directory.is_absolute())directory=p.parent_path()/directory;
     return utf8(fs::absolute(directory).lexically_normal());
 }
-#ifdef _WIN32
 // Create only, never rewrite user configuration or a concurrent owner's
 // file. A read-only model directory still uses the old native default.
 inline bool write_default(const fs::path& model,const fs::path& root){
     const auto p=sidecar(model);
     const std::string text="# Roots native RAX cache location; identity is verified by the native archive owner.\n"
         "version=1\nsource_kind="+kind(model)+"\ncache_dir="+utf8(root)+"\n";
+#ifdef _WIN32
     HANDLE h=CreateFileW(p.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(h==INVALID_HANDLE_VALUE){
         const auto error=GetLastError();
@@ -88,6 +92,30 @@ inline bool write_default(const fs::path& model,const fs::path& root){
     CloseHandle(h);
     if(!ok){DeleteFileW(p.c_str());std::cerr<<"rax_model_cache_config_write=no path="<<p<<std::endl;}
     return ok;
+#else
+    const auto fd=::open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    if(fd<0){if(errno!=EEXIST)std::cerr<<"rax_model_cache_config_write=no path="<<p<<" errno="<<errno<<std::endl;return false;}
+    std::size_t at=0;
+    while(at<text.size()){
+        const auto n=::write(fd,text.data()+at,text.size()-at);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0)break;
+        at+=std::size_t(n);
+    }
+    const bool ok=at==text.size()&&::fsync(fd)==0;
+    ::close(fd);
+    if(!ok){::unlink(p.c_str());std::cerr<<"rax_model_cache_config_write=no path="<<p<<std::endl;}
+    return ok;
+#endif
+}
+inline fs::path default_root(){
+#ifdef _WIN32
+    if(const auto* local=std::getenv("LOCALAPPDATA");local&&*local)return fs::path(local)/"Roots"/"RaxModelCache"/"v1";
+#else
+    if(const auto* local=std::getenv("XDG_CACHE_HOME");local&&*local&&fs::path(local).is_absolute())return fs::path(local)/"roots"/"RaxModelCache"/"v1";
+    if(const auto* home=std::getenv("HOME");home&&*home)return fs::path(home)/".cache"/"roots"/"RaxModelCache"/"v1";
+#endif
+    return {};
 }
 inline void apply(const fs::path& model){
     const auto config=sidecar(model);
@@ -101,9 +129,9 @@ inline void apply(const fs::path& model){
     auto chosen=read(model);
     const char* source="sidecar";
     if(!chosen){
-        const auto* local=std::getenv("LOCALAPPDATA");
-        if(!local||!*local)return;
-        const auto root=fs::absolute(fs::path(local)/"Roots"/"RaxModelCache"/"v1");
+        const auto base=default_root();
+        if(base.empty())return;
+        const auto root=fs::absolute(base);
         if(write_default(model,root))source="created";
         else source="legacy_default";
         // In a create race, honor the winner rather than overwriting it.
@@ -115,7 +143,4 @@ inline void apply(const fs::path& model){
     std::cout<<"rax_model_cache_config="<<source<<" source_kind="<<kind(model)
         <<" model="<<model<<" path="<<config<<" cache_dir="<<native<<std::endl;
 }
-#else
-inline void apply(const fs::path&){}
-#endif
 } // namespace roots::rax2::model_cache_config
