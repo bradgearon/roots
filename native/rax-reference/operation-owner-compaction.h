@@ -98,4 +98,77 @@ inline OperationOwnerRef compact_operation_owner(const fs::path& root,
         <<" new_path="<<new_path<<std::endl;
     return result;
 }
+
+// A growth migration is deliberately lossless. Rehash every validated
+// source record into a new sibling using the same exact key geometry.
+// The original remains untouched; the caller pins the new owner only
+// after this function has published the completed archive.
+inline OperationOwnerRef grow_operation_owner(const fs::path& root,
+        const OperationOwnerRef& source,unsigned slots,std::size_t projections,
+        std::size_t stride,const std::vector<std::pair<unsigned,unsigned>>& geometry,
+        std::uint64_t profile_bytes,std::uint64_t source_bytes){
+    namespace om=roots::rax2::operation_memo;
+    if(!source||slots<=source.slots||!projections||!stride||stride%4||
+        geometry.size()!=projections||projections>SIZE_MAX/source.slots||
+        projections>SIZE_MAX/slots||slots>SIZE_MAX/stride)
+        throw std::invalid_argument("RAX growth geometry");
+    const OperationOwnerRef result{source.identity,slots,source.compatibility};
+    const auto old_path=operation_archive_path(root,source);
+    const auto new_path=operation_archive_path(root,result);
+    if(!fs::is_regular_file(old_path)||fs::exists(new_path))
+        throw std::runtime_error("RAX growth source missing or destination already exists");
+    fs::create_directories(new_path.parent_path());
+    auto temp=new_path;temp+=".growing";
+    if(fs::exists(temp))throw std::runtime_error("unfinished RAX growth archive exists");
+    struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove(p,ec);}} cleanup{temp};
+    std::uint64_t imported=0;
+    {
+        IndexedArchive old(old_path,projections*std::uint64_t(source.slots),stride,0,
+            profile_bytes,source.identity,source_bytes);
+        if(old.packaged())throw std::runtime_error("cannot grow packaged RAX archive");
+        IndexedArchive target(temp,projections*std::uint64_t(slots),stride,0,
+            profile_bytes,result.identity,source_bytes);
+        const auto words=stride/4;
+        // Bound migration scratch to one projection, never a second
+        // whole-model mapped table. Flush each projection in slot order.
+        std::vector<std::uint32_t> table(std::size_t(slots)*words),record(words);
+        std::size_t layer=0;
+        std::vector<unsigned> occupied;
+        occupied.reserve(source.slots);
+        const auto flush_layer=[&]{
+            std::vector<Bytes> payloads;
+            std::vector<IndexedArchive::OperationWrite> batch;
+            payloads.reserve(occupied.size());batch.reserve(occupied.size());
+            for(auto at:occupied){
+                const auto* p=reinterpret_cast<const std::uint8_t*>(table.data()+std::size_t(at)*words);
+                payloads.emplace_back(p,p+stride);
+                batch.push_back({layer*std::uint64_t(slots)+at,&payloads.back()});
+            }
+            target.operations(batch);
+            occupied.clear();std::fill(table.begin(),table.end(),0);
+        };
+        IndexedArchive::RestoreReport report{};
+        const auto validated=old.visit_operations([&](std::uint64_t index,const Bytes& data){
+            const auto next=std::size_t(index/source.slots);
+            if(next!=layer){flush_layer();layer=next;}
+            std::memcpy(record.data(),data.data(),stride);
+            unsigned dest=0;
+            if(!om::import_record(table.data(),slots,words,record.data(),geometry[layer].first,
+                    geometry[layer].second,dest,om::preserve_admission))
+                throw std::runtime_error("RAX growth could not retain an exact record; source preserved");
+            occupied.push_back(dest);++imported;return true;
+        },&report);
+        flush_layer();
+        if(!imported||imported!=validated||imported!=report.indexed||
+            report.rejected||report.unreadable_index_words)
+            throw std::runtime_error("RAX growth incomplete source inventory; source preserved");
+        if(auto profile=old.restore_profile(profile_bytes);!profile.empty())target.profile(profile);
+        target.flush();
+    }
+    fs::rename(temp,new_path);
+    std::cout<<"rax_operation_grown=yes source_slots="<<source.slots<<" target_slots="<<slots
+        <<" imported="<<imported<<" dropped=0 source_retained=yes old_path="<<old_path
+        <<" new_path="<<new_path<<std::endl;
+    return result;
+}
 }
