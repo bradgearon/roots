@@ -110,7 +110,7 @@ inline OperationOwnerRef grow_operation_owner(const fs::path& root,
     namespace om=roots::rax2::operation_memo;
     if(!source||slots<=source.slots||!projections||!stride||stride%4||
         geometry.size()!=projections||projections>SIZE_MAX/source.slots||
-        projections>SIZE_MAX/slots||slots>SIZE_MAX/stride)
+        projections>SIZE_MAX/8/slots||projections>SIZE_MAX/8/source.slots||slots>SIZE_MAX/stride)
         throw std::invalid_argument("RAX growth geometry");
     const OperationOwnerRef result{source.identity,slots,source.compatibility};
     const auto old_path=operation_archive_path(root,source);
@@ -121,6 +121,19 @@ inline OperationOwnerRef grow_operation_owner(const fs::path& root,
     auto temp=new_path;temp+=".growing";
     if(fs::exists(temp))throw std::runtime_error("unfinished RAX growth archive exists");
     struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove(p,ec);}} cleanup{temp};
+    const auto old_count=projections*std::size_t(source.slots);
+    const auto new_count=projections*std::size_t(slots);
+    std::vector<std::uint32_t> old_heat,new_heat(new_count*2,0);
+    {
+        auto hp=old_path;hp+=".heat";std::ifstream f(hp,std::ios::binary);
+        std::array<std::uint64_t,2> header{};
+        if(f.read(reinterpret_cast<char*>(header.data()),sizeof(header))&&
+            header[0]==0x3154414548584152ull&&header[1]==old_count){
+            old_heat.resize(old_count*2);
+            if(!f.read(reinterpret_cast<char*>(old_heat.data()),std::streamsize(old_heat.size()*4)))old_heat.clear();
+        }
+    }
+    const bool aligned=source.slots%om::max_ways==0&&slots%source.slots==0;
     std::uint64_t imported=0;
     {
         IndexedArchive old(old_path,projections*std::uint64_t(source.slots),stride,0,
@@ -152,10 +165,27 @@ inline OperationOwnerRef grow_operation_owner(const fs::path& root,
             const auto next=std::size_t(index/source.slots);
             if(next!=layer){flush_layer();layer=next;}
             std::memcpy(record.data(),data.data(),stride);
-            unsigned dest=0;
-            if(!om::import_record(table.data(),slots,words,record.data(),geometry[layer].first,
-                    geometry[layer].second,dest,om::preserve_admission))
-                throw std::runtime_error("RAX growth could not retain an exact record; source preserved");
+            const auto [nx,ni]=geometry[layer];
+            if(!nx||!ni||std::uint64_t(nx)+ni+1>=words||
+                record[0]!=om::fingerprint(record.data()+1,nx,record.data()+1+nx,ni))
+                throw std::runtime_error("RAX growth key geometry mismatch at source record "+std::to_string(index));
+            unsigned dest=slots;
+            if(aligned){
+                std::uint32_t hash=0;
+                for(unsigned j=0;j<nx+ni;++j)hash^=om::mix(record[1+j],j);
+                dest=om::aligned_growth_slot(hash,unsigned(index%source.slots),source.slots,slots);
+                if(dest<slots&&!table[std::size_t(dest)*words]){
+                    std::memcpy(table.data()+std::size_t(dest)*words,record.data(),stride);
+                }else{
+                    throw std::runtime_error("RAX growth invalid source neighborhood at record "+std::to_string(index));
+                }
+            }else if(!om::import_record(table.data(),slots,words,record.data(),nx,ni,dest,om::preserve_admission)){
+                throw std::runtime_error("RAX growth could not retain exact record "+std::to_string(index)+"; source preserved");
+            }
+            const auto at=layer*std::size_t(slots)+dest;
+            new_heat[new_count+at]=record[0];
+            new_heat[at]=!old_heat.empty()&&old_heat[old_count+std::size_t(index)]==record[0]?
+                old_heat[std::size_t(index)]&~om::observed_bit:om::key_priority(record[0]);
             occupied.push_back(dest);++imported;return true;
         },&report);
         flush_layer();
@@ -166,8 +196,17 @@ inline OperationOwnerRef grow_operation_owner(const fs::path& root,
         target.flush();
     }
     fs::rename(temp,new_path);
+    // Preserve observed reuse information across capacity changes.
+    // Heat remains advisory and is bound to each exact record fingerprint.
+    try{
+        auto hp=new_path;hp+=".heat";std::ofstream f(hp,std::ios::binary|std::ios::trunc);
+        const std::array<std::uint64_t,2> header{0x3154414548584152ull,new_count};
+        f.write(reinterpret_cast<const char*>(header.data()),sizeof(header));
+        f.write(reinterpret_cast<const char*>(new_heat.data()),std::streamsize(new_heat.size()*4));
+    }catch(...){}
     std::cout<<"rax_operation_grown=yes source_slots="<<source.slots<<" target_slots="<<slots
-        <<" imported="<<imported<<" dropped=0 source_retained=yes old_path="<<old_path
+        <<" imported="<<imported<<" dropped=0 source_retained=yes relocation="<<(aligned?"aligned_neighborhood":"rehash")
+        <<" old_path="<<old_path
         <<" new_path="<<new_path<<std::endl;
     return result;
 }

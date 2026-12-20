@@ -616,41 +616,63 @@ class ResidentModel {
                     std::cerr<<"rax_operation_compact_deferred=yes reason="<<ex.what()<<std::endl;
                 }
             }else if(adaptive_growth&&!explicit_budget&&!override_cap&&memory_known&&fs::is_regular_file(path)){
-                // A saturated owner must acquire new capacity, not erase
-                // the learned computations on every request. Reserve half
-                // of measured post-expert headroom for other runtime use.
                 namespace om=roots::rax2::operation_memo;
                 const auto count=std::uint64_t(chosen.slots)*catalog_.specs.size();
-                // Close the read-only inventory handle before the Windows
-                // migration opens its exclusive archive writer handle.
-                const auto inventory=[&]{
-                    persist::LegacyOperations index(path,catalog_.file_bytes,count,stride);
-                    return index?index.inventory(0,count):persist::LegacyOperations::IndexReport{};
-                }();
+                const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
                 const auto maximum=om::slots_for(available/2,catalog_.specs.size(),stride/4);
-                auto grown=om::growth_slots(chosen.slots,maximum,inventory.indexed,count);
-                // Do not replace or trust an unrelated capacity sibling.
-                // Find a fresh nearby geometry if an old sibling exists.
-                while(grown>chosen.slots&&fs::exists(persist::operation_archive_path(
-                    operation_owner_root_,{chosen.identity,grown,chosen.compatibility})))--grown;
-                if(grown>chosen.slots){
-                    std::vector<std::pair<unsigned,unsigned>> record_geometry;
-                    for(const auto& spec:catalog_.specs)record_geometry.emplace_back(
-                        unsigned(spec.ready_plan.input_bytes/4),unsigned(spec.ready_plan.id_bytes/4));
-                    const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-                    try{
+                try{
+                    // Inventory with the exact same header contract as
+                    // Store restore, then release the Windows file handle.
+                    const auto inventory=[&]{
+                        persist::IndexedArchive archive(path,count,stride,0,geometry.profile_bytes(),
+                            chosen.identity,catalog_.file_bytes);
+                        if(archive.packaged())throw std::runtime_error("packaged owner");
+                        return archive.operation_inventory();
+                    }();
+                    auto grown=om::growth_slots(chosen.slots,maximum,inventory.indexed,count);
+                    std::cout<<"rax_operation_growth_plan=yes current_slots="<<chosen.slots
+                        <<" indexed="<<inventory.indexed<<" capacity="<<count<<" readable="<<inventory.readable
+                        <<" maximum_slots="<<maximum<<" target_slots="<<grown<<std::endl;
+                    // Never overwrite another capacity sibling. Keep the
+                    // aligned geometry if a previous migration left one.
+                    if(grown>chosen.slots&&grown%chosen.slots==0){
+                        while(grown>chosen.slots&&fs::exists(persist::operation_archive_path(
+                            operation_owner_root_,{chosen.identity,grown,chosen.compatibility}))){
+                            const auto next=std::uint64_t(grown)+chosen.slots;
+                            if(next<=maximum)grown=unsigned(next);
+                            else{grown=chosen.slots;break;}
+                        }
+                    }else while(grown>chosen.slots&&fs::exists(persist::operation_archive_path(
+                        operation_owner_root_,{chosen.identity,grown,chosen.compatibility})))--grown;
+                    if(grown>chosen.slots){
+                        std::vector<std::pair<unsigned,unsigned>> record_geometry;
+                        for(const auto& spec:catalog_.specs)record_geometry.emplace_back(
+                            unsigned(spec.ready_plan.input_bytes/4),unsigned(spec.ready_plan.id_bytes/4));
                         chosen=persist::grow_operation_owner(operation_owner_root_,chosen,grown,catalog_.specs.size(),
                             stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
                         operation_owner_resized_=true;
                         path=persist::operation_archive_path(operation_owner_root_,chosen);
-                    }catch(const std::exception& ex){
-                        std::cerr<<"rax_operation_growth_deferred=yes reason="<<ex.what()<<std::endl;
+                    }else if(inventory.indexed>=count-count/4){
+                        std::cout<<"rax_operation_growth_deferred=yes reason=capacity_or_existing_sibling current_slots="<<chosen.slots
+                            <<" maximum_slots="<<maximum<<" indexed="<<inventory.indexed<<std::endl;
                     }
-                }else if(inventory.indexed>=count-count/4){
-                    std::cout<<"rax_operation_growth_deferred=yes reason=ram_headroom current_slots="<<chosen.slots
-                        <<" maximum_slots="<<maximum<<" indexed="<<inventory.indexed<<std::endl;
+                }catch(const std::exception& ex){
+                    // Host stderr is redirected to a temp file, even in
+                    // verbose mode. Expose the actual failure on the
+                    // startup diagnostic stream. Keep the original owner
+                    // and the working adaptive admission path.
+                    std::cout<<"rax_operation_growth_deferred=yes reason="<<ex.what()<<std::endl;
                 }
+            }else{
+                std::cout<<"rax_operation_growth_skipped=yes adaptive="<<(adaptive_growth?"yes":"no")
+                    <<" explicit_budget="<<(explicit_budget?"yes":"no")
+                    <<" compact_override="<<(override_cap?"yes":"no")
+                    <<" memory_known="<<(memory_known?"yes":"no")
+                    <<" archive_exists="<<(fs::is_regular_file(path)?"yes":"no")<<std::endl;
             }
+        }else{
+            std::cout<<"rax_operation_growth_skipped=yes explicit_owner="<<(operation_owner_explicit_?"yes":"no")
+                <<" qualification="<<(routed_startup_verification_?"yes":"no")<<std::endl;
         }
         const auto bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
         if((memory_known&&bytes>available)||(explicit_budget&&bytes>budget))
