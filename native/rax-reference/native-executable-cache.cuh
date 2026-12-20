@@ -47,6 +47,16 @@ inline bool enabled(){
 inline bool test_wait(){
     static const bool value=[] {const auto* p=std::getenv("ROOTS_RAX_NATIVE_CACHE_TEST_WAIT");return p&&std::string(p)=="1";}();return value;
 }
+// These switches are deliberately independent from the startup/model audit,
+// which can change placement and prefill policy.
+inline bool compute_qualify_enabled(){
+    static const bool value=[] {const auto* p=std::getenv("ROOTS_COMPUTE_QUALIFY");return p&&std::string_view(p)=="1";}();
+    return value;
+}
+inline bool compute_reuse_enabled(){
+    static const bool value=[] {const auto* p=std::getenv("ROOTS_COMPUTE_USE_QUALIFIED");return p&&std::string_view(p)=="1";}();
+    return value;
+}
 inline bool fusion_enabled(){
     static const bool value=[] {const auto* p=std::getenv("ROOTS_RAX_NATIVE_FUSION");return !p||std::string(p)!="0";}();return value;
 }
@@ -59,6 +69,61 @@ inline fs::path directory(){
     if(const auto* p=std::getenv("HOME"))return fs::path(p)/".cache"/"roots"/"rax-executable"/"v1";
 #endif
     return {};
+}
+// Qualification belongs to a concrete GPU, driver/runtime API and exact
+// generated binary. The machine-code cache itself remains shareable by SM.
+inline std::string device_profile(CUdevice device){
+    CUuuid uuid{};int driver=0,runtime=0;
+    if(cuDeviceGetUuid(&uuid,device)!=CUDA_SUCCESS||
+       cuDriverGetVersion(&driver)!=CUDA_SUCCESS||cudaRuntimeGetVersion(&runtime)!=cudaSuccess)return {};
+    constexpr char hex[]="0123456789abcdef";
+    std::string out;
+    for(unsigned char b:uuid.bytes){out+=hex[b>>4];out+=hex[b&15];}
+    return out+"-driver"+std::to_string(driver)+"-runtime"+std::to_string(runtime);
+}
+inline fs::path qualification_path(const fs::path& root,std::string_view name,std::string_view profile){
+    if(root.empty()||profile.empty())return {};
+    return root/("qual-"+std::to_string(key_checksum(std::string(name)+"|"+std::string(profile)))+".txt");
+}
+inline std::string qualification_record(std::string_view name,std::string_view profile,const Image& image,unsigned variant){
+    return "ROOTS_COMPUTE_QUAL1\n"+std::string(name)+"\n"+std::string(profile)+"\n"+
+        std::to_string(checksum(image))+"\n"+std::to_string(variant)+"\n";
+}
+inline unsigned load_qualification(const fs::path& root,std::string_view name,std::string_view profile,const Image& image){
+    const auto path=qualification_path(root,name,profile);
+    if(path.empty()||image.empty())return 0;
+    std::error_code ec;const auto n=fs::file_size(path,ec);
+    if(ec||n>1024||!n)return 0;
+    std::ifstream in(path,std::ios::binary);
+    std::string record(static_cast<std::size_t>(n),'\0');
+    if(!in.read(record.data(),static_cast<std::streamsize>(record.size()))||
+       in.peek()!=std::char_traits<char>::eof())return 0;
+    for(unsigned variant:{1u,2u})
+        if(record==qualification_record(name,profile,image,variant))return variant;
+    return 0;
+}
+inline bool save_qualification(const fs::path& root,std::string_view name,std::string_view profile,
+    const Image& image,unsigned variant){
+    const auto path=qualification_path(root,name,profile);
+    if(path.empty()||image.empty()||(variant!=1&&variant!=2))return false;
+    if(load_qualification(root,name,profile,image)==variant)return true;
+    std::error_code ec;fs::create_directories(root,ec);if(ec)return false;
+    const auto record=qualification_record(name,profile,image,variant);
+    auto tmp=path;tmp+=".tmp-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+
+        "-"+std::to_string(reinterpret_cast<std::uintptr_t>(&image));
+    {std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+     out.write(record.data(),static_cast<std::streamsize>(record.size()));out.flush();
+     if(!out){out.close();fs::remove(tmp,ec);return false;}}
+    fs::rename(tmp,path,ec);
+    if(ec){
+        // Windows does not replace an existing destination with rename.
+        // A missing record is safe (reference fallback). Never accept a
+        // partially published record, even across concurrent processes.
+        if(load_qualification(root,name,profile,image)==variant){fs::remove(tmp,ec);return true;}
+        fs::remove(path,ec);ec.clear();fs::rename(tmp,path,ec);
+        if(ec){fs::remove(tmp,ec);return false;}
+    }
+    return true;
 }
 inline std::atomic<std::uint64_t>& revision(){static std::atomic<std::uint64_t> value{1};return value;}
 inline Image compile(const Shape& s){
@@ -91,11 +156,13 @@ inline Image compile(const Shape& s){
 }
 struct Entry{
     Shape shape;
-    std::string name;
+    std::string name,profile;
+    bool qualified_only=false;
+    std::atomic<unsigned> admission{0};
     // Published once by the worker; no CUDA objects cross the worker boundary.
     std::atomic<std::shared_ptr<const Image>> image{};
     std::atomic<bool> failed{false};
-    Entry(Shape s):shape(s),name(key(s)){}
+    Entry(Shape s,std::string device,bool qualified):shape(s),name(key(s)),profile(std::move(device)),qualified_only(qualified){}
 };
 class Cache{
     std::mutex lock_;
@@ -112,7 +179,11 @@ class Cache{
             try{
                 auto root=directory();auto path=root.empty()?fs::path{}:root/(e->name+".rax");
                 auto b=load(path,e->name);const bool disk=!b.empty();
-                if(!disk)b=compile(e->shape);
+                if(e->qualified_only){
+                    const auto mode=disk?load_qualification(root,e->name,e->profile,b):0u;
+                    if(!mode){e->failed=true;continue;}
+                    e->admission.store(mode,std::memory_order_relaxed);
+                }else if(!disk)b=compile(e->shape);
                 if(b.empty()){e->failed=true;continue;}
                 const bool persisted=disk||save(path,e->name,b);
                 std::fprintf(stderr,"rax_native_executable=%s sm=%u rows=%u cols=%u bytes=%zu persisted=%s route=%s type=%u math=%s\n",
@@ -125,17 +196,19 @@ class Cache{
 public:
     Cache():worker_([this]{work();}){}
     ~Cache(){{std::lock_guard lock(lock_);stop_=true;}cv_.notify_one();worker_.join();}
-    std::shared_ptr<Entry> request(const Shape& s){
-        auto name=key(s);std::unique_lock lock(lock_); // only catalog publication; never disk or compile under this lock
+    std::shared_ptr<Entry> request(const Shape& s,const std::string& profile,bool qualified_only){
+        auto name=key(s);
+        if(qualified_only)name+="|qualified|"+profile;std::unique_lock lock(lock_); // only catalog publication; never disk or compile under this lock
         if(auto it=entries_.find(name);it!=entries_.end())return it->second;
         if(entries_.size()>=entry_limit)return {};
-        auto e=std::make_shared<Entry>(s);entries_.emplace(name,e);
+        auto e=std::make_shared<Entry>(s,profile,qualified_only);entries_.emplace(name,e);
         pending_.push_back(e);cv_.notify_one();return e;
     }
 };
 inline Cache& cache(){static Cache c;return c;}
 struct Live{
     Shape shape;CUcontext context{};unsigned long long context_id{};
+    std::string profile;
     std::shared_ptr<Entry> entry;
     CUmodule module{};CUfunction function{},fused_function{},glu_function{},glu_reference_function{};
     unsigned glu_exact[2]{},glu_failed[2]{};
@@ -147,23 +220,23 @@ struct Live{
     double split_ms=0,fused_ms=0;
     std::uint64_t launches=0;
     std::chrono::steady_clock::time_point direct_until{};
-    Live(Shape s,CUcontext c,unsigned long long id):shape(s),context(c),context_id(id){}
+    Live(Shape s,CUcontext c,unsigned long long id,const std::string& device):shape(s),context(c),context_id(id),profile(device){}
 };
 // Each dispatch thread binds its own modules to its current context.
 // Modules live for the owning CUDA context; never unload in-flight code.
-struct Local{CUcontext ctx{};unsigned long long id{};unsigned sm=0;std::vector<std::unique_ptr<Live>> entries;};
+struct Local{CUcontext ctx{};unsigned long long id{};unsigned sm=0;std::string profile;std::vector<std::unique_ptr<Live>> entries;};
 inline Local& local_state(){static thread_local Local local;return local;}
 // Shape shadow checks synchronize the live graph. Keep them in
 // dedicated diagnostic launches, never in an ordinary user request.
 inline bool verification_enabled()noexcept{
     static const bool value=[] {
         const auto* p=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
-        return (p&&std::string_view(p)=="1")||test_wait();
+        return (p&&std::string_view(p)=="1")||test_wait()||compute_qualify_enabled();
     }();
     return value;
 }
 inline bool needs_direct()noexcept{
-    if(!enabled()||!verification_enabled())return false;
+    if(!enabled()||(!verification_enabled()&&!compute_reuse_enabled()))return false;
     CUcontext ctx{};unsigned long long id=0;
     if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx||cuCtxGetId(ctx,&id)!=CUDA_SUCCESS)return false;
     auto& local=local_state();if(local.ctx!=ctx||local.id!=id)return false;
@@ -180,10 +253,11 @@ inline bool needs_direct()noexcept{
     return pending;
 }
 inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool dense=false,bool stock_glu_math=false)noexcept{
-    // Do not compile/load an unqualified candidate or run a shadow
-    // kernel during production. The compiled reference and exact memo
-    // are already available. Explicit offline diagnostics can qualify.
-    if(!enabled()||!verification_enabled())return nullptr;
+    // Production opt-in admits ONLY previously qualified binaries.
+    // It does not compile, allocate shadow outputs or synchronize.
+    const bool qualified_only=!verification_enabled()&&compute_reuse_enabled();
+    if(!enabled()||(!verification_enabled()&&!qualified_only))return nullptr;
+    if(qualified_only&&stock_glu_math)return nullptr; // GLU group qualification is separate.
     try{
         CUcontext ctx{};if(cuCtxGetCurrent(&ctx)!=CUDA_SUCCESS||!ctx)return nullptr;
         unsigned long long context_id=0;if(cuCtxGetId(ctx,&context_id)!=CUDA_SUCCESS)return nullptr;
@@ -196,17 +270,19 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
                 cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,d)!=CUDA_SUCCESS||
                 cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,d)!=CUDA_SUCCESS)return nullptr;
             local.ctx=ctx;local.id=context_id;local.sm=unsigned(major*10+minor);
+            local.profile=(qualified_only||compute_qualify_enabled())?device_profile(d):std::string{};
         }
+        if(qualified_only&&local.profile.empty())return nullptr;
         const auto& m=p.matrix;
         Shape s{m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,unsigned(m.route),local.sm,indirect,dense,m.expert_bytes,m.workspace_bytes,stock_glu_math};
         Live* live=nullptr;
         for(auto& e:local.entries)if(e->shape==s){live=e.get();break;}
         if(!live){
             if(local.entries.size()>=entry_limit)return nullptr;
-            local.entries.push_back(std::make_unique<Live>(s,ctx,context_id));live=local.entries.back().get();
+            local.entries.push_back(std::make_unique<Live>(s,ctx,context_id,local.profile));live=local.entries.back().get();
         }
         if(live->rejected)return nullptr;
-        if(!live->entry)live->entry=cache().request(s);
+        if(!live->entry)live->entry=cache().request(s,live->profile,qualified_only);
         if(!live->entry||live->entry->failed)return nullptr;
         if(!live->function){
             cudaStreamCaptureStatus capture{};
@@ -229,14 +305,40 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
             }
             if(!s.stock_glu_math&&fusion_enabled()&&(s.cols<=8192||(s.dense&&s.type==8))&&s.rows>=4)
                 (void)cuModuleGetFunction(&live->fused_function,live->module,"rax_native_fused");
-            if(s.dense&&(s.type==8||s.type==14)){
+            if(!qualified_only&&s.dense&&(s.type==8||s.type==14)){
                 (void)cuModuleGetFunction(&live->glu_function,live->module,"rax_native_glu");
                 if(s.stock_glu_math)
                     (void)cuModuleGetFunction(&live->glu_reference_function,live->module,"rax_native_glu_reference");
             }
+            if(qualified_only){
+                const auto mode=live->entry->admission.load(std::memory_order_relaxed);
+                if(!mode){live->rejected=true;return nullptr;}
+                live->qualified=true;
+                live->fused=mode==2&&live->fused_function;
+                revision().fetch_add(1,std::memory_order_release);
+                std::fprintf(stderr,"roots_compute_admission=restored rows=%u cols=%u variant=%s\n",
+                    s.rows,s.cols,live->fused?"fused":"split");
+            }
         }
         return live;
     }catch(...){return nullptr;}
+}
+inline void persist_admission(const Live& e)noexcept{
+    if(!compute_qualify_enabled()||e.shape.stock_glu_math||!e.qualified||!e.entry||e.profile.empty())return;
+    try{
+        auto image=e.entry->image.load(std::memory_order_acquire);
+        if(!image)return;
+        const bool ok=save_qualification(directory(),e.entry->name,e.profile,*image,e.fused?2u:1u);
+        std::fprintf(stderr,"roots_compute_admission=%s rows=%u cols=%u variant=%s\n",
+            ok?"persisted":"write_failed",e.shape.rows,e.shape.cols,e.fused?"fused":"split");
+    }catch(...){}
+}
+inline void invalidate_admission(const Live& e)noexcept{
+    if(!compute_qualify_enabled()||!e.entry||e.profile.empty())return;
+    try{
+        const auto path=qualification_path(directory(),e.entry->name,e.profile);
+        if(!path.empty()){std::error_code ec;fs::remove(path,ec);}
+    }catch(...){}
 }
 inline CUresult launch(Live& e,const RoutedPlan& p,const std::uint8_t* w,const ExpertRegion* table,
     const float* x,const std::int32_t* ids,float* y,std::uint32_t* status,
@@ -326,7 +428,7 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     const bool retired=cudaStreamSynchronize(stream)==cudaSuccess;
     (void)cudaFreeAsync(tmp,stream);
     if(!ok||!retired||(result[0]&1)){
-        e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u\n",e.shape.rows,e.shape.cols);return;
+        e.rejected=true;invalidate_admission(e);std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u\n",e.shape.rows,e.shape.cols);return;
     }
     if(result[0]!=0){
         // Memo hit or invalid expert: not a qualification sample.
@@ -352,6 +454,7 @@ inline void qualify(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     if(++e.exact_checks>=2){
         e.qualified=true;
         e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
+        persist_admission(e);
         std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u deferred_checks=%llu non_samples=%llu\n",e.shape.rows,e.shape.cols,
             static_cast<unsigned long long>(e.qualification_retry.skipped),static_cast<unsigned long long>(e.qualification_retry.non_samples));
         std::fprintf(stderr,"rax_native_fusion=%s rows=%u cols=%u exact_checks=%u wins=%u split_projection_ms=%.6f fused_ms=%.6f mean_split_projection_ms=%.6f mean_fused_ms=%.6f\n",
@@ -409,7 +512,7 @@ inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
     const bool retired=cudaStreamSynchronize(stream)==cudaSuccess;
     (void)cudaFreeAsync(tmp,stream);
     if(!ok||!retired||(result[0]&1)){
-        e.rejected=true;std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);return;
+        e.rejected=true;invalidate_admission(e);std::fprintf(stderr,"rax_native_qualification=failed rows=%u cols=%u route=dense type=%u\n",e.shape.rows,e.shape.cols,e.shape.type);return;
     }
     if(result[0]!=0){
         if(memo){
@@ -433,6 +536,7 @@ inline void qualify_dense(Live& e,const RoutedPlan& p,const std::uint8_t* w,
     if(++e.exact_checks>=2){
         e.qualified=true;
         e.fused=e.fused_checks>=2&&e.fused_wins==e.fused_checks&&!e.fused_rejected;
+        persist_admission(e);
         revision().fetch_add(1,std::memory_order_release);
         std::fprintf(stderr,"rax_native_qualification=exact rows=%u cols=%u route=dense type=%u deferred_checks=%llu non_samples=%llu\n",e.shape.rows,e.shape.cols,e.shape.type,
             static_cast<unsigned long long>(e.qualification_retry.skipped),static_cast<unsigned long long>(e.qualification_retry.non_samples));
