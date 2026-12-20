@@ -89,6 +89,7 @@ class MappedExecutor final:public Executor {
     std::set<std::size_t> dirty_records_;
     std::vector<unsigned char> restored_record_slots_,operation_persisted_;
     bool audit_queued_=false;
+    unsigned batch_count_=1,batch_slice_=0;
     std::vector<std::uint64_t> operation_slot_turn_;
     std::uint64_t operation_turn_=0,live_operation_records_=0,prior_turn_hits_=0,new_operation_slots_=0,operation_overwrites_=0;
     std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
@@ -317,14 +318,14 @@ public:
             ck(cudaEventCreate(&copy_begin_));ck(cudaEventCreate(&copy_ready_));
             if(catalog_.workers){ck(cudaStreamCreateWithFlags(&lane_,cudaStreamNonBlocking));ck(cudaEventCreateWithFlags(&lane_ready_,cudaEventDisableTiming));}
             for(auto& table:tables_)ck(cudaMalloc(reinterpret_cast<void**>(&table),table_bytes_));
-            ck(cudaMalloc(reinterpret_cast<void**>(&audit_),audit_bytes_));
+            ck(cudaMalloc(reinterpret_cast<void**>(&audit_),audit_bytes_*catalog_.routed_prefill_width));
             ck(cudaMalloc(&scratch_,catalog_.workspace_bytes()));
             ck(cudaMallocHost(reinterpret_cast<void**>(&host_table_),table_bytes_));
             if(catalog_.elastic_workers){
                 ck(cudaMallocHost(reinterpret_cast<void**>(&demotion_staging_),table_bytes_));
                 ck(cudaEventCreateWithFlags(&demotion_ready_,cudaEventDisableTiming));
             }
-            ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_));
+            ck(cudaMallocHost(reinterpret_cast<void**>(&host_audit_),audit_bytes_*catalog_.routed_prefill_width));
             for(std::size_t i=0;i<entries_;++i){
                 const auto& r=spans[i];auto* ram=dynamic_cast<mem::native_cuda_ram*>(r.data);
                 const auto bytes=catalog_.specs[i/experts].expert_bytes;
@@ -390,8 +391,12 @@ public:
     ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
     void memo_prefill(bool value)override{memo_prefill_=value;}
-    void begin_token()override{
+    void begin_token()override{begin_batch(1);}
+    void begin_batch(unsigned count)override{
+        need(count&&count<=catalog_.routed_prefill_width,"mapped audit batch extent");
+        need(count==1||(!partial_trial_&&!roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()),"mapped batch diagnostic scope");
         need(!active_,"previous mapped token not retired");
+        batch_count_=count;batch_slice_=0;
         service_promotions(true);
         active_=true;compute_=nullptr;audit_queued_=false;std::fill(seen_.begin(),seen_.end(),0);
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
@@ -403,10 +408,13 @@ public:
         token_memo_hits_before_=operation_hits_;
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
+    void select_batch_slice(unsigned index)override{
+        need(active_&&index<batch_count_,"mapped batch slice extent");batch_slice_=index;
+    }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
         const auto begin=Clock::now();
         const auto i=layer(spec);
-        need(active_&&!seen_[i]&&p.slots==slots&&p.matrix.experts==experts&&
+        need(active_&&seen_[i]==batch_slice_&&p.slots==slots&&p.matrix.experts==experts&&
              p.matrix.expert_bytes==spec.expert_bytes&&p.matrix.expert_bytes<=one_&&p.id_bytes==slots*sizeof(std::int32_t)&&
              p.status_bytes==slots*sizeof(std::uint32_t),"mapped routed geometry");
         auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
@@ -427,7 +435,7 @@ public:
         }
         // Preserve original IDs before allocator reuse, on the same
         // ordered stream. They never travel through the CPU here.
-        auto* packet=audit_+i*packet_words;
+        auto* packet=audit_+std::size_t(batch_slice_)*(audit_bytes_/sizeof(std::uint32_t))+i*packet_words;
         ck(cudaMemcpyAsync(packet+slots,t->src[2]->data,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
         auto* trace=roots::rax2::cognition::active;
         if(trace)(void)rt::native_cache_take_executable();
@@ -474,7 +482,7 @@ public:
         rt::RoutedPreparation prep;
         const bool sibling=spec.name.find(".ffn_gate_exps")!=std::string::npos||
             spec.name.find(".ffn_up_exps")!=std::string::npos;
-        const bool allow_preparation=prepared_reuse_enabled_&&
+        const bool allow_preparation=batch_count_==1&&prepared_reuse_enabled_&&
             (!token_operation_memo_||(request_active_&&!memo_prefill_&&cold_decode_tokens_>=8&&
                 sibling&&!compact_entries_&&rt::prepared_layout(p.matrix.route)))&&
             !trace&&!swap&&!roots::rax2::cognition::bridges::routed_enabled()&&p.input_vectors==1;
@@ -604,7 +612,7 @@ public:
             ck(cudaStreamSynchronize(stream));
             for(float v:trace->full_output)need(std::isfinite(v),"nonfinite cognition swap output");
         }
-        seen_[i]=1;++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
+        ++seen_[i];++stats.nodes;stats.slots+=slots;++stats.by_tensor[spec.name];
         submit_ms_+=elapsed(begin);
         // Deliberately no host synchronization, table update or
         // fabric lookup at this graph boundary. All selected IDs have
@@ -612,10 +620,10 @@ public:
     }
     void queue_token_audit()override{
         if(audit_queued_)return;
-        need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),
+        need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[this](unsigned char v){return v==batch_count_;}),
             "mapped token coverage");
         // Queue the status copy before the model's retirement fence.
-        ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_));
+        ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_*batch_count_,cudaMemcpyDeviceToHost,compute_));
         audit_queued_=true;
     }
     void finish_token()override{
@@ -629,9 +637,11 @@ public:
             if(partial_trial_==1){bank.baseline+=ms;++bank.baseline_calls;}
             else{bank.candidate+=ms;++bank.candidate_calls;}
         }
+        const unsigned retired_count=batch_count_;
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
+        for(unsigned token=0;token<retired_count;++token){
          for(std::size_t i=0;i<catalog_.specs.size();++i){
-            const auto* packet=host_audit_+i*packet_words;
+            const auto* packet=host_audit_+std::size_t(token)*(audit_bytes_/sizeof(std::uint32_t))+i*packet_words;
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
             if(request_active_&&!partial_banks_.empty())
@@ -708,16 +718,18 @@ public:
                 trace->finish_routed(cognition_events_[i],packet+slots,slots,memo_hit);
             if(request_active_&&ready_)ready_->observe(i,packet+slots,slots);
         }
-        stats.id_read_bytes+=catalog_.specs.size()*slots*sizeof(std::int32_t);
-        stats.status_read_bytes+=catalog_.specs.size()*slots*sizeof(std::uint32_t);
+        ++token_count_;
+        }
+        stats.id_read_bytes+=std::uint64_t(retired_count)*catalog_.specs.size()*slots*sizeof(std::int32_t);
+        stats.status_read_bytes+=std::uint64_t(retired_count)*catalog_.specs.size()*slots*sizeof(std::uint32_t);
         distinct_host_uses_+=missing.size();audit_ms_+=elapsed(begin);
         // The just-retired token used exactly the old published table.
         // Queue observed misses before attempting any new publication.
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
-        ++token_count_;active_=false;compute_=nullptr;
+        active_=false;compute_=nullptr;batch_count_=1;batch_slice_=0;
         if(request_active_&&operation_records_&&!token_operation_memo_)
-            memo_bypassed_nodes_+=catalog_.specs.size();
+            memo_bypassed_nodes_+=std::uint64_t(retired_count)*catalog_.specs.size();
         if(request_active_&&!memo_prefill_&&token_operation_memo_){
             if(operation_hits_!=token_memo_hits_before_){
                 cold_decode_tokens_=0;
@@ -743,11 +755,11 @@ public:
             // Periodically replenish the swap quota and expire old
             // protection; long completions continue learning rather
             // than freezing after the first few hundred tokens.
-            if(++worker_epoch_tokens_>=128){
-                worker_epoch_tokens_=0;worker_swaps_=0;
+            if((worker_epoch_tokens_+=retired_count)>=128){
+                worker_epoch_tokens_%=128;worker_swaps_=0;
                 std::fill(protected_slots_.begin(),protected_slots_.end(),0);
             }
-            if(worker_tokens_<worker_interval_)++worker_tokens_;
+            if(worker_tokens_<worker_interval_)worker_tokens_=std::min<unsigned>(worker_interval_,worker_tokens_+retired_count);
             const auto interval=recent_host_>recent_gpu_/3?8u:worker_interval_;
             if(worker_tokens_>=interval&&pending_.empty()&&queued_.empty()){
                 // The token and prior copy lanes have retired. Publish
