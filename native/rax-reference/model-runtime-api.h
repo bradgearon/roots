@@ -1738,8 +1738,8 @@ private:
                 dense_memo_->set_window((full_scope||(position>=input.size()-1&&
                     (full_dense_memo||position-(input.size()-1)<dense_memo_->window())))&&
                     !roots::rax2::cognition::active);
-            if(stock_memo_)stock_memo_->set_window(position>=input.size()-1&&
-                position-(input.size()-1)<stock_memo_->window()&&
+            if(stock_memo_)stock_memo_->set_window((stock_memo_->continuous()||(position>=input.size()-1&&
+                position-(input.size()-1)<stock_memo_->window()))&&
                 !roots::rax2::cognition::active);
             if(executor)executor->memo_prefill(position<input.size());
              grow_live_kv(executor,position+1);
@@ -2225,7 +2225,7 @@ private:
             stock_memo_reason_="ineligible_route";return;
         }
         const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
-        const auto budget=setting?policy::parse_memo_mib(setting):64*policy::mib;
+        const auto budget=setting?policy::parse_memo_mib(setting):(catalog_.prism?512:64)*policy::mib;
         if(!budget){stock_memo_reason_="explicit_zero_budget";return;}
         dense_startup_phase("stock_operation_cache_qualification");
         const auto sample=tokenize("Explain why a clock measures time.");
@@ -2239,7 +2239,7 @@ private:
         });
         try{
             recreate_dense_context();
-            stock_memo_=std::make_unique<roots::rax2::stock_memo::Cache>(path,budget);
+            stock_memo_=std::make_unique<roots::rax2::stock_memo::Cache>(path,budget,catalog_.prism);
             context_=make_dense_context(capacity_);
             (void)generate(catalog_,nullptr,sample,n); // capture, not timed
             stock_memo_->clear();
@@ -2260,11 +2260,40 @@ private:
             }
             const bool speed=reference.decode_ms>0&&cold>0&&warm>0&&
                 cold<=reference.decode_ms*1.05&&warm<=reference.decode_ms*1.01&&warm<cold*0.99;
-            stock_memo_reason_=!exact?"logit_mismatch":!hits?"no_replay_hits":!speed?"minimum_cache_throughput":"qualified";
-            std::cout<<"rax_stock_memo_qualification="<<(exact&&hits&&speed?"exact":"disabled")
+            const bool admit=exact&&hits&&(speed||catalog_.prism);
+            stock_memo_reason_=!exact?"logit_mismatch":!hits?"no_replay_hits":!speed?(catalog_.prism?"explicit_prism_trial":"minimum_cache_throughput"):"qualified";
+            std::cout<<"rax_stock_memo_qualification="<<(admit?"exact":"disabled")
+                <<" performance_qualified="<<(speed?"yes":"no")
                 <<" reason="<<stock_memo_reason_<<" stock_ms="<<reference.decode_ms<<" cold_ms="<<cold
                 <<" warm_ms="<<warm<<" replay_hits="<<hits<<" replay_lookups="<<lookups<<std::endl;
-            if(exact&&hits&&speed){stock_memo_->clear();return;}
+            if(admit){
+                stock_memo_->clear();
+#ifdef _WIN32
+                if(catalog_.prism){
+                    try{
+                        const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+                        if(!dir||std::string_view(dir)!="0"){
+                            const auto* local=std::getenv("LOCALAPPDATA");
+                            const auto root=dir&&*dir?std::filesystem::u8path(dir):
+                                (local&&*local?std::filesystem::u8path(local):std::filesystem::temp_directory_path())/"Roots"/"RaxModelCache"/"v1";
+                            int driver=0,runtime=0;cudaDeviceProp props{};
+                            ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&runtime));
+                            ck(cudaGetDeviceProperties(&props,0));
+                            std::ostringstream key;
+                            key<<"ROOTS-PRISM-PACKED-PROJECTION-V1|"<<driver<<'|'<<runtime<<'|'<<props.major<<'|'<<props.minor;
+                            std::string_view build;
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+                            build=roots::rax2::persist::numerical_build_id;
+#endif
+                            Source full_model(path,catalog_.file_bytes);
+                            const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),build);
+                            stock_memo_->configure_archive(root/"prism-native",id);
+                        }
+                    }catch(const std::exception& e){std::cerr<<"rax_prism_memo_persistence=unavailable reason="<<e.what()<<std::endl;}
+                }
+#endif
+                return;
+            }
             recreate_dense_context();stock_memo_.reset();context_=make_dense_context(capacity_);
         }catch(const std::exception& e){
             recreate_dense_context();stock_memo_.reset();context_=make_dense_context(capacity_);
@@ -2636,7 +2665,7 @@ private:
                 <<" gpu_layers="<<dense_gpu_layers_<<" cpu_layers="<<count-dense_gpu_layers_
                 <<" repeated_full_model_load=no sparse_projection_candidate=yes"<<std::endl;
         }
-        if(try_workers&&catalog_.dense&&catalog_.elastic_workers&&catalog_.auto_budget&&dense_gpu_layers_<count&&
+        if(!catalog_.prism&&try_workers&&catalog_.dense&&catalog_.elastic_workers&&catalog_.auto_budget&&dense_gpu_layers_<count&&
                 worker_setting=="force"&&!(stock_setting&&std::string_view(stock_setting)=="stock")&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled()){
             const auto fixed_layers=dense_gpu_layers_;
@@ -2711,15 +2740,15 @@ private:
         need(requested_mode=="auto"||requested_mode=="stock","ROOTS_RAX_FIXED_PROFILE must be auto or stock");
         const auto reject_key=rejected_dense_key(path);
         const bool known_slow=requested_mode=="auto"&&roots::rax2::dense_profile::rejected(reject_key);
-        if(requested_mode=="stock"||!dense_gpu_layers_||known_slow){
+        if(catalog_.prism||requested_mode=="stock"||!dense_gpu_layers_||known_slow){
             const auto control=generate(catalog_,nullptr,input,predictions,[&](std::size_t p,Token t,const float* logits){
                 need(p<ref.inputs.size()&&t==ref.inputs[p],"stock control position");
                 for(unsigned j=0;j<nv_;++j)
                     qualification_values_+=std::bit_cast<std::uint32_t>(logits[j])==std::bit_cast<std::uint32_t>(ref.logits[p][j]);
             });
             need(control.tokens==stock.tokens&&control.stopped==stock.stopped&&qualification_values_>0,"stock control repeat qualification");
-            dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":known_slow?"cached_minimum_throughput":"cpu_memory_fallback";
-            std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route=stock_projection"<<std::endl;
+            dense_admission_reason_=catalog_.prism?"roots_native_packed_prism":requested_mode=="stock"?"explicit_stock_control":known_slow?"cached_minimum_throughput":"cpu_memory_fallback";
+            std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route="<<(catalog_.prism?"roots_prism_packed":"stock_projection")<<std::endl;
             qualify_dense_prefill();qualify_dense_prompt_memo();
             qualify_stock_memo(path);reset();qualified_=true;return;
         }
@@ -3276,6 +3305,13 @@ public:
             result.dense_memo_lookups=after.lookups-stock_before.lookups;
             result.dense_memo_hits=after.hits-stock_before.hits;
             result.dense_memo_bytes=stock_memo_->bytes();result.dense_memo_used_bytes=after.used_bytes;
+            if(catalog_.prism){
+                stock_memo_->checkpoint();
+                result.dense_memo_persistent=stock_memo_->persistent();
+                result.dense_memo_restored_records=stock_memo_->restored();
+                result.dense_memo_queued_records=stock_memo_->queued();
+                result.dense_memo_saved_records=stock_memo_->saved();
+            }
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
             const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
@@ -3372,17 +3408,19 @@ public:
             <<" dense_sparse_cache_bytes="<<(dense_rax_?dense_rax_->sparse_bytes():0)
             <<" dense_hybrid_percent="<<(dense_rax_?dense_rax_->hybrid_percent():0)
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
-            <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
-            <<" dense_memo_storage="<<(!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
-            <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->partition_persistent()?"yes":"no")
-            <<" dense_memo_restored_records="<<(dense_memo_?dense_memo_->partition_restored():0)
+            <<" prism_native="<<(catalog_.prism?"yes":"no")
+            <<" prism_memo_reason="<<stock_memo_reason_
+            <<" dense_memo_enabled="<<(dense_memo_||(catalog_.prism&&stock_memo_)?"yes":"no")
+            <<" dense_memo_storage="<<(!dense_memo_?(catalog_.prism&&stock_memo_?"gpu":"none"):dense_memo_->gpu_resident()?"gpu":"mapped_ram")
+            <<" dense_memo_persistent="<<((dense_memo_&&dense_memo_->partition_persistent())||(catalog_.prism&&stock_memo_&&stock_memo_->persistent())?"yes":"no")
+            <<" dense_memo_restored_records="<<(dense_memo_?dense_memo_->partition_restored():stock_memo_?stock_memo_->restored():0)
             <<" dense_memo_queued_records="<<(dense_memo_?dense_memo_->partition_queued():0)
             <<" dense_memo_saved_records="<<(dense_memo_?dense_memo_->partition_saved():0)
             <<" dense_memo_layout="<<(!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
-            <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():0)
-            <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)
+            <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():catalog_.prism&&stock_memo_?stock_memo_->window():0)
+            <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():catalog_.prism&&stock_memo_?stock_memo_->bytes():0)
             <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
-            <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->persistent_partitions()?"yes":"no")
+            <<" dense_memo_persistent="<<((dense_memo_&&dense_memo_->persistent_partitions())||(catalog_.prism&&stock_memo_&&stock_memo_->persistent())?"yes":"no")
             <<" dense_memo_records_restored="<<(dense_memo_?dense_memo_->persistent_restored():0)
             <<" dense_memo_records_saved="<<(dense_memo_?dense_memo_->persistent_saved():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
