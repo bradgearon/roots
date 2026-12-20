@@ -24,7 +24,8 @@ static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const cha
     return n;
 }
 struct Options {
-    fs::path model,host;
+    fs::path model,host,fabric_observe;
+    unsigned fabric_interval_ms=2000;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention;
     std::vector<std::wstring> runtime_args;
@@ -34,6 +35,7 @@ struct Options {
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  --meow: docked interactive input; send user updates during generation\n"
+        <<"  --fabric-observe FILE --fabric-interval-ms N: bounded local Fabric JSONL observations (MEOW chat only)\n"
         <<"  --meow-think: experimental bounded internal thoughts (requires --meow)\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
@@ -63,6 +65,8 @@ static Options parse(int argc,wchar_t** argv){
         };
         if(key==L"--model")o.model=value();
         else if(key==L"--host")o.host=value();
+        else if(key==L"--fabric-observe"){o.fabric_observe=value();if(o.fabric_observe.empty())throw std::runtime_error("empty Fabric observation path");}
+        else if(key==L"--fabric-interval-ms")o.fabric_interval_ms=number(500,60000,"Fabric interval");
         else if(key==L"--selection")o.selection=value();
         else if(key==L"--prompt"){o.prompt=value();o.has_prompt=true;}
         else if(key==L"--prompt-mode")o.mode=value();
@@ -97,6 +101,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
+    if(!o.fabric_observe.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--fabric-observe requires --meow and chat mode");
     if(o.meow_think&&!o.meow)throw std::runtime_error("--meow-think requires --meow");
     if(o.model.empty())throw std::runtime_error("--model GGUF or RootsMap is required");
     if(o.interactive&&(o.has_prompt||o.benchmark))throw std::runtime_error("--interactive conflicts with --prompt or --benchmark");
@@ -610,6 +615,14 @@ static int self_test(){
     const auto meow=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow"});
     if(!meow.interactive||!meow.meow||meow.runtime_args!=std::vector<std::wstring>{L"--meow"})
         throw std::runtime_error("native MEOW option regression");
+    const auto fabric_case=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow",L"--fabric-observe",L"observations.jsonl",L"--fabric-interval-ms",L"3000"});
+    if(fabric_case.fabric_observe!=fs::path(L"observations.jsonl")||fabric_case.fabric_interval_ms!=3000||
+       fabric_case.runtime_args!=std::vector<std::wstring>{L"--meow"})
+        throw std::runtime_error("native Fabric observation option regression");
+    bool rejected_fabric=false;
+    try{(void)parse_case({L"roots",L"run",L"--model=x.gguf",L"--fabric-observe",L"observations.jsonl"});}
+    catch(const std::runtime_error&){rejected_fabric=true;}
+    if(!rejected_fabric)throw std::runtime_error("native Fabric MEOW requirement regression");
     if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--check-model"}).check_model)
         throw std::runtime_error("native model diagnostic option regression");
     // No CUDA/model loading needed to qualify actual Windows file access.
