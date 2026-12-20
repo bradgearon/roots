@@ -24,6 +24,13 @@ inline constexpr unsigned scan_resistant_admission=4;
 inline constexpr unsigned lookup_only_admission=5;
 inline constexpr unsigned prefill_admission=6;
 inline constexpr unsigned preserve_ways=32;
+// Production learns actual completed projections throughout prefill
+// and decode. Reuse the existing full-neighborhood admission mode:
+// empty slots first, otherwise replace only cold/unobserved records.
+// No token-position window, miss streak, or hash sampling gate.
+inline constexpr unsigned live_admission_mode(bool request_active)noexcept{
+    return request_active?prefill_admission:0u;
+}
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
 ROOTS_MEMO_HD inline std::uint32_t mix(std::uint32_t value,unsigned index){

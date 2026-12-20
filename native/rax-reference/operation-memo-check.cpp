@@ -134,6 +134,19 @@ int main()try{
             }
             need(admitted>350&&admitted<700);
             need(probe_width(b,64,scan_resistant_admission)==32);
+            // The production policy never switches to lookup-only
+            // after a cold streak, even late in a long generation.
+            need(live_admission_mode(false)==0);
+            for(unsigned token=0;token<8192;++token)
+                need(live_admission_mode(true)==prefill_admission);
+            // Empty space and cold replacements are eligible regardless
+            // of the incoming key's admission rank.
+            need(adaptive_slot(b,4,4,3,scores,1,true)==3);
+            need(adaptive_slot(b,4,4,4,scores,1,true)==1);
+            for(auto& score:scores)score=observed_bit|1;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==4);
+            scores[2]=age_step|20;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==2);
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";
