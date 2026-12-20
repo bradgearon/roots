@@ -23,6 +23,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <cerrno>
 #endif
 
 namespace roots::rax2::fixture {
@@ -47,8 +52,18 @@ class Source {
         return (bytes(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
     }
 #else
-    mutable std::ifstream file_;
-    std::filesystem::file_time_type stamp_{};
+    int file_=-1;
+    struct stat stamp_{};
+    struct stat info()const{
+        struct stat i{};
+        if(::fstat(file_,&i)!=0)throw std::system_error(errno,std::generic_category(),"query open GGUF");
+        return i;
+    }
+    static bool unchanged(const struct stat& a,const struct stat& b){
+        return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+            a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec&&
+            a.st_ctim.tv_sec==b.st_ctim.tv_sec&&a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
+    }
 #endif
     void require_size(bytes actual,const char* action)const{
         if(actual!=length_)throw std::runtime_error(std::string(action)+
@@ -62,8 +77,8 @@ class Source {
         if(CompareFileTime(&i.ftLastWriteTime,&stamp_)!=0)
             throw std::runtime_error("open GGUF last-write timestamp changed during fixture; stop other writers before retry");
 #else
-        require_size(std::filesystem::file_size(path_),"GGUF size changed during fixture");
-        if(std::filesystem::last_write_time(path_)!=stamp_)
+        const auto i=info();require_size(bytes(i.st_size),"GGUF size changed during fixture");
+        if(!unchanged(i,stamp_))
             throw std::runtime_error("GGUF last-write timestamp changed during fixture; stop other writers before retry");
 #endif
     }
@@ -94,25 +109,27 @@ public:
             stamp_=i.ftLastWriteTime;
         }catch(...){CloseHandle(file_);file_=INVALID_HANDLE_VALUE;throw;}
 #else
-        file_.open(path_,std::ios::binary);
-        if(!file_)throw std::runtime_error("open read-only GGUF failed");
-        require_size(std::filesystem::file_size(path_),"RFX/model size mismatch");
-        stamp_=std::filesystem::last_write_time(path_);
-        check_unlocked();
+        file_=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+        if(file_<0)throw std::system_error(errno,std::generic_category(),"open read-only GGUF");
+        try{stamp_=info();if(!S_ISREG(stamp_.st_mode))throw std::runtime_error("GGUF is not a regular file");
+            require_size(bytes(stamp_.st_size),"RFX/model size mismatch");check_unlocked();}
+        catch(...){::close(file_);file_=-1;throw;}
 #endif
     }
     ~Source(){
 #ifdef _WIN32
         if(file_!=INVALID_HANDLE_VALUE)CloseHandle(file_);
+#else
+        if(file_>=0)::close(file_);
 #endif
     }
     Source(const Source&)=delete;Source& operator=(const Source&)=delete;
     void check()const{std::lock_guard<std::mutex> lock(mutex_);check_unlocked();}
-#ifdef _WIN32
     // This cheap identity is suitable ONLY for non-authoritative routing
     // heat. Exact numeric/KV caches must retain the full content hash.
     std::string routing_profile_identity()const{
         std::lock_guard<std::mutex> lock(mutex_);check_unlocked();
+#ifdef _WIN32
         if(map_)return map_->storage_generation(); // locate a previously bound numerical owner
         const auto i=info();
         if(!(i.nFileIndexHigh||i.nFileIndexLow))return {};
@@ -120,8 +137,14 @@ public:
             std::to_string(i.nFileIndexLow)+":"+std::to_string(length_)+":"+
             std::to_string(i.ftCreationTime.dwHighDateTime)+":"+std::to_string(i.ftCreationTime.dwLowDateTime)+":"+
             std::to_string(i.ftLastWriteTime.dwHighDateTime)+":"+std::to_string(i.ftLastWriteTime.dwLowDateTime);
-    }
+#else
+        if(map_)return {}; // use full content digest until POSIX shard identity is available
+        const auto i=info();
+        return "linux:"+std::to_string(i.st_dev)+":"+std::to_string(i.st_ino)+":"+
+            std::to_string(i.st_size)+":"+std::to_string(i.st_mtim.tv_sec)+":"+
+            std::to_string(i.st_mtim.tv_nsec)+":"+std::to_string(i.st_ctim.tv_sec)+":"+std::to_string(i.st_ctim.tv_nsec);
 #endif
+    }
     void read(bytes off,void* dst,bytes n)const{
         if(off>length_||n>length_-off||n>SIZE_MAX||(n&&!dst))
             throw std::out_of_range("fixture GGUF read extent");
@@ -142,14 +165,13 @@ public:
             at+=got;
         }
 #else
-        if(off>bytes((std::numeric_limits<std::streamoff>::max)()))throw std::out_of_range("fixture GGUF seek");
-        file_.clear();file_.seekg(static_cast<std::streamoff>(off));
-        if(!file_)throw std::runtime_error("seek open GGUF");
+        if(off>bytes(INT64_MAX)||n>bytes(INT64_MAX)-off)throw std::out_of_range("fixture GGUF seek");
         for(bytes at=0;at<n;){
             auto want=std::min(chunk,n-at);
-            if(!file_.read(out+static_cast<std::size_t>(at),static_cast<std::streamsize>(want)))
-                throw std::runtime_error("short GGUF range read");
-            at+=want;
+            auto got=::pread(file_,out+static_cast<std::size_t>(at),static_cast<std::size_t>(want),static_cast<off_t>(off+at));
+            if(got<0&&errno==EINTR)continue;
+            if(got<=0)throw std::runtime_error("short GGUF range read");
+            at+=bytes(got);
         }
 #endif
         check_unlocked();
