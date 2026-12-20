@@ -46,7 +46,7 @@ inline void parse(int argc,char** argv,int first){
         std::string canonical=key;
         if(key=="--elastic-kv"||key=="--kv-index"||key=="--kv-canonical"||key=="--mesh-tma"||
            key=="--mesh-trace"||key=="--skip-chat-probe"||key=="--async-operation-restore"||
-           key=="--mesh-residency"||key=="--accept-cache-upgrade")flag(true);
+           key=="--mesh-residency"||key=="--accept-cache-upgrade"||key=="--meow")flag(true);
         else if(key=="--no-async-operation-restore"||key=="--no-mesh-residency"){
             canonical=key=="--no-async-operation-restore"?"--async-operation-restore":"--mesh-residency";flag(false);
         }else if(key=="--attention"){
