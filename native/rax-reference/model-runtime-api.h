@@ -1262,6 +1262,19 @@ public:
         // worker uses its own scoped CUDA primary-context binding.
         const auto* serial_setting=std::getenv("ROOTS_RAX_SERIAL_STARTUP");
         const bool parallel=!(serial_setting&&std::string_view(serial_setting)=="1");
+        // Conservative initial routed microbatch; explicit width=1 restores
+        // the proven serial graph. Diagnostics retain their one-token oracle.
+        unsigned routed_width=8;
+        if(const auto* setting=std::getenv("ROOTS_RAX_ROUTED_PREFILL_WIDTH");setting&&*setting){
+            routed_width=0;
+            for(const char* p=setting;*p;++p){
+                need(*p>='0'&&*p<='9'&&routed_width<=32,"invalid routed prefill width");
+                routed_width=routed_width*10+unsigned(*p-'0');
+            }
+            need(routed_width>=1&&routed_width<=32,"routed prefill width must be 1..32");
+        }
+        catalog_.routed_prefill_width=(!catalog_.mapped||routed_startup_verification_||
+            roots::rax2::cognition::Trace::path())?1:std::min(routed_width,capacity);
         const auto overlap_start=Clock::now();
         using BackingResult=std::pair<std::unique_ptr<WorkerBacking>,double>;
         auto preload=[this,path,&early_backing,&completed_early,early_start]()->BackingResult{
@@ -1299,19 +1312,6 @@ public:
             kv_owner_.reset(roots_kv_vmm_create());
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
-        // Conservative initial routed microbatch; explicit width=1 restores
-        // the proven serial graph. Diagnostics retain their one-token oracle.
-        unsigned routed_width=8;
-        if(const auto* setting=std::getenv("ROOTS_RAX_ROUTED_PREFILL_WIDTH");setting&&*setting){
-            routed_width=0;
-            for(const char* p=setting;*p;++p){
-                need(*p>='0'&&*p<='9'&&routed_width<=32,"invalid routed prefill width");
-                routed_width=routed_width*10+unsigned(*p-'0');
-            }
-            need(routed_width>=1&&routed_width<=32,"routed prefill width must be 1..32");
-        }
-        catalog_.routed_prefill_width=(!catalog_.mapped||routed_startup_verification_||
-            roots::rax2::cognition::Trace::path())?1:std::min(routed_width,capacity);
         context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),
             catalog_.routed_prefill_width);
         std::cout<<"rax_routed_prefill_configured=yes batch_width="<<catalog_.routed_prefill_width
