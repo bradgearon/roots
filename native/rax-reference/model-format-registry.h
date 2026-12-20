@@ -18,8 +18,15 @@ struct Format {
     explicit operator bool()const noexcept{return values&&bytes;}
 };
 inline Format format(std::uint32_t id){
-    if(id==142)return {"PQ2_0",128,34,false,true};
-    if(id==143)return {"PTQ1_0",128,28,false,true};
+    if(id==142||id==143){
+        const unsigned bytes=id==142?34:28;
+        bool native=false;
+#ifdef ROOTS_PRISM_NATIVE
+        const auto* traits=ggml_get_type_traits(static_cast<ggml_type>(id));
+        native=traits&&traits->blck_size==128&&traits->type_size==bytes;
+#endif
+        return {id==142?"PQ2_0":"PTQ1_0",128,bytes,native,true};
+    }
     if(id>=GGML_TYPE_COUNT)return {"unknown",0,0,false,false};
     const auto* t=ggml_get_type_traits(static_cast<ggml_type>(id));
     if(!t||t->blck_size<=0||!t->type_size)return {"reserved",0,0,false,false};
