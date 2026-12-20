@@ -9,31 +9,31 @@
 #include "cc/paint/paint_op.h"
 #include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkMatrix.h"
+#include "third_party/skia/include/core/SkPaint.h"
 
 namespace roots_fabric {
 class RectCompiler {
  public:
-  explicit RectCompiler(bool enabled, SkCanvas* canvas,
-                        const cc::PlaybackParams& params)
-      : enabled_(enabled), canvas_(canvas), params_(params) {}
+  explicit RectCompiler(bool enabled) : enabled_(enabled) {}
   RectCompiler(const RectCompiler&) = delete;
   RectCompiler& operator=(const RectCompiler&) = delete;
   // Call Finish on all normal exits and before decoder error returns.
   // Do not issue graphics work from a destructor on an error path.
-  void Submit(const cc::PaintOp& op) {
+  void Submit(const cc::PaintOp& op, SkCanvas* canvas,
+              const cc::PlaybackParams& params) {
     if (!enabled_) {
-      op.Raster(canvas_, params_);
+      op.Raster(canvas, params);
       return;
     }
     if (op.GetType() != cc::PaintOpType::kDrawRect) {
-      Flush();
-      op.Raster(canvas_, params_);
+      Flush(canvas, params);
+      op.Raster(canvas, params);
       return;
     }
     const auto& rect = static_cast<const cc::DrawRectOp&>(op);
-    if (!Eligible(rect)) {
-      Flush();
-      op.Raster(canvas_, params_);
+    if (!Eligible(rect, canvas)) {
+      Flush(canvas, params);
+      op.Raster(canvas, params);
       return;
     }
     if (pending_ && count_ < 128 &&
@@ -45,20 +45,22 @@ class RectCompiler {
         return;
       }
     }
-    Flush();
+    Flush(canvas, params);
     pending_.emplace(rect.rect, rect.flags);
     count_ = 1;
   }
-  void Finish() { if (enabled_) Flush(); }
+  void Finish(SkCanvas* canvas, const cc::PlaybackParams& params) {
+    if (enabled_) Flush(canvas, params);
+  }
  private:
   static bool Integral(float x) {
     return std::isfinite(x) && std::abs(x) <= 1048576.f &&
            std::floor(x) == x;
   }
-  bool Eligible(const cc::DrawRectOp& op) const {
+  bool Eligible(const cc::DrawRectOp& op, SkCanvas* canvas) const {
     const auto& f = op.flags;
     // Restrict to plain SDR opaque fills. Use original flags for output.
-    if (f.getStyle() != cc::PaintFlags::kFill_Style ||
+    if (static_cast<SkPaint::Style>(f.getStyle()) != SkPaint::kFill_Style ||
         f.getBlendMode() != SkBlendMode::kSrcOver ||
         f.isAntiAlias() || f.isDither() || f.getLooper() ||
         f.getShader() || f.getColorFilter() || f.getImageFilter() ||
@@ -69,9 +71,9 @@ class RectCompiler {
           c.fG >= 0.f && c.fG <= 1.f && c.fB >= 0.f && c.fB <= 1.f))
       return false;
     // No fractional edges or perspective, scale or rotated geometry.
-    const SkMatrix m = canvas_->getLocalToDevice().asM33();
+    const SkMatrix m = canvas->getLocalToDevice().asM33();
     if (!m.isTranslate() || !Integral(m.getTranslateX()) ||
-        !Integral(m.getTranslateY()) || !canvas_->isClipRect())
+        !Integral(m.getTranslateY()) || !canvas->isClipRect())
       return false;
     const auto& r = op.rect;
     return !r.isEmpty() && Integral(r.left()) && Integral(r.top()) &&
@@ -98,20 +100,18 @@ class RectCompiler {
     }
     return false;
   }
-  void Flush() {
+  void Flush(SkCanvas* canvas, const cc::PlaybackParams& params) {
     if (!pending_) return;
     if (count_ > 1) {
       TRACE_EVENT1("gpu", "RootsFabric.FusedRects", "input_ops", count_);
-      static_cast<const cc::PaintOp&>(*pending_).Raster(canvas_, params_);
+      static_cast<const cc::PaintOp&>(*pending_).Raster(canvas, params);
     } else {
-      static_cast<const cc::PaintOp&>(*pending_).Raster(canvas_, params_);
+      static_cast<const cc::PaintOp&>(*pending_).Raster(canvas, params);
     }
     pending_.reset();
     count_ = 0;
   }
   const bool enabled_;
-  SkCanvas* const canvas_;
-  const cc::PlaybackParams& params_;
   std::optional<cc::DrawRectOp> pending_;
   unsigned count_ = 0;
 };
