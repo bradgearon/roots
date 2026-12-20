@@ -792,11 +792,47 @@ void sample(const char* path,bool runtime_only){
         case 14:if(runtime_only)runtime_test<14>(raw,r,k,true);else run_quant<14>(raw,r,k,true);break;
         default:throw std::runtime_error("unsupported GPU format");}
 }
+// Compile the same permutation matrix as model preparation without loading
+// weights or running inference. The Python restart test isolates the cache.
+void compute_compile_fixture(){
+    int device=0;ck(cudaGetDevice(&device));
+    cudaDeviceProp prop{};ck(cudaGetDeviceProperties(&prop,device));
+    const unsigned sm=unsigned(prop.major*10+prop.minor);
+    unsigned compiled=0,hits=0,failed=0,requests=0;
+    auto compile=[&](unsigned type,unsigned rows,unsigned cols,unsigned experts,
+        unsigned slots,unsigned vectors,rt::Route route,bool dense,bool indirect,bool glu){
+        rt::RoutedPlan p{};
+        need(rt::prepare_routed(p,type,rows,cols,experts,slots,vectors,route),"compute compile plan");
+        ++requests;
+        const auto r=rt::compile_compute_kernel(p,indirect,dense,glu,sm);
+        compiled+=r==rt::ComputeCompileResult::compiled;
+        hits+=r==rt::ComputeCompileResult::disk_hit;
+        failed+=r!=rt::ComputeCompileResult::compiled&&r!=rt::ComputeCompileResult::disk_hit;
+        if(r!=rt::ComputeCompileResult::compiled&&r!=rt::ComputeCompileResult::disk_hit)
+            std::cerr<<"roots_compute_fixture_failed type="<<type<<" rows="<<rows<<" cols="<<cols
+                <<" route="<<unsigned(route)<<" dense="<<dense<<" indirect="<<indirect<<" glu="<<glu<<"\n";
+    };
+    for(unsigned type:{6u,8u,12u,13u,14u}){
+        for(auto route:{rt::Route::q8_1_ordered,rt::Route::q8_1_shared,rt::Route::q8_1_paired}){
+            if(route!=rt::Route::q8_1_ordered&&type!=12&&type!=13)continue;
+            compile(type,129,768,1,1,1,route,true,false,false);
+            // Actual Laguna expert geometry; both direct and page-table ABI.
+            compile(type,512,2048,256,8,1,route,false,false,false);
+            compile(type,512,2048,256,8,1,route,false,true,false);
+            compile(type,2048,512,256,8,8,route,false,true,false);
+            if(type==8||type==14)compile(type,129,768,1,1,1,route,true,false,true);
+        }
+    }
+    std::cout<<"roots_compute_fixture="<<(failed?"failed":"passed")<<" requests="<<requests
+        <<" compiled="<<compiled<<" disk_hits="<<hits<<" failed="<<failed<<"\n";
+    need(!failed,"model compute compiler permutation matrix");
+}
 int main(int argc,char**argv){
     try{
         int count=0;ck(cudaGetDeviceCount(&count));need(count>0,"CUDA device required");
         if(argc==3&&std::string(argv[1])=="--quant-sample"){sample(argv[2],false);return 0;}
         if(argc==3&&std::string(argv[1])=="--runtime-sample"){sample(argv[2],true);return 0;}
+        if(argc==2&&std::string(argv[1])=="--compute-compile-self-test"){compute_compile_fixture();return 0;}
         if(argc==2&&std::string(argv[1])=="--routed-self-test"){
             routed_fixture<12>();routed_fixture<13>();routed_fixture<6>();routed_fixture<8>();routed_fixture<14>();
             std::cout<<"rax_routed_validated=yes indirect_validated=yes production_enabled=no\n";return 0;
