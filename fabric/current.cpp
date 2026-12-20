@@ -173,7 +173,7 @@ int main(int argc,char** argv) {
     std::string filter_path, observe_path;
     unsigned observe_ms=100;
     unsigned hold_ms=3000;
-    unsigned slots=max_slots, cpu_delay=0;
+    unsigned slots=max_slots, cpu_delay=0, pace_us=0;
     std::uint64_t synthetic=0;
     try {
         for(int i=1;i<argc;i++) {
@@ -203,13 +203,18 @@ int main(int argc,char** argv) {
                 if(v<1 || v>max_slots) throw std::runtime_error("--slots must be 1..3");
                 slots=static_cast<unsigned>(v);
             }
+            else if(a=="--pace-us" && i+1<argc) {
+                auto v=std::stoull(argv[++i]);
+                if(v>1000000) throw std::runtime_error("--pace-us must be <= 1000000");
+                pace_us=static_cast<unsigned>(v);
+            }
             else if(a=="--cpu-delay-us" && i+1<argc) {
                 auto v=std::stoull(argv[++i]);
                 if(v>1000000) throw std::runtime_error("--cpu-delay-us must be <= 1000000");
                 cpu_delay=static_cast<unsigned>(v);
             }
             else if(a=="--synthetic" && i+1<argc) synthetic=std::stoull(argv[++i]);
-            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--event-bus] [--filter-file FILE] [--observe FILE] [--observe-all] [--observe-ms N] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--synthetic COUNT]");
+            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--event-bus] [--filter-file FILE] [--observe FILE] [--observe-all] [--observe-ms N] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--pace-us N] [--synthetic COUNT]");
         }
     } catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 2; }
 #ifndef FABRIC_CUDA
@@ -251,6 +256,7 @@ int main(int argc,char** argv) {
         surface_worker=std::thread(run_surface,std::ref(finished),hold_ms,std::move(ready),std::ref(surface_metrics));
         if(!status.get()) {
             surface_worker.join(); gpu_publication_release();
+            if(event_bus) gpu_bus_release();
             std::cerr<<"Surface initialization failed\n"; return 2;
         }
     }
@@ -404,10 +410,15 @@ int main(int argc,char** argv) {
             }
             TimedRecord item{};
             if(pending.empty()) {
-                if(!ingress.pop(item)) break;
+                if(event_bus && !observe_path.empty() && latest!=cursor) {
+                    if(!ingress.pop_until(item,next_observe)) {
+                        snapshot();
+                        if(!ingress.pop(item)) break;
+                    }
+                } else if(!ingress.pop(item)) break;
             } else if(!ingress.try_pop(item)) {
                 // Never wait for the next source event while GPU results are pending.
-                complete(); if(pending.empty()) snapshot(); continue;
+                complete(); continue;
             }
             if(!filter_path.empty() && Clock::now()>=next_filter) {
                 auto old=active_filter.revision;
@@ -449,6 +460,7 @@ int main(int argc,char** argv) {
         for(std::uint64_t i=0;i<synthetic;i++) {
             const char* line=i%10==0?"GPU CUDA kernel model update":i%3==0?"Vulkan pipeline update":"ordinary website update";
             admit(line);
+            if(pace_us) std::this_thread::sleep_for(std::chrono::microseconds(pace_us));
         }
     } else {
         std::string line;
