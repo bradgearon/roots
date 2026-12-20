@@ -53,6 +53,10 @@ inline bool compute_qualify_enabled(){
     static const bool value=[] {const auto* p=std::getenv("ROOTS_COMPUTE_QUALIFY");return p&&std::string_view(p)=="1";}();
     return value;
 }
+inline bool compute_reuse_test_wait(){
+    static const bool value=[] {const auto* p=std::getenv("ROOTS_COMPUTE_REUSE_TEST_WAIT");return p&&std::string_view(p)=="1";}();
+    return value;
+}
 inline bool compute_reuse_enabled(){
     static const bool value=[] {const auto* p=std::getenv("ROOTS_COMPUTE_USE_QUALIFIED");return p&&std::string_view(p)=="1";}();
     return value;
@@ -198,7 +202,8 @@ public:
     ~Cache(){{std::lock_guard lock(lock_);stop_=true;}cv_.notify_one();worker_.join();}
     std::shared_ptr<Entry> request(const Shape& s,const std::string& profile,bool qualified_only){
         auto name=key(s);
-        if(qualified_only)name+="|qualified|"+profile;std::unique_lock lock(lock_); // only catalog publication; never disk or compile under this lock
+        if(qualified_only)name+="|qualified|"+profile;
+        std::unique_lock lock(lock_); // only catalog publication; never disk or compile under this lock
         if(auto it=entries_.find(name);it!=entries_.end())return it->second;
         if(entries_.size()>=entry_limit)return {};
         auto e=std::make_shared<Entry>(s,profile,qualified_only);entries_.emplace(name,e);
@@ -288,11 +293,12 @@ inline Live* find(const RoutedPlan& p,bool indirect,cudaStream_t stream,bool den
             cudaStreamCaptureStatus capture{};
             if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone)return nullptr;
             auto image=live->entry->image.load(std::memory_order_acquire);
-            if(!image&&(test_wait()||(stock_glu_math&&!live->stock_glu_waited))){
+            const bool fixture_wait=test_wait()||(qualified_only&&compute_reuse_test_wait());
+            if(!image&&(fixture_wait||(stock_glu_math&&!live->stock_glu_waited))){
                 live->stock_glu_waited=true;
                 // Bound first startup wait for this optional group image.
                 // Other modules retain their existing async policy.
-                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(test_wait()?60:2);
+                const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(fixture_wait?60:2);
                 while(!image&&!live->entry->failed&&std::chrono::steady_clock::now()<until){
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     image=live->entry->image.load(std::memory_order_acquire);
