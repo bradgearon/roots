@@ -4,6 +4,28 @@
 #include <cstring>
 namespace fabric {
 static PublicationShard* publication=nullptr;
+static Event* event_ring=nullptr;
+bool gpu_bus_init() {
+    if(event_ring) return true;
+    if(cudaMalloc(&event_ring,sizeof(Event)*event_capacity)!=cudaSuccess) return false;
+    if(cudaMemset(event_ring,0,sizeof(Event)*event_capacity)!=cudaSuccess ||
+       cudaDeviceSynchronize()!=cudaSuccess) {
+        cudaFree(event_ring); event_ring=nullptr; return false;
+    }
+    return true;
+}
+bool gpu_bus_read(std::uint64_t first,unsigned n,Event* output) {
+    if(!event_ring || !first || n>event_capacity) return false;
+    if(!n) return true;
+    unsigned index=unsigned((first-1)%event_capacity);
+    unsigned a=n<event_capacity-index?n:event_capacity-index;
+    // All scoring events have completed. Return worker and renderer do not access this ring.
+    if(cudaMemcpy(output,event_ring+index,a*sizeof(Event),cudaMemcpyDeviceToHost)!=cudaSuccess) return false;
+    return a==n || cudaMemcpy(output+a,event_ring,(n-a)*sizeof(Event),cudaMemcpyDeviceToHost)==cudaSuccess;
+}
+void gpu_bus_release() {
+    if(event_ring) {cudaFree(event_ring); event_ring=nullptr;}
+}
 bool gpu_publication_init() {
     if(publication) return true;
     if(cudaMalloc(&publication,sizeof(PublicationShard)*publication_shards)!=cudaSuccess) return false;
@@ -35,19 +57,33 @@ __device__ bool matches(const Record& r,unsigned i,const char* w,unsigned n) {
     for(unsigned j=0;j<n;j++) if(r.text[i+j]!=w[j]) return false;
     return true;
 }
-__global__ void score_kernel(const Record* records,Result* results,unsigned n,PublicationShard* state) {
+__global__ void score_kernel(const Record* records,Result* results,unsigned n,PublicationShard* state,Event* ring,Filter filter) {
     unsigned warp=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     unsigned lane=threadIdx.x%32;
     if(warp>=n) return;
     const Record& r=records[warp]; unsigned score=0;
     for(unsigned i=lane;i<r.length;i+=32) {
-        score+=matches(r,i,"gpu",3)+matches(r,i,"cuda",4)+
-               matches(r,i,"vulkan",6)+matches(r,i,"model",5)+matches(r,i,"kernel",6);
+        if(!filter.count)
+            score+=matches(r,i,"gpu",3)+matches(r,i,"cuda",4)+
+                   matches(r,i,"vulkan",6)+matches(r,i,"model",5)+matches(r,i,"kernel",6);
+        else for(unsigned k=0;k<filter.count;k++)
+            score+=matches(r,i,filter.terms[k],filter.lengths[k]);
     }
     for(int d=16;d;d/=2) score+=__shfl_down_sync(0xffffffffu,score,d);
     if(lane==0) {
-        results[warp].score=score; results[warp].sequence=r.sequence;
+        results[warp].score=score; results[warp].revision=filter.revision; results[warp].sequence=r.sequence;
         if(state) atomicAdd(&state[r.sequence%publication_shards].bins[score<publication_bins?score:publication_bins-1],1ull);
+    }
+    if(ring) {
+        // Sequence ranges of in-flight batches cannot overlap modulo capacity:
+        // at most max_slots*batch_size records are outstanding.
+        Event& event=ring[(r.sequence-1)%event_capacity];
+        if(lane==0) {
+            event.record.sequence=r.sequence; event.record.length=r.length;
+            event.result.score=score; event.result.revision=filter.revision;
+            event.result.sequence=r.sequence;
+        }
+        for(unsigned j=lane;j<capacity;j+=32) event.record.text[j]=r.text[j];
     }
 }
 __global__ void resume_kernel(const Continuation* in,Completion* out,unsigned n,PublicationShard* state) {
@@ -109,10 +145,10 @@ static Buffers<Record,Result>* score_slot(unsigned slot) {
     static Buffers<Record,Result> slots[max_slots];
     return slot<max_slots ? &slots[slot] : nullptr;
 }
-bool gpu_submit(unsigned slot,const Record* input,unsigned n) {
+bool gpu_submit(unsigned slot,const Record* input,unsigned n,const Filter& filter) {
     auto* b=score_slot(slot);
     if(!b || !b->upload(input,n)) return false;
-    score_kernel<<<(n+3)/4,128,0,b->stream>>>(b->device_in,b->device_out,n,publication);
+    score_kernel<<<(n+3)/4,128,0,b->stream>>>(b->device_in,b->device_out,n,publication,event_ring,filter);
     return b->publish();
 }
 bool gpu_collect(unsigned slot,Result* output,unsigned n) {
