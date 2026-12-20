@@ -42,14 +42,13 @@ def patch_decoder(s, remove, deferred_color):
     s=edit(s,r'(?m)^#include "gpu/command_buffer/service/raster_decoder.h"$',"HEADER",
            lambda old:old+'\n#include "gpu/command_buffer/service/roots_fabric_rects.h"',remove)
     s=edit(s,r"(?m)^  while \(!paint_buffer.empty\(\)\) \{$","LOOP",
-           lambda old:'''  const bool roots_enabled =
+           lambda old:'''  static const bool roots_enabled =
       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("roots-render") ==
       "fabric";
-  roots_fabric::RectCompiler roots_compiler(roots_enabled, raster_canvas_,
-                                           playback_params);
+  roots_fabric::RectCompiler roots_compiler(roots_enabled);
 '''+old,remove)
     s=edit(s,r"(?m)^([ \t]*)deserialized_op->Raster\(raster_canvas_, playback_params\);$","SUBMIT",
-           lambda old:re.match(r"[ \t]*",old)[0]+"roots_compiler.Submit(*deserialized_op);",remove)
+           lambda old:re.match(r"[ \t]*",old)[0]+"roots_compiler.Submit(*deserialized_op, raster_canvas_, playback_params);",remove)
     # Flush before both error exits within the loop; do not change the checks.
     for tag,pattern in [
       ("BAD_OP",r"(?m)^([ \t]*)if \(!deserialized_op\) \{[ \t]*$"),
@@ -58,9 +57,9 @@ def patch_decoder(s, remove, deferred_color):
         # Older revisions lack the save-depth check.
         if tag=="SAVE_LIMIT" and "kMaxRasterSaveCount" not in s and BEGIN+tag not in s:
             continue
-        s=edit(s,pattern,tag,lambda old:old+"\n"+re.match(r"[ \t]*",old)[0]+"  roots_compiler.Finish();",remove)
+        s=edit(s,pattern,tag,lambda old:old+"\n"+re.match(r"[ \t]*",old)[0]+"  roots_compiler.Finish(raster_canvas_, playback_params);",remove)
     s=edit(s,r"(?m)^    paint_buffer = paint_buffer.subspan\(skip\);\n  \}\n\}","FINISH",
-           lambda old:old[:-1]+"  roots_compiler.Finish();\n}",remove)
+           lambda old:old[:-1]+"  roots_compiler.Finish(raster_canvas_, playback_params);\n}",remove)
     return s
 
 def patch_shell(s, remove):
