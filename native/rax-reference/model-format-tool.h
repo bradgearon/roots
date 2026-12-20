@@ -1,11 +1,19 @@
 #pragma once
 #include "model-format-inspection.h"
 #include <chrono>
+#include <cerrno>
+#include <system_error>
 namespace roots::formats {
 struct Patch{std::uint64_t at,value;unsigned bytes;};
 inline void write_bytes(std::ofstream& out,const void* p,std::size_t n){
+    if(!out)throw std::runtime_error("GGUF conversion output stream is not writable");
+    errno=0;
     if(n)out.write(static_cast<const char*>(p),static_cast<std::streamsize>(n));
-    if(!out)throw std::runtime_error("GGUF conversion write failed");
+    const int write_error=errno;
+    if(!out)throw std::runtime_error("GGUF conversion write failed: requested_bytes="+std::to_string(n)+
+        " errno="+std::to_string(write_error)+
+        (write_error?" ("+std::error_code(write_error,std::generic_category()).message()+")":
+                     " (no CRT error reported; check disk space, quota, filesystem and device)"));
 }
 inline void write_number(std::ofstream& out,std::uint64_t n,unsigned width){
     std::uint8_t b[8]{};for(unsigned i=0;i<width;++i)b[i]=std::uint8_t(n>>(8*i));write_bytes(out,b,width);
@@ -51,14 +59,34 @@ inline void convert_prism(const fs::path& input,const fs::path& output){
     }
     if(!converted)throw std::runtime_error("no Prism 142/143 tensors to convert");
     if(output.extension()!=".gguf"||fs::exists(output))throw std::runtime_error("output must be a new .gguf path");
+    const auto required=add(d.data_at,end);
+    const auto destination_dir=fs::absolute(output).parent_path();
+    std::error_code space_error;
+    const auto disk=fs::space(destination_dir,space_error);
+    std::cout<<"rax_format_bridge_plan input_bytes="<<r.size()<<" output_bytes="<<required
+        <<" destination="<<std::quoted(output.string());
+    if(!space_error&&disk.available!=static_cast<std::uintmax_t>(-1))
+        std::cout<<" available_bytes="<<disk.available;
+    else std::cout<<" available_bytes=unknown";
+    std::cout<<std::endl;
+    if(!space_error&&disk.available!=static_cast<std::uintmax_t>(-1)&&disk.available<required)
+        throw std::runtime_error("insufficient destination space: required_bytes="+std::to_string(required)+
+            " available_bytes="+std::to_string(disk.available)+" destination="+destination_dir.string());
     auto temp=output;temp+=".partial";
     if(fs::exists(temp))throw std::runtime_error("partial output exists; choose a new destination");
     struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove(p,ec);}} cleanup{temp};
+    errno=0;
     std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-    if(!out)throw std::runtime_error("cannot create converted GGUF");
+    const int open_error=errno;
+    if(!out)throw std::runtime_error("cannot create converted GGUF: "+temp.string()+
+        " errno="+std::to_string(open_error)+
+        (open_error?" ("+std::error_code(open_error,std::generic_category()).message()+")":""));
     std::vector<std::uint8_t> buf(4*1024*1024);
     std::sort(patches.begin(),patches.end(),[](const Patch& a,const Patch& b){return a.at<b.at;});
     std::uint64_t at=0;
+    std::string stage="header";
+    std::uint64_t output_offset=0;
+    try {
     for(const auto& patch:patches){
         if(patch.at<at||add(patch.at,patch.bytes)>d.data_at)throw std::runtime_error("GGUF header patch extent");
         copy_bytes(r,out,at,patch.at-at,buf);write_number(out,patch.value,patch.bytes);at=patch.at+patch.bytes;
@@ -66,9 +94,11 @@ inline void convert_prism(const fs::path& input,const fs::path& output){
     copy_bytes(r,out,at,d.data_at-at,buf);
     // Bounded sequential conversion: no full-size FP16 intermediate,
     // no original model/shard mutation, no cache aliasing.
+    output_offset=d.data_at;
     std::vector<std::uint8_t> decoded((buf.size()/28)*36);
     for(std::size_t i=0;i<d.tensors.size();++i){
         const auto& t=d.tensors[i];const auto f=format(t.type);auto src=add(d.data_at,t.offset);
+        stage=t.name;
         if(!f.bridge)copy_bytes(r,out,src,t.bytes,buf);
         else{
             auto remaining=t.bytes/f.bytes;
@@ -80,10 +110,27 @@ inline void convert_prism(const fs::path& input,const fs::path& output){
             }
         }
         pad(out,align(sizes[i],d.alignment)-sizes[i]);
+        output_offset=add(output_offset,align(sizes[i],d.alignment));
         if(f.bridge)std::cout<<"rax_format_bridge tensor="<<std::quoted(t.name)<<" source_type="<<t.type
             <<" target_type=42 input_bytes="<<t.bytes<<" output_bytes="<<sizes[i]<<std::endl;
     }
-    out.flush();if(!out)throw std::runtime_error("GGUF flush failed");out.close();if(!out)throw std::runtime_error("GGUF close failed");
+    stage="flush";
+    errno=0;out.flush();const int flush_error=errno;
+    if(!out)throw std::runtime_error("GGUF flush failed: errno="+std::to_string(flush_error)+
+        (flush_error?" ("+std::error_code(flush_error,std::generic_category()).message()+")":""));
+    stage="close";
+    errno=0;out.close();const int close_error=errno;
+    if(!out)throw std::runtime_error("GGUF close failed: errno="+std::to_string(close_error)+
+        (close_error?" ("+std::error_code(close_error,std::generic_category()).message()+")":""));
+    } catch(const std::exception& e) {
+        if(out.is_open())out.close();
+        std::error_code ec;
+        const auto partial_bytes=fs::file_size(temp,ec);
+        throw std::runtime_error(std::string(e.what())+" stage="+stage+
+            " stage_output_offset="+std::to_string(output_offset)+
+            " partial_bytes="+(ec?std::string("unknown"):std::to_string(partial_bytes))+
+            " expected_bytes="+std::to_string(required)+" destination="+output.string());
+    }
     {Reader check(temp);const auto target=inspect(check);
      if(!native_directory(target)||target.tensors.size()!=d.tensors.size()||target.data_at!=d.data_at||
         check.size()!=add(d.data_at,end))throw std::runtime_error("converted directory validation failed");
