@@ -2239,7 +2239,9 @@ private:
         });
         try{
             recreate_dense_context();
-            stock_memo_=std::make_unique<roots::rax2::stock_memo::Cache>(path,budget,catalog_.prism);
+            const auto* partial_setting=std::getenv("ROOTS_RAX_PARTIAL_MEMO_MIB");
+            const auto partial_budget=catalog_.prism&&partial_setting?policy::parse_memo_mib(partial_setting):0;
+            stock_memo_=std::make_unique<roots::rax2::stock_memo::Cache>(path,budget,catalog_.prism,partial_budget);
             context_=make_dense_context(capacity_);
             (void)generate(catalog_,nullptr,sample,n); // capture, not timed
             stock_memo_->clear();
@@ -3248,6 +3250,7 @@ public:
         }
         if(dense_memo_)dense_memo_->finish_initial_restore();
         const auto stock_before=stock_memo_?stock_memo_->stats():roots::rax2::stock_memo::Cache::Stats{};
+        const auto prism_partial_before=stock_memo_?stock_memo_->partial_stats():std::array<std::uint64_t,2>{};
         const auto memo_lookups=dense_memo_?dense_memo_->lookups():0,memo_hits=dense_memo_?dense_memo_->hits():0;
         const auto before=dense_rax_?dense_rax_->launches():0;
         const auto sparse_before=dense_rax_?dense_rax_->sparse_stats():rt::SparseQ6Stats{};
@@ -3306,6 +3309,13 @@ public:
             result.dense_memo_hits=after.hits-stock_before.hits;
             result.dense_memo_bytes=stock_memo_->bytes();result.dense_memo_used_bytes=after.used_bytes;
             if(catalog_.prism){
+                const auto partial=stock_memo_->partial_stats();
+                result.partial_memo_bytes=stock_memo_->partial_bytes();
+                result.partial_memo_tensors=stock_memo_->partial_tensors();
+                result.partial_memo_calls=partial[0]-prism_partial_before[0];
+                result.partial_eligible_pairs=result.partial_memo_calls;
+                result.partial_unchanged_pairs=partial[1]-prism_partial_before[1];
+                if(result.partial_memo_bytes)std::cout<<"rax_prism_partial_request lookups="<<result.partial_memo_calls<<" hits="<<result.partial_unchanged_pairs<<std::endl;
                 stock_memo_->checkpoint();
                 result.dense_memo_persistent=stock_memo_->persistent();
                 result.dense_memo_restored_records=stock_memo_->restored();
@@ -3410,6 +3420,8 @@ public:
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
             <<" prism_native="<<(catalog_.prism?"yes":"no")
             <<" prism_memo_reason="<<stock_memo_reason_
+            <<" prism_partial_memo_bytes="<<(stock_memo_?stock_memo_->partial_bytes():0)
+            <<" prism_partial_memo_tensors="<<(stock_memo_?stock_memo_->partial_tensors():0)
             <<" dense_memo_enabled="<<(dense_memo_||(catalog_.prism&&stock_memo_)?"yes":"no")
             <<" dense_memo_storage="<<(!dense_memo_?(catalog_.prism&&stock_memo_?"gpu":"none"):dense_memo_->gpu_resident()?"gpu":"mapped_ram")
             <<" dense_memo_persistent="<<((dense_memo_&&dense_memo_->partition_persistent())||(catalog_.prism&&stock_memo_&&stock_memo_->persistent())?"yes":"no")
