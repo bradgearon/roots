@@ -223,7 +223,7 @@ struct Live{
     unsigned exact_checks=0,fused_checks=0,fused_wins=0,tiled_checks=0,tiled_wins=0;
     QualificationRetry qualification_retry;
     double split_ms=0,fused_ms=0,tiled_split_ms=0,tiled_ms=0;
-    std::uint64_t launches=0;
+    std::uint64_t launches=0,split_launches=0,fused_launches=0,tiled_launches=0;
     std::chrono::steady_clock::time_point direct_until{};
     Live(Shape s,CUcontext c,unsigned long long id,const std::string& device):shape(s),context(c),context_id(id),profile(device){}
 };
@@ -369,6 +369,9 @@ inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
     }
     last_executable=e.entry?e.entry->name.c_str():nullptr;
     const auto launches=++e.launches;
+    if(tiled||(fused&&e.shape.dense&&e.shape.type==8))++e.tiled_launches;
+    else if(fused)++e.fused_launches;
+    else ++e.split_launches;
     static const bool trace_dispatch=[] {const auto* p=std::getenv("ROOTS_RAX_NATIVE_TRACE_DISPATCH");return p&&std::string_view(p)=="1";}();
     if(launches==1||(trace_dispatch&&launches%1024==0)){
         const bool prepared=tiled||(fused&&e.shape.dense&&e.shape.type==8);
@@ -377,6 +380,23 @@ inline bool execute(Live& e,const RoutedPlan& p,const std::uint8_t* w,const Expe
             prepared?"prepared_tile4":fused?"fused":"split");
     }
     return true;
+}
+// Called only at request retirement. Counts host submissions on this
+// thread, not CUDA graph replays or whether a device memo skipped the math.
+inline void report()noexcept{
+    if(!compute_qualify_enabled()&&!compute_reuse_enabled())return;
+    const auto& local=local_state();
+    std::size_t loaded=0,qualified=0,failed=0,pending=0;
+    std::uint64_t split=0,fused=0,tile=0;
+    for(const auto& e:local.entries){
+        loaded+=e->function!=nullptr;qualified+=e->qualified&&!e->rejected;
+        const bool unavailable=e->rejected||(e->entry&&e->entry->failed.load());
+        failed+=unavailable;pending+=!e->qualified&&!unavailable;
+        split+=e->split_launches;fused+=e->fused_launches;tile+=e->tiled_launches;
+    }
+    std::fprintf(stderr,"roots_compute_runtime mode=%s enabled=%s shapes=%zu loaded=%zu qualified=%zu unavailable=%zu pending=%zu split_launches=%llu fused_launches=%llu prepared_tile_launches=%llu scope=cumulative_host_thread_submissions_not_graph_replays_or_memo_misses\n",
+        compute_qualify_enabled()?"qualify":"reuse",enabled()?"yes":"no",local.entries.size(),loaded,qualified,failed,pending,
+        static_cast<unsigned long long>(split),static_cast<unsigned long long>(fused),static_cast<unsigned long long>(tile));
 }
 static __global__ void compare(const float* a,const float* b,const std::uint32_t* sa,
     const std::uint32_t* sb,std::size_t n,unsigned slots,const std::uint32_t* memo,unsigned* bad){
