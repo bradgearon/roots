@@ -20,7 +20,7 @@ static roots_stock_memo_binding roots_stock_memo_begin(ggml_backend_cuda_context
     const ggml_tensor* w,const ggml_tensor* x,const ggml_tensor* ids,ggml_tensor* y,bool fused){
     auto* hook=roots_stock_memo_current;
     if(!hook||!hook->bind||ids||fused||ctx.device!=0||ctx.curr_stream_no!=0||
-       !w||!x||!y||y->op!=GGML_OP_MUL_MAT||w->type!=GGML_TYPE_Q6_K||
+       !w||!x||!y||y->op!=GGML_OP_MUL_MAT||!roots_stock_memo_type(w->type)||
        x->type!=GGML_TYPE_F32||y->type!=GGML_TYPE_F32||
        w->ne[2]!=1||w->ne[3]!=1||x->ne[1]!=1||x->ne[2]!=1||x->ne[3]!=1||
        y->ne[1]!=1||y->ne[2]!=1||y->ne[3]!=1||w->ne[0]!=x->ne[0]||w->ne[1]!=y->ne[0]||
@@ -33,13 +33,14 @@ static roots_stock_memo_binding roots_stock_memo_begin(ggml_backend_cuda_context
     auto result=hook->bind(hook->user,w,ctx.stream());
     const auto nx=unsigned(x->ne[0]),ny=unsigned(y->ne[0]);
     if(!result.id||!result.view.eligible(nx,ny))return {};
-    CUDA_CHECK(roots::rax2::generic_memo::lookup(result.view,result.id,roots_stock_q6_operation,
+    result.op=roots_stock_memo_operation(w->type);
+    CUDA_CHECK(roots::rax2::generic_memo::lookup(result.view,result.id,result.op,
         static_cast<const float*>(x->data),nx,static_cast<float*>(y->data),ny,ctx.stream()));
     return result;
 }
 static void roots_stock_memo_finish(roots_stock_memo_binding binding,const ggml_tensor* x,
     const ggml_tensor* y,cudaStream_t stream){
     if(!binding.id)return;
-    CUDA_CHECK(roots::rax2::generic_memo::save(binding.view,binding.id,roots_stock_q6_operation,
+    CUDA_CHECK(roots::rax2::generic_memo::save(binding.view,binding.id,binding.op,
         static_cast<const float*>(x->data),unsigned(x->ne[0]),static_cast<const float*>(y->data),unsigned(y->ne[0]),stream));
 }
