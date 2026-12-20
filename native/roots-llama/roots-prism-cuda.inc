@@ -424,6 +424,50 @@ extern "C" void roots_prism_native_check() {
                 if(got[i]!=expected[i])throw std::runtime_error("Roots Prism packed CUDA/reference mismatch");
         };
         reference(nc);launch(nc,nullptr);compare(nc);
+        // Odd column tails must match the original projection exactly.
+        if(type==143)roots_prism_cuda::project<143,2><<<dim3((nr+3)/4,(nc+1)/2),128>>>(dw,a,dy,kblocks,nr,nc,nullptr,nullptr,0,roots_prism_partial_view{});
+        else roots_prism_cuda::project<142,2><<<dim3((nr+3)/4,(nc+1)/2),128>>>(dw,a,dy,kblocks,nr,nc,nullptr,nullptr,0,roots_prism_partial_view{});
+        compare(nc);
+        // Partial integer reuse with changed scales: a twofold input
+        // scaling retains Q8 codes but must double the computed output.
+        roots_prism_partial_view p{};
+        p.blocks=4;p.slots=4;p.rows=nr;
+        p.keys=static_cast<uint32_t*>(alloc.get(p.blocks*p.slots*128));
+        p.valid=static_cast<uint32_t*>(alloc.get(p.blocks*p.slots*4));
+        p.state=static_cast<uint32_t*>(alloc.get(p.blocks*8));
+        p.dots=static_cast<int16_t*>(alloc.get(p.blocks*p.slots*nr*4*sizeof(int16_t)));
+        p.counters=static_cast<uint64_t*>(alloc.get(16));
+        CUDA_CHECK(cudaMemset(p.valid,0,p.blocks*p.slots*4));
+        CUDA_CHECK(cudaMemset(p.counters,0,16));
+        for(int pass=0;pass<3;++pass){
+            if(pass==1)for(int i=0;i<nx;++i)x[i]*=2.f;
+            if(pass==2)x[1]+=2.f;
+            CUDA_CHECK(cudaMemcpy(dx,x.data(),size_t(nx)*4,cudaMemcpyHostToDevice));
+            reference(1);
+            roots_prism_cuda::pack<<<dim3(kblocks,1),128>>>(dx,a,kblocks*4,1,nullptr);
+            roots_prism_cuda::partial_lookup<<<p.blocks,32>>>(a,p,nullptr);
+            if(type==143)roots_prism_cuda::project<143,1,true><<<dim3((nr+3)/4,1),128>>>(dw,a,dy,kblocks,nr,1,nullptr,nullptr,0,p);
+            else roots_prism_cuda::project<142,1,true><<<dim3((nr+3)/4,1),128>>>(dw,a,dy,kblocks,nr,1,nullptr,nullptr,0,p);
+            compare(1);
+        }
+        uint64_t partial_counts[2]{};
+        CUDA_CHECK(cudaMemcpy(partial_counts,p.counters,16,cudaMemcpyDeviceToHost));
+        if(partial_counts[0]!=12||partial_counts[1]!=7)
+            throw std::runtime_error("Roots Prism partial reuse and changed-key check failed");
+        x[1]-=2.f;for(int i=0;i<nx;++i)x[i]*=0.5f;
+        CUDA_CHECK(cudaMemcpy(dx,x.data(),size_t(nx)*4,cudaMemcpyHostToDevice));
+        // Fused FWHT/Q8 path must preserve the intermediate F32 output
+        // and every packed activation word relative to separate preparation.
+        constexpr int N=128;constexpr int fwrows=5;
+        auto* fy=static_cast<float*>(alloc.get(N*fwrows*4));
+        auto* fa=static_cast<roots_prism_cuda::Activation*>(alloc.get(fwrows*N/32*sizeof(roots_prism_cuda::Activation)));
+        auto* separate=static_cast<roots_prism_cuda::Activation*>(alloc.get(fwrows*N/32*sizeof(roots_prism_cuda::Activation)));
+        roots_prism_cuda::fwht_pack<N><<<2,128>>>(dx,fy,fa,fwrows,1.f/sqrtf(float(N)));
+        roots_prism_cuda::pack<<<fwrows,128>>>(fy,separate,fwrows*N/32,1,nullptr);
+        std::vector<uint8_t> fused_bytes(fwrows*N/32*sizeof(roots_prism_cuda::Activation)),separate_bytes(fused_bytes.size());
+        CUDA_CHECK(cudaMemcpy(fused_bytes.data(),fa,fused_bytes.size(),cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(separate_bytes.data(),separate,separate_bytes.size(),cudaMemcpyDeviceToHost));
+        if(fused_bytes!=separate_bytes)throw std::runtime_error("Roots Prism fused activation packing mismatch");
         // Same generic RAX record lookup/save and CUDA hit state as the live host.
         using namespace roots::rax2::generic_memo;
         constexpr unsigned slots=4,stride=header_words+nx+nr;
