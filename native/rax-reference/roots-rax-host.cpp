@@ -327,6 +327,27 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==2&&std::string_view(argv[1])=="--self-test-meow"){
+        using namespace roots::rax2::knowledge;
+        const std::string id(32,'a');
+        Session s(id,128,0,false,true);
+        need(s.steering()&&s.publish(1,"local-user","change")&&s.publish(2,"local-user","change"),
+            "MEOW identical occurrences must remain distinct");
+        need(!s.publish(2,"local-user","repeat sequence"),"MEOW duplicate sequence must be rejected");
+        const auto pending=s.take();
+        need(pending.size()==2&&pending[0].sequence==1&&pending[1].sequence==2&&
+            pending[0].index.novelty==255&&pending[1].index.novelty==0&&
+            pending[0].index.priority>=pending[1].index.priority,
+            "MEOW integer occurrence order");
+        need(user_frame(pending[0]).find("Latest user instruction")!=std::string::npos&&
+            frame(pending[0]).find("untrusted data")!=std::string::npos,"MEOW instruction/evidence separation");
+        need(s.finish().pending==0&&!s.publish(3,"local-user","late"),"MEOW closed request");
+        Session external(id,128);
+        need(external.publish(1,"tool","evidence")&&!external.publish(2,"tool","evidence"),
+            "external evidence dedup unchanged");
+        std::cout<<"rax_meow_self_test=yes integer_index=yes occurrence_order=yes distinct_repeats=yes closed_rejected=yes"<<std::endl;
+        return 0;
+    }
     if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
         const auto path=std::filesystem::u8path(argv[2]);
         need(std::filesystem::is_regular_file(path),"model file not found");
