@@ -323,7 +323,7 @@ class ResidentModel {
     }
     roots::rax2::persist::OperationOwnerRef operation_owner_ref_;
     std::filesystem::path operation_owner_root_;
-    bool operation_owner_explicit_=false,operation_owner_compacted_=false;
+    bool operation_owner_explicit_=false,operation_owner_resized_=false;
     std::filesystem::path operation_import_archive_;
     std::string operation_family_identity_;
     unsigned operation_import_slots_=0;
@@ -481,7 +481,7 @@ class ResidentModel {
     // are not owner identity. Existing archive IDs remain unchanged.
     void select_operation_owner(const char* selection,const llama_model_params& mp,unsigned context,
             std::size_t stride,unsigned& slots,std::uint64_t available,bool memory_known,
-            bool explicit_budget,std::uint64_t budget){
+            bool explicit_budget,std::uint64_t budget,bool adaptive_growth){
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
         namespace persist=roots::rax2::persist;
         namespace fs=std::filesystem;
@@ -608,13 +608,48 @@ class ResidentModel {
                 try{
                     chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
                         stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
-                    operation_owner_compacted_=true;
+                    operation_owner_resized_=true;
                     path=persist::operation_archive_path(operation_owner_root_,chosen);
                 }catch(const std::exception& ex){
                     // A failed automatic migration must not replace the
                     // live owner or prevent it from running if RAM permits.
                     if(override_cap)throw;
                     std::cerr<<"rax_operation_compact_deferred=yes reason="<<ex.what()<<std::endl;
+                }
+            }else if(adaptive_growth&&!explicit_budget&&!override_cap&&memory_known&&fs::is_regular_file(path)){
+                // A saturated owner must acquire new capacity, not erase
+                // the learned computations on every request. Reserve half
+                // of measured post-expert headroom for other runtime use.
+                namespace om=roots::rax2::operation_memo;
+                const auto count=std::uint64_t(chosen.slots)*catalog_.specs.size();
+                // Close the read-only inventory handle before the Windows
+                // migration opens its exclusive archive writer handle.
+                const auto inventory=[&]{
+                    persist::LegacyOperations index(path,catalog_.file_bytes,count,stride);
+                    return index?index.inventory(0,count):persist::LegacyOperations::IndexReport{};
+                }();
+                const auto maximum=om::slots_for(available/2,catalog_.specs.size(),stride/4);
+                auto grown=om::growth_slots(chosen.slots,maximum,inventory.indexed,count);
+                // Do not replace or trust an unrelated capacity sibling.
+                // Find a fresh nearby geometry if an old sibling exists.
+                while(grown>chosen.slots&&fs::exists(persist::operation_archive_path(
+                    operation_owner_root_,{chosen.identity,grown,chosen.compatibility})))--grown;
+                if(grown>chosen.slots){
+                    std::vector<std::pair<unsigned,unsigned>> record_geometry;
+                    for(const auto& spec:catalog_.specs)record_geometry.emplace_back(
+                        unsigned(spec.ready_plan.input_bytes/4),unsigned(spec.ready_plan.id_bytes/4));
+                    const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
+                    try{
+                        chosen=persist::grow_operation_owner(operation_owner_root_,chosen,grown,catalog_.specs.size(),
+                            stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
+                        operation_owner_resized_=true;
+                        path=persist::operation_archive_path(operation_owner_root_,chosen);
+                    }catch(const std::exception& ex){
+                        std::cerr<<"rax_operation_growth_deferred=yes reason="<<ex.what()<<std::endl;
+                    }
+                }else if(inventory.indexed>=count-count/4){
+                    std::cout<<"rax_operation_growth_deferred=yes reason=ram_headroom current_slots="<<chosen.slots
+                        <<" maximum_slots="<<maximum<<" indexed="<<inventory.indexed<<std::endl;
                 }
             }
         }
@@ -963,11 +998,10 @@ public:
                     catalog_.specs.size(),stride,capacity,!measured_adaptive);
                 auto slots=fit.slots;
 #ifdef _WIN32
-                select_operation_owner(selection,mp,capacity,stride*4,slots,available,memory.ram_valid,setting!=nullptr,limit);
+                select_operation_owner(selection,mp,capacity,stride*4,slots,available,memory.ram_valid,setting!=nullptr,limit,measured_adaptive);
 #endif
                 catalog_.operation_memo_target_slots=fit.target_slots;
-                catalog_.operation_memo_pressure_limited=fit.pressure_limited||(memory.ram_valid&&
-                    std::uint64_t(slots)*stride*4*catalog_.specs.size()>allowance);
+                catalog_.operation_memo_pressure_limited=slots<fit.target_slots;
                 if(!slots){
                     throw std::runtime_error("operation memo budget cannot hold one record per projection; increase memo MiB");
                 }else{
@@ -980,7 +1014,8 @@ public:
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
                         <<" adaptive_allowance_bytes="<<allowance
-                        <<" budget_policy="<<(measured_adaptive?"adaptive_context_headroom":"fixed_owner_bytes")
+                        <<" growth_allowance_bytes="<<(measured_adaptive?available/2:0)
+                        <<" budget_policy="<<(measured_adaptive?"bootstrap_then_occupancy_growth":"fixed_owner_bytes")
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
@@ -1140,7 +1175,10 @@ public:
                     }
                 }
                 const auto* restore_setting=std::getenv("ROOTS_RAX_OPERATION_RESTORE_MIB");
-                const auto requested_restore=restore_setting?policy::parse_memo_mib(restore_setting):1024*policy::mib;
+                // The allocated owner is already RAM-budgeted. Restore every
+                // retained record by default; a 1 GiB read cap would hide
+                // the extra records after a successful growth migration.
+                const auto requested_restore=restore_setting?policy::parse_memo_mib(restore_setting):0;
                 const auto restore_budget=records&&!explicit_owner&&!operation_owner_explicit_&&!routed_startup_verification_&&requested_restore?
                     requested_restore:UINT64_MAX;
                 persistent_=std::make_unique<roots::rax2::persist::Store>(
@@ -1153,7 +1191,7 @@ public:
                     // Store has opened the existing header and geometry.
                     // Only metadata changes; no replay, extra restore
                     // pass, or build approval.
-                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_||operation_owner_compacted_);
+                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_||operation_owner_resized_);
                     std::cout<<"rax_operation_owner_pinned=yes build_independent=yes archive="<<persistent_->archive_path()<<std::endl;
                 }
                 if(!operation_alias.empty()){

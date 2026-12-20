@@ -366,7 +366,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=all_retained_records full_table_policy=protect_observed_and_reused overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=all_retained_records full_table_policy=preserve_existing grow_owner=on_next_startup overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -663,13 +663,14 @@ public:
                         learned=operation_turn_;
                     }
                 }
-                if(request_active_&&record<catalog_.operation_memo_slots&&persistent_&&!operation_persisted_.empty()){
+                if(request_active_&&record<catalog_.operation_memo_slots&&persistent_&&!operation_persisted_.empty()&&
+                    persistent_->operation_restore_report().deferred==0){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
-                    // Every successfully admitted result is numerical work
-                    // actually executed by the GPU. Keep it across sessions,
-                    // whether it came from prefill, decode, an empty slot or
-                    // a cold replacement. The existing asynchronous writer
-                    // owns immutable snapshots; no disk wait on this path.
+                    // Every retained exact result is numerical work
+                    // actually executed by the GPU. Do not overwrite an
+                    // unseen disk slot when a diagnostic partial restore
+                    // was explicitly requested. Ordinary owners restore
+                    // fully. The writer owns immutable snapshots.
                     if(!memo_hit)operation_persisted_[index]=0;
                     if(!operation_persisted_[index]){
                         dirty_records_.insert(index);
