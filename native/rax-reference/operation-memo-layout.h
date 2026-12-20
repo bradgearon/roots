@@ -24,25 +24,12 @@ inline constexpr unsigned scan_resistant_admission=4;
 inline constexpr unsigned lookup_only_admission=5;
 inline constexpr unsigned prefill_admission=6;
 inline constexpr unsigned preserve_ways=32;
-// Learn the beginning of a new continuation without disabling exact
-// lookup or flooding the archive during long, mostly unique decodes.
-inline constexpr unsigned decode_learning_tokens=32;
-inline constexpr std::size_t decode_learning_prefix_bytes=16ull*1024*1024;
-inline constexpr std::size_t decode_learning_tail_bytes=32ull*1024*1024;
-inline unsigned decode_admission_mode(unsigned token,bool lookup_only)noexcept{
-    if(token<decode_learning_tokens)return adaptive_admission;
-    return lookup_only?lookup_only_admission:scan_resistant_admission;
-}
-// A cold replacement is as eligible as an empty slot: a saturated
-// archive must still learn new exact keys. The kernel has already
-// protected observed/repeated records when selecting a victim.
-inline bool novel_decode_persistence(bool complete_restore,bool prefill,bool hit,
-        unsigned token,std::size_t stride,std::size_t prefix_bytes,std::size_t tail_bytes)noexcept{
-    if(!complete_restore||prefill||hit||!stride)return false;
-    const bool prefix=token<decode_learning_tokens;
-    const auto used=prefix?prefix_bytes:tail_bytes;
-    const auto limit=prefix?decode_learning_prefix_bytes:decode_learning_tail_bytes;
-    return used<=limit&&stride<=limit-used;
+// Production learns actual completed projections throughout prefill
+// and decode. Reuse the existing full-neighborhood admission mode:
+// empty slots first, otherwise replace only cold/unobserved records.
+// No token-position window, miss streak, or hash sampling gate.
+inline constexpr unsigned live_admission_mode(bool request_active)noexcept{
+    return request_active?prefill_admission:0u;
 }
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.

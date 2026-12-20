@@ -134,22 +134,19 @@ int main()try{
             }
             need(admitted>350&&admitted<700);
             need(probe_width(b,64,scan_resistant_admission)==32);
-            // A full archive can learn a cold replacement in the
-            // continuation prefix, without evicting proven repeat hits.
-            need(decode_admission_mode(0,true)==adaptive_admission);
-            need(decode_admission_mode(31,true)==adaptive_admission);
-            need(decode_admission_mode(32,true)==lookup_only_admission);
-            need(decode_admission_mode(32,false)==scan_resistant_admission);
-            need(adaptive_slot(b,4,4,4,scores,25)==1);
-            constexpr std::size_t stride=24612;
-            need(novel_decode_persistence(true,false,false,0,stride,0,0));
-            need(novel_decode_persistence(true,false,false,31,stride,decode_learning_prefix_bytes-stride,0));
-            need(!novel_decode_persistence(true,false,false,31,stride,decode_learning_prefix_bytes-stride+1,0));
-            need(novel_decode_persistence(true,false,false,32,stride,decode_learning_prefix_bytes,0));
-            need(!novel_decode_persistence(true,false,false,32,stride,0,decode_learning_tail_bytes));
-            need(!novel_decode_persistence(false,false,false,0,stride,0,0));
-            need(!novel_decode_persistence(true,true,false,0,stride,0,0));
-            need(!novel_decode_persistence(true,false,true,0,stride,0,0));
+            // The production policy never switches to lookup-only
+            // after a cold streak, even late in a long generation.
+            need(live_admission_mode(false)==0);
+            for(unsigned token=0;token<8192;++token)
+                need(live_admission_mode(true)==prefill_admission);
+            // Empty space and cold replacements are eligible regardless
+            // of the incoming key's admission rank.
+            need(adaptive_slot(b,4,4,3,scores,1,true)==3);
+            need(adaptive_slot(b,4,4,4,scores,1,true)==1);
+            for(auto& score:scores)score=observed_bit|1;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==4);
+            scores[2]=age_step|20;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==2);
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";
