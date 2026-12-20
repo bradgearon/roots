@@ -1,0 +1,55 @@
+# Live MEOW rooms — first network increment
+
+The desktop's authenticated Lotus registry allocates the same canonical
+`root://id/<leader-pin>/lotus/<id>` address as cognitive Lotus work. The
+room is a distinct operation namespace on that address, not an ordinary
+cognitive job. Grant only selected bound identities. Knowledge exchange,
+a room address, and pairing alone do not grant room access.
+
+1. Start the Roots desktop host and bind the Android Roots client.
+2. Use the existing **authenticated loopback** administration API (the
+   configured host port and X-SixStars-Token) to POST
+   `/api/tree/v1/lotus/cognitive/rooms/register` with JSON:
+   `{"title":"Development","members":["<phone encounter identity>"],"encounter":true}`.
+   Use encounter=false and the corresponding private Mesh pin for a
+   private-Mesh binding. Response includes address, title and directory.
+3. Build roots and roots-rax-host, and rebuild the managed host and Android
+   app from this branch. Start one resident console with:
+   ```powershell
+   roots.exe run --model $model --meow --room-dir $room.directory --elastic-kv --context 8192 --attention mesh
+   ```
+   Here $room is the parsed registration response. Existing --fabric-observe
+   may be used independently; --web-auto is deliberately incompatible.
+4. Open Roots > Live Rooms, select the bound leader and granted room, or
+   paste its address. Send a message while idle and another during a long
+   generation. The console submits remote messages via the same native
+   pipe writer and MEOW steering protocol as local input. No second model.
+5. Disconnect/reconnect. The phone reloads the latest bounded transcript
+   snapshot. Closing the phone does not stop the desktop model. Closing
+   the console closes this room; register a new room for another process.
+
+The bridge is a private owner-local mailbox, not the general-purpose GPU
+Fabric event ring. It keeps a bounded 64 KiB transcript tail and samples it
+at up to 10 Hz, with a heartbeat. Android requests snapshots once per
+second while foregrounded via existing Axon control routing. This is not
+persistent full-duplex transport, a durable full history, a shared KV
+archive, or measured token-stream performance. A Received receipt proves
+mailbox admission only; the console reports applied MEOW updates using its
+existing native receipts. Claimed inputs are never silently replayed after
+an uncertain crash. Retry a failed network send with the same request ID.
+A maximum of eight queued messages and 1024 retained receipts per room is
+enforced. Stop the console before archiving its private room directory.
+New room registration is deliberately owner-local; no arbitrary path or
+model executable is accepted over Mesh. Removing the local room.json
+stops further native mailbox consumption; binding checks also gate every
+remote call. Already admitted native work cannot be recalled.
+
+Qualification: confirm ungranted bound peer cannot list/open/send, spoofed
+leader fails, identical request ID is idempotent, differing text conflicts,
+idle and live messages reach the same process, late steering is reported,
+phone disconnect does not stop inference, and stale heartbeat reports
+Disconnected. Test Unicode and concurrent senders. The first increment
+does not implement automatic multi-model participation, desktop GUI room
+registration, persisted Android address index, or cellular routing beyond
+the existing authorized Mesh routes. Windows native, managed and Android
+build/device qualification is required.

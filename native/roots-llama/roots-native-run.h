@@ -41,7 +41,7 @@ static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const cha
     return n;
 }
 struct Options {
-    fs::path model,host,fabric_observe,web_spool;
+    fs::path model,host,fabric_observe,web_spool,room_dir;
     bool web_auto=false;
     unsigned fabric_interval_ms=2000;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
@@ -55,6 +55,7 @@ static void help(){
         <<"  --meow: docked interactive input; send user updates during generation\n"
         <<"  --web-spool DIR [--web-auto]: native /search and /fetch, optional model-initiated web requests\n"
         <<"  --fabric-observe FILE --fabric-interval-ms N: bounded local Fabric JSONL observations (MEOW chat only)\n"
+        <<"  --room-dir DIR: attach to an owner-registered live Lotus room (MEOW chat)\n"
         <<"  --meow-think: experimental bounded internal thoughts (requires --meow)\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
@@ -85,6 +86,7 @@ static Options parse(int argc,wchar_t** argv){
         };
         if(key==L"--model")o.model=value();
         else if(key==L"--host")o.host=value();
+        else if(key==L"--room-dir"){o.room_dir=value();if(o.room_dir.empty())throw std::runtime_error("empty room directory");}
         else if(key==L"--web-spool"){o.web_spool=value();if(o.web_spool.empty())throw std::runtime_error("empty web spool");}
         else if(!assigned&&key==L"--web-auto")o.web_auto=true;
         else if(key==L"--fabric-observe"){o.fabric_observe=value();if(o.fabric_observe.empty())throw std::runtime_error("empty Fabric observation path");}
@@ -136,6 +138,7 @@ static Options parse(int argc,wchar_t** argv){
     }
     if((!o.web_spool.empty()&&(!o.meow||o.mode!=L"chat"))||(o.web_auto&&o.web_spool.empty()))throw std::runtime_error("web operations require --meow chat and --web-spool DIR");
     if(!o.fabric_observe.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--fabric-observe requires --meow and chat mode");
+    if(!o.room_dir.empty()&&(!o.meow||o.mode!=L"chat"||o.web_auto))throw std::runtime_error("--room-dir requires MEOW chat without --web-auto");
     if(o.meow_think&&!o.meow)throw std::runtime_error("--meow-think requires --meow");
     if(o.model.empty())throw std::runtime_error("--model GGUF or RootsMap is required");
     if(o.interactive&&(o.has_prompt||o.benchmark))throw std::runtime_error("--interactive conflicts with --prompt or --benchmark");

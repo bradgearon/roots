@@ -169,7 +169,9 @@ static bool web_poll(const fs::path& spool,MeowWebJob& job){
        (!prefix(text,"OK\n")&&!prefix(text,"ERROR\n")))text="ERROR\nInvalid web response";
     job.result=std::move(text);job.ready=true;return true;
 }
+#include "roots-meow-room.h"
 static void meow_console(Child& child,Options& o,unsigned cap){
+    MeowRoom room(o.room_dir);
     MeowDock dock;child.docked=true;
     struct Restore{Child& c;~Restore(){c.docked=false;}} restore{child};
     const unsigned user_reserve=std::min(512u,cap/4);
@@ -310,6 +312,8 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         }else start(line);
     };
     auto redraw=Clock::now();bool dirty=true;
+    auto room_due=Clock::now(),room_heartbeat=Clock::now();
+    bool room_dirty=true;
     while(!exit){
         std::string chunks,error;Fields result;std::vector<std::uint64_t> acks;
         bool done=false,fatal=false;
@@ -415,6 +419,28 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             if(k.uChar.UnicodeChar>=32&&edit.size()<16384)edit+=k.uChar.UnicodeChar;
         }
         const auto now=Clock::now();
+        if(room.enabled()&&!exit&&!exit_after&&now>=room_due){
+            room_due=now+std::chrono::milliseconds(100);
+            // The console remains the sole pipe writer. Remote text never
+            // enters the local slash-command dispatcher.
+            if(!busy||updates.size()<64){
+                auto incoming=room.take();
+                if(!incoming.empty()){
+                    if(busy){
+                        const auto seq=++sequence;
+                        child.send("steer "+request_id+" "+std::to_string(seq)+" "+hex(incoming));
+                        updates.emplace_back(seq,incoming);
+                        append("\n\nRemote (update "+std::to_string(seq)+") > "+incoming+"\n\nAssistant > ");
+                    }else start(incoming);
+                    dirty=true;
+                }
+            }
+            room_dirty=room_dirty||dirty;
+            if(room_dirty||now>=room_heartbeat){
+                room.publish(transcript,busy);
+                room_dirty=false;room_heartbeat=now+std::chrono::seconds(1);
+            }
+        }
         if(!exit&&fabric_enabled&&now>=fabric_poll){
             fabric.poll(o.fabric_observe);
             fabric_poll=now+std::chrono::milliseconds(250);
@@ -466,9 +492,11 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             fabric_due=now+std::chrono::milliseconds(o.fabric_interval_ms);
             dirty=true;
         }
+        room_dirty=room_dirty||dirty;
         if(dirty&&now>=redraw){dock.draw(transcript,edit,busy,unsigned(updates.size()),applied,scroll);redraw=now+std::chrono::milliseconds(40);dirty=false;}
         if(!exit)WaitForSingleObject(dock.in,15);
     }
+    room.finish(transcript);
     // Return to normal screen; transcript is available there after exit.
     dock.write(L"\x1b[0m\x1b[?25h\x1b[?1049l");dock.active=false;
     SetConsoleMode(dock.in,dock.im);SetConsoleMode(dock.out,dock.om);

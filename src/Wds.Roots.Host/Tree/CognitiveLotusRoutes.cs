@@ -26,6 +26,7 @@ internal static class CognitiveLotusRoutes
                 invocation.HttpContext.Request.Headers.ContainsKey("Referer"))return Results.StatusCode(403);
             return await next(invocation);
         });
+        routes.MapPost("/rooms/register",(LiveRoomRegistration request)=>Results.Json(mesh().RegisterLiveRoom(request)));
         routes.MapGet("/status",()=>Results.Json(mesh().CognitiveStatus()));
         routes.MapGet("/intelligence-mappings",()=>Results.Json(mesh().GetIntelligenceMappings()));
         routes.MapPost("/intelligence-mappings",(IntelligenceMappings mappings)=>Results.Json(mesh().SetIntelligenceMappings(mappings)));
