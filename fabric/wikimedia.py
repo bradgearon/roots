@@ -5,6 +5,9 @@ import sys
 import time
 import urllib.request
 
+# Explicit UTF-8 even when stdout is redirected into Windows PowerShell.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 p = argparse.ArgumentParser()
 p.add_argument("--contact", required=True, help="Contact identifier for Wikimedia User-Agent")
 p.add_argument("--limit", type=int, default=0)
