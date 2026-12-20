@@ -27,12 +27,8 @@ class MappedExecutor final:public Executor {
     std::uint64_t operation_stores_=0,operation_admission_rejections_=0;
     std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
     bool memo_prefill_=false;
-    unsigned cold_decode_tokens_=0,decode_admission_clock_=0;
+    unsigned cold_decode_tokens_=0;
     std::uint64_t token_memo_hits_before_=0;
-    bool lookup_only_token_=false,adaptive_store_=false;
-    unsigned decode_prefix_tokens_=0;
-    std::size_t decode_prefix_disk_bytes_=0;
-    bool decode_prefix_disk_allowed_=false;
      bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
     const void* prepared_data_=nullptr;
@@ -370,7 +366,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=adaptive_cross_request decode_full_table_admission=one_in_eight_candidates disk_admission=prefill_or_exact_reuse overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=all_retained_records full_table_policy=protect_observed_and_reused overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -405,8 +401,6 @@ public:
         token_operation_memo_=roots::rax2::operation_memo::use_exact_memo(
             operation_records_!=nullptr,request_active_,qualification_memo_);
         token_memo_hits_before_=operation_hits_;
-        lookup_only_token_=token_operation_memo_&&request_active_&&!memo_prefill_&&adaptive_store_&&
-            cold_decode_tokens_>=8&&(++decode_admission_clock_%16)!=0;
         if(roots::rax2::cognition::active)cognition_events_.assign(catalog_.specs.size(),SIZE_MAX);
     }
     void execute(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p)override{
@@ -499,9 +493,7 @@ public:
             rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
                 operation_layer_bytes_,catalog_.operation_memo_slots,
                 operation_scores_?operation_scores_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
-                request_active_?(memo_prefill_?roots::rax2::operation_memo::prefill_admission:
-                    lookup_only_token_?roots::rax2::operation_memo::lookup_only_admission:
-                    roots::rax2::operation_memo::scan_resistant_admission):0u,
+                roots::rax2::operation_memo::live_admission_mode(request_active_),
                 operation_fingerprints_?operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots):nullptr,
                 operation_layer_bytes_/catalog_.operation_memo_slots/4};
             ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
@@ -660,11 +652,9 @@ public:
                         else{++restored_operation_overwrites_;restored_record_slots_[index]=0;}
                     }
                 }
-                bool newly_occupied=false;
                 if(request_active_&&record<catalog_.operation_memo_slots&&!operation_slot_turn_.empty()){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
                     auto& learned=operation_slot_turn_[index];
-                    newly_occupied=!memo_hit&&learned==UINT64_MAX;
                     if(memo_hit){
                         if(learned&&learned!=UINT64_MAX&&learned<operation_turn_)++prior_turn_hits_;
                     }else{
@@ -675,22 +665,15 @@ public:
                 }
                 if(request_active_&&record<catalog_.operation_memo_slots&&persistent_&&!operation_persisted_.empty()){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
-                    if(!memo_hit){
-                        // Drop stale unsnapshotted dirty markers, not the
-                        // older disk payload. Only proven reuse replaces it.
-                        dirty_records_.erase(index);
-                        operation_persisted_[index]=0;
-                    }
-                    // Keep a small prefix of novel generated branches.
-                    // Only truly empty slots of a fully restored archive
-                    // qualify; no cold disk record is displaced by this.
-                    const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
-                    constexpr std::size_t prefix_budget=8ull*1024*1024;
-                    const bool prefix=decode_prefix_disk_allowed_&&!memo_prefill_&&newly_occupied&&
-                        decode_prefix_tokens_<32&&stride<=prefix_budget-decode_prefix_disk_bytes_;
-                    if((memo_hit||memo_prefill_||prefix)&&!operation_persisted_[index]){
-                        dirty_records_.insert(index);operation_persisted_[index]=1;
-                        if(prefix)decode_prefix_disk_bytes_+=stride;
+                    // Every successfully admitted result is numerical work
+                    // actually executed by the GPU. Keep it across sessions,
+                    // whether it came from prefill, decode, an empty slot or
+                    // a cold replacement. The existing asynchronous writer
+                    // owns immutable snapshots; no disk wait on this path.
+                    if(!memo_hit)operation_persisted_[index]=0;
+                    if(!operation_persisted_[index]){
+                        dirty_records_.insert(index);
+                        operation_persisted_[index]=1;
                     }
                 }
                 if(request_active_&&!memo_hit){
@@ -735,9 +718,8 @@ public:
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=catalog_.specs.size();
         if(request_active_&&!memo_prefill_&&token_operation_memo_){
-            if(decode_prefix_tokens_<32)++decode_prefix_tokens_;
             if(operation_hits_!=token_memo_hits_before_){
-                cold_decode_tokens_=decode_admission_clock_=0;
+                cold_decode_tokens_=0;
             }else if(cold_decode_tokens_<8)++cold_decode_tokens_;
         }
         // Publish retired records immediately, including prefill. Only
@@ -1023,18 +1005,7 @@ public:
         request_active_=true;
         ++operation_turn_;
         memo_prefill_=true;
-        cold_decode_tokens_=decode_admission_clock_=0;
-        decode_prefix_tokens_=0;decode_prefix_disk_bytes_=0;
-        decode_prefix_disk_allowed_=persistent_&&
-            persistent_->operation_restore_report().deferred==0&&
-            persistent_->operation_restore_report().rejected==0&&
-            persistent_->operation_restore_report().unreadable_index_words==0&&
-            persistent_->operation_restore_report().indexed==persistent_->op_restored();
-        const auto* store=std::getenv("ROOTS_RAX_ADAPTIVE_MEMO_STORE");
-        const auto* verify=std::getenv("ROOTS_RAX_VERIFY_STARTUP");
-        adaptive_store_=catalog_.elastic_workers&&(!store||std::string_view(store)!="0")&&
-            !(verify&&std::string_view(verify)=="1")&&!roots::rax2::cognition::active&&
-            !roots::rax2::cognition::bridges::capture_enabled();
+        cold_decode_tokens_=0;
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);
