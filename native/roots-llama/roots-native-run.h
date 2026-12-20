@@ -107,7 +107,7 @@ static Options parse(int argc,wchar_t** argv){
     return o;
 }
 static void print_options(const Options& o){
-    std::cout<<" ROOTS / options  |  mode="<<(o.interactive?"interactive":o.benchmark?"benchmark":"prompt")
+    std::cout<<" ROOTS / options  |  mode="<<(o.meow?"meow":o.interactive?"interactive":o.benchmark?"benchmark":"prompt")
         <<"  |  context="<<o.context<<"  |  elastic_kv="<<(o.elastic?"yes":"no")
         <<"  |  prompt_mode="<<utf8(o.mode)<<"  |  explicit_prompt="<<(o.has_prompt?"yes":"no")
         <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())<<"\n"<<std::flush;
@@ -549,6 +549,17 @@ static int fixture(int argc,wchar_t** argv){
     while(std::getline(std::cin,s)){
         if(s=="quit")return 0;
         if(s=="status"){std::cout<<"rax_api_status context_capacity=8192 requests=1"<<std::endl;continue;}
+        if(prefix(s,"live_steer ")){
+            const std::string id(32,'1');
+            if(s!="live_steer "+id+" 512 stream_chat 0 "+hex("first"))return 4;
+            std::cout<<"rax_api_delta content_hex="<<hex("before ")<<std::endl;
+            std::string update;
+            if(!std::getline(std::cin,update)||update!="steer "+id+" 1 "+hex("change"))return 5;
+            std::cout<<"rax_meow_applied sequence=1 revision=8 origin=4 activation=255 novelty=255 priority=255"<<std::endl;
+            std::cout<<"rax_api_delta content_hex="<<hex("after")<<std::endl;
+            std::cout<<"rax_api_result generated=2 content_hex="<<hex("before after")
+                <<" stopped=yes knowledge_receipts=1:4:4:1:fixture"<<std::endl;continue;
+        }
         if(s=="stream_chat 0 "+hex("say \"hello\"")){
             std::cout<<"rax_api_delta content_hex=e697"<<std::endl;
             std::cout<<"rax_api_delta content_hex=a5"<<std::endl;
@@ -576,6 +587,9 @@ static int self_test(){
         L"--mesh-tma",L"--mesh-tma-mma",L"auto",L"--kv-index",L"--kv-canonical",L"--segment-memo-mib",L"128",L"--no-async-operation-restore"})
         throw std::runtime_error("native runtime option forwarding regression");
     const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
+    const auto meow=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow"});
+    if(!meow.interactive||!meow.meow||meow.runtime_args!=std::vector<std::wstring>{L"--meow"})
+        throw std::runtime_error("native MEOW option regression");
     if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--check-model"}).check_model)
         throw std::runtime_error("native model diagnostic option regression");
     // No CUDA/model loading needed to qualify actual Windows file access.
@@ -623,11 +637,22 @@ static int self_test(){
         const auto reply=child.receive("rax_api_result",[&](const std::string& chunk){got+=chunk;});
         if(got!="\xe6\x97\xa5"||unhex(get(reply,"content_hex"))!=got||u64(reply,"generated")!=1)
             throw std::runtime_error("native streaming pipe regression");
+        const std::string id(32,'1');
+        child.send("live_steer "+id+" 512 stream_chat 0 "+hex("first"));
+        std::string changed;unsigned applied=0;
+        const auto steered=child.receive_events("rax_api_result",[&](const std::string& chunk){
+            changed+=chunk;
+            if(changed=="before ")child.send("steer "+id+" 1 "+hex("change"));
+        },[&](const std::string& event){
+            if(prefix(event,"rax_meow_applied "))applied=unsigned(u64(fields(event),"sequence"));
+        });
+        if(changed!="before after"||applied!=1||get(steered,"knowledge_receipts")!="1:4:4:1:fixture")
+            throw std::runtime_error("native MEOW wire regression");
         child.send("status");
         if(u64(child.status("rax_api_status"),"requests")!=1)throw std::runtime_error("native status pipe regression");
         if(child.close()!=0)throw std::runtime_error("native graceful shutdown regression");
     }
     std::error_code ignored;fs::remove(log_path,ignored);
-    std::cout<<"roots_native_run_self_test=yes cpp_only=yes argument_parity=yes history_wire=yes native_pipe=yes graceful_shutdown=yes\n";return 0;
+    std::cout<<"roots_native_run_self_test=yes cpp_only=yes argument_parity=yes history_wire=yes native_pipe=yes meow_wire=yes graceful_shutdown=yes\n";return 0;
 }
 } // namespace native_run
