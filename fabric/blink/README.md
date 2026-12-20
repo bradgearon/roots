@@ -133,3 +133,51 @@ display refresh or presentation feedback. Close the window to stop.
 This proves the intended resource handoff outside Chromium; the executable
 has not been compiled or validated on Windows here. The browser still does
 not import these textures.
+
+## 7. Launch-controlled native renderer baseline (existing Chromium build)
+
+Use the output directory you already compiled. Do not reconfigure GN or
+clean it. Close Content Shell before rebuilding.
+
+    cd U:\roots
+    git fetch origin
+    git switch feature/roots-blink
+    git pull --ff-only
+    python fabric/blink/direct-render.py U:\chromium\src
+    cd U:\chromium\src
+    autoninja -C out/RootsMini content_shell
+
+The patch modifies only ShellMainDelegate and the GPU raster buffer provider,
+preserving all existing changes elsewhere. It fails before writes if anchors
+are missing. Remove it with direct-render.py <src> --remove.
+
+    .\out\RootsMini\content_shell.exe --remote-debugging-port=9225 https://en.wikipedia.org/
+    .\out\RootsMini\content_shell.exe --roots-render=gpu --remote-debugging-port=9225 https://en.wikipedia.org/
+    .\out\RootsMini\content_shell.exe --roots-render=graphite --remote-debugging-port=9225 https://en.wikipedia.org/
+
+Run one at a time. No flag leaves stock backend selection. gpu requests
+Chromium GPU raster; graphite also requests Skia Graphite. Driver/device
+support and explicit disable switches still take precedence. These are
+existing Chromium backends, NOT the Roots CUDA renderer. GPU raster may
+already be enabled by default. To try Graphite before rebuilding, use
+--enable-gpu-rasterization --enable-skia-graphite directly.
+
+From Roots in another terminal:
+
+    python -m pip install websocket-client
+    python fabric/blink/gpu-info.py --output gpu-info.json
+    python fabric/blink/measure.py --seconds 30 --output page.json
+
+Verify featureStatus and auxAttributes; do not assume a requested backend
+was selected. Add --trace-startup=cc,gpu,viz,blink --trace-startup-duration=30
+--trace-startup-format=json --trace-startup-file=U:\roots-render-trace.json
+to see RootsRender.GpuTilePlayback (CPU submission, not completed GPU work).
+The native GPU raster hook is instrumentation only. Existing Chromium raster
+writes into shared compositor textures, but no custom CUDA texture is imported
+by this patch. No acceleration claim is made.
+
+The optional regions.py experiment is independent and should not be applied
+for this renderer-only comparison. It adds an opt-in UA CSS policy; the
+regions-lab.html compares it against stock and equivalent authored CSS.
+The CUDA/D3D12 import into Chromium GPU service, external fence ownership,
+and native Viz integration remain the actual Fabric renderer work.
