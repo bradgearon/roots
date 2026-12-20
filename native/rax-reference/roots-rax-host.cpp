@@ -2,6 +2,7 @@
 // No HTTP socket, remote file loading, or raw pointer RPC here.
 #include "model-runtime-api.h"
 #include "model-cache-config.h"
+#include "model-format-tool.h"
 #include "model-cache-diagnostic.h"
 #include "cognition-bridge-replay.h"
 #include "cognition-mixed.h"
@@ -314,6 +315,17 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc==2&&std::string_view(argv[1])=="--check-model-formats"){
+        roots::formats::check();return 0;
+    }
+    if(argc==3&&std::string_view(argv[1])=="--inspect-model"){
+        roots::formats::Reader source(std::filesystem::u8path(argv[2]));
+        const auto directory=roots::formats::inspect(source);
+        roots::formats::report(source,directory,true);return 0;
+    }
+    if(argc==4&&std::string_view(argv[1])=="--convert-prism"){
+        roots::formats::convert_prism(std::filesystem::u8path(argv[2]),std::filesystem::u8path(argv[3]));return 0;
+    }
     if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
         const auto path=std::filesystem::u8path(argv[2]);
         need(std::filesystem::is_regular_file(path),"model file not found");
@@ -424,6 +436,16 @@ int main(int argc,char** argv)try{
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
     need(argc==7||verify,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--verify-completion COUNT raw|chat|formatted PROMPT]");
+    // Inspect raw on-disk IDs before the pinned GGUF constructor.
+    // No payload sampling on the normal startup hot path.
+    {
+        roots::formats::Reader source(std::filesystem::u8path(argv[1]));
+        const auto directory=roots::formats::inspect(source);
+        if(!roots::formats::native_directory(directory)){
+            roots::formats::report(source,directory,false);
+            throw std::runtime_error("model has unsupported native tensor types; use --inspect-model or --convert-prism INPUT OUTPUT for Prism 142/143");
+        }
+    }
     roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
