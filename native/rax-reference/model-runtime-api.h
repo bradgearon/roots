@@ -1299,7 +1299,23 @@ public:
             kv_owner_.reset(roots_kv_vmm_create());
             need(bool(kv_owner_),"Roots KV owner allocation");
         }
-        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get());
+        // Conservative initial routed microbatch; explicit width=1 restores
+        // the proven serial graph. Diagnostics retain their one-token oracle.
+        unsigned routed_width=8;
+        if(const auto* setting=std::getenv("ROOTS_RAX_ROUTED_PREFILL_WIDTH");setting&&*setting){
+            routed_width=0;
+            for(const char* p=setting;*p;++p){
+                need(*p>='0'&&*p<='9'&&routed_width<=32,"invalid routed prefill width");
+                routed_width=routed_width*10+unsigned(*p-'0');
+            }
+            need(routed_width>=1&&routed_width<=32,"routed prefill width must be 1..32");
+        }
+        catalog_.routed_prefill_width=(!catalog_.mapped||routed_startup_verification_||
+            roots::rax2::cognition::Trace::path())?1:std::min(routed_width,capacity);
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),
+            catalog_.routed_prefill_width);
+        std::cout<<"rax_routed_prefill_configured=yes batch_width="<<catalog_.routed_prefill_width
+            <<" execution=token_sliced_projection graph_retirement=batch"<<std::endl;
         if(kv_owner_){
             initialize_kv_owner(kv_owner_.get(),"paged_routed");
         }
@@ -1720,8 +1736,15 @@ private:
         const bool compact_allowed=sampler&&!observe&&!knowledge&&qualified_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&
             sampler->candidate_limit(nv_)>1&&sampler->candidate_limit(nv_)<nv_;
-        const bool backend_top_k=backend_top_k_.configure(context_.get(),
-            compact_allowed?sampler->candidate_limit(nv_):0);
+        const std::size_t routed_tail=use_memo&&memo_qualified_?2:1;
+        const bool routed_batch=batch_prefill&&executor&&epoch.routed_prefill_width>1&&
+            !observe&&!roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&
+            position+routed_tail+1<input.size();
+        // Backend sampling supports one output per sequence. The routed
+        // batch materializes every output row to prevent last-layer cropping.
+        // Reattach top-k only for the final prompt token and decode.
+        bool backend_top_k=backend_top_k_.configure(context_.get(),
+            compact_allowed&&!routed_batch?sampler->candidate_limit(nv_):0);
         if(sampler)std::cout<<"rax_sampling_backend="<<(backend_top_k?"graph_top_k":"host_top_k")
             <<" seed_owner=request candidate_limit="<<sampler->candidate_limit(nv_)<<std::endl;
         progress("prefill",position,input.size(),true);
@@ -1834,6 +1857,28 @@ private:
                 position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
                 progress("prefill",position,input.size());
             }
+        }
+        if(routed_batch){
+            executor->memo_prefill(true);
+            const auto batch_start=Clock::now();
+            const auto initial=position;
+            while(position+routed_tail+1<input.size()){
+                const auto count=unsigned(std::min<std::size_t>(epoch.routed_prefill_width,
+                    input.size()-position-routed_tail));
+                if(count<2)break;
+                grow_live_kv(executor,position+count);
+                std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
+                hook.decode_batch(context_.get(),batch.data(),count);
+                if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+                position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
+                progress("prefill",position,input.size());
+            }
+            backend_top_k=backend_top_k_.configure(context_.get(),
+                compact_allowed?sampler->candidate_limit(nv_):0);
+            std::cout<<"rax_routed_prefill_request=yes batch_width="<<epoch.routed_prefill_width
+                <<" batched_tokens="<<position-initial<<" batches="<<out.prefill_batches
+                <<" elapsed_ms="<<elapsed(batch_start)<<" sampling_backend="
+                <<(backend_top_k?"graph_top_k":"host_top_k")<<std::endl;
         }
         while(position<input.size()){
             logits=feed(input[position]);
@@ -3144,7 +3189,7 @@ private:
         // Full query trace requires all prefill positions, not a restored KV prefix.
         Completion out;
         try{
-            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,false,knowledge,sample_request,stop_on_action_end);
+            out=generate(epoch,&executor,input,n,observe,roots::rax2::cognition::active==nullptr,sink,retain_chat||knowledge,epoch.routed_prefill_width>1,knowledge,sample_request,stop_on_action_end);
         }catch(const RequestError&){
             // Resource refusal occurs before a token begins. Retire the
             // request so a subsequent smaller request remains possible.
@@ -3633,6 +3678,7 @@ public:
             <<" kv_prepared_cells="<<kv.prepared_cells<<" kv_growth_events="<<kv.growth_events
             <<" kv_buffers="<<kv.buffers<<" kv_fallback_buffers="<<kv.fallback_buffers
             <<" context_capacity="<<capacity_<<" vocab="<<nv_
+            <<" routed_prefill_width="<<catalog_.routed_prefill_width
             <<" model_route=paged_routed expert_count="<<catalog_.experts()<<" active_experts="<<catalog_.active_experts()
             <<" gpu_layers="<<paged_gpu_layers_<<" cpu_layers="<<paged_model_layers_-paged_gpu_layers_
             <<" pool_bytes="<<executor.pool_bytes()<<" populated_bytes="<<executor.populated_bytes()
