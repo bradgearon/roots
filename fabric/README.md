@@ -182,3 +182,18 @@ python fabric/observe.py --input observations.jsonl --endpoint http://127.0.0.1:
 Start Current with a fresh observations path before starting the bridge. Live bridge runs until Ctrl+C; --once consumes the bounded latest sample and exits. Endpoint requests are serialized, non-streaming, and limited to loopback; this adapter does not yet call the native RAX/MEOW host or retain its KV context. It is a deliberately replaceable edge adapter. Native model token streaming, prioritized user prompts, model/renderer GPU resource arbitration, arbitrary tensor descriptors, cross-process GPU leases and Vulkan are still outstanding.
 
 Phase 4 is committed but requires a new Windows/CUDA build and runtime validation. Re-run original flags as controls.
+
+## Phase 5: native MEOW subscription (separate runtime branch)
+
+Phase 4 user-run verification: 1,000,000 events at 4.01391 million/s; all 4,096 retained GPU ring entries verified, all 100,000 GPU continuations completed, zero mismatches. Paced 200/500-record observation tests wrote every event with zero skips/drops, verified GPU state and changed counts correctly between runs with different initial filters. A filter revision of 1 in every run is not proof of hot reload. The Windows 1 ms sleep paced at approximately 64 records/s in these tests; this is host pacing, not GPU saturation.
+
+The existing native MEOW implementation lives on feature/meow-interactive. The native subscriber is committed on that branch, not merged into feature/roots-fabric (the latter predates MEOW). Keep separate checkouts and rebuild roots.exe and roots-rax-host.exe on the MEOW branch using the existing build configuration. Start Fabric with a fresh observation file in the Fabric checkout, then run the native interactive MEOW model from its own checkout:
+
+```powershell
+# Fabric checkout:
+.\build\fabric-gpu\Release\roots-current.exe --surface --event-bus --filter-file interests.txt --observe observations.jsonl --observe-all --synthetic 500 --pace-us 1000 --quiet
+# MEOW checkout, after rebuilding both native targets:
+.\build\rax-ordered\Release\roots.exe run --model $model --meow --elastic-kv --context 8192 --attention mesh --tokens 1024 --fabric-observe "U:\roots-fabric\observations.jsonl" --fabric-interval-ms 2000
+```
+
+The MEOW console reads complete JSONL records from the local file, coalesces four latest records, and generates a bounded automatic observation in the existing resident chat session only at idle boundaries. It can consume an already completed observation file. User typing and live corrections keep their existing paths; automated data is not injected as trusted steering. /fabric toggles automatic observations; /quit remains unchanged. No HTTP, Python, new model launch per observation, or native host wire protocol changes are required. This is a local file-backed CPU subscription, not direct GPU-to-model tensor sharing. No automatic model-driven filter updates are wired to native MEOW yet. Use a fresh observation path for each producer run; file truncation/replacement is detected on polling where observable. Native Windows build and runtime testing are still needed.
