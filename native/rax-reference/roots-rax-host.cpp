@@ -314,7 +314,22 @@ void reply(const Completion& c){
     std::cout<<" content_hex="<<hex(c.content)<<std::endl;
 }
 }
+#ifdef ROOTS_PRISM_NATIVE
+extern "C" void roots_prism_native_check();
+#endif
 int main(int argc,char** argv)try{
+    if(argc==2&&std::string_view(argv[1])=="--check-prism-native"){
+#ifdef ROOTS_PRISM_NATIVE
+        llama_backend_init();
+        struct Guard{~Guard(){llama_backend_free();}} guard;
+        ck(cudaSetDevice(0));
+        roots_prism_native_check();
+        std::cout<<"rax_prism_cuda_check=yes packed_types=142,143 matvec=yes batched=yes embedding=yes memo_hit=yes memo_miss=yes"<<std::endl;
+        return 0;
+#else
+        throw std::runtime_error("rebuild with ROOTS_LLAMA_PRISM_NATIVE=ON");
+#endif
+    }
     if(argc==2&&std::string_view(argv[1])=="--check-model-formats"){
         roots::formats::check();return 0;
     }
