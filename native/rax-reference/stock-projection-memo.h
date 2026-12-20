@@ -9,6 +9,7 @@
 #include "../roots-llama/roots-model-byte-source.h"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -34,9 +35,12 @@ class Cache {
         std::size_t word_offset=0,slot_offset=0;
         const void* weight=nullptr;
         generic_memo::View view{};
+        roots_prism_partial_view partial{};
     };
     std::map<std::string,Entry,std::less<>> entries_;
     Device records_,dirty_,counters_,state_,fingerprints_,scores_;
+    Device partial_keys_,partial_valid_,partial_state_,partial_dots_,partial_counters_;
+    std::size_t partial_bytes_=0,partial_entries_=0;
     bool prism_=false;
     std::filesystem::path archive_dir_;
     std::unique_ptr<persist::ArchiveFile> archive_lock_;
@@ -71,11 +75,11 @@ class Cache {
         if(w->ne[0]!=e.nx||w->ne[1]!=e.ny||roots_stock_memo_operation(w->type)!=e.op||
            (e.weight&&e.weight!=w->data))return {};
         e.weight=w->data;self.stream_=stream;
-        return {e.view,e.id};
+        return {e.view,e.id,e.op,e.partial};
     }
 public:
     struct Stats{std::uint64_t lookups=0,hits=0;std::size_t used_bytes=0;};
-    Cache(const char* path,std::uint64_t budget,bool prism=false):prism_(prism){
+    Cache(const char* path,std::uint64_t budget,bool prism=false,std::uint64_t partial_budget=0):prism_(prism){
         // Metadata only; no second weights allocation.
         ggml_context* tensors=nullptr;
         std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
@@ -130,6 +134,48 @@ public:
                     e.view.device_local=true;e.view.priority_retention=true;e.view.preserve_on_full=true;
                 }
                 at+=std::size_t(stride)*window_;slot+=window_;
+            }
+            if(prism_&&partial_budget){
+                // Fixed small multi-entry partitions for selected K blocks.
+                // Reserve GPU headroom and admit complete tensor slices only.
+                std::size_t available=0,total_memory=0;check(cudaMemGetInfo(&available,&total_memory));
+                const auto cap_partial=std::min<std::uint64_t>(partial_budget,
+                    available>reserve?available-reserve:0);
+                constexpr unsigned slots_per_block=4,max_blocks=4;
+                std::size_t key_count=0,dot_count=0,block_count=0;
+                std::uint64_t used=16;
+                for(auto& kv:entries_){
+                    auto& e=kv.second;
+                    if(e.ny>65536||e.nx<128)continue; // don't spend the budget on the vocabulary matrix
+                    const unsigned blocks=std::min(max_blocks,e.nx/128);
+                    const std::uint64_t cost=std::uint64_t(blocks)*(
+                        slots_per_block*(128+4+std::uint64_t(e.ny)*4*sizeof(int16_t))+8);
+                    if(used>cap_partial||cost>cap_partial-used)continue;
+                    used+=cost;e.partial.blocks=blocks;e.partial.slots=slots_per_block;e.partial.rows=e.ny;
+                    key_count+=std::size_t(blocks)*slots_per_block;
+                    dot_count+=std::size_t(blocks)*slots_per_block*e.ny*4;
+                    block_count+=blocks;++partial_entries_;
+                }
+                if(block_count){
+                    partial_keys_.allocate(key_count*128);partial_valid_.allocate(key_count*4);
+                    partial_state_.allocate(block_count*8);partial_dots_.allocate(dot_count*sizeof(int16_t));
+                    partial_counters_.allocate(16);
+                    std::size_t k=0,b=0,d=0;
+                    for(auto& kv:entries_){
+                        auto& p=kv.second.partial;if(!p.blocks)continue;
+                        p.keys=partial_keys_.as<uint32_t>()+k*32;
+                        p.valid=partial_valid_.as<uint32_t>()+k;
+                        p.state=partial_state_.as<uint32_t>()+b*2;
+                        p.dots=partial_dots_.as<int16_t>()+d;
+                        p.counters=partial_counters_.as<uint64_t>();p.enabled=enabled_device_;
+                        k+=std::size_t(p.blocks)*p.slots;b+=p.blocks;
+                        d+=std::size_t(p.blocks)*p.slots*p.rows*4;
+                    }
+                    partial_bytes_=std::size_t(used);
+                    std::cerr<<"rax_prism_partial_memo=yes tensors="<<partial_entries_
+                        <<" blocks="<<block_count<<" bytes="<<partial_bytes_
+                        <<" slots_per_block="<<slots_per_block<<" persistent=no\n";
+                }
             }
             // The first stock graph may run on a nonblocking stream.
             // Finish default-stream initialization before publishing pointers.
@@ -224,13 +270,25 @@ public:
         }catch(const std::exception& e){archive_failed_=true;std::cerr<<"rax_prism_memo_persistence=failed reason="<<e.what()<<"\n";}
     }
     std::size_t bytes()const noexcept{return bytes_;}
+    std::size_t partial_bytes()const noexcept{return partial_bytes_;}
+    std::size_t partial_tensors()const noexcept{return partial_entries_;}
+    std::array<std::uint64_t,2> partial_stats()const{
+        std::array<std::uint64_t,2> out{};
+        if(partial_bytes_)check(cudaMemcpy(out.data(),partial_counters_.data,16,cudaMemcpyDeviceToHost));
+        return out;
+    }
     void clear(){
         // Only at a retired token/request boundary. Captured pointers stay stable.
         set_window(false);
         check(cudaMemset(records_.data,0,record_bytes_));
         check(cudaMemset(dirty_.data,0,slots_*4));
         if(prism_){check(cudaMemset(fingerprints_.data,0,slots_*4));check(cudaMemset(scores_.data,0,slots_*4));}
-        check(cudaMemset(counters_.data,0,16));check(cudaDeviceSynchronize());
+        check(cudaMemset(counters_.data,0,16));
+        if(partial_bytes_){
+            for(auto& kv:entries_){auto& p=kv.second.partial;if(p.blocks)check(cudaMemset(p.valid,0,std::size_t(p.blocks)*p.slots*4));}
+            check(cudaMemset(partial_counters_.data,0,16));
+        }
+        check(cudaDeviceSynchronize());
     }
     Stats stats(bool occupancy=false)const{
         std::uint64_t counts[2]{};
