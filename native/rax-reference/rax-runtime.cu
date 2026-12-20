@@ -1020,6 +1020,37 @@ cudaError_t submit_sparse_q6(const Plan& p,const void* weights,std::size_t weigh
     if(err==cudaSuccess&&tensor)return generic_memo::save(memo,tensor,2,x,p.cols,y,p.rows,stream);
     return err;
 }
+ComputeCompileResult compile_compute_kernel(const RoutedPlan& p,bool indirect,
+    bool dense,bool stock_glu_math,unsigned sm) noexcept {
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    try{
+        const auto& m=p.matrix;
+        RoutedPlan canonical{};
+        if(!sm||!prepare_routed(canonical,m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,m.route)||
+           canonical!=p||(dense&&(indirect||m.experts!=1||p.slots!=1||p.input_vectors!=1))||
+           (stock_glu_math&&(!dense||(m.type!=8&&m.type!=14)||m.route!=Route::q8_1_ordered)))
+            return ComputeCompileResult::failed;
+        // Same shape identity and generated device source as live dispatch.
+        // Explicit compilation needs no stream, context, weights or activations.
+        const native_cache::Shape shape{m.type,m.rows,m.cols,m.experts,p.slots,p.input_vectors,
+            unsigned(m.route),sm,indirect,dense,m.expert_bytes,m.workspace_bytes,stock_glu_math};
+        const auto root=native_cache::directory();
+        if(root.empty())return ComputeCompileResult::failed;
+        const auto name=native_cache::key(shape);
+        const auto path=root/(name+".rax");
+        if(!native_cache::load(path,name).empty())return ComputeCompileResult::disk_hit;
+        auto image=native_cache::compile(shape);
+        if(image.empty())return ComputeCompileResult::failed;
+        if(native_cache::save(path,name,image))return ComputeCompileResult::compiled;
+        // Another compiler process may have published this key concurrently.
+        if(!native_cache::load(path,name).empty())return ComputeCompileResult::disk_hit;
+        return ComputeCompileResult::failed;
+    }catch(...){return ComputeCompileResult::failed;}
+#else
+    (void)p;(void)indirect;(void)dense;(void)stock_glu_math;(void)sm;
+    return ComputeCompileResult::unavailable;
+#endif
+}
 const char* native_cache_take_executable() noexcept {
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     const auto* result=native_cache::last_executable;
