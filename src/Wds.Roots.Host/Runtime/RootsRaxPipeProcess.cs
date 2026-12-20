@@ -11,7 +11,9 @@ namespace Wds.Roots.Host.Runtime;
 // No HTTP model server, Python adapter, or console presentation parser.
 internal sealed class RootsRaxPipeProcess:IAsyncDisposable
 {
-    const int Context=8192;
+    const int DefaultContext=8192;
+    readonly int context;
+    bool historyProbe,actionStop;
     const string Selection="gpu@auto+elastic+workers";
     readonly Process child;
     readonly ChildProcessJob job;
@@ -29,9 +31,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     string? nativeFailure;
     int disposed;
 
-    RootsRaxPipeProcess(Process child,ChildProcessJob job,Action<string> log,Action<string> output,string attention)
+    RootsRaxPipeProcess(Process child,ChildProcessJob job,Action<string> log,Action<string> output,string attention,int context)
     {
-        this.child=child;this.job=job;this.log=log;this.output=output;this.attention=attention;
+        this.child=child;this.job=job;this.log=log;this.output=output;this.attention=attention;this.context=context;
         stdout=DrainStdoutAsync();stderr=DrainStderrAsync();
     }
 
@@ -54,9 +56,34 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         throw new FileNotFoundException("Build roots-rax-host alongside roots.exe or set ROOTS_RAX_HOST_EXE.",sibling);
     }
 
-    internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
-        Action<string> log,Action<string> output,CancellationToken ct)
+    // Owner-local setting only. Remote requests and the model cannot change native capacity.
+    internal static int ReadContextCapacity(string path)
     {
+        if(!File.Exists(path))return DefaultContext;
+        if(new FileInfo(path).Length>4096)throw new InvalidDataException("Lotus programming settings extent.");
+        using var document=JsonDocument.Parse(File.ReadAllBytes(path));
+        if(!document.RootElement.TryGetProperty("contextCapacity",out var value))return DefaultContext;
+        if(!value.TryGetInt32(out int context)||context is <2048 or >32768)
+            throw new InvalidDataException("Set contextCapacity to a supported integer between 2048 and 32768.");
+        return context;
+    }
+
+    internal static string? ReadAttentionPolicy(string path)
+    {
+        if(!File.Exists(path))return null;
+        if(new FileInfo(path).Length>4096)throw new InvalidDataException("Lotus programming settings extent.");
+        using var document=JsonDocument.Parse(File.ReadAllBytes(path));
+        if(!document.RootElement.TryGetProperty("attentionPolicy",out var value))return null;
+        string? policy=value.ValueKind==JsonValueKind.String?value.GetString():null;
+        if(policy is not ("stock" or "recursive" or "mesh"))
+            throw new InvalidDataException("attentionPolicy must be stock, recursive or mesh.");
+        return policy;
+    }
+
+    internal static async Task<RootsRaxPipeProcess> StartAsync(string executable,string model,
+        Action<string> log,Action<string> output,CancellationToken ct,int context=DefaultContext,string? attentionPolicy=null)
+    {
+        if(context is <2048 or >32768)throw new ArgumentOutOfRangeException(nameof(context));
         ct.ThrowIfCancellationRequested();
         if(!IsHost(executable)||!File.Exists(executable))
             throw new FileNotFoundException("Native RAX host missing.",executable);
@@ -70,16 +97,18 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
             StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8
         };
         // Match roots.exe run --elastic-kv --context 8192 defaults.
-        foreach(string arg in new[]{Path.GetFullPath(model),"30","8192","20","24",Selection})start.ArgumentList.Add(arg);
+        foreach(string arg in new[]{Path.GetFullPath(model),"30",context.ToString(CultureInfo.InvariantCulture),"20","24",Selection})start.ArgumentList.Add(arg);
         start.Environment["ROOTS_RAX_KV_VMM"]="1";
-        // Exactly the interactive CLI's default: inherit attention and
-        // numerical settings. Forcing mesh here changes the numerical
-        // archive identity relative to an ordinary roots run.
+        // Lotus defaults to mesh, unless the owner explicitly selects a
+        // different policy. Do not force an incompatible numerical archive.
         start.Environment.Remove("ROOTS_RAX_SKIP_CHAT_PROBE");
         string? Env(string name)=>start.Environment.TryGetValue(name,out var value)?value:null;
-        string attention=string.IsNullOrEmpty(Env("ROOTS_RAX_ATTENTION"))?"stock":Env("ROOTS_RAX_ATTENTION")!;
+        string? inherited=Env("ROOTS_RAX_ATTENTION");
+        string attention=attentionPolicy??(string.IsNullOrEmpty(inherited)?"mesh":inherited);
+        start.Environment["ROOTS_RAX_ATTENTION"]=attention;
         if(attention is not ("stock" or "recursive" or "mesh"))
-            throw new ArgumentException("ROOTS_RAX_ATTENTION must be stock, recursive or mesh.");
+            throw new ArgumentException("Attention policy must be stock, recursive or mesh.");
+        log("Lotus attention selection: "+attention+" · source="+(attentionPolicy!=null?"owner-settings":!string.IsNullOrEmpty(inherited)?"inherited":"lotus-default"));
         // Match the current native CLI: never manufacture a fixed memo
         // budget. The native owner resolves archive geometry and RAM
         // headroom. Preserve explicit settings, including zero opt-outs.
@@ -87,7 +116,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         log("Native pipe launch: "+executable+" "+string.Join(" ",start.ArgumentList));
         log("Working directory: "+start.WorkingDirectory+" · stdin/stdout protocol, no model HTTP listener.");
         log("Model cache config: "+Path.GetFullPath(model)+".conf · resolved by native host; not overridden by Lotus.");
-        log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context 8192 --attention "+attention);
+        log("Interactive CLI parity: roots run --model \""+model+"\" --interactive --elastic-kv --context "+context+" --attention "+attention);
         log("Effective native policy: attention="+attention+" elastic_kv=1 operation_memo_mib="+
             (memoBudget??"native-default")+
             " memo_policy="+(memoBudget==null?"native-owned":"explicit-environment")+
@@ -105,7 +134,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
         try{
             if(!process.Start())throw new IOException("Could not start native RAX host.");
             owner.Attach(process);
-            session=new(process,owner,log,output,attention);
+            session=new(process,owner,log,output,attention,context);
             log("Native RAX PID "+process.Id+" · awaiting rax_api_ready.");
             var watch=Stopwatch.StartNew();
             var line=await session.ReceiveAsync(TimeSpan.FromMinutes(5),ct);
@@ -129,8 +158,12 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 Get(status,"automatic_prediction_budget")!="yes"||
                 Get(status,"chat_template_supported")!="yes"||Get(status,"chat_history")!="yes")
                 throw new IOException("Native host lacks streaming/chat protocol capabilities. Rebuild roots-rax-host.");
-            if(Number(status,"context_capacity")!=Context)
-                throw new IOException("Native host did not allocate the requested 8192 context.");
+            if(Number(status,"context_capacity")!=context)
+                throw new IOException("Native host did not allocate the requested "+context+" context.");
+            session.historyProbe=status.GetValueOrDefault("history_probe")=="yes";
+            session.actionStop=status.GetValueOrDefault("lotus_action_stop")=="yes";
+            log("Protocol action stop: "+(session.actionStop?"enabled":"native EOS compatibility mode"));
+            log("Exact native history admission: "+(session.historyProbe?"enabled":"unavailable; conservative compatibility mode"));
             if(Get(status,"kv_owner")!="rax_vmm")
                 throw new IOException("Elastic RAX KV unavailable: "+Get(status,"model_route")+" / "+Get(status,"kv_owner"));
             if(Get(status,"rax_attention_policy")!=attention)
@@ -145,7 +178,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 log($"Native memo allocation: {bytes/1048576.0:F1} MiB · slots/projection {Get(status,"operation_memo_slots_per_tensor")} · restored {Get(status,"persistent_operation_records_restored")} · pressure limited {Get(status,"operation_memo_pressure_limited")}");
                 if(bytes==0&&memoBudget!="0")log("Native owner did not enable an operation memo; inspect native configuration.");
             }
-            log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {Context} context · {Get(status,"model_route")}"+
+            log($"Ready in {watch.Elapsed.TotalSeconds:F1}s · native pipe · {context} context · {Get(status,"model_route")}"+
                 (readiness=="pressure"?" · elastic pressure reconciliation pending":""));
             return session;
         }catch(Exception e){
@@ -169,7 +202,9 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     line.StartsWith("rax_api_delta ",StringComparison.Ordinal)||
                     line.StartsWith("rax_api_error ",StringComparison.Ordinal)||
                     line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)||
-                    line.StartsWith("rax_api_status ",StringComparison.Ordinal)){
+                    line.StartsWith("rax_api_status ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_history_probe ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_progress ",StringComparison.Ordinal)){
                     if(Volatile.Read(ref disposed)==0)records.Writer.TryWrite(line);
                 }else if(line.Length>0)Log("[stdout] "+line);
             }
@@ -213,28 +248,50 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
     {
         if(limit!=DevelopmentGenerationPolicy.UntilNaturalStop)throw new ArgumentException("Natural-stop generation required.");
         if(broken||generating||Volatile.Read(ref disposed)!=0)throw new InvalidOperationException("Native pipe is unavailable.");
-        // Preserve the actual sampled assistant text and append only the
-        // new tool observation. Before native history eviction can lose the
-        // task, rebase to a full authoritative phase snapshot. No model reload.
-        // Use actual previous native token counts plus a conservative UTF-8
-        // byte estimate and room for a useful next response.
-        bool rebase=history.Count>0&&lastContextTokens+Encoding.UTF8.GetByteCount(delta)+1024>=Context;
-        if(rebase){history.Clear();Log("History compacted: rebuilding the current phase snapshot; resident model/memo retained.");}
-        string prompt=history.Count==0?full:delta;
-        history.Add(new("user",prompt));
-        byte[] payload=JsonSerializer.SerializeToUtf8Bytes(history,HistoryJson);
-        if(payload.Length>65536&&history.Count>1){
-            history.Clear();history.Add(new("user",full));rebase=true;
-            payload=JsonSerializer.SerializeToUtf8Bytes(history,HistoryJson);
-            Log("History compacted at native wire boundary; current phase snapshot retained.");
-        }
-        if(payload.Length>65536){history.RemoveAt(history.Count-1);throw new ArgumentException("Agent context exceeds native history wire extent.");}
-        Log($"Turn input: {Encoding.UTF8.GetByteCount(history[^1].content)} UTF-8 bytes · {(history.Count==1?"snapshot":"delta")} · {history.Count} history messages.");
         generating=true;
         try{
+            // Canonical tokenization is owned by the native template. The
+            // probe neither evaluates tokens nor mutates the live session.
+            // Never allow native history eviction to silently drop the task.
+            byte[] Encode()=>JsonSerializer.SerializeToUtf8Bytes(history,HistoryJson);
+            int? admittedTokens=null;
+            async Task<bool> Fits(byte[] bytes)
+            {
+                if(bytes.Length>65536)return false;
+                if(!historyProbe)return true;
+                await child.StandardInput.WriteLineAsync(("history_probe "+Convert.ToHexString(bytes).ToLowerInvariant()).AsMemory(),ct);
+                await child.StandardInput.FlushAsync(ct);
+                var line=await ReceiveAsync(TimeSpan.FromSeconds(15),ct);
+                if(!line.StartsWith("rax_api_history_probe ",StringComparison.Ordinal))
+                    throw new IOException("Unexpected native history admission: "+Summary(line));
+                var fields=Fields(line);
+                Log("History admission: "+Get(fields,"tokens")+"/"+context+" tokens · fits="+Get(fields,"fits"));
+                bool fits=Get(fields,"fits")=="yes";
+                admittedTokens=fits?checked((int)Number(fields,"tokens")):null;
+                return fits;
+            }
+            bool legacyRebase=!historyProbe&&history.Count>0&&lastContextTokens+Encoding.UTF8.GetByteCount(delta)+1024>=context;
+            history.Add(new("user",history.Count==0?full:delta));
+            byte[] payload=Encode();
+            if(legacyRebase||!await Fits(payload)){
+                // The full snapshot carries current plan, file contracts
+                // and pending work. Preserve the first complete exchange
+                // when it fits; older history is not an exact KV suffix.
+                // Native owns any numerical reuse after this boundary.
+                var anchor=history.Take(history.Count>=3?2:0).ToArray();
+                history.Clear();history.AddRange(anchor);history.Add(new("user",full));
+                payload=Encode();
+                if(!await Fits(payload)){
+                    history.Clear();history.Add(new("user",full));payload=Encode();
+                    if(!await Fits(payload))
+                        throw new DevelopmentGenerationException("Current phase snapshot does not fit native context; narrow the task or increase context.");
+                }
+                Log("History compacted at "+(legacyRebase?"legacy estimate":historyProbe?"native token/wire boundary":"wire boundary")+"; authoritative phase snapshot retained; resident model/memo unchanged.");
+            }
+            Log($"Turn input: {Encoding.UTF8.GetByteCount(history[^1].content)} UTF-8 bytes · {history.Count} history messages.");
             var watch=Stopwatch.StartNew();
             output("\n\n── Native generation ──\n");
-            await child.StandardInput.WriteLineAsync(("stream_history 0 "+Convert.ToHexString(payload).ToLowerInvariant()).AsMemory(),ct);
+            await child.StandardInput.WriteLineAsync(((actionStop?"stream_history_action 0 ":"stream_history 0 ")+Convert.ToHexString(payload).ToLowerInvariant()).AsMemory(),ct);
             await child.StandardInput.FlushAsync(ct);
             using var streamed=new MemoryStream();
             var decoder=Encoding.UTF8.GetDecoder();
@@ -256,7 +313,8 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                     int n=decoder.GetChars(bytes,0,bytes.Length,chars,0,false);
                     pending.Append(chars,0,n);Publish();continue;
                 }
-                if(line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)){Log(Summary(line));continue;}
+                if(line.StartsWith("rax_api_replanned ",StringComparison.Ordinal)||
+                    line.StartsWith("rax_api_progress ",StringComparison.Ordinal)){Log(Summary(line));continue;}
                 if(line.StartsWith("rax_api_error ",StringComparison.Ordinal)){
                     Publish(true);Log(Summary(line));
                     string code=Get(Fields(line),"code");
@@ -282,9 +340,11 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 if(Get(result,"stopped")!="yes")
                     throw new DevelopmentGenerationException("Native RAX did not reach natural stop; increase context or narrow the task.");
                 int promptTokens=checked((int)Number(result,"prompt_tokens"));
+                if(admittedTokens is int expected&&promptTokens!=expected)
+                    throw new IOException("Native history changed after exact admission; refusing action.");
                 int generated=checked((int)Number(result,"generated"));
                 int reused=checked((int)Number(result,"prefill_tokens_reused"));
-                if(promptTokens<=0||generated<0||promptTokens+generated>Context||reused<0||reused>promptTokens)
+                if(promptTokens<=0||generated<0||promptTokens+generated>context||reused<0||reused>promptTokens)
                     throw new IOException("Invalid native completion token accounting.");
                 string text=Encoding.UTF8.GetString(final);
                 if(string.IsNullOrWhiteSpace(text))throw new DevelopmentGenerationException("Native RAX produced no action.");
@@ -294,6 +354,7 @@ internal sealed class RootsRaxPipeProcess:IAsyncDisposable
                 long slots=Counter("expert_slots"),memoSlots=Counter("expert_memo_slots");
                 double gpuHit=slots>memoSlots?100.0*Counter("expert_gpu_slots")/(slots-memoSlots):0;
                 Log($"CLI metrics: {Real(result,"tokens_per_second"):F1} tok/s · new prefill {promptTokens-reused} tokens / {Real(result,"prefill_ms"):F0} ms · GPU expert hits {gpuHit:F1}% · operation memo {Counter("operation_memo_hits")}/{Counter("operation_memo_lookups")} · attention {attention}");
+                Log($"KV/cache metrics: live_chat={Counter("live_chat_reused")} · restored_op_hits={Counter("restored_operation_hits")} · prior_turn_op_hits={Counter("prior_turn_hits")} · memo_overwrites={Counter("operation_overwrites")} · prefill={promptTokens-reused} new tokens · total_ms={watch.Elapsed.TotalMilliseconds:F0}");
                 if(history.Count>2&&reused==0)Log("KV reuse warning: native prefix was not retained (template change, context compaction or resource replan).");
                 output($"\n\n[{Real(result,"tokens_per_second"):F1} tok/s · {generated} tokens · KV reused {reused}/{promptTokens} · mesh nodes {Number(result,"rax_kv_mesh_nodes")}]\n");
                 return(text,new PoeticMetrics(reused,promptTokens,generated,Real(result,"prefill_ms"),Real(result,"decode_ms")));

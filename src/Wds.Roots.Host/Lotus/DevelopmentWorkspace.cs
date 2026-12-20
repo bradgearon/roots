@@ -305,6 +305,30 @@ internal sealed class DevelopmentWorkspace
         if(data.Length>FileLimit||bytes-before+data.Length>MaxTotal||data.Contains((byte)0))
             throw new ArgumentException("Workspace write bounds.");
     }
+    // Validate the entire request before any write. Each durable create
+    // still uses the existing scoped workspace path and its own receipt.
+    internal void ValidateCreates(IReadOnlyList<DevelopmentAction> actions)
+    {
+        lock(gate){
+            if(actions.Count is <1 or >4||current.Count+actions.Count>MaxFiles)
+                throw new ArgumentException("Create batch extent.");
+            var names=new HashSet<string>(current.Keys,Paths);
+            long total=bytes;
+            foreach(var action in actions){
+                string path=Relative(action.Path??"");
+                if(action.Action!="create"||!InScope(path)||!AllowedFile(path)||
+                    action.Text==null||action.Text.Length>12000||!names.Add(path))
+                    throw new ArgumentException("Invalid, existing or unauthorized batch file: "+path);
+                if(names.Any(p=>!Paths.Equals(p,path)&&(p.StartsWith(path+"/",PathComparison)||path.StartsWith(p+"/",PathComparison))))
+                    throw new ArgumentException("Batch file conflicts with a file ancestor: "+path);
+                string full=Resolve(staged,path,true);
+                if(File.Exists(full)||Directory.Exists(full))
+                    throw new IOException("Batch target already exists: "+path);
+                byte[] data=Utf8.GetBytes(action.Text);CheckWrite(data,0);total+=data.Length;
+                if(total>MaxTotal)throw new ArgumentException("Batch workspace byte limit.");
+            }
+        }
+    }
     internal DevelopmentFile Create(string path,string text)
     {
         lock(gate){

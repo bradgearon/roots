@@ -32,7 +32,19 @@ std::string unhex(std::string_view h){
 }
 void error(const char* code){std::cout<<"rax_api_error code="<<code<<std::endl;}
 void delta(std::string_view text){std::cout<<"rax_api_delta content_hex="<<hex(text)<<std::endl;}
-bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ")||line.starts_with("stream_history ");}
+// Optional, additive command; never reconcile GPU pools or evaluate tokens.
+template<class Model> bool history_probe(Model& model,const std::string& line){
+    if(!line.starts_with("history_probe "))return false;
+    try{
+        const auto count=model.history_probe_tokens(unhex(std::string_view(line).substr(14)));
+        const auto reserve=std::min(512u,model.context_capacity()/4);
+        const bool fits=count>0&&count<model.context_capacity()&&reserve<=model.context_capacity()-count;
+        std::cout<<"rax_api_history_probe tokens="<<count<<" fits="<<(fits?"yes":"no")<<std::endl;
+    }catch(const ChatTemplateError&){error("chat_template_unsupported");}
+    catch(const RequestError&){error("invalid_request");}
+    return true;
+}
+bool streaming_command(const std::string& line){return line.starts_with("stream_complete ")||line.starts_with("stream_tokens ")||line.starts_with("stream_chat ")||line.starts_with("stream_formatted ")||line.starts_with("stream_history ")||line.starts_with("stream_history_action ");}
 // Trusted local parent routes results through the private child pipe.
 // The reader never touches CUDA, llama or physical KV addresses.
 struct LiveCommand{
@@ -194,7 +206,7 @@ void reply(const Completion& c){
     std::cout<<"rax_api_result prompt_tokens="<<c.prompt_tokens<<" generated="<<c.tokens.size()
         <<" prefill_ms="<<c.prefill_ms<<" decode_ms="<<c.decode_ms
         <<" decoded_tokens="<<c.decoded_tokens<<" tokens_per_second="<<(c.decode_ms>0?1000*c.decoded_tokens/c.decode_ms:0)
-        <<" stopped="<<(c.stopped?"yes":"no")<<" tokens=";
+        <<" stopped="<<(c.stopped?"yes":"no")<<" stop_reason="<<(c.action_stopped?"action_end":c.stopped?"eos":"limit")<<" tokens=";
     if(c.tokens.empty())std::cout<<"-";
     for(std::size_t i=0;i<c.tokens.size();++i){if(i)std::cout<<',';std::cout<<c.tokens[i];}
     if(c.cache_telemetry)std::cout<<" expert_slots="<<c.expert_slots<<" expert_gpu_slots="<<c.expert_gpu_slots
@@ -455,6 +467,7 @@ int main(int argc,char** argv)try{
                 ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
             if(line=="quit")break;
             if(line.size()>512*1024){error("request_extent");continue;}
+                if(history_probe(model,line))continue;
             if(line=="status"){model.dense_reconcile(argv[1],mp);model.dense_status("rax_api_status");continue;}
             if(!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
                !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!line.starts_with("history ")&&!streaming_command(line)){error("unknown_command");continue;}
@@ -465,6 +478,8 @@ int main(int argc,char** argv)try{
                 if(!(in>>op>>n)||n>model.context_capacity())throw RequestError("prediction count");
                 const bool streaming=op.starts_with("stream_");
                 if(streaming)op.erase(0,7);
+                const bool stop_on_action_end=streaming&&op=="history_action";
+                if(stop_on_action_end)op="history";
                 std::vector<Token> tokens;
                 if(op=="tokens"){
                     long long t=0;
@@ -481,7 +496,7 @@ int main(int argc,char** argv)try{
                 const auto reserve=knowledge?knowledge->reserve():0;
                 if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
                 n=prediction_budget(n,tokens.size(),model.context_capacity()-reserve);
-                reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},knowledge.get()));
+                reply(model.complete_dense(tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},knowledge.get(),stop_on_action_end));
             }catch(const ChatTemplateError&){error("chat_template_unsupported");}
             catch(const RequestError& e){std::cerr<<"rax_request_rejected=yes reason="<<e.what()<<std::endl;error("invalid_request");}
         }
@@ -579,6 +594,7 @@ int main(int argc,char** argv)try{
                     ~CloseKnowledge(){if(s)s->finish();}} close_knowledge{knowledge};
                 if(line=="quit"){done=true;return;}
                 if(line.size()>512*1024){error("request_extent");continue;}
+                if(history_probe(model,line))continue;
                 if(line!="status"&&!line.starts_with("complete ")&&!line.starts_with("tokens ")&&
                     !line.starts_with("chat ")&&!line.starts_with("formatted ")&&!line.starts_with("history ")&&!streaming_command(line)){
                     error("unknown_command");continue;
@@ -597,6 +613,8 @@ int main(int argc,char** argv)try{
                     if(!(in>>op>>n)||n>model.context_capacity())throw RequestError("prediction count");
                 const bool streaming=op.starts_with("stream_");
                 if(streaming)op.erase(0,7);
+                const bool stop_on_action_end=streaming&&op=="history_action";
+                if(stop_on_action_end)op="history";
                     std::vector<Token> tokens;
                     if(op=="complete"||op=="chat"||op=="formatted"||op=="history"){
                         std::string h,extra;
@@ -614,7 +632,7 @@ int main(int argc,char** argv)try{
                     const auto reserve=knowledge?knowledge->reserve():0;
                     if(reserve>=model.context_capacity())throw RequestError("knowledge reserve");
                     n=prediction_budget(n,tokens.size(),model.context_capacity()-reserve);
-                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history",knowledge.get()));
+                    reply(model.complete(epoch,executor,tokens,n,streaming?std::function<void(std::string_view)>(delta):std::function<void(std::string_view)>{},op=="history",knowledge.get(),stop_on_action_end));
                     // Give queued quit/next-turn commands priority over
                     // optional GPU warming. begin_request applies the
                     // learned profile if a new turn arrives before idle.

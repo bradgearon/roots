@@ -96,6 +96,22 @@ internal static class DevelopmentGenerationChecks
             try{_=DevelopmentTextActionCodec.ParseCompleted(invalid);throw new Exception("Ambiguous completion accepted: "+invalid);}
             catch(InvalidDataException){}
         }
+        var batch=Wds.Roots.Host.DevelopmentRunner.ParseResidentBatch("@@READ_BATCH\n1 30 a.h\nb.h\n@@END");
+        Check(batch.Length==2&&batch[0].Count==30&&batch[1].Path=="b.h","batched read ranges");
+        Check(Wds.Roots.Host.DevelopmentRunner.ParseResidentAction("@@SEARCH_BATCH\nFoo\nBar\n@@END",true).Action=="search_batch","read-only batch");
+        var writes=Wds.Roots.Host.DevelopmentRunner.ParseResidentBatch("@@CREATE_BATCH\n@@FILE a.h\nint a;\n@@FILE b.h\nint b;\n@@END");
+        Check(writes.Length==2&&writes[1].Text=="int b;\n","framed independent creates");
+        Check(Wds.Roots.Host.DevelopmentRunner.ParseResidentAction("<tool_call>CREATE a.cpp\nint a;\n@@END").Path=="a.cpp","complete Laguna header normalized locally");
+        foreach(string invalid in new[]{"@@CREATE_BATCH\n@@FILE a.h\nint a;\n@@FILE a.h\nint b;\n@@END",
+            "@@CREATE_BATCH\n@@FILE a.h\n@@CREATE b.h\nint b;\n@@END","@@READ_BATCH\nx.h\n@@END\n@@READ y.h",
+            "<tool_call>CREATE a.cpp\nint a;","prose <tool_call>CREATE a.cpp\nint a;\n@@END"}){
+            try{_=Wds.Roots.Host.DevelopmentRunner.ParseResidentAction(invalid);throw new Exception("Unsafe resident batch/action accepted: "+invalid);}
+            catch(InvalidDataException){}
+        }
+        try{_=Wds.Roots.Host.DevelopmentRunner.ParseResidentAction("@@CREATE_BATCH\n@@FILE a.h\nint a;\n@@END",true);throw new Exception("Synthesis batch wrote");}
+        catch(InvalidDataException){}
+        Check(Wds.Roots.Host.DevelopmentRunner.PlannedPaths("1. **a.h** - interface\n2. **b.cpp** - implementation\nBuild: CMakeLists.txt").SequenceEqual(new[]{"a.h","b.cpp","CMakeLists.txt"}),"ordered plan queue");
+        Check(Wds.Roots.Host.DevelopmentRunner.PlannedPaths("1. \x60src/quic_server.h/cpp\x60 - server\n2. \x60src/main.cpp\x60 - entry").SequenceEqual(new[]{"src/quic_server.h","src/quic_server.cpp","src/main.cpp"}),"paired header and implementation plan expansion");
         Console.WriteLine("Development generation checks passed.");
     }
 }
