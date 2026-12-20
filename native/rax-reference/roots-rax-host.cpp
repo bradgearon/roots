@@ -2,6 +2,7 @@
 // No HTTP socket, remote file loading, or raw pointer RPC here.
 #include "model-runtime-api.h"
 #include "model-cache-config.h"
+#include "compute-model-compiler.h"
 #include "model-cache-diagnostic.h"
 #include "cognition-bridge-replay.h"
 #include "cognition-mixed.h"
@@ -326,6 +327,7 @@ void reply(const Completion& c){
 }
 }
 int main(int argc,char** argv)try{
+    if(argc>=2&&std::string_view(argv[1])=="--compile-compute")return roots::compute::command(argc,argv);
     if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
         const auto path=std::filesystem::u8path(argv[2]);
         need(std::filesystem::is_regular_file(path),"model file not found");
