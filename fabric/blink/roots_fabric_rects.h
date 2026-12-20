@@ -14,7 +14,8 @@
 namespace roots_fabric {
 class RectCompiler {
  public:
-  explicit RectCompiler(bool enabled) : enabled_(enabled) {}
+  explicit RectCompiler(bool enabled);
+  ~RectCompiler();
   RectCompiler(const RectCompiler&) = delete;
   RectCompiler& operator=(const RectCompiler&) = delete;
   // Call Finish on all normal exits and before decoder error returns.
