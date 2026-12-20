@@ -63,15 +63,44 @@ inline PrismBlock decode_prism(unsigned type,const std::uint8_t* p){
     }else throw std::runtime_error("unsupported Prism block");
     return out;
 }
+inline constexpr auto ptq_decode_table=[]{
+    std::array<std::array<std::uint8_t,5>,256> lut{};
+    constexpr unsigned pow3[]={1,3,9,27,81};
+    for(unsigned code=0;code<256;++code)for(unsigned n=0;n<5;++n)
+        lut[code][n]=(unsigned(std::uint8_t(code*pow3[n]))*3)>>8;
+    return lut;
+}();
 inline void repack_q2(unsigned type,const std::uint8_t* source,std::uint8_t* target){
-    const auto b=decode_prism(type,source);
-    // Upstream Q2_0: two group-64 blocks, 18 bytes each.
-    // Copy the same scale twice and preserve each integer code, including
-    // PQ2_0 code 3. Never assume the checkpoint is strictly ternary.
-    for(unsigned group=0;group<2;++group){
-        auto* q=target+group*18;
-        q[0]=b.scale[0];q[1]=b.scale[1];std::memset(q+2,0,16);
-        for(unsigned i=0;i<64;++i)q[2+i/4]|=std::uint8_t(b.codes[group*64+i]<<(2*(i%4)));
+    // Upstream Q2_0 has two group-64 blocks per Prism group-128.
+    // Preserve scale bits and all codes (including PQ2's +2).
+    if(type==142){
+        for(unsigned g=0;g<2;++g){
+            auto* q=target+g*18;
+            q[0]=source[0];q[1]=source[1];std::memcpy(q+2,source+2+g*16,16);
+        }
+        return;
+    }
+    if(type!=143)throw std::runtime_error("unsupported Prism block");
+    // Transpose PTQ's 16-then-8-byte digit planes directly into
+    // contiguous four-code Q2 bytes. No FP32 or 128-element buffer.
+    std::array<std::uint8_t,32> packed{};
+    unsigned at=0;
+    for(unsigned base:{0u,16u}){
+        const unsigned width=base?8:16;
+        for(unsigned n=0;n<5;++n)for(unsigned m=0;m<width;m+=4)
+            packed[at++]=ptq_decode_table[source[base+m]][n]|
+                (ptq_decode_table[source[base+m+1]][n]<<2)|
+                (ptq_decode_table[source[base+m+2]][n]<<4)|
+                (ptq_decode_table[source[base+m+3]][n]<<6);
+    }
+    for(unsigned n=0;n<4;n+=2)
+        packed[at++]=ptq_decode_table[source[24]][n]|
+            (ptq_decode_table[source[25]][n]<<2)|
+            (ptq_decode_table[source[24]][n+1]<<4)|
+            (ptq_decode_table[source[25]][n+1]<<6);
+    for(unsigned g=0;g<2;++g){
+        auto* q=target+g*18;q[0]=source[26];q[1]=source[27];
+        std::memcpy(q+2,packed.data()+g*16,16);
     }
 }
 }

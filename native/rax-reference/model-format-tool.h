@@ -119,6 +119,17 @@ inline void check(){
     p.fill(0);t=decode_prism(143,p.data());for(auto c:t.codes)need(c==0);
     need(format(142).bytes==34&&format(143).bytes==28&&!format(999));
     need(format(42).values==64&&format(42).bytes==18);
-    std::cout<<"rax_model_format_check=yes prism_repack=exact_codes_and_scales"<<std::endl;
+    // Check the independent mathematical base-3 encoder against the
+    // reference decoder for every canonical five-trit codeword.
+    for(unsigned digits=0;digits<243;++digits){
+        const auto byte=std::uint8_t((digits*256+242)/243);
+        unsigned rem=digits;
+        for(unsigned n=0;n<5;++n){
+            const auto power=n==0?81:n==1?27:n==2?9:n==3?3:1;
+            need(ptq_decode_table[byte][n]==rem/power);
+            rem%=power;
+        }
+    }
+    std::cout<<"rax_model_format_check=yes prism_repack=exact_codes_and_scales canonical_trit_words=243"<<std::endl;
 }
 }
