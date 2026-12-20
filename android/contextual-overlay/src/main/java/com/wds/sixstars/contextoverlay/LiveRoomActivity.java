@@ -12,7 +12,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import org.json.JSONObject;
 
-/** Private, owner-granted live MEOW room; all calls go through the existing
+/** Mesh-bound live MEOW room; all calls go through the existing
  * Axon device resolver. Snapshot polling is bounded and foreground only. */
 public final class LiveRoomActivity extends Activity {
     final ExecutorService io=Executors.newSingleThreadExecutor();
@@ -29,11 +29,11 @@ public final class LiveRoomActivity extends Activity {
         var shell=RootsUi.shell(this);
         shell.addView(RootsUi.header(this,"Live Rooms","Roots Mesh · MEOW"));
         address=new EditText(this);address.setSingleLine(true);address.setHint("root://id/.../lotus/...");
-        shell.addView(address);shell.addView(RootsUi.action(this,"Discover authorized rooms",this::discover));
+        shell.addView(address);shell.addView(RootsUi.action(this,"Discover live rooms",this::discover));
         shell.addView(RootsUi.action(this,"Join / reconnect",()->{
             if(sending||!pendingId.isEmpty()){status.setText("Resolve the pending send before switching rooms.");return;}
             try{String next=address.getText().toString().trim();CognitiveLotusClient.primary(next);
-                active=next;last="";transcript.setText("");refresh();}
+                join(next);}
             catch(Exception e){status.setText(e.getMessage());}
         }));
         status=RootsUi.text(this,"Choose a bound desktop or paste a room address",14,RootsUi.MUTED,false);shell.addView(status);
@@ -58,13 +58,23 @@ public final class LiveRoomActivity extends Activity {
                     for(int i=0;i<items.length();i++){var item=items.getJSONObject(i);addresses[i]=item.getString("address");
                         if(!pin.equals(CognitiveLotusClient.primary(addresses[i])))throw new IllegalStateException("Room address mismatch");
                         names[i]=item.getString("title")+" · "+item.getString("status");}
-                    ui.post(()->{if(closed)return;if(names.length==0){status.setText("No rooms granted by this desktop.");return;}
+                    ui.post(()->{if(closed)return;if(names.length==0){status.setText("No live rooms on this desktop.");return;}
                         new AlertDialog.Builder(this).setTitle("Live Rooms").setItems(names,(dialog,index)->{
-                            address.setText(addresses[index]);active=addresses[index];last="";transcript.setText("");refresh();
+                            address.setText(addresses[index]);join(addresses[index]);
                         }).show();});
                 }catch(Exception e){ui.post(()->{if(!closed)status.setText("Discovery unavailable: "+e.getClass().getSimpleName());});}
             });
         }).show();
+    }
+    void join(String target){
+        status.setText("Joining through Roots Mesh...");
+        io.execute(()->{
+            try{
+                var r=call(CognitiveLotusClient.primary(target),"join",new JSONObject().put("address",target));
+                if(!target.equals(r.getString("address")))throw new IllegalStateException("Room address mismatch");
+                ui.post(()->{if(!closed){active=target;last="";transcript.setText("");refresh();}});
+            }catch(Exception e){ui.post(()->{if(!closed)status.setText("Unable to join room: "+e.getClass().getSimpleName());});}
+        });
     }
     void refresh(){
         ui.removeCallbacks(refresh);if(!resumed||closed||reading||active.isEmpty())return;

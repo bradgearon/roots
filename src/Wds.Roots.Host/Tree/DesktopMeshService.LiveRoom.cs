@@ -6,10 +6,10 @@ using Wds.Roots.Api.Lotus;
 
 namespace Wds.Roots.Host;
 
-internal sealed record LiveRoomRegistration(string Title,string[] Members,bool Encounter=true);
+internal sealed record LiveRoomRegistration(string Title,bool Encounter=true);
 internal sealed partial class DesktopMeshService
 {
-    sealed record LiveRoom(string Address,string Title,string[] Members);
+    sealed record LiveRoom(string Address,string Title);
     string LiveRoomRoot=>Path.Combine(_directory,"LiveRooms");
     string RoomPath(Guid id)=>Path.Combine(LiveRoomRoot,id.ToString("N"));
 
@@ -17,16 +17,15 @@ internal sealed partial class DesktopMeshService
     {
         lock(_gate){
             string leader=input.Encounter?EncounterLeader??throw new InvalidOperationException("Encounter identity unavailable."):_identity.Pin;
-            if(string.IsNullOrWhiteSpace(input.Title)||input.Title.Length>120||input.Members==null||
-                input.Members.Length is <1 or >8||input.Members.Any(p=>!(input.Encounter?EncounterAllowed(p):PrivateAllowed(p))))
-                throw new ArgumentException("Choose explicitly authorized bound room participants.");
+            if(string.IsNullOrWhiteSpace(input.Title)||input.Title.Length>120)
+                throw new ArgumentException("Room title required.");
             PoeticProvider.EnsurePrivate(LiveRoomRoot);
             if(Directory.EnumerateDirectories(LiveRoomRoot).Take(256).Count()>=256)
                 throw new InvalidOperationException("Room registry full; archive closed rooms locally.");
             var id=Guid.NewGuid();string dir=RoomPath(id);
             PoeticProvider.EnsurePrivate(dir);
             Directory.CreateDirectory(Path.Combine(dir,"pending"));Directory.CreateDirectory(Path.Combine(dir,"claimed"));
-            var room=new LiveRoom(new CognitiveLotusAddress(leader,id).ToString(),input.Title,input.Members.Distinct(StringComparer.Ordinal).ToArray());
+            var room=new LiveRoom(new CognitiveLotusAddress(leader,id).ToString(),input.Title);
             File.WriteAllText(Path.Combine(dir,"room.json"),JsonSerializer.Serialize(room,WireOptions));
             return new {room.Address,room.Title,Directory=dir};
         }
@@ -56,7 +55,7 @@ internal sealed partial class DesktopMeshService
             if(Directory.Exists(LiveRoomRoot))
                 foreach(string dir in Directory.EnumerateDirectories(LiveRoomRoot).Take(256)){
                     var r=ReadRoom(dir);
-                    if(r==null||CognitiveLotusAddress.Parse(r.Address).Primary!=leader||!r.Members.Contains(member,StringComparer.Ordinal))continue;
+                    if(r==null||CognitiveLotusAddress.Parse(r.Address).Primary!=leader)continue;
                     items.Add(new {r.Address,r.Title,Status=ReadRoomSnapshot(dir).Status});
                 }
             return new {primary=leader,items};
@@ -66,10 +65,10 @@ internal sealed partial class DesktopMeshService
         if(key.Primary!=leader)throw new ArgumentException("Room identity mismatch.");
         string path=RoomPath(key.Id);
         var room=ReadRoom(path);
-        if(room==null||room.Address!=address||!room.Members.Contains(member,StringComparer.Ordinal))
+        if(room==null||room.Address!=address)
             throw new ArgumentException("Room unavailable.");
         var snapshot=ReadRoomSnapshot(path);
-        if(op=="lotus.cognitive.room.open.v1")
+        if(op is "lotus.cognitive.room.open.v1" or "lotus.cognitive.room.join.v1")
             return new {room.Address,room.Title,Status=snapshot.Status,snapshot.Transcript};
         if(op!="lotus.cognitive.room.message.v1")throw new ArgumentException("Unknown room operation.");
         if(!Guid.TryParse(data?["requestId"]?.GetValue<string>(),out var id)||id==Guid.Empty)
@@ -77,10 +76,10 @@ internal sealed partial class DesktopMeshService
         string text=data?["text"]?.GetValue<string>()??"";
         if(string.IsNullOrWhiteSpace(text)||text.Contains('\0')||Encoding.UTF8.GetByteCount(text)>8192)
             throw new ArgumentException("Room input extent.");
-        string body="Participant "+member[..12]+": "+text;
+        string body="Participant "+member+": "+text;
         string pending=Path.Combine(path,"pending"),claimed=Path.Combine(path,"claimed");
         string suffix="-"+id.ToString("N")+".msg";
-        var all=Directory.EnumerateFiles(pending,"*.msg").Concat(Directory.EnumerateFiles(claimed,"*.msg")).ToArray();
+        var all=Directory.EnumerateFiles(pending,"*.msg").Concat(Directory.EnumerateFiles(claimed,"*.msg")).DistinctBy(Path.GetFileName).ToArray();
         foreach(var file in all.Where(f=>f.EndsWith(suffix,StringComparison.Ordinal))){
             string existing;
             try{existing=File.ReadAllText(file);}catch(FileNotFoundException){existing=File.ReadAllText(Path.Combine(claimed,Path.GetFileName(file)));}

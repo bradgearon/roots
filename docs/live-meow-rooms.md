@@ -3,16 +3,18 @@
 The desktop's authenticated Lotus registry allocates the same canonical
 `root://id/<leader-pin>/lotus/<id>` address as cognitive Lotus work. The
 room is a distinct operation namespace on that address, not an ordinary
-cognitive job. Grant only selected bound identities. Knowledge exchange,
-a room address, and pairing alone do not grant room access.
+cognitive job. Any existing, non-blocked Roots Mesh binding in the
+address's identity domain may discover, join, read and steer an opted-in
+room. No additional room approval or participant list. A room address
+alone is not an authentication credential. Do not publish a console
+containing private information you do not wish to share with bound peers.
 
 1. Start the Roots desktop host and bind the Android Roots client.
 2. Use the existing **authenticated loopback** administration API (the
    configured host port and X-SixStars-Token) to POST
    `/api/tree/v1/lotus/cognitive/rooms/register` with JSON:
-   `{"title":"Development","members":["<phone encounter identity>"],"encounter":true}`.
-   Use encounter=false and the corresponding private Mesh pin for a
-   private-Mesh binding. Response includes address, title and directory.
+   `{"title":"Development","encounter":true}`.
+   Use encounter=false for the private Mesh identity domain. Response includes address, title and directory.
 3. Build roots and roots-rax-host, and rebuild the managed host and Android
    app from this branch. Start one resident console with:
    ```powershell
@@ -20,7 +22,7 @@ a room address, and pairing alone do not grant room access.
    ```
    Here $room is the parsed registration response. Existing --fabric-observe
    may be used independently; --web-auto is deliberately incompatible.
-4. Open Roots > Live Rooms, select the bound leader and granted room, or
+4. Open Roots > Live Rooms, select the bound leader and room, or
    paste its address. Send a message while idle and another during a long
    generation. The console submits remote messages via the same native
    pipe writer and MEOW steering protocol as local input. No second model.
@@ -44,7 +46,7 @@ model executable is accepted over Mesh. Removing the local room.json
 stops further native mailbox consumption; binding checks also gate every
 remote call. Already admitted native work cannot be recalled.
 
-Qualification: confirm ungranted bound peer cannot list/open/send, spoofed
+Qualification: confirm unbound or blocked peer cannot list/open/send, bound peers can join without a second grant, spoofed
 leader fails, identical request ID is idempotent, differing text conflicts,
 idle and live messages reach the same process, late steering is reported,
 phone disconnect does not stop inference, and stale heartbeat reports
