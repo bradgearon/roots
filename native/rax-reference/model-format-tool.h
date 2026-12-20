@@ -1,5 +1,6 @@
 #pragma once
 #include "model-format-inspection.h"
+#include <chrono>
 namespace roots::formats {
 struct Patch{std::uint64_t at,value;unsigned bytes;};
 inline void write_bytes(std::ofstream& out,const void* p,std::size_t n){
@@ -96,6 +97,74 @@ inline void convert_prism(const fs::path& input,const fs::path& output){
     std::cout<<"rax_format_bridge_complete=yes tensors="<<converted<<" output="<<output
         <<" decoded_weights_preserved=yes hadamard_metadata_preserved=yes native_prism_kernels=no"<<std::endl;
 }
+// Synthetic mixed-format GGUF exercises the independent directory parser,
+// metadata patching, offsets, copy-through and both block adapters.
+inline void check_file_bridge(){
+    const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir=fs::temp_directory_path()/("roots-format-check-"+std::to_string(stamp));
+    if(!fs::create_directory(dir))throw std::runtime_error("format check scratch exists");
+    struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}} cleanup{dir};
+    const auto input=dir/"prism.gguf",output=dir/"q2.gguf";
+    std::array<std::uint8_t,28> ptq{};std::array<std::uint8_t,34> pq{};
+    for(unsigned i=0;i<ptq.size();++i)ptq[i]=std::uint8_t(i*17+3);
+    for(unsigned i=0;i<pq.size();++i)pq[i]=std::uint8_t(i*23+5);
+    ptq[26]=0;ptq[27]=0x3c;pq[0]=0;pq[1]=0x38;
+    const std::array<std::uint8_t,16> other{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    {
+        std::ofstream f(input,std::ios::binary);
+        const auto u32=[&](unsigned v){write_number(f,v,4);};
+        const auto u64=[&](std::uint64_t v){write_number(f,v,8);};
+        const auto str=[&](std::string_view s){u64(s.size());write_bytes(f,s.data(),s.size());};
+        const auto kvs=[&](std::string_view key,std::string_view value){str(key);u32(8);str(value);};
+        const auto kvu=[&](std::string_view key,unsigned value){str(key);u32(4);u32(value);};
+        u32(0x46554747);u32(3);u64(3);u64(9);
+        kvs("general.architecture","qwen35");
+        kvu("general.file_type",143);kvu("general.alignment",32);
+        kvu("prism.hadamard.version",1);kvu("prism.hadamard.block_size",128);
+        kvs("prism.hadamard.transform","normalized-sylvester-walsh-hadamard");
+        kvs("prism.hadamard.axis","input-last-dimension");kvs("prism.hadamard.sign_mode","identity");
+        str("prism.hadamard.weight_names");u32(9);u32(8);u64(2);str("output.weight");str("blk.0.attn_q.weight");
+        str("output.weight");u32(2);u64(128);u64(1);u32(143);u64(0);
+        str("blk.0.attn_q.weight");u32(2);u64(128);u64(1);u32(142);u64(32);
+        str("blk.0.attn_norm.weight");u32(1);u64(4);u32(0);u64(96);
+        const auto at=static_cast<std::uint64_t>(static_cast<std::streamoff>(f.tellp()));
+        pad(f,align(at,32)-at);
+        write_bytes(f,ptq.data(),ptq.size());pad(f,32-ptq.size());
+        write_bytes(f,pq.data(),pq.size());pad(f,64-pq.size());
+        write_bytes(f,other.data(),other.size());pad(f,32-other.size());
+        f.close();if(!f)throw std::runtime_error("format check fixture write failed");
+    }
+    convert_prism(input,output);
+    Reader a(input),b(output);
+    const auto old=inspect(a),next=inspect(b);
+    const auto need=[](bool ok){if(!ok)throw std::runtime_error("mixed GGUF bridge self-test failed");};
+    need(!native_directory(old)&&native_directory(next)&&next.file_type==41);
+    need(old.hadamard_version==next.hadamard_version&&old.hadamard_block==next.hadamard_block);
+    need(next.tensors[0].offset==0&&next.tensors[1].offset==64&&next.tensors[2].offset==128);
+    // Metadata and tensor directory change only the required fixed-width
+    // file type, tensor type and offset fields. All other bytes survive.
+    std::vector<std::uint8_t> old_header(old.data_at),new_header(next.data_at);
+    need(old_header.size()==new_header.size());
+    a.read_at(0,old_header.data(),old_header.size());b.read_at(0,new_header.data(),new_header.size());
+    const auto mask=[&](std::uint64_t at,unsigned width){
+        for(unsigned i=0;i<width;++i)old_header[at+i]=new_header[at+i];
+    };
+    mask(old.file_type_at,4);
+    for(const auto& t:old.tensors){if(format(t.type).bridge)mask(t.type_at,4);mask(t.offset_at,8);}
+    need(old_header==new_header);
+    for(unsigned i=0;i<2;++i){
+        std::array<std::uint8_t,36> packed{};b.read_at(next.data_at+next.tensors[i].offset,packed.data(),packed.size());
+        const auto decoded=decode_prism(i?142:143,i?pq.data():ptq.data());
+        for(unsigned g=0;g<2;++g){
+            need(packed[g*18]==decoded.scale[0]&&packed[g*18+1]==decoded.scale[1]);
+            for(unsigned j=0;j<64;++j)need(((packed[g*18+2+j/4]>>(2*(j%4)))&3)==decoded.codes[g*64+j]);
+        }
+    }
+    std::array<std::uint8_t,16> unchanged{};
+    b.read_at(next.data_at+next.tensors[2].offset,unchanged.data(),unchanged.size());
+    need(unchanged==other);
+    std::cout<<"rax_format_file_bridge_check=yes mixed_types=yes metadata_preserved=yes offsets=yes"<<std::endl;
+}
 inline void check(){
     const auto need=[](bool ok){if(!ok)throw std::runtime_error("format adapter self-test failed");};
     for(unsigned type:{142u,143u}){
@@ -130,6 +199,7 @@ inline void check(){
             rem%=power;
         }
     }
+    check_file_bridge();
     std::cout<<"rax_model_format_check=yes prism_repack=exact_codes_and_scales canonical_trit_words=243"<<std::endl;
 }
 }

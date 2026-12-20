@@ -184,7 +184,9 @@ inline void report(Reader& r,const Directory& d,bool samples){
     for(const auto& t:d.tensors){auto& a=totals[t.type];++a.first;a.second=add(a.second,t.bytes);}
     std::cout<<"rax_model_format_inspection=yes architecture="<<std::quoted(d.architecture)
         <<" gguf_version="<<d.version<<" logical_bytes="<<r.size()<<" data_offset="<<d.data_at
-        <<" tensor_count="<<d.tensors.size()<<" hadamard_version="<<d.hadamard_version
+        <<" tensor_count="<<d.tensors.size()<<" file_type="<<(d.has_file_type?std::to_string(d.file_type):"unknown")
+        <<" hadamard_version="<<d.hadamard_version<<" hadamard_block="<<d.hadamard_block
+        <<" hadamard_sign="<<std::quoted(d.hadamard_sign)
         <<" native_types="<<(native_directory(d)?"yes":"no")<<std::endl;
     for(const auto& [id,total]:totals){
         const auto f=format(id);
