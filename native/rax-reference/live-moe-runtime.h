@@ -4,7 +4,6 @@
 #pragma once
 #include "live-runtime-common.h"
 #include "../roots-llama/roots-kv-vmm.h"
-#include "../roots-llama/roots-rax-backend-hook.h"
 #include "fixture-source.h"
 #include "../roots-llama/roots-model-byte-source.h"
 #include "residency-policy.h"
@@ -675,17 +674,12 @@ public:
 #include "live-moe-mapped.h"
 #include "live-moe-workers.h"
 #include "live-moe-stock-oracle.h"
-struct RoutedBatchRejected:std::runtime_error{using std::runtime_error::runtime_error;};
 class Hook{
     const Catalog& catalog_;
     Executor* cache_;
     std::exception_ptr failure_;
     std::map<std::string,unsigned> seen_,executed_;
-<<<<<<< HEAD
     unsigned batch_count_=1;
-=======
-    unsigned batch_width_=1;
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
     roots::rax2::cognition::bridges::Capture bridge_;
     static Hook& self(void* u){return *static_cast<Hook*>(u);}
     bool target(const ggml_tensor* w)const{return catalog_.find(w)!=nullptr;}
@@ -707,17 +701,12 @@ class Hook{
         need(ggml_backend_buffer_get_type(w->buffer)==bt&&ggml_backend_buffer_get_base(w->buffer)==w->data&&
             ggml_backend_buffer_get_size(w->buffer)>=spec.weight_bytes,"paged virtual binding");
         need(x->type==GGML_TYPE_F32&&ids->type==GGML_TYPE_I32&&t->type==GGML_TYPE_F32&&
-<<<<<<< HEAD
             x->ne[0]==spec.cols&&x->ne[1]==spec.ready_plan.input_vectors&&x->ne[2]==1&&x->ne[3]==1&&
             ids->ne[0]==spec.ready_plan.slots&&ids->ne[1]==1&&ids->ne[2]==1&&ids->ne[3]==1&&
             t->ne[0]==spec.rows&&t->ne[1]==spec.ready_plan.slots&&t->ne[2]==1&&t->ne[3]==1,"paged single-token geometry");
-=======
-            x->ne[0]==spec.cols&&x->ne[1]==1&&x->ne[2]==batch_width_&&x->ne[3]==1&&
-            ids->ne[0]==spec.ready_plan.slots&&ids->ne[1]==batch_width_&&ids->ne[2]==1&&ids->ne[3]==1&&
-            t->ne[0]==spec.rows&&t->ne[1]==spec.ready_plan.slots&&t->ne[2]==batch_width_&&t->ne[3]==1,"paged token-batch geometry");
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         for(unsigned i=3;i<GGML_MAX_SRC;++i)need(!t->src[i],"extra paged projection source");
-        need(ggml_is_contiguous(w)&&owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
+        need(ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
+            owned(x,bt)&&owned(ids,bt)&&owned(t,bt),"paged activation ownership");
         // Model-scoped immutable operation plan, prepared once when the
         // GGUF geometry was inspected. Still check all live bindings
         // and extents. The runtime itself validates canonical geometry.
@@ -726,26 +715,8 @@ class Hook{
             p.matrix.experts==spec.experts&&p.slots==spec.ready_plan.slots&&p.input_vectors==x->ne[1]&&
             p.matrix.route==rt::routed_quant_route(spec.type),"paged ready plan");
         need(w->nb[1]==p.matrix.expert_bytes/p.matrix.rows&&w->nb[2]==p.matrix.expert_bytes&&
-            ggml_nbytes(w)==p.matrix.weight_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact weight extents");
-        if(batch_width_==1){
-            // Preserve the original singleton layout contract; GGML may
-            // assign a larger stride to dimensions with extent one.
-            need(ggml_is_contiguous(x)&&ggml_is_contiguous(ids)&&ggml_is_contiguous(t)&&
-                ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&ggml_nbytes(t)==p.output_bytes,
-                "paged exact single-token extents");
-        }else{
-            // Router top-k commonly exposes a strided view of a wider
-            // argsort tensor. Each row, not the entire view, is contiguous.
-            auto rows_fit=[&](const ggml_tensor* a,std::size_t stride,std::size_t bytes){
-                const auto extent=ggml_nbytes(a);
-                return stride>=bytes&&stride%4==0&&extent>=bytes&&
-                    stride<=(extent-bytes)/(batch_width_-1);
-            };
-            need(x->nb[0]==4&&ids->nb[0]==4&&t->nb[0]==4&&
-                t->nb[1]==std::size_t(spec.rows)*4&&
-                rows_fit(x,x->nb[2],p.input_bytes)&&rows_fit(ids,ids->nb[1],p.id_bytes)&&
-                rows_fit(t,t->nb[2],p.output_bytes),"paged batch row extents");
-        }
+            ggml_nbytes(w)==p.matrix.weight_bytes&&ggml_nbytes(x)==p.input_bytes&&ggml_nbytes(ids)==p.id_bytes&&
+            ggml_nbytes(t)==p.output_bytes&&p.workspace_bytes<=catalog_.workspace_bytes(),"paged exact extents");
         need(!tensor_overlap(x,t)&&!tensor_overlap(ids,t),"paged output aliases inputs");
         return p;
     }
@@ -791,7 +762,6 @@ class Hook{
             need(n==1,"paged window isolation");
             auto* t=nodes[0];const auto* spec=h.catalog_.find(t->src[0]);
             need(spec!=nullptr,"selected projection identity");++h.executed_[spec->name];
-<<<<<<< HEAD
             if(h.batch_count_==1){
                 auto p=h.validate(b,t);
                 if(!h.cache_)return 0;
@@ -833,14 +803,6 @@ class Hook{
                 h.cache_->select_batch_slice(k);
                 h.cache_->execute(*spec,b,&y,plan);
             }
-=======
-            if(!h.cache_)return 0;
-            if(h.batch_width_>1){
-                auto* mapped=dynamic_cast<MappedExecutor*>(h.cache_);
-                need(mapped,"mapped batch executor required");
-                mapped->execute_batch(*spec,b,nodes[0],p,h.batch_width_);
-            }else h.cache_->execute(*spec,b,nodes[0],p);
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
             return 1;
         }catch(...){h.failure_=std::current_exception();return -1;}
     }
@@ -872,32 +834,6 @@ public:
         for(const auto& spec:catalog_.specs)need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,
             "paged decode requires exactly one graph node per selected tensor per batch");
         if(cache_)cache_->finish_token();
-    }
-    void decode_batch(llama_context* ctx,Token* tokens,unsigned width){
-        auto* mapped=dynamic_cast<MappedExecutor*>(cache_);
-        need(mapped&&width>1&&width<=32,"mapped causal batch extent");
-        seen_.clear();executed_.clear();failure_=nullptr;batch_width_=width;
-        const auto saved_stats=mapped->stats;
-        try{mapped->begin_batch(width);}
-        catch(const std::exception& e){batch_width_=1;throw RoutedBatchRejected(e.what());}
-        auto prev=roots_live_graph_set(&hook_);
-        struct Restore{roots_live_graph_hook* p;unsigned& width;~Restore(){roots_live_graph_set(p);width=1;}}restore{prev,batch_width_};
-        roots_rax_batch_scope batch_scope(true);
-        try{
-            const auto status=llama_decode(ctx,llama_batch_get_one(tokens,int(width)));
-            llama_synchronize(ctx);
-            if(failure_)std::rethrow_exception(failure_);
-            need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),
-                "paged batch requires complete selected tensor coverage");
-            for(const auto& spec:catalog_.specs)
-                need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,"paged batch projection coverage");
-        }catch(const std::exception& e){
-            // Fail closed on a shape/graph rejection. If synchronization
-            // itself fails, abort_batch throws instead of claiming a safe retry.
-            mapped->abort_batch();mapped->stats=saved_stats;failure_=nullptr;
-            throw RoutedBatchRejected(e.what());
-        }
-        mapped->finish_batch();
     }
 };
 static std::size_t free_gpu(){
@@ -932,10 +868,7 @@ static LoadedModel load_omitted(const char* path,const Catalog& catalog,llama_mo
 static Context make_context(llama_model* model,unsigned capacity,unsigned threads,unsigned batch_threads,roots_kv_vmm_owner* kv_owner=nullptr,unsigned batch_width=1){
     need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(model)),"context exceeds model training context");
     auto cp=llama_context_default_params();
-<<<<<<< HEAD
     need(batch_width&&batch_width<=capacity,"paged context batch width");
-=======
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
     cp.n_ctx=capacity;cp.n_batch=batch_width;cp.n_ubatch=batch_width;
     // The paged RAX route keeps attention KV on the owning layer device.
     // Expert-weight paging is independent; do not stage KV through host RAM.

@@ -15,12 +15,10 @@ def require(ok,message):
     if not ok:raise RuntimeError(message)
 
 def run(a,archive,policy,expected=None):
-    a.persist_dir=str(archive)
-    a.elastic_kv=True
-    a.attention="mesh"
-    a.operation_memo_mib=a.memo_mib
-    env=dict(os.environ,ROOTS_RAX_FIXED_PROFILE="auto",ROOTS_RAX_DENSE_MEMO_POLICY=policy,
-        ROOTS_RAX_DENSE_MEMO_STORAGE="gpu",
+    env=dict(os.environ,ROOTS_RAX_PERSIST_DIR=str(archive),
+        ROOTS_RAX_KV_VMM="1",ROOTS_RAX_ATTENTION="mesh",
+        ROOTS_RAX_FIXED_PROFILE="auto",ROOTS_RAX_DENSE_MEMO_POLICY=policy,
+        ROOTS_RAX_DENSE_MEMO_STORAGE="gpu",ROOTS_RAX_OPERATION_MEMO_MIB=str(a.memo_mib),
         ROOTS_RAX_REQUALIFY="1",ROOTS_RAX_FIXED_VERIFY_TOKENS="24")
     for key in ("ROOTS_RAX_PERSIST_ARCHIVE","ROOTS_RAX_COGNITION_TRACE",
                 "ROOTS_RAX_FIXED_VERIFY_PROMPT","ROOTS_RAX_FIXED_VERIFY_MODE"):

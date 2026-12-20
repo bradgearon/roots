@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 namespace roots::rax2::knowledge {
+// Written once by the native host before starting its reader or model.
+inline bool meow_enabled=false, meow_think_enabled=false;
 inline bool request_id_valid(std::string_view id){
     return id.size()==32&&std::all_of(id.begin(),id.end(),[](char c){
         return (c>='0'&&c<='9')||(c>='a'&&c<='f');

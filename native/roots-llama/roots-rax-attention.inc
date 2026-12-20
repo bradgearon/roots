@@ -14,14 +14,7 @@
 static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor*);
 static roots::rax2::kv_mesh::tma::Residency roots_kv_tma_residency(const ggml_tensor*);
 static roots::rax2::kv_mesh::memo::Trace* roots_kv_vmm_head_trace(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&);
-<<<<<<< HEAD
 static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&,unsigned,cudaStream_t);
-=======
-static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&,unsigned);
-static roots_rax_runtime_policy roots_runtime_policy{};
-extern "C" void roots_rax_runtime_policy_set(roots_rax_runtime_policy p) noexcept {roots_runtime_policy=p;}
-extern "C" roots_rax_runtime_policy roots_rax_runtime_policy_get() noexcept {return roots_runtime_policy;}
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
 static thread_local bool roots_attention_recursive=false;
 static thread_local roots_rax_attention_stats roots_attention_stats{};
 static thread_local roots::rax2::kv_mesh::memo::Table roots_mesh_memo{};
@@ -35,7 +28,8 @@ extern "C" bool roots_rax_attention_set(bool recursive) noexcept {
 }
 extern "C" bool roots_rax_attention_enabled() noexcept {return roots_attention_recursive;}
 extern "C" bool roots_rax_attention_mesh_enabled() noexcept {
-    return roots_attention_recursive&&roots_runtime_policy.attention==2;
+    static const bool requested=[](){const auto* s=std::getenv("ROOTS_RAX_ATTENTION");return s&&std::strcmp(s,"mesh")==0;}();
+    return roots_attention_recursive&&requested;
 }
 extern "C" roots_rax_attention_stats roots_rax_attention_query() noexcept {return roots_attention_stats;}
 

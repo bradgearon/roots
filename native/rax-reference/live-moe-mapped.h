@@ -79,8 +79,6 @@ class MappedExecutor final:public Executor {
     cudaStream_t lane_=nullptr;
     std::uint64_t lane_bytes_=0,backfill_batches_=0;
     std::uint32_t* host_audit_=nullptr,*audit_=nullptr;
-    std::uint32_t* batch_audit_=nullptr,*batch_host_audit_=nullptr;
-    unsigned batch_capacity_=0,batch_width_=1;
     std::uint32_t* promotion_error_=nullptr,*host_promotion_error_=nullptr;
     rt::ExpertRegion* materialized_table_=nullptr;
     void* materialized_weights_=nullptr;
@@ -89,31 +87,12 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
-<<<<<<< HEAD
     std::vector<unsigned char> restored_record_slots_,operation_persisted_;
     bool audit_queued_=false;
     unsigned batch_count_=1,batch_slice_=0;
-=======
-    // Track admission provenance for both disk-restored and live records.
-    std::vector<unsigned char> restored_record_slots_;
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
     std::vector<std::uint64_t> operation_slot_turn_;
     std::uint64_t operation_turn_=0,live_operation_records_=0,prior_turn_hits_=0,new_operation_slots_=0,operation_overwrites_=0;
     std::uint64_t restored_operation_hits_=0,restored_operation_overwrites_=0;
-    unsigned operation_checkpoint_tokens_=0;
-    using RestoreBlock=roots::rax2::persist::IndexedArchive::OperationBlock;
-    std::future<RestoreBlock> restore_job_;
-    std::uint64_t restore_next_=0,restore_conflicts_=0;
-    bool restore_active_=false;
-    void launch_restore_block(){
-        const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
-        const auto first=restore_next_;
-        const auto count=std::max<std::size_t>(1,(8ull<<20)/stride);
-        auto* store=persistent_;
-        restore_job_=std::async(std::launch::async,[store,first,count]{
-            return store->read_operation_block(first,count);
-        });
-    }
     std::vector<unsigned char> predicted_,prefetch_intent_;
     std::uint64_t predicted_promotions_=0,predicted_useful_=0,predicted_late_=0;
     std::size_t operation_layer_bytes_=0;
@@ -194,8 +173,6 @@ class MappedExecutor final:public Executor {
         if(scratch_)(void)cudaFree(scratch_);
         if(operation_scores_)(void)cudaFree(operation_scores_);
         if(audit_)(void)cudaFree(audit_);
-        if(batch_audit_)(void)cudaFree(batch_audit_);
-        if(batch_host_audit_)(void)cudaFreeHost(batch_host_audit_);
         if(promotion_error_)(void)cudaFree(promotion_error_);
         if(host_promotion_error_)(void)cudaFreeHost(host_promotion_error_);
         if(materialized_table_)(void)cudaFree(materialized_table_);
@@ -411,12 +388,7 @@ public:
             <<" elastic_pool="<<(catalog_.elastic?"yes":"no")<<" pool_segments="<<segments_.size()
             <<" compact_experts="<<compact_entries_<<" ram_stored_bytes="<<ram_stored_bytes_<<std::endl;
     }
-    ~MappedExecutor()override{
-        // A staging worker owns no GPU addresses. Join it before the
-        // archive or executor lease can disappear, even on exceptions.
-        if(restore_job_.valid())restore_job_.wait();
-        cleanup();
-    }
+    ~MappedExecutor()override{cleanup();}
     MappedExecutor(const MappedExecutor&)=delete;MappedExecutor& operator=(const MappedExecutor&)=delete;
     void memo_prefill(bool value)override{memo_prefill_=value;}
     void begin_token()override{begin_batch(1);}
@@ -424,11 +396,7 @@ public:
         need(count&&count<=catalog_.routed_prefill_width,"mapped audit batch extent");
         need(count==1||(!partial_trial_&&!roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()),"mapped batch diagnostic scope");
         need(!active_,"previous mapped token not retired");
-<<<<<<< HEAD
         batch_count_=count;batch_slice_=0;
-=======
-        poll_operation_restore();
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         service_promotions(true);
         active_=true;compute_=nullptr;audit_queued_=false;std::fill(seen_.begin(),seen_.end(),0);
         prepared_input_=nullptr;prepared_data_=nullptr;prepared_block_={};
@@ -650,7 +618,6 @@ public:
         // fabric lookup at this graph boundary. All selected IDs have
         // a valid mapped host or device entry.
     }
-<<<<<<< HEAD
     void queue_token_audit()override{
         if(audit_queued_)return;
         need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[this](unsigned char v){return v==batch_count_;}),
@@ -665,83 +632,6 @@ public:
         const auto status=cudaStreamQuery(compute_);
         if(status==cudaErrorNotReady)ck(cudaStreamSynchronize(compute_));
         else ck(status);
-=======
-    void begin_batch(unsigned width){
-        need(width>1&&width<=32&&!active_&&!roots::rax2::cognition::active&&!partial_trial_,
-            "mapped batch boundary");
-        if(width>batch_capacity_){
-            if(batch_audit_){ck(cudaFree(batch_audit_));batch_audit_=nullptr;}
-            if(batch_host_audit_){ck(cudaFreeHost(batch_host_audit_));batch_host_audit_=nullptr;}
-            batch_capacity_=0;
-            ck(cudaMalloc(reinterpret_cast<void**>(&batch_audit_),audit_bytes_*width));
-            ck(cudaMallocHost(reinterpret_cast<void**>(&batch_host_audit_),audit_bytes_*width));
-            batch_capacity_=width;
-        }
-        begin_token();batch_width_=width;
-    }
-    void execute_batch(const Spec& spec,ggml_backend_t b,ggml_tensor* t,const rt::RoutedPlan& p,unsigned width){
-        const auto begin=Clock::now();
-        const auto i=layer(spec);
-        need(active_&&!seen_[i]&&width==batch_width_&&p.slots==slots&&!compact_entries_,
-            "mapped batch projection geometry");
-        auto stream=reinterpret_cast<cudaStream_t>(roots_cuda_backend_compute_stream(b));
-        need(stream&&(!compute_||compute_==stream),"mapped batch stream");
-        if(!compute_){
-            compute_=stream;
-            if(demotion_pending_){ck(cudaStreamWaitEvent(compute_,demotion_ready_,0));++demotion_waits_;}
-        }
-        // Each row has independent ordered IDs, input and memo result.
-        // Reuse the exact single-row CUDA kernels and scratch on the
-        // same stream; the surrounding transformer is one causal graph.
-        for(unsigned row=0;row<width;++row){
-            auto* packet=batch_audit_+row*(audit_bytes_/4)+i*packet_words;
-            auto* x=reinterpret_cast<const float*>(static_cast<const char*>(t->src[1]->data)+row*t->src[1]->nb[2]);
-            auto* ids=reinterpret_cast<const std::int32_t*>(static_cast<const char*>(t->src[2]->data)+row*t->src[2]->nb[1]);
-            auto* y=reinterpret_cast<float*>(static_cast<char*>(t->data)+row*t->nb[2]);
-            ck(cudaMemcpyAsync(packet+slots,ids,p.id_bytes,cudaMemcpyDeviceToDevice,stream));
-            if(token_operation_memo_){
-                rt::OperationMemoView memo{operation_records_+i*operation_layer_bytes_/4,
-                    operation_layer_bytes_,catalog_.operation_memo_slots,
-                    operation_scores_+i*std::size_t(catalog_.operation_memo_slots),
-                    request_active_?roots::rax2::operation_memo::adaptive_admission:0u,
-                    operation_fingerprints_+i*std::size_t(catalog_.operation_memo_slots)};
-                ck(rt::submit_routed_indirect_memo(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
-                    x,p.input_bytes,ids,p.id_bytes,y,p.output_bytes,packet,p.status_bytes,
-                    scratch_,catalog_.workspace_bytes(),memo,packet+2*slots+1,
-                    nullptr,0,nullptr,0,packet+2*slots,stream,rt::RoutedPartialMemo{}));
-            }else ck(rt::submit_routed_indirect(p,tables_[active_table_]+i*experts,experts*sizeof(rt::ExpertRegion),
-                    x,p.input_bytes,ids,p.id_bytes,y,p.output_bytes,packet,p.status_bytes,
-                    scratch_,catalog_.workspace_bytes(),stream,nullptr));
-        }
-        seen_[i]=1;stats.nodes+=width;stats.slots+=width*slots;stats.by_tensor[spec.name]+=width;
-        submit_ms_+=elapsed(begin);
-    }
-    bool supports_batch()const noexcept{return !compact_entries_;}
-    void abort_batch(){
-        ck(cudaDeviceSynchronize());active_=false;compute_=nullptr;batch_width_=1;
-    }
-    void finish_batch(){
-        need(active_&&compute_&&batch_width_>1&&
-            std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),"mapped batch coverage");
-        const auto width=batch_width_;
-        ck(cudaMemcpyAsync(batch_host_audit_,batch_audit_,audit_bytes_*width,cudaMemcpyDeviceToHost,compute_));
-        ck(cudaStreamSynchronize(compute_));
-        // No table publication or eviction until every row has been
-        // accounted against the immutable table used by this graph.
-        for(unsigned row=0;row<width;++row)
-            retire_token_audit(batch_host_audit_+row*(audit_bytes_/4),row+1==width);
-        batch_width_=1;
-    }
-    void finish_token()override{
-        need(active_&&compute_&&std::all_of(seen_.begin(),seen_.end(),[](unsigned char v){return v==1;}),
-            "mapped token coverage");
-        ck(cudaMemcpyAsync(host_audit_,audit_,audit_bytes_,cudaMemcpyDeviceToHost,compute_));
-        ck(cudaStreamSynchronize(compute_));
-        retire_token_audit(host_audit_,true);
-    }
-    void retire_token_audit(const std::uint32_t* host,bool last){
-        const auto begin=Clock::now();
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         if(partial_trial_)for(auto& bank:partial_banks_)if(bank.view.data){
             float ms=0;ck(cudaEventElapsedTime(&ms,bank.begin,bank.end));
             if(partial_trial_==1){bank.baseline+=ms;++bank.baseline_calls;}
@@ -751,18 +641,18 @@ public:
         std::vector<std::size_t> missing;missing.reserve(catalog_.specs.size()*slots);
         for(unsigned token=0;token<retired_count;++token){
          for(std::size_t i=0;i<catalog_.specs.size();++i){
-<<<<<<< HEAD
             const auto* packet=host_audit_+std::size_t(token)*(audit_bytes_/sizeof(std::uint32_t))+i*packet_words;
-=======
-            const auto* packet=host+i*packet_words;
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
             if(compact_entries_||token_operation_memo_)need(packet[2*slots]==0,"ready routed materialization error");
             const bool memo_hit=token_operation_memo_&&packet[2*slots+1]!=0;
-            if(request_active_&&!partial_banks_.empty())partial_banks_[i].last_miss=!memo_hit;
+            if(request_active_&&!partial_banks_.empty())
+                partial_banks_[i].last_miss=!memo_hit;
             if(token_operation_memo_){
                 const auto record=packet[2*slots+2];
                 need(packet[2*slots+1]<=1&&record<=catalog_.operation_memo_slots&&
                     (!memo_hit||record<catalog_.operation_memo_slots),"operation memo audit");
+                // Adaptive admission can replace a cold occupied slot.
+                // The counters below distinguish new slots and overwrites,
+                // and the existing dirty-record writer persists either.
                 ++operation_lookups_;operation_hits_+=memo_hit;
                 if(request_active_&&memo_prefill_){++prefill_operation_lookups_;prefill_operation_hits_+=memo_hit;}
                 if(request_active_&&record<catalog_.operation_memo_slots&&!restored_record_slots_.empty()){
@@ -837,7 +727,6 @@ public:
         // Queue observed misses before attempting any new publication.
         if(catalog_.workers)std::stable_sort(missing.begin(),missing.end(),[&](auto a,auto b){return demand_[a]>demand_[b];});
         for(auto index:missing)enqueue(index);
-<<<<<<< HEAD
         active_=false;compute_=nullptr;batch_count_=1;batch_slice_=0;
         if(request_active_&&operation_records_&&!token_operation_memo_)
             memo_bypassed_nodes_+=std::uint64_t(retired_count)*catalog_.specs.size();
@@ -852,23 +741,6 @@ public:
         // A bounded copy budget keeps a backlog from monopolizing a token.
         if(request_active_&&persistent_&&operation_host_&&!dirty_records_.empty()){
             try{persist_operations(false,4ull*1024*1024);}
-=======
-        ++token_count_;
-        if(request_active_&&operation_records_&&!token_operation_memo_)
-            memo_bypassed_nodes_+=catalog_.specs.size();
-        if(!last)return;
-        active_=false;compute_=nullptr;
-        // Send small retired operation batches to the existing writer
-        // while generation is in progress. Previously only request/exit
-        // boundaries submitted these records, so an interrupted long
-        // completion could preserve routing heat but lose exact records.
-        // Avoid copying megabytes of mapped cache records during
-        // latency-sensitive prefill. Persistence is not lookup admission.
-        if(request_active_&&!memo_prefill_&&persistent_&&operation_host_&&
-            !dirty_records_.empty()&&++operation_checkpoint_tokens_>=128){
-            operation_checkpoint_tokens_=0;
-            try{persist_operations(false,32ull*1024*1024);}
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
             catch(const std::exception& e){std::cerr<<"rax_persistent_cache_error=yes action=defer_live_operations reason="<<e.what()<<std::endl;}
         }
         // The route memo exists from the first observed token. Periodic
@@ -911,13 +783,9 @@ public:
         dirty_records_.clear();
         restored_record_slots_.clear();operation_persisted_.clear();
         operation_slot_turn_.clear();live_operation_records_=0;
-        operation_checkpoint_tokens_=0;
         if(operation_scores_){
-            const auto count=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
-            ck(cudaMemset(operation_scores_,0,count*8));
+            ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*8));
             ck(cudaDeviceSynchronize());
-            operation_slot_turn_.assign(count,UINT64_MAX);
-            restored_record_slots_.assign(count,0);
         }
     }
     void seed_restored_priorities(const char* phase="restore"){
@@ -933,15 +801,11 @@ public:
         operation_slot_turn_.assign(count,UINT64_MAX);
         operation_persisted_.assign(count,0);
         live_operation_records_=populated;
-<<<<<<< HEAD
         for(std::size_t i=0;i<count;++i)if(metadata[count+i]){
             operation_slot_turn_[i]=0;operation_persisted_[i]=1;
         }
-=======
-        for(std::size_t i=0;i<count;++i)if(metadata[count+i])operation_slot_turn_[i]=0;
-        restored_record_slots_.assign(count,0);
->>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         if(std::string_view(phase)!="pool_bind"){
+            restored_record_slots_.assign(count,0);
             for(std::size_t i=0;i<count;++i)restored_record_slots_[i]=metadata[count+i]!=0;
         }
         ck(cudaMemcpy(operation_scores_,metadata.data(),count*8,cudaMemcpyHostToDevice));
@@ -951,71 +815,6 @@ public:
     void restore_operations(){
         if(persistent_&&operation_host_)persistent_->restore_operations(operation_host_);
         seed_restored_priorities();
-    }
-    bool start_operation_restore(){
-        if(!persistent_||!operation_host_||!operation_scores_||!persistent_->has_operation_payload())return false;
-        need(!active_&&!restore_active_,"operation staging start boundary");
-        restore_next_=restore_conflicts_=0;restore_active_=true;
-        try{launch_restore_block();}catch(...){restore_active_=false;throw;}
-        std::cout<<"rax_operation_restore_stream=yes phase=started block_mib=8 concurrent_inference=yes"<<std::endl;
-        return true;
-    }
-    void poll_operation_restore(bool wait=false){
-        if(!restore_active_)return;
-        need(!active_,"operation restore publication requires retired graph");
-        if(!wait&&restore_job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
-        try{
-            auto block=restore_job_.get();
-            const auto stride=operation_layer_bytes_/catalog_.operation_memo_slots;
-            const auto total=catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots);
-            need(block.first==restore_next_&&block.count&&block.count<=total-block.first,
-                "operation restore block extent");
-            restore_next_+=block.count;
-            // Start the next I/O while publishing this verified block.
-            if(restore_next_<total)launch_restore_block();
-            std::vector<std::uint32_t> scores(block.count),fingerprints(block.count);
-            ck(cudaMemcpy(scores.data(),operation_scores_+block.first,block.count*4,cudaMemcpyDeviceToHost));
-            ck(cudaMemcpy(fingerprints.data(),operation_fingerprints_+block.first,block.count*4,cudaMemcpyDeviceToHost));
-            std::uint64_t published=0;
-            for(std::size_t i=0;i<block.count;++i)if(block.valid[i]){
-                auto* dest=operation_host_+(block.first+i)*stride;
-                std::uint32_t existing=0,fp=0;
-                std::memcpy(&existing,dest,4);
-                // Newly generated records win, including dirty records
-                // whose retention score has aged to zero.
-                if(existing||fingerprints[i]){++restore_conflicts_;continue;}
-                const auto* source=block.data.data()+i*stride;
-                std::memcpy(&fp,source,4);
-                std::memcpy(dest,source,stride);
-                fingerprints[i]=fp;scores[i]=roots::rax2::operation_memo::key_priority(fp);
-                const auto index=std::size_t(block.first)+i;
-                if(operation_slot_turn_[index]==UINT64_MAX)++live_operation_records_;
-                operation_slot_turn_[index]=0;restored_record_slots_[index]=1;
-                ++published;
-            }
-            if(published){
-                ck(cudaMemcpy(operation_scores_+block.first,scores.data(),block.count*4,cudaMemcpyHostToDevice));
-                ck(cudaMemcpy(operation_fingerprints_+block.first,fingerprints.data(),block.count*4,cudaMemcpyHostToDevice));
-            }
-            persistent_->note_operation_block(block.report,published);
-            if(restore_next_==total){
-                restore_active_=false;
-                std::cout<<"rax_operation_restore_stream=yes phase=complete restored_records="<<persistent_->op_restored()
-                    <<" preserved_live_records="<<restore_conflicts_<<std::endl;
-            }
-        }catch(const std::exception& e){
-            if(restore_job_.valid())restore_job_.wait();
-            restore_active_=false;
-            std::cerr<<"rax_operation_restore_stream=no reason="<<e.what()<<std::endl;
-        }
-    }
-    bool operation_restore_active()const noexcept{return restore_active_;}
-    void stop_operation_restore(){
-        // Do not delay process exit by scanning the entire remaining archive.
-        if(restore_active_)poll_operation_restore(true);
-        if(restore_job_.valid())restore_job_.wait();
-        if(restore_active_)std::cout<<"rax_operation_restore_stream=yes phase=stopped next_record="<<restore_next_<<std::endl;
-        restore_active_=false;
     }
     std::uint64_t operation_stores()const noexcept{return operation_stores_;}
     std::uint64_t restored_operation_hits()const noexcept{return restored_operation_hits_;}
@@ -1127,7 +926,7 @@ public:
             <<" imported_records="<<imported_operations_<<" source_retained=yes"<<std::endl;
     }
     void persist_operations(bool drain=false,std::size_t budget=32ull*1024*1024){
-        if(!persistent_||!operation_host_||active_||restore_active_)return;
+        if(!persistent_||!operation_host_||active_)return;
         if(persistent_->failed()){
             if(drain&&!dirty_records_.empty())throw std::runtime_error("RAX operation writer failed; dirty records remain");
             return;
@@ -1353,7 +1152,6 @@ public:
     // preserve its slots for observed demand, not arbitrary prefetch.
     void idle_backfill(){
         need(!active_,"idle backfill during token");
-        poll_operation_restore();
         service_promotions(false);
         rebalance();ready_refill();
         try{persist_operations();}catch(const std::exception&){std::cerr<<"rax_persistent_cache_error=yes action=defer_idle_checkpoint\n";}

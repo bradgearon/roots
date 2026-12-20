@@ -63,7 +63,7 @@ public:
             while(std::getline(std::cin,line)){
                 if(line.size()>512*1024)line="invalid_extent";
                 if(line.starts_with("steer ")){
-                    if(!roots::rax2::command::enabled("--meow"))continue;
+                    if(!roots::rax2::knowledge::meow_enabled)continue;
                     std::istringstream in(line);std::string op,id,content,extra;
                     std::uint64_t seq=0;auto active=active_.lock();bool ok=false;
                     try{
@@ -87,7 +87,7 @@ public:
                     continue;
                 }
                 LiveCommand cmd{std::move(line),{}};
-                const bool steer=roots::rax2::command::enabled("--meow")&&cmd.line.starts_with("live_steer ");
+                const bool steer=roots::rax2::knowledge::meow_enabled&&cmd.line.starts_with("live_steer ");
                 if(steer||(roots::rax2::knowledge::enabled()&&(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||cmd.line.starts_with("live_revise ")))){
                     std::istringstream in(cmd.line);std::string op,id,rest;unsigned reserve=0;
                     auto active=active_.lock();
@@ -101,8 +101,7 @@ public:
                         // Only completion commands may carry knowledge. Do
                         // not permit wrapped quit/status to alter reader lifecycle.
                         if(cmd.line.starts_with("live ")||cmd.line.starts_with("live_at ")||
-                            cmd.line.starts_with("live_revise ")||cmd.line.starts_with("live_steer ")||
-                            (steer&&!streaming_command(cmd.line))||cmd.line=="quit"||cmd.line=="status"){
+                            cmd.line.starts_with("live_revise ")||cmd.line.starts_with("live_steer ")||cmd.line=="quit"||cmd.line=="status"){
                             cmd.session->finish();cmd.session.reset();cmd.line="invalid_live_command";
                         }
                     }else cmd.line="invalid_live_command";
@@ -495,9 +494,15 @@ int main(int argc,char** argv)try{
             std::string_view(argv[1])=="--invoke-mixed-final");
     if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
-    const bool verify=argc>=11&&std::string_view(argv[7])=="--verify-completion";
-    need(argc>=7,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--meow [--meow-think]] [--verify-completion COUNT raw|chat|formatted PROMPT]; diagnostics: --meow-version | --self-test-meow; interactive console: roots.exe run --model MODEL --meow");
-    roots::rax2::command::parse(argc,argv,verify?11:7);
+    const bool verify=argc==11&&std::string_view(argv[7])=="--verify-completion";
+    if(!verify)for(int i=7;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg=="--meow")roots::rax2::knowledge::meow_enabled=true;
+        else if(arg=="--meow-think")roots::rax2::knowledge::meow_think_enabled=true;
+        else throw std::invalid_argument("unknown native host option: "+std::string(arg));
+    }
+    need(!roots::rax2::knowledge::meow_think_enabled||roots::rax2::knowledge::meow_enabled,"--meow-think requires --meow");
+    need(argc>=7||verify,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--meow [--meow-think]] [--verify-completion COUNT raw|chat|formatted PROMPT]");
     roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
     const auto threads=arg_uint(argv[4],1,128),batch=arg_uint(argv[5],1,128);
@@ -520,7 +525,7 @@ int main(int argc,char** argv)try{
         model.dense_reconcile(argv[1],mp);
         model.dense_status("rax_api_ready");
         std::string line;
-        if(roots::rax2::knowledge::enabled()||roots::rax2::command::enabled("--meow"))reader=std::thread([transport]{transport->read();});
+        if(roots::rax2::knowledge::enabled()||roots::rax2::knowledge::meow_enabled)reader=std::thread([transport]{transport->read();});
         LiveCommand command;
         while(reader.joinable()?transport->next(command):bool(std::getline(std::cin,command.line))){
             line=std::move(command.line);
@@ -644,7 +649,6 @@ int main(int argc,char** argv)try{
                 LiveCommand command;
                 if(resumed){command=std::move(*pending);pending.reset();}
                 else if(!transport->next_with_idle(command,[&]{
-                    executor.poll_operation_restore();
                     if(executor.dirty_records())executor.persist_operations(false,16ull*1024*1024);
                     else if(warm_on_idle){
                         warm_on_idle=false;
@@ -709,8 +713,4 @@ int main(int argc,char** argv)try{
     }
     if(reader.joinable())reader.join();
     return 0;
-}catch(const std::exception& e){
-    std::cerr<<"roots-rax-host: "<<e.what()<<std::endl;
-    std::cout<<"rax_host_fatal="<<e.what()<<std::endl;
-    return 1;
-}
+}catch(const std::exception& e){std::cerr<<"roots-rax-host: "<<e.what()<<std::endl;return 1;}

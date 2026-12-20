@@ -47,27 +47,22 @@ def main():
     if a.full_rax:
         # No measured stock route. Startup still runs numerical admission
         # oracles. Full scope also prevents stock batch-prefill bypass.
-        a.operation_memo_mib=256
-        a.prompt_memo_mib=256
-        a.attention="mesh"
-        a.mesh_tma=True
-        a.mesh_tma_mma="auto"
-        a.mesh_residency=True
-        a.mesh_trace=True
-        a.kv_canonical=True
-        a.segment_memo_mib=512
         env.update(ROOTS_RAX_FIXED_PROFILE="auto", ROOTS_RAX_DENSE_MEMO_POLICY="exact",
-                   ROOTS_RAX_DENSE_MEMO_GROWTH="elastic",
+                   ROOTS_RAX_DENSE_MEMO_GROWTH="elastic", ROOTS_RAX_OPERATION_MEMO_MIB="256",
                    ROOTS_RAX_DENSE_MEMO_STORAGE="gpu", ROOTS_RAX_STOCK_MEMO="0",
                    ROOTS_RAX_SPARSE_CACHE_MIB="0", ROOTS_RAX_LIVE_CHECKPOINTS="1",
-                   ROOTS_RAX_LIVE_FULL_MEMO="1")
+                   ROOTS_RAX_LIVE_FULL_MEMO="1", ROOTS_RAX_PROMPT_MEMO_MIB="256",
+                   ROOTS_RAX_ATTENTION="mesh", ROOTS_RAX_MESH_TMA="1",
+                   ROOTS_RAX_MESH_TMA_MMA="auto", ROOTS_RAX_MESH_RESIDENCY="1",
+                   ROOTS_RAX_MESH_TRACE="1", ROOTS_RAX_KV_CANONICAL="1",
+                   ROOTS_RAX_SEGMENT_MEMO_MIB=os.environ.get("ROOTS_RAX_SEGMENT_MEMO_MIB","512"))
         a.require_index=True
         if a.expect_route not in (None,"dense") or a.tokens<64:
             p.error("--full-rax currently qualifies dense models with at least 64 output tokens")
         a.expect_route="dense"
     if a.require_index:
-        a.elastic_kv=True
-        a.kv_index=True
+        env["ROOTS_RAX_KV_VMM"]="1"
+        env["ROOTS_RAX_KV_INDEX"]="1"
     payload = EVIDENCE.encode("utf-8")
     class EvidenceService(BaseHTTPRequestHandler):
         def do_GET(self):

@@ -67,22 +67,22 @@ def env_for(a, route, archive, trace=False):
     for name in tuple(env):
         if name.startswith("ROOTS_RAX_") or name in ("GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION"):
             env.pop(name, None)
-    a.persist_dir=str(archive)
-    a.elastic_kv=True
-    a.attention=att
-    a.mesh_tma=tma=="1"
-    a.mesh_tma_mma={"0":"off","1":"on","auto":"auto"}[mma] if a.mesh_tma else None
-    a.mesh_residency=residence=="1" if a.mesh_tma else None
-    a.mesh_trace=bool(trace and a.mesh_tma)
-    a.operation_memo_mib=a.memo_mib if memo else 0
-    a.prompt_memo_mib=0
     env.update(
+        ROOTS_RAX_PERSIST_DIR=str(archive),
+        ROOTS_RAX_KV_VMM="1",
+        ROOTS_RAX_ATTENTION=att,
+        ROOTS_RAX_MESH_TMA=tma,
+        ROOTS_RAX_MESH_TMA_MMA=mma,
+        ROOTS_RAX_MESH_RESIDENCY=residence,
+        ROOTS_RAX_MESH_TRACE="1" if trace else "0",
         ROOTS_RAX_FIXED_PROFILE=profile,
         ROOTS_RAX_STOCK_MEMO="0",
+        ROOTS_RAX_OPERATION_MEMO_MIB=str(a.memo_mib if memo else 0),
         ROOTS_RAX_DENSE_MEMO_POLICY="exact" if memo else "performance",
         ROOTS_RAX_DENSE_MEMO_STORAGE="gpu",
         ROOTS_RAX_DENSE_MEMO_GROWTH="elastic" if memo else "fixed",
         ROOTS_RAX_SPARSE_CACHE_MIB="0",
+        ROOTS_RAX_PROMPT_MEMO_MIB="0",
         ROOTS_RAX_REQUALIFY="1",
         ROOTS_RAX_FIXED_VERIFY_PROMPT=a.prompt,
         ROOTS_RAX_FIXED_VERIFY_MODE=a.prompt_mode,

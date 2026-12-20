@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <optional>
 #include <system_error>
-#include "rax-command-options.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -91,12 +90,12 @@ inline bool write_default(const fs::path& model,const fs::path& root){
 }
 inline void apply(const fs::path& model){
     const auto config=sidecar(model);
-    const auto* archive=roots::rax2::command::get("--persist-archive");
+    const auto* archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
     if(archive&&*archive){
         std::cout<<"rax_model_cache_config=explicit_archive model="<<model<<" path="<<config<<std::endl;return;
     }
-    if(const auto* root=roots::rax2::command::get("--persist-dir");root&&*root){
-        std::cout<<"rax_model_cache_config=command_line model="<<model<<" cache_dir="<<root<<std::endl;return;
+    if(const auto* root=std::getenv("ROOTS_RAX_PERSIST_DIR");root&&*root){
+        std::cout<<"rax_model_cache_config=environment model="<<model<<" cache_dir="<<root<<std::endl;return;
     }
     auto chosen=read(model);
     const char* source="sidecar";
@@ -110,8 +109,12 @@ inline void apply(const fs::path& model){
         chosen=read(model);
         if(!chosen)chosen=utf8(root);
     }
+    // The existing native Windows persistence code consumes narrow
+    // filesystem paths from this process-local environment. Keep the
+    // conversion identical to the other native launch paths.
     const std::string native=*chosen=="0"?*chosen:fs::u8path(*chosen).string();
-    roots::rax2::command::values.emplace("--persist-dir",native);
+    if(_putenv_s("ROOTS_RAX_PERSIST_DIR",native.c_str())!=0)
+        throw std::runtime_error("cannot apply model cache directory");
     std::cout<<"rax_model_cache_config="<<source<<" source_kind="<<kind(model)
         <<" model="<<model<<" path="<<config<<" cache_dir="<<native<<std::endl;
 }

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from rax_http_backend import RaxDecoder, raw_rax_arguments, parse_prediction_budget
+from rax_http_backend import RaxDecoder, raw_rax_environment, parse_prediction_budget
 from types import SimpleNamespace
 
 READY = (
@@ -31,22 +31,17 @@ class RaxTransportCheck(unittest.TestCase):
         args=SimpleNamespace(context=8192,gpu_layers=30,threads=20,threads_batch=24,
             selection="gpu@auto+elastic+workers",elastic_kv=True,attention="mesh",
             operation_memo_mib=None,partial_memo_mib=32,tokens="auto")
-        args.routed_prefill_width=32
-        args.mesh_tma=True
-        args.mesh_tma_mma="auto"
-        args.segment_memo_mib=128
-        args.kv_canonical=True
-        args.async_operation_restore=False
-        flags=raw_rax_arguments(args)
-        self.assertEqual(flags,["--partial-memo-mib","32","--segment-memo-mib","128",
-            "--attention","mesh","--routed-prefill-width","32","--mesh-tma-mma","auto",
-            "--elastic-kv","--kv-canonical","--mesh-tma","--no-async-operation-restore"])
+        env=raw_rax_environment(args,{"ROOTS_RAX_OPERATION_MEMO_MIB":"0"})
+        self.assertEqual(env["ROOTS_RAX_KV_VMM"],"1")
+        self.assertEqual(env["ROOTS_RAX_ATTENTION"],"mesh")
+        self.assertEqual(env["ROOTS_RAX_OPERATION_MEMO_MIB"],"256")
+        self.assertEqual(env["ROOTS_RAX_PARTIAL_MEMO_MIB"],"32")
         args.operation_memo_mib=0
-        self.assertEqual(raw_rax_arguments(args)[:2],["--operation-memo-mib","0"])
+        self.assertEqual(raw_rax_environment(args,{})["ROOTS_RAX_OPERATION_MEMO_MIB"],"0")
         self.assertEqual(parse_prediction_budget("auto",8192),0)
         self.assertEqual(parse_prediction_budget("512",8192),512)
         args.tokens="8193"
-        with self.assertRaises(ValueError):raw_rax_arguments(args)
+        with self.assertRaises(ValueError):raw_rax_environment(args,{})
 
     def test_dense_elastic_mesh_telemetry_and_defaults(self):
         kv=(" kv_owner=rax_vmm kv_reserved_bytes=1000 kv_committed_bytes=100"
