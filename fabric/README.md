@@ -201,3 +201,25 @@ The MEOW console reads complete JSONL records from the local file, coalesces fou
 ## Combined Fabric + MEOW branch
 
 `feature/roots-fabric-meow-merge` retains the tested Fabric and RAX mesh runtime as its numerical baseline and ports MEOW's native console, observation subscriber, steering protocol, and bounded thought controller. The competing pre-MEOW runtime-policy, batch executor, and archive migrations from the MEOW branch are not layered over the Fabric baseline; those changes require separate compatibility work. Both source branches remain intact. Build `roots`, `roots-rax-host`, and the standalone Fabric executable from this same checkout. The model console accepts `--meow --fabric-observe observations.jsonl --fabric-interval-ms 2000`. The host receives explicit MEOW flags, while the baseline's existing settings and numerical paths remain in place.
+
+## Phase 6: public web retrieval ingress
+
+`web_ingress.py` emits bounded UTF-8 text passages from explicitly selected public URLs, or from Tavily or Brave web search. Direct HTML/plain-text retrieval requires no API key. It does not execute JavaScript, authenticate to websites, bypass paywalls or recursively crawl links. It limits responses to 2 MiB, redirects to four, and pins public resolved addresses per request. Respect site access rules. Search credentials are read from environment variables and are never included in Fabric records. Search requests can incur provider charges.
+
+```powershell
+python fabric/web_ingress.py --self-test
+
+cmake --build build/fabric-gpu --config Release
+cmake --build build/rax-ordered --config Release --target roots
+
+python -u fabric/web_ingress.py --url "https://docs.nvidia.com/cuda/cuda-c-programming-guide/" --chunks 8 --manifest web-sources.jsonl |
+  .\build\fabric-gpu\Release\roots-current.exe --surface --event-bus --preserve-case --observe observations.jsonl --observe-append --observe-all --quiet
+
+# Set TAVILY_API_KEY securely in your environment before using this command.
+python -u fabric/web_ingress.py --query "CUDA asynchronous DMA warp shuffle GPU event queues" --provider tavily --results 5 --full --chunks 4 --manifest web-sources.jsonl |
+  .\build\fabric-gpu\Release\roots-current.exe --surface --event-bus --preserve-case --observe observations.jsonl --observe-append --observe-all --quiet
+```
+
+Brave snippets are available with `--provider brave` and `BRAVE_SEARCH_API_KEY`; `--full` is Tavily-only. Multiple explicit pages can be provided with repeated `--url`. Each emitted record is at most 512 UTF-8 bytes, with a URL (or stable source ID for unusually long URLs), title, part index and passage. `--manifest` keeps the original source URLs/titles. The `--preserve-case` switch preserves the original extracted text and URL while a specialized CUDA kernel folds ASCII for matching; CPU fallback also folds for matching. Ordinary benchmark mode retains its existing normalized-input scoring specialization. These are lexical GPU scores, not embeddings or semantic retrieval.
+
+Start MEOW with the existing `--fabric-observe` pointing to the same absolute path. `--observe-append` (added to the combined branch) lets consecutive finite producer runs publish to the same file rather than truncate it. Use one producer per file and start with a fresh file if desired; append output grows and is not a lossless archive. The current observer coalesces to four latest records, so only a sample reaches the model. The model prompt distinguishes web snippets/passages from live metadata and asks for source references; references are not independently verified by the model. For research-grade coverage, a future correlated query-response channel should retain top-ranked passages and carry source IDs, completion markers, and citations. Native MEOW cannot yet initiate web requests itself; a human runs the adapter. No direct NIC-to-GPU TLS transport, semantic GPU ranker, or model-controlled crawling is implemented. No Windows/CUDA build or live provider test was run for phase 6.
