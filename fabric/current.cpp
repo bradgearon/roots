@@ -23,6 +23,7 @@
 #include <vector>
 #include <stdexcept>
 #include <utility>
+#include <functional>
 
 using namespace fabric;
 using Clock=std::chrono::steady_clock;
@@ -283,7 +284,13 @@ int main(int argc,char** argv) {
         }
     } else {
         std::string line;
-        while(std::getline(std::cin,line)) admit(line);
+        bool first=true;
+        while(std::getline(std::cin,line)) {
+            if(first && line.compare(0,3,"\xEF\xBB\xBF")==0) line.erase(0,3);
+            first=false;
+            if(!line.empty() && line.back()=='\r') line.pop_back();
+            admit(line);
+        }
     }
     ingress.close(); scorer.join(); worker.join(); return_worker.join();
     double sec=std::chrono::duration<double>(Clock::now()-start).count();
