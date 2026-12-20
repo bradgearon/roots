@@ -25,6 +25,11 @@ configuration and pinned llama source as the merge branch).
     .\build\rax-ordered\Release\roots.exe run --model $model --meow --elastic-kv --context 8192 --attention mesh --tokens 512
 
 Optional existing --persist-dir and other model options are unchanged.
+MEOW chooses the host beside the invoked roots.exe, rather than an older
+host in rax-live or rct. --host EXE overrides this explicitly. Both
+executables must be built from this branch. Use
+roots-rax-host.exe --meow-version to check the host without loading a
+model; expected output is rax_meow_protocol=1.
 --meow implies --interactive and cannot be combined with --prompt or
 --benchmark. It requires a real Windows console with VT support.
 Use a long response to test live input; press Enter while it streams.
