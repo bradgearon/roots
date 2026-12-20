@@ -263,6 +263,9 @@ void reply(const Completion& c){
             std::cout<<r.sequence<<':'<<r.position<<':'<<r.tokens<<':'<<r.generated_before<<':'<<r.digest;
         }
     }
+    if(c.meow_budget)std::cout<<" meow_thoughts="<<c.meow_thoughts<<" meow_thought_tokens="<<c.meow_thought_tokens
+        <<" meow_thought_kv="<<c.meow_thought_kv<<" meow_observed="<<c.meow_observed
+        <<" meow_budget="<<c.meow_budget<<" meow_thought_ms="<<c.meow_thought_ms;
     std::cout<<" rax_attention_policy="<<(c.attention_mesh?"mesh":c.attention_recursive?"recursive":"stock")
         <<" rax_attention_host_submissions="<<c.attention_stats.submitted_nodes
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes
@@ -348,7 +351,19 @@ int main(int argc,char** argv)try{
         Session external(id,128);
         need(external.publish(1,"tool","evidence")&&!external.publish(2,"tool","evidence"),
             "external evidence dedup unchanged");
-        std::cout<<"rax_meow_self_test=yes integer_index=yes occurrence_order=yes distinct_repeats=yes closed_rejected=yes"<<std::endl;
+        using namespace roots::rax2::meow;
+        Controller controller(8192);
+        const float logits[]={1.0f,0.9f,-1.0f};
+        need(uncertainty(logits,3,0)==255,"MEOW margin quantization");
+        for(unsigned i=0;i<96;++i)controller.observe(i,i%3,255,true);
+        need(controller.observed()==96&&controller.region()==5&&controller.trigger(96,true)==Trigger::repetition,
+            "MEOW indexed repetition");
+        controller.fired(96);
+        need(controller.trigger(97,true)==Trigger::none,"MEOW cooldown");
+        controller.user(120);
+        need(controller.trigger(121,true)==Trigger::none&&thought_budget(console_reserve(8192,true))==128,
+            "MEOW human precedence and budget");
+        std::cout<<"rax_meow_self_test=yes integer_index=yes occurrence_order=yes distinct_repeats=yes closed_rejected=yes thought_controller=yes"<<std::endl;
         return 0;
     }
     if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
@@ -372,7 +387,7 @@ int main(int argc,char** argv)try{
     if(argc==3&&std::string_view(argv[1])=="--replay-bridges")
         return roots::rax2::cognition::bridges::replay(std::filesystem::u8path(argv[2]));
     const bool verify=argc>=11&&std::string_view(argv[7])=="--verify-completion";
-    need(argc>=7,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--meow] [--verify-completion COUNT raw|chat|formatted PROMPT]; diagnostics: --meow-version | --self-test-meow; interactive console: roots.exe run --model MODEL --meow");
+    need(argc>=7,"usage: roots-rax-host model.gguf|model.rootsmap GPU_LAYERS CONTEXT THREADS BATCH_THREADS FIRST-LAST|gpu@auto+workers|+adaptive|+ready|+elastic|+compact [--meow [--meow-think]] [--verify-completion COUNT raw|chat|formatted PROMPT]; diagnostics: --meow-version | --self-test-meow; interactive console: roots.exe run --model MODEL --meow");
     roots::rax2::command::parse(argc,argv,verify?11:7);
     roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
     const auto layers=arg_uint(argv[2],1,unsigned(INT32_MAX)),capacity=arg_uint(argv[3],128,131072);
