@@ -46,7 +46,7 @@ inline void parse(int argc,char** argv,int first){
         std::string canonical=key;
         if(key=="--elastic-kv"||key=="--kv-index"||key=="--kv-canonical"||key=="--mesh-tma"||
            key=="--mesh-trace"||key=="--skip-chat-probe"||key=="--async-operation-restore"||
-           key=="--mesh-residency"||key=="--accept-cache-upgrade"||key=="--meow")flag(true);
+           key=="--mesh-residency"||key=="--accept-cache-upgrade"||key=="--meow"||key=="--meow-think")flag(true);
         else if(key=="--no-async-operation-restore"||key=="--no-mesh-residency"){
             canonical=key=="--no-async-operation-restore"?"--async-operation-restore":"--mesh-residency";flag(false);
         }else if(key=="--attention"){
@@ -64,6 +64,7 @@ inline void parse(int argc,char** argv,int first){
     if((enabled("--accept-cache-upgrade")&&get("--reuse-archive"))||
        (get("--persist-archive")&&(enabled("--accept-cache-upgrade")||get("--reuse-archive"))))
         throw std::invalid_argument("choose one of --accept-cache-upgrade, --reuse-archive or --persist-archive");
+    if(enabled("--meow-think")&&!enabled("--meow"))throw std::invalid_argument("--meow-think requires --meow");
     roots_rax_runtime_policy p{};
     const auto* attention=get("--attention");
     p.attention=attention&&std::string_view(attention)=="mesh"?2:attention&&std::string_view(attention)=="recursive"?1:0;
