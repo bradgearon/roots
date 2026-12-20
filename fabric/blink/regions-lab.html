@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Roots Blink / reactive regions</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101821;color:#e1edf5;font:14px system-ui}
+header{position:sticky;top:0;z-index:2;background:#172532;padding:16px;border-bottom:1px solid #445363}
+header button,select{padding:8px;margin:4px;color:inherit;background:#243747;border:1px solid #52677b;border-radius:6px}
+#stats{font-variant-numeric:tabular-nums;margin-top:8px;white-space:pre-wrap}
+main{max-width:1400px;margin:auto;padding:12px}section.region{height:330px;overflow:hidden;background:#182735;border:1px solid #324657;border-radius:8px;margin-bottom:12px;padding:10px}
+h2{margin:0 0 6px;font-size:16px}.grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:3px}
+.record{height:27px;display:flex;align-items:center;gap:4px;background:#253849;padding:3px;overflow:hidden}
+.label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}.bar{height:8px;background:#61c6ad;flex:none}
+body[data-mode="reference"] section.region{content-visibility:auto;contain-intrinsic-block-size:auto 308px}
+small{color:#b1c2d1}button:disabled{opacity:.5}
+</style>
+<header><strong>Roots Blink · reactive regions</strong><br>
+<button id="stock">Stock</button><button id="native">Native Roots</button><button id="reference">CSS control</button>
+<button id="start">Start 15 s sample</button>
+<label>Rate <select id="rate"><option>8192</option><option selected>32768</option><option>65536</option></select> updates/s</label>
+<div id="stats">Initializing…</div><small>Same DOM and fixed-height sections in each mode. All records continue receiving updates. CSS control uses the same built-in Blink containment feature without the Roots attribute.</small>
+</header><main id="feed"></main>
+<script>
+"use strict";
+const groups=160, perGroup=80, records=[], sections=[];
+const feed=document.querySelector("#feed"), stats=document.querySelector("#stats");
+let mode="stock", updates=0, seq=0, lastFrame=null, intervals=[], sample=null, skipped=0, state=new Map();
+for(let g=0;g<groups;g++){
+  const s=document.createElement("section");s.className="region";s.style.setProperty("--roots-region-size","308px");
+  const title=document.createElement("h2");title.textContent="Stream partition "+(g+1);s.append(title);
+  const grid=document.createElement("div");grid.className="grid";
+  for(let j=0;j<perGroup;j++){
+    const r=document.createElement("div");r.className="record";
+    const label=document.createElement("span");label.className="label";label.textContent="Record "+records.length;
+    const bar=document.createElement("i");bar.className="bar";bar.style.width="12px";
+    r.append(label,bar);grid.append(r);records.push({label,bar});
+  }
+  s.append(grid);feed.append(s);sections.push(s);
+  s.addEventListener("contentvisibilityautostatechange",e=>state.set(s,e.skipped));
+}
+function switchMode(next){
+  if(sample)return;
+  mode=next;document.body.dataset.mode=mode;
+  for(const s of sections) if(mode==="native")s.setAttribute("data-roots-fabric-region","auto");else s.removeAttribute("data-roots-fabric-region");
+  state.clear();intervals=[];lastFrame=null;
+  seq=0;updates=0;skipped=0;acc=0;lastTick=performance.now();
+  // Native policy must come from the browser, not page CSS.
+  const actual=getComputedStyle(sections[0]).contentVisibility;
+  stats.textContent=mode+" | computed content-visibility="+actual+(mode==="native"&&actual!=="auto"?" | NATIVE PATCH NOT PRESENT":"");
+}
+for(const m of ["stock","native","reference"])document.querySelector("#"+m).onclick=()=>switchMode(m);
+let acc=0,lastTick=performance.now();
+function tick(){
+  const now=performance.now(),dt=now-lastTick;lastTick=now;
+  acc+=dt*Number(document.querySelector("#rate").value)/1000;
+  const due=Math.floor(acc);acc-=due;const n=Math.min(due,4096);skipped+=due-n;
+  for(let k=0;k<n;k++){
+    const i=(Math.imul(seq++,4051)>>>0)%records.length;
+    const v=(Math.imul(seq,2654435761)>>>0)%100;
+    const r=records[i];r.label.textContent="Event "+i+" / "+v;r.bar.style.width=(4+v%55)+"px";
+  }
+  updates+=n;
+}
+setInterval(tick,16);
+function raf(t){if(lastFrame!==null){intervals.push(t-lastFrame);if(intervals.length>3000)intervals.shift()}lastFrame=t;requestAnimationFrame(raf)}
+requestAnimationFrame(raf);
+function metrics(from){
+  const a=intervals.slice(from).sort((a,b)=>a-b);
+  return {callbacks:a.length,p95_ms:a.length?a[Math.floor((a.length-1)*.95)]:null};
+}
+let prev=performance.now(),prevUpdates=0,prevSkipped=0;
+setInterval(()=>{
+  const now=performance.now(),dt=(now-prev)/1000;
+  const recent=intervals.slice(-120), p=recent.slice().sort((a,b)=>a-b);
+  const hz=recent.length?1000*recent.length/recent.reduce((a,b)=>a+b,0):0;
+  const actual=getComputedStyle(sections[0]).contentVisibility;
+  stats.textContent=mode+" | computed content-visibility="+actual+
+    (mode==="native"&&actual!=="auto"?" | NATIVE PATCH NOT PRESENT":"")+
+    "\n"+records.length.toLocaleString()+" records | "+Math.round((updates-prevUpdates)/dt).toLocaleString()+" updates/s | "+hz.toFixed(1)+" rAF/s | p95 recent "+(p.length?p[Math.floor((p.length-1)*.95)].toFixed(2):"–")+" ms | skipped work "+(skipped-prevSkipped)+" | reported deferred regions "+[...state.values()].filter(Boolean).length;
+  prev=now;prevUpdates=updates;prevSkipped=skipped;
+},1000);
+document.querySelector("#start").onclick=()=>{
+  if(sample)return;
+  const rate=document.querySelector("#rate"), buttons=[...document.querySelectorAll("button"),rate];
+  buttons.forEach(x=>x.disabled=true);
+  intervals=[];lastFrame=null;
+  sample={mode,t0:performance.now(),updates,skipped,rate:Number(rate.value)};
+  setTimeout(()=>{
+    const duration=(performance.now()-sample.t0)/1000;
+    const m=metrics(0);const report={mode:sample.mode,records:records.length,requested_rate:sample.rate,actual_updates_per_sec:(updates-sample.updates)/duration,skipped_updates:skipped-sample.skipped,callback_hz:m.callbacks/duration,p95_ms:m.p95_ms,duration_s:duration,content_visibility:getComputedStyle(sections[0]).contentVisibility,visibility:document.visibilityState};
+    console.log("roots-region-sample",JSON.stringify(report));
+    const blob=new Blob([JSON.stringify(report,null,2)],{type:"application/json"});
+    const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="roots-region-"+mode+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    sample=null;buttons.forEach(x=>x.disabled=false);
+  },15000);
+};
+switchMode("stock");
+</script></html>
