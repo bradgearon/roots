@@ -265,7 +265,7 @@ void reply(const Completion& c){
     }
     if(c.meow_budget)std::cout<<" meow_thoughts="<<c.meow_thoughts<<" meow_thought_tokens="<<c.meow_thought_tokens
         <<" meow_thought_kv="<<c.meow_thought_kv<<" meow_observed="<<c.meow_observed
-        <<" meow_budget="<<c.meow_budget<<" meow_thought_ms="<<c.meow_thought_ms;
+        <<" meow_budget="<<c.meow_budget<<" meow_associations="<<c.meow_associations<<" meow_thought_ms="<<c.meow_thought_ms;
     std::cout<<" rax_attention_policy="<<(c.attention_mesh?"mesh":c.attention_recursive?"recursive":"stock")
         <<" rax_attention_host_submissions="<<c.attention_stats.submitted_nodes
         <<" rax_attention_fallback_nodes="<<c.attention_stats.fallback_nodes
@@ -363,7 +363,16 @@ int main(int argc,char** argv)try{
         controller.user(120);
         need(controller.trigger(121,true)==Trigger::none&&thought_budget(console_reserve(8192,true))==128,
             "MEOW human precedence and budget");
-        std::cout<<"rax_meow_self_test=yes integer_index=yes occurrence_order=yes distinct_repeats=yes closed_rejected=yes thought_controller=yes"<<std::endl;
+        const float related_logits[]={1.0f,0.9f,0.5f,0.0f,-2.0f};
+        const auto sig=signature(related_logits,5,0);
+        need(sig.count==4&&sig.ambiguity==255&&affinity(sig,sig)==255,"MEOW prediction signature");
+        Controller association(8192);
+        association.observe(0,0,255,true,&sig);association.observe(48,1,255,true,&sig);
+        need(association.associations()==1&&association.related_region()==0&&
+            association.trigger(48,true)==Trigger::association,"MEOW associated region");
+        association.user(49);
+        need(association.trigger(50,true)==Trigger::none,"MEOW association reset on user update");
+        std::cout<<"rax_meow_self_test=yes integer_index=yes occurrence_order=yes distinct_repeats=yes closed_rejected=yes thought_controller=yes association=yes"<<std::endl;
         return 0;
     }
     if(argc==3&&std::string_view(argv[1])=="--check-cache-config"){
