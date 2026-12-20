@@ -13,6 +13,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 using Microsoft::WRL::ComPtr;
 static void hr(HRESULT h,const char* what) {
     if(FAILED(h)) throw std::runtime_error(std::string(what)+" HRESULT="+std::to_string(static_cast<unsigned>(h)));
