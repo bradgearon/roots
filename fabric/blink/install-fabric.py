@@ -38,6 +38,24 @@ def patch_host(s, remove):
     return edit(s,r"(?m)^([ \t]*(?:static )?const char\* const kSwitchNames\[\]\s*=\s*\{)[ \t]*$", "GPU_SWITCH",
                 lambda old:old+'\n    "roots-render",',remove)
 
+DEFINITIONS = """
+// ROOTS FABRIC BEGIN DEFINITIONS
+namespace roots_fabric {
+RectCompiler::RectCompiler(bool enabled) : enabled_(enabled) {}
+RectCompiler::~RectCompiler() = default;
+}  // namespace roots_fabric
+// ROOTS FABRIC END DEFINITIONS
+"""
+
+def patch_definitions(s, remove):
+    marker = BEGIN + "DEFINITIONS"
+    end = END + "DEFINITIONS"
+    if marker in s or end in s:
+        if s.count(marker) != 1 or s.count(end) != 1 or not s.endswith(DEFINITIONS):
+            raise ValueError("Unexpected existing RectCompiler definitions")
+        return s[:-len(DEFINITIONS)] if remove else s
+    return s if remove else s + DEFINITIONS
+
 def patch_decoder(s, remove, deferred_color):
     s=edit(s,r'(?m)^#include "gpu/command_buffer/service/raster_decoder.h"$',"HEADER",
            lambda old:old+'\n#include "gpu/command_buffer/service/roots_fabric_rects.h"',remove)
@@ -60,7 +78,7 @@ def patch_decoder(s, remove, deferred_color):
         s=edit(s,pattern,tag,lambda old:old+"\n"+re.match(r"[ \t]*",old)[0]+"  roots_compiler.Finish(raster_canvas_, playback_params);",remove)
     s=edit(s,r"(?m)^    paint_buffer = paint_buffer.subspan\(skip\);\n  \}\n\}","FINISH",
            lambda old:old[:-1]+"  roots_compiler.Finish(raster_canvas_, playback_params);\n}",remove)
-    return s
+    return patch_definitions(s, remove)
 
 def patch_shell(s, remove):
     # The earlier direct-render.py baseline is optional. Fabric uses the
@@ -102,14 +120,20 @@ def main():
     for api in ("getColor4f","getStyle","getBlendMode","isAntiAlias","isDither","getLooper","getShader","getColorFilter","getImageFilter","getPathEffect"):
         if not a.remove and api not in flags:raise ValueError("PaintFlags API unavailable: "+api)
     hpath=a.src/HEADER
-    if hpath.exists() and hpath.read_text(encoding="utf-8")!=header:
-        raise ValueError("Existing Roots header differs; inspect manually: "+str(hpath))
+    if hpath.exists():
+        installed = hpath.read_text(encoding="utf-8")
+        previous = header.replace(
+            "  explicit RectCompiler(bool enabled);\n  ~RectCompiler();",
+            "  explicit RectCompiler(bool enabled) : enabled_(enabled) {}")
+        if installed not in (header, previous):
+            raise ValueError("Existing Roots header differs; inspect manually: "+str(hpath))
     patched={SHELL:patch_shell(shell,a.remove),HOST:patch_host(host,a.remove),
              DECODER:patch_decoder(decoder,a.remove,"getPaintColor()" in flags)}
     if a.check:
         for rel,s in patched.items():print("would change" if s!=files[rel][2] else "unchanged",rel)
         return
-    if not a.remove:hpath.write_bytes(header.encode("utf-8"))
+    if not a.remove and (not hpath.exists() or hpath.read_bytes()!=header.encode("utf-8")):
+        hpath.write_bytes(header.encode("utf-8"))
     for rel,s in patched.items():
         data,nl,old=files[rel]
         if s!=old:(a.src/rel).write_bytes(s.replace("\n",nl).encode("utf-8"))
