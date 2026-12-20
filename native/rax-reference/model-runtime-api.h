@@ -1434,13 +1434,14 @@ private:
             // Previous decode has retired. The same model and KV owner
             // encode new evidence; no writes to in-flight GPU readers.
             for(const auto& payload:knowledge->take(unsigned(out.tokens.size()))){
-                auto ids=tokenize_knowledge(roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
+                auto ids=tokenize_knowledge(knowledge->steering()?roots::rax2::knowledge::user_frame(payload):
+                    roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
                 if(ids.empty()||ids.size()>out.knowledge_reserved-out.knowledge_tokens){
                     ++out.knowledge_rejected;continue;
                 }
                 const auto generated_before=out.tokens.size();
                 const auto timer=Clock::now();
-                const bool checkpoints=!executor&&use_memo&&memo_qualified_&&
+                const bool checkpoints=!knowledge->steering()&&!executor&&use_memo&&memo_qualified_&&
                     roots::rax2::knowledge::checkpoints_enabled();
                 if(knowledge->reconsider()){
                     // No already-streamed output is retracted. This mode is
@@ -1495,6 +1496,15 @@ private:
                     }
                 }
                 knowledge_history=std::move(extended);
+                if(knowledge->steering()){
+                    // The event is acknowledged only after all its tokens
+                    // have been decoded by the owning model thread.
+                    std::cout<<"rax_meow_applied sequence="<<payload.sequence
+                        <<" revision="<<position<<" origin="<<begin
+                        <<" activation="<<unsigned(payload.index.activation)
+                        <<" novelty="<<unsigned(payload.index.novelty)
+                        <<" priority="<<unsigned(payload.index.priority)<<std::endl;
+                }
                 out.knowledge_feed_ms+=elapsed(timer);out.knowledge_tokens+=unsigned(ids.size());
                 ++out.knowledge_events;
                 out.knowledge_receipts.push_back({payload.sequence,begin,ids.size(),generated_before,payload.digest});
