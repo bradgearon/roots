@@ -24,6 +24,27 @@ inline constexpr unsigned scan_resistant_admission=4;
 inline constexpr unsigned lookup_only_admission=5;
 inline constexpr unsigned prefill_admission=6;
 inline constexpr unsigned preserve_ways=32;
+// Production uses the successful prompt admission policy for every
+// executed projection, including decode. Empty slots win; if the local
+// neighborhood is full, admit into a cold slot without a hash-rank gate.
+// Observed/repeated records remain protected by adaptive_slot().
+inline constexpr unsigned live_admission_mode(bool request_active)noexcept{
+    return request_active?prefill_admission:0u;
+}
+// Fourfold growth gives a full table room for multiple continuations.
+// Bound the mapped allocation by measured RAM headroom, not a fixed
+// archive size or a speculative estimate of which keys will recur.
+inline constexpr unsigned growth_slots(unsigned current,unsigned maximum,
+        std::uint64_t indexed,std::uint64_t capacity)noexcept{
+    if(!current||maximum<=current||!capacity||
+        indexed<capacity-capacity/4)return current;
+    const auto desired=std::uint64_t(current)*4;
+    const auto capped=unsigned(desired<maximum?desired:maximum);
+    // Exact multiples of a complete four-way table permit collision-free
+    // relocation of its old neighborhoods. Prefer them where RAM permits.
+    if(current%max_ways==0&&capped/current>=2)return (capped/current)*current;
+    return capped;
+}
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
 ROOTS_MEMO_HD inline std::uint32_t mix(std::uint32_t value,unsigned index){
@@ -56,6 +77,22 @@ ROOTS_MEMO_HD inline unsigned probe_slot(Bucket b,unsigned way,unsigned count){
 }
 ROOTS_MEMO_HD inline unsigned miss_admission(unsigned mode,unsigned empty,unsigned count){
     return mode==preserve_admission?empty:count;
+}
+// For a whole-bucket integer expansion, old and new home slots are
+// congruent modulo the old table size. Carry the old probe displacement
+// into the new home neighborhood: each destination is unique, even
+// when all old slots were occupied or many keys share the same hash.
+// A return of new_count requests the ordinary rehash fallback.
+inline unsigned aligned_growth_slot(std::uint32_t hash,unsigned old_slot,
+        unsigned old_count,unsigned new_count)noexcept{
+    if(!old_count||old_slot>=old_count||new_count<=old_count||
+        old_count%max_ways||new_count%old_count)return new_count;
+    const auto old_home=bucket(hash,old_count);
+    const auto new_home=bucket(hash,new_count);
+    const auto delta=old_slot>=old_home.first?old_slot-old_home.first:
+        old_count-old_home.first+old_slot;
+    if(delta>=probe_width(old_home,old_count,preserve_admission))return new_count;
+    return probe_slot(new_home,delta,new_count);
 }
 // A small independent fingerprint avoids full mapped-RAM comparisons
 // on ordinary misses. It is NOT sufficient for a hit.

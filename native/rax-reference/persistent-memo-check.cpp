@@ -1,6 +1,7 @@
 #include "persistent-memo.h"
 #include "projection-archive.h"
 #include "operation-memo-layout.h"
+#include "operation-owner-compaction.h"
 #include "prompt-memo.h"
 #include "ready-groups.h"
 #include <chrono>
@@ -288,6 +289,65 @@ int main()try{
         need(std::equal(record.begin(),record.end(),resized.begin()+dest*words));
         need(!om::import_record(resized.data(),13,words,record.data(),nx,ni,dest));
         std::cout<<"rax_exact_archive=validated immutable_snapshot=yes directory_restore=yes capacity_import=yes\n";
+    }
+    // Grow a saturated persistent owner without losing any old key,
+    // changing its model identity, or mutating the source archive.
+    {
+        namespace om=roots::rax2::operation_memo;
+        constexpr unsigned nx=8,ni=2,ny=4,old_slots=556,new_slots=2224,layers=2;
+        const auto words=om::record_words(nx,ni,ny),stride=words*4;
+        const auto root=dir/"owner-growth";
+        const persist::OperationOwnerRef source{std::string(64,'e'),old_slots,std::string(64,'f')};
+        const auto old_path=persist::operation_archive_path(root,source);
+        fs::create_directories(old_path.parent_path());
+        std::vector<std::vector<std::uint32_t>> expected;
+        {
+            persist::IndexedArchive old(old_path,layers*old_slots,stride,0,0,source.identity,1234);
+            for(unsigned layer=0;layer<layers;++layer){
+                std::vector<std::uint32_t> table(old_slots*words);
+                unsigned inserted=0;
+                for(unsigned k=0;inserted<old_slots&&k<old_slots*100;++k){
+                    std::uint32_t x[nx]={k,layer,2,3,4,5,6,7},ids[ni]={1,2};
+                    std::vector<std::uint32_t> record(words);
+                    record[0]=om::fingerprint(x,nx,ids,ni);
+                    for(unsigned i=0;i<nx+ni;++i)record[i+1]=om::key_word(x,nx,ids,i);
+                    for(unsigned i=0;i<ny;++i)record[1+nx+ni+i]=layer*100+k*4+i;
+                    unsigned dest=0;
+                    if(!om::import_record(table.data(),old_slots,words,record.data(),nx,ni,dest,om::preserve_admission))continue;
+                    persist::Bytes data(stride);std::memcpy(data.data(),record.data(),stride);
+                    old.operation(layer*old_slots+dest,data);
+                    expected.push_back(std::move(record));++inserted;
+                }
+                need(inserted==old_slots);
+            }
+            old.flush();
+            const auto inventory=old.operation_inventory();
+            need(inventory.indexed==layers*old_slots&&inventory.readable==layers*old_slots);
+        }
+        const std::vector<std::pair<unsigned,unsigned>> geometry(layers,{nx,ni});
+        const auto grown=persist::grow_operation_owner(root,source,new_slots,layers,stride,geometry,0,1234);
+        need(grown.identity==source.identity&&grown.slots==new_slots&&fs::is_regular_file(old_path));
+        {
+            persist::IndexedArchive target(persist::operation_archive_path(root,grown),layers*new_slots,stride,0,0,grown.identity,1234);
+            std::vector<std::uint32_t> actual(layers*new_slots*words);
+            need(target.restore_operations(actual.data())==expected.size());
+            for(const auto& record:expected){
+                const auto layer=record[2];
+                unsigned dest=0;
+                // Reimport must find the same exact key already present.
+                need(!om::import_record(actual.data()+layer*new_slots*words,new_slots,words,record.data(),
+                    nx,ni,dest,om::preserve_admission));
+                bool found=false;
+                for(unsigned i=0;i<new_slots;++i)
+                    if(std::equal(record.begin(),record.end(),actual.begin()+(layer*new_slots+i)*words))found=true;
+                need(found);
+            }
+        }
+        {
+            persist::IndexedArchive old(old_path,layers*old_slots,stride,0,0,source.identity,1234);
+            need(old.visit_operations([](auto,const auto&){return true;})==expected.size());
+        }
+        std::cout<<"rax_operation_growth=validated exact_records_retained=yes source_retained=yes\n";
     }
     // A logical reference store crosses the old 4096-slot archive boundary
     // without invalidating legacy shard zero or requiring a format migration.
