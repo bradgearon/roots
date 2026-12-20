@@ -29,11 +29,12 @@ struct Options {
     std::wstring memo,partial,attention;
     std::vector<std::wstring> runtime_args;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
-    bool interactive=false,meow=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
+    bool interactive=false,meow=false,meow_think=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false;
 };
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  --meow: docked interactive input; send user updates during generation\n"
+        <<"  --meow-think: experimental bounded internal thoughts (requires --meow)\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
@@ -91,10 +92,12 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&key==L"--check-model")o.check_model=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--meow"){o.meow=true;o.interactive=true;o.runtime_args.push_back(key);}
+        else if(!assigned&&key==L"--meow-think"){o.meow_think=true;o.runtime_args.push_back(key);}
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
+    if(o.meow_think&&!o.meow)throw std::runtime_error("--meow-think requires --meow");
     if(o.model.empty())throw std::runtime_error("--model GGUF or RootsMap is required");
     if(o.interactive&&(o.has_prompt||o.benchmark))throw std::runtime_error("--interactive conflicts with --prompt or --benchmark");
     if(o.has_prompt&&o.prompt.empty())throw std::runtime_error("--prompt requires nonempty text");
@@ -445,6 +448,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     }
     if(o.meow&&get(status,"meow_protocol")!="1")
         throw std::runtime_error("selected host lacks MEOW protocol 1: "+utf8(host.wstring())+"; rebuild roots-rax-host");
+    if(o.meow_think&&get(status,"meow_think")!="1")throw std::runtime_error("selected host lacks autonomous MEOW; rebuild both targets");
     if(get(status,"token_streaming")!="yes")throw std::runtime_error("rebuild roots-rax-host for streaming");
     if(!o.tokens&&get(status,"automatic_prediction_budget")!="yes")throw std::runtime_error("rebuild roots-rax-host for automatic generation");
     if(o.elastic&&get(status,"kv_owner")!="rax_vmm")throw std::runtime_error(
