@@ -623,3 +623,33 @@ if(ROOTS_LLAMA_RAX_PROBE)
   endif()
   install(TARGETS roots-rax-host RUNTIME DESTINATION bin)
 endif()
+
+# Host AOT and model compute compilation are separate from numerical memo.
+# IPO is deliberately opt-in and confined to the C++ executable targets.
+option(ROOTS_COMPUTE_HOST_IPO "Enable supported Release host link-time optimization" OFF)
+if(ROOTS_COMPUTE_HOST_IPO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT roots_ipo_supported OUTPUT roots_ipo_error LANGUAGES CXX)
+  if(roots_ipo_supported)
+    foreach(t roots roots-rax-host)
+      if(TARGET ${t})
+        set_property(TARGET ${t} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+      endif()
+    endforeach()
+    message(STATUS "Roots compute: host Release IPO enabled")
+  else()
+    message(FATAL_ERROR "Roots host IPO requested but unavailable: ${roots_ipo_error}")
+  endif()
+endif()
+set(ROOTS_COMPUTE_MODEL "" CACHE FILEPATH "Optional local GGUF or RootsMap for explicit compute compilation")
+set(ROOTS_COMPUTE_DEVICE "0" CACHE STRING "CUDA device ordinal for compute compilation")
+if(ROOTS_COMPUTE_MODEL)
+  if(NOT TARGET roots-rax-host)
+    message(FATAL_ERROR "ROOTS_COMPUTE_MODEL requires ROOTS_LLAMA_RAX_PROBE=ON")
+  endif()
+  add_custom_target(roots-compile-model
+    COMMAND "$<TARGET_FILE:roots-rax-host>" --compile-compute
+      --model "${ROOTS_COMPUTE_MODEL}" --device "${ROOTS_COMPUTE_DEVICE}"
+    DEPENDS roots-rax-host
+    USES_TERMINAL VERBATIM)
+endif()
