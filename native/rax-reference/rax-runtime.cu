@@ -655,9 +655,9 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     if(preparation){preparation->materialized=false;preparation->reused=false;}
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     auto* executable=native_cache::find(p,INDIRECT,stream);
-    // The fused native program owns preparation in shared memory. Only
-    // a qualified, faster candidate can bypass the original preparation.
-    if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream,true))
+    // Do not bypass preparation when a sibling consumes or shares it.
+    // A prepared tile-four program can reuse the same scratch after prep.
+    if(!preparation&&executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream,true))
         return cudaSuccess;
 #endif
     auto* q=reinterpret_cast<std::uint32_t*>(scratch+m.high_offset);
@@ -676,6 +676,8 @@ template<int T,bool INDIRECT> cudaError_t launch_routed(const RoutedPlan& p,cons
     if(preparation){preparation->materialized=true;preparation->reused=preparation->reuse;}
     dim3 grid(m.rows,p.slots);
 #if defined(ROOTS_RAX_NATIVE_CACHE)
+    if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream,false,true))
+        return cudaSuccess;
     if(executable&&native_cache::execute(*executable,p,w,table,x,ids,y,status,scratch,memo_hit,stream))
         return cudaSuccess;
 #endif
