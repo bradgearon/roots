@@ -19,5 +19,5 @@ function draw(n){for(let i=0;i<cells.length;i++){
 function loop(t){if(running){draw(++frame);samples.push(t-last);if(samples.length>120)samples.shift();if(samples.length>1)info.textContent+=" | rAF="+(1000*samples.length/samples.reduce((a,b)=>a+b,0)).toFixed(1)}last=t;requestAnimationFrame(loop)}
 document.querySelector("#run").onclick=()=>{running=!running;samples=[];last=performance.now()};
 document.querySelector("#step").onclick=()=>{running=false;draw(++frame)};
-draw(0);requestAnimationFrame(loop);
+draw(0);\nif(new URLSearchParams(location.search).get("run")==="1")running=true;\nrequestAnimationFrame(loop);
 </script>
