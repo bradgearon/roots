@@ -330,6 +330,7 @@ int unified(int argc,wchar_t** argv){
     if(argc<2||std::wstring(argv[1])==L"--help"||std::wstring(argv[1])==L"-h"){
         std::cout<<"roots.exe compile MODEL.gguf [options] (adaptive resident RCT by default)\n"
             <<"  --legacy-compile selects the previous limited-matrix compiler\n"
+            <<"roots.exe compile-compute --model MODEL.gguf|MODEL.rootsmap [--device N] [--plan-only]\n"
             <<"roots.exe rootsmap MODEL.gguf [--check | --repair] [--map PATH]\n"
             <<"roots.exe model-cache [DIRECTORY]\n"
             <<"roots.exe models [--json]\n"
@@ -365,6 +366,17 @@ int unified(int argc,wchar_t** argv){
         auto rct=bin/"roots-rct.exe";
         if(!fs::is_regular_file(rct)&&!root.empty())rct=root/"build"/"rct"/"Release"/"roots-rct.exe";
         return native_child(rct,argc,argv,2);
+    }
+    if(action==L"compile-compute"){
+        const auto host=bin/"roots-rax-host.exe";
+        if(!fs::is_regular_file(host)){
+            std::wcerr<<L"Roots native component not built: "<<host.wstring()<<L'\n';return 1;
+        }
+        const auto exe=host.wstring();
+        std::vector<const wchar_t*> args{exe.c_str(),L"--compile-compute"};
+        for(int i=2;i<argc;++i)args.push_back(argv[i]);
+        args.push_back(nullptr);
+        return run_plain(args);
     }
     if(action==L"rax-host")return native_child(bin/"roots-rax-host.exe",argc,argv,2);
     if(action==L"runtime"){
