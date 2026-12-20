@@ -73,6 +73,7 @@ struct Catalog {
     std::vector<std::uint64_t> dense_layer_bytes;
     std::uint64_t dense_output_bytes=0,dense_kv_token_bytes=0;
     unsigned reference_layers=0,operation_memo_slots=0,operation_memo_target_slots=0;
+    unsigned routed_prefill_width=1;
     bool operation_memo_pressure_limited=false;
     std::uint64_t operation_memo_bytes=0,partial_memo_budget=0;
     unsigned experts()const noexcept{return specs.empty()?0:specs.front().experts;}
@@ -108,7 +109,7 @@ struct Catalog {
              specs.size()<=UINT64_MAX/packet/sizeof(std::uint32_t),
              "routed device metadata extent");
         auto bytes=roots::rax2::policy::add_saturated(entries*2*sizeof(rt::ExpertRegion),
-            std::uint64_t(specs.size())*packet*sizeof(std::uint32_t));
+            std::uint64_t(specs.size())*packet*sizeof(std::uint32_t)*routed_prefill_width);
         bytes=roots::rax2::policy::add_saturated(bytes,workspace_bytes());
         bytes=roots::rax2::policy::add_saturated(bytes,partial_memo_budget);
         // GPU-local retention score and exact-record fingerprint per slot.
@@ -466,6 +467,8 @@ struct Executor {
     virtual ~Executor()=default;
      virtual void memo_prefill(bool){}
      virtual void begin_token(){}
+    virtual void begin_batch(unsigned count){need(count==1,"executor does not support routed batches");begin_token();}
+    virtual void select_batch_slice(unsigned index){need(index==0,"executor does not support routed batch slices");}
     virtual void execute(const Spec&,ggml_backend_t,ggml_tensor*,const rt::RoutedPlan&)=0;
     virtual void queue_token_audit(){}
     virtual void finish_token(){}
@@ -676,6 +679,7 @@ class Hook{
     Executor* cache_;
     std::exception_ptr failure_;
     std::map<std::string,unsigned> seen_,executed_;
+    unsigned batch_count_=1;
     roots::rax2::cognition::bridges::Capture bridge_;
     static Hook& self(void* u){return *static_cast<Hook*>(u);}
     bool target(const ggml_tensor* w)const{return catalog_.find(w)!=nullptr;}
@@ -756,23 +760,66 @@ class Hook{
         try{
             if(!n||!h.node(nodes[0]))return 0;
             need(n==1,"paged window isolation");
-            auto p=h.validate(b,nodes[0]);const auto* spec=h.catalog_.find(nodes[0]->src[0]);
+            auto* t=nodes[0];const auto* spec=h.catalog_.find(t->src[0]);
             need(spec!=nullptr,"selected projection identity");++h.executed_[spec->name];
-            if(!h.cache_)return 0;
-            h.cache_->execute(*spec,b,nodes[0],p);return 1;
+            if(h.batch_count_==1){
+                auto p=h.validate(b,t);
+                if(!h.cache_)return 0;
+                h.cache_->execute(*spec,b,t,p);return 1;
+            }
+            // A real multi-token graph, with the existing exact routed
+            // numerical primitive applied to each token slice of a node.
+            // No CPU read of the IDs, omitted weights remain omitted.
+            need(h.cache_&&t->src[1]&&t->src[2],"mapped batch projection sources");
+            const auto* x=t->src[1];const auto* ids=t->src[2];
+            const auto& p=spec->ready_plan;
+            const auto count=h.batch_count_;
+            need(t->op==GGML_OP_MUL_MAT_ID&&t->ne[2]==count&&t->ne[3]==1&&
+                x->ne[2]==count&&x->ne[3]==1&&ids->ne[1]==count&&ids->ne[2]==1&&ids->ne[3]==1,
+                "mapped batch token geometry");
+            need(x->type==GGML_TYPE_F32&&t->type==GGML_TYPE_F32&&ids->type==GGML_TYPE_I32&&
+                x->nb[0]==sizeof(float)&&(x->ne[1]==1||x->nb[1]==std::size_t(spec->cols)*sizeof(float))&&
+                t->nb[0]==sizeof(float)&&t->nb[1]==std::size_t(spec->rows)*sizeof(float)&&
+                ids->nb[0]==sizeof(std::int32_t)&&x->nb[2]>=p.input_bytes&&
+                ids->nb[1]>=p.id_bytes&&t->nb[2]>=p.output_bytes,
+                "mapped batch slice strides");
+            need(!tensor_overlap(x,t)&&!tensor_overlap(ids,t),"mapped batch output aliases inputs");
+            for(unsigned k=0;k<count;++k){
+                // Local descriptors are used only synchronously by the
+                // host dispatcher; all queued work retains device addresses.
+                auto a=*x;auto route=*ids;auto y=*t;
+                a.data=static_cast<std::uint8_t*>(x->data)+std::size_t(k)*x->nb[2];
+                route.data=static_cast<std::uint8_t*>(ids->data)+std::size_t(k)*ids->nb[1];
+                y.data=static_cast<std::uint8_t*>(t->data)+std::size_t(k)*t->nb[2];
+                a.ne[2]=1;route.ne[1]=1;y.ne[2]=1;
+                // Strided top-k ID views are contiguous within one token.
+                // Normalize unused dimensions of the borrowed descriptors.
+                auto normalize=[](ggml_tensor& q){
+                    for(int j=1;j<4;++j)q.nb[j]=q.nb[j-1]*std::size_t(q.ne[j-1]);
+                };
+                normalize(a);normalize(route);normalize(y);
+                y.src[1]=&a;y.src[2]=&route;
+                const auto plan=h.validate(b,&y);
+                h.cache_->select_batch_slice(k);
+                h.cache_->execute(*spec,b,&y,plan);
+            }
+            return 1;
         }catch(...){h.failure_=std::current_exception();return -1;}
     }
     roots_live_graph_hook hook_{this,check,window,prepare,dispatch,true,after_stock};
 public:
     Hook(const Catalog& c,Executor* cache):catalog_(c),cache_(cache){}
-    void decode(llama_context* ctx,Token token){
-        seen_.clear();executed_.clear();
-        if(cache_)cache_->begin_token();
+    void decode(llama_context* ctx,Token token){decode_batch(ctx,&token,1);}
+    void decode_batch(llama_context* ctx,Token* tokens,unsigned count){
+        need(tokens&&count&&count<=catalog_.routed_prefill_width,"mapped decode batch width");
+        need(count==1||cache_,"stock control does not support mapped prefill batches");
+        batch_count_=count;failure_=nullptr;seen_.clear();executed_.clear();
+        if(cache_)cache_->begin_batch(count);
         roots::rax2::cognition::bridges::NativeCaptureScope capture(
             roots::rax2::cognition::bridges::native_capture(true));
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
-        auto status=llama_decode(ctx,llama_batch_get_one(&token,1));
+        auto status=llama_decode(ctx,llama_batch_get_one(tokens,int(count)));
         if(status==0&&!failure_&&cache_)cache_->queue_token_audit();
         llama_synchronize(ctx);
         if(failure_)std::rethrow_exception(failure_);
@@ -780,7 +827,7 @@ public:
         need(status==0&&seen_.size()==catalog_.specs.size()&&executed_.size()==catalog_.specs.size(),
             "paged decode requires complete selected tensor coverage");
         for(const auto& spec:catalog_.specs)need(seen_.at(spec.name)==1&&executed_.at(spec.name)==1,
-            "paged decode requires exactly one projection per selected tensor per token");
+            "paged decode requires exactly one graph node per selected tensor per batch");
         if(cache_)cache_->finish_token();
     }
 };
@@ -813,10 +860,11 @@ static LoadedModel load_omitted(const char* path,const Catalog& catalog,llama_mo
         state.omitted_bytes==catalog.weight_bytes&&state.skipped_bytes==catalog.weight_bytes,"rank-three omission coverage");
     return out;
 }
-static Context make_context(llama_model* model,unsigned capacity,unsigned threads,unsigned batch_threads,roots_kv_vmm_owner* kv_owner=nullptr){
+static Context make_context(llama_model* model,unsigned capacity,unsigned threads,unsigned batch_threads,roots_kv_vmm_owner* kv_owner=nullptr,unsigned batch_width=1){
     need(capacity&&capacity<=unsigned(llama_model_n_ctx_train(model)),"context exceeds model training context");
     auto cp=llama_context_default_params();
-    cp.n_ctx=capacity;cp.n_batch=1;cp.n_ubatch=1;
+    need(batch_width&&batch_width<=capacity,"paged context batch width");
+    cp.n_ctx=capacity;cp.n_batch=batch_width;cp.n_ubatch=batch_width;
     // The paged RAX route keeps attention KV on the owning layer device.
     // Expert-weight paging is independent; do not stage KV through host RAM.
     cp.offload_kqv=true;
