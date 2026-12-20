@@ -32,8 +32,9 @@ struct MeowDock {
     void draw(const std::string& transcript,const std::wstring& edit,bool busy,unsigned submitted,unsigned applied,unsigned scroll){
         CONSOLE_SCREEN_BUFFER_INFO info{};
         if(!GetConsoleScreenBufferInfo(out,&info))return;
-        const int cols=std::max(12,int(info.srWindow.Right-info.srWindow.Left+1));
-        const int rows=std::max(4,int(info.srWindow.Bottom-info.srWindow.Top+1));
+        const int cols=int(info.srWindow.Right-info.srWindow.Left+1);
+        const int rows=int(info.srWindow.Bottom-info.srWindow.Top+1);
+        if(cols<12||rows<5)return;
         const auto width=std::size_t(cols-1);
         std::vector<std::wstring> lines(1);
         for(wchar_t c:wide(transcript)){
@@ -41,7 +42,7 @@ struct MeowDock {
             if(lines.back().size()>=width)lines.emplace_back();
             lines.back()+=c;
         }
-        const auto room=std::size_t(rows-3);
+        const auto room=std::size_t(rows-4);
         const auto end=lines.size()-std::min<std::size_t>(scroll,lines.size()>room?lines.size()-room:0);
         const auto first=end>room?end-room:0;
         std::wstring frame=L"\x1b[?25l\x1b[H";
@@ -53,8 +54,8 @@ struct MeowDock {
             frame+=L"\x1b[K\x1b[0m";
         };
         row(1,busy?L" ROOTS / MEOW  |  generating - send updates below":L" ROOTS / MEOW  |  ready");
-        for(std::size_t i=0;i<room-1;++i)row(int(i)+2,first+i<end?std::wstring_view(lines[first+i]):std::wstring_view{});
-        // room-1 transcript rows, always anchored at the bottom.
+        for(std::size_t i=0;i<room;++i)row(int(i)+2,first+i<end?std::wstring_view(lines[first+i]):std::wstring_view{});
+        // Transcript rows are always anchored above the bottom dock.
         std::wstring status=L" Enter: send  |  PgUp/PgDn: scroll  |  /clear  /quit";
         if(busy)status+=L"  |  "+std::to_wstring(applied)+L"/"+std::to_wstring(submitted)+L" updates applied";
         row(rows-2,status);
@@ -160,13 +161,14 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             append("\n\nYou (update ");append(std::to_string(seq));append(") > ");append(line);append("\n\nAssistant > ");
         }else start(line);
     };
-    auto redraw=Clock::now();
+    auto redraw=Clock::now();bool dirty=true;
     while(!exit){
         std::string chunks,error;Fields result;std::vector<std::uint64_t> acks;
         bool done=false,fatal=false;
         if(busy){
             {std::lock_guard lock(inbox.mutex);chunks.swap(inbox.chunks);acks.swap(inbox.acks);
              if(inbox.done){done=true;fatal=inbox.fatal;error=std::move(inbox.error);result=std::move(inbox.result);}}
+            if(!chunks.empty()||!acks.empty()||done)dirty=true;
             append(chunks);
             for(auto id:acks)if(std::find(applied_ids.begin(),applied_ids.end(),id)==applied_ids.end()){
                 applied_ids.push_back(id);++applied;
@@ -210,7 +212,9 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         for(DWORD i=0;i<std::min<DWORD>(count,128)&&!exit;++i){
             INPUT_RECORD record{};DWORD got=0;
             if(!ReadConsoleInputW(dock.in,&record,1,&got)||!got)break;
+            if(record.EventType==WINDOW_BUFFER_SIZE_EVENT){dirty=true;continue;}
             if(record.EventType!=KEY_EVENT||!record.Event.KeyEvent.bKeyDown)continue;
+            dirty=true;
             const auto& k=record.Event.KeyEvent;
             if(k.wVirtualKeyCode==VK_RETURN){submit();continue;}
             if(k.wVirtualKeyCode==VK_PRIOR){scroll+=10;continue;}
@@ -225,12 +229,14 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             if(k.uChar.UnicodeChar>=32&&edit.size()<16384)edit+=k.uChar.UnicodeChar;
         }
         const auto now=Clock::now();
-        if(now>=redraw){dock.draw(transcript,edit,busy,unsigned(updates.size()),applied,scroll);redraw=now+std::chrono::milliseconds(40);}
+        if(dirty&&now>=redraw){dock.draw(transcript,edit,busy,unsigned(updates.size()),applied,scroll);redraw=now+std::chrono::milliseconds(40);dirty=false;}
         if(!exit)WaitForSingleObject(dock.in,15);
     }
     // Return to normal screen; transcript is available there after exit.
     dock.write(L"\x1b[0m\x1b[?25h\x1b[?1049l");dock.active=false;
     SetConsoleMode(dock.in,dock.im);SetConsoleMode(dock.out,dock.om);
     // Sanitize output via the same console stream filter as ordinary runs.
-    Stream final;final.push(transcript,true);std::cout<<"\n"<<std::flush;
+    Stream final;final.push(transcript,true);
+    if(!edit.empty()){std::cout<<"\n Unsent input: ";try{final.push(utf8(edit),true);}catch(const std::exception&){} }
+    std::cout<<"\n"<<std::flush;
 }
