@@ -177,3 +177,42 @@ tok/s with and without the flag. A short response may have zero thoughts.
 The host self-test checks quantization, repetition, cooldown and user
 precedence. GPU tensor scheduling, physical region association, soft
 embeddings and concurrent branches remain follow-up work.
+
+## Phase 2.1: accounting and sampled numerical association
+
+The routed expert accounting invariant now includes **all** internal KV
+positions (framing and sampled tokens), not just visible decode and user
+updates. This fixes the end-of-request fatal assertion when autonomous
+checks run. The invariant itself remains enforced. Shorter thought frames
+reduce overhead without changing the reserved context or original weights.
+
+Every eighth visible prediction, retain a compact top-four token-ID rank
+signature of the current logits and quantized top-two margin. A bounded
+32-entry ring compares integer rank overlap to earlier logical KV regions
+at least two regions away; matching two IDs is required. A high affinity
+updates relevance and prior-region activation and, with sufficient ambiguity,
+can trigger a bounded internal check. This is a cheap **prediction-state
+association**, not direct K/V similarity and not semantic proof. No extra
+GPU transfer or full KV scan; comparison uses the already available logits.
+The signature comparison is scalar integer arithmetic. GPU tensor dispatch,
+physical K/V sketches, and retrieval of related payloads are still future
+work. Relevance is advisory and never changes attention weights or exact
+memo identity. User corrections clear the association ring.
+
+### RAX archive sizing
+
+The observed Laguna run selected 78 routed projections and a pinned
+7065-slot-per-projection archive (551070 records). Each full record has
+24,612 bytes in this run: one 32-bit fingerprint, exact input words,
+ordered expert IDs and full output words.
+The runtime logs actual record_bytes, projection_count, planned_slots and
+pinned_capacity_override. The existing owner pin deliberately preserves the
+full original table even when the current adaptive allowance is smaller.
+Ready can report zero restored records while asynchronous restore is active;
+check the later restore completion line. No archive is deleted, migrated,
+rekeyed or resized by this update. To independently benchmark a smaller
+fixed budget, use an explicitly separate --persist-dir and
+--operation-memo-mib (e.g. 1024); do not point that command at the existing
+larger pinned archive. A bounded resident tier backed by the same complete
+persistent archive requires a new cold-record directory and safe hydration
+protocol, not simply truncating the mapped table.
