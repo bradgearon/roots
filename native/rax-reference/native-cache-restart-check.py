@@ -36,6 +36,9 @@ def run(exe, root, dense=False, glu=False):
             assert re.search(r"rax_native_dispatch=yes.*route=dense type=" + str(kind) + r"\b", p.stdout)
     else:
         assert "rax_native_fusion=failed" not in p.stdout
+        assert "roots_compute_candidate=failed variant=prepared_tile4" not in p.stdout
+        assert re.search(r"roots_compute_candidate=(?:selected|split) variant=prepared_tile4.*exact_checks=2", p.stdout), \
+            "prepared tile candidate was never compared on two valid calls"
         assert re.search(r"rax_native_fusion=(?:selected|split).*exact_checks=2", p.stdout), \
             "fused candidate was never compared on two valid calls"
     return p.stdout
@@ -63,7 +66,36 @@ def run_prequalified(exe, root, dense):
     return p.stdout
 
 
+def compile_only(exe):
+    with tempfile.TemporaryDirectory(prefix="roots-compute-compile-") as d:
+        root = pathlib.Path(d)
+        env = os.environ.copy()
+        env.update(ROOTS_RAX_NATIVE_CACHE_DIR=str(root))
+        def run():
+            p = subprocess.run([exe, "--compute-compile-self-test"], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=600)
+            print(p.stdout, flush=True)
+            assert p.returncode == 0
+            match = re.search(r"roots_compute_fixture=passed requests=(\d+) compiled=(\d+) disk_hits=(\d+) failed=0", p.stdout)
+            assert match
+            return tuple(map(int, match.groups()))
+        n, compiled, hits = run()
+        assert n > 20 and compiled == n and hits == 0
+        before = {f.name: (f.stat().st_size, f.stat().st_mtime_ns)
+                  for f in root.glob("*.rax")}
+        assert len(before) == n
+        assert run() == (n, 0, n)
+        assert before == {f.name: (f.stat().st_size, f.stat().st_mtime_ns)
+                          for f in root.glob("*.rax")}
+        assert not list(root.glob("qual-*.txt")), "compilation is not qualification"
+    print("roots_compute_compile_restart=passed")
+
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[2] == "compile":
+        compile_only(sys.argv[1])
+        return
     with tempfile.TemporaryDirectory(prefix="rax-native-restart-") as d:
         root = pathlib.Path(d)
         dense = len(sys.argv)>2 and sys.argv[2]=="dense"
