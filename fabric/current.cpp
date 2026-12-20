@@ -169,7 +169,7 @@ static Continuation enrich(const Scored& item) {
 }
 int main(int argc,char** argv) {
     bool gpu=false, quiet=false, show_all=false, escalate_all=false;
-    bool publish_gpu=false, surface=false, event_bus=false, observe_all=false;
+    bool publish_gpu=false, surface=false, event_bus=false, observe_all=false, observe_append=false;
     std::string filter_path, observe_path;
     unsigned observe_ms=100;
     unsigned hold_ms=3000;
@@ -182,6 +182,7 @@ int main(int argc,char** argv) {
             else if(a=="--event-bus") {gpu=true; event_bus=true;}
             else if(a=="--observe" && i+1<argc) {gpu=true; event_bus=true; observe_path=argv[++i];}
             else if(a=="--observe-all") observe_all=true;
+            else if(a=="--observe-append") observe_append=true;
             else if(a=="--filter-file" && i+1<argc) filter_path=argv[++i];
             else if(a=="--observe-ms" && i+1<argc) {
                 auto v=std::stoull(argv[++i]);
@@ -214,7 +215,7 @@ int main(int argc,char** argv) {
                 cpu_delay=static_cast<unsigned>(v);
             }
             else if(a=="--synthetic" && i+1<argc) synthetic=std::stoull(argv[++i]);
-            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--event-bus] [--filter-file FILE] [--observe FILE] [--observe-all] [--observe-ms N] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--pace-us N] [--synthetic COUNT]");
+            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--event-bus] [--filter-file FILE] [--observe FILE] [--observe-all] [--observe-append] [--observe-ms N] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--pace-us N] [--synthetic COUNT]");
         }
     } catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 2; }
 #ifndef FABRIC_CUDA
@@ -235,11 +236,20 @@ int main(int argc,char** argv) {
     if(!filter_path.empty() && !load_filter(filter_path,active_filter)) {
         std::cerr<<"Invalid initial filter file (1..16 distinct ASCII terms, one per line, max 32 bytes)\n"; return 2;
     }
+    if(observe_append && observe_path.empty()) {
+        std::cerr<<"--observe-append requires --observe FILE\n"; return 2;
+    }
+    // A run identifier distinguishes sequence numbers that restart at one
+    // when a new producer appends to the same observation channel.
+    const auto observation_run=std::chrono::system_clock::now().time_since_epoch().count();
     std::ofstream observer_file;
     if(!observe_path.empty()) {
         if(observe_path==filter_path) {std::cerr<<"Observer and filter files must differ\n"; return 2;}
-        observer_file.open(observe_path,std::ios::binary|std::ios::trunc);
+        observer_file.open(observe_path,std::ios::binary|(observe_append?std::ios::app:std::ios::trunc));
         if(!observer_file) {std::cerr<<"Cannot open observation output\n"; return 2;}
+        // A newline separates a prior incomplete JSONL record after an interrupted writer.
+        if(observe_append) {observer_file.put('\n'); observer_file.flush();}
+        std::cerr<<"observation_channel="<<observe_path<<" append="<<(observe_append?"yes":"no")<<" run="<<observation_run<<"\n";
     }
 #ifdef FABRIC_CUDA
     if(event_bus && !gpu_bus_init()) {
@@ -277,7 +287,7 @@ int main(int argc,char** argv) {
         while(observations.pop(items)) {
             for(const auto& e:items) {
                 if(!observe_all && !e.result.score) continue;
-                observer_file<<"{\"sequence\":"<<e.record.sequence<<",\"revision\":"<<e.result.revision
+                observer_file<<"{\"run\":\""<<observation_run<<"\",\"sequence\":"<<e.record.sequence<<",\"revision\":"<<e.result.revision
                              <<",\"score\":"<<e.result.score<<",\"text\":";
                 json_text(observer_file,e.record.text,e.record.length);
                 observer_file<<"}\n"; ++observer_written;
