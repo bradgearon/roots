@@ -1,0 +1,23 @@
+<!doctype html><meta charset="utf-8"><title>Roots Fabric raster lab</title>
+<style>
+body{background:#172431;color:#e9f3fa;font:14px system-ui;margin:18px}
+#grid{display:grid;grid-template-columns:repeat(64,12px);width:max-content}
+#grid div{width:12px;height:12px}
+header{position:sticky;top:0;background:#172431;padding:8px 0;z-index:2}
+button{padding:8px;margin:4px}#info{font-variant-numeric:tabular-nums}
+</style><header><h2>Roots Fabric raster lab</h2>
+<button id="run">Start / stop</button><button id="step">Single deterministic frame</button>
+<span id="info"></span></header><main id="grid"></main>
+<script>
+const root=document.querySelector("#grid"), cells=[], info=document.querySelector("#info");
+for(let i=0;i<8192;i++){const d=document.createElement("div");cells.push(d);root.append(d)}
+let frame=0,running=false,last=performance.now(),samples=[];
+function draw(n){for(let i=0;i<cells.length;i++){
+ const col=((i%64)>>3),row=(i/64)|0;
+ cells[i].style.backgroundColor=["#55b4a5","#efb66a","#6d89db","#db80a1"][(col+row+n)%4];
+ }info.textContent="frame="+n+" | "+cells.length+" ordinary HTML cells"}
+function loop(t){if(running){draw(++frame);samples.push(t-last);if(samples.length>120)samples.shift();if(samples.length>1)info.textContent+=" | rAF="+(1000*samples.length/samples.reduce((a,b)=>a+b,0)).toFixed(1)}last=t;requestAnimationFrame(loop)}
+document.querySelector("#run").onclick=()=>{running=!running;samples=[];last=performance.now()};
+document.querySelector("#step").onclick=()=>{running=false;draw(++frame)};
+draw(0);requestAnimationFrame(loop);
+</script>
