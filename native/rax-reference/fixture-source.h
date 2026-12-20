@@ -138,7 +138,7 @@ public:
             std::to_string(i.ftCreationTime.dwHighDateTime)+":"+std::to_string(i.ftCreationTime.dwLowDateTime)+":"+
             std::to_string(i.ftLastWriteTime.dwHighDateTime)+":"+std::to_string(i.ftLastWriteTime.dwLowDateTime);
 #else
-        if(map_)return {}; // use full content digest until POSIX shard identity is available
+        if(map_)return map_->storage_generation();
         const auto i=info();
         return "linux:"+std::to_string(i.st_dev)+":"+std::to_string(i.st_ino)+":"+
             std::to_string(i.st_size)+":"+std::to_string(i.st_mtim.tv_sec)+":"+
