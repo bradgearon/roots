@@ -105,10 +105,16 @@ if(stock_found EQUAL -1)
   message(FATAL_ERROR "Pinned stock MMVQ memo anchor 6 changed")
 endif()
 string(REPLACE "${stock_old_6}" "${stock_new_6}" stock_source "${stock_source}")
+if(ROOTS_LLAMA_PRISM_NATIVE)
+  string(APPEND stock_source "\n#include \"roots-prism-cuda.inc\"\n")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_LIST_DIR}/roots-prism-cuda.inc")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/cuda-generated-dependencies.cmake")
 roots_cuda_generated_dependency_stamp(stock_source
   "${CMAKE_CURRENT_LIST_DIR}/roots-stock-memo.inc"
   "${CMAKE_CURRENT_LIST_DIR}/roots-stock-memo-hook.h"
+  "${CMAKE_CURRENT_LIST_DIR}/roots-prism-cuda.inc"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/generic-operation-memo.cuh"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/generic-operation-memo.h"
   "${CMAKE_CURRENT_LIST_DIR}/../rax-reference/operation-memo-layout.h")
