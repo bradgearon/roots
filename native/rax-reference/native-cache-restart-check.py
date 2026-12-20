@@ -11,7 +11,9 @@ def run(exe, root, dense=False, glu=False):
     env = os.environ.copy()
     env.update(ROOTS_RAX_NATIVE_CACHE="1", ROOTS_RAX_NATIVE_FUSION="1",
                ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="1",
-               ROOTS_RAX_NATIVE_CACHE_DIR=str(root))
+               ROOTS_RAX_NATIVE_CACHE_DIR=str(root),
+               ROOTS_COMPUTE_QUALIFY="1", ROOTS_COMPUTE_USE_QUALIFIED="0",
+               ROOTS_COMPUTE_REUSE_TEST_WAIT="0")
     p = subprocess.run([exe, "--glu-cache-self-test" if glu else "--dense-cache-self-test" if dense else "--routed-self-test"], env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, timeout=430)
@@ -39,6 +41,28 @@ def run(exe, root, dense=False, glu=False):
     return p.stdout
 
 
+def run_prequalified(exe, root, dense):
+    env = os.environ.copy()
+    env.update(ROOTS_RAX_NATIVE_CACHE="1", ROOTS_RAX_NATIVE_FUSION="1",
+               ROOTS_RAX_NATIVE_CACHE_TEST_WAIT="0", ROOTS_RAX_VERIFY_STARTUP="0",
+               ROOTS_RAX_NATIVE_CACHE_DIR=str(root), ROOTS_COMPUTE_QUALIFY="0",
+               ROOTS_COMPUTE_USE_QUALIFIED="1", ROOTS_COMPUTE_REUSE_TEST_WAIT="1")
+    p = subprocess.run([exe, "--dense-cache-self-test" if dense else "--routed-self-test"],
+                       env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, timeout=430)
+    print(p.stdout, flush=True)
+    assert p.returncode == 0
+    assert ("rax_dense_cache_validated=yes" if dense else "rax_routed_validated=yes") in p.stdout
+    assert "roots_compute_admission=restored" in p.stdout
+    assert "rax_native_dispatch=yes" in p.stdout
+    assert "rax_native_executable=compiled" not in p.stdout
+    assert "rax_native_qualification=" not in p.stdout
+    if dense:
+        for kind in (6, 8, 12, 13, 14):
+            assert re.search(r"rax_native_dispatch=yes.*route=dense type="+str(kind)+r"\b", p.stdout)
+    return p.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="rax-native-restart-") as d:
         root = pathlib.Path(d)
@@ -55,6 +79,16 @@ def main():
         after = {f.name: (f.stat().st_size, f.stat().st_mtime_ns)
                  for f in root.glob("*.rax")}
         assert before == after, "warm restart unexpectedly rewrote executable cache"
+        assert "roots_compute_admission=persisted" in cold
+        assert list(root.glob("qual-*.txt"))
+        if not glu:
+            receipts = {f.name: (f.stat().st_size, f.stat().st_mtime_ns)
+                        for f in root.glob("qual-*.txt")}
+            run_prequalified(sys.argv[1], root, dense)
+            assert after == {f.name: (f.stat().st_size, f.stat().st_mtime_ns)
+                             for f in root.glob("*.rax")}
+            assert receipts == {f.name: (f.stat().st_size, f.stat().st_mtime_ns)
+                                for f in root.glob("qual-*.txt")}
     print("rax_native_cache_restart=passed")
 
 
