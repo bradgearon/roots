@@ -67,6 +67,9 @@ update is rejected rather than writing beyond context. A correction
 arriving too late or not fitting is reported and restored to the dock
 for resubmission. No output is silently retracted.
 
+Qualified routed prefill remains enabled for steering requests; the inbox
+is drained after prefill at retired decode boundaries.
+
 The host reports rax_meow_applied after the update is decoded, with
 sequence, origin, revision and integer scores. The final knowledge
 receipt identifies the exact applied occurrences. On subsequent chat
@@ -116,8 +119,9 @@ Proposed next steps, not implemented:
 
 ## Qualification checklist
 
-- Build both executables; verify --check-args --meow and existing
-  --self-test-native-run.
+- Build both executables; verify --check-args --meow, roots.exe
+  --self-test-native-run (includes live steering pipe fixture), and
+  roots-rax-host.exe --self-test-meow (CPU-only occurrence/inbox check).
 - Test dense and paged MoE, GGUF and RootsMap, stock and mesh attention.
 - Submit two updates during one response, including duplicate text;
   inspect distinct applied receipts and causal position increases.
