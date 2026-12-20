@@ -8,3 +8,8 @@ add_executable(roots-blink-interop interop.cu)
 target_compile_features(roots-blink-interop PRIVATE cxx_std_17)
 set_target_properties(roots-blink-interop PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
 target_link_libraries(roots-blink-interop PRIVATE CUDA::cudart d3d12 dxgi)
+
+add_executable(roots-blink-surface surface.cu)
+target_compile_features(roots-blink-surface PRIVATE cxx_std_17)
+set_target_properties(roots-blink-surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
+target_link_libraries(roots-blink-surface PRIVATE CUDA::cudart d3d12 dxgi user32)
