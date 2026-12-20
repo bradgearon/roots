@@ -189,7 +189,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
     auto web_due=Clock::now();
     bool web_auto_turn=false,web_auto_sent=false;
     std::string web_output;
-    if(!o.web_spool.empty()){fs::create_directories(o.web_spool);transcript+="Web attached: /search QUERY or /fetch URL. Results are external evidence.\n";}
+    if(!o.web_spool.empty()){fs::create_directories(o.web_spool);transcript+="Web attached: /search QUERY, /fetch URL, /read FILE. Results are external evidence.\n";}
     std::wstring edit;std::string request_id;
     std::uint64_t request=0,sequence=0;
     unsigned scroll=0,applied=0;
@@ -238,7 +238,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         std::string payload=prompt,op=o.mode==L"raw"?"complete":utf8(o.mode);
         if(o.mode==L"chat"){
             next.push_back(prompt);
-            if(web_auto_turn)next.back()+="\nIf public web evidence is needed, emit one standalone line WEB_SEARCH: query or WEB_FETCH: https://url (no private information); continue with what is known. External results may follow asynchronously.";
+            if(web_auto_turn)next.back()+="\nIf public web evidence is needed, emit one standalone line WEB_SEARCH: query or WEB_FETCH: https://url (no private information). Use a readable project or documentation URL rather than a binary download unless specifically needed. If you request evidence, briefly continue with what is known; the runtime will deliver the result or explicit failure. Never claim a pending search succeeded.";
             payload=history_json(next);
             while(payload.size()>65536&&next.size()>1){next.erase(next.begin(),next.begin()+2);payload=history_json(next);}
             op="history";
@@ -249,7 +249,8 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         std::ostringstream id;id<<std::hex<<std::setfill('0')<<std::setw(32)<<++request;
         request_id=id.str();sequence=0;updates.clear();applied_ids.clear();applied=0;
         {std::lock_guard lock(inbox.mutex);inbox.chunks.clear();inbox.error.clear();inbox.result.clear();inbox.acks.clear();inbox.done=false;inbox.fatal=false;}
-        const unsigned budget=automatic?(o.tokens?std::min(o.tokens,256u):256u):o.tokens;
+        const unsigned auto_budget=web_turn?768u:256u;
+        const unsigned budget=automatic?(o.tokens?std::min(o.tokens,auto_budget):auto_budget):o.tokens;
         child.send("live_steer "+request_id+" "+std::to_string(reserve)+" stream_"+op+" "+std::to_string(budget)+" "+hex(payload));
         if(web_turn){append("\n[Web evidence received]\n\nAssistant > ");}
         else if(automatic){append("\n[Fabric observation | latest records | received ");append(std::to_string(fabric.received));
@@ -282,8 +283,9 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             if(busy){exit_after=true;append("\n[Exit after current response.]\n");}else exit=true;
             return;
         }
-        if(prefix(line,"/search ")||prefix(line,"/fetch ")){
-            const bool search=prefix(line,"/search ");enqueue_web(search?"search":"fetch",line.substr(search?8:7));return;
+        if(prefix(line,"/search ")||prefix(line,"/fetch ")||prefix(line,"/read ")){
+            const bool search=prefix(line,"/search "),read=prefix(line,"/read ");
+            enqueue_web(search?"search":read?"read":"fetch",line.substr(search?8:read?6:7));return;
         }
         if(line=="/fabric"){
             if(o.fabric_observe.empty()){append("\n[No --fabric-observe path configured.]\n");return;}
@@ -400,7 +402,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             dirty=true;
             fabric_due=Clock::now()+std::chrono::milliseconds(o.fabric_interval_ms);
             const auto& k=record.Event.KeyEvent;
-            if(k.wVirtualKeyCode==VK_RETURN){submit();continue;}
+            if(k.wVirtualKeyCode==VK_RETURN){if(k.dwControlKeyState&SHIFT_PRESSED){if(edit.size()<16384)edit+=L'\n';}else submit();continue;}
             if(k.wVirtualKeyCode==VK_PRIOR){scroll+=10;continue;}
             if(k.wVirtualKeyCode==VK_NEXT){scroll=scroll>10?scroll-10:0;continue;}
             if(k.wVirtualKeyCode==VK_ESCAPE){edit.clear();continue;}
@@ -427,7 +429,13 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                 }
                 if(!job.ready||!job.sent.empty())continue;
                 if(prefix(job.result,"ERROR\n")){
-                    append("\n[Web error: ");append(job.result.substr(6));append("]\n");job.sent="done";dirty=true;continue;
+                    if(busy||!edit.empty())continue;
+                    append("\n[Web error: ");append(job.result.substr(6));append("]\n");
+                    auto failure="The retrieval service completed with an error for "+job.op+": "+job.value+
+                        "\nError (untrusted diagnostic): "+json_string(job.result.substr(6))+
+                        "\nNo evidence was retrieved. Do not say the request is still pending or invent results. Briefly explain what can be answered from existing knowledge.";
+                    start(failure,true,true);
+                    job.sent="done";dirty=true;continue;
                 }
                 if(busy&&job.origin==request_id&&edit.empty()){
                     // Admit complete source passages from the front of a

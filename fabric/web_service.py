@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from web_ingress import fetch_page, search, records, clip, clean, public_url
+from web_ingress import fetch_page, search, records, clip, clean, public_url, PROVIDERS
+from file_reader import local_file
 
 ID = re.compile(r"[a-f0-9]{32}")
 WORD = re.compile(r"[a-z0-9]{3,32}")
@@ -19,7 +20,9 @@ MAX_RESULT = 3200
 def terms(query):
     return list(dict.fromkeys(WORD.findall(query.lower())))[:16]
 
-def retrieve(op, value, provider):
+def retrieve(op, value, provider, file_root=None):
+    if op == "read":
+        return [local_file(value,file_root)]
     if op == "fetch":
         public_url(value)
         return [fetch_page(value)]
@@ -32,7 +35,7 @@ def rank(items, query, exe=None):
     passages = []
     for url, title, body in items:
         # Source URLs are retained separately; extract at most 12 passages/source.
-        for text in records(url, title, body, 12):
+        for text in records(url, title, body, 40 if len(items)==1 else 12):
             passages.append((url, title, text))
     if not passages:
         raise ValueError("no readable passages")
@@ -82,7 +85,7 @@ def rank(items, query, exe=None):
         raise ValueError("no passages within result budget")
     return result
 
-def process(path, provider, exe):
+def process(path, provider, exe, file_root=None):
     job = path.stem
     if not ID.fullmatch(job):
         return
@@ -100,7 +103,7 @@ def process(path, provider, exe):
         value = value.strip()
         if not value or len(value.encode()) > 2048:
             raise ValueError("invalid request extent")
-        result = "OK\n" + rank(retrieve(op, value, provider), value, exe)
+        result = "OK\n" + rank(retrieve(op, value, provider, file_root), value, exe)
     except Exception as e:
         # No traceback or provider credentials passed back into model context.
         result = "ERROR\n" + type(e).__name__
@@ -124,8 +127,9 @@ def self_test():
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--spool", type=pathlib.Path)
-    p.add_argument("--provider", choices=["html", "tavily", "brave"], default="html")
+    p.add_argument("--provider", choices=PROVIDERS, default="auto")
     p.add_argument("--fabric-exe", type=pathlib.Path)
+    p.add_argument("--file-root", type=pathlib.Path, help="explicit root for operator-requested /read files")
     p.add_argument("--once", action="store_true")
     p.add_argument("--self-test", action="store_true")
     a = p.parse_args()
@@ -136,10 +140,13 @@ def main():
         p.error("--spool required")
     a.spool.mkdir(parents=True, exist_ok=True)
     exe = a.fabric_exe.resolve(strict=True) if a.fabric_exe else None
+    file_root=a.file_root.resolve(strict=True) if a.file_root else None
+    if file_root is not None and not file_root.is_dir():
+        p.error("--file-root must be a directory")
     print("web_service_ready=" + str(a.spool.resolve()), flush=True)
     while True:
         for path in sorted(a.spool.glob("*.req"))[:8]:
-            process(path, a.provider, exe)
+            process(path, a.provider, exe, file_root)
         if a.once:
             return
         time.sleep(.1)
