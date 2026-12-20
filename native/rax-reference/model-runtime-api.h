@@ -311,7 +311,7 @@ class ResidentModel {
             std::cerr<<"rax_chat_template_probe=no renderer=pinned_jinja detail="<<detail<<std::endl;
         }
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     // Resolve the owner before allocating its mapped RAM table. The
     // stable locator uses the immutable source handle identity plus
     // numerical build, ordered tensor geometry and arithmetic policy.
@@ -576,7 +576,7 @@ public:
         if(catalog_.fixed_resident()){
             need(!roots::rax2::command::enabled("--accept-cache-upgrade")&&!roots::rax2::command::get("--reuse-archive"),
                 "cache upgrade/reuse currently applies to pinned routed operation archives only");
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
             // Open the immutable source before loading weights. Exact
             // records use full content identity, never the cheap route hint.
             // Initially opt in: full content hashing and archive restore
@@ -733,7 +733,7 @@ public:
                 const auto fit=roots::rax2::operation_memo::context_capacity(seed,allowance,
                     catalog_.specs.size(),stride,capacity,!measured_adaptive);
                 auto slots=fit.slots;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
                 select_operation_owner(selection,mp,capacity,stride*4,slots,available,memory.ram_valid,setting!=nullptr,limit);
 #endif
                 catalog_.operation_memo_target_slots=fit.target_slots;
@@ -782,7 +782,7 @@ public:
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         const char* dir=roots::rax2::command::get("--persist-dir");
         const char* explicit_archive=roots::rax2::command::get("--persist-archive");
         std::string default_dir;
@@ -1839,7 +1839,7 @@ private:
         }
     }
     void enable_dense_persistence(){
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if(!dense_memo_||!dense_memo_->tensor_local()||dense_memo_->persistent_partitions()||
             !source_||dense_persist_directory_.empty())return;
         try{
