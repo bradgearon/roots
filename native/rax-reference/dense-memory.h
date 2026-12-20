@@ -7,6 +7,9 @@
 #include <cstring>
 #ifdef _WIN32
 #include "../memory-fabric/windows-memory-inspector.h"
+#elif defined(__linux__)
+#include <fstream>
+#include <string>
 #endif
 namespace roots::rax2::dense_memory {
 struct Snapshot {
@@ -36,6 +39,16 @@ inline Snapshot sample(std::uint64_t cuda_free) noexcept {
             }
         }
     }catch(...){/* CUDA remains the conservative fallback when DXGI is unavailable. */}
+#elif defined(__linux__)
+    try{
+        std::ifstream in("/proc/meminfo");std::string line;
+        while(std::getline(in,line)){
+            if(line.rfind("MemAvailable:",0)==0){
+                const auto kb=std::stoull(line.substr(13));
+                s.ram_available=kb*1024;s.commit_available=s.ram_available;s.ram_valid=true;break;
+            }
+        }
+    }catch(...){/* Keep CUDA free-memory fallback. */}
 #endif
     return s;
 }
