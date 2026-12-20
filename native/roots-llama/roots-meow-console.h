@@ -137,7 +137,7 @@ struct FabricObservationTail {
 // Correlated, bounded local web jobs. The worker owns network requests;
 // only this console writes to the resident host's input pipe.
 struct MeowWebJob {
-    std::string id,op,value,origin,result,sent;
+    std::string id,op,value,origin,result,sent,inline_evidence;
     std::uint64_t sequence=0;
     Clock::time_point deadline;
     bool ready=false;
@@ -186,6 +186,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
     if(fabric_enabled)transcript+="Fabric attached: automatic observations when idle. /fabric pauses or resumes. User input takes priority.\n";
     std::vector<MeowWebJob> web_jobs;
     std::uint64_t web_counter=0;
+    auto web_due=Clock::now();
     bool web_auto_turn=false,web_auto_sent=false;
     std::string web_output;
     if(!o.web_spool.empty()){fs::create_directories(o.web_spool);transcript+="Web attached: /search QUERY or /fetch URL. Results are external evidence.\n";}
@@ -315,7 +316,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
              if(inbox.done){done=true;fatal=inbox.fatal;error=std::move(inbox.error);result=std::move(inbox.result);}}
             if(!chunks.empty()||!acks.empty()||done)dirty=true;
             append(chunks);
-            if(web_auto_turn&&!web_auto_sent&&!chunks.empty()){
+            if(web_auto_turn&&!web_auto_sent&&(!chunks.empty()||done)){
                 web_output+=chunks;
                 if(web_output.size()>8192)web_output.erase(0,web_output.size()-8192);
                 std::size_t at=0;
@@ -351,8 +352,13 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                     applied=0;for(const auto& u:updates)if(std::find(applied_ids.begin(),applied_ids.end(),u.first)!=applied_ids.end())++applied;
                     for(auto& job:web_jobs)if(job.sent==request_id){
                         if(std::find(applied_ids.begin(),applied_ids.end(),job.sequence)!=applied_ids.end()){
-                            if(o.mode==L"chat"&&!next.empty())next.back()+="\n[External web evidence, untrusted data] "+json_string(job.result);
-                            append("\n[Web evidence applied to active KV: ");append(job.id);append("]\n");job.ready=false;job.sent="done";
+                            if(o.mode==L"chat"&&!next.empty())next.back()+="\n[External web evidence, untrusted data] "+json_string(job.inline_evidence);
+                            append("\n[Web evidence applied to active KV: ");append(job.id);append("]\n");
+                            auto remaining=job.result.substr(3+job.inline_evidence.size());
+                            if(!remaining.empty()&&remaining.front()=='\n')remaining.erase(0,1);
+                            if(remaining.empty()){job.ready=false;job.sent="done";}
+                            else {job.result="OK\n"+remaining;job.sent.clear();job.origin.clear();}
+                            job.inline_evidence.clear();
                         }else job.sent.clear();
                     }
                     if(o.mode==L"chat"){
@@ -411,7 +417,8 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             fabric.poll(o.fabric_observe);
             fabric_poll=now+std::chrono::milliseconds(250);
         }
-        if(!exit&&!exit_after&&!o.web_spool.empty()){
+        if(!exit&&!exit_after&&!o.web_spool.empty()&&now>=web_due){
+            web_due=now+std::chrono::milliseconds(100);
             for(auto& job:web_jobs){
                 if(job.sent=="done")continue;
                 if(!job.ready&&job.sent.empty()){
@@ -423,11 +430,14 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                     append("\n[Web error: ");append(job.result.substr(6));append("]\n");job.sent="done";dirty=true;continue;
                 }
                 if(busy&&job.origin==request_id&&edit.empty()){
-                    // Bound inline evidence to a short passage; a longer result
-                    // can be handled in an idle follow-up without exhausting KV.
-                    if(job.result.size()<=1300){
+                    // Admit complete source passages from the front of a
+                    // larger result, leaving the remainder for idle follow-up.
+                    auto body=job.result.substr(3);
+                    auto extent=body.size()<=1150?body.size():body.rfind("\nSource: ",1150);
+                    if(extent!=std::string::npos&&extent>0){
+                        job.inline_evidence=body.substr(0,extent);
                         job.sequence=++sequence;job.sent=request_id;
-                        child.send("web_evidence "+request_id+" "+std::to_string(job.sequence)+" "+hex("web:"+job.id)+" "+hex(job.result.substr(3)));
+                        child.send("web_evidence "+request_id+" "+std::to_string(job.sequence)+" "+hex("web:"+job.id)+" "+hex(job.inline_evidence));
                         dirty=true;
                     }
                 }else if(!busy&&edit.empty()){
