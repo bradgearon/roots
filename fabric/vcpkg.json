@@ -1,0 +1,21 @@
+{
+  "name": "roots-fabric",
+  "version-string": "0.1.0",
+  "features": {
+    "web": {
+      "description": "Native HTML retrieval over HTTP(S)",
+      "dependencies": [
+        {
+          "name": "curl",
+          "default-features": false,
+          "features": [
+            "ssl",
+            "http2",
+            "brotli"
+          ]
+        },
+        "libxml2"
+      ]
+    }
+  }
+}
