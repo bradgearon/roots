@@ -52,7 +52,7 @@ inline std::string user_frame(const Payload& p){
     // Ordinary text, not parsed special tokens. Only the trusted local
     // steer command may enter here; external evidence remains untrusted.
     return "\n\n[Latest user instruction; revise the remaining response accordingly]\n"+
-        quote(p.content)+"\n[End user instruction. Continue from here, correcting the plan if necessary.]\n";
+        quote(p.content)+"\n[End user instruction. Continue from the current point, applying the latest change; do not restart or repeat unchanged material.]\n";
 }
 struct Finish {unsigned pending=0,rejected=0;};
 class Session {
@@ -76,6 +76,7 @@ public:
     const std::string& id()const noexcept{return id_;}
     unsigned reserve()const noexcept{return reserve_;}
     bool open()const{std::lock_guard lock(mutex_);return !closed_;}
+    bool pending()const noexcept{return available_.load(std::memory_order_acquire);}
     bool publish(std::uint64_t sequence,std::string source,std::string content){
         std::lock_guard lock(mutex_);
         if(closed_)return false;
