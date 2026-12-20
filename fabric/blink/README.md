@@ -181,3 +181,72 @@ for this renderer-only comparison. It adds an opt-in UA CSS policy; the
 regions-lab.html compares it against stock and equivalent authored CSS.
 The CUDA/D3D12 import into Chromium GPU service, external fence ownership,
 and native Viz integration remain the actual Fabric renderer work.
+
+
+## 8. Experimental Fabric paint compiler (real raster interception)
+
+This is the first actual optimized native page rendering path. It is deliberately
+limited to consecutive, adjacent, opaque, non-antialiased, integral SDR rectangles
+with the same color, simple fill paint, rectangular clip and integral translation.
+It fuses at most 128 compatible input operations into one rectangle on the
+existing Skia tile surface. Every incompatible operation flushes the pending
+rectangle and executes unchanged. Existing validation and SharedImage ownership
+remain in place. No alternate CUDA backend, arbitrary CSS acceleration, GPU-resident
+document, or cross-frame numerical cache is implemented by this path.
+
+Close Content Shell. From Roots:
+
+    git fetch origin
+    git switch feature/roots-blink
+    git pull --ff-only
+    python -m unittest discover -s fabric/blink -p test_install_fabric.py
+    python fabric/blink/install-fabric.py U:\chromium\src --check
+    python fabric/blink/install-fabric.py U:\chromium\src
+
+The installer checks exact anchors in the shell delegate, GPU process host and
+raster decoder. It stops before writing if incompatible, and preserves unrelated
+edits. The header is copied into the GPU service source directory. It works
+independently of the earlier direct-render.py and regions.py scripts.
+
+    cd U:\chromium\src
+    autoninja -C out/RootsMini content_shell
+
+Do not clean or regenerate GN just for this change. Run one browser at a time.
+Compare with the same GPU rasterization backend:
+
+    .\out\RootsMini\content_shell.exe --enable-gpu-rasterization https://en.wikipedia.org/
+    .\out\RootsMini\content_shell.exe --roots-render=fabric https://en.wikipedia.org/
+
+The switch is passed to the GPU subprocess. GPU raster must actually be active.
+For a deterministic test in a separate terminal:
+
+    cd U:\roots
+    python -m http.server 8765 --bind 127.0.0.1 --directory fabric/blink
+
+Launch either mode with http://127.0.0.1:8765/raster-lab.html . The default frame
+is static and deterministic; use it for screenshot comparison before starting
+the animated workload. In Fabric mode, launch with tracing:
+
+    .\out\RootsMini\content_shell.exe --roots-render=fabric --trace-startup=gpu,cc,viz --trace-startup-duration=30 --trace-startup-format=json --trace-startup-file=U:\fabric-raster.json http://127.0.0.1:8765/raster-lab.html
+
+Close after trace completion and run from Roots:
+
+    python fabric/blink/fabric-trace.py U:\fabric-raster.json
+
+FusedRects trace counts indicate whether any draw runs were actually fused.
+Zero means the paint stream did not qualify (or the selected backend did not
+use the instrumented decoder); no optimization benefit should be inferred.
+Check visual parity first, including zoom, fractional geometry, filters, and
+HDR. Measure frame timings with traces disabled in both modes. The workload
+is ordinary HTML; the browser may already merge/cull these operations before
+they reach the decoder, so the lab is not a guaranteed fusion hit.
+Only the Python patch roundtrip is covered by the supplied unit test; the
+Windows build, actual draw correctness and performance still require validation.
+
+Remove only this experiment:
+
+    python fabric/blink/install-fabric.py U:\chromium\src --remove
+
+Then rebuild the same out/RootsMini target. The CUDA/D3D12 standalone proof
+remains separate. A native CUDA renderer requires supported SharedImage access
+and external synchronization before it can replace eligible GPU drawing safely.
