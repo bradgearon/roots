@@ -71,11 +71,13 @@ struct MeowDock {
 static void meow_console(Child& child,Options& o,unsigned cap){
     MeowDock dock;child.docked=true;
     struct Restore{Child& c;~Restore(){c.docked=false;}} restore{child};
-    const unsigned reserve=std::min(512u,cap/4);
+    const unsigned user_reserve=std::min(512u,cap/4);
+    const unsigned reserve=user_reserve+(o.meow_think?user_reserve/4:0);
     std::vector<std::string> history,next;
     std::vector<std::pair<std::uint64_t,std::string>> updates;
     std::vector<std::uint64_t> applied_ids;
     std::string transcript="Send a request, then enter another instruction while it streams.\n";
+    if(o.meow_think)transcript+="Autonomous MEOW enabled: bounded internal checks; user updates take priority.\n";
     std::wstring edit;std::string request_id;
     std::uint64_t request=0,sequence=0;
     unsigned scroll=0,applied=0;
@@ -198,7 +200,14 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                     append("\n\n[");append(get(result,"tokens_per_second","0"));append(" tok/s | ");
                     append(std::to_string(applied));append(" live updates applied | ");
                     append(get(result,"knowledge_tokens","0"));append(" update KV tokens | memo hits ");
-                    append(get(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits","0"));append("]\n");
+                    append(get(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits","0"));
+                    if(o.meow_think){
+                        append(" | thoughts ");append(get(result,"meow_thoughts","0"));
+                        append(" | internal KV ");append(get(result,"meow_thought_kv","0"));
+                        append("/");append(get(result,"meow_budget","0"));
+                        append(" | observed ");append(get(result,"meow_observed","0"));
+                    }
+                    append("]\n");
                 }
                 for(const auto& u:updates)if(std::find(applied_ids.begin(),applied_ids.end(),u.first)==applied_ids.end()){
                     append("\n[Update ");append(std::to_string(u.first));append(" not applied; restored to input.]\n");
