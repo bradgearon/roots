@@ -185,7 +185,7 @@ inline void check_file_bridge(){
     Reader a(input),b(output);
     const auto old=inspect(a),next=inspect(b);
     const auto need=[](bool ok){if(!ok)throw std::runtime_error("mixed GGUF bridge self-test failed");};
-    need(!native_directory(old)&&native_directory(next)&&next.file_type==41);
+    need(native_directory(old)==format(143).native&&native_directory(next)&&next.file_type==41);
     need(old.hadamard_version==next.hadamard_version&&old.hadamard_block==next.hadamard_block);
     need(next.tensors[0].offset==0&&next.tensors[1].offset==64&&next.tensors[2].offset==128);
     // Metadata and tensor directory change only the required fixed-width
