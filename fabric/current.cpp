@@ -1,4 +1,14 @@
 #include "record.h"
+#include "publication.h"
+#ifdef _WIN32
+#include <windows.h>
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -88,12 +98,21 @@ static Continuation enrich(const Scored& item) {
 }
 int main(int argc,char** argv) {
     bool gpu=false, quiet=false, show_all=false, escalate_all=false;
+    bool publish_gpu=false, surface=false;
+    unsigned hold_ms=3000;
     unsigned slots=max_slots, cpu_delay=0;
     std::uint64_t synthetic=0;
     try {
         for(int i=1;i<argc;i++) {
             std::string a=argv[i];
             if(a=="--gpu") gpu=true;
+            else if(a=="--publish-gpu") { gpu=true; publish_gpu=true; }
+            else if(a=="--surface") { gpu=true; publish_gpu=true; surface=true; }
+            else if(a=="--surface-hold-ms" && i+1<argc) {
+                auto v=std::stoull(argv[++i]);
+                if(v>600000) throw std::runtime_error("--surface-hold-ms must be <= 600000");
+                hold_ms=static_cast<unsigned>(v);
+            }
             else if(a=="--quiet") quiet=true;
             else if(a=="--show-all") show_all=true;
             else if(a=="--escalate-all") escalate_all=true;
@@ -108,11 +127,36 @@ int main(int argc,char** argv) {
                 cpu_delay=static_cast<unsigned>(v);
             }
             else if(a=="--synthetic" && i+1<argc) synthetic=std::stoull(argv[++i]);
-            else throw std::runtime_error("usage: roots-current [--gpu] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--synthetic COUNT]");
+            else throw std::runtime_error("usage: roots-current [--gpu] [--publish-gpu] [--surface] [--surface-hold-ms N] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--synthetic COUNT]");
         }
     } catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 2; }
 #ifndef FABRIC_CUDA
     if(gpu) {std::cerr<<"CUDA backend not built\n"; return 2;}
+#endif
+#ifndef FABRIC_SURFACE
+    if(surface) {std::cerr<<"Native Windows surface not built\n"; return 2;}
+#endif
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+#ifdef FABRIC_CUDA
+    if(publish_gpu && !gpu_publication_init()) {
+        std::cerr<<"GPU publication initialization failed\n"; return 2;
+    }
+#endif
+    SurfaceMetrics surface_metrics;
+    std::atomic<bool> finished{false};
+    std::thread surface_worker;
+#ifdef FABRIC_SURFACE
+    if(surface) {
+        std::promise<bool> ready;
+        auto status=ready.get_future();
+        surface_worker=std::thread(run_surface,std::ref(finished),hold_ms,std::move(ready),std::ref(surface_metrics));
+        if(!status.get()) {
+            surface_worker.join(); gpu_publication_release();
+            std::cerr<<"Surface initialization failed\n"; return 2;
+        }
+    }
 #endif
     Queue<TimedRecord> ingress(4096);
     Queue<Scored> cpu(4096);
@@ -243,6 +287,17 @@ int main(int argc,char** argv) {
     }
     ingress.close(); scorer.join(); worker.join(); return_worker.join();
     double sec=std::chrono::duration<double>(Clock::now()-start).count();
+    finished.store(true);
+    if(surface_worker.joinable()) surface_worker.join();
+    PublicationTotals totals;
+    bool publication_ok=true;
+#ifdef FABRIC_CUDA
+    if(publish_gpu) {
+        publication_ok=gpu_publication_read(totals) &&
+            totals.scored==scored.load() && totals.matched==filtered.load() && totals.resumed==gpu_resumed.load();
+        gpu_publication_release();
+    }
+#endif
     std::sort(latency.begin(),latency.end());
     auto pct=[&](double p) {return latency.empty()?0.0:latency[static_cast<std::size_t>(p*(latency.size()-1))];};
     std::cerr<<"received="<<received<<" scored="<<scored<<" matched="<<filtered
@@ -254,5 +309,16 @@ int main(int argc,char** argv) {
              <<" score_batch_latency_us_p50="<<pct(.5)<<" p95="<<pct(.95)<<" p99="<<pct(.99)
              <<" latency_samples="<<latency.size()<<" seconds="<<sec
              <<" events_per_sec="<<(sec>0?received.load()/sec:0)<<"\n";
-    return failures || mismatch || received!=scored || escalated!=continued || continued!=resumed ? 1:0;
+    if(publish_gpu) {
+        std::cerr<<"gpu_publication_scored="<<totals.scored<<" gpu_publication_matched="<<totals.matched
+                 <<" gpu_publication_resumed="<<totals.resumed<<" gpu_publication_verified="<<(publication_ok?1:0)
+                 <<" score_bins=";
+        for(unsigned i=0;i<publication_bins;i++) std::cerr<<(i?",":"")<<totals.bins[i];
+        std::cerr<<"\n";
+    }
+    if(surface) std::cerr<<"surface_frames="<<surface_metrics.frames<<" surface_errors="<<surface_metrics.errors
+        <<" surface_frame_ms_avg="<<(surface_metrics.frames?surface_metrics.frame_ms_total/surface_metrics.frames:0)
+        <<" surface_pixel_readback_bytes=0\n";
+    return failures || mismatch || !publication_ok || surface_metrics.errors ||
+           received!=scored || escalated!=continued || continued!=resumed ? 1:0;
 }
