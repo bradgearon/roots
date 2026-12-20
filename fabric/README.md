@@ -87,4 +87,43 @@ python -u fabric/wikimedia.py --contact "YOUR-CONTACT" --limit 50 |
 
 --show-all prints nonmatching events as well. --escalate-all sends every record through the CPU and return path, even with zero keyword matches; use it for a bounded test, not a high-volume production stream. Expect received=scored=escalated=cpu_continuations=resumed=gpu_resumed=50, with zero failures/mismatches. Matching count depends on actual feed content. A valid contact identifier is requested by Wikimedia.
 
-To test backpressure, run --gpu --synthetic 10000 --cpu-delay-us 100 --quiet. The slow CPU worker is independent, but the finite queues intentionally backpressure ingress once full. The current prototype does not yet isolate interactive control lanes or guarantee frame latency under overload. No persistent kernel, GPU-native rendering, or MEOW adapter has been implemented yet.
+To test backpressure, run --gpu --synthetic 10000 --cpu-delay-us 100 --quiet. The slow CPU worker is independent, but the finite queues intentionally backpressure ingress once full. The current prototype does not yet isolate interactive control lanes or guarantee frame latency under overload. No persistent kernel or MEOW adapter has been implemented yet. Phase 3 adds the optional Windows GPU-native state renderer described below.
+
+## Phase 3: GPU state publication and native rendering
+
+User-reported phase 2 validation: CPU-only 1,000,000 events in 0.671393 s (1.48944 million/s), 400,000 matches, 100,000 CPU continuations and resumes, no mismatches. Live GPU run: 50 events, 50 CPU continuations, 50 GPU resumes, zero failures and mismatches. No comparable phase 2 synthetic GPU timing was supplied.
+
+Build on Windows with a CUDA toolkit supporting the target architecture, Windows SDK and MSVC:
+
+```powershell
+cmake -S fabric -B build/fabric-gpu -DFABRIC_CUDA=ON -DFABRIC_SURFACE=ON -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build/fabric-gpu --config Release
+```
+
+Run the headless publication verification first:
+
+```powershell
+.\build\fabric-gpu\Release\roots-current.exe --publish-gpu --slots 3 --synthetic 1000000 --quiet
+```
+
+Expected gpu_publication_scored=1000000, gpu_publication_matched=400000, gpu_publication_resumed=100000, gpu_publication_verified=1, score_bins=600000,300000,0,0,100000,0,0,0. The ordinary --gpu benchmark does not enable publication, for comparison. A final diagnostic readback of the 64 sharded GPU counters checks the independently accumulated GPU state; it is not part of per-frame rendering. Any mismatch or CUDA failure returns nonzero.
+
+```powershell
+.\build\fabric-gpu\Release\roots-current.exe --surface --slots 3 --synthetic 1000000 --quiet --surface-hold-ms 5000
+```
+
+Native fixed-size 1024x512 D3D11 window: blue row = scored, green = matched, amber = GPU resumed; numbers and bars are generated on the GPU, lower panel is score histogram (0,1,...,6,7+). Counters reside in GPU memory, partitioned across 64 shards. CUDA snapshots them using atomic reads, rasterizes into a CUDA-registered D3D11 texture, unmaps it, and copies it to the swap chain on the GPU. There is no per-frame CPU pixel upload/readback. The snapshot is eventually consistent across counters; final totals are verified after draining. There is not yet a general-purpose event/tensor ring or a text renderer. The CPU still submits work and presents frames; map/unmap and stream waits may constrain overlap. This is not Vulkan or a cross-process shared handle. It is a same-process, same-adapter proof. --surface implies --publish-gpu and --gpu. Closing the window does not stop ingress. At EOF it displays final state for the specified hold time (default 3000 ms), excluded from pipeline throughput. Rendering is paced at approximately 60 Hz; actual frames and average render/present duration are printed, not promised.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$env:PYTHONIOENCODING = "utf-8"
+python -u fabric/wikimedia.py --contact "YOUR-CONTACT" --limit 1000 |
+  .\build\fabric-gpu\Release\roots-current.exe --surface --show-all --escalate-all
+```
+
+Use a valid Wikimedia contact. The UTF-8 settings help prevent Windows PowerShell transcoding; the adapter explicitly emits UTF-8, and the native receiver strips a leading BOM. Payloads are still capped at 512 bytes and ASCII-case-folded. The live console displays metadata, not full article content. Use --escalate-all only for bounded tests.
+
+For non-Windows or CUDA builds without D3D11 interop, use -DFABRIC_SURFACE=OFF and --publish-gpu. If graphics initialization fails, the program reports failure rather than silently substituting CPU rendering. The GPU renderer and publication changes require Windows/CUDA build and runtime validation.
+
+Next: GPU event descriptor ring with bounded leases; renderer subscription to latest state; model-controlled filter revisions; MEOW observation/token channels, interactive priority and bounded scheduling. Keep website input untrusted; MEOW cannot authorize actions from feed text.
