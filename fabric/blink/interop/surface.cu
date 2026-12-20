@@ -132,7 +132,7 @@ int main(){
         D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         ComPtr<ID3D12CommandQueue> queue;HR(dev->CreateCommandQueue(&qd,IID_PPV_ARGS(&queue)));
         HINSTANCE instance=GetModuleHandleW(nullptr);
-        WNDCLASSW wc{};wc.lpfnWndProc=window_proc;wc.hInstance=instance;wc.lpszClassName=L"RootsFabricSurface";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+        WNDCLASSW wc{};wc.lpfnWndProc=window_proc;wc.hInstance=instance;wc.lpszClassName=L"RootsFabricSurface";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
         if(!RegisterClassW(&wc))throw std::runtime_error("RegisterClass failed");
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         RECT r{0,0,W,H};AdjustWindowRect(&r,style,FALSE);
