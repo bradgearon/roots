@@ -135,6 +135,11 @@ struct RoutedPlan {
 bool prepare_routed(RoutedPlan& out,std::uint32_t type,std::uint32_t rows,
     std::uint32_t cols,std::uint32_t experts,std::uint32_t slots,
     std::uint32_t input_vectors,Route route) noexcept;
+// Explicit offline executable preparation. These results describe persisted
+// machine code, not numerical qualification or runtime admission.
+enum class ComputeCompileResult { compiled, disk_hit, failed, unavailable };
+ComputeCompileResult compile_compute_kernel(const RoutedPlan& plan,bool indirect,
+    bool dense,bool stock_glu_math,unsigned sm) noexcept;
 cudaError_t submit_routed(const RoutedPlan& plan,
     const void* weights,std::size_t weight_bytes,
     const float* input,std::size_t input_bytes,
