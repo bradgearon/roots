@@ -42,7 +42,7 @@ struct Completion {
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
-    unsigned meow_thoughts=0,meow_thought_tokens=0,meow_thought_kv=0,meow_observed=0,meow_budget=0;
+    unsigned meow_thoughts=0,meow_thought_tokens=0,meow_thought_kv=0,meow_observed=0,meow_budget=0,meow_associations=0;
     double meow_thought_ms=0;
     double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
     unsigned knowledge_batch_tokens=0,knowledge_batches=0;
@@ -417,9 +417,12 @@ class ResidentModel {
         if(legacy_metadata)
             std::cout<<"rax_operation_owner_metadata=legacy_schema_upgrade_pending archive="<<path<<std::endl;
         operation_owner_ref_=chosen;
+        const auto planned_slots=slots;
         slots=chosen.slots;
         std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
             <<" archive_exists="<<(fs::is_regular_file(path)?"yes":"no")<<" slots_per_tensor="<<slots
+            <<" planned_slots_per_tensor="<<planned_slots<<" pinned_capacity_override="<<(slots!=planned_slots?"yes":"no")
+            <<" record_bytes="<<stride<<" mapped_bytes="<<bytes
             <<" locator="<<locator<<" owner_ref="<<(owner_dir/"owner.raxref")<<" path="<<path
             <<" source_scan_bytes="<<source_scan_bytes<<" identity_ms="<<elapsed(identity_start)<<std::endl;
 #endif
@@ -753,6 +756,8 @@ public:
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
                         <<" adaptive_allowance_bytes="<<allowance
+                        <<" record_bytes="<<stride*4<<" projection_count="<<catalog_.specs.size()
+                        <<" resident_records_capacity="<<std::uint64_t(slots)*catalog_.specs.size()
                         <<" budget_policy="<<(measured_adaptive?"adaptive_context_headroom":"fixed_owner_bytes")
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
@@ -1438,8 +1443,8 @@ private:
         std::optional<meow::Controller> thinker;
         std::vector<Token> thought_open,thought_close;
         if(autonomous&&out.meow_budget){
-            thought_open=tokenize_knowledge("\n[Internal check: briefly consider the next useful step.]\n");
-            thought_close=tokenize_knowledge("\n[End check. Continue the response without repeating.]\n");
+            thought_open=tokenize_knowledge("\n[Internal check: next step?]\n");
+            thought_close=tokenize_knowledge("\n[Continue without repetition.]\n");
             if(!thought_open.empty()&&!thought_close.empty()&&
                 thought_open.size()+thought_close.size()+1<=out.meow_budget)
                 thinker.emplace(capacity_);
@@ -1563,6 +1568,7 @@ private:
                 <<" region="<<origin<<" origin="<<begin<<" revision="<<position
                 <<" activation="<<unsigned(state.activation)<<" novelty="<<unsigned(state.novelty)
                 <<" uncertainty="<<unsigned(state.uncertainty)<<" priority="<<unsigned(state.priority)
+                <<" relevance="<<unsigned(state.relevance)<<" related_region="<<thinker->related_region()
                 <<" sampled="<<generated<<" kv_tokens="<<position-begin<<std::endl;
         };
         for(unsigned i=0;i<n;++i){
@@ -1571,7 +1577,8 @@ private:
             if(thinker){think();ingest();}
             auto next=Token(top_finite(logits,nv_));
             const bool sample_uncertainty=thinker&&i%8==0;
-            const auto ambiguity=sample_uncertainty?meow::uncertainty(logits,nv_,unsigned(next)):std::uint8_t(0);
+            const auto signature=sample_uncertainty?meow::signature(logits,nv_,unsigned(next)):meow::Signature{};
+            const auto ambiguity=signature.ambiguity;
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
@@ -1581,13 +1588,14 @@ private:
                 logits=feed(next);++out.decoded_tokens;
                 if(knowledge)knowledge_history.push_back(next);
                 if(thinker){
-                    thinker->observe(unsigned(position-1),std::uint32_t(next),ambiguity,sample_uncertainty);
+                    thinker->observe(unsigned(position-1),std::uint32_t(next),ambiguity,sample_uncertainty,
+                        sample_uncertainty?&signature:nullptr);
                     thought_boundary=text.find('\n')!=std::string::npos;
                 }
             }
             progress("decode",out.tokens.size(),n);
         }
-        if(thinker)out.meow_observed=thinker->observed();
+        if(thinker){out.meow_observed=thinker->observed();out.meow_associations=thinker->associations();}
         if(knowledge){
             const auto retired=knowledge->finish();
             out.knowledge_pending=retired.pending;out.knowledge_rejected+=retired.rejected;
@@ -2789,7 +2797,7 @@ private:
             need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*epoch.active_experts()==out.expert_slots,
                 "request ready group accounting");
         }
-        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens+out.knowledge_tokens)*epoch.specs.size()*epoch.active_experts()&&
+        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens+out.knowledge_tokens+out.meow_thought_kv)*epoch.specs.size()*epoch.active_experts()&&
             out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
             out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*epoch.active_experts(),
             "request expert accounting");
