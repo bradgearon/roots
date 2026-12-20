@@ -45,7 +45,7 @@ struct Options {
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
     bool kv_publish_async=false,mesh_value_early=false;
-    unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
+    unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0,routed_prefill_width=0;
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false,anchored=false;
 };
 static void help(){
@@ -55,6 +55,7 @@ static void help(){
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
         <<"  --kv-publish-async --mesh-value-early (independent experimental mesh switches)\n"
+        <<"  --routed-prefill-width N (1..32, default 8; 1 selects serial prefill)\n"
         <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
         <<"  --greedy | --sample (default) | --anchored (legacy deterministic variants)\n"
         <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
@@ -104,6 +105,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(key==L"--context")o.context=number(128,131072,"context");
         else if(key==L"--threads")o.threads=number(1,128,"threads");
         else if(key==L"--threads-batch")o.batch=number(1,128,"batch threads");
+        else if(key==L"--routed-prefill-width")o.routed_prefill_width=number(1,32,"routed prefill width");
         else if(key==L"--benchmark")o.benchmark=number(1,20,"benchmark");
         else if(key==L"--tokens"){const auto v=value();o.tokens=v==L"auto"||v==L"-1"?0:unsigned(integer(v,131072,"tokens"));}
         else if(key==L"--operation-memo-mib"){o.memo=value();integer(o.memo,UINT64_MAX/(1ull<<20),"operation memo MiB");o.has_memo=true;}
@@ -462,6 +464,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     // Unspecified budget is owned by the native adaptive policy.
     // Do not synthesize a fixed ceiling or override explicit zero.
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
+    if(o.routed_prefill_width)settings.set(L"ROOTS_RAX_ROUTED_PREFILL_WIDTH",std::to_wstring(o.routed_prefill_width));
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
     settings.set(L"ROOTS_RAX_KV_PUBLISH_ASYNC",o.kv_publish_async?L"1":L"0");
