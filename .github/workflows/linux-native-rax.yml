@@ -1,0 +1,37 @@
+name: Linux native RAX
+on:
+  push:
+    branches: [feature/linux-native-rax]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: cmake -S native/roots-llama -B build/linux-cli -G Ninja -DROOTS_LINUX_CLI_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - run: cmake --build build/linux-cli --target roots
+      - run: ctest --test-dir build/linux-cli --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-linux-cli
+          path: build/linux-cli/roots
+  cuda-host:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    steps:
+      - run: apt-get update && apt-get install -y git cmake ninja-build g++ libssl-dev ca-certificates
+      - uses: actions/checkout@v4
+      - run: |
+          git clone --no-checkout https://github.com/ggml-org/llama.cpp.git /tmp/llama-roots-stock
+          git -C /tmp/llama-roots-stock checkout --detach 8642541b255bfb5dc39cd351a178be09013a55d6
+      - run: bash scripts/build-linux-rax.sh /tmp/llama-roots-stock build/rax-linux 120 2
+      - run: tar -C build/rax-linux -czf roots-linux-x86_64-cuda128-sm120.tar.gz roots roots-rax-host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots-linux-x86_64-cuda128-sm120
+          path: roots-linux-x86_64-cuda128-sm120.tar.gz
