@@ -819,7 +819,12 @@ public:
             roots::rax2::cognition::bridges::native_capture(true));
         auto prev=roots_live_graph_set(&hook_);
         struct Restore{roots_live_graph_hook* p;~Restore(){roots_live_graph_set(p);}}restore{prev};
-        auto status=llama_decode(ctx,llama_batch_get_one(tokens,int(count)));
+        auto batch=llama_batch_get_one(tokens,int(count));
+        // Some MoE graphs crop the final FFN to requested output rows.
+        // Keep every routed token represented; no per-token logits getter.
+        std::vector<std::int8_t> outputs;
+        if(count>1){outputs.assign(count,1);batch.logits=outputs.data();}
+        auto status=llama_decode(ctx,batch);
         if(status==0&&!failure_&&cache_)cache_->queue_token_audit();
         llama_synchronize(ctx);
         if(failure_)std::rethrow_exception(failure_);
