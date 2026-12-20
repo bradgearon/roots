@@ -109,10 +109,41 @@ static __device__ __forceinline__ void prefetch_next(const uint8_t* next,size_t 
 #endif
 }
 
-template<unsigned Type,int Tile=1>
+// Exact partial keys deliberately exclude scales: identical signed Q8
+// bytes have identical integer dots even when the activation scale changes.
+// All accesses are ordered on the projection's CUDA stream.
+static __global__ void partial_lookup(const Activation* a,roots_prism_partial_view p,const uint32_t* full_hit) {
+    const unsigned b=blockIdx.x,lane=threadIdx.x;
+    if(full_hit&&full_hit[0])return;
+    if(p.enabled&&!*p.enabled){if(!lane){p.state[b*2]=UINT32_MAX;p.state[b*2+1]=0;}return;}
+    const uint32_t q=uint32_t(a[b*4+lane/8].q[lane%8]);
+    unsigned selected=p.slots,empty=p.slots;
+    for(unsigned s=0;s<p.slots;++s){
+        const auto i=b*p.slots+s;
+        if(!p.valid[i]){if(empty==p.slots)empty=s;continue;}
+        if(__all_sync(0xffffffffu,p.keys[size_t(i)*32+lane]==q)){selected=s;break;}
+    }
+    const bool hit=selected<p.slots;
+    if(!hit){
+        unsigned hash=q*(lane+1u);
+        for(int d=16;d;d>>=1)hash^=__shfl_xor_sync(0xffffffffu,hash,d);
+        selected=empty<p.slots?empty:hash%p.slots;
+        const auto i=b*p.slots+selected;
+        p.keys[size_t(i)*32+lane]=q;
+        // No subsequent lookup can observe this key until the ordered
+        // projection has populated every output row.
+        if(!lane)p.valid[i]=1;
+    }
+    if(!lane){
+        p.state[b*2]=selected;p.state[b*2+1]=hit;
+        atomicAdd(reinterpret_cast<unsigned long long*>(p.counters),1ull);
+        if(hit)atomicAdd(reinterpret_cast<unsigned long long*>(p.counters+1),1ull);
+    }
+}
+template<unsigned Type,int Tile=1,bool Partial=false>
 static __global__ void project(const uint8_t* weights,const Activation* a,float* y,
                                int blocks,int rows,int columns,const uint32_t* hit,
-                               const uint8_t* next=nullptr,size_t next_bytes=0) {
+                               const uint8_t* next,size_t next_bytes,roots_prism_partial_view partial) {
     prefetch_next(next,next_bytes);
     if(hit&&hit[0])return;
     const int lane=threadIdx.x&31;
@@ -126,9 +157,21 @@ static __global__ void project(const uint8_t* weights,const Activation* a,float*
     for(int b=lane;b<blocks;b+=32) {
         const auto* p=w+size_t(b)*bytes;
         float sum[Tile]={};
+        int16_t* cached=nullptr;bool partial_hit=false;
+        if constexpr(Partial){
+            if(unsigned(b)<partial.blocks){
+                const auto s=partial.state[b*2];
+                if(s<partial.slots){
+                    cached=partial.dots+((size_t(b)*partial.slots+s)*rows+row)*4;
+                    partial_hit=partial.state[b*2+1]!=0;
+                }
+            }
+        }
 #pragma unroll
         for(unsigned g=0;g<4;++g) {
             int dot[Tile]={};
+            if constexpr(Partial){if(partial_hit)dot[0]=cached[g];}
+            if(!partial_hit){
 #pragma unroll
             for(unsigned j=0;j<8;++j) {
                 const int u=code4<Type>(p,g*32+j*4);
@@ -143,6 +186,8 @@ static __global__ void project(const uint8_t* weights,const Activation* a,float*
                         dot[t]+=int(int8_t(unsigned(u)>>(8*k)))*int(int8_t(unsigned(v)>>(8*k)));
 #endif
                 }
+            }
+            if constexpr(Partial){if(cached)cached[g]=int16_t(dot[0]);}
             }
 #pragma unroll
             for(int t=0;t<Tile;++t)if(col+t<columns)
@@ -200,18 +245,27 @@ static void roots_prism_project_prepared(ggml_backend_cuda_context& ctx,const gg
     const auto stream=ctx.stream();
     const auto* weights=static_cast<const uint8_t*>(w->data);
     auto* out=static_cast<float*>(y->data);
-    if(tiled){
+    if(nc==1&&binding.id&&binding.partial.blocks){
+        auto p=binding.partial;
+        roots_prism_cuda::partial_lookup<<<p.blocks,32,0,stream>>>(a,p,hit);
+        CUDA_CHECK(cudaPeekAtLastError());
+        const dim3 grid((nr+3)/4,1);
+        if(unsigned(w->type)==143)
+            roots_prism_cuda::project<143,1,true><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes,p);
+        else
+            roots_prism_cuda::project<142,1,true><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes,p);
+    }else if(tiled){
         const dim3 grid((nr+3)/4,(nc+1)/2);
         if(unsigned(w->type)==143)
-            roots_prism_cuda::project<143,2><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+            roots_prism_cuda::project<143,2><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes,roots_prism_partial_view{});
         else
-            roots_prism_cuda::project<142,2><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+            roots_prism_cuda::project<142,2><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes,roots_prism_partial_view{});
     }else{
         const dim3 grid((nr+3)/4,nc);
         if(unsigned(w->type)==143)
-            roots_prism_cuda::project<143><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+            roots_prism_cuda::project<143><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes,roots_prism_partial_view{});
         else
-            roots_prism_cuda::project<142><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+            roots_prism_cuda::project<142><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes,roots_prism_partial_view{});
     }
     CUDA_CHECK(cudaPeekAtLastError());
     roots_stock_memo_finish(binding,x,y,stream);
@@ -236,7 +290,7 @@ bool roots_prism_mul_mat(ggml_backend_cuda_context& ctx,const ggml_tensor* w,con
 int roots_prism_try_group(ggml_backend_cuda_context& ctx,ggml_tensor* const* nodes,int count) {
     if(count<2||ctx.curr_stream_no!=0||!roots_prism_flag("ROOTS_RAX_PRISM_SHARED_PREP",true))return 0;
     auto* first=nodes[0];
-    if(first->op!=GGML_OP_MUL_MAT||!first->src[0]||!first->src[1])return 0;
+    if(first->op!=GGML_OP_MUL_MAT||!(first->flags&GGML_TENSOR_FLAG_COMPUTE)||!first->src[0]||!first->src[1])return 0;
     const auto bt=ggml_backend_cuda_buffer_type(ctx.device);
     auto resident=[&](const ggml_tensor* t){return t&&t->data&&t->buffer&&ggml_backend_buffer_get_type(t->buffer)==bt;};
     bool fwht=false;
@@ -256,13 +310,18 @@ int roots_prism_try_group(ggml_backend_cuda_context& ctx,ggml_tensor* const* nod
     if(p->op!=GGML_OP_MUL_MAT||!p->src[0]||!p->src[1]||!roots_prism_matrix_shape(p->src[0],p->src[1],p))return 0;
     const auto* x=p->src[1];
     if(fwht&&(x->data!=first->data||ggml_nbytes(x)!=ggml_nbytes(first)))return 0;
+    if(fwht){
+        const ggml_tensor* origin=x;
+        while(origin&&origin!=first&&(origin->op==GGML_OP_RESHAPE||origin->op==GGML_OP_VIEW))origin=origin->src[0];
+        if(origin!=first)return 0;
+    }
     int end=begin;
     for(;end<count&&end<begin+4;++end){
         auto* y=nodes[end];const auto* w=y->src[0];const auto* v=y->src[1];
         if(y->op!=GGML_OP_MUL_MAT||!(y->flags&GGML_TENSOR_FLAG_COMPUTE)||!w||!v||
            !roots_prism_matrix_shape(w,v,y)||!resident(w)||!resident(v)||!resident(y)||
            ggml_backend_buffer_get_usage(w->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS||w->view_src||
-           v->data!=x->data||!ggml_are_same_shape(v,x)||
+           v!=x||v->data!=x->data||!ggml_are_same_shape(v,x)||
            roots_stock_overlap(w,y)||roots_stock_overlap(x,y))break;
         bool alias=false;
         for(int j=begin;j<end;++j)
@@ -355,8 +414,8 @@ extern "C" void roots_prism_native_check() {
         };
         auto launch=[&](int columns,const uint32_t* hit){
             roots_prism_cuda::pack<<<dim3(kblocks,columns),128>>>(dx,a,kblocks*4,columns,hit);
-            if(type==143)roots_prism_cuda::project<143><<<dim3((nr+3)/4,columns),128>>>(dw,a,dy,kblocks,nr,columns,hit);
-            else roots_prism_cuda::project<142><<<dim3((nr+3)/4,columns),128>>>(dw,a,dy,kblocks,nr,columns,hit);
+            if(type==143)roots_prism_cuda::project<143><<<dim3((nr+3)/4,columns),128>>>(dw,a,dy,kblocks,nr,columns,hit,nullptr,0,roots_prism_partial_view{});
+            else roots_prism_cuda::project<142><<<dim3((nr+3)/4,columns),128>>>(dw,a,dy,kblocks,nr,columns,hit,nullptr,0,roots_prism_partial_view{});
             CUDA_CHECK(cudaGetLastError());
         };
         auto compare=[&](int columns){
