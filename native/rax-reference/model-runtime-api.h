@@ -1391,7 +1391,7 @@ private:
                 progress("prefill",position,input.size());
             }
         }
-        if(routed_prefill_qualified_&&executor&&!observe&&!knowledge&&
+        if(routed_prefill_qualified_&&executor&&!observe&&(!knowledge||knowledge->steering())&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()){
             const std::size_t tail=use_memo&&memo_qualified_?2:1;
             executor->memo_prefill(true);
