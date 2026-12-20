@@ -206,6 +206,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                         append(" | internal KV ");append(get(result,"meow_thought_kv","0"));
                         append("/");append(get(result,"meow_budget","0"));
                         append(" | observed ");append(get(result,"meow_observed","0"));
+                        append(" | associations ");append(get(result,"meow_associations","0"));
                     }
                     append("]\n");
                 }
