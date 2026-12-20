@@ -1,5 +1,22 @@
 cmake_minimum_required(VERSION 3.18)
 project(roots_llama LANGUAGES C CXX)
+# The Linux command frontend shares the native wire protocol with Windows.
+# Its fixture test requires neither a CUDA device nor a llama checkout.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CTest)
+  find_package(Threads REQUIRED)
+  add_executable(roots roots-linux.cpp)
+  target_compile_features(roots PRIVATE cxx_std_17)
+  target_link_libraries(roots PRIVATE Threads::Threads)
+  install(TARGETS roots RUNTIME DESTINATION bin)
+  if(BUILD_TESTING)
+    add_test(NAME roots-native-run-cli COMMAND roots --self-test-native-run)
+  endif()
+  option(ROOTS_LINUX_CLI_ONLY "Build/test the Linux native frontend without llama or CUDA" OFF)
+  if(ROOTS_LINUX_CLI_ONLY)
+    return()
+  endif()
+endif()
 set(ROOTS_LLAMA_SOURCE "" CACHE PATH "Clean llama.cpp b11960 source checkout")
 option(ROOTS_LLAMA_CUDA "Build the native GGML CUDA backend" ON)
 option(ROOTS_LLAMA_VMM "Experimental stable-address CUDA weight backing" OFF)
@@ -593,14 +610,17 @@ if(ROOTS_LLAMA_RAX_PROBE)
   target_compile_features(roots-rax-host PRIVATE cxx_std_20)
   target_compile_definitions(roots-rax-host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN ROOTS_LLAMA_LIVE_GRAPH ROOTS_LLAMA_WEIGHT_VMM)
   target_include_directories(roots-rax-host PRIVATE "${ROOTS_LLAMA_SOURCE}/src")
-  target_link_libraries(roots-rax-host PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads bcrypt)
+  target_link_libraries(roots-rax-host PRIVATE llama ggml CUDA::cuda_driver CUDA::cudart Threads::Threads)
   if(WIN32)
-    target_link_libraries(roots-rax-host PRIVATE dxgi)
+    target_link_libraries(roots-rax-host PRIVATE bcrypt dxgi)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(roots-rax-host PRIVATE OpenSSL::Crypto)
   endif()
   # Hash actual linked numerical archives in both local and prebuilt
   # routes. Host executable timestamps and storage edits are not an
   # arithmetic change and must not orphan previously stored operations.
-  if(WIN32 AND TARGET ggml-base AND TARGET ggml-cpu AND TARGET ggml-cuda)
+  if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND TARGET ggml-base AND TARGET ggml-cpu AND TARGET ggml-cuda)
     set(rax_identity_dir "${CMAKE_CURRENT_BINARY_DIR}/rax-identity/$<CONFIG>")
     add_custom_target(rax-persistent-build-identity
       COMMAND "${CMAKE_COMMAND}"
