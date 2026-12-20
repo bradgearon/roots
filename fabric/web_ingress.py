@@ -65,7 +65,7 @@ def public_url(url):
         raise ValueError("only default HTTP/HTTPS ports supported")
     return u
 
-def fetch_page(url):
+def fetch_raw(url):
     # Resolve and pin a public address for each request, including redirects.
     # TLS still validates the original hostname. No proxy, cookies or auth.
     for _ in range(5):
@@ -110,20 +110,86 @@ def fetch_page(url):
                 body = data[:MAX_BODY].decode(r.headers.get_content_charset() or "utf-8", "replace")
             except LookupError:
                 body = data[:MAX_BODY].decode("utf-8", "replace")
-            if kind == "text/plain":
-                return url, "", clean(body)
-            parser = Page()
-            parser.feed(body)
-            return url, clean(" ".join(parser.title)), clean("".join(parser.parts))
+            return url, kind, body
         finally:
             conn.close()
     raise ValueError("too many redirects")
+
+def fetch_page(url):
+    url, kind, body = fetch_raw(url)
+    if kind == "text/plain":
+        return url, "", clean(body)
+    parser = Page()
+    parser.feed(body)
+    title = clean(" ".join(parser.title))
+    # Reader mode is optional; the standard-library extractor remains usable.
+    try:
+        from trafilatura import extract
+        main = extract(body, url=url, include_comments=False, include_tables=True,
+                       output_format="txt", fast=True)
+        if main and len(main.strip()) >= 80:
+            return url, title, clean(main)
+    except (ImportError, ValueError, TypeError):
+        pass
+    return url, title, clean("".join(parser.parts))
+
+class SearchHTML(HTMLParser):
+    """Minimal parser for public DuckDuckGo HTML search result anchors."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = []
+        self.current = None
+        self.capture = None
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        classes = (a.get("class") or "").split()
+        if tag == "a" and "result__a" in classes:
+            url = urllib.parse.urljoin("https://html.duckduckgo.com/", a.get("href") or "")
+            u = urllib.parse.urlsplit(url)
+            if u.hostname in ("duckduckgo.com", "www.duckduckgo.com", "html.duckduckgo.com"):
+                url = urllib.parse.parse_qs(u.query).get("uddg", [""])[0]
+            try:
+                public_url(url)
+            except ValueError:
+                self.current = None
+                self.capture = None
+                return
+            self.current = [url, "", ""]
+            self.rows.append(self.current)
+            self.capture = (tag, 1)
+        elif self.current and "result__snippet" in classes:
+            self.capture = (tag, 2)
+    def handle_endtag(self, tag):
+        if self.capture and self.capture[0] == tag:
+            self.capture = None
+    def handle_data(self, data):
+        if self.current and self.capture:
+            self.current[self.capture[1]] += data + " "
+
+def search_html(query, count):
+    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
+    _, _, body = fetch_raw(url)
+    parser = SearchHTML()
+    parser.feed(body)
+    seen = set()
+    for url, title, snippet in parser.rows:
+        if url in seen:
+            continue
+        seen.add(url)
+        yield url, clean(title), clean(snippet or title)
+        if len(seen) >= count:
+            break
+    if not seen:
+        raise ValueError("search page returned no readable results (possibly blocked or changed)")
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
 def search(query, provider, count, full):
+    if provider == "html":
+        yield from search_html(query, count)
+        return
     if provider == "tavily":
         key = os.environ.get("TAVILY_API_KEY")
         if not key:
@@ -194,7 +260,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", action="append", default=[])
     p.add_argument("--query")
-    p.add_argument("--provider", choices=["tavily", "brave"], default="tavily")
+    p.add_argument("--provider", choices=["html", "tavily", "brave"], default="html")
     p.add_argument("--results", type=int, default=5)
     p.add_argument("--chunks", type=int, default=12)
     p.add_argument("--full", action="store_true", help="request Tavily extracted page content")

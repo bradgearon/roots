@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <fstream>
 
 namespace {
 using Clock=std::chrono::steady_clock;

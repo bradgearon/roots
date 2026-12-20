@@ -32,7 +32,7 @@ inline bool full_memo_requested() noexcept {
     const auto* v=std::getenv("ROOTS_RAX_LIVE_FULL_MEMO");
     return v&&std::string_view(v)=="1";
 }
-struct Payload {std::uint64_t sequence=0;std::string source,content,digest;roots::rax2::meow::Index index{};};
+struct Payload {std::uint64_t sequence=0;std::string source,content,digest;roots::rax2::meow::Index index{};bool external=false;};
 inline std::string quote(std::string_view s){
     constexpr char hex[]="0123456789abcdef";std::string out="\"";
     for(unsigned char c:s){
@@ -79,7 +79,7 @@ public:
     unsigned reserve()const noexcept{return reserve_;}
     bool open()const{std::lock_guard lock(mutex_);return !closed_;}
     bool pending()const noexcept{return available_.load(std::memory_order_acquire);}
-    bool publish(std::uint64_t sequence,std::string source,std::string content){
+    bool publish(std::uint64_t sequence,std::string source,std::string content,bool external=false){
         std::lock_guard lock(mutex_);
         if(closed_)return false;
         if(!sequence||sequence<=last_||source.empty()||source.size()>512||
@@ -89,10 +89,10 @@ public:
         last_=sequence;
         roots::mobile::Sha256 sha;sha.add(content.data(),content.size());auto digest=sha.finish();
         const bool novel=seen_.emplace(source,digest).second;
-        if(!novel&&!steering_){++rejected_;return false;}
+        if(!novel&&(!steering_||external)){++rejected_;return false;}
         bytes_+=source.size()+content.size();++accepted_;
-        const auto index=steering_?roots::rax2::meow::user_index(novel):roots::rax2::meow::Index{};
-        pending_.push_back({sequence,std::move(source),std::move(content),std::move(digest),index});
+        const auto index=steering_&&!external?roots::rax2::meow::user_index(novel):roots::rax2::meow::Index{};
+        pending_.push_back({sequence,std::move(source),std::move(content),std::move(digest),index,external});
         available_.store(true,std::memory_order_release);return true;
     }
     std::vector<Payload> take(unsigned generated=0){

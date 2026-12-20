@@ -73,6 +73,17 @@ public:
                     if(!ok)std::cerr<<"rax_meow_ingress=rejected"<<std::endl;
                     continue;
                 }
+                if(line.starts_with("web_evidence ")){
+                    if(!roots::rax2::knowledge::meow_enabled)continue;
+                    std::istringstream in(line);std::string op,id,source,content,extra;
+                    std::uint64_t seq=0;auto active=active_.lock();bool ok=false;
+                    try{
+                        if((in>>op>>id>>seq>>source>>content)&&!(in>>extra)&&active&&active->steering()&&active->id()==id)
+                            ok=active->publish(seq,unhex(source),unhex(content),true);
+                    }catch(const RequestError&){}
+                    if(!ok)std::cerr<<"rax_web_ingress=rejected"<<std::endl;
+                    continue;
+                }
                 if(line.starts_with("knowledge ")){
                     if(!roots::rax2::knowledge::enabled())continue;
                     std::istringstream in(line);std::string op,id,source,content,extra;

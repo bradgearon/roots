@@ -41,7 +41,8 @@ static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const cha
     return n;
 }
 struct Options {
-    fs::path model,host,fabric_observe;
+    fs::path model,host,fabric_observe,web_spool;
+    bool web_auto=false;
     unsigned fabric_interval_ms=2000;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
@@ -52,6 +53,7 @@ struct Options {
 static void help(){
     std::cout<<"roots run --model MODEL.gguf|MODEL.rootsmap [--interactive | --prompt TEXT | --benchmark N]\n"
         <<"  --meow: docked interactive input; send user updates during generation\n"
+        <<"  --web-spool DIR [--web-auto]: native /search and /fetch, optional model-initiated web requests\n"
         <<"  --fabric-observe FILE --fabric-interval-ms N: bounded local Fabric JSONL observations (MEOW chat only)\n"
         <<"  --meow-think: experimental bounded internal thoughts (requires --meow)\n"
         <<"  Default: interactive; --check-args reports options; --check-model validates the model path without loading it.\n"
@@ -83,6 +85,8 @@ static Options parse(int argc,wchar_t** argv){
         };
         if(key==L"--model")o.model=value();
         else if(key==L"--host")o.host=value();
+        else if(key==L"--web-spool"){o.web_spool=value();if(o.web_spool.empty())throw std::runtime_error("empty web spool");}
+        else if(!assigned&&key==L"--web-auto")o.web_auto=true;
         else if(key==L"--fabric-observe"){o.fabric_observe=value();if(o.fabric_observe.empty())throw std::runtime_error("empty Fabric observation path");}
         else if(key==L"--fabric-interval-ms")o.fabric_interval_ms=number(500,60000,"Fabric interval");
         else if(key==L"--selection")o.selection=value();
@@ -130,6 +134,7 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
+    if((!o.web_spool.empty()&&(!o.meow||o.mode!=L"chat"))||(o.web_auto&&o.web_spool.empty()))throw std::runtime_error("web operations require --meow chat and --web-spool DIR");
     if(!o.fabric_observe.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--fabric-observe requires --meow and chat mode");
     if(o.meow_think&&!o.meow)throw std::runtime_error("--meow-think requires --meow");
     if(o.model.empty())throw std::runtime_error("--model GGUF or RootsMap is required");

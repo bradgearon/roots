@@ -1911,14 +1911,16 @@ private:
                 thought_open.size()+thought_close.size()+1<=out.meow_budget)
                 thinker.emplace(capacity_);
         }
+        unsigned web_evidence_tokens=0;
         auto ingest=[&]{
             if(!knowledge)return;
             // Previous decode has retired. The same model and KV owner
             // encode new evidence; no writes to in-flight GPU readers.
             for(const auto& payload:knowledge->take(unsigned(out.tokens.size()))){
-                auto ids=tokenize_knowledge(knowledge->steering()?roots::rax2::knowledge::user_frame(payload):
+                auto ids=tokenize_knowledge(knowledge->steering()&&!payload.external?roots::rax2::knowledge::user_frame(payload):
                     roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
-                if(ids.empty()||ids.size()>user_reserve-out.knowledge_tokens){
+                if(ids.empty()||ids.size()>user_reserve-out.knowledge_tokens||
+                    (payload.external&&(ids.size()>user_reserve/2-web_evidence_tokens))){
                     ++out.knowledge_rejected;continue;
                 }
                 const auto generated_before=out.tokens.size();
@@ -1980,7 +1982,8 @@ private:
                     }
                 }
                 knowledge_history=std::move(extended);
-                if(knowledge->steering()){
+                if(payload.external)web_evidence_tokens+=unsigned(ids.size());
+                if(knowledge->steering()&&!payload.external){
                     if(thinker)thinker->user(unsigned(out.tokens.size()));
                     // The event is acknowledged only after all its tokens
                     // have been decoded by the owning model thread.
