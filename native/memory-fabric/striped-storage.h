@@ -6,6 +6,11 @@
 #endif
 #include <windows.h>
 #include "../windows-nvme-bar/wds-overlapped-read.h"
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <cerrno>
 #endif
 #include "memory-fabric.h"
 #include <future>
@@ -178,7 +183,17 @@ class file {
         return align_&&o%align_==0&&n%align_==0&&reinterpret_cast<uintptr_t>(p)%align_==0;
     }
 #else
-    std::fstream stream_;
+    int fd_=-1;
+    struct stat stamp_{};
+    static bool same(const struct stat& a,const struct stat& b){
+        return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+            a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec&&
+            a.st_ctim.tv_sec==b.st_ctim.tv_sec&&a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
+    }
+    void check_read()const{
+        struct stat now{};
+        if(::fstat(fd_,&now)!=0||!same(now,stamp_))throw std::runtime_error("open RootsMap shard changed");
+    }
 #endif
     bool writing_;
 public:
@@ -206,8 +221,9 @@ public:
         }catch(...){cleanup();throw;}
 #else
         (void)total;(void)block;
-        stream_.open(path,std::ios::binary|(write?(std::ios::out|std::ios::trunc):std::ios::in));
-        if(!stream_)throw std::runtime_error("open stripe file");
+        fd_=::open(path.c_str(),O_CLOEXEC|(write?(O_WRONLY|O_CREAT|O_EXCL):(O_RDONLY|O_NONBLOCK)),0600);
+        if(fd_<0)throw std::system_error(errno,std::generic_category(),"open stripe file");
+        if(::fstat(fd_,&stamp_)!=0||!S_ISREG(stamp_.st_mode)){::close(fd_);fd_=-1;throw std::runtime_error("stripe is not a regular file");}
 #endif
     }
     file(const file&)=delete;file& operator=(const file&)=delete;
@@ -215,10 +231,20 @@ public:
     HANDLE buffered_handle() const noexcept{return normal_;}
     HANDLE unbuffered_handle() const noexcept{return raw_;}
     size_t alignment() const noexcept{return align_;}
+#else
+    bytes opened_size()const{check_read();return bytes(stamp_.st_size);}
+    std::string storage_generation()const{
+        check_read();const auto& i=stamp_;
+        return std::to_string(i.st_dev)+":"+std::to_string(i.st_ino)+":"+std::to_string(i.st_size)+":"+
+            std::to_string(i.st_mtim.tv_sec)+":"+std::to_string(i.st_mtim.tv_nsec)+":"+
+            std::to_string(i.st_ctim.tv_sec)+":"+std::to_string(i.st_ctim.tv_nsec);
+    }
 #endif
     ~file(){
 #ifdef _WIN32
         cleanup();
+#else
+        if(fd_>=0)::close(fd_);
 #endif
     }
     bool read(bytes o,void* p,size_t n){
@@ -227,7 +253,14 @@ public:
         if(aligned(o,p,n)&&operation(raw_,false,o,p,n))return true;
         if(!operation(normal_,false,o,p,n))throw std::runtime_error("short stripe read");
 #else
-        stream_.seekg(static_cast<std::streamoff>(o));if(!stream_.read(static_cast<char*>(p),static_cast<std::streamsize>(n)))throw std::runtime_error("short stripe read");
+        check_read();
+        auto* dst=static_cast<char*>(p);
+        for(size_t at=0;at<n;){
+            const auto got=::pread(fd_,dst+at,n-at,static_cast<off_t>(o+at));
+            if(got<0&&errno==EINTR)continue;
+            if(got<=0)throw std::runtime_error("short stripe read");at+=size_t(got);
+        }
+        check_read();
 #endif
         return false;
     }
@@ -238,7 +271,12 @@ public:
         if(!operation(raw_write_?raw_:normal_,true,o,p,n))throw std::runtime_error("short stripe write");
         return raw_write_;
 #else
-        stream_.seekp(static_cast<std::streamoff>(o));if(!stream_.write(static_cast<char*>(p),static_cast<std::streamsize>(n)))throw std::runtime_error("short stripe write");
+        auto* src=static_cast<const char*>(p);
+        for(size_t at=0;at<n;){
+            const auto got=::pwrite(fd_,src+at,n-at,static_cast<off_t>(o+at));
+            if(got<0&&errno==EINTR)continue;
+            if(got<=0)throw std::runtime_error("short stripe write");at+=size_t(got);
+        }
         return false;
 #endif
     }
@@ -247,7 +285,7 @@ public:
 #ifdef _WIN32
         if(!FlushFileBuffers(raw_write_?raw_:normal_))throw std::runtime_error("stripe flush failed");
 #else
-        stream_.flush();if(!stream_)throw std::runtime_error("stripe flush failed");
+        if(::fsync(fd_)!=0)throw std::system_error(errno,std::generic_category(),"stripe flush failed");
 #endif
     }
 };
