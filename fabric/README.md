@@ -127,3 +127,58 @@ Use a valid Wikimedia contact. The UTF-8 settings help prevent Windows PowerShel
 For non-Windows or CUDA builds without D3D11 interop, use -DFABRIC_SURFACE=OFF and --publish-gpu. If graphics initialization fails, the program reports failure rather than silently substituting CPU rendering. The GPU renderer and publication changes require Windows/CUDA build and runtime validation.
 
 Next: GPU event descriptor ring with bounded leases; renderer subscription to latest state; model-controlled filter revisions; MEOW observation/token channels, interactive priority and bounded scheduling. Keep website input untrusted; MEOW cannot authorize actions from feed text.
+
+## Phase 4: bounded GPU event channel and live interest revisions
+
+User-reported phase 3 results: headless publication 3.98099 million events/s; surface runs 3.61498 and 4.46037 million events/s. All three processed one million records, 400,000 matches, 100,000 GPU resumes, exactly the expected GPU histogram and zero failures/mismatches. The fastest surface run reported 169 frames, 0.902891 ms mean render/present call, zero pixel readback. The average call duration excludes frame pacing and is not the frame interval. The 5-second hold means these frame counts are not evidence of sustained 60/120 FPS. Live run: 50/50 GPU resumes, verified publication, 93 frames, zero surface errors, and corrected multilingual text. These are user-run measurements, not phase 4 results.
+
+### GPU event ring
+
+An opt-in 4,096-entry device ring stores the normalized 512-byte record and its GPU-produced score, sequence and filter revision. Scoring warps write the payload cooperatively to a deterministic sequence-indexed slot. At most three batches of 256 records are in flight, so outstanding writers cannot alias the same slot. The ring retains latest state, not a lossless event archive. Only the scoring kernels write it. The scoring worker drains its own pending score events before taking a snapshot; the CPU-return worker and graphics renderer do not read this ring. Snapshot copies currently use ordinary CUDA D2H copies and may introduce synchronization/transfer cost. No claim of lock-free concurrent reader, shared process handles, or general arbitrary tensor transport.
+
+```powershell
+.\build\fabric-gpu\Release\roots-current.exe --event-bus --publish-gpu --slots 3 --synthetic 1000000 --quiet
+```
+
+Expect the previous totals and event_bus_capacity=4096, event_bus_tail_verified=4096, event_bus_mismatches=0. Final audit compares every retained GPU record's sequence, score, revision, length and payload to the corresponding collected host record. It verifies the retained tail, not every overwritten record. --event-bus is optional; ordinary --gpu and --publish-gpu do not allocate or write the ring.
+
+### Live observation subscription
+
+```powershell
+.\build\fabric-gpu\Release\roots-current.exe --event-bus --publish-gpu --synthetic 10000 --quiet --observe observations.jsonl
+python fabric/observe.py --input observations.jsonl --dry-run --once
+```
+
+The subscriber reads up to 256 newest events per observation interval (default 100 ms), then emits matched metadata as JSONL via an independent bounded file writer. --observe implies --event-bus and --gpu. --observe-all includes zero-score records. --observe-ms accepts 10..60000. The scorer checks the ring even if the source goes idle; at EOF it flushes a final sample. observer_skipped counts records older than the sampling window; observer_dropped counts sampled records lost to queue overflow or invalid snapshots; observer_written counts JSONL records actually emitted, after the match filter. Four pending batches are permitted. These are deliberately lossy, bounded observations, not a durable lossless feed. Output is truncated at each new Current run and grows while running; use a fresh path, bounded demo or rotate externally between runs.
+
+### Dynamic interest
+
+The filter file contains 1..16 distinct nonempty ASCII search phrases (one per line, maximum 32 bytes each). Initial invalid/missing configuration fails startup. Later invalid edits retain the last valid filter; current file is checked at most every 100 ms while scoring. Each batch captures a revision, including while older batches are outstanding. CPU and CUDA use identical literal substring scoring. With no file the original five keywords remain revision 0. This is lexical, not embedding/semantic scoring. The original threshold of at least two occurrences for CPU escalation is unchanged.
+
+```powershell
+Set-Content -Encoding ascii interests.txt @("gpu","cuda","vulkan","model","kernel")
+.\build\fabric-gpu\Release\roots-current.exe --surface --event-bus --filter-file interests.txt --observe observations.jsonl --observe-all --synthetic 10000 --pace-us 1000 --quiet
+```
+
+In a second terminal while the first is running:
+
+```powershell
+Set-Content -Encoding ascii interests.next @("vulkan")
+Move-Item -Force interests.next interests.txt
+```
+
+Expect filter_revision=2 if the edit is observed before the replay finishes, final_filter_revision=2, and corresponding revision-tagged observation records. A one-term filter of "vulkan" throughout the one-million-record synthetic run should yield 300,000 matches and zero continuations. The paced replay intentionally uses host sleeps; do not compare its throughput to the unpaced benchmark.
+
+### Local model bridge (not native MEOW integration)
+
+observe.py is a bounded local-service adapter. The reader continues while a model request is in flight; it coalesces up to 64 latest events and sends at most 16 per default observation, retaining four prior observation texts. It accepts an explicit loopback OpenAI-compatible chat-completions endpoint and model name. There is no automatic model launch and no assumed Roots endpoint. Dry-run mode is a deterministic plumbing check, not model reasoning. The model receives only sampled metadata and no tools. A response may propose literal keywords; changing the filter requires --allow-filter-updates plus an explicit filter path. Validated terms are atomically replaced on disk; no commands or arbitrary writes are accepted from model output. Website text is untrusted. Observation text can be written to a separate JSONL file.
+
+```powershell
+python fabric/observe.py --input observations.jsonl --dry-run --once
+# If you already have a compatible local model server, substitute its actual URL/name:
+python fabric/observe.py --input observations.jsonl --endpoint http://127.0.0.1:8080/v1/chat/completions --model YOUR_MODEL --output thoughts.jsonl --filter-file interests.txt --allow-filter-updates
+```
+
+Start Current with a fresh observations path before starting the bridge. Live bridge runs until Ctrl+C; --once consumes the bounded latest sample and exits. Endpoint requests are serialized, non-streaming, and limited to loopback; this adapter does not yet call the native RAX/MEOW host or retain its KV context. It is a deliberately replaceable edge adapter. Native model token streaming, prioritized user prompts, model/renderer GPU resource arbitration, arbitrary tensor descriptors, cross-process GPU leases and Vulkan are still outstanding.
+
+Phase 4 is committed but requires a new Windows/CUDA build and runtime validation. Re-run original flags as controls.
