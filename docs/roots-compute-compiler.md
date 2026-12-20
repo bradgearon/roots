@@ -123,3 +123,61 @@ from shareable SM-specific images.
 - Two real parity samples are a practical qualification gate, not formal
   proof of arithmetic correctness for all inputs. Use the opt-in only
   after checking end-to-end output/logit parity on target models.
+
+
+## Phase 1.1: fix source boundaries and preserve routed activation reuse
+
+The first Laguna run discovered 439 of 678 tensors and 52 unique
+permutations, but 38 dense-source compilations failed because the dense
+body extraction included the independent QkvGroupDevice structure and
+projection_qkv_group template. The generator now bounds the dense body
+at the QKV group declaration, removes the unused QKV group from generated
+helpers, and fails configuration if a second CUDA kernel leaks into
+that body. The explicit compile progress includes the failing geometry
+and per-kernel/total wall times. This changes source identity; rebuild
+and recompile, without deleting the numerical operation archive.
+
+Routed Q4_K/Q5_K shared/paired permutations now export two tile-four
+alternatives: fused preparation and prepared tile-four. The prepared
+variant reads the existing scratch and processes four rows per block
+using the canonical ordered accumulation, preserving sibling gate/up
+activation reuse. It does not redundantly quantize the input. Both
+alternatives must match the reference output/status bit-for-bit on two
+non-memo samples and beat the native split projection by at least 10%
+on both timings. Losing variants stay disabled. A sibling that needs
+scratch must take the prepared path or split path, never the fused
+preparation path. Admission receipts can persist either or both
+alternatives; the receipt format and image identity are versioned.
+These timings do not prove an end-to-end speedup over the static engine.
+
+Run the new cold/warm compile-only test (on a CUDA-enabled standalone
+reference build):
+
+    cmake -S native/rax-reference -B build/compute-check -G "Visual Studio 17 2022" -A x64 -DROOTS_RAX_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+    cmake --build build/compute-check --config Release --target rax-optimized-gpu --parallel 4
+    ctest --test-dir build/compute-check -C Release -R "roots-compute-compile-restart|rax-native-cache-restart|rax-dense-cache-restart" --output-on-failure
+
+The compiler fixture covers five formats and legal ordered/shared/paired
+policies, including the Laguna 512x2048 and 2048x512 expert shapes,
+direct and indirect ABI, and dense/GLU math variants. It checks all cold
+compiles succeed, the warm run only hits existing images, and compilation
+alone does not produce qualification receipts. The routed restart test
+also checks exact comparisons of the prepared-tile candidate.
+
+Use --verbose for qualification and reuse sessions and inspect:
+
+    roots_compute_complete=yes ... failed=0
+    roots_compute_admission=persisted ...
+    roots_compute_candidate=selected variant=prepared_tile4 ...
+    roots_compute_admission=restored ...
+    roots_compute_runtime mode=reuse ... qualified=... prepared_tile_launches=...
+
+The runtime summary is cumulative for the host thread and counts kernel
+submissions, not CUDA graph replays or confirmed numerical memo misses.
+If all counts are zero the compiler is not participating in that path.
+If unavailable is nonzero check the image and matching device-specific
+qualification receipts. Compare with ROOTS_COMPUTE_USE_QUALIFIED=0 using
+identical prompt, greedy sampling, context, token budget, and comparable
+memo/KV/expert residency. Do not use the qualification session as a
+performance benchmark. No measured throughput gain is claimed before
+the target GPU runs these tests.
