@@ -167,3 +167,92 @@ bool roots_prism_get_rows(ggml_backend_cuda_context& ctx,ggml_tensor* y) {
     CUDA_CHECK(cudaPeekAtLastError());
     return true;
 }
+
+
+// Test real CUDA kernels on both packed types, a partial final warp,
+// multiple K-block passes, multi-column prefill and a memo replay.
+// Integral activations with max |x|=127 make the Q8 scale exactly 1.
+#include "roots-prism-weights.h"
+#include <vector>
+#include <stdexcept>
+extern "C" void roots_prism_native_check() {
+    struct Allocation {
+        std::vector<void*> owned;
+        ~Allocation(){for(auto* p:owned)cudaFree(p);}
+        void* get(size_t n){void* p=nullptr;CUDA_CHECK(cudaMalloc(&p,n));owned.push_back(p);return p;}
+    } alloc;
+    constexpr int kblocks=35,nx=kblocks*128,nr=7,nc=3;
+    auto* dx=static_cast<float*>(alloc.get(size_t(nx)*nc*sizeof(float)));
+    auto* dy=static_cast<float*>(alloc.get(size_t(nr)*nc*sizeof(float)));
+    auto* a=static_cast<roots_prism_cuda::Activation*>(alloc.get(size_t(kblocks)*4*nc*sizeof(roots_prism_cuda::Activation)));
+    std::vector<float> x(size_t(nx)*nc),got(size_t(nr)*nc),expected(got.size());
+    for(size_t i=0;i<x.size();++i)x[i]=i%32==0?127.f:float(int((i*37+13)%253)-126);
+    CUDA_CHECK(cudaMemcpy(dx,x.data(),x.size()*4,cudaMemcpyHostToDevice));
+    for(unsigned type:{142u,143u}) {
+        const unsigned bytes=type==143?28:34;
+        std::vector<uint8_t> weights(size_t(nr)*kblocks*bytes);
+        for(size_t i=0;i<weights.size();++i)weights[i]=uint8_t(i*53+17);
+        for(size_t b=0;b<weights.size();b+=bytes){
+            const auto s=b+(type==143?26:0);weights[s]=0;weights[s+1]=0x3c;
+        }
+        auto* dw=static_cast<uint8_t*>(alloc.get(weights.size()));
+        CUDA_CHECK(cudaMemcpy(dw,weights.data(),weights.size(),cudaMemcpyHostToDevice));
+        auto reference=[&](int columns){
+            for(int col=0;col<columns;++col)for(int row=0;row<nr;++row)
+                roots_prism_dot(nx,&expected[col*nr+row],0,
+                    weights.data()+size_t(row)*kblocks*bytes,0,x.data()+size_t(col)*nx,0,1,type);
+        };
+        auto launch=[&](int columns,const uint32_t* hit){
+            roots_prism_cuda::pack<<<dim3(kblocks,columns),128>>>(dx,a,kblocks*4,columns,hit);
+            if(type==143)roots_prism_cuda::project<143><<<dim3((nr+3)/4,columns),128>>>(dw,a,dy,kblocks,nr,columns,hit);
+            else roots_prism_cuda::project<142><<<dim3((nr+3)/4,columns),128>>>(dw,a,dy,kblocks,nr,columns,hit);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        auto compare=[&](int columns){
+            CUDA_CHECK(cudaMemcpy(got.data(),dy,size_t(nr)*columns*4,cudaMemcpyDeviceToHost));
+            for(int i=0;i<nr*columns;++i)
+                if(got[i]!=expected[i])throw std::runtime_error("Roots Prism packed CUDA/reference mismatch");
+        };
+        reference(nc);launch(nc,nullptr);compare(nc);
+        // Same generic RAX record lookup/save and CUDA hit state as the live host.
+        using namespace roots::rax2::generic_memo;
+        constexpr unsigned slots=4,stride=header_words+nx+nr;
+        auto* rec=static_cast<uint32_t*>(alloc.get(size_t(slots)*stride*4));
+        auto* dirty=static_cast<uint32_t*>(alloc.get(slots*4));
+        auto* state=static_cast<uint32_t*>(alloc.get(12));
+        auto* counters=static_cast<uint64_t*>(alloc.get(16));
+        auto* fingerprints=static_cast<uint32_t*>(alloc.get(slots*4));
+        auto* scores=static_cast<uint32_t*>(alloc.get(slots*4));
+        CUDA_CHECK(cudaMemset(rec,0,size_t(slots)*stride*4));
+        CUDA_CHECK(cudaMemset(dirty,0,slots*4));CUDA_CHECK(cudaMemset(counters,0,16));
+        CUDA_CHECK(cudaMemset(fingerprints,0,slots*4));CUDA_CHECK(cudaMemset(scores,0,slots*4));
+        View view{rec,dirty,counters,state,slots,stride};
+        view.retain=true;view.device_local=true;view.priority_retention=true;view.preserve_on_full=true;
+        view.fingerprints=fingerprints;view.scores=scores;
+        const unsigned op=type==143?roots_stock_ptq_operation:roots_stock_pq_operation;
+        for(int pass=0;pass<3;++pass){
+            if(pass==2){x[1]+=1;CUDA_CHECK(cudaMemcpy(dx,x.data(),size_t(nx)*4,cudaMemcpyHostToDevice));}
+            reference(1);
+            CUDA_CHECK(cudaMemset(dy,0xff,nr*4));
+            CUDA_CHECK(lookup(view,1,op,dx,nx,dy,nr,nullptr));
+            launch(1,state);
+            CUDA_CHECK(save(view,1,op,dx,nx,dy,nr,nullptr));
+            compare(1);
+        }
+        uint64_t counts[2]{};
+        CUDA_CHECK(cudaMemcpy(counts,counters,16,cudaMemcpyDeviceToHost));
+        if(counts[0]!=3||counts[1]!=1)throw std::runtime_error("Roots Prism memo replay check failed");
+        x[1]-=1;CUDA_CHECK(cudaMemcpy(dx,x.data(),size_t(nx)*4,cudaMemcpyHostToDevice));
+        // Embedding lookup must preserve the original packed scale and codes.
+        int32_t ids[2]={nr-1,1};
+        auto* di=static_cast<int32_t*>(alloc.get(sizeof(ids)));
+        auto* de=static_cast<float*>(alloc.get(size_t(nx)*2*4));
+        CUDA_CHECK(cudaMemcpy(di,ids,sizeof(ids),cudaMemcpyHostToDevice));
+        if(type==143)roots_prism_cuda::rows<143><<<(nx*2+255)/256,256>>>(dw,di,de,kblocks,nr,2);
+        else roots_prism_cuda::rows<142><<<(nx*2+255)/256,256>>>(dw,di,de,kblocks,nr,2);
+        std::vector<float> embedding(size_t(nx)*2),ref(size_t(nx)*2);
+        CUDA_CHECK(cudaMemcpy(embedding.data(),de,embedding.size()*4,cudaMemcpyDeviceToHost));
+        for(int i=0;i<2;++i)roots_prism_to_float(weights.data()+size_t(ids[i])*kblocks*bytes,ref.data()+size_t(i)*nx,nx,type);
+        if(embedding!=ref)throw std::runtime_error("Roots Prism embedding parity failed");
+    }
+}
