@@ -1,5 +1,6 @@
 #include "record.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,8 +12,10 @@
 #include <thread>
 #include <vector>
 #include <stdexcept>
+#include <utility>
 
 using namespace fabric;
+using Clock=std::chrono::steady_clock;
 template<class T> class Queue {
     std::mutex m;
     std::condition_variable readable, writable;
@@ -38,12 +41,26 @@ public:
         if(q.empty()) return false;
         v=std::move(q.front()); q.pop_front(); writable.notify_one(); return true;
     }
+    bool pop_until(T& v,Clock::time_point deadline) {
+        std::unique_lock<std::mutex> l(m);
+        readable.wait_until(l,deadline,[&]{return closed || !q.empty();});
+        if(q.empty()) return false;
+        v=std::move(q.front()); q.pop_front(); writable.notify_one(); return true;
+    }
     void close() {
         std::lock_guard<std::mutex> l(m);
         closed=true; readable.notify_all(); writable.notify_all();
     }
 };
+struct TimedRecord { Record record; Clock::time_point admitted; };
 struct Scored { Record record; Result result; };
+struct Batch {
+    std::array<Record,batch_size> input{};
+    std::array<Result,batch_size> output{};
+    unsigned n=0;
+    bool submitted=false;
+    Clock::time_point first_admitted;
+};
 static unsigned cpu_score(const Record& r) {
     unsigned score=0;
     const char* words[]={"gpu","cuda","vulkan","model","kernel"};
@@ -63,24 +80,50 @@ static Record make_record(std::uint64_t seq,const std::string& line) {
     }
     return r;
 }
+static Continuation enrich(const Scored& item) {
+    std::uint64_t digest=14695981039346656037ull;
+    for(unsigned i=0;i<item.record.length;i++)
+        digest=(digest ^ static_cast<unsigned char>(item.record.text[i]))*1099511628211ull;
+    return {item.record.sequence,digest,item.result.score};
+}
 int main(int argc,char** argv) {
-    bool gpu=false, quiet=false; std::uint64_t synthetic=0;
+    bool gpu=false, quiet=false, show_all=false, escalate_all=false;
+    unsigned slots=max_slots, cpu_delay=0;
+    std::uint64_t synthetic=0;
     try {
         for(int i=1;i<argc;i++) {
             std::string a=argv[i];
             if(a=="--gpu") gpu=true;
             else if(a=="--quiet") quiet=true;
+            else if(a=="--show-all") show_all=true;
+            else if(a=="--escalate-all") escalate_all=true;
+            else if(a=="--slots" && i+1<argc) {
+                auto v=std::stoull(argv[++i]);
+                if(v<1 || v>max_slots) throw std::runtime_error("--slots must be 1..3");
+                slots=static_cast<unsigned>(v);
+            }
+            else if(a=="--cpu-delay-us" && i+1<argc) {
+                auto v=std::stoull(argv[++i]);
+                if(v>1000000) throw std::runtime_error("--cpu-delay-us must be <= 1000000");
+                cpu_delay=static_cast<unsigned>(v);
+            }
             else if(a=="--synthetic" && i+1<argc) synthetic=std::stoull(argv[++i]);
-            else throw std::runtime_error("usage: roots-current [--gpu] [--quiet] [--synthetic COUNT]");
+            else throw std::runtime_error("usage: roots-current [--gpu] [--quiet] [--show-all] [--escalate-all] [--slots 1..3] [--cpu-delay-us N] [--synthetic COUNT]");
         }
     } catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 2; }
 #ifndef FABRIC_CUDA
     if(gpu) {std::cerr<<"CUDA backend not built\n"; return 2;}
 #endif
-    Queue<Record> ingress(4096);
-    Queue<Scored> cpu(1024);
-    std::atomic<std::uint64_t> received{0}, filtered{0}, continued{0}, batches{0}, gpu_batches{0};
-    auto start=std::chrono::steady_clock::now();
+    Queue<TimedRecord> ingress(4096);
+    Queue<Scored> cpu(4096);
+    Queue<Continuation> resume(4096);
+    std::atomic<std::uint64_t> received{0}, filtered{0}, scored{0}, escalated{0}, continued{0},
+        resumed{0}, gpu_resumed{0}, batches{0}, gpu_batches{0}, resume_batches{0},
+        failures{0}, mismatch{0}, gpu_bytes{0};
+    unsigned peak_inflight=0;
+    // One latency sample per batch (oldest admitted record, through score completion).
+    std::vector<double> latency;
+    auto start=Clock::now();
     std::mutex render;
     auto publish=[&](const Scored& e,const char* kind) {
         if(quiet) return;
@@ -89,54 +132,127 @@ int main(int argc,char** argv) {
         std::cout.write(e.record.text,e.record.length);
         std::cout<<"\n"<<std::flush;
     };
+    std::thread return_worker([&] {
+        std::array<Continuation,batch_size> in{};
+        std::array<Completion,batch_size> out{};
+        bool gpu_ok=gpu;
+        while(resume.pop(in[0])) {
+            unsigned n=1;
+            auto deadline=Clock::now()+std::chrono::microseconds(100);
+            while(n<batch_size && resume.pop_until(in[n],deadline)) ++n;
+            bool done=false;
+#ifdef FABRIC_CUDA
+            if(gpu_ok) {
+                done=gpu_resume(in.data(),out.data(),n);
+                if(!done) {++failures; gpu_ok=false;}
+                else {gpu_resumed+=n; gpu_bytes+=n*(sizeof(Continuation)+sizeof(Completion));}
+            }
+#endif
+            if(!done) for(unsigned i=0;i<n;i++) out[i]={in[i].sequence,resume_value(in[i])};
+            ++resume_batches;
+            for(unsigned i=0;i<n;i++) {
+                if(out[i].sequence!=in[i].sequence || out[i].value!=resume_value(in[i])) ++mismatch;
+                else ++resumed;
+                if(!quiet) {
+                    std::lock_guard<std::mutex> lock(render);
+                    std::cout<<(done?"gpu-resume":"cpu-resume")<<"\t"<<out[i].sequence<<"\t"
+                             <<out[i].value<<"\n"<<std::flush;
+                }
+            }
+        }
+    });
     std::thread worker([&] {
         Scored item{};
         while(cpu.pop(item)) {
-            // Placeholder for robust parsing, enrichment, or a MEOW continuation.
-            // Echo an observation, not an LLM-generated thought.
+            if(cpu_delay) std::this_thread::sleep_for(std::chrono::microseconds(cpu_delay));
+            auto continuation=enrich(item);
             ++continued; publish(item,"cpu-continuation");
+            resume.push(continuation);
         }
+        resume.close();
     });
     std::thread scorer([&] {
-        std::vector<Record> batch(batch_size);
-        std::vector<Result> results(batch_size);
-        while(ingress.pop(batch[0])) {
-            unsigned n=1;
-            while(n<batch_size && ingress.try_pop(batch[n])) ++n;
+        std::array<Batch,max_slots> work{};
+        std::deque<unsigned> pending;
+        unsigned next=0;
+        bool gpu_ok=gpu;
+        auto complete=[&] {
+            unsigned slot=pending.front(); pending.pop_front();
+            auto& b=work[slot];
             bool done=false;
 #ifdef FABRIC_CUDA
-            if(gpu) {
-                done=gpu_score(batch.data(),results.data(),n);
-                if(!done) { std::cerr<<"CUDA scoring failed; switching to CPU\n"; gpu=false; }
-                else ++gpu_batches;
+            if(b.submitted) {
+                done=gpu_collect(slot,b.output.data(),b.n);
+                if(!done) {++failures; gpu_ok=false;}
+                else {++gpu_batches; gpu_bytes+=b.n*(sizeof(Record)+sizeof(Result));}
             }
 #endif
-            if(!done) for(unsigned i=0;i<n;i++) results[i].score=cpu_score(batch[i]);
+            if(!done) for(unsigned i=0;i<b.n;i++) b.output[i]={cpu_score(b.input[i]),b.input[i].sequence};
+            if(latency.size()<1000000)
+                latency.push_back(std::chrono::duration<double,std::micro>(Clock::now()-b.first_admitted).count());
             ++batches;
-            for(unsigned i=0;i<n;i++) {
-                if(!results[i].score) continue;
-                ++filtered;
-                Scored item{batch[i],results[i]};
-                publish(item,"match");
-                if(item.result.score>=2) cpu.push(item);
+            for(unsigned i=0;i<b.n;i++) {
+                ++scored;
+                if(b.output[i].sequence!=b.input[i].sequence) {++mismatch; continue;}
+                if(b.output[i].score) ++filtered;
+                Scored item{b.input[i],b.output[i]};
+                if(item.result.score || show_all) publish(item,item.result.score?"match":"event");
+                if(item.result.score>=2 || escalate_all) {++escalated; cpu.push(item);}
             }
+            b.submitted=false;
+        };
+        for(;;) {
+            if(pending.size()==slots) complete();
+            TimedRecord item{};
+            if(pending.empty()) {
+                if(!ingress.pop(item)) break;
+            } else if(!ingress.try_pop(item)) {
+                // Never wait for the next source event while GPU results are pending.
+                complete(); continue;
+            }
+            auto& b=work[next];
+            b.n=1; b.input[0]=item.record; b.first_admitted=item.admitted;
+            while(b.n<batch_size && ingress.try_pop(item)) b.input[b.n++]=item.record;
+#ifdef FABRIC_CUDA
+            if(gpu_ok) {
+                b.submitted=gpu_submit(next,b.input.data(),b.n);
+                if(!b.submitted) {++failures; gpu_ok=false;}
+            }
+#endif
+            pending.push_back(next);
+            unsigned inflight=0;
+            for(auto s:pending) if(work[s].submitted) ++inflight;
+            peak_inflight=std::max(peak_inflight,inflight);
+            next=(next+1)%slots;
+            if(!b.submitted) complete();
         }
+        while(!pending.empty()) complete();
         cpu.close();
     });
+    auto admit=[&](const std::string& line) {
+        ingress.push({make_record(received.load()+1,line),Clock::now()}); ++received;
+    };
     if(synthetic) {
         for(std::uint64_t i=0;i<synthetic;i++) {
             const char* line=i%10==0?"GPU CUDA kernel model update":i%3==0?"Vulkan pipeline update":"ordinary website update";
-            ingress.push(make_record(i+1,line)); ++received;
+            admit(line);
         }
     } else {
         std::string line;
-        while(std::getline(std::cin,line)) {
-            ingress.push(make_record(received.load()+1,line)); ++received;
-        }
+        while(std::getline(std::cin,line)) admit(line);
     }
-    ingress.close(); scorer.join(); worker.join();
-    double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-    std::cerr<<"received="<<received<<" matched="<<filtered<<" cpu_continuations="<<continued
-             <<" batches="<<batches<<" gpu_batches="<<gpu_batches<<" seconds="<<sec
+    ingress.close(); scorer.join(); worker.join(); return_worker.join();
+    double sec=std::chrono::duration<double>(Clock::now()-start).count();
+    std::sort(latency.begin(),latency.end());
+    auto pct=[&](double p) {return latency.empty()?0.0:latency[static_cast<std::size_t>(p*(latency.size()-1))];};
+    std::cerr<<"received="<<received<<" scored="<<scored<<" matched="<<filtered
+             <<" escalated="<<escalated<<" cpu_continuations="<<continued
+             <<" resumed="<<resumed<<" gpu_resumed="<<gpu_resumed
+             <<" batches="<<batches<<" gpu_batches="<<gpu_batches<<" resume_batches="<<resume_batches
+             <<" peak_gpu_inflight="<<peak_inflight<<" gpu_bytes="<<gpu_bytes
+             <<" gpu_failures="<<failures<<" mismatches="<<mismatch
+             <<" score_batch_latency_us_p50="<<pct(.5)<<" p95="<<pct(.95)<<" p99="<<pct(.99)
+             <<" latency_samples="<<latency.size()<<" seconds="<<sec
              <<" events_per_sec="<<(sec>0?received.load()/sec:0)<<"\n";
+    return failures || mismatch || received!=scored || escalated!=continued || continued!=resumed ? 1:0;
 }
