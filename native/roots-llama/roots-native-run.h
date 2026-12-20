@@ -198,6 +198,13 @@ static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path&
         if(!fs::is_regular_file(o.host))throw std::runtime_error("specified RAX host does not exist");
         return fs::absolute(o.host);
     }
+    const auto sibling=bin/"roots-rax-host.exe";
+    // MEOW requires the same build's wire protocol. Do not silently launch
+    // a legacy host from another configured build tree.
+    if(o.meow){
+        if(fs::is_regular_file(sibling))return fs::absolute(sibling);
+        throw std::runtime_error("MEOW requires roots-rax-host.exe beside roots.exe; build both targets or pass --host EXE");
+    }
     if(!root.empty())for(const auto* dir:{"rax-live","rct"}){
         const auto build=root/"build"/dir;
         for(const auto& candidate:{build/"Release"/"roots-rax-host.exe",build/"roots-rax-host.exe"})
@@ -205,7 +212,6 @@ static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path&
         if(fs::is_regular_file(build/"CMakeCache.txt"))
             throw std::runtime_error("configured RAX host missing; build roots-rax-host in "+utf8(build.wstring()));
     }
-    const auto sibling=bin/"roots-rax-host.exe";
     if(fs::is_regular_file(sibling))return sibling;
     throw std::runtime_error("roots-rax-host.exe missing; build it or pass --host");
 }
@@ -425,11 +431,20 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
     ConsoleCP cp;
+    if(o.meow)std::cout<<" ROOTS / MEOW host: "<<utf8(host.wstring())<<'\n'<<std::flush;
     std::cout<<"\n ROOTS / RAX  |  "<<utf8(o.model.stem().wstring())<<"\n Loading model (native C++)...\n"<<std::flush;
     const auto start=Clock::now();
     Child child(host,o,o.verbose);
     std::cout<<" Diagnostics: "<<utf8(child.log_path.wstring())<<'\n'<<std::flush;
-    auto status=child.status("rax_api_ready");
+    Fields status;
+    try{status=child.status("rax_api_ready");}
+    catch(const std::exception& e){
+        if(o.meow)throw std::runtime_error(std::string("MEOW host failed before Ready: ")+e.what()+
+            "; selected host: "+utf8(host.wstring())+"; rebuild roots and roots-rax-host together");
+        throw;
+    }
+    if(o.meow&&get(status,"meow_protocol")!="1")
+        throw std::runtime_error("selected host lacks MEOW protocol 1: "+utf8(host.wstring())+"; rebuild roots-rax-host");
     if(get(status,"token_streaming")!="yes")throw std::runtime_error("rebuild roots-rax-host for streaming");
     if(!o.tokens&&get(status,"automatic_prediction_budget")!="yes")throw std::runtime_error("rebuild roots-rax-host for automatic generation");
     if(o.elastic&&get(status,"kv_owner")!="rax_vmm")throw std::runtime_error(
