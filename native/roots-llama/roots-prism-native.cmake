@@ -114,7 +114,8 @@ prism_replace(cuda [=[static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (roots_prism_type(tensor->src[0]->type)) return false;]=])
 prism_replace(cuda [=[static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {]=]
-[=[bool roots_prism_matrix_shape(const ggml_tensor*,const ggml_tensor*,const ggml_tensor*);
+[=[int roots_prism_try_group(ggml_backend_cuda_context&,ggml_tensor* const*,int);
+bool roots_prism_matrix_shape(const ggml_tensor*,const ggml_tensor*,const ggml_tensor*);
 bool roots_prism_mul_mat(ggml_backend_cuda_context&,const ggml_tensor*,const ggml_tensor*,ggml_tensor*);
 bool roots_prism_rows_shape(const ggml_tensor*);
 bool roots_prism_get_rows(ggml_backend_cuda_context&,ggml_tensor*);
