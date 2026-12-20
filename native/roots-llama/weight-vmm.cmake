@@ -128,7 +128,18 @@ if(rax_loop_found EQUAL -1)
 endif()
 string(REPLACE "${rax_loop_old}" "${rax_loop_new}" source "${source}")
 set(rax_fuse_old [=[                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);]=])
-set(rax_fuse_new [=[                // Native QKV materializes all producer outputs. The
+set(rax_fuse_new [=[#ifdef ROOTS_PRISM_NATIVE
+                // Do not claim nodes while an observer, native RAX replacement,
+                // or concurrent-stream event could depend on per-node dispatch.
+                if (!roots_rax_current && !roots_bridge_current &&
+                    !is_concurrent_event_active && stream_ctx.concurrent_events.empty() &&
+                    cuda_ctx->curr_stream_no == 0) {
+                    const int roots_prism_skip = roots_prism_try_group(*cuda_ctx,
+                        cgraph->nodes+i,cgraph->n_nodes-i);
+                    if (roots_prism_skip > 0) { i += roots_prism_skip; continue; }
+                }
+#endif
+                // Native QKV materializes all producer outputs. The
                 // subsequent graph keeps original norm, RoPE, KV update
                 // and attention consumers and their stream dependencies.
                 if (i > roots_pair_last && roots_rax_current && roots_rax_current->claim_qkv &&
