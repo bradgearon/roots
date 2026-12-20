@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <openssl/evp.h>
 #endif
 
 namespace roots::rax2::persist {
@@ -79,6 +80,34 @@ public:
         return s.str();
     }
 };
+#else
+class Sha {
+    EVP_MD_CTX* ctx_=nullptr;
+    static void ck(int ok){if(ok!=1)throw std::runtime_error("persistent SHA256");}
+public:
+    Sha(){
+        ctx_=EVP_MD_CTX_new();
+        if(!ctx_)throw std::bad_alloc();
+        try{ck(EVP_DigestInit_ex(ctx_,EVP_sha256(),nullptr));}
+        catch(...){EVP_MD_CTX_free(ctx_);throw;}
+    }
+    ~Sha(){EVP_MD_CTX_free(ctx_);}
+    Sha(const Sha&)=delete;Sha& operator=(const Sha&)=delete;
+    void add(const void* data,std::size_t n){if(n)ck(EVP_DigestUpdate(ctx_,data,n));}
+    void source(const fixture::Source& source,std::uint64_t size){
+        Bytes buf(8*1024*1024);
+        for(std::uint64_t off=0;off<size;){auto n=std::min<std::uint64_t>(buf.size(),size-off);
+            source.read(off,buf.data(),n);add(buf.data(),std::size_t(n));off+=n;}
+    }
+    std::string finish(){
+        std::array<std::uint8_t,32> digest{};unsigned size=0;
+        ck(EVP_DigestFinal_ex(ctx_,digest.data(),&size));
+        if(size!=digest.size())throw std::runtime_error("persistent SHA256 length");
+        std::ostringstream s;for(auto b:digest)s<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(b);
+        return s.str();
+    }
+};
+#endif
 inline std::string routing_identity(std::string_view file_key,std::string_view config,std::string_view build){
     Sha h;constexpr std::string_view kind="RAX_ROUTING_HINT_ONLY_V1";
     h.add(kind.data(),kind.size());h.add(file_key.data(),file_key.size());
@@ -92,14 +121,18 @@ inline std::string identity(const fixture::Source& source,std::uint64_t size,con
         h.add(numerical_build.data(),numerical_build.size());return h.finish();
     }
     // Conservative fallback for builds without a verified library inventory.
+#ifdef _WIN32
     std::wstring exe(32768,L'\0');
     const auto n=GetModuleFileNameW(nullptr,exe.data(),DWORD(exe.size()));
     if(!n||n>=exe.size())throw std::runtime_error("persistent executable identity");
-    exe.resize(n);const auto bytes=fs::file_size(exe);
+    exe.resize(n);
+#else
+    const auto exe=fs::read_symlink("/proc/self/exe");
+#endif
+    const auto bytes=fs::file_size(exe);
     fixture::Source binary(fs::path(exe),bytes);h.source(binary,bytes);
     return h.finish();
 }
-#endif
 
 // One seekable, versioned archive. The Windows handle denies other
 // writers, while allowing read-only inspection. No external lock file.
