@@ -66,7 +66,7 @@ struct Catalog {
     std::uint64_t file_bytes{},weight_bytes{},budget=64ull*1024*1024;
     bool warm_ram=false,mapped=false,async_promotions=false,workers=false,auto_budget=false,adaptive_backfill=false,ready_memo=false,elastic=false,compact=false;
     bool elastic_workers=false,heterogeneous=false;
-    bool dense=false;
+    bool dense=false,prism=false;
     bool routed_resident=false;
     bool fixed_resident()const noexcept{return dense||routed_resident;}
     const char* model_route()const noexcept{return routed_resident?"routed_resident":dense?"dense":"paged_routed";}
@@ -189,6 +189,13 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         roots::model_bytes::metadata(path,gguf_init_params{true,allow_dense?&raw_tensors:nullptr}),gguf_free);
     std::unique_ptr<ggml_context,decltype(&ggml_free)> tensors(raw_tensors,ggml_free);
     need(bool(meta),"open GGUF metadata");
+#ifdef ROOTS_PRISM_NATIVE
+    for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
+        const auto type=unsigned(gguf_get_tensor_type(meta.get(),i));
+        out.prism=out.prism||type==142||type==143;
+    }
+    need(!out.prism||allow_dense,"native Prism requires the resident model host");
+#endif
     if(explicit_range){
         const auto structure=roots::model::describe(meta.get());
         const auto [first,last]=*explicit_range;
@@ -345,6 +352,7 @@ static Catalog inspect_catalog(const char* path,std::string_view text,unsigned g
         namespace adapters=roots::rax2::model_adapter;
         const auto route=adapters::select(structure.topology!=roots::model::Topology::unknown,
             structure.topology==roots::model::Topology::routed,names.size(),allow_dense);
+        if(out.prism)need(route==adapters::Route::fixed_dense,"native Prism currently requires the fixed dense route");
         if(adapters::fixed(route)){
             // Keep all routed weights backed by the ordinary model owner.
             // The RAX projection hook may replace independently qualified
