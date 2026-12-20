@@ -118,7 +118,7 @@ static __global__ void rows(const uint8_t* w,const int32_t* ids,float* y,int blo
 }
 } // namespace roots_prism_cuda
 
-static bool roots_prism_matrix_shape(const ggml_tensor* w,const ggml_tensor* x,const ggml_tensor* y) {
+bool roots_prism_matrix_shape(const ggml_tensor* w,const ggml_tensor* x,const ggml_tensor* y) {
     return roots_stock_prism_type(w->type)&&w->ne[0]>0&&w->ne[0]%128==0&&
         w->ne[0]<=INT_MAX&&w->ne[1]>0&&w->ne[1]<=INT_MAX/4&&
         w->ne[2]==1&&w->ne[3]==1&&x->type==GGML_TYPE_F32&&y->type==GGML_TYPE_F32&&
@@ -146,15 +146,20 @@ bool roots_prism_mul_mat(ggml_backend_cuda_context& ctx,const ggml_tensor* w,con
     return true;
 }
 
-bool roots_prism_get_rows(ggml_backend_cuda_context& ctx,ggml_tensor* y) {
+bool roots_prism_rows_shape(const ggml_tensor* y) {
     const auto* w=y->src[0];const auto* ids=y->src[1];
     if(!roots_stock_prism_type(w->type)||ids->type!=GGML_TYPE_I32||y->type!=GGML_TYPE_F32||
        w->ne[0]<=0||w->ne[0]%128||w->ne[0]>INT_MAX||w->ne[1]<=0||w->ne[1]>INT_MAX||
        w->ne[2]!=1||w->ne[3]!=1||ids->ne[1]!=1||ids->ne[2]!=1||ids->ne[3]!=1||
        ids->ne[0]<=0||ids->ne[0]>65535||!ggml_is_contiguous(w)||!ggml_is_contiguous(ids)||!ggml_is_contiguous(y))return false;
+    return (size_t(w->ne[0])*ids->ne[0]+255)/256<=INT_MAX;
+}
+
+bool roots_prism_get_rows(ggml_backend_cuda_context& ctx,ggml_tensor* y) {
+    if(!roots_prism_rows_shape(y))return false;
+    const auto* w=y->src[0];const auto* ids=y->src[1];
     const int blocks=int(w->ne[0]/128),nr=int(w->ne[1]),count=int(ids->ne[0]);
     const auto grid=(size_t(w->ne[0])*count+255)/256;
-    if(grid>INT_MAX)return false;
     if(unsigned(w->type)==143)
         roots_prism_cuda::rows<143><<<unsigned(grid),256,0,ctx.stream()>>>(static_cast<const uint8_t*>(w->data),static_cast<const int32_t*>(ids->data),static_cast<float*>(y->data),blocks,nr,count);
     else
