@@ -5,9 +5,21 @@
 #include <cuda_runtime_api.h>
 // Separate from the replacement-projection hook. Every miss executes
 // the original stock MMVQ kernel. Bindings remain valid through graph retirement.
+// A session-local exact integer memo for selected 128-weight K blocks.
+// The immutable tensor owner supplies separate storage for every tensor.
+struct roots_prism_partial_view {
+    uint32_t* keys=nullptr;       // [blocks][slots][32] packed Q8 words
+    uint32_t* valid=nullptr;      // [blocks][slots]
+    uint32_t* state=nullptr;      // [blocks][2]: slot, hit
+    int16_t* dots=nullptr;        // [blocks][slots][rows][4]
+    uint64_t* counters=nullptr;   // lookups, hits
+    const uint32_t* enabled=nullptr;
+    unsigned blocks=0,slots=0,rows=0;
+};
 struct roots_stock_memo_binding {
     roots::rax2::generic_memo::View view{};
     unsigned id=0,op=0;
+    roots_prism_partial_view partial{};
 };
 struct roots_stock_memo_hook {
     void* user=nullptr;
