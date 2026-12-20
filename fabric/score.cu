@@ -17,19 +17,27 @@ __global__ void score_kernel(const Record* records,Result* results,unsigned n) {
                matches(r,i,"vulkan",6)+matches(r,i,"model",5)+matches(r,i,"kernel",6);
     }
     for(int d=16;d;d/=2) score+=__shfl_down_sync(0xffffffffu,score,d);
-    if(lane==0) results[warp].score=score;
+    if(lane==0) { results[warp].score=score; results[warp].sequence=r.sequence; }
 }
-struct Buffers {
-    Record *host_in=nullptr,*device_in=nullptr;
-    Result *host_out=nullptr,*device_out=nullptr;
+__global__ void resume_kernel(const Continuation* in,Completion* out,unsigned n) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n) { out[i].sequence=in[i].sequence; out[i].value=resume_value(in[i]); }
+}
+template<class In,class Out> struct Buffers {
+    In *host_in=nullptr,*device_in=nullptr;
+    Out *host_out=nullptr,*device_out=nullptr;
     cudaStream_t stream=nullptr;
+    cudaEvent_t event=nullptr;
     bool initialized=false;
+    bool pending=false;
+    unsigned count=0;
     Buffers() {
         initialized=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)==cudaSuccess &&
-            cudaMallocHost(&host_in,sizeof(Record)*batch_size)==cudaSuccess &&
-            cudaMallocHost(&host_out,sizeof(Result)*batch_size)==cudaSuccess &&
-            cudaMalloc(&device_in,sizeof(Record)*batch_size)==cudaSuccess &&
-            cudaMalloc(&device_out,sizeof(Result)*batch_size)==cudaSuccess;
+            cudaEventCreateWithFlags(&event,cudaEventDisableTiming|cudaEventBlockingSync)==cudaSuccess &&
+            cudaMallocHost(&host_in,sizeof(In)*batch_size)==cudaSuccess &&
+            cudaMallocHost(&host_out,sizeof(Out)*batch_size)==cudaSuccess &&
+            cudaMalloc(&device_in,sizeof(In)*batch_size)==cudaSuccess &&
+            cudaMalloc(&device_out,sizeof(Out)*batch_size)==cudaSuccess;
     }
     ~Buffers() {
         if(stream) cudaStreamSynchronize(stream);
@@ -37,19 +45,51 @@ struct Buffers {
         if(device_out) cudaFree(device_out);
         if(host_in) cudaFreeHost(host_in);
         if(host_out) cudaFreeHost(host_out);
+        if(event) cudaEventDestroy(event);
         if(stream) cudaStreamDestroy(stream);
     }
+    bool fail() {
+        if(stream) cudaStreamSynchronize(stream);
+        pending=false; initialized=false; return false;
+    }
+    bool upload(const In* input,unsigned n) {
+        if(!initialized || pending || n>batch_size || !n) return false;
+        std::memcpy(host_in,input,n*sizeof(In));
+        if(cudaMemcpyAsync(device_in,host_in,n*sizeof(In),cudaMemcpyHostToDevice,stream)!=cudaSuccess) return fail();
+        count=n; return true;
+    }
+    bool publish() {
+        if(cudaGetLastError()!=cudaSuccess ||
+           cudaMemcpyAsync(host_out,device_out,count*sizeof(Out),cudaMemcpyDeviceToHost,stream)!=cudaSuccess ||
+           cudaEventRecord(event,stream)!=cudaSuccess) return fail();
+        pending=true; return true;
+    }
+    bool collect(Out* output,unsigned n) {
+        if(!pending || n!=count) return false;
+        if(cudaEventSynchronize(event)!=cudaSuccess) return fail();
+        std::memcpy(output,host_out,n*sizeof(Out)); pending=false; return true;
+    }
 };
-bool gpu_score(const Record* input,Result* output,unsigned n) {
-    static Buffers b;
-    if(!b.initialized || n>batch_size || n==0) return false;
-    std::memcpy(b.host_in,input,n*sizeof(Record));
-    if(cudaMemcpyAsync(b.device_in,b.host_in,n*sizeof(Record),cudaMemcpyHostToDevice,b.stream)!=cudaSuccess) return false;
-    score_kernel<<<(n+3)/4,128,0,b.stream>>>(b.device_in,b.device_out,n);
-    if(cudaGetLastError()!=cudaSuccess) return false;
-    if(cudaMemcpyAsync(b.host_out,b.device_out,n*sizeof(Result),cudaMemcpyDeviceToHost,b.stream)!=cudaSuccess) return false;
-    if(cudaStreamSynchronize(b.stream)!=cudaSuccess) return false;
-    std::memcpy(output,b.host_out,n*sizeof(Result));
-    return true;
+static Buffers<Record,Result>* score_slot(unsigned slot) {
+    // One submitting/collecting host worker owns these slots.
+    static Buffers<Record,Result> slots[max_slots];
+    return slot<max_slots ? &slots[slot] : nullptr;
+}
+bool gpu_submit(unsigned slot,const Record* input,unsigned n) {
+    auto* b=score_slot(slot);
+    if(!b || !b->upload(input,n)) return false;
+    score_kernel<<<(n+3)/4,128,0,b->stream>>>(b->device_in,b->device_out,n);
+    return b->publish();
+}
+bool gpu_collect(unsigned slot,Result* output,unsigned n) {
+    auto* b=score_slot(slot);
+    return b && b->collect(output,n);
+}
+bool gpu_resume(const Continuation* input,Completion* output,unsigned n) {
+    // Independent CPU-return worker, with its own stream and staging buffers.
+    static Buffers<Continuation,Completion> b;
+    if(!b.upload(input,n)) return false;
+    resume_kernel<<<(n+127)/128,128,0,b.stream>>>(b.device_in,b.device_out,n);
+    return b.publish() && b.collect(output,n);
 }
 }
