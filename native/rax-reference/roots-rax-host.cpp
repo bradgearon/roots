@@ -441,9 +441,24 @@ int main(int argc,char** argv)try{
     {
         roots::formats::Reader source(std::filesystem::u8path(argv[1]));
         const auto directory=roots::formats::inspect(source);
+        const bool prism=std::any_of(directory.tensors.begin(),directory.tensors.end(),[](const auto& t){return t.type==142||t.type==143;});
         if(!roots::formats::native_directory(directory)){
             roots::formats::report(source,directory,false);
-            throw std::runtime_error("model has unsupported native tensor types; use --inspect-model or --convert-prism INPUT OUTPUT for Prism 142/143");
+            throw std::runtime_error("model has unsupported native tensor types; use --inspect-model or build ROOTS_LLAMA_PRISM_NATIVE=ON, or use --convert-prism INPUT OUTPUT");
+        }
+        if(prism){
+            need(!directory.split,"native Prism supports single-file GGUF and RootsMap only");
+            need(directory.architecture=="qwen35"||directory.architecture=="qwen3"||directory.architecture=="llama",
+                 "native Prism initial route supports dense qwen35, qwen3 and llama graphs only");
+            for(const auto& t:directory.tensors)if(t.type==142||t.type==143)
+                need(t.dims.size()==2,"native Prism initial route requires 2D packed matrices");
+            need((directory.hadamard_version==1||directory.hadamard_version==2)&&directory.hadamard_block&&
+                 !(directory.hadamard_block&(directory.hadamard_block-1))&&
+                 directory.hadamard_transform=="normalized-sylvester-walsh-hadamard"&&
+                 directory.hadamard_axis=="input-last-dimension"&&
+                 (directory.hadamard_sign=="identity"||directory.hadamard_sign=="explicit"),
+                 "unsupported native Prism Hadamard metadata");
+            std::cout<<"rax_prism_native=yes weights=original_packed conversion=no engine=roots_pinned"<<std::endl;
         }
     }
     roots::rax2::model_cache_config::apply(std::filesystem::u8path(argv[1]));
