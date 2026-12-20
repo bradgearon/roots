@@ -24,12 +24,21 @@ inline constexpr unsigned scan_resistant_admission=4;
 inline constexpr unsigned lookup_only_admission=5;
 inline constexpr unsigned prefill_admission=6;
 inline constexpr unsigned preserve_ways=32;
-// Production learns actual completed projections throughout prefill
-// and decode. Reuse the existing full-neighborhood admission mode:
-// empty slots first, otherwise replace only cold/unobserved records.
-// No token-position window, miss streak, or hash sampling gate.
+// Accumulate actual completed projections across all tokens. Never
+// evict a numerical record merely because a new request has begun.
+// Grow the persistent owner separately when its inventory fills.
 inline constexpr unsigned live_admission_mode(bool request_active)noexcept{
-    return request_active?prefill_admission:0u;
+    return request_active?preserve_admission:0u;
+}
+// Fourfold growth gives a full table room for multiple continuations.
+// Bound the mapped allocation by measured RAM headroom, not a fixed
+// archive size or a speculative estimate of which keys will recur.
+inline constexpr unsigned growth_slots(unsigned current,unsigned maximum,
+        std::uint64_t indexed,std::uint64_t capacity)noexcept{
+    if(!current||maximum<=current||!capacity||
+        indexed<capacity-capacity/4)return current;
+    const auto desired=std::uint64_t(current)*4;
+    return unsigned(desired<maximum?desired:maximum);
 }
 // A record is [nonzero fingerprint][exact input bits][ordered IDs][output bits].
 // A hash is only a bounded lookup hint; every key word must match.
