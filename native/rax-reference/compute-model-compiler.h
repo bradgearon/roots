@@ -6,6 +6,7 @@
 #include "../roots-llama/roots-model-byte-source.h"
 #include "gguf.h"
 #include <charconv>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -112,7 +113,14 @@ inline int command(int argc,char** argv){
     std::cout<<"roots_compute_target=cuda sm="<<sm<<" device="<<device
         <<" name=\""<<prop.name<<"\""<<std::endl;
     std::size_t compiled=0,hits=0,failed=0,done=0;
+    const auto started=std::chrono::steady_clock::now();
     for(const auto& [key,r]:catalog.requests){
+        const auto& m=r.plan.matrix;
+        const auto begin=std::chrono::steady_clock::now();
+        std::cout<<"roots_compute_build type="<<m.type<<" rows="<<m.rows<<" cols="<<m.cols
+            <<" experts="<<m.experts<<" slots="<<r.plan.slots<<" vectors="<<r.plan.input_vectors
+            <<" route="<<unsigned(m.route)<<" dense="<<r.dense<<" indirect="<<r.indirect
+            <<" stock_glu="<<r.stock_glu<<std::endl;
         const auto result=rt::compile_compute_kernel(r.plan,r.indirect,r.dense,r.stock_glu,sm);
         if(result==rt::ComputeCompileResult::compiled)++compiled;
         else if(result==rt::ComputeCompileResult::disk_hit)++hits;
@@ -121,11 +129,13 @@ inline int command(int argc,char** argv){
             return 1;
         }else ++failed;
         std::cout<<"roots_compute_progress completed="<<++done<<" total="<<catalog.requests.size()
-            <<" compiled="<<compiled<<" disk_hits="<<hits<<" failed="<<failed<<std::endl;
+            <<" compiled="<<compiled<<" disk_hits="<<hits<<" failed="<<failed
+            <<" kernel_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()<<std::endl;
     }
     std::cout<<"roots_compute_complete="<<(failed?"partial":"yes")<<" compiled="<<compiled
         <<" disk_hits="<<hits<<" failed="<<failed<<" qualification=not_run"
-        <<" numerical_memo=untouched"<<std::endl;
+        <<" numerical_memo=untouched wall_ms="
+        <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count()<<std::endl;
     return failed?1:0;
 }
 } // namespace roots::compute
