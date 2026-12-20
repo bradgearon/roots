@@ -45,7 +45,7 @@ FABRIC_HD inline std::uint64_t resume_value(const Continuation& c) {
 }
 #undef FABRIC_HD
 #ifdef FABRIC_CUDA
-bool gpu_submit(unsigned slot, const Record* input, unsigned n, const Filter& filter);
+bool gpu_submit(unsigned slot, const Record* input, unsigned n, const Filter& filter, bool preserve_case=false);
 bool gpu_bus_init();
 // Caller must drain all scoring slots before reading; no producer runs during snapshot.
 bool gpu_bus_read(std::uint64_t first, unsigned n, Event* output);
