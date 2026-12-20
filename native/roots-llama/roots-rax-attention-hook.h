@@ -37,7 +37,14 @@ inline bool roots_rax_attention_tma_residency_requested() noexcept {
 inline bool roots_rax_attention_tma_trace_requested() noexcept {
     const auto* s=std::getenv("ROOTS_RAX_MESH_TRACE");return s&&std::strcmp(s,"1")==0;
 }
+// Earlier matrix-value admission is opt-in and restricted to the normal
+// automatic resident MMA route. Its numerical prompt identity is distinct.
+inline bool roots_rax_attention_value_early() noexcept {
+    static const bool enabled=[](){const auto* s=std::getenv("ROOTS_RAX_MESH_VALUE_EARLY");return s&&std::strcmp(s,"1")==0;}();
+    return enabled&&roots_rax_attention_tma_auto()&&roots_rax_attention_tma_mma_auto()&&roots_rax_attention_tma_residency_requested();
+}
 inline const char* roots_rax_attention_mesh_identity() noexcept {
+    if(roots_rax_attention_value_early())return "mesh-hybrid-512-value2048-exp1-resident-auto-v1";
     if(!roots_rax_attention_tma_requested())return "mesh-v1";
     // Hybrid stock/TMA arithmetic must not alias an earlier forced route.
     if(roots_rax_attention_tma_auto()){

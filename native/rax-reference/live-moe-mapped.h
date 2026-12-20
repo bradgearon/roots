@@ -27,8 +27,9 @@ class MappedExecutor final:public Executor {
     std::uint64_t operation_stores_=0,operation_admission_rejections_=0;
     std::uint64_t prefill_operation_hits_=0,prefill_operation_lookups_=0;
     bool memo_prefill_=false;
-    unsigned cold_decode_tokens_=0;
+    unsigned cold_decode_tokens_=0; // preparation reuse only, not memo admission
     std::uint64_t token_memo_hits_before_=0;
+    bool complete_operation_restore_=false;
      bool token_operation_memo_=false,qualification_memo_=true,prepared_reuse_enabled_=false;
     const ggml_tensor* prepared_input_=nullptr;
     const void* prepared_data_=nullptr;
@@ -366,7 +367,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=all_retained_records full_table_policy=preserve_existing grow_owner=on_next_startup overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=all_token_admission decode_full_table_admission=cold_unprotected disk_admission=all_retained_complete_restore overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -664,13 +665,11 @@ public:
                     }
                 }
                 if(request_active_&&record<catalog_.operation_memo_slots&&persistent_&&!operation_persisted_.empty()&&
-                    persistent_->operation_restore_report().deferred==0){
+                    complete_operation_restore_){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
-                    // Every retained exact result is numerical work
-                    // actually executed by the GPU. Do not overwrite an
-                    // unseen disk slot when a diagnostic partial restore
-                    // was explicitly requested. Ordinary owners restore
-                    // fully. The writer owns immutable snapshots.
+                    // Queue every retained executed result, including
+                    // decode. Never publish over an unmaterialized disk
+                    // slot after a partial/incomplete restore.
                     if(!memo_hit)operation_persisted_[index]=0;
                     if(!operation_persisted_[index]){
                         dirty_records_.insert(index);
@@ -1007,6 +1006,11 @@ public:
         ++operation_turn_;
         memo_prefill_=true;
         cold_decode_tokens_=0;
+        complete_operation_restore_=persistent_&&
+            persistent_->operation_restore_report().deferred==0&&
+            persistent_->operation_restore_report().rejected==0&&
+            persistent_->operation_restore_report().unreadable_index_words==0&&
+            persistent_->operation_restore_report().indexed==persistent_->op_restored();
         if(catalog_.elastic_workers){
             worker_tokens_=worker_swaps_=worker_epoch_tokens_=0;recent_gpu_=recent_host_=0;
             normalized_heat_=roots::rax2::backfill::normalize_history(heat_);

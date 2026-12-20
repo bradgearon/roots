@@ -44,6 +44,7 @@ struct Options {
     fs::path model,host;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
     std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
+    bool kv_publish_async=false,mesh_value_early=false;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0;
     bool interactive=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false,anchored=false;
 };
@@ -53,6 +54,7 @@ static void help(){
         <<"  --elastic-kv --context N --tokens N|auto --prompt-mode chat|raw|formatted\n"
         <<"  --gpu-layers N --threads N --threads-batch N --selection ROUTE --host EXE\n"
         <<"  --operation-memo-mib N --partial-memo-mib N --attention stock|recursive|mesh --verbose\n"
+        <<"  --kv-publish-async --mesh-value-early (independent experimental mesh switches)\n"
         <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
         <<"  --greedy | --sample (default) | --anchored (legacy deterministic variants)\n"
         <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
@@ -113,6 +115,8 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&key==L"--accept-cache-upgrade")o.accept_cache_upgrade=true;
         else if(!assigned&&key==L"--interactive")o.interactive=true;
         else if(!assigned&&key==L"--elastic-kv")o.elastic=true;
+        else if(!assigned&&key==L"--kv-publish-async")o.kv_publish_async=true;
+        else if(!assigned&&key==L"--mesh-value-early")o.mesh_value_early=true;
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
@@ -225,6 +229,14 @@ static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path&
         if(!fs::is_regular_file(o.host))throw std::runtime_error("specified RAX host does not exist");
         return fs::absolute(o.host);
     }
+    // A CLI built in an explicitly configured directory must use the
+    // host from that same build, not a stale rax-live/rct executable.
+    const auto sibling=bin/"roots-rax-host.exe";
+    if(fs::is_regular_file(sibling))return fs::absolute(sibling);
+    for(const auto& build:{bin,bin.parent_path()}){
+        if(fs::is_regular_file(build/"CMakeCache.txt"))
+            throw std::runtime_error("matching RAX host missing; build roots-rax-host in "+utf8(build.wstring())+" or pass --host");
+    }
     if(!root.empty())for(const auto* dir:{"rax-live","rct"}){
         const auto build=root/"build"/dir;
         for(const auto& candidate:{build/"Release"/"roots-rax-host.exe",build/"roots-rax-host.exe"})
@@ -232,8 +244,6 @@ static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path&
         if(fs::is_regular_file(build/"CMakeCache.txt"))
             throw std::runtime_error("configured RAX host missing; build roots-rax-host in "+utf8(build.wstring()));
     }
-    const auto sibling=bin/"roots-rax-host.exe";
-    if(fs::is_regular_file(sibling))return sibling;
     throw std::runtime_error("roots-rax-host.exe missing; build it or pass --host");
 }
 static std::string hex(std::string_view s){
@@ -444,6 +454,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<" ROOTS / model path  |  "<<path_display(o.model.wstring())<<"  |  readable=yes\n"<<std::flush;
     if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
+    std::cout<<" ROOTS / host path  |  "<<path_display(host.wstring())<<"\n"<<std::flush;
     Environment settings;
     // Legacy --accept-cache-upgrade is accepted as a no-op.
     // The pinned operation owner is build-independent.
@@ -453,6 +464,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.has_partial)settings.set(L"ROOTS_RAX_PARTIAL_MEMO_MIB",o.partial);
     if(o.elastic)settings.set(L"ROOTS_RAX_KV_VMM",L"1");
     if(!o.attention.empty())settings.set(L"ROOTS_RAX_ATTENTION",o.attention);
+    settings.set(L"ROOTS_RAX_KV_PUBLISH_ASYNC",o.kv_publish_async?L"1":L"0");
+    settings.set(L"ROOTS_RAX_MESH_VALUE_EARLY",o.mesh_value_early?L"1":L"0");
     settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
     settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":o.anchored?L"anchored":L"sample");
     settings.set(L"ROOTS_RAX_SEED",o.seed);
@@ -654,6 +667,35 @@ static int self_test(){
         if(missing.ok||missing.error.find("Win32")==std::string::npos||
            probe_model_path(cleanup.original.wstring()).ok)
             throw std::runtime_error("native model path rejection regression");
+    }
+    // Qualify build-local host selection without loading a model or GPU.
+    {
+        wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
+        const auto n=GetTempPathW(MAX_PATH,temp);
+        if(!n||n>=MAX_PATH||!GetTempFileNameW(temp,L"rax",0,name))
+            throw std::runtime_error("native host path fixture creation failed");
+        const fs::path root(name);
+        fs::remove(root);
+        if(!fs::create_directory(root))throw std::runtime_error("native host fixture directory creation failed");
+        struct RemoveTree{fs::path root;~RemoveTree(){std::error_code ec;fs::remove_all(root,ec);}} cleanup{root};
+        const auto build=root/"build"/"rax-ordered";
+        const auto bin=build/"Release",legacy=root/"build"/"rax-live"/"Release";
+        fs::create_directories(bin);fs::create_directories(legacy);
+        fs::copy_file(module_path(),bin/"roots-rax-host.exe");
+        fs::copy_file(module_path(),legacy/"roots-rax-host.exe");
+        fs::copy_file(module_path(),build/"CMakeCache.txt");
+        Options f;
+        if(locate_host(f,bin,root)!=fs::absolute(bin/"roots-rax-host.exe"))
+            throw std::runtime_error("native sibling host precedence regression");
+        f.host=legacy/"roots-rax-host.exe";
+        if(locate_host(f,bin,root)!=fs::absolute(f.host))
+            throw std::runtime_error("native explicit host precedence regression");
+        f.host.clear();fs::remove(bin/"roots-rax-host.exe");
+        bool rejected=false;
+        try{(void)locate_host(f,bin,root);}catch(const std::runtime_error&){rejected=true;}
+        if(!rejected)throw std::runtime_error("native stale host fallback regression");
+        if(locate_host(f,root,root)!=fs::absolute(legacy/"roots-rax-host.exe"))
+            throw std::runtime_error("native installed host fallback regression");
     }
     if(!interactive.interactive||interactive.context!=4096||interactive.elastic)throw std::runtime_error("native explicit context regression");
     if(!parse_case({L"roots",L"run",L"--model=x.gguf"}).interactive)throw std::runtime_error("native default interaction regression");

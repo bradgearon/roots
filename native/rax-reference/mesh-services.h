@@ -32,7 +32,7 @@ inline constexpr bool row_visible(std::uint32_t rows,unsigned row)noexcept{
 inline constexpr unsigned row_bytes(unsigned width,bool quant)noexcept{
     return quant?width/32*34:width*2;
 }
-inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant)noexcept{
+inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant,unsigned value_min_tokens=4096)noexcept{
     TilePlan p{};
     if(!g.key_heads||!g.heads||g.heads%g.key_heads||!g.width||!c.async_tiles)return p;
     p.group=query_group(g.heads/g.key_heads);
@@ -45,7 +45,7 @@ inline TilePlan plan_tiles(Geometry g,Capabilities c,bool quant)noexcept{
     // Four heads share a single value matrix. Bound extra shared
     // memory to the 128-wide first implementation.
     p.matrix_value=p.matrix_score&&p.group==4&&g.width==128&&g.value_width==128&&
-        c.shared_bytes>=32768&&g.tokens>=4096;
+        c.shared_bytes>=32768&&g.tokens>=std::max(2048u,value_min_tokens);
     const auto budget=std::min(c.shared_bytes?c.shared_bytes:32768u,32768u);
     if(!p.matrix_score&&!quant&&g.width<=128&&g.tokens>=2048&&
         std::uint64_t(32)*row_bytes(g.width,quant)*2*p.slots<=budget)

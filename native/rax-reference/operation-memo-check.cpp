@@ -134,20 +134,15 @@ int main()try{
             }
             need(admitted>350&&admitted<700);
             need(probe_width(b,64,scan_resistant_admission)==32);
-            // The production policy never switches to lookup-only
-            // after a cold streak, even late in a long generation.
+            // No prior-hit streak or token index can disable live
+            // admission. Full neighborhoods still protect true reuse.
             need(live_admission_mode(false)==0);
             for(unsigned token=0;token<8192;++token)
-                need(live_admission_mode(true)==preserve_admission);
-            // Admission consumes empty slots only, even after a restart.
-            need(miss_admission(live_admission_mode(true),3,4)==3);
-            need(miss_admission(live_admission_mode(true),4,4)==4);
-            // Grow on measured occupancy, preserving RAM headroom.
-            need(growth_slots(556,4000,43368,43368)==2224);
-            need(growth_slots(556,1500,43368,43368)==1500);
-            need(growth_slots(556,4000,32525,43368)==556);
-            need(growth_slots(556,4000,32526,43368)==2224);
-            need(growth_slots(556,555,43368,43368)==556);
+                need(live_admission_mode(true)==prefill_admission);
+            need(adaptive_slot(b,4,4,3,scores,1,true)==3);
+            need(adaptive_slot(b,4,4,4,scores,1,true)==1);
+            for(auto& score:scores)score=observed_bit|1;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==4);
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";

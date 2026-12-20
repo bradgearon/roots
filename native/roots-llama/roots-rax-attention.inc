@@ -14,7 +14,7 @@
 static roots::rax2::kv_mesh::tma::Counters* roots_kv_vmm_tma_counters(const ggml_tensor*);
 static roots::rax2::kv_mesh::tma::Residency roots_kv_tma_residency(const ggml_tensor*);
 static roots::rax2::kv_mesh::memo::Trace* roots_kv_vmm_head_trace(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&);
-static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&,unsigned);
+static roots::rax2::kv_mesh::memo::RowCache roots_kv_vmm_row_cache(const ggml_tensor*,const ggml_tensor*,const roots::rax2::kv_mesh::Params&,unsigned,cudaStream_t);
 static thread_local bool roots_attention_recursive=false;
 static thread_local roots_rax_attention_stats roots_attention_stats{};
 static thread_local roots::rax2::kv_mesh::memo::Table roots_mesh_memo{};
@@ -113,7 +113,8 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
     // deliberately shape-specific and keeps other geometries scalar.
     const bool mma=roots_rax_attention_tma_mma_requested()||
         (roots_rax_attention_tma_mma_auto()&&roots::rax2::mesh_dispatch::mma_geometry(p.dk,p.heads,p.key_heads));
-    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan,mma);
+    const bool use_tma=requested&&mesh::tma::prepare(p,tma_plan,mma,
+        roots_rax_attention_value_early()?2048u:4096u);
     if(use_tma&&roots_rax_attention_tma_residency_requested()){
         tma_plan.key_residency=roots_kv_tma_residency(k);
         tma_plan.value_residency=roots_kv_tma_residency(v);
@@ -148,7 +149,7 @@ static int roots_rax_mesh_submit(ggml_backend_cuda_context& ctx,ggml_tensor* dst
         roots_mesh_memo:mesh::memo::Table{};
     // Disjoint segments of one query group execute on the serial stream.
     const auto row_cache=use_tma&&(table.records||trace)&&ctx.curr_stream_no==0?
-        roots_kv_vmm_row_cache(k,v,p,unsigned(p.heads/tma_plan.group)):mesh::memo::RowCache{};
+        roots_kv_vmm_row_cache(k,v,p,unsigned(p.heads/tma_plan.group),ctx.stream()):mesh::memo::RowCache{};
     for(int64_t row=0;row<q->ne[1];++row){
         p.query=static_cast<const char*>(q->data)+row*q->nb[1];
         p.mask=static_cast<const char*>(mask->data)+row*mask->nb[1];
