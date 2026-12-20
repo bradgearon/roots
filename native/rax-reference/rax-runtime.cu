@@ -1053,6 +1053,11 @@ ComputeCompileResult compile_compute_kernel(const RoutedPlan& p,bool indirect,
     return ComputeCompileResult::unavailable;
 #endif
 }
+void native_compute_report() noexcept {
+#if defined(ROOTS_RAX_NATIVE_CACHE)
+    native_cache::report();
+#endif
+}
 const char* native_cache_take_executable() noexcept {
 #if defined(ROOTS_RAX_NATIVE_CACHE)
     const auto* result=native_cache::last_executable;
