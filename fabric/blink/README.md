@@ -116,3 +116,20 @@ compositor benchmark. No Windows CUDA/D3D12 run has been performed here.
 The long-term target is not merely an accelerated canvas: it is reactive,
 GPU-resident page regions with Blink-compatible semantics. No speedup for
 ordinary sites is claimed by this initial branch.
+
+## 6. Native visible surface
+
+The same CMake build includes roots-blink-surface.exe. Launch:
+
+    .\build\blink-interop\Release\roots-blink-surface.exe
+
+CUDA writes an animated 1280x720 RGBA texture. Each of three shared textures
+has a D3D12 fence and matching swap-chain backbuffer. D3D12 waits on the
+producer fence, copies the GPU texture into the backbuffer and presents with
+vsync. There is no CPU pixel generation, readback or upload in this path.
+There is one GPU texture copy and a bounded host wait on slot reuse.
+The console reports successful non-occluded Present calls/sec, not measured
+display refresh or presentation feedback. Close the window to stop.
+This proves the intended resource handoff outside Chromium; the executable
+has not been compiled or validated on Windows here. The browser still does
+not import these textures.
