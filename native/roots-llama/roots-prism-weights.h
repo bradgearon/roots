@@ -15,10 +15,39 @@ static inline int roots_prism_code(const uint8_t *p, unsigned type, unsigned j) 
     else { b = 24+(j-120)%2; digit = (j-120)/2; }
     return (int)(((unsigned)(uint8_t)(p[b]*powers[digit])*3)>>8)-1;
 }
+// Decode little-endian IEEE binary16 without the public GGML conversion
+// symbol (ggml.c deliberately poisons that name). This header is also
+// included by the CPU backend and the CUDA host-side reference tests.
+static inline float roots_prism_fp16_to_float(uint16_t h) {
+    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    const uint32_t exponent = ((uint32_t)h >> 10) & 31u;
+    uint32_t fraction = (uint32_t)h & 0x3ffu;
+    uint32_t bits;
+    if (exponent == 0) {
+        if (fraction == 0) {
+            bits = sign;
+        } else {
+            uint32_t e = 113u;
+            while ((fraction & 0x400u) == 0) {
+                fraction <<= 1;
+                --e;
+            }
+            bits = sign | (e << 23) | ((fraction & 0x3ffu) << 13);
+        }
+    } else if (exponent == 31u) {
+        // Preserve infinity and NaN payload, including sign.
+        bits = sign | 0x7f800000u | (fraction << 13);
+    } else {
+        bits = sign | ((exponent + 112u) << 23) | (fraction << 13);
+    }
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
 static inline float roots_prism_scale(const uint8_t *p, unsigned type) {
-    ggml_fp16_t h;
-    memcpy(&h, p+(type==143?26:0), sizeof(h));
-    return ggml_fp16_to_fp32(h);
+    const uint8_t *q = p + (type == 143 ? 26 : 0);
+    const uint16_t h = (uint16_t)((uint16_t)q[0] | ((uint16_t)q[1] << 8));
+    return roots_prism_fp16_to_float(h);
 }
 static inline void roots_prism_to_float(const void *src, float *dst, int64_t n, unsigned type) {
     const unsigned bytes=type==143?28:34;
