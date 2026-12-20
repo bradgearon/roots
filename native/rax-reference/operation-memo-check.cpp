@@ -138,13 +138,30 @@ int main()try{
             // after a cold streak, even late in a long generation.
             need(live_admission_mode(false)==0);
             for(unsigned token=0;token<8192;++token)
-                need(live_admission_mode(true)==preserve_admission);
-            // Admission consumes empty slots only, even after a restart.
-            need(miss_admission(live_admission_mode(true),3,4)==3);
-            need(miss_admission(live_admission_mode(true),4,4)==4);
+                need(live_admission_mode(true)==prefill_admission);
+            // Same admission for prompt and decode; no hash-priority
+            // gate for a cold replacement, but actual repeated/observed
+            // work cannot be evicted.
+            need(adaptive_slot(b,4,4,3,scores,1,true)==3);
+            need(adaptive_slot(b,4,4,4,scores,1,true)==1);
+            for(auto& score:scores)score=observed_bit|1;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==4);
+            scores[2]=age_step|20;
+            need(adaptive_slot(b,4,4,4,scores,1,true)==2);
             // Grow on measured occupancy, preserving RAM headroom.
             need(growth_slots(556,4000,43368,43368)==2224);
-            need(growth_slots(556,1500,43368,43368)==1500);
+            need(growth_slots(556,1500,43368,43368)==1112);
+            // Every possible probe displacement stays reachable and
+            // congruent with the source position after 556 -> 2224.
+            for(unsigned hash=0;hash<556*4;++hash){
+                const auto home=bucket(hash,556),next=bucket(hash,2224);
+                for(unsigned way=0;way<probe_width(home,556,preserve_admission);++way){
+                    const auto old=probe_slot(home,way,556);
+                    const auto dest=aligned_growth_slot(hash,old,556,2224);
+                    need(dest==probe_slot(next,way,2224)&&dest%556==old);
+                }
+            }
+            need(aligned_growth_slot(0,33,556,2224)==2224);
             need(growth_slots(556,4000,32525,43368)==556);
             need(growth_slots(556,4000,32526,43368)==2224);
             need(growth_slots(556,555,43368,43368)==556);

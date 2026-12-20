@@ -410,6 +410,27 @@ public:
         std::uint32_t valid=0;if(data.size()>=4)std::memcpy(&valid,data.data(),4);
         return valid!=0;
     }
+    // Use the same validated header and file handle as the real restore.
+    // A sparse missing index tail is empty; an unreadable present index
+    // is an explicit error, never a silently empty inventory.
+    struct OperationInventory{std::uint64_t indexed=0,readable=0;};
+    OperationInventory operation_inventory(){
+        OperationInventory result;
+        const auto bytes=file_.size();
+        const auto present=bytes>h_[6]?bytes-h_[6]:0;
+        const auto available=std::min(h_[2],present/8);
+        if(available<h_[2]&&present%8)
+            throw std::runtime_error("RAX operation inventory truncated index word");
+        std::array<std::uint64_t,4096> block{};
+        for(std::uint64_t at=0;at<available;){
+            const auto n=std::min<std::uint64_t>(block.size(),available-at);
+            if(!file_.read(h_[6]+at*8,block.data(),std::size_t(n)*8))
+                throw std::runtime_error("RAX operation inventory unreadable index");
+            for(std::uint64_t i=0;i<n;++i)result.indexed+=block[i]!=0;
+            result.readable+=n;at+=n;
+        }
+        return result;
+    }
     bool packaged()const noexcept{return packaged_;}
     std::uint64_t source_offset()const noexcept{return source_offset_;}
     std::size_t kv_entries()const{return kv_.size();}

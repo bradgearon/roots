@@ -294,7 +294,7 @@ int main()try{
     // changing its model identity, or mutating the source archive.
     {
         namespace om=roots::rax2::operation_memo;
-        constexpr unsigned nx=8,ni=2,ny=4,old_slots=16,new_slots=64,layers=2;
+        constexpr unsigned nx=8,ni=2,ny=4,old_slots=556,new_slots=2224,layers=2;
         const auto words=om::record_words(nx,ni,ny),stride=words*4;
         const auto root=dir/"owner-growth";
         const persist::OperationOwnerRef source{std::string(64,'e'),old_slots,std::string(64,'f')};
@@ -305,20 +305,24 @@ int main()try{
             persist::IndexedArchive old(old_path,layers*old_slots,stride,0,0,source.identity,1234);
             for(unsigned layer=0;layer<layers;++layer){
                 std::vector<std::uint32_t> table(old_slots*words);
-                for(unsigned k=0;k<old_slots;++k){
+                unsigned inserted=0;
+                for(unsigned k=0;inserted<old_slots&&k<old_slots*100;++k){
                     std::uint32_t x[nx]={k,layer,2,3,4,5,6,7},ids[ni]={1,2};
                     std::vector<std::uint32_t> record(words);
                     record[0]=om::fingerprint(x,nx,ids,ni);
                     for(unsigned i=0;i<nx+ni;++i)record[i+1]=om::key_word(x,nx,ids,i);
                     for(unsigned i=0;i<ny;++i)record[1+nx+ni+i]=layer*100+k*4+i;
                     unsigned dest=0;
-                    need(om::import_record(table.data(),old_slots,words,record.data(),nx,ni,dest,om::preserve_admission));
+                    if(!om::import_record(table.data(),old_slots,words,record.data(),nx,ni,dest,om::preserve_admission))continue;
                     persist::Bytes data(stride);std::memcpy(data.data(),record.data(),stride);
                     old.operation(layer*old_slots+dest,data);
-                    expected.push_back(std::move(record));
+                    expected.push_back(std::move(record));++inserted;
                 }
+                need(inserted==old_slots);
             }
             old.flush();
+            const auto inventory=old.operation_inventory();
+            need(inventory.indexed==layers*old_slots&&inventory.readable==layers*old_slots);
         }
         const std::vector<std::pair<unsigned,unsigned>> geometry(layers,{nx,ni});
         const auto grown=persist::grow_operation_owner(root,source,new_slots,layers,stride,geometry,0,1234);
