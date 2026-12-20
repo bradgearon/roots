@@ -45,14 +45,7 @@ __device__ __forceinline__ int code4(const uint8_t* p,unsigned j) {
     return int(__vsub4(q,0x01010101u));
 }
 
-static __global__ void pack(const float* x,Activation* a,int groups,int columns,
-                            const uint32_t* hit) {
-    if(hit&&hit[0])return;
-    const int lane=threadIdx.x&31;
-    const int group=blockIdx.x*4+(threadIdx.x>>5);
-    const int col=blockIdx.y;
-    if(group>=groups||col>=columns)return;
-    const float v=x[(size_t(col)*groups+group)*32+lane];
+static __device__ __forceinline__ void pack_lane(float v,Activation& dst,int lane) {
     float m=fabsf(v);
     for(int d=16;d;d>>=1)m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,d));
     const float d=m/127.f;
@@ -62,46 +55,108 @@ static __global__ void pack(const float* x,Activation* a,int groups,int columns,
     const unsigned b1=__shfl_xor_sync(0xffffffffu,b,1);
     const unsigned b2=__shfl_xor_sync(0xffffffffu,b,2);
     const unsigned b3=__shfl_xor_sync(0xffffffffu,b,3);
-    auto& dst=a[size_t(col)*groups+group];
     if((lane&3)==0)dst.q[lane/4]=int(b|(b1<<8)|(b2<<16)|(b3<<24));
     if(!lane)dst.d=d;
 }
+static __global__ void pack(const float* x,Activation* a,int groups,int columns,const uint32_t* hit) {
+    if(hit&&hit[0])return;
+    const int lane=threadIdx.x&31,group=blockIdx.x*4+(threadIdx.x>>5),col=blockIdx.y;
+    if(group>=groups||col>=columns)return;
+    pack_lane(x[(size_t(col)*groups+group)*32+lane],a[size_t(col)*groups+group],lane);
+}
+// Same butterfly ordering and pre-scaling as the pinned CUDA FWHT.
+// Also materialize the float output for other graph consumers and exact memo keys.
+template<int N>
+static __global__ void fwht_pack(const float* x,float* y,Activation* a,int64_t count,float norm) {
+    const int lane=threadIdx.x&31;
+    const int64_t row=int64_t(blockIdx.x)*4+(threadIdx.x>>5);
+    if(row>=count)return;
+    constexpr int L=N/32;
+    float reg[L];
+#pragma unroll
+    for(int i=0;i<L;++i)reg[i]=x[row*N+i*32+lane]*norm;
+#pragma unroll
+    for(int h=1;h<32;h*=2){
+#pragma unroll
+        for(int i=0;i<L;++i){
+            float v=reg[i],other=__shfl_xor_sync(0xffffffffu,v,h);
+            reg[i]=(lane&h)?other-v:v+other;
+        }
+    }
+#pragma unroll
+    for(int step=1;step<L;step*=2){
+#pragma unroll
+        for(int j=0;j<L;j+=2*step){
+#pragma unroll
+            for(int k=0;k<step;++k){
+                float u=reg[j+k],v=reg[j+k+step];
+                reg[j+k]=u+v;reg[j+k+step]=u-v;
+            }
+        }
+    }
+#pragma unroll
+    for(int i=0;i<L;++i){
+        y[row*N+i*32+lane]=reg[i];
+        pack_lane(reg[i],a[row*L+i],lane);
+    }
+}
+static __device__ __forceinline__ void prefetch_next(const uint8_t* next,size_t size) {
+#if __CUDA_ARCH__ >= 700
+    // One bounded 128-byte-strided prefix, no global synchronization.
+    const size_t line=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(next&&blockIdx.y==0&&line<size/128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(next+line*128));
+#endif
+}
 
-template<unsigned Type>
+template<unsigned Type,int Tile=1>
 static __global__ void project(const uint8_t* weights,const Activation* a,float* y,
-                               int blocks,int rows,int columns,const uint32_t* hit) {
+                               int blocks,int rows,int columns,const uint32_t* hit,
+                               const uint8_t* next=nullptr,size_t next_bytes=0) {
+    prefetch_next(next,next_bytes);
     if(hit&&hit[0])return;
     const int lane=threadIdx.x&31;
-    const int row=blockIdx.x*4+(threadIdx.x>>5),col=blockIdx.y;
+    const int row=blockIdx.x*4+(threadIdx.x>>5),col=blockIdx.y*Tile;
     if(row>=rows||col>=columns)return;
     constexpr int bytes=Type==143?28:34;
     const auto* w=weights+size_t(row)*blocks*bytes;
-    const auto* x=a+size_t(col)*blocks*4;
-    float result=0.f;
-    // A lane owns one compressed K block. No global expanded weights.
+    float result[Tile]={};
+    // Keep each K block and its decoded codes resident across a small
+    // token tile. Each output keeps the original accumulation order.
     for(int b=lane;b<blocks;b+=32) {
         const auto* p=w+size_t(b)*bytes;
-        float sum=0.f;
+        float sum[Tile]={};
 #pragma unroll
         for(unsigned g=0;g<4;++g) {
-            int dot=0;
+            int dot[Tile]={};
 #pragma unroll
             for(unsigned j=0;j<8;++j) {
                 const int u=code4<Type>(p,g*32+j*4);
-                const int v=x[b*4+g].q[j];
+#pragma unroll
+                for(int t=0;t<Tile;++t)if(col+t<columns){
+                    const auto& x=a[(size_t(col+t)*blocks+b)*4+g];
+                    const int v=x.q[j];
 #if __CUDA_ARCH__ >= 610
-                dot=__dp4a(u,v,dot);
+                    dot[t]=__dp4a(u,v,dot[t]);
 #else
-                for(unsigned k=0;k<4;++k)
-                    dot+=int(int8_t(unsigned(u)>>(8*k)))*int(int8_t(unsigned(v)>>(8*k)));
+                    for(unsigned k=0;k<4;++k)
+                        dot[t]+=int(int8_t(unsigned(u)>>(8*k)))*int(int8_t(unsigned(v)>>(8*k)));
 #endif
+                }
             }
-            sum=fmaf(float(dot),x[b*4+g].d,sum);
+#pragma unroll
+            for(int t=0;t<Tile;++t)if(col+t<columns)
+                sum[t]=fmaf(float(dot[t]),a[(size_t(col+t)*blocks+b)*4+g].d,sum[t]);
         }
-        result=fmaf(scale(p,Type),sum,result);
+        const float d=scale(p,Type);
+#pragma unroll
+        for(int t=0;t<Tile;++t)result[t]=fmaf(d,sum[t],result[t]);
     }
-    for(int d=16;d;d>>=1)result+=__shfl_down_sync(0xffffffffu,result,d);
-    if(!lane)y[size_t(col)*rows+row]=result;
+#pragma unroll
+    for(int t=0;t<Tile;++t){
+        for(int d=16;d;d>>=1)result[t]+=__shfl_down_sync(0xffffffffu,result[t],d);
+        if(!lane&&col+t<columns)y[size_t(col+t)*rows+row]=result[t];
+    }
 }
 
 template<unsigned Type>
@@ -117,6 +172,10 @@ static __global__ void rows(const uint8_t* w,const int32_t* ids,float* y,int blo
     y[t]=scale(p,Type)*code(p,Type,j%128);
 }
 } // namespace roots_prism_cuda
+#include "fwht.cuh"
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 bool roots_prism_matrix_shape(const ggml_tensor* w,const ggml_tensor* x,const ggml_tensor* y) {
     return roots_stock_prism_type(w->type)&&w->ne[0]>0&&w->ne[0]%128==0&&
@@ -127,23 +186,115 @@ bool roots_prism_matrix_shape(const ggml_tensor* w,const ggml_tensor* x,const gg
         ggml_is_contiguous(w)&&ggml_is_contiguous(x)&&ggml_is_contiguous(y);
 }
 
+static bool roots_prism_flag(const char* name,bool fallback) {
+    const char* v=std::getenv(name);return v?std::strcmp(v,"1")==0:fallback;
+}
+static void roots_prism_project_prepared(ggml_backend_cuda_context& ctx,const ggml_tensor* w,
+    const ggml_tensor* x,ggml_tensor* y,const roots_prism_cuda::Activation* a,
+    roots_stock_memo_binding binding,const ggml_tensor* next) {
+    const int blocks=int(w->ne[0]/128),nr=int(w->ne[1]),nc=int(x->ne[1]);
+    const auto* hit=binding.id?binding.view.state:nullptr;
+    const auto* prefetch=next?static_cast<const uint8_t*>(next->data):nullptr;
+    const size_t prefetch_bytes=next?std::min<size_t>(ggml_nbytes(next),256*1024):0;
+    const bool tiled=nc>1&&roots_prism_flag("ROOTS_RAX_PRISM_TILED",true);
+    const auto stream=ctx.stream();
+    const auto* weights=static_cast<const uint8_t*>(w->data);
+    auto* out=static_cast<float*>(y->data);
+    if(tiled){
+        const dim3 grid((nr+3)/4,(nc+1)/2);
+        if(unsigned(w->type)==143)
+            roots_prism_cuda::project<143,2><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+        else
+            roots_prism_cuda::project<142,2><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+    }else{
+        const dim3 grid((nr+3)/4,nc);
+        if(unsigned(w->type)==143)
+            roots_prism_cuda::project<143><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+        else
+            roots_prism_cuda::project<142><<<grid,128,0,stream>>>(weights,a,out,blocks,nr,nc,hit,prefetch,prefetch_bytes);
+    }
+    CUDA_CHECK(cudaPeekAtLastError());
+    roots_stock_memo_finish(binding,x,y,stream);
+}
+
 bool roots_prism_mul_mat(ggml_backend_cuda_context& ctx,const ggml_tensor* w,const ggml_tensor* x,ggml_tensor* y) {
     if(!roots_prism_matrix_shape(w,x,y))return false;
-    const int blocks=int(w->ne[0]/128),nr=int(w->ne[1]),nc=int(x->ne[1]);
+    const int blocks=int(w->ne[0]/128),nc=int(x->ne[1]);
     const auto binding=roots_stock_memo_begin(ctx,w,x,nullptr,y,false);
     const auto* hit=binding.id?binding.view.state:nullptr;
     ggml_cuda_pool_alloc<roots_prism_cuda::Activation> activation(ctx.pool());
     auto* a=activation.alloc(size_t(blocks)*4*nc);
-    auto stream=ctx.stream();
-    roots_prism_cuda::pack<<<dim3(blocks,nc),128,0,stream>>>(static_cast<const float*>(x->data),a,blocks*4,nc,hit);
+    roots_prism_cuda::pack<<<dim3(blocks,nc),128,0,ctx.stream()>>>(static_cast<const float*>(x->data),a,blocks*4,nc,hit);
     CUDA_CHECK(cudaPeekAtLastError());
-    if(unsigned(w->type)==143)
-        roots_prism_cuda::project<143><<<dim3((nr+3)/4,nc),128,0,stream>>>(static_cast<const uint8_t*>(w->data),a,static_cast<float*>(y->data),blocks,nr,nc,hit);
-    else
-        roots_prism_cuda::project<142><<<dim3((nr+3)/4,nc),128,0,stream>>>(static_cast<const uint8_t*>(w->data),a,static_cast<float*>(y->data),blocks,nr,nc,hit);
-    CUDA_CHECK(cudaPeekAtLastError());
-    roots_stock_memo_finish(binding,x,y,stream);
+    roots_prism_project_prepared(ctx,w,x,y,a,binding,nullptr);
     return true;
+}
+
+// Claim only a contiguous, serial run of independent projections whose
+// input storage and geometry match. No pointer-keyed cache across graph
+// nodes/steps, and no skipped producer or unmaterialized graph result.
+int roots_prism_try_group(ggml_backend_cuda_context& ctx,ggml_tensor* const* nodes,int count) {
+    if(count<2||ctx.curr_stream_no!=0||!roots_prism_flag("ROOTS_RAX_PRISM_SHARED_PREP",true))return 0;
+    auto* first=nodes[0];
+    if(first->op!=GGML_OP_MUL_MAT||!first->src[0]||!first->src[1])return 0;
+    const auto bt=ggml_backend_cuda_buffer_type(ctx.device);
+    auto resident=[&](const ggml_tensor* t){return t&&t->data&&t->buffer&&ggml_backend_buffer_get_type(t->buffer)==bt;};
+    bool fwht=false;
+    int begin=0;
+    if(!roots_stock_prism_type(first->src[0]->type)){
+        if(!roots_prism_flag("ROOTS_RAX_PRISM_FUSED_FWHT",true)||!ggml_cuda_op_mul_mat_use_fwht(first))return 0;
+        const auto n=first->ne[0];
+        if((n!=64&&n!=128&&n!=256&&n!=512)||first->src[1]->type!=GGML_TYPE_F32||
+           !resident(first)||!resident(first->src[1])||roots_stock_overlap(first,first->src[1]))return 0;
+        fwht=true;begin=1;
+        // Contiguous reshape/view nodes may name the same transformed buffer.
+        while(begin<count&&begin<4&&(nodes[begin]->op==GGML_OP_RESHAPE||nodes[begin]->op==GGML_OP_VIEW)&&
+              nodes[begin]->data==first->data&&ggml_nbytes(nodes[begin])==ggml_nbytes(first))++begin;
+        if(begin==count||begin==4)return 0;
+    }
+    auto* p=nodes[begin];
+    if(p->op!=GGML_OP_MUL_MAT||!p->src[0]||!p->src[1]||!roots_prism_matrix_shape(p->src[0],p->src[1],p))return 0;
+    const auto* x=p->src[1];
+    if(fwht&&(x->data!=first->data||ggml_nbytes(x)!=ggml_nbytes(first)))return 0;
+    int end=begin;
+    for(;end<count&&end<begin+4;++end){
+        auto* y=nodes[end];const auto* w=y->src[0];const auto* v=y->src[1];
+        if(y->op!=GGML_OP_MUL_MAT||!(y->flags&GGML_TENSOR_FLAG_COMPUTE)||!w||!v||
+           !roots_prism_matrix_shape(w,v,y)||!resident(w)||!resident(v)||!resident(y)||
+           ggml_backend_buffer_get_usage(w->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS||w->view_src||
+           v->data!=x->data||!ggml_are_same_shape(v,x)||
+           roots_stock_overlap(w,y)||roots_stock_overlap(x,y))break;
+        bool alias=false;
+        for(int j=begin;j<end;++j)
+            alias|=roots_stock_overlap(nodes[j],y)||roots_stock_overlap(nodes[j],w)||roots_stock_overlap(nodes[j]->src[0],y);
+        if(alias)break;
+    }
+    if(end==begin||(!fwht&&end-begin<2))return 0;
+    const int blocks=int(x->ne[0]/128),nc=int(x->ne[1]);
+    ggml_cuda_pool_alloc<roots_prism_cuda::Activation> activation(ctx.pool());
+    auto* a=activation.alloc(size_t(blocks)*4*nc);
+    const auto stream=ctx.stream();
+    if(fwht){
+        const auto* in=static_cast<const float*>(first->src[1]->data);
+        auto* out=static_cast<float*>(first->data);
+        const int n=int(first->ne[0]);const int64_t nrows=ggml_nelements(first)/n;
+        if(nrows<=0||nrows>int64_t(INT_MAX)*4)return 0;
+        const dim3 grid(unsigned((nrows+3)/4));const float norm=1.f/sqrtf(float(n));
+        switch(n){
+            case 64:roots_prism_cuda::fwht_pack<64><<<grid,128,0,stream>>>(in,out,a,nrows,norm);break;
+            case 128:roots_prism_cuda::fwht_pack<128><<<grid,128,0,stream>>>(in,out,a,nrows,norm);break;
+            case 256:roots_prism_cuda::fwht_pack<256><<<grid,128,0,stream>>>(in,out,a,nrows,norm);break;
+            case 512:roots_prism_cuda::fwht_pack<512><<<grid,128,0,stream>>>(in,out,a,nrows,norm);break;
+        }
+    }else roots_prism_cuda::pack<<<dim3(blocks,nc),128,0,stream>>>(static_cast<const float*>(x->data),a,blocks*4,nc,nullptr);
+    CUDA_CHECK(cudaPeekAtLastError());
+    const bool prefetch=roots_prism_flag("ROOTS_RAX_PRISM_PREFETCH",false);
+    for(int j=begin;j<end;++j){
+        auto* y=nodes[j];const auto* w=y->src[0];const auto* v=y->src[1];
+        auto binding=roots_stock_memo_begin(ctx,w,v,nullptr,y,false);
+        roots_prism_project_prepared(ctx,w,v,y,a,binding,prefetch&&j+1<end?nodes[j+1]->src[0]:nullptr);
+    }
+    return end-1; // graph loop skips this many additional nodes
 }
 
 bool roots_prism_rows_shape(const ggml_tensor* y) {
