@@ -1,5 +1,6 @@
 #pragma once
 #include "live-moe-runtime.h"
+#include "rax-command-options.h"
 #include "rax-chat-template.h"
 #include "prompt-memo.h"
 #include "dense-model-owner.h"
@@ -183,7 +184,7 @@ public:
     // Declared before the context so the chain survives graph destruction.
 };
 inline bool recursive_attention_requested(){
-    const auto* setting=std::getenv("ROOTS_RAX_ATTENTION");
+    const auto* setting=roots::rax2::command::get("--attention");
     if(!setting||!*setting||std::string_view(setting)=="stock")return false;
     if(std::string_view(setting)=="recursive"||std::string_view(setting)=="mesh")return true;
     throw std::invalid_argument("ROOTS_RAX_ATTENTION must be stock, recursive or mesh");
@@ -193,6 +194,8 @@ struct Completion {
     std::string content;
     unsigned prompt_tokens=0,decoded_tokens=0,prefill_batch_tokens=0,prefill_batches=0;
     unsigned knowledge_events=0,knowledge_tokens=0,knowledge_rejected=0,knowledge_pending=0,knowledge_reserved=0;
+    unsigned meow_thoughts=0,meow_thought_tokens=0,meow_thought_kv=0,meow_observed=0,meow_budget=0,meow_associations=0;
+    double meow_thought_ms=0;
     double knowledge_feed_ms=0,knowledge_checkpoint_ms=0;
     unsigned knowledge_batch_tokens=0,knowledge_batches=0;
     bool native_evidence_batch=false;
@@ -302,7 +305,7 @@ class ResidentModel {
     // The owner outlives all ggml KV buffer views and physical mappings.
     // The request is immutable for the model lifetime, including context recreation.
     const bool elastic_kv_requested_=[]{
-        const auto* setting=std::getenv("ROOTS_RAX_KV_VMM");
+        const auto* setting=roots::rax2::command::get("--elastic-kv");
         return setting&&std::string_view(setting)=="1";
     }();
     std::unique_ptr<roots_kv_vmm_owner,decltype(&roots_kv_vmm_destroy)> kv_owner_{nullptr,roots_kv_vmm_destroy};
@@ -333,6 +336,8 @@ class ResidentModel {
     unsigned capacity_=0,nv_=0;
     unsigned threads_,batch_threads_;
     unsigned dense_requested_threads_=0,dense_prefill_width_=1;
+    unsigned routed_prefill_width_=1;
+    bool routed_prefill_qualified_=false;
     bool dense_prefill_qualified_=false,native_evidence_batch_qualified_=false;
     bool native_evidence_batch_trial_=false;
     const char* dense_startup_phase_="initializing";
@@ -447,7 +452,7 @@ class ResidentModel {
     void probe_chat_template(){
         // Raw CLI execution needs neither a Jinja render nor a synthetic chat
         // prompt at startup. The HTTP chat service retains its capability probe.
-        if(const auto* skip=std::getenv("ROOTS_RAX_SKIP_CHAT_PROBE");skip&&std::string_view(skip)=="1")return;
+        if(const auto* skip=roots::rax2::command::get("--skip-chat-probe");skip&&std::string_view(skip)=="1")return;
         // Advertise the actual embedded template; render the user's real
         // conversation on demand. Synthetic render/tokenization is only
         // useful in the explicitly requested diagnostic run.
@@ -486,11 +491,11 @@ class ResidentModel {
         namespace persist=roots::rax2::persist;
         namespace fs=std::filesystem;
         if(memo_||!slots||!catalog_.ready_memo)return;
-        const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const auto* package=roots::rax2::command::get("--persist-archive");
         if(package&&*package)return;
         const auto identity_start=Clock::now();
         std::uint64_t source_scan_bytes=0;
-        const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+        const auto* dir=roots::rax2::command::get("--persist-dir");
         if(dir&&(!*dir||std::string_view(dir)=="0"))return;
         if(dir&&*dir)operation_owner_root_=fs::path(dir);
         else if(const auto* local=std::getenv("LOCALAPPDATA"))
@@ -513,14 +518,12 @@ class ResidentModel {
         if(roots_rax_attention_mesh_enabled())arithmetic<<"|attention="<<roots_rax_attention_mesh_identity();
         else if(roots_rax_attention_enabled())arithmetic<<"|attention=recursive-v2-parallel";
         const auto suffix=arithmetic.str();
-        // Keep the existing owner locator independent of build/driver
-        // changes. Archive identity and capacity remain pinned.
+        // Locate the owner independently of build/driver changes. A
+        // compatibility mismatch must be explicit, never a cache fork.
         std::ostringstream geometry_key;
         geometry_key<<"RAX-OPERATION-OWNER-V3|"<<predictive<<'|'<<stride;
         for(const auto& spec:catalog_.specs)geometry_key<<'|'<<spec.name<<':'<<spec.offset<<':'<<spec.weight_bytes;
         const auto locator=persist::routing_identity(file_key,geometry_key.str(),"owner-v3");
-        // The former build fingerprint field now identifies the record
-        // schema. Existing V1 payloads retain their archive identity.
         const auto schema=persist::routing_identity(file_key,geometry_key.str(),"RAX-INDEXED-OPERATION-RECORDS-V1");
         const auto owner_dir=operation_owner_root_/"operation-owner-v3"/locator;
         fs::create_directories(owner_dir);
@@ -530,14 +533,29 @@ class ResidentModel {
         // Recovery is deliberately explicit: old opaque archive IDs
         // cannot prove model/build compatibility from file size alone.
         // Only a user-selected known-good archive can override the pin.
-        if(const auto* reuse=std::getenv("ROOTS_RAX_REUSE_ARCHIVE");reuse&&*reuse){
+        if(const auto* reuse=roots::rax2::command::get("--reuse-archive");reuse&&*reuse){
             const fs::path candidate(reuse);
             const auto slot_name=candidate.parent_path().filename().string();
-            need(slot_name.starts_with("slots-"),"ROOTS_RAX_REUSE_ARCHIVE requires an operation slots-N/model.rax archive");
-            chosen={candidate.parent_path().parent_path().filename().string(),
-                decimal(std::string_view(slot_name).substr(6),1,UINT32_MAX)};
+            need(candidate.filename()=="model.rax"&&fs::is_regular_file(candidate),"--reuse-archive requires an existing model.rax");
+            if(slot_name.starts_with("slots-")){
+                chosen={candidate.parent_path().parent_path().filename().string(),
+                    decimal(std::string_view(slot_name).substr(6),1,UINT32_MAX)};
+            }else{
+                // Pre-capacity-family layout: obtain the slot count from
+                // the v1 header, not from the length of the archive.
+                persist::IndexedArchive::Header h{};
+                std::ifstream f(candidate,std::ios::binary);
+                const auto projections=catalog_.specs.size();
+                need(bool(f.read(reinterpret_cast<char*>(h.data()),sizeof(h)))&&
+                    h[0]==persist::IndexedArchive::magic&&h[1]==1&&
+                    h[22]==persist::checksum(h.data(),sizeof(h)-8)&&
+                    projections&&h[2]&&h[2]%projections==0&&h[2]/projections<=UINT32_MAX&&
+                    h[3]==stride&&h[4]==0&&h[13]==catalog_.file_bytes,
+                    "legacy operation archive layout does not match this model");
+                chosen={slot_name,unsigned(h[2]/projections)};
+            }
             need(fs::is_regular_file(candidate)&&fs::equivalent(candidate,persist::operation_archive_path(operation_owner_root_,chosen)),
-                "ROOTS_RAX_REUSE_ARCHIVE must identify an existing archive under the configured cache root");
+                "--reuse-archive must identify an existing archive under the configured cache root");
             operation_owner_explicit_=true;
             std::cout<<"rax_operation_owner_override=yes user_selected_legacy_identity=yes path="<<candidate<<std::endl;
         }
@@ -550,32 +568,8 @@ class ResidentModel {
             chosen={schema,slots};
         }
         if(!chosen){
-            // Bootstrap against the original full-content identity so
-            // an existing cache is opened in place, not copied/rekeyed.
-            auto old_key=[&](unsigned archive_context){
-                std::ostringstream key;key<<"RAXPERSIST1|"<<selection<<'|'<<archive_context<<'|'<<threads_<<'|'<<batch_threads_
-                    <<'|'<<mp.n_gpu_layers<<"|0|"<<driver<<'|'<<version<<'|'<<props.major<<'|'<<props.minor<<'|'<<predictive;
-                key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
-                key<<suffix;return key.str();
-            };
-            // Honor the prior context-only alias when present.
-            const auto alias_id=persist::routing_identity(file_key,old_key(0),"operation-context-alias-v1|"+std::string(build));
-            const auto alias=operation_owner_root_/"operation-context-v1"/alias_id;
-            unsigned archive_context=context,prior_context=0;
-            std::error_code ec;
-            for(fs::directory_iterator it(alias,ec),end;!ec&&it!=end;it.increment(ec)){
-                const auto name=it->path().filename().string();
-                if(!name.starts_with("context-"))continue;
-                try{const auto n=decimal(std::string_view(name).substr(8),1,UINT32_MAX);
-                    if(!prior_context||n<prior_context)prior_context=n;
-                }catch(const std::exception&){}
-            }
-            if(prior_context)archive_context=prior_context;
-            source_scan_bytes=catalog_.file_bytes;
-            const auto id=persist::identity(*source_,catalog_.file_bytes,
-                old_key(archive_context)+"|operation-capacity-family-v1|kv=0",build);
             const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-            chosen=persist::find_operation_owner(operation_owner_root_,id,slots,catalog_.file_bytes,
+            chosen=persist::find_operation_owner(operation_owner_root_,schema,slots,catalog_.file_bytes,
                 catalog_.specs.size(),stride,geometry.profile_bytes());
             if(!chosen)chosen={schema,slots};
         }
@@ -687,9 +681,12 @@ class ResidentModel {
         if(legacy_metadata)
             std::cout<<"rax_operation_owner_metadata=legacy_schema_upgrade_pending archive="<<path<<std::endl;
         operation_owner_ref_=chosen;
+        const auto planned_slots=slots;
         slots=chosen.slots;
         std::cout<<"rax_operation_owner="<<(already_pinned?"pinned":"bootstrap")
             <<" archive_exists="<<(fs::is_regular_file(path)?"yes":"no")<<" slots_per_tensor="<<slots
+            <<" planned_slots_per_tensor="<<planned_slots<<" pinned_capacity_override="<<(slots!=planned_slots?"yes":"no")
+            <<" record_bytes="<<stride<<" mapped_bytes="<<bytes
             <<" locator="<<locator<<" owner_ref="<<(owner_dir/"owner.raxref")<<" path="<<path
             <<" source_scan_bytes="<<source_scan_bytes<<" identity_ms="<<elapsed(identity_start)<<std::endl;
 #endif
@@ -846,14 +843,16 @@ public:
         (void)policy::runtime_limits(limits_,rule_);
         cognition_model_=std::filesystem::u8path(path).filename().string();
         if(catalog_.fixed_resident()){
+            need(!roots::rax2::command::enabled("--accept-cache-upgrade")&&!roots::rax2::command::get("--reuse-archive"),
+                "cache upgrade/reuse currently applies to pinned routed operation archives only");
 #ifdef _WIN32
             // Open the immutable source before loading weights. Exact
             // records use full content identity, never the cheap route hint.
             // Initially opt in: full content hashing and archive restore
             // have not yet passed the dense startup throughput gate.
             if(const auto* enabled=std::getenv("ROOTS_RAX_DENSE_PERSIST");enabled&&std::string_view(enabled)=="1"){
-                const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-                const auto* budget=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+                const auto* dir=roots::rax2::command::get("--persist-dir");
+                const auto* budget=roots::rax2::command::get("--operation-memo-mib");
                 if((!dir||std::string_view(dir)!="0")&&(!budget||std::string_view(budget)!="0")){
                     try{
                         if(dir&&*dir)dense_persist_directory_=std::filesystem::u8path(dir)/"dense";
@@ -976,7 +975,7 @@ public:
             try{completed_early=early_backing.get();}
             catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
         }
-        if(const char* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB")){
+        if(const char* setting=roots::rax2::command::get("--prompt-memo-mib")){
             const auto limit=policy::parse_memo_mib(setting);
             need(limit<=SIZE_MAX,"prompt memo addressable extent");
             // The separate elastic snapshot owner is opened only after
@@ -984,8 +983,8 @@ public:
             if(limit&&!elastic_kv_requested_)memo_=std::make_unique<roots::rax2::prompt::MultiMemo>(std::size_t(limit));
         }
         {
-            const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
-            const auto* package=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+            const auto* setting=roots::rax2::command::get("--operation-memo-mib");
+            const auto* package=roots::rax2::command::get("--persist-archive");
             const bool automatic=catalog_.ready_memo&&!(package&&*package)&&
                 !roots::rax2::cognition::Trace::path()&&!roots::rax2::cognition::bridges::capture_enabled();
             // The default local owner measures headroom and retains a
@@ -1036,27 +1035,47 @@ public:
                         <<" available_ram_after_experts="<<available
                         <<" ram_pressure_limited="<<(catalog_.operation_memo_pressure_limited?"yes":"no")
                         <<" adaptive_allowance_bytes="<<allowance
+<<<<<<< HEAD
                         <<" growth_allowance_bytes="<<(measured_adaptive?available/2:0)
                         <<" budget_policy="<<(measured_adaptive?"bootstrap_then_occupancy_growth":"fixed_owner_bytes")
+=======
+                        <<" record_bytes="<<stride*4<<" projection_count="<<catalog_.specs.size()
+                        <<" resident_records_capacity="<<std::uint64_t(slots)*catalog_.specs.size()
+                        <<" budget_policy="<<(measured_adaptive?"adaptive_context_headroom":"fixed_owner_bytes")
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                         <<" lookup_policy=all_projections_all_tokens"<<std::endl;
                 }
             }else std::cout<<"rax_operation_memo_configured=no reason="<<(setting?"explicit_zero_budget":"not_applicable")<<std::endl;
         }
-        if(const auto* setting=std::getenv("ROOTS_RAX_PARTIAL_MEMO_MIB")){
+        if(roots::rax2::command::get("--reuse-archive"))
+            need(bool(operation_owner_ref_),"cache upgrade/reuse requires a selected routed operation owner (no prompt memo, disabled persistence or zero operation budget)");
+        if(const auto* setting=roots::rax2::command::get("--partial-memo-mib")){
             const auto budget=policy::parse_memo_mib(setting);
             need(budget<=SIZE_MAX,"partial memo addressable extent");
             if(!catalog_.compact&&!catalog_.heterogeneous&&!roots::rax2::cognition::Trace::path()&&
                 !roots::rax2::cognition::bridges::capture_enabled())
                 catalog_.partial_memo_budget=budget;
         }
-        capacity_=capacity;
+        // Archive geometry depends on the model vocabulary/context, not
+        // on a constructed llama context. Open the archive once, before
+        // the single overlapping expert/context startup below.
+        capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
+        nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
+        if(elastic_kv_requested_){
+            need(!memo_,"elastic KV retains device state directly; use --prompt-memo-mib 0");
+            kv_owner_.reset(roots_kv_vmm_create());
+            need(bool(kv_owner_),"Roots KV owner allocation");
+        }
+        if(const auto* width=roots::rax2::command::get("--routed-prefill-width");width&&*width)
+            routed_prefill_width_=decimal(width,1,32);
+        if(catalog_.compact)routed_prefill_width_=1;
         const auto archive_open_start=Clock::now();
         const char* prediction=std::getenv("ROOTS_RAX_CROSS_LAYER_PREDICT");
         const bool predictive=catalog_.elastic_workers&&!catalog_.heterogeneous&&prediction&&std::string_view(prediction)=="1";
         if(catalog_.ready_memo)ready_=std::make_unique<roots::rax2::ready::Groups>(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
 #ifdef _WIN32
-        const char* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
-        const char* explicit_archive=std::getenv("ROOTS_RAX_PERSIST_ARCHIVE");
+        const char* dir=roots::rax2::command::get("--persist-dir");
+        const char* explicit_archive=roots::rax2::command::get("--persist-archive");
         std::string default_dir;
         if(!dir&&(!explicit_archive||!*explicit_archive)){
             if(const auto* local=std::getenv("LOCALAPPDATA")){
@@ -1210,10 +1229,14 @@ public:
                     explicit_owner?std::filesystem::path(explicit_archive):std::filesystem::path{},
                     records?256ull*1024*1024:roots::rax2::persist::IndexedArchive::max_payload,restore_budget);
                 if(operation_owner_&&operation_owner_ref_){
+<<<<<<< HEAD
                     // Store has opened the existing header and geometry.
                     // Only metadata changes; no replay, extra restore
                     // pass, or build approval.
                     operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_||operation_owner_resized_);
+=======
+                    operation_owner_->pin(operation_owner_ref_,operation_owner_explicit_);
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                     std::cout<<"rax_operation_owner_pinned=yes build_independent=yes archive="<<persistent_->archive_path()<<std::endl;
                 }
                 if(!operation_alias.empty()){
@@ -1247,6 +1270,23 @@ public:
                 // Keep the actual filesystem path readable even when it
                 // contains spaces. The protocol status uses the hex key.
                 std::cout<<"rax_persistent_archive_path "<<persistent_->archive_path()<<std::endl;
+                // The mapped routed model owns the same live mesh archive
+                // and canonical IGF/Arc service as the dense model.
+                if(kv_owner_&&roots_rax_attention_mesh_enabled()&&dir&&*dir)try{
+                    const auto root=std::filesystem::path(dir);
+                    if(const auto* canonical=roots::rax2::command::get("--kv-canonical");
+                        canonical&&std::string_view(canonical)=="1")
+                        native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
+                    if(const auto* setting=roots::rax2::command::get("--segment-memo-mib");
+                        setting&&roots_rax_attention_tma_requested()){
+                        const auto bytes=policy::parse_memo_mib(setting);
+                        if(bytes&&bytes<=SIZE_MAX)
+                            segment_memo_=std::make_unique<roots::rax2::kv_mesh::memo::Archive>(root/"recursive-segments",id,std::size_t(bytes));
+                    }
+                    std::cout<<"rax_routed_mesh_services=yes canonical_index="<<(native_index_?"yes":"no")
+                        <<" segment_memo="<<(segment_memo_?"yes":"no")<<std::endl;
+                }catch(const std::exception& e){std::cerr<<"rax_routed_mesh_services=no reason="<<e.what()<<std::endl;}
+
             }catch(const std::exception& e){
                 persistent_.reset();
                 if(explicit_owner||operation_owner_ref_)throw; // never silently discard a selected/pinned archive
@@ -1282,17 +1322,12 @@ public:
             std::unique_ptr<WorkerBacking> backing=std::move(completed_early);
             if(!backing&&early_backing.valid()){
                 try{backing=early_backing.get();}
-                catch(const std::exception& e){
-                    std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;
-                }
+                catch(const std::exception& e){std::cerr<<"rax_early_expert_preload=no reason="<<e.what()<<std::endl;}
             }
             if(backing){
-                backing->attach_operation_memo(catalog_,persistent_.get());
+                backing->attach_operation_memo(catalog_,nullptr);
                 std::cout<<"rax_early_expert_preload=yes overlapped_core_load=yes wall_ms="<<elapsed(early_start)<<std::endl;
-                return {std::move(backing),elapsed(begin)};
-            }
-            backing=std::make_unique<WorkerBacking>(catalog_,source_,path,
-                routed_startup_verification_?nullptr:persistent_.get());
+            }else backing=std::make_unique<WorkerBacking>(catalog_,source_,path);
             return {std::move(backing),elapsed(begin)};
         };
         // The future is scoped to this constructor: on any failure its
@@ -1300,11 +1335,10 @@ public:
         std::future<BackingResult> pending;
         if(parallel)pending=std::async(std::launch::async,preload);
         const auto guard_start=Clock::now();
-        // Synthetic negative decode belongs to explicit diagnostics, not
-        // model startup. Real requests keep the scheduler's omission guard.
         if(routed_startup_verification_)guard_stock(loaded_.model.get());
         const double guard_ms=routed_startup_verification_?elapsed(guard_start):0.0;
         const auto context_start=Clock::now();
+<<<<<<< HEAD
         // Explicit opt-in during GPU validation; leave the proven fixed
         // context path unchanged for ordinary existing deployments.
         if(elastic_kv_requested_){
@@ -1316,12 +1350,13 @@ public:
             catalog_.routed_prefill_width);
         std::cout<<"rax_routed_prefill_configured=yes batch_width="<<catalog_.routed_prefill_width
             <<" execution=token_sliced_projection graph_retirement=batch"<<std::endl;
+=======
+        context_=make_context(loaded_.model.get(),capacity,threads_,batch_threads_,kv_owner_.get(),routed_prefill_width_);
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         if(kv_owner_){
             initialize_kv_owner(kv_owner_.get(),"paged_routed");
         }
         const double context_ms=elapsed(context_start);
-        capacity_=capacity;vocab_=llama_model_get_vocab(loaded_.model.get());
-        nv_=unsigned(llama_vocab_n_tokens(vocab_));need(nv_&&nv_<1000000,"resident vocabulary");
         const double load_ms=elapsed(start);
         const auto join_start=Clock::now();
         auto prepared=parallel?pending.get():preload();
@@ -1748,6 +1783,10 @@ private:
         if(sampler)std::cout<<"rax_sampling_backend="<<(backend_top_k?"graph_top_k":"host_top_k")
             <<" seed_owner=request candidate_limit="<<sampler->candidate_limit(nv_)<<std::endl;
         progress("prefill",position,input.size(),true);
+        // Commit the prompt's required pages once rather than repeatedly
+        // evicting experts at every 256-token logical boundary.
+        if(routed_prefill_qualified_&&executor&&input.size()>position+1)
+            grow_live_kv(executor,input.size());
         struct MemoWindowEnd{
             DenseMemo* memo;
             ~MemoWindowEnd(){if(memo)memo->set_window(false);}
@@ -1858,6 +1897,7 @@ private:
                 progress("prefill",position,input.size());
             }
         }
+<<<<<<< HEAD
         if(routed_batch){
             executor->memo_prefill(true);
             const auto batch_start=Clock::now();
@@ -1869,16 +1909,40 @@ private:
                 grow_live_kv(executor,position+count);
                 std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
                 hook.decode_batch(context_.get(),batch.data(),count);
+=======
+        if(routed_prefill_qualified_&&executor&&!observe&&(!knowledge||knowledge->steering())&&
+            !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()){
+            const std::size_t tail=use_memo&&memo_qualified_?2:1;
+            executor->memo_prefill(true);
+            // Leave final prompt token (and checkpoint boundary) serial.
+            // Every earlier batch is one causal sequence, not independent
+            // prompts, with the same omitted expert and attention hooks.
+            while(input.size()-position>=tail+routed_prefill_width_){
+                const auto count=routed_prefill_width_;
+                std::vector<Token> batch(input.begin()+position,input.begin()+position+count);
+                try{hook.decode_batch(context_.get(),batch.data(),count);}
+                catch(const RoutedBatchRejected& e){
+                    // A partly evaluated causal sequence is never replayed
+                    // into the same KV. Reset at the request boundary and
+                    // permit the next request through the serial route.
+                    routed_prefill_qualified_=false;
+                    std::cerr<<"rax_routed_prefill_disabled=yes reason="<<e.what()<<std::endl;
+                    throw RequestError("routed batch rejected; retry request using serial prefill");
+                }
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                 if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
                 position+=count;out.prefill_batch_tokens+=count;++out.prefill_batches;
                 progress("prefill",position,input.size());
             }
+<<<<<<< HEAD
             backend_top_k=backend_top_k_.configure(context_.get(),
                 compact_allowed?sampler->candidate_limit(nv_):0);
             std::cout<<"rax_routed_prefill_request=yes batch_width="<<epoch.routed_prefill_width
                 <<" batched_tokens="<<position-initial<<" batches="<<out.prefill_batches
                 <<" elapsed_ms="<<elapsed(batch_start)<<" sampling_backend="
                 <<(backend_top_k?"graph_top_k":"host_top_k")<<std::endl;
+=======
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         }
         while(position<input.size()){
             logits=feed(input[position]);
@@ -1896,18 +1960,32 @@ private:
         out.prefill_ms=elapsed(start);start=Clock::now();
         progress("decode",0,n,true);
         if(knowledge){out.knowledge_reserved=knowledge->reserve();out.knowledge_request=knowledge->id();}
+        namespace meow=roots::rax2::meow;
+        const bool autonomous=knowledge&&knowledge->steering()&&roots::rax2::command::enabled("--meow-think");
+        out.meow_budget=autonomous?meow::thought_budget(knowledge->reserve()):0;
+        const unsigned user_reserve=out.knowledge_reserved-out.meow_budget;
+        std::optional<meow::Controller> thinker;
+        std::vector<Token> thought_open,thought_close;
+        if(autonomous&&out.meow_budget){
+            thought_open=tokenize_knowledge("\n[Internal check: next step?]\n");
+            thought_close=tokenize_knowledge("\n[Continue without repetition.]\n");
+            if(!thought_open.empty()&&!thought_close.empty()&&
+                thought_open.size()+thought_close.size()+1<=out.meow_budget)
+                thinker.emplace(capacity_);
+        }
         auto ingest=[&]{
             if(!knowledge)return;
             // Previous decode has retired. The same model and KV owner
             // encode new evidence; no writes to in-flight GPU readers.
             for(const auto& payload:knowledge->take(unsigned(out.tokens.size()))){
-                auto ids=tokenize_knowledge(roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
-                if(ids.empty()||ids.size()>out.knowledge_reserved-out.knowledge_tokens){
+                auto ids=tokenize_knowledge(knowledge->steering()?roots::rax2::knowledge::user_frame(payload):
+                    roots::rax2::knowledge::frame(payload,knowledge->reconsider()));
+                if(ids.empty()||ids.size()>user_reserve-out.knowledge_tokens){
                     ++out.knowledge_rejected;continue;
                 }
                 const auto generated_before=out.tokens.size();
                 const auto timer=Clock::now();
-                const bool checkpoints=!executor&&use_memo&&memo_qualified_&&
+                const bool checkpoints=!knowledge->steering()&&!executor&&use_memo&&memo_qualified_&&
                     roots::rax2::knowledge::checkpoints_enabled();
                 if(knowledge->reconsider()){
                     // No already-streamed output is retracted. This mode is
@@ -1964,6 +2042,16 @@ private:
                     }
                 }
                 knowledge_history=std::move(extended);
+                if(knowledge->steering()){
+                    if(thinker)thinker->user(unsigned(out.tokens.size()));
+                    // The event is acknowledged only after all its tokens
+                    // have been decoded by the owning model thread.
+                    std::cout<<"rax_meow_applied sequence="<<payload.sequence
+                        <<" revision="<<position<<" origin="<<begin
+                        <<" activation="<<unsigned(payload.index.activation)
+                        <<" novelty="<<unsigned(payload.index.novelty)
+                        <<" priority="<<unsigned(payload.index.priority)<<std::endl;
+                }
                 out.knowledge_feed_ms+=elapsed(timer);out.knowledge_tokens+=unsigned(ids.size());
                 ++out.knowledge_events;
                 out.knowledge_receipts.push_back({payload.sequence,begin,ids.size(),generated_before,payload.digest});
@@ -1973,9 +2061,46 @@ private:
                     <<" generated_before="<<generated_before<<std::endl;
             }
         };
+        bool thought_boundary=false;
+        auto think=[&]{
+            if(!thinker||knowledge->pending())return;
+            const auto visible=unsigned(out.tokens.size());
+            const auto reason=thinker->trigger(visible,thought_boundary);
+            if(reason==meow::Trigger::none)return;
+            const auto remaining=out.meow_budget-out.meow_thought_kv;
+            const auto frame=thought_open.size()+thought_close.size();
+            if(remaining<=frame)return;
+            const auto count=unsigned(std::min<std::size_t>(12,remaining-frame));
+            const auto begin=position;
+            const auto started=Clock::now();
+            const auto state=thinker->state();
+            const auto origin=thinker->region();
+            thinker->fired(visible);
+            auto hidden=[&](Token token){
+                logits=feed(token);knowledge_history.push_back(token);++out.meow_thought_kv;
+            };
+            // Same model owner; no raw KV mutation. A pending user update
+            // interrupts optional sampling at the next retired token.
+            for(auto token:thought_open)hidden(token);
+            unsigned generated=0;
+            for(;generated<count&&!knowledge->pending();++generated){
+                const auto token=Token(top_finite(logits,nv_));
+                if(llama_vocab_is_eog(vocab_,token))break;
+                hidden(token);++out.meow_thought_tokens;
+            }
+            for(auto token:thought_close)hidden(token);
+            ++out.meow_thoughts;out.meow_thought_ms+=elapsed(started);
+            std::cout<<"rax_meow_thought event="<<out.meow_thoughts<<" reason="<<meow::trigger_name(reason)
+                <<" region="<<origin<<" origin="<<begin<<" revision="<<position
+                <<" activation="<<unsigned(state.activation)<<" novelty="<<unsigned(state.novelty)
+                <<" uncertainty="<<unsigned(state.uncertainty)<<" priority="<<unsigned(state.priority)
+                <<" relevance="<<unsigned(state.relevance)<<" related_region="<<thinker->related_region()
+                <<" sampled="<<generated<<" kv_tokens="<<position-begin<<std::endl;
+        };
         for(unsigned i=0;i<n;++i){
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
+<<<<<<< HEAD
             auto next=sampler?(backend_top_k?sampler->sample_backend(context_.get(),nv_):sampler->sample(logits,nv_)):
                 Token(top_finite(logits,nv_));
             if(anchored){
@@ -1986,6 +2111,13 @@ private:
                 if(next!=greedy)std::cout<<"rax_sampling_branch=yes position="<<i
                     <<" variant="<<anchored->variant()<<" greedy="<<greedy<<" selected="<<next<<std::endl;
             }
+=======
+            if(thinker){think();ingest();}
+            auto next=Token(top_finite(logits,nv_));
+            const bool sample_uncertainty=thinker&&i%8==0;
+            const auto signature=sample_uncertainty?meow::signature(logits,nv_,unsigned(next)):meow::Signature{};
+            const auto ambiguity=signature.ambiguity;
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
@@ -1994,6 +2126,11 @@ private:
             if(i+1<n){
                 logits=feed(next);++out.decoded_tokens;
                 if(knowledge)knowledge_history.push_back(next);
+                if(thinker){
+                    thinker->observe(unsigned(position-1),std::uint32_t(next),ambiguity,sample_uncertainty,
+                        sample_uncertainty?&signature:nullptr);
+                    thought_boundary=text.find('\n')!=std::string::npos;
+                }
             }
             progress("decode",out.tokens.size(),n);
             // Lotus-only, after publishing and feeding the sampled token.
@@ -2002,6 +2139,7 @@ private:
                 out.action_stopped=true;out.stopped=true;break;
             }
         }
+        if(thinker){out.meow_observed=thinker->observed();out.meow_associations=thinker->associations();}
         if(knowledge){
             const auto retired=knowledge->finish();
             out.knowledge_pending=retired.pending;out.knowledge_rejected+=retired.rejected;
@@ -2151,7 +2289,7 @@ private:
                     "ROOTS_RAX_DENSE_MEMO_STORAGE","ROOTS_RAX_DENSE_MEMO_POLICY",
                     "ROOTS_RAX_DENSE_WORKERS","ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT",
                     "ROOTS_RAX_FIXED_PROFILE","ROOTS_RAX_FIXED_THREADS","ROOTS_RAX_DENSE_PREFILL_WIDTH"}){
-                const auto* v=std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
+                const auto* v=std::string_view(name)=="ROOTS_RAX_OPERATION_MEMO_MIB"?roots::rax2::command::get("--operation-memo-mib"):std::getenv(name);key<<"|"<<name<<"="<<(v?v:"default");
             }
             if(roots_rax_attention_mesh_enabled())key<<"|attention="<<roots_rax_attention_mesh_identity();
                     else if(roots_rax_attention_enabled())key<<"|attention=recursive-v2-parallel";
@@ -2249,7 +2387,7 @@ private:
         // Keep exact operation/routing memo admission unchanged.
         if((kv_owner_&&!roots::rax2::knowledge::checkpoints_enabled())||dense_pager_||!catalog_.dense||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return;
-        const auto* setting=std::getenv("ROOTS_RAX_PROMPT_MEMO_MIB");
+        const auto* setting=roots::rax2::command::get("--prompt-memo-mib");
         const auto cap=setting?policy::parse_memo_mib(setting):64*policy::mib;
         if(!cap||cap>SIZE_MAX)return;
         dense_startup_phase("prompt_kv_cache_qualification");
@@ -2291,7 +2429,7 @@ private:
            roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled()){
             stock_memo_reason_="ineligible_route";return;
         }
-        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto* setting=roots::rax2::command::get("--operation-memo-mib");
         const auto budget=setting?policy::parse_memo_mib(setting):64*policy::mib;
         if(!budget){stock_memo_reason_="explicit_zero_budget";return;}
         dense_startup_phase("stock_operation_cache_qualification");
@@ -2356,7 +2494,7 @@ private:
             for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION","ROOTS_RAX_FIXED_PREPARED_REUSE",
                     "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FUSED_QKV","ROOTS_RAX_FIXED_FUSED_GLU","ROOTS_RAX_SPARSE_CACHE_MIB",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT","ROOTS_RAX_FIXED_PROFILE"}){
-                const auto* value=std::getenv(name);key<<'|'<<name<<'='<<(value?value:"default");
+                const auto* value=std::string_view(name)=="ROOTS_RAX_ATTENTION"?roots::rax2::command::get("--attention"):std::getenv(name);key<<'|'<<name<<'='<<(value?value:"default");
             }
             std::string_view build;
 #ifdef ROOTS_RAX_STABLE_MEMO_ID
@@ -2377,7 +2515,7 @@ private:
         if(dense_memo_)return true;
         if(!dense_rax_||!dense_rax_->memo_stride()||roots::rax2::cognition::Trace::path()||
             roots::rax2::cognition::bridges::capture_enabled())return false;
-        const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
+        const auto* setting=roots::rax2::command::get("--operation-memo-mib");
         // Routed-style independent tensor records, bounded initial window.
         // Grow only on real exact reuse.
         const auto budget=setting?policy::parse_memo_mib(setting):256*policy::mib;
@@ -3107,7 +3245,7 @@ private:
             // versus VRAM placement. Preserve existing routed identities.
             try{
                 namespace fs=std::filesystem;
-                const auto* dir=std::getenv("ROOTS_RAX_PERSIST_DIR");
+                const auto* dir=roots::rax2::command::get("--persist-dir");
                 const auto* local=std::getenv("LOCALAPPDATA");
                 fs::path root=dir&&*dir?fs::u8path(dir):
                     (local&&*local?fs::u8path(local):fs::temp_directory_path())/"Roots"/"RaxModelCache"/"v1";
@@ -3123,7 +3261,7 @@ private:
                 for(const auto* name:{"ROOTS_RAX_NATIVE_CACHE","ROOTS_RAX_NATIVE_FUSION",
                     "ROOTS_RAX_FIXED_NATIVE_PAIRS","ROOTS_RAX_FUSED_QKV","ROOTS_RAX_FIXED_PREPARED_REUSE","ROOTS_RAX_ATTENTION",
                     "ROOTS_RAX_DENSE_MAPPED_DIRECT","ROOTS_RAX_DENSE_HYBRID_PERCENT"}){
-                    const auto* value=std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
+                    const auto* value=std::string_view(name)=="ROOTS_RAX_ATTENTION"?roots::rax2::command::get("--attention"):std::getenv(name);key<<"|"<<name<<"="<<(value?value:"default");
                 }
                 if(roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested())
                     key<<"|attention="<<roots_rax_attention_mesh_identity();
@@ -3140,11 +3278,20 @@ private:
                 const auto id=roots::rax2::persist::identity(full_model,catalog_.file_bytes,key.str(),numerical_build);
                 if(!dir||std::string_view(dir)!="0"){
                     dense_memo_->configure_partition_archive(root/"dense",id);
-                    if(const auto* canonical=std::getenv("ROOTS_RAX_KV_CANONICAL");
+                    if(const auto* canonical=roots::rax2::command::get("--kv-canonical");
                         canonical&&std::string_view(canonical)=="1")
                         native_index_=std::make_unique<roots::rax2::kv::live_cache::NativeIndex>(root/"native-kv-index",id);
+<<<<<<< HEAD
                     // Segment cache admission is independent of dense
                     // projection archive admission, below.
+=======
+                    if(const auto* setting=roots::rax2::command::get("--segment-memo-mib");
+                        setting&&roots_rax_attention_mesh_enabled()&&roots_rax_attention_tma_requested()){
+                        const auto bytes=policy::parse_memo_mib(setting);
+                        if(bytes&&bytes<=SIZE_MAX)
+                            segment_memo_=std::make_unique<roots::rax2::kv_mesh::memo::Archive>(root/"recursive-segments",id,std::size_t(bytes));
+                    }
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                 }
                 else std::cerr<<"rax_dense_memo_persistence=disabled reason=explicit_directory_opt_out"<<std::endl;
             }catch(const std::exception& e){
@@ -3241,7 +3388,7 @@ private:
             need(out.ready_group_hits<=out.ready_group_lookups&&out.ready_group_lookups*epoch.active_experts()==out.expert_slots,
                 "request ready group accounting");
         }
-        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens+out.knowledge_tokens)*epoch.specs.size()*epoch.active_experts()&&
+        need(out.expert_slots==std::uint64_t(out.prompt_tokens-out.prefill_tokens_reused+out.decoded_tokens+out.knowledge_tokens+out.meow_thought_kv)*epoch.specs.size()*epoch.active_experts()&&
             out.expert_memo_slots<=out.expert_slots&&out.expert_gpu_slots<=out.expert_slots-out.expert_memo_slots&&
             out.operation_memo_hits<=out.operation_memo_lookups&&out.expert_memo_slots==out.operation_memo_hits*epoch.active_experts(),
             "request expert accounting");
@@ -3467,7 +3614,11 @@ public:
             <<" worker_budget_bytes="<<(dense_pager_?dense_pager_->budget():0)
             <<" worker_resident_bytes="<<(dense_pager_?dense_pager_->backing():0)
             <<" routed_kernel="<<(catalog_.routed_resident?(dense_rax_&&dense_rax_->routed_submissions()?"qualified_resident":"stock"):"none")<<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
+<<<<<<< HEAD
             <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes lotus_action_stop=yes"
+=======
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes meow_protocol=1 meow_think=1"
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")<<std::endl;
     }
     Completion complete(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,const TokenSink& sink={},bool retain_chat=false,
@@ -3573,6 +3724,47 @@ public:
         });
         return result;
     }
+    void qualify_routed_prefill(const Catalog& epoch,MappedExecutor& executor){
+        if(routed_prefill_width_<=1||!executor.supports_batch())return;
+        bool exact=true;double serial_ms=0,batch_ms=0;
+        unsigned tested=0;
+        try{
+            for(const char* prompt:{"The quick brown fox jumps over the lazy dog. Explain how a computer can use memory, instructions, and arithmetic to perform a task. Describe the steps in simple terms and give a concrete example of each step.",
+                "Explain how a binary search finds an item in a sorted array. Start from the middle element and discuss the comparison, the remaining interval, the termination condition, and the reason that the running time is logarithmic."}){
+                auto ids=tokenize(prompt);
+                if(ids.size()<=routed_prefill_width_||ids.size()+1>=capacity_)continue;
+                reset();Hook serial(epoch,&executor);
+                auto start=Clock::now();const float* result=nullptr;
+                for(auto id:ids)result=decode(serial,id);
+                const Token next=Token(top_finite(result,nv_));
+                std::vector<float> expected(result,result+nv_);
+                const auto* after=decode(serial,next);
+                std::vector<float> expected_after(after,after+nv_);
+                serial_ms+=elapsed(start);
+                reset();Hook batch(epoch,&executor);
+                start=Clock::now();
+                std::size_t at=0;
+                while(ids.size()-at>routed_prefill_width_){
+                    const auto count=routed_prefill_width_;
+                    batch.decode_batch(context_.get(),ids.data()+at,count);
+                    if(kv_owner_&&roots_kv_vmm_index_enabled())roots_kv_vmm_index_retire(kv_owner_.get());
+                    at+=count;tested+=count;
+                }
+                for(;at<ids.size();++at)result=decode(batch,ids[at]);
+                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected[j]);
+                result=decode(batch,next);
+                for(unsigned j=0;j<nv_;++j)exact&=std::bit_cast<std::uint32_t>(result[j])==std::bit_cast<std::uint32_t>(expected_after[j]);
+                batch_ms+=elapsed(start);
+            }
+        }catch(const std::exception& e){
+            exact=false;std::cerr<<"rax_routed_prefill_trial_failed="<<e.what()<<std::endl;
+        }
+        reset();
+        routed_prefill_qualified_=exact&&tested>=routed_prefill_width_*2&&batch_ms<serial_ms;
+        std::cout<<"rax_routed_prefill_qualification="<<(routed_prefill_qualified_?"admitted":"disabled")
+            <<" width="<<routed_prefill_width_<<" exact_logits="<<(exact&&tested?"yes":"no")
+            <<" tested_tokens="<<tested<<" serial_ms="<<serial_ms<<" batch_ms="<<batch_ms<<std::endl;
+    }
     // All calls stay on the owning decoder thread. The callback cannot
     // retain a pointer to a fabric allocation beyond this epoch.
     template<class F> void with_epoch(std::uint64_t ceiling,F&& fn){
@@ -3582,37 +3774,37 @@ public:
             <<" fresh_plan_bytes="<<next.pool<<" admitted_pool_bytes="<<pool<<std::endl;
         Catalog epoch=catalog_;epoch.budget=pool;
         backing_->with_pool(epoch.elastic?0:pool,[&](mem::native_cuda_context& context,const std::vector<mem::fabric::native_span>& spans,mem::bytes capacity){
-            const bool archive_loaded=epochs_==0&&persistent_&&!routed_startup_verification_;
-            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get(),routing_store(),archive_loaded);
+            MappedExecutor executor(epoch,context,spans,epoch.elastic?pool:capacity,ready_.get(),persistent_.get(),routing_store(),false);
             ++epochs_;
             const bool first_epoch=!qualified_;
             if(first_epoch){
                 if(routed_startup_verification_){
                     executor.warm_ready_profile();
                     qualify(epoch,executor);
-                    // Only a diagnostic run has synthetic records to clear.
-                    executor.clear_operations();
                 }else{
+<<<<<<< HEAD
                     // Same canonical activation quantization, reused only
                     // for identical gate/up input on the ordered stream.
                     // Partial-dot candidates retain separate qualification.
                     const auto* prepared=std::getenv("ROOTS_RAX_ROUTED_PREPARED_REUSE");
                     executor.set_qualification_paths(true,!(prepared&&std::string_view(prepared)=="0"));
+=======
+                    // Normal startup has no stock teacher logits. Only the
+                    // opt-in batch parity trial is run in ordinary mode.
+                    executor.set_qualification_paths(true,false);
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                     memo_qualified_=bool(memo_);
                     qualified_=true;
                     std::cout<<"rax_api_qualification=skipped reason=normal_runtime startup_verification=no"<<std::endl;
                 }
-            }
-            // Hierarchical delta candidates are not admitted by a size
-            // alone: real Laguna traces showed essentially zero packed
-            // pair reuse. Keep the fast exact memo and ordinary miss path.
-            // Explicit offline qualification retains its existing route.
-            if(first_epoch&&persistent_)try{
-                    // WorkerBacking owns the operation slab for the full
-                    // model lifetime. Rebinding a GPU pool must not reread
-                    // the disk or overwrite newer live records.
-                    if(routed_startup_verification_)executor.restore_operations();
-                    if(first_epoch&&operation_import_slots_&&!operation_import_archive_.empty()){
+                if(routed_prefill_width_>1)qualify_routed_prefill(epoch,executor);
+                if(routed_startup_verification_||routed_prefill_width_>1)executor.clear_operations();
+                if(persistent_)try{
+                    const auto* async_setting=roots::rax2::command::get("--async-operation-restore");
+                    const bool stream_allowed=!(async_setting&&std::string_view(async_setting)=="0");
+                    const bool stream_candidate=stream_allowed&&persistent_->has_operation_payload();
+                    if(!stream_candidate)executor.restore_operations();
+                    if(!stream_candidate&&!persistent_->op_restored()&&operation_import_slots_&&!operation_import_archive_.empty()){
                         try{
                             roots::rax2::persist::IndexedArchive old(operation_import_archive_,
                                 std::uint64_t(operation_import_slots_)*catalog_.specs.size(),
@@ -3624,21 +3816,33 @@ public:
                             std::cerr<<"rax_operation_capacity_import_failed="<<e.what()<<std::endl;
                         }
                     }
+<<<<<<< HEAD
                     if(first_epoch&&routed_startup_verification_&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots&&
                         !(std::getenv("ROOTS_RAX_PERSIST_ARCHIVE")&&*std::getenv("ROOTS_RAX_PERSIST_ARCHIVE"))){
                         try{executor.recover_legacy_operations();}
                         catch(const std::exception& e){std::cerr<<"rax_legacy_operation_recovery_failed="<<e.what()<<std::endl;}
                     }
                     if(first_epoch&&memo_qualified_&&memo_&&!independent_prompt_memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+=======
+                    // Never discover or replay unrelated old archives on
+                    // the production startup path. Explicit reuse opens
+                    // the selected archive directly under its own identity.
+                    if(!stream_candidate&&!persistent_->op_restored()&&!executor.imported_operations()&&catalog_.operation_memo_slots)
+                        std::cout<<"rax_legacy_operation_recovery=skipped reason=normal_runtime_no_replay use=--reuse-archive"<<std::endl;
+                    if(first_epoch&&memo_qualified_&&memo_)persistent_->restore_kv(capacity_,nv_,[&](const auto& input,std::size_t count,const auto* data,std::size_t n){
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                         if(n>memo_->limit()-memo_->bytes()||count>(memo_->limit()-memo_->bytes()-n)/4)return false;
                         if(!memo_->prepare(input,count,n))return false;
                         std::memcpy(memo_->write_data(),data,n);return memo_->commit(n);
                     });
-            }catch(const std::exception& e){
-                std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;
-                if(operation_owner_ref_)throw;
+                    if(stream_candidate&&!executor.start_operation_restore())executor.restore_operations();
+                }catch(const std::exception& e){
+                    std::cerr<<"rax_persistent_cache_error=yes action=partial_restore reason="<<e.what()<<std::endl;
+                    if(operation_owner_ref_)throw;
+                }
             }
             fn(epoch,executor);
+            executor.stop_operation_restore();
             if(persistent_)try{
                 const auto checkpoint_start=Clock::now();
                 const auto pending=executor.dirty_records();
@@ -3739,6 +3943,10 @@ public:
             <<" prompt_memo_reused_tokens="<<memo_reused_tokens_
             <<" persistent_cache="<<(persistent_?"yes":"no")
             <<" persistent_write_failed="<<(persistent_&&persistent_->failed()?"yes":"no")
+            <<" routed_prefill_width="<<(routed_prefill_qualified_?routed_prefill_width_:1)
+            <<" canonical_index_enabled="<<(native_index_&&native_index_->healthy()?"yes":"no")
+            <<" segment_memo_enabled="<<(segment_memo_&&segment_memo_->healthy()?"yes":"no")
+            <<" operation_restore_active="<<(executor.operation_restore_active()?"yes":"no")
             <<" persistent_operation_records_restored="<<(persistent_?persistent_->op_restored():0)
             <<" persistent_operation_records_imported="<<executor.imported_operations()
             <<" persistent_operation_records_indexed="<<(persistent_?persistent_->operation_restore_report().indexed:0)
@@ -3769,7 +3977,11 @@ public:
             <<" exact_startup_logits="<<qualification_values_
             <<" packed_format="<<catalog_.packed_format()<<" workers=4 transfer_queues=2 async_backfill=yes"
             <<" chat_template_supported="<<(chat_template_supported()?"yes":"no")
+<<<<<<< HEAD
             <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes history_probe=yes lotus_action_stop=yes"
+=======
+            <<" chat_template_backend=pinned_jinja token_streaming=yes automatic_prediction_budget=yes chat_history=yes live_chat_kv=yes meow_protocol=1 meow_think=1"
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
             <<" live_knowledge="<<(roots::rax2::knowledge::enabled()?"yes":"no")
             <<" production_enabled=no"<<std::endl;
     }

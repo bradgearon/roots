@@ -576,10 +576,15 @@ def service(a):
             "--gpu-layers",str(layers),"--context",str(context),"--prompt-mode",mode,*common]
         if elastic:cmd.append("--elastic-kv")
         if getattr(a,"verbose",False):cmd.append("--verbose")
-        for name,flag in (("operation_memo_mib","--operation-memo-mib"),("partial_memo_mib","--partial-memo-mib"),
-                          ("attention","--attention"),("tokens","--tokens")):
+        for name in ("operation_memo_mib","partial_memo_mib","attention","tokens","routed_prefill_width",
+                     "mesh_tma_mma","segment_memo_mib","prompt_memo_mib","persist_dir","persist_archive","reuse_archive"):
             value=getattr(a,name,None)
-            if value is not None:cmd.extend([flag,str(value)])
+            if value is not None:cmd.extend(["--"+name.replace("_","-"),str(value)])
+        for name in ("kv_index","kv_canonical","mesh_tma","mesh_trace","accept_cache_upgrade"):
+            if getattr(a,name,False):cmd.append("--"+name.replace("_","-"))
+        for name in ("async_operation_restore","mesh_residency"):
+            value=getattr(a,name,None)
+            if value is not None:cmd.append(("--" if value else "--no-")+name.replace("_","-"))
     else:
         require(not getattr(a,"elastic_kv",False) and all(getattr(a,name,None) is None for name in
             ("operation_memo_mib","partial_memo_mib","attention","tokens","prompt_mode")),
@@ -1963,28 +1968,12 @@ def run_resident(a):
         print(" Loading model...",flush=True)
     start=time.monotonic()
     env=dict(os.environ)
-    # A legacy zero environment setting must not silently turn off
-    # the raw interactive memo. The CLI has an explicit opt-out.
     budget=getattr(a,"operation_memo_mib",None)
-    if budget is not None:
-        require(budget>=0,"operation memo budget must be nonnegative")
-        env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(budget)
-    elif not env.get("ROOTS_RAX_PERSIST_ARCHIVE") and a.selection.endswith(("+ready","+elastic","+elastic+workers","+workers+elastic","+compact")):
-        if env.get("ROOTS_RAX_OPERATION_MEMO_MIB") in (None,"","0"):
-            env["ROOTS_RAX_OPERATION_MEMO_MIB"]="256"
-    log("roots_operation_memo_requested_mib="+env.get("ROOTS_RAX_OPERATION_MEMO_MIB","native_default"))
     partial=getattr(a,"partial_memo_mib",None)
-    if partial is not None:
-        require(partial>=0,"partial memo budget must be nonnegative")
-        env["ROOTS_RAX_PARTIAL_MEMO_MIB"]=str(partial)
-    log("roots_partial_memo_requested_mib="+env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0"))
-    if elastic_kv:env["ROOTS_RAX_KV_VMM"]="1"
-    if getattr(a,"attention",None):env["ROOTS_RAX_ATTENTION"]=a.attention
-    # Text instructions use the model’s embedded template, just like the chat API.
-    # Preserve explicit raw/formatted requests for completion and diagnostics.
+    log("roots_operation_memo_requested_mib="+str(budget if budget is not None else "native_default"))
+    log("roots_partial_memo_requested_mib="+str(partial if partial is not None else "native_default"))
     if a.prompt_mode is None:a.prompt_mode="chat"
-    if a.prompt_mode!="chat":env["ROOTS_RAX_SKIP_CHAT_PROBE"]="1"
-    else:env.pop("ROOTS_RAX_SKIP_CHAT_PROBE",None)
+    a.skip_chat_probe=a.prompt_mode!="chat"
     decoder=None
     last=None
     history=[]
@@ -2001,7 +1990,7 @@ def run_resident(a):
         startup=time.monotonic()-start
         if elastic_kv:require(decoder.status_data.get("kv_owner")=="rax_vmm","elastic KV unavailable; rebuild the paged RAX host")
         status=decoder.status_data
-        if status.get("model_route")=="paged_routed" and env.get("ROOTS_RAX_OPERATION_MEMO_MIB") not in (None,"","0"):
+        if status.get("model_route")=="paged_routed" and budget not in (None,0):
             require(status.get("operation_memo_bytes",0)>0 and status.get("operation_memo_slots_per_tensor",0)>0,
                 "requested RAX operation memo inactive; check native diagnostics "+diagnostic.name+" and rebuild "+str(a.exe))
             require(status.get("operation_memo_qualified")=="yes",
@@ -2043,7 +2032,7 @@ def run_resident(a):
                           f"  |  {status.get('persistent_operation_index_unreadable',0):,} unreadable index slots")
                     if not restored:print(" No compatible exact records restored. /log shows selected archive and build identity.")
                 print(f" Routing memo  |  restored {status.get('persistent_profile_restored','no')}  |  persistence {status.get('persistent_routing_cache',status.get('persistent_cache','no'))}")
-                if env.get("ROOTS_RAX_PARTIAL_MEMO_MIB","0")!="0":
+                if partial not in (None,0):
                     print(f" Hierarchical partial memo  |  {status.get('partial_memo_tensors',0)} admitted projections  |  {status.get('partial_memo_bytes',0)/2**20:.1f} MiB VRAM")
             print(" /help for commands  |  /quit to exit\n",flush=True)
         def complete(prompt):
@@ -2551,6 +2540,9 @@ def main(argv=None):
     serve.add_argument("--operation-memo-mib",type=int)
     serve.add_argument("--partial-memo-mib",type=int)
     serve.add_argument("--attention",choices=("stock","recursive","mesh"),help="Native attention policy; mesh requires a mesh-enabled build")
+    sys.path.insert(0,str(ROOT/"native/memory-fabric"))
+    from rax_http_backend import add_raw_rax_options
+    add_raw_rax_options(serve)
     serve.add_argument("--tokens",help="Default request prediction budget: N, auto or -1; requests may override")
     serve.add_argument("--prompt-mode",choices=("raw","chat","formatted"),help="Default text prompt mode (run-style --model defaults to chat)")
     serve.add_argument("--verbose","-v",action="store_true",help="Show native runtime counters without logging prompt or response content")
@@ -2626,6 +2618,7 @@ def main(argv=None):
     r.add_argument("--interactive",action="store_true",help="Keep the native model loaded in a clean console for independent prompts")
     r.add_argument("--verbose","-v",action="store_true",help="Show full native diagnostics in interactive resident mode")
     r.add_argument("--attention",choices=("stock","recursive","mesh"),help="Native attention policy")
+    add_raw_rax_options(r)
     r.add_argument("--elastic-kv",action="store_true",help="Experimental RAX-owned GPU KV pages; grow on demand to --context (default 8192)")
     r.add_argument("--operation-memo-mib",type=int,help="Raw paged RAX exact memo RAM budget in MiB (default 256; 0 disables; no context-based expansion)")
     r.add_argument("--partial-memo-mib",type=int,help="Experimental hierarchical exact partial-dot VRAM budget; admit only bitwise-exact faster routed projections (default off)")

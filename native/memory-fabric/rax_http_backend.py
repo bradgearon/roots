@@ -27,28 +27,45 @@ ATTENTION_COUNTERS=("rax_attention_host_submissions","rax_attention_fallback_nod
                     "rax_kv_tma_guarded_tiles_total","rax_kv_tma_mma_tiles_total",
                     "rax_kv_tma_masked_rows_total","rax_kv_tma_masked_bulk_tiles_total")
 
-def raw_rax_environment(args, inherited):
-    """Match native run defaults; explicit zero budgets remain opt-outs."""
-    env=dict(inherited)
+def add_raw_rax_options(parser):
+    """Common run/serve options, forwarded verbatim to the native owner."""
+    parser.add_argument("--routed-prefill-width",type=int,choices=range(1,33),metavar="1..32")
+    parser.add_argument("--async-operation-restore",action="store_true",default=None)
+    parser.add_argument("--no-async-operation-restore",dest="async_operation_restore",action="store_false")
+    parser.add_argument("--mesh-tma-mma",choices=("off","on","auto"))
+    for name in ("kv-index","kv-canonical","mesh-tma","mesh-trace"):
+        parser.add_argument("--"+name,action="store_true")
+    parser.add_argument("--mesh-residency",action="store_true",default=None)
+    parser.add_argument("--no-mesh-residency",dest="mesh_residency",action="store_false")
+    parser.add_argument("--segment-memo-mib",type=int)
+    parser.add_argument("--prompt-memo-mib",type=int)
+    parser.add_argument("--persist-dir")
+    parser.add_argument("--persist-archive")
+    parser.add_argument("--reuse-archive")
+    parser.add_argument("--accept-cache-upgrade",action="store_true")
+
+def raw_rax_arguments(args, *, skip_chat_probe=False):
+    """The only configuration channel for the native run/serve options."""
     if not (128<=args.context<=131072 and 1<=args.gpu_layers<=2147483647 and
             1<=args.threads<=128 and 1<=args.threads_batch<=128 and args.selection):
         raise ValueError("resident model bounds")
-    budget=getattr(args,"operation_memo_mib",None)
-    if budget is not None:
-        if not 0<=budget<=(2**64-1)//(1<<20):raise ValueError("invalid operation memo MiB")
-        env["ROOTS_RAX_OPERATION_MEMO_MIB"]=str(budget)
-    # An omitted budget is owned by the native adaptive policy.
-    # Never synthesize a fixed limit or override explicit zero.
-    partial=getattr(args,"partial_memo_mib",None)
-    if partial is not None:
-        if not 0<=partial<=(2**64-1)//(1<<20):raise ValueError("invalid partial memo MiB")
-        env["ROOTS_RAX_PARTIAL_MEMO_MIB"]=str(partial)
-    if getattr(args,"elastic_kv",False):env["ROOTS_RAX_KV_VMM"]="1"
-    if getattr(args,"attention",None):env["ROOTS_RAX_ATTENTION"]=args.attention
-    # HTTP can receive chat requests even when the default text mode is raw.
-    env.pop("ROOTS_RAX_SKIP_CHAT_PROBE",None)
     parse_prediction_budget(getattr(args,"tokens",None),args.context)
-    return env
+    output=[]
+    for name in ("operation_memo_mib","partial_memo_mib","prompt_memo_mib","segment_memo_mib"):
+        value=getattr(args,name,None)
+        if value is not None:
+            if not 0<=value<=(2**64-1)//(1<<20):raise ValueError("invalid "+name)
+            output.extend(("--"+name.replace("_","-"),str(value)))
+    for name in ("attention","routed_prefill_width","mesh_tma_mma","persist_dir","persist_archive","reuse_archive"):
+        value=getattr(args,name,None)
+        if value is not None:output.extend(("--"+name.replace("_","-"),str(value)))
+    for name in ("elastic_kv","kv_index","kv_canonical","mesh_tma","mesh_trace","accept_cache_upgrade"):
+        if getattr(args,name,False):output.append("--"+name.replace("_","-"))
+    for name in ("async_operation_restore","mesh_residency"):
+        value=getattr(args,name,None)
+        if value is not None:output.append(("--" if value else "--no-")+name.replace("_","-"))
+    if skip_chat_probe:output.append("--skip-chat-probe")
+    return output
 
 def parse_prediction_budget(value,capacity):
     if value is None or value=="auto" or value=="-1":return 0
@@ -91,19 +108,14 @@ class RaxDecoder:
             str(args.gpu_layers), str(args.context), str(args.threads),
             str(args.threads_batch), args.selection,
         ]
-        # Model-scoped routing heat is persistent by default on Windows.
-        # Respect explicit per-process environments and an explicit opt-out.
+        if command is None:
+            cmd.extend(raw_rax_arguments(args,skip_chat_probe=getattr(args,"skip_chat_probe",False)))
         env = dict(os.environ if env is None else env)
-        # The native host resolves its model-local .conf before falling
-        # back to LOCALAPPDATA. Do not mask it with a synthesized override.
-        native_default_persistence = (os.name == "nt" and command is None and
-                "ROOTS_RAX_PERSIST_DIR" not in env and not env.get("ROOTS_RAX_PERSIST_ARCHIVE"))
-        self.requested_elastic=command is None and env.get("ROOTS_RAX_KV_VMM")=="1"
-        self.requested_attention=env.get("ROOTS_RAX_ATTENTION") if command is None else None
-        self.requested_memo=command is None and env.get("ROOTS_RAX_OPERATION_MEMO_MIB") not in (None,"","0")
-        self.persistent_requested = bool(
-            native_default_persistence or
-            (env.get("ROOTS_RAX_PERSIST_DIR") not in (None, "", "0")) or env.get("ROOTS_RAX_PERSIST_ARCHIVE"))
+        self.requested_elastic=command is None and bool(getattr(args,"elastic_kv",False))
+        self.requested_attention=getattr(args,"attention",None) if command is None else None
+        self.requested_memo=command is None and getattr(args,"operation_memo_mib",None) not in (None,0)
+        self.persistent_requested = command is None and (bool(getattr(args,"persist_archive",None)) or
+            (getattr(args,"persist_dir",None)!="0" and (os.name=="nt" or bool(getattr(args,"persist_dir",None)))))
         # Ctrl+C belongs to the parent. The child should retire its
         # CUDA leases and finish its write queue on the explicit quit.
         flags = (subprocess.CREATE_NEW_PROCESS_GROUP

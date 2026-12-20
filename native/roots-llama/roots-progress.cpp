@@ -338,7 +338,7 @@ int unified(int argc,wchar_t** argv){
             <<"roots.exe serve --model MODEL.gguf [--elastic-kv] [--attention stock|recursive|mesh] [--verbose] [--port N]\n"
             <<"roots.exe serve [NAME] [--threads N] [--port N] [--auth none|key] (compiled model)\n"
             <<"roots.exe requalify --plan PLAN [--rax auto|all|q6|off]\n"
-            <<"roots.exe run --model MODEL.gguf|MODEL.rootsmap [--prompt TEXT | --interactive] [--benchmark N] [--check-args] (native C++)\n"
+            <<"roots.exe run --model MODEL.gguf|MODEL.rootsmap [--prompt TEXT | --interactive | --meow] [--benchmark N] [--check-args] (native C++)\n"
             <<"roots.exe run --plan PLAN [--rax all|q6|off|plan] (legacy plan orchestration)\n"
             <<"roots.exe rct [native RCT engine options]\n"
             <<"roots.exe rax-host [native RAX host arguments]\n"

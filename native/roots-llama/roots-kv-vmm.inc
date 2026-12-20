@@ -88,6 +88,7 @@ extern "C" bool roots_kv_vmm_set_allocating(bool enabled){
 extern "C" roots_kv_vmm_stats roots_kv_vmm_query(const roots_kv_vmm_owner* o){
     return o?o->stats:roots_kv_vmm_stats{};
 }
+<<<<<<< HEAD
 // Keep invalidation/staging enabled after a memo window has been opened,
 // even between requests. No device generation upload during cold decode.
 static thread_local bool roots_kv_auto_index=false;
@@ -108,6 +109,10 @@ static bool roots_kv_explicit_index(){
             (canonical&&std::strcmp(canonical,"1")==0);
     }();
     return enabled;
+=======
+extern "C" bool roots_kv_vmm_index_enabled(){
+    return roots_rax_runtime_policy_get().index;
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
 }
 extern "C" bool roots_kv_vmm_index_enabled(){return roots_kv_auto_index||roots_kv_explicit_index();}
 static bool roots_kv_async_publication_requested(){
@@ -143,22 +148,31 @@ extern "C" void roots_kv_vmm_index_layer(const void* cache,unsigned layer,const 
     auto& group=kb->owner->index[cache];
     if(!group.id)group.id=++kb->owner->next_group;
     auto inserted=group.layers.try_emplace(layer,roots_kv_vmm_owner::IndexLayer{k,v,nullptr,kb->device});
+<<<<<<< HEAD
     static const bool canonical=[]{
         const auto* enabled=std::getenv("ROOTS_RAX_KV_CANONICAL");
         return enabled&&std::strcmp(enabled,"1")==0;
     }();
     if(inserted.second&&canonical&&kb->device==vb->device&&
+=======
+    const auto policy=roots_rax_runtime_policy_get();
+    if(inserted.second&&policy.canonical&&kb->device==vb->device&&
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         k->type==GGML_TYPE_F16&&v->type==GGML_TYPE_F16){
         auto& entry=inserted.first->second;
         ggml_cuda_set_device(kb->device);
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&entry.trace),sizeof(*entry.trace)));
         CUDA_CHECK(cudaMemset(entry.trace,0,sizeof(*entry.trace)));
     }
+<<<<<<< HEAD
     auto& entry=inserted.first->second;
     auto* owner=kb->owner;
     // Memo tail executes directly, so row storage can be allocated
     // lazily without changing any captured ordinary decode graph.
     if(entry.digest_attempted||!owner->memo_window||!owner->memo_budget||!query_heads||!key_heads||
+=======
+    if(!inserted.second||!policy.segment_memo||!query_heads||!key_heads||
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         query_heads>128||query_heads%key_heads||kb->device!=vb->device||
         k->type!=GGML_TYPE_F16||v->type!=GGML_TYPE_F16||
         k->ne[1]!=v->ne[1]||k->ne[1]<=0||k->ne[1]>131072)return;

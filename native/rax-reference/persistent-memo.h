@@ -490,6 +490,58 @@ public:
         std::uint64_t read_calls=0,payload_read_bytes=0,deferred=0;
         double read_ms=0,integrity_ms=0;
     };
+    bool has_indexed_operations(){
+        const auto bytes=file_.size();
+        const auto available=std::min(h_[2],bytes>h_[6]?(bytes-h_[6])/8:0);
+        std::array<std::uint64_t,4096> index{};
+        for(std::uint64_t first=0;first<available;){
+            const auto count=std::min<std::uint64_t>(index.size(),available-first);
+            if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8))return false;
+            if(std::any_of(index.begin(),index.begin()+count,[](auto x){return x!=0;}))return true;
+            first+=count;
+        }
+        return false;
+    }
+    struct OperationBlock {
+        std::uint64_t first=0,count=0;
+        Bytes data,valid;
+        RestoreReport report{};
+    };
+    // Immutable staging only. Never touch the live device-visible table here.
+    OperationBlock read_operation_block(std::uint64_t first,std::uint64_t maximum){
+        OperationBlock out;out.first=first;
+        if(first>=h_[2]||!maximum)return out;
+        const auto stride=h_[3];
+        out.count=std::min(maximum,h_[2]-first);
+        out.data.resize(std::size_t(out.count*stride));
+        out.valid.resize(std::size_t(out.count),0);
+        const auto bytes=file_.size();
+        const auto index_bytes=bytes>h_[6]?bytes-h_[6]:0;
+        const auto available=std::min(h_[2],index_bytes/8);
+        if(first>=available)return out;
+        const auto count=std::min(out.count,available-first);
+        std::vector<std::uint64_t> index(std::size_t(count),0);
+        if(!file_.read(h_[6]+first*8,index.data(),std::size_t(count)*8)){
+            out.report.unreadable_index_words=count;return out;
+        }
+        const auto complete=bytes>h_[7]?std::min(h_[2],(bytes-h_[7])/stride):0;
+        for(std::uint64_t i=0;i<count;){
+            if(!index[i]){++i;continue;}
+            if(first+i>=complete){++out.report.indexed;++out.report.rejected;++i;continue;}
+            const auto begin=i++;
+            while(i<count&&index[i]&&first+i<complete)++i;
+            const bool read=file_.read(h_[7]+(first+begin)*stride,
+                out.data.data()+begin*stride,std::size_t((i-begin)*stride));
+            for(auto j=begin;j<i;++j){
+                ++out.report.indexed;
+                auto* p=out.data.data()+j*stride;std::uint32_t fp=0;
+                if(read&&stride>=4)std::memcpy(&fp,p,4);
+                if(fp&&checksum(p,std::size_t(stride))==index[j])out.valid[j]=1;
+                else ++out.report.rejected;
+            }
+        }
+        return out;
+    }
     template<class Visitor> std::uint64_t visit_operations(Visitor&& visitor,RestoreReport* report=nullptr){
         if(report)*report={};
         if(!h_[2])return 0;
@@ -966,7 +1018,13 @@ inline bool valid_operation_identity(std::string_view id){
 }
 inline fs::path operation_archive_path(const fs::path& root,const OperationOwnerRef& ref){
     if(!ref||!valid_operation_identity(ref.identity))throw std::invalid_argument("RAX operation owner reference");
-    return root/ref.identity/("slots-"+std::to_string(ref.slots))/"model.rax";
+    const auto family=root/ref.identity;
+    const auto nested=family/("slots-"+std::to_string(ref.slots))/"model.rax";
+    // Older builds wrote the same v1 archive directly under the identity.
+    // Never relocate or rewrite it. Store still checks the complete header.
+    const auto flat=family/"model.rax";
+    if(!fs::exists(nested)&&fs::is_regular_file(flat))return flat;
+    return nested;
 }
 class OperationOwner {
     static constexpr std::uint64_t magic=0x32524e574f584152ull;
@@ -1056,6 +1114,9 @@ class Store {
     std::atomic<bool> failed_{false};
     std::atomic<std::uint64_t> op_submitted_{0},op_saved_{0},kv_saved_{0},profile_saved_{0},
         op_flushed_{0},kv_flushed_{0},profile_flushed_{0},archive_bytes_{0},flushes_{0},kv_index_entries_{0};
+    // ArchiveFile has a shared Windows seek cursor. Serialize background
+    // staging with the archive writer, never with inference itself.
+    std::mutex archive_io_;
     std::uint64_t op_restored_=0,kv_restored_=0;
     IndexedArchive::RestoreReport op_restore_report_{};
     bool profile_restored_=false;
@@ -1067,8 +1128,7 @@ class Store {
             auto last=std::chrono::steady_clock::now();
             auto flush=[&]{
                 if(!dirty)return;
-                stage="flush";std::lock_guard archive_lock(archive_mutex_);
-                archive_->flush();archive_bytes_=archive_->size();
+                stage="flush";std::lock_guard io(archive_io_);archive_->flush();archive_bytes_=archive_->size();
                 op_flushed_=op_saved_.load();kv_flushed_=kv_saved_.load();profile_flushed_=profile_saved_.load();
                 kv_index_entries_=archive_->kv_entries();++flushes_;dirty=0;last=std::chrono::steady_clock::now();cv_.notify_all();
             };
@@ -1091,6 +1151,7 @@ class Store {
                         batch.size()<128&&batch_bytes<8ull*1024*1024&&
                         jobs_.front().data.size()<=8ull*1024*1024-batch_bytes);
                 }
+<<<<<<< HEAD
                 const auto& job=batch.front();
                 index=job.index;bytes=batch_bytes;
                 stage=job.kind==Kind::operation?"operation_batch":job.kind==Kind::kv?"kv":"profile";
@@ -1108,6 +1169,19 @@ class Store {
                 else{std::lock_guard lock(archive_mutex_);archive_->profile(job.data);++profile_saved_;}
                 dirty+=batch_bytes;
                 {std::lock_guard lock(mutex_);queued_-=batch_bytes;}
+=======
+                index=job.index;bytes=job.data.size();
+                stage=job.kind==Kind::operation?"operation":job.kind==Kind::kv?"kv":"profile";
+                if(job.kind==Kind::kv&&profile_saved_.load()!=profile_flushed_.load())flush();
+                {
+                    std::lock_guard io(archive_io_);
+                    if(job.kind==Kind::operation){archive_->operation(job.index,job.data);++op_saved_;}
+                    else if(job.kind==Kind::kv){archive_->kv(job.index,job.data);++kv_saved_;}
+                    else{archive_->profile(job.data);++profile_saved_;}
+                }
+                dirty+=job.data.size();
+                {std::lock_guard lock(mutex_);queued_-=job.data.size();}
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
                 cv_.notify_all();
                 // Preserve the existing durability interval and byte
                 // threshold while avoiding per-record queue/seek overhead.
@@ -1172,11 +1246,16 @@ public:
     // Initial restore or a new mapped epoch. No live producers may run
     // until this returns; finish prior epoch jobs before reading its table.
     void restore_operations(void* dst){
+<<<<<<< HEAD
         {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return failed_||queued_==0;});}
         std::lock_guard archive_lock(archive_mutex_);
         std::vector<std::uint32_t> heat;
         if(records_&&record_bytes_&&restore_budget_/record_bytes_<records_)read_operation_heat(heat);
         op_restored_=archive_->restore_operations(dst,&op_restore_report_,restore_budget_,heat.empty()?nullptr:&heat);
+=======
+        std::lock_guard io(archive_io_);
+        op_restored_=archive_->restore_operations(dst,&op_restore_report_);
+>>>>>>> 24b4682ab200a43be762cfabf10fc8d36224621b
         std::cout<<"rax_persistent_operation_restore="<<(op_restored_?"restored":op_restore_report_.indexed?"rejected":"empty")
             <<" restored_records="<<op_restored_<<" indexed_records="<<op_restore_report_.indexed
             <<" deferred_cold_records="<<op_restore_report_.deferred
@@ -1187,6 +1266,19 @@ public:
             <<" bulk_read_calls="<<op_restore_report_.read_calls<<" payload_read_bytes="<<op_restore_report_.payload_read_bytes
             <<" read_ms="<<op_restore_report_.read_ms<<" integrity_ms="<<op_restore_report_.integrity_ms
             <<" direct_to_pinned_ram=yes integrity_workers=4"<<std::endl;
+    }
+    bool has_operation_payload(){
+        std::lock_guard io(archive_io_);
+        return records_&&record_bytes_&&archive_->has_indexed_operations();
+    }
+    IndexedArchive::OperationBlock read_operation_block(std::uint64_t first,std::uint64_t count){
+        std::lock_guard io(archive_io_);return archive_->read_operation_block(first,count);
+    }
+    // Only the decoder owner publishes these counters, after GPU metadata.
+    void note_operation_block(const IndexedArchive::RestoreReport& report,std::uint64_t published){
+        op_restored_+=published;op_restore_report_.indexed+=report.indexed;
+        op_restore_report_.rejected+=report.rejected;
+        op_restore_report_.unreadable_index_words+=report.unreadable_index_words;
     }
     // A small owner-local sidecar; not part of the numerical archive.
     // Only the existing record's fingerprint can carry its prior heat.
@@ -1258,6 +1350,7 @@ public:
     }
     template<class F> void restore_kv(std::size_t capacity,unsigned vocab,F&& load){
         if(!kv_cap_)return;
+        std::lock_guard io(archive_io_);
         archive_->visit_kv([&](const Bytes& data){
             if(data.size()<16)return;
             std::uint64_t count=0,n=0;std::memcpy(&count,data.data(),8);std::memcpy(&n,data.data()+8,8);
@@ -1274,7 +1367,9 @@ public:
     bool profile(Bytes&& data,bool wait=false){
         return data.size()<=profile_cap_&&submit_owned(Kind::profile,0,std::move(data),wait);
     }
-    Bytes restore_profile(std::size_t limit){return archive_->restore_profile(limit);}
+    Bytes restore_profile(std::size_t limit){
+        std::lock_guard io(archive_io_);return archive_->restore_profile(limit);
+    }
     void mark_profile_restored(bool value){profile_restored_=value;}
     std::uint64_t op_restored()const{return op_restored_;}
     std::uint64_t kv_restored()const{return kv_restored_;}
