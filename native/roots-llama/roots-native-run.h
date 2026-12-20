@@ -2,7 +2,12 @@
 // Included inside the unified CLI namespace, after Handle/quote/module_path.
 // No interpreter, HTTP listener, model reload, or second inference path.
 namespace native_run {
+#ifdef _WIN32
+static fs::path path_from_wide(std::wstring_view s){return fs::path(s);}
+static std::wstring path_wide(const fs::path& p){return p.wstring();}
+#endif
 using Fields=std::map<std::string,std::string>;
+#ifdef _WIN32
 static std::string utf8(std::wstring_view s){
     if(s.empty())return {};
     if(s.size()>INT_MAX)throw std::runtime_error("argument too long");
@@ -13,6 +18,9 @@ static std::string utf8(std::wstring_view s){
         throw std::runtime_error("Unicode conversion failed");
     return out;
 }
+#else
+static std::string utf8(std::wstring_view s){return wide_to_utf8(s);}
+#endif
 static std::uint64_t integer(std::wstring_view s,std::uint64_t maximum,const char* name){
     std::uint64_t n=0;
     if(s.empty())throw std::runtime_error(std::string("missing ")+name);
@@ -59,8 +67,8 @@ static Options parse(int argc,wchar_t** argv){
             if(n<min)throw std::runtime_error(std::string("invalid ")+name);
             return unsigned(n);
         };
-        if(key==L"--model")o.model=value();
-        else if(key==L"--host")o.host=value();
+        if(key==L"--model")o.model=path_from_wide(value());
+        else if(key==L"--host")o.host=path_from_wide(value());
         else if(key==L"--selection")o.selection=value();
         else if(key==L"--prompt"){o.prompt=value();o.has_prompt=true;}
         else if(key==L"--prompt-mode")o.mode=value();
@@ -152,8 +160,9 @@ static ModelPathProbe probe_model_path(const std::wstring& value){
         result.error="control character or literal quote in model argument";return result;
     }
     std::error_code ec;
-    result.absolute=fs::absolute(fs::path(value),ec);
+    result.absolute=fs::absolute(path_from_wide(value),ec);
     if(ec){result.error="cannot resolve absolute path: "+ec.message()+" ("+std::to_string(ec.value())+")";return result;}
+#ifdef _WIN32
     if(_wcsicmp(result.absolute.extension().c_str(),L".gguf")&&_wcsicmp(result.absolute.extension().c_str(),L".rootsmap")){
         result.error="expected .gguf or .rootsmap extension; received "+path_display(result.absolute.extension().wstring());return result;
     }
@@ -169,22 +178,31 @@ static ModelPathProbe probe_model_path(const std::wstring& value){
         return result;
     }
     if(GetFileType(file.h)!=FILE_TYPE_DISK){result.error="model is not a disk file";return result;}
+#else
+    auto ext=result.absolute.extension().string();
+    for(auto& c:ext)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+    if(ext!=".gguf"&&ext!=".rootsmap"){result.error="expected .gguf or .rootsmap extension";return result;}
+    const int fd=::open(result.absolute.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if(fd<0){result.error="cannot open model for reading: POSIX "+std::string(std::strerror(errno));return result;}
+    struct stat st{};const bool ok=::fstat(fd,&st)==0&&S_ISREG(st.st_mode);::close(fd);
+    if(!ok){result.error="model is not a regular disk file";return result;}
+#endif
     result.ok=true;return result;
 }
 static fs::path resolve_model_path(const fs::path& supplied,bool report=true){
-    const auto raw=supplied.wstring();
+    const auto raw=path_wide(supplied);
     auto original=probe_model_path(raw);
     if(original.ok)return original.absolute;
     const auto clean=clean_model_argument(raw);
     // Preserve exact filenames whenever they work. No fuzzy matching,
     // directory scanning, extension guessing or model substitution.
     std::string detail="model argument "+path_display(raw)+"; "+original.error;
-    if(!original.absolute.empty())detail+="; resolved "+path_display(original.absolute.wstring());
+    if(!original.absolute.empty())detail+="; resolved "+path_display(path_wide(original.absolute));
     if(clean!=raw&&!clean.empty()){
         auto normalized=probe_model_path(clean);
         if(normalized.ok){
             if(report)std::cerr<<" ROOTS / normalized model argument "<<path_display(raw)
-                <<" -> "<<path_display(normalized.absolute.wstring())<<'\n';
+                <<" -> "<<path_display(path_wide(normalized.absolute))<<'\n';
             return normalized.absolute;
         }
         detail+="; normalized candidate "+path_display(clean)+": "+normalized.error;
@@ -196,6 +214,7 @@ static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path&
         if(!fs::is_regular_file(o.host))throw std::runtime_error("specified RAX host does not exist");
         return fs::absolute(o.host);
     }
+#ifdef _WIN32
     if(!root.empty())for(const auto* dir:{"rax-live","rct"}){
         const auto build=root/"build"/dir;
         for(const auto& candidate:{build/"Release"/"roots-rax-host.exe",build/"roots-rax-host.exe"})
@@ -206,6 +225,12 @@ static fs::path locate_host(const Options& o,const fs::path& bin,const fs::path&
     const auto sibling=bin/"roots-rax-host.exe";
     if(fs::is_regular_file(sibling))return sibling;
     throw std::runtime_error("roots-rax-host.exe missing; build it or pass --host");
+#else
+    (void)root;
+    const auto sibling=bin/"roots-rax-host";
+    if(fs::is_regular_file(sibling))return sibling;
+    throw std::runtime_error("roots-rax-host missing; build it or pass --host");
+#endif
 }
 static std::string hex(std::string_view s){
     static constexpr char digits[]="0123456789abcdef";
@@ -258,6 +283,7 @@ static std::uint64_t u64(const Fields& f,const char* k){
 }
 static double real(const Fields& f,const char* k){return std::stod(get(f,k,"0"));}
 static bool prefix(const std::string& s,const char* p){return s.rfind(p,0)==0;}
+#ifdef _WIN32
 static void write_all(HANDLE file,std::string_view data){
     while(!data.empty()){
         const auto count=DWORD(std::min<std::size_t>(data.size(),65536));DWORD wrote=0;
@@ -352,6 +378,9 @@ struct Child {
         return int(code);
     }
 };
+#else
+#include "roots-native-run-posix.h"
+#endif
 // Preserve UTF-8 codepoints across token boundaries and filter terminal
 // control sequences. The wire can split any multibyte character.
 class Stream {
@@ -375,6 +404,7 @@ public:
         pending_.erase(0,i);std::cout.flush();
     }
 };
+#ifdef _WIN32
 struct ConsoleCP {
     UINT input=GetConsoleCP(),output=GetConsoleOutputCP();
     ConsoleCP(){SetConsoleCP(CP_UTF8);SetConsoleOutputCP(CP_UTF8);}
@@ -400,6 +430,10 @@ static bool read_prompt(std::string& line){
         pending.append(buffer,n);
     }
 }
+#else
+struct ConsoleCP {};
+static bool read_prompt(std::string& line){return bool(std::getline(std::cin,line));}
+#endif
 static void print_fields(const Fields& f){for(const auto& kv:f)std::cout<<" "<<kv.first<<" = "<<kv.second<<'\n';std::cout.flush();}
 static bool ready_route(const std::wstring& s){
     for(const auto* suffix:{L"+ready",L"+elastic",L"+elastic+workers",L"+workers+elastic",L"+compact"}){
@@ -415,14 +449,14 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     if(o.check_args&&!o.check_model)return 0;
     o.model=resolve_model_path(o.model);
     if(o.check_model||o.verbose)
-        std::cout<<" ROOTS / model path  |  "<<path_display(o.model.wstring())<<"  |  readable=yes\n"<<std::flush;
+        std::cout<<" ROOTS / model path  |  "<<path_display(path_wide(o.model))<<"  |  readable=yes\n"<<std::flush;
     if(o.check_model)return 0;
     const auto host=locate_host(o,bin,root);
     ConsoleCP cp;
-    std::cout<<"\n ROOTS / RAX  |  "<<utf8(o.model.stem().wstring())<<"\n Loading model (native C++)...\n"<<std::flush;
+    std::cout<<"\n ROOTS / RAX  |  "<<utf8(path_wide(o.model.stem()))<<"\n Loading model (native C++)...\n"<<std::flush;
     const auto start=Clock::now();
     Child child(host,o,o.verbose);
-    std::cout<<" Diagnostics: "<<utf8(child.log_path.wstring())<<'\n'<<std::flush;
+    std::cout<<" Diagnostics: "<<utf8(path_wide(child.log_path))<<'\n'<<std::flush;
     auto status=child.status("rax_api_ready");
     if(get(status,"token_streaming")!="yes")throw std::runtime_error("rebuild roots-rax-host for streaming");
     if(!o.tokens&&get(status,"automatic_prediction_budget")!="yes")throw std::runtime_error("rebuild roots-rax-host for automatic generation");
@@ -512,7 +546,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
             if(line=="/quit"||line=="/exit")break;
             if(line=="/help"){std::cout<<" /stats  last generation metrics\n /status  live allocation and route\n /log  native diagnostics\n /tokens auto|N  response budget\n /clear  new conversation; retains model and memo\n /quit  exit\n";continue;}
             if(line=="/clear"){history.clear();last.clear();std::cout<<" Conversation cleared. Model and operation memo remain loaded.\n";continue;}
-            if(line=="/log"){std::cout<<utf8(child.log_path.wstring())<<'\n';continue;}
+            if(line=="/log"){std::cout<<utf8(path_wide(child.log_path))<<'\n';continue;}
             if(line=="/stats"){if(last.empty())std::cout<<" No generation yet.\n";else print_fields(last);continue;}
             if(line=="/status"){child.send("status");status=child.status("rax_api_status");print_fields(status);continue;}
             if(prefix(line,"/tokens ")){
@@ -555,7 +589,7 @@ static int self_test(){
     std::wstring args[]={L"roots",L"run",L"--model",L"R:\\a path\\model.gguf",L"--interactive",L"--elastic-kv",L"--operation-memo-mib=256"};
     wchar_t* argv[7];for(int i=0;i<7;++i)argv[i]=args[i].data();
     const auto o=parse(7,argv);
-    if(!o.interactive||!o.elastic||o.context!=8192||!o.has_memo||o.memo!=L"256"||o.model!=fs::path(args[3]))throw std::runtime_error("native option regression");
+    if(!o.interactive||!o.elastic||o.context!=8192||!o.has_memo||o.memo!=L"256"||o.model!=path_from_wide(args[3]))throw std::runtime_error("native option regression");
     auto parse_case=[](std::vector<std::wstring> args){
         std::vector<wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.data());
         return parse(int(argv.size()),argv.data());
@@ -571,6 +605,7 @@ static int self_test(){
     const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
     if(!parse_case({L"roots",L"run",L"--model=x.gguf",L"--check-model"}).check_model)
         throw std::runtime_error("native model diagnostic option regression");
+#ifdef _WIN32
     // No CUDA/model loading needed to qualify actual Windows file access.
     {
         wchar_t temp[MAX_PATH+1]{},name[MAX_PATH+1]{};
@@ -596,6 +631,24 @@ static int self_test(){
            probe_model_path(cleanup.original.wstring()).ok)
             throw std::runtime_error("native model path rejection regression");
     }
+#else
+    {
+        auto original=temporary_file();
+        struct Remove{fs::path original,model;~Remove(){
+            std::error_code ignored;fs::remove(original,ignored);fs::remove(model,ignored);
+        }} cleanup{original,fs::path(original.string()+" space.GGUF")};
+        fs::rename(cleanup.original,cleanup.model);
+        const auto expected=fs::absolute(cleanup.model);
+        if(resolve_model_path(cleanup.model,false)!=expected||
+           resolve_model_path(path_from_wide(L" \t\""+path_wide(cleanup.model)+L"\"\r\n"),false)!=expected)
+            throw std::runtime_error("native model path normalization regression");
+        const auto mapped=fs::path(original.string()+" space.ROOTSMAP");
+        fs::rename(cleanup.model,mapped);cleanup.model=mapped;
+        if(resolve_model_path(mapped,false)!=fs::absolute(mapped)||
+           probe_model_path(path_wide(original)+L".missing.gguf").ok)
+            throw std::runtime_error("native RootsMap argument regression");
+    }
+#endif
     if(!interactive.interactive||interactive.context!=4096||interactive.elastic)throw std::runtime_error("native explicit context regression");
     if(!parse_case({L"roots",L"run",L"--model=x.gguf"}).interactive)throw std::runtime_error("native default interaction regression");
     if(parse_case({L"roots",L"run",L"--model=x.gguf",L"--benchmark",L"2"}).interactive)throw std::runtime_error("native benchmark option regression");
@@ -608,7 +661,7 @@ static int self_test(){
         throw std::runtime_error("native protocol regression");
     fs::path log_path;
     {
-        Options f;f.model=L"--native-run-fixture";f.context=8192;
+        Options f;f.model=path_from_wide(L"--native-run-fixture");f.context=8192;
         Child child(module_path(),f,false);log_path=child.log_path;
         if(u64(child.status("rax_api_ready"),"context_capacity")!=8192)throw std::runtime_error("native pipe startup regression");
         child.send("stream_chat 0 "+hex("say \"hello\""));
