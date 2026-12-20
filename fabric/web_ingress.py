@@ -1,0 +1,249 @@
+"""Roots Fabric public web ingress: emit <=512 UTF-8 bytes per record.
+Explicit operator queries/URLs only. No model-directed execution or browser cookies.
+"""
+import argparse
+import hashlib
+import html
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+LIMIT = 512
+MAX_BODY = 2 * 1024 * 1024
+UA = "RootsFabricWeb/0.1"
+
+def clean(s):
+    return " ".join(str(s or "").split())
+
+def clip(s, n):
+    return s.encode("utf-8")[:max(0, n)].decode("utf-8", "ignore")
+
+class Page(HTMLParser):
+    hidden = {"script", "style", "noscript", "svg", "template", "nav", "footer", "header", "aside"}
+    blocks = {"p", "div", "section", "article", "h1", "h2", "h3", "h4", "li", "br", "tr", "pre"}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip = []
+        self.in_title = False
+        self.title = []
+        self.parts = []
+    def handle_starttag(self, tag, attrs):
+        if tag in self.hidden:
+            self.skip.append(tag)
+        if tag == "title":
+            self.in_title = True
+        if not self.skip and tag in self.blocks:
+            self.parts.append(" ")
+    def handle_endtag(self, tag):
+        if tag in self.skip:
+            while self.skip:
+                if self.skip.pop() == tag:
+                    break
+        if tag == "title":
+            self.in_title = False
+        if not self.skip and tag in self.blocks:
+            self.parts.append(" ")
+    def handle_data(self, data):
+        if self.in_title:
+            self.title.append(data)
+        elif not self.skip:
+            self.parts.append(data)
+
+def public_url(url):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password:
+        raise ValueError("expected a public http(s) URL without credentials")
+    if u.port not in (None, 80 if u.scheme == "http" else 443):
+        raise ValueError("only default HTTP/HTTPS ports supported")
+    return u
+
+def fetch_page(url):
+    # Resolve and pin a public address for each request, including redirects.
+    # TLS still validates the original hostname. No proxy, cookies or auth.
+    for _ in range(5):
+        u = public_url(url)
+        port = u.port or (443 if u.scheme == "https" else 80)
+        addresses = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)
+        ips = list(dict.fromkeys(a[4][0] for a in addresses))
+        if not ips or any(not ipaddress.ip_address(i).is_global for i in ips):
+            raise ValueError("non-public network address refused")
+        conn = (http.client.HTTPSConnection(u.hostname, port, timeout=12, context=ssl.create_default_context())
+                if u.scheme == "https" else http.client.HTTPConnection(u.hostname, port, timeout=12))
+        def pinned(_address, timeout=None, source_address=None):
+            last = None
+            for ip in ips:
+                try:
+                    return socket.create_connection((ip, port), timeout, source_address)
+                except OSError as e:
+                    last = e
+            raise last or OSError("no usable public address")
+        conn._create_connection = pinned
+        try:
+            target = urllib.parse.urlunsplit(("", "", u.path or "/", u.query, ""))
+            conn.request("GET", target, headers={"User-Agent": UA, "Accept": "text/html,text/plain", "Accept-Encoding": "identity"})
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308):
+                loc = r.getheader("Location")
+                if not loc:
+                    raise ValueError("redirect without location")
+                url = urllib.parse.urljoin(url, loc)
+                continue
+            if not 200 <= r.status < 300:
+                raise ValueError("HTTP status " + str(r.status))
+            kind = r.headers.get_content_type()
+            if kind not in ("text/html", "application/xhtml+xml", "text/plain"):
+                raise ValueError("unsupported content type: " + kind)
+            if r.getheader("Content-Encoding", "identity").lower() != "identity":
+                raise ValueError("unsupported content encoding")
+            data = r.read(MAX_BODY + 1)
+            if len(data) > MAX_BODY:
+                print("page truncated at 2 MiB", file=sys.stderr)
+            try:
+                body = data[:MAX_BODY].decode(r.headers.get_content_charset() or "utf-8", "replace")
+            except LookupError:
+                body = data[:MAX_BODY].decode("utf-8", "replace")
+            if kind == "text/plain":
+                return url, "", clean(body)
+            parser = Page()
+            parser.feed(body)
+            return url, clean(" ".join(parser.title)), clean("".join(parser.parts))
+        finally:
+            conn.close()
+    raise ValueError("too many redirects")
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+def search(query, provider, count, full):
+    if provider == "tavily":
+        key = os.environ.get("TAVILY_API_KEY")
+        if not key:
+            raise ValueError("set TAVILY_API_KEY in your environment")
+        data = json.dumps({"query": query, "search_depth": "basic", "max_results": count,
+                           "include_raw_content": full, "include_answer": False}).encode()
+        req = urllib.request.Request("https://api.tavily.com/search", data=data,
+                                     headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    else:
+        key = os.environ.get("BRAVE_SEARCH_API_KEY")
+        if not key:
+            raise ValueError("set BRAVE_SEARCH_API_KEY in your environment")
+        q = urllib.parse.urlencode({"q": query, "count": count, "text_decorations": "false"})
+        req = urllib.request.Request("https://api.search.brave.com/res/v1/web/search?" + q,
+                                     headers={"X-Subscription-Token": key, "Accept": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(req, timeout=30) as r:
+        data = r.read(MAX_BODY + 1)
+    if len(data) > MAX_BODY:
+        raise ValueError("search response exceeds limit")
+    obj = json.loads(data)
+    rows = obj.get("results", []) if provider == "tavily" else obj.get("web", {}).get("results", [])
+    for row in rows[:count]:
+        url = row.get("url", "")
+        try:
+            public_url(url)
+        except ValueError:
+            continue
+        yield url, clean(html.unescape(row.get("title") or "")), clean(html.unescape(
+            (row.get("raw_content") if full else None) or row.get("content") or row.get("description") or ""))
+
+def records(url, title, body, chunks):
+    source = hashlib.sha256(url.encode()).hexdigest()[:16]
+    # Preserve full source URLs in the optional manifest. Typical URLs
+    # also fit inline; long ones use their stable source identifier.
+    safe_url = clean(url)
+    label = "url=" + safe_url if len(safe_url.encode()) <= 220 else "source=" + source
+    base = "web " + label + " | " + clip(clean(title), 72) + " | "
+    rest = clean(body)
+    if not rest:
+        return
+    for i in range(1, chunks + 1):
+        prefix = base + "part=" + str(i) + " | "
+        size = LIMIT - len(prefix.encode())
+        fragment = clip(rest, size)
+        if not fragment:
+            break
+        if len(fragment) < len(rest):
+            split = fragment.rfind(" ")
+            if split > len(fragment) // 2:
+                fragment = fragment[:split]
+        yield prefix + fragment
+        rest = rest[len(fragment):].lstrip()
+        if not rest:
+            break
+
+def self_test():
+    p = Page()
+    p.feed("<title>CUDA</title><nav>ignore</nav><p>Hello GPU</p><script>bad</script><p>World</p>")
+    assert clean("".join(p.parts)) == "Hello GPU World"
+    assert p.title == ["CUDA"]
+    lines = list(records("https://example.com/CaseSensitive", "Title", "日本語 GPU " * 500, 20))
+    assert lines and all(len(s.encode()) <= 512 for s in lines)
+    assert "CaseSensitive" in lines[0]
+    print("web_ingress_self_test=yes", file=sys.stderr)
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--url", action="append", default=[])
+    p.add_argument("--query")
+    p.add_argument("--provider", choices=["tavily", "brave"], default="tavily")
+    p.add_argument("--results", type=int, default=5)
+    p.add_argument("--chunks", type=int, default=12)
+    p.add_argument("--full", action="store_true", help="request Tavily extracted page content")
+    p.add_argument("--manifest", help="append source IDs, full URLs and titles as JSONL")
+    p.add_argument("--self-test", action="store_true")
+    a = p.parse_args()
+    if a.self_test:
+        self_test()
+        return 0
+    if not a.url and not a.query:
+        p.error("provide --url or --query")
+    if not 1 <= a.results <= 20 or not 1 <= a.chunks <= 128 or len(a.url) > 20:
+        p.error("results 1..20, chunks 1..128, at most 20 explicit URLs")
+    if a.full and a.provider != "tavily":
+        p.error("--full is supported by Tavily; use --url for Brave result pages")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    count = 0
+    errors = 0
+    manifest = open(a.manifest, "a", encoding="utf-8") if a.manifest else None
+    def emit(item):
+        nonlocal count
+        url, title, body = item
+        meta = {"source": hashlib.sha256(url.encode()).hexdigest()[:16], "url": url, "title": title}
+        print(json.dumps(meta, ensure_ascii=True), file=sys.stderr)
+        if manifest:
+            manifest.write(json.dumps(meta, ensure_ascii=True) + "\n")
+            manifest.flush()
+        for line in records(url, title, body, a.chunks):
+            print(line, flush=True)
+            count += 1
+    try:
+        if a.query:
+            try:
+                for item in search(a.query, a.provider, a.results, a.full):
+                    emit(item)
+            except (OSError, ValueError, TypeError) as e:
+                print("search failed: " + str(e), file=sys.stderr)
+                errors += 1
+        for url in a.url:
+            try:
+                emit(fetch_page(url))
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                print("page fetch failed: " + str(e), file=sys.stderr)
+                errors += 1
+    finally:
+        if manifest:
+            manifest.close()
+    print("web_records=%d web_errors=%d" % (count, errors), file=sys.stderr)
+    return 1 if errors or not count else 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
