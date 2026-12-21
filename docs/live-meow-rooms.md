@@ -55,3 +55,23 @@ does not implement automatic multi-model participation, desktop GUI room
 registration, persisted Android address index, or cellular routing beyond
 the existing authorized Mesh routes. Windows native, managed and Android
 build/device qualification is required.
+
+## Android composer and speaker presentation
+
+The mobile room uses a compact room header, collapsible discovery/address
+controls, and a multiline native EditText in a separate bottom composer.
+The root applies the union of system-bar, cutout and IME insets on API 30+;
+older devices retain adjustResize. Text and hints use the Roots palette.
+Transcript updates scroll directly, without focus-moving fullScroll calls.
+New drafts are preserved while an earlier send is awaiting its receipt;
+retry continues to use the original request ID and text. The room's native
+speaker label is the configured model filename; MEOW names execution, not a
+participant. Older native hosts retain their old transcript labels. No
+fabricated avatar identities, participant counts, or message timestamps.
+
+Device acceptance: open a room, type a multiline message with the keyboard
+open in portrait and landscape; confirm the caret, composer and Send button
+remain visible. Generate a long response while typing, scroll back and
+return to the end, send with the keyboard visible, and simulate a lost
+receipt followed by Retry. Verify the new draft is not cleared by the old
+receipt. Rebuild Android for the layout; rebuild roots for speaker labels.

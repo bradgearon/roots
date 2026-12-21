@@ -172,6 +172,13 @@ static bool web_poll(const fs::path& spool,MeowWebJob& job){
 #include "roots-meow-room.h"
 static void meow_console(Child& child,Options& o,unsigned cap){
     MeowRoom room(o.room_dir);
+    // MEOW is the execution operation, not the speaking identity.
+    // A room transcript identifies the actual resident model by its
+    // configured filename, including RootsMap names.
+    std::string speaker=o.room_dir.empty()?"Assistant":utf8(o.model.filename().wstring());
+    if(speaker.empty())speaker="Model";
+    for(char& c:speaker)if(c=='\r'||c=='\n')c=' ';
+    const std::string speaker_prefix="\n\n"+speaker+" > ";
     MeowDock dock;child.docked=true;
     struct Restore{Child& c;~Restore(){c.docked=false;}} restore{child};
     const unsigned user_reserve=std::min(512u,cap/4);
@@ -254,10 +261,10 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         const unsigned auto_budget=web_turn?768u:256u;
         const unsigned budget=automatic?(o.tokens?std::min(o.tokens,auto_budget):auto_budget):o.tokens;
         child.send("live_steer "+request_id+" "+std::to_string(reserve)+" stream_"+op+" "+std::to_string(budget)+" "+hex(payload));
-        if(web_turn){append("\n[Web evidence received]\n\nAssistant > ");}
+        if(web_turn){append("\n[Web evidence received]");append(speaker_prefix);}
         else if(automatic){append("\n[Fabric observation | latest records | received ");append(std::to_string(fabric.received));
-            append(" | coalesced ");append(std::to_string(fabric.coalesced));append("]\n\nAssistant > ");}
-        else {append("\nYou > ");append(prompt);append("\n\nAssistant > ");}
+            append(" | coalesced ");append(std::to_string(fabric.coalesced));append("]");append(speaker_prefix);}
+        else {append("\nYou > ");append(prompt);append(speaker_prefix);}
         busy=true;scroll=0;
         worker=std::thread([&]{
             Fields result;std::string error;bool fatal=false;
@@ -308,7 +315,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
             const auto seq=++sequence;
             child.send("steer "+request_id+" "+std::to_string(seq)+" "+hex(line));
             updates.emplace_back(seq,line);
-            append("\n\nYou (update ");append(std::to_string(seq));append(") > ");append(line);append("\n\nAssistant > ");
+            append("\n\nYou (update ");append(std::to_string(seq));append(") > ");append(line);append(speaker_prefix);
         }else start(line);
     };
     auto redraw=Clock::now();bool dirty=true;
@@ -430,7 +437,7 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                         const auto seq=++sequence;
                         child.send("steer "+request_id+" "+std::to_string(seq)+" "+hex(incoming));
                         updates.emplace_back(seq,incoming);
-                        append("\n\nRemote (update "+std::to_string(seq)+") > "+incoming+"\n\nAssistant > ");
+                        append("\n\nRemote (update "+std::to_string(seq)+") > "+incoming);append(speaker_prefix);
                     }else start(incoming);
                     dirty=true;
                 }
