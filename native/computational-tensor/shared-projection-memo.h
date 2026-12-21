@@ -273,7 +273,27 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
         partition_restored_=0;
         for(const auto& s:slices_){
             const auto bytes=std::size_t(s.words)*4;
-            std::vector<std::uint32_t> data(std::size_t(s.slots)*s.words,0);
+            // The payload owner was initialized before restore. Only copy
+            // checksum-verified occupied records; do not allocate, zero or
+            // upload a second full tensor window for empty slots.
+            // Coalesce adjacent archive slots into bounded transfer runs.
+            constexpr std::size_t transfer_limit=4ull*1024*1024;
+            std::vector<std::uint32_t> run;
+            std::size_t first=0;
+            bool transfer_failed=false;
+            auto flush=[&](){
+                if(run.empty())return;
+                const auto offset=s.word_offset+first*s.words;
+                if(partition_gpu_){
+                    if(cudaMemcpy(static_cast<std::uint32_t*>(records_.device)+offset,
+                        run.data(),run.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){
+                        transfer_failed=true;
+                        throw std::runtime_error("restore occupied GPU tensor memo payload");
+                    }
+                }else std::memcpy(static_cast<std::uint32_t*>(records_.host)+offset,
+                    run.data(),run.size()*4);
+                run.clear();
+            };
             try{
                 partition_archive_->restore(slice_path(s),s.words,[&](std::uint64_t slot,const auto& record){
                     if(slot>=s.slots){
@@ -283,22 +303,27 @@ template<class Owner,class Projection,bool Archive> class BasicGeneralMemo {
                             restore_tail_pending_=true;
                         }
                         return true;
-                    } // keep larger archive entries on disk
+                    }
                     if(record.size()!=bytes)return true;
-                    auto* dst=data.data()+std::size_t(slot)*s.words;
+                    if(!run.empty()&&(slot!=first+run.size()/s.words||
+                            run.size()*4+bytes>std::max(transfer_limit,bytes)))flush();
+                    if(run.empty())first=std::size_t(slot);
+                    const auto off=run.size();
+                    run.resize(off+s.words);
+                    auto* dst=run.data()+off;
                     std::memcpy(dst,record.data(),bytes);
-                    if(!valid_partition_record(s,dst)){std::fill_n(dst,s.words,0);return true;}
+                    if(!valid_partition_record(s,dst)){run.resize(off);return true;}
                     directory[s.slot_offset+slot]=dst[0];++partition_restored_;return true;
                 });
             }catch(const std::exception& e){
+                // Do not publish a directory whose payload transfer failed.
+                // Propagate CUDA errors to the existing owner-wide fallback.
+                if(transfer_failed)throw;
+                flush();
                 std::cerr<<"rax_dense_memo_restore_warning tensor="<<identities_.at(s.name)
                     <<" reason="<<e.what()<<'\n';
             }
-            if(partition_gpu_){
-                if(cudaMemcpy(static_cast<std::uint32_t*>(records_.device)+s.word_offset,
-                    data.data(),data.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess)
-                    throw std::runtime_error("restore GPU tensor memo payload");
-            }else std::memcpy(static_cast<std::uint32_t*>(records_.host)+s.word_offset,data.data(),data.size()*4);
+            flush();
         }
         if(cudaMemcpy(fingerprints_,directory.data(),directory.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess)
             throw std::runtime_error("restore tensor memo directory");
