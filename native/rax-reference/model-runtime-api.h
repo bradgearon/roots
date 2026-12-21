@@ -2383,7 +2383,16 @@ private:
         if(!budget){stock_memo_reason_="explicit_zero_budget";return;}
         // Inspect geometry before spending time generating synthetic tokens.
         // This does not read weight payloads or allocate the memo.
-        if(!roots::rax2::stock_memo::Cache::has_candidate(path,budget)){
+        using StockCache=roots::rax2::stock_memo::Cache;
+        decltype(StockCache::inventory(path)) inventory;
+        std::size_t row_bytes=0;
+        try{inventory=StockCache::inventory(path);}
+        catch(const std::exception& e){
+            stock_memo_reason_="metadata_unavailable";
+            std::cerr<<"rax_stock_memo_qualification=disabled reason="<<e.what()<<std::endl;
+            return;
+        }
+        if(!StockCache::plan_window(inventory,budget,row_bytes)){
             stock_memo_reason_="no_eligible_stock_q6_geometry";
             std::cout<<"rax_stock_memo_qualification=disabled reason="<<stock_memo_reason_<<std::endl;
             return;
@@ -2400,7 +2409,7 @@ private:
         });
         try{
             recreate_dense_context();
-            stock_memo_=std::make_unique<roots::rax2::stock_memo::Cache>(path,budget);
+            stock_memo_=std::make_unique<StockCache>(std::move(inventory),budget);
             context_=make_dense_context(capacity_);
             (void)generate(catalog_,nullptr,sample,n); // capture, not timed
             stock_memo_->clear();
@@ -2428,6 +2437,7 @@ private:
                 <<" warm_ms="<<warm<<" replay_hits="<<hits<<" replay_lookups="<<lookups<<std::endl;
             if(accepted){
                 stock_memo_->clear();
+                enable_stock_persistence();
                 return;
             }
             if(mode=="auto"&&exact&&hits&&!speed)
@@ -2438,6 +2448,33 @@ private:
             stock_memo_reason_="exception";
             std::cerr<<"rax_stock_memo_qualification=disabled reason="<<e.what()<<std::endl;
         }
+    }
+    void enable_stock_persistence(){
+#ifdef _WIN32
+        // Use the existing explicit dense-persistence option and immutable
+        // source opened before the weights. A normal stock run never incurs
+        // a new full-model scan merely to try the experimental cache.
+        if(!stock_memo_||!source_||dense_persist_directory_.empty())return;
+        try{
+            int driver=0,runtime=0,device=0;cudaDeviceProp props{};
+            ck(cudaDriverGetVersion(&driver));ck(cudaRuntimeGetVersion(&runtime));
+            ck(cudaGetDevice(&device));ck(cudaGetDeviceProperties(&props,device));
+            std::ostringstream key;
+            key<<"RAX-STOCK-Q6-MMVQ-V1|"<<roots_stock_q6_operation<<'|'<<stock_memo_->window()
+                <<'|'<<driver<<'|'<<runtime<<'|'<<props.major<<'|'<<props.minor;
+            key.write(reinterpret_cast<const char*>(&props.uuid),sizeof(props.uuid));
+            std::string_view build;
+#ifdef ROOTS_RAX_STABLE_MEMO_ID
+            build=roots::rax2::persist::dense_numerical_build_id;
+#endif
+            const auto id=roots::rax2::persist::identity(*source_,catalog_.file_bytes,key.str(),build);
+            stock_memo_->configure_archive(dense_persist_directory_.parent_path()/"stock-dense",id);
+            std::cout<<"rax_stock_memo_persistence=yes restored_records="<<stock_memo_->restored()
+                <<" source_scan_bytes="<<catalog_.file_bytes<<std::endl;
+        }catch(const std::exception& e){
+            std::cerr<<"rax_stock_memo_persistence=no reason="<<e.what()<<std::endl;
+        }
+#endif
     }
     void enable_dense_persistence(){
 #ifdef _WIN32
@@ -3447,6 +3484,11 @@ public:
             result.dense_memo_lookups=after.lookups-stock_before.lookups;
             result.dense_memo_hits=after.hits-stock_before.hits;
             result.dense_memo_bytes=stock_memo_->bytes();result.dense_memo_used_bytes=after.used_bytes;
+            stock_memo_->checkpoint();
+            result.dense_memo_persistent=stock_memo_->persistent();
+            result.dense_memo_restored_records=stock_memo_->restored();
+            result.dense_memo_queued_records=stock_memo_->queued();
+            result.dense_memo_saved_records=stock_memo_->saved();
         }
         if(dense_rax_&&dense_rax_->sparse_matrices()){
             const auto d=dense_rax_->sparse_stats();result.sparse_cache_bytes=dense_rax_->sparse_bytes();
@@ -3546,17 +3588,17 @@ public:
             <<" dense_memo_enabled="<<((dense_memo_||stock_memo_)?"yes":"no")
             <<" dense_memo_storage="<<(stock_memo_?"gpu":!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
             <<" stock_memo_reason="<<stock_memo_reason_
-            <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->partition_persistent()?"yes":"no")
-            <<" dense_memo_restored_records="<<(dense_memo_?dense_memo_->partition_restored():0)
-            <<" dense_memo_queued_records="<<(dense_memo_?dense_memo_->partition_queued():0)
-            <<" dense_memo_saved_records="<<(dense_memo_?dense_memo_->partition_saved():0)
-            <<" dense_memo_layout="<<(!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
+            <<" dense_memo_persistent="<<((dense_memo_&&dense_memo_->partition_persistent())||(stock_memo_&&stock_memo_->persistent())?"yes":"no")
+            <<" dense_memo_restored_records="<<(dense_memo_?dense_memo_->partition_restored():stock_memo_?stock_memo_->restored():0)
+            <<" dense_memo_queued_records="<<(dense_memo_?dense_memo_->partition_queued():stock_memo_?stock_memo_->queued():0)
+            <<" dense_memo_saved_records="<<(dense_memo_?dense_memo_->partition_saved():stock_memo_?stock_memo_->saved():0)
+            <<" dense_memo_layout="<<(stock_memo_?"stock_q6_tensor_local":!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
             <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():stock_memo_?stock_memo_->window():0)
             <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():stock_memo_?stock_memo_->bytes():0)
             <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
             <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->persistent_partitions()?"yes":"no")
-            <<" dense_memo_records_restored="<<(dense_memo_?dense_memo_->persistent_restored():0)
-            <<" dense_memo_records_saved="<<(dense_memo_?dense_memo_->persistent_saved():0)
+            <<" dense_memo_records_restored="<<(dense_memo_?dense_memo_->persistent_restored():stock_memo_?stock_memo_->restored():0)
+            <<" dense_memo_records_saved="<<(dense_memo_?dense_memo_->persistent_saved():stock_memo_?stock_memo_->saved():0)
             <<" dense_prepared_reuses="<<(dense_rax_?dense_rax_->backend_prepared_reuses():0)
             <<" dense_pair_claims="<<(dense_rax_?dense_rax_->backend_pair_claims():0)
             <<" dense_glu_groups="<<(dense_rax_?dense_rax_->backend_glu_groups():0)
