@@ -725,6 +725,11 @@ public:
                 if(next_scores){cudaFree(next_scores);next_scores=nullptr;}
                 if(restore_tail_pending_){
                     restore_tail_pending_=false;
+                    // This is initial archive hydration, before live requests.
+                    // Unlike a newly allocated owner, the enlarged table
+                    // contains old entries; clear its prior publication state
+                    // before restoring the authoritative occupied directory.
+                    clear_partitions();
                     restore_partition_archive();
                 }
                 refresh_usage();
