@@ -12,6 +12,7 @@ import tempfile
 import time
 from web_ingress import fetch_page, search, records, clip, clean, public_url, PROVIDERS
 from file_reader import local_file
+import ketch_provider
 
 ID = re.compile(r"[a-f0-9]{32}")
 WORD = re.compile(r"[a-z0-9]{3,32}")
@@ -85,7 +86,7 @@ def rank(items, query, exe=None):
         raise ValueError("no passages within result budget")
     return result
 
-def process(path, provider, exe, file_root=None):
+def process(path, provider, exe, file_root=None, ketch=None):
     job = path.stem
     if not ID.fullmatch(job):
         return
@@ -103,7 +104,14 @@ def process(path, provider, exe, file_root=None):
         value = value.strip()
         if not value or len(value.encode()) > 2048:
             raise ValueError("invalid request extent")
-        result = "OK\n" + rank(retrieve(op, value, provider, file_root), value, exe)
+        if op == "search" and provider == "ketch":
+            if ketch is None:
+                raise ValueError("Ketch provider is not configured")
+            result = "OK\n" + ketch_provider.search(
+                ketch["exe"], value, ketch["mode"], ketch["timeout"],
+                ketch["archive"], job, MAX_RESULT)
+        else:
+            result = "OK\n" + rank(retrieve(op, value, provider, file_root), value, exe)
     except Exception as e:
         # No traceback or provider credentials passed back into model context.
         result = "ERROR\n" + type(e).__name__
@@ -127,7 +135,11 @@ def self_test():
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--spool", type=pathlib.Path)
-    p.add_argument("--provider", choices=PROVIDERS, default="auto")
+    p.add_argument("--provider", choices=PROVIDERS + ["ketch"], default="ketch")
+    p.add_argument("--ketch-exe", default=os.environ.get("ROOTS_KETCH_EXE", "ketch"))
+    p.add_argument("--ketch-mode", choices=ketch_provider.MODES, default="search")
+    p.add_argument("--ketch-timeout", type=int, default=45)
+    p.add_argument("--ketch-output-dir", type=pathlib.Path, help="owner-local raw stdout/stderr archive; defaults to spool/ketch-output")
     p.add_argument("--fabric-exe", type=pathlib.Path)
     p.add_argument("--file-root", type=pathlib.Path, help="explicit root for operator-requested /read files")
     p.add_argument("--once", action="store_true")
@@ -143,10 +155,22 @@ def main():
     file_root=a.file_root.resolve(strict=True) if a.file_root else None
     if file_root is not None and not file_root.is_dir():
         p.error("--file-root must be a directory")
+    ketch = None
+    if a.provider == "ketch":
+        if not 1 <= a.ketch_timeout <= 180:
+            p.error("--ketch-timeout must be 1..180 seconds")
+        try:
+            ketch = {"exe": ketch_provider.resolve_exe(a.ketch_exe),
+                     "mode": a.ketch_mode, "timeout": a.ketch_timeout,
+                     "archive": (a.ketch_output_dir or (a.spool / "ketch-output")).resolve()}
+        except (OSError, ValueError) as e:
+            p.error(str(e))
+        print("web_search_provider=ketch mode=" + a.ketch_mode +
+              " raw_output=" + str(ketch["archive"]), flush=True)
     print("web_service_ready=" + str(a.spool.resolve()), flush=True)
     while True:
         for path in sorted(a.spool.glob("*.req"))[:8]:
-            process(path, a.provider, exe, file_root)
+            process(path, a.provider, exe, file_root, ketch)
         if a.once:
             return
         time.sleep(.1)
