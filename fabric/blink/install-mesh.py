@@ -21,6 +21,9 @@ def patch(s,pattern,tag,add,remove=False):
             raise ValueError("Unexpected markers: "+tag)
         a=s.index(start);b=s.index(end,a)+len(end)
         if s[a:b]!=start+add+end:
+            if tag=="FORWARD" and s[a:b]==start+LEGACY_FORWARD+end:
+                if remove:return s[:a]+s[b:]
+                return s[:a]+start+add+end+s[b:]
             raise ValueError("Modified mesh hook: "+tag)
         return s[:a]+s[b:] if remove else s
     if remove:return s
@@ -61,15 +64,22 @@ def view(s,remove):
   }}
 '''
         s=patch(s,r'^void LocalFrameView::'+fn+r'\([^{}]*?\)\s*\{\n',tag,add,remove)
+    s=patch(s,r'^bool LocalFrameView::RunStyleAndLayoutLifecyclePhases\([^{}]*?\)\s*\{\n',"LIFECYCLE_WITNESS",MODE+'''  TRACE_EVENT_INSTANT("blink", "RootsMesh.LifecycleWitness",
+                      "enabled", roots_mesh_enabled,
+                      "mesh_switch", base::CommandLine::ForCurrentProcess()->HasSwitch("roots-mesh"),
+                      "fabric_switch", base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("roots-render") == "fabric");
+''',remove)
     return s
+
+LEGACY_FORWARD = "  if (browser_cmd.HasSwitch(\"roots-mesh\"))\n    renderer_cmd->AppendSwitch(\"roots-mesh\");\n  if (browser_cmd.HasSwitch(\"roots-render\"))\n    renderer_cmd->AppendSwitchASCII(\n        \"roots-render\", browser_cmd.GetSwitchValueASCII(\"roots-render\"));\n"
 
 def host(s,remove):
     return patch(s,r'^void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer\([^{}]*?\)\s*\{\n',"FORWARD",
-      '''  if (browser_cmd.HasSwitch("roots-mesh"))
-    renderer_cmd->AppendSwitch("roots-mesh");
-  if (browser_cmd.HasSwitch("roots-render"))
-    renderer_cmd->AppendSwitchASCII(
-        "roots-render", browser_cmd.GetSwitchValueASCII("roots-render"));
+      LEGACY_FORWARD+'''  TRACE_EVENT_INSTANT("blink", "RootsMesh.RendererForward",
+                      "browser_mesh", browser_cmd.HasSwitch("roots-mesh"),
+                      "renderer_mesh", renderer_cmd->HasSwitch("roots-mesh"),
+                      "browser_fabric", browser_cmd.GetSwitchValueASCII("roots-render") == "fabric",
+                      "renderer_fabric", renderer_cmd->GetSwitchValueASCII("roots-render") == "fabric");
 ''',remove)
 
 def main():
