@@ -33,9 +33,14 @@ def patch(s,pattern,tag,add,remove=False):
     return s[:pos]+start+add+end+s[pos:]
 
 def includes(s,tag,remove):
+    own_header={
+        "NODE_INCLUDE":"third_party/blink/renderer/core/dom/node.h",
+        "VIEW_INCLUDE":"third_party/blink/renderer/core/frame/local_frame_view.h",
+    }[tag]
     include='#include "base/command_line.h"\n'
-    if BEGIN+tag in s or (include not in s and not remove):
-        s=patch(s,r'^#include "[^"\n]+\.h"\n(?=\n)',tag,include,remove) if BEGIN+tag in s else patch(s,r'^#include "third_party/blink/renderer/core/(?:dom/node|frame/local_frame_view)\.h"\n',tag,include,remove)
+    pattern=r'^#include "'+re.escape(own_header)+r'"[ \t]*\n'
+    if BEGIN+tag in s or END+tag in s or (include not in s and not remove):
+        return patch(s,pattern,tag,include,remove)
     return s
 
 MODE='''  static const bool roots_mesh_enabled =
@@ -74,7 +79,7 @@ def view(s,remove):
 LEGACY_FORWARD = "  if (browser_cmd.HasSwitch(\"roots-mesh\"))\n    renderer_cmd->AppendSwitch(\"roots-mesh\");\n  if (browser_cmd.HasSwitch(\"roots-render\"))\n    renderer_cmd->AppendSwitchASCII(\n        \"roots-render\", browser_cmd.GetSwitchValueASCII(\"roots-render\"));\n"
 
 def host(s,remove):
-    return patch(s,r'^void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer\([^{}]*?\)\s*\{\n',"FORWARD",
+    return patch(s,r'^void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer\([^{}]*?\)\s*(?:const\s*)?\{\n',"FORWARD",
       LEGACY_FORWARD+'''  TRACE_EVENT_INSTANT("blink", "RootsMesh.RendererForward",
                       "browser_mesh", browser_cmd.HasSwitch("roots-mesh"),
                       "renderer_mesh", renderer_cmd->HasSwitch("roots-mesh"),
