@@ -1,0 +1,92 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Roots Fabric document warp mesh</title>
+<style>
+*{box-sizing:border-box}body{font:14px system-ui;background:#14202b;color:#edf6ff;margin:18px}
+button,input{margin:4px;padding:7px}header{max-width:1100px}#status{white-space:pre-wrap;font-variant-numeric:tabular-nums;min-height:64px}
+#stage{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:1200px}
+.viewport{height:540px;overflow:auto;background:#101821;scrollbar-width:none;overflow-anchor:none}
+.viewport::-webkit-scrollbar{display:none}
+#surface{display:block;width:100%;height:540px}
+#source{overflow-anchor:none}#source>div{display:block;width:100%;margin:0;padding:0;border:0;box-sizing:border-box}
+body[data-mode="gpu"] #dom-panel{display:none}body[data-mode="gpu"] #stage{grid-template-columns:1fr}
+body[data-mode="dom"] #gpu-panel{display:none}body[data-mode="dom"] #stage{grid-template-columns:1fr}
+small{color:#abc3d6}
+</style>
+<header><h1>Roots Fabric · Document Warp Mesh</h1><p>16,384 ordinary DOM boxes. Change a box's height and all following geometry moves; GPU points resolve the new positions without uploading them individually.</p>
+<button id="grow">Grow first box +120 px</button><button id="shrink">Shrink first box</button><button id="run">Start / stop stream</button><button id="reorder">Move first to end</button><button id="add">Insert box</button><button id="del">Remove box</button><br>
+<button data-mode="both">Compare both</button><button data-mode="dom">DOM only</button><button data-mode="gpu">Mesh only</button>
+<label>Scroll <input id="scroll" type="range" min="0" max="0" value="0" style="width:45%"></label>
+<div id="status">Initializing…</div><small>Restricted geometry proof: solid, integer-height, full-width blocks. No general CSS, text, or accessibility replacement. Mesh-only hides the source region for a synthetic performance comparison.</small></header>
+<div id="stage"><section id="dom-panel"><h3>Authoritative HTML</h3><div id="viewport" class="viewport"><div id="source"></div></div></section><section id="gpu-panel"><h3>GPU-resident warp points</h3><canvas id="surface"></canvas></section></div>
+<script type="module">
+import {FabricInvalidation,FabricScene} from "./mesh/mesh-core.mjs";
+import {FabricRender} from "./mesh/mesh-gpu.mjs";
+const $=s=>document.querySelector(s), source=$("#source"), viewport=$("#viewport"), canvas=$("#surface"), status=$("#status"), scroll=$("#scroll");
+const scene=new FabricScene(),dirty=new FabricInvalidation(),ids=new WeakMap();
+let nextId=1,renderer=null,failed=false,mode="both",running=false,needsDraw=true,mutations=0,rebuilds=0,packets=0,lastBytes=0,lastSub=0;
+let seed=17;function rand(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed;}
+const colors=["rgb(45, 166, 155)","rgb(233, 174, 97)","rgb(113, 137, 218)","rgb(208, 106, 151)"];
+function box(i){const el=document.createElement("div");el.style.height=(12+i%9)+"px";el.style.backgroundColor=colors[i%4];return el;}
+const fragment=document.createDocumentFragment();for(let i=0;i<16384;i++)fragment.append(box(i));source.append(fragment);
+function row(el){
+  if(el.tagName!=="DIV"||el.childNodes.length||el.attributes.length!==1||!el.hasAttribute("style")||el.style.length!==2||
+    !/^\d+px$/.test(el.style.height)||el.style.getPropertyPriority("height")||el.style.getPropertyPriority("background-color"))
+    throw new Error("Unsupported DOM box; using native DOM");
+  const m=/^rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)$/.exec(el.style.backgroundColor);
+  if(!m)throw new Error("Only opaque RGB colors supported");
+  if(!ids.has(el))ids.set(el,nextId++);
+  return {id:ids.get(el),height:parseInt(el.style.height,10),color:(+m[1]|(+m[2]<<8)|(+m[3]<<16)|0xff000000)>>>0};
+}
+function fallback(e){failed=true;running=false;mode="dom";document.body.dataset.mode="dom";status.textContent="Native DOM fallback: "+e;document.querySelectorAll('[data-mode]:not([data-mode="dom"])').forEach(b=>{if(b.tagName==="BUTTON")b.disabled=true;});}
+const observer=new MutationObserver(records=>{
+  for(const m of records){
+    mutations++;
+    if(m.type==="childList"&&m.target===source)dirty.structure();
+    else if(m.type==="attributes"&&m.target.parentNode===source)dirty.mark(m.target);
+    else dirty.structure();
+  }
+  needsDraw=true;
+});
+observer.observe(source,{attributes:true,childList:true,subtree:true,characterData:true});
+function setMode(m){if(failed&&m!=="dom")return;mode=m;document.body.dataset.mode=m;needsDraw=true;dirty.structure();}
+document.querySelectorAll("button[data-mode]").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+$("#grow").onclick=()=>{const el=source.firstElementChild;if(el)el.style.height=Math.min(4096,parseInt(el.style.height)+120)+"px";};
+$("#shrink").onclick=()=>{const el=source.firstElementChild;if(el)el.style.height="12px";};
+$("#reorder").onclick=()=>{if(source.firstElementChild)source.append(source.firstElementChild);};
+$("#add").onclick=()=>{if(source.children.length<65536)source.prepend(box(rand()%32));};
+$("#del").onclick=()=>{source.firstElementChild?.remove();};
+$("#run").onclick=()=>running=!running;
+scroll.oninput=()=>{viewport.scrollTop=Number(scroll.value);needsDraw=true;};
+viewport.addEventListener("scroll",()=>{if(mode!=="gpu"){scroll.value=String(viewport.scrollTop);needsDraw=true;}});
+canvas.addEventListener("wheel",e=>{e.preventDefault();scroll.value=String(Math.max(0,Math.min(Number(scroll.max),Number(scroll.value)+e.deltaY)));viewport.scrollTop=Number(scroll.value);needsDraw=true;},{passive:false});
+new ResizeObserver(()=>needsDraw=true).observe(canvas);
+let last=performance.now(),intervals=[],prev=last,prevMut=0,prevPackets=0,prevRebuild=0;
+function tick(t){
+  intervals.push(t-last);last=t;
+  if(running&&source.children.length){
+    for(let k=0;k<64;k++){const el=source.children[(rand()>>>8)%source.children.length];el.style.height=(8+(rand()>>>8)%45)+"px";el.style.backgroundColor=colors[(rand()>>>8)%4];}
+  }
+  if(!failed&&renderer&&needsDraw){
+    try{
+      const batch=dirty.drain();let data=new Int32Array(0);
+      if(batch.topology){const snapshot=scene.rebuild(Array.from(source.children,row));renderer.rebuild(snapshot);rebuilds++;}
+      else {data=scene.update(batch.nodes.filter(el=>el.parentNode===source).map(row)).packets;}
+      packets+=data.length/5;
+      scroll.max=String(Math.max(0,scene.total()-540));
+      if(mode!=="dom")renderer.draw(data,Number(scroll.value));
+      else if(data.length)dirty.structure(); // refresh GPU when switching back
+      needsDraw=false;
+    }catch(e){fallback(e.message);}
+  }
+  if(t-prev>=1000&&!failed){
+    const dt=(t-prev)/1000;const sorted=intervals.slice().sort((a,b)=>a-b);
+    const p=scene.rows.length>1?scene.point(scene.rows[1].id):null;
+    status.textContent=mode+" | "+scene.rows.length+" warp points | generation "+scene.generation+
+      "\n"+Math.round((mutations-prevMut)/dt)+" DOM mutation records/s | "+(packets-prevPackets)+" sparse packets | "+(rebuilds-prevRebuild)+" topology rebuilds"+
+      "\n"+Math.round(intervals.length/dt)+" rAF/s | p95 "+(sorted[Math.floor((sorted.length-1)*.95)]||0).toFixed(2)+" ms | GPU upload "+(renderer?renderer.bytes-lastBytes:0)+" B | submissions "+(renderer?renderer.submissions-lastSub:0)+" | second point y="+(p?p.top:"–");
+    prev=t;prevMut=mutations;prevPackets=packets;prevRebuild=rebuilds;lastBytes=renderer?renderer.bytes:0;lastSub=renderer?renderer.submissions:0;intervals=[];
+  }
+  requestAnimationFrame(tick);
+}
+try{renderer=await FabricRender.create(canvas,fallback);dirty.structure();const params=new URLSearchParams(location.search);setMode(["dom","gpu","both"].includes(params.get("mode"))?params.get("mode"):"both");running=params.get("run")==="1";}catch(e){fallback(e.message);}
+requestAnimationFrame(tick);
+</script></html>
