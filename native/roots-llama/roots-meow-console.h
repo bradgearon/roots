@@ -199,6 +199,8 @@ static void meow_console(Child& child,Options& o,unsigned cap){
     bool web_auto_turn=false,web_auto_sent=false;
     std::string web_output;
     if(!o.web_spool.empty()){fs::create_directories(o.web_spool);transcript+="Web attached: /search QUERY, /fetch URL, /read FILE. Results are external evidence.\n";}
+    if(o.web_auto&&!o.room_dir.empty())
+        transcript+="Automatic public web retrieval enabled by the room owner. Model search queries and URLs may be sent externally. Do not share private information.\n";
     std::wstring edit;std::string request_id;
     std::uint64_t request=0,sequence=0;
     unsigned scroll=0,applied=0;
@@ -242,6 +244,9 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         web_jobs.push_back(std::move(job));return true;
     };
     auto start=[&](const std::string& prompt,bool automatic=false,bool web_turn=false){
+        // Local and authenticated room messages use this same user-turn
+        // entry point. Owner opt-in enables public retrieval for both;
+        // automatic Fabric and web-evidence follow-ups cannot start jobs.
         web_auto_turn=o.web_auto&&!automatic;web_auto_sent=false;web_output.clear();
         next=history;
         std::string payload=prompt,op=o.mode==L"raw"?"complete":utf8(o.mode);

@@ -138,7 +138,7 @@ static Options parse(int argc,wchar_t** argv){
     }
     if((!o.web_spool.empty()&&(!o.meow||o.mode!=L"chat"))||(o.web_auto&&o.web_spool.empty()))throw std::runtime_error("web operations require --meow chat and --web-spool DIR");
     if(!o.fabric_observe.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--fabric-observe requires --meow and chat mode");
-    if(!o.room_dir.empty()&&(!o.meow||o.mode!=L"chat"||o.web_auto))throw std::runtime_error("--room-dir requires MEOW chat without --web-auto");
+    if(!o.room_dir.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--room-dir requires MEOW chat");
     if(o.meow_think&&!o.meow)throw std::runtime_error("--meow-think requires --meow");
     if(o.model.empty())throw std::runtime_error("--model GGUF or RootsMap is required");
     if(o.interactive&&(o.has_prompt||o.benchmark))throw std::runtime_error("--interactive conflicts with --prompt or --benchmark");
@@ -161,7 +161,10 @@ static void print_options(const Options& o){
         <<"  |  prompt_mode="<<utf8(o.mode)<<"  |  explicit_prompt="<<(o.has_prompt?"yes":"no")
         <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())
         <<"  |  sampling="<<(o.greedy?"greedy":o.anchored?"anchored":"sample")
-        <<"  |  seed="<<(o.greedy?"none":o.seed.empty()?"auto":utf8(o.seed))<<"\n"<<std::flush;
+        <<"  |  seed="<<(o.greedy?"none":o.seed.empty()?"auto":utf8(o.seed))
+        <<"  |  room="<<(o.room_dir.empty()?"no":"yes")
+        <<"  |  web_spool="<<(o.web_spool.empty()?"no":"yes")
+        <<"  |  web_auto="<<(o.web_auto?"yes":"no")<<"\n"<<std::flush;
 }
 // Report the actual UTF-16 argument, including invisible shell characters.
 static std::string path_display(std::wstring_view input){
@@ -690,6 +693,24 @@ static int self_test(){
     const auto interactive=parse_case({L"roots",L"run",L"--model=x.gguf",L"--interactive",L"--context",L"4096"});
     const auto meow=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow"});
     if(!meow.interactive||!meow.meow)throw std::runtime_error("native MEOW option regression");
+    const auto room_web=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow",
+        L"--room-dir",L"room",L"--elastic-kv",L"--context",L"8192",L"--attention",L"mesh",
+        L"--web-spool",L"web-requests",L"--web-auto",L"--check-args"});
+    if(!room_web.meow||!room_web.interactive||!room_web.web_auto||!room_web.check_args||
+       room_web.room_dir!=fs::path(L"room")||room_web.web_spool!=fs::path(L"web-requests")||
+       room_web.context!=8192||room_web.attention!=L"mesh")
+        throw std::runtime_error("native room auto-web option regression");
+    const auto room_manual=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow",
+        L"--room-dir",L"room",L"--web-spool",L"web-requests"});
+    if(room_manual.web_auto||room_manual.web_spool.empty())throw std::runtime_error("native room web opt-in regression");
+    for(const auto& args:std::vector<std::vector<std::wstring>>{
+        {L"roots",L"run",L"--model=x.gguf",L"--meow",L"--room-dir",L"room",L"--web-auto"},
+        {L"roots",L"run",L"--model=x.gguf",L"--room-dir",L"room",L"--web-spool",L"web-requests",L"--web-auto"},
+        {L"roots",L"run",L"--model=x.gguf",L"--meow",L"--room-dir",L"room",L"--prompt-mode",L"raw",L"--web-spool",L"web-requests",L"--web-auto"}}){
+        bool rejected=false;
+        try{(void)parse_case(args);}catch(const std::runtime_error&){rejected=true;}
+        if(!rejected)throw std::runtime_error("native room web scope regression");
+    }
     const auto fabric_case=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow",L"--fabric-observe",L"observations.jsonl",L"--fabric-interval-ms",L"3000"});
     if(fabric_case.fabric_observe!=fs::path(L"observations.jsonl")||fabric_case.fabric_interval_ms!=3000||!fabric_case.meow)
         throw std::runtime_error("native Fabric observation option regression");

@@ -21,7 +21,7 @@ containing private information you do not wish to share with bound peers.
    roots.exe run --model $model --meow --room-dir $room.directory --elastic-kv --context 8192 --attention mesh
    ```
    Here $room is the parsed registration response. Existing --fabric-observe
-   may be used independently; --web-auto is deliberately incompatible.
+   may be used independently. To enable owner-opted-in automatic public web\n   retrieval, add `--web-spool DIR --web-auto` and run the web worker against\n   the same directory. No additional room permission is required.
 4. Open Roots > Live Rooms, select the bound leader and room, or
    paste its address. Send a message while idle and another during a long
    generation. The console submits remote messages via the same native
@@ -75,3 +75,27 @@ remain visible. Generate a long response while typing, scroll back and
 return to the end, send with the keyboard visible, and simulate a lost
 receipt followed by Retry. Verify the new draft is not cleared by the old
 receipt. Rebuild Android for the layout; rebuild roots for speaker labels.
+
+## Automatic public web retrieval in a room
+
+Run the existing native worker (or the Python worker, not both) with the
+same spool directory used by the console:
+
+```powershell
+.\build\fabric-web\Release\roots-web.exe --spool U:\RootsCache\web-requests --gpu
+.\build\rax-ordered\Release\roots.exe run --model $model --meow --room-dir $room.directory --elastic-kv --context 8192 --attention mesh --web-spool U:\RootsCache\web-requests --web-auto
+```
+
+Use separate terminals. Both local and remote human turns can initiate a
+model-generated WEB_SEARCH or WEB_FETCH using the existing bounded protocol
+(one automatic request per normal turn). Model-generated queries/URLs may
+leave the mesh; enabling this is a room-owner choice, announced in the
+transcript. Do not share private content in this mode. Remote messages are
+still ordinary user input/live steering, not console slash commands; no
+remote /read, /quit or /clear dispatch is introduced. Automatic observations
+and evidence follow-ups remain ineligible to start automatic web jobs.
+
+The native argument self-test covers the exact combined invocation,
+manual-only mode, and rejection of missing spool/non-MEOW/non-chat modes.
+`--check-args` reports room, web_spool and web_auto without model loading.
+Windows build and a live Android-to-room search still require qualification.
