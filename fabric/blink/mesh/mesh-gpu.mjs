@@ -2,8 +2,8 @@
 // The GPU resolves a row's top from a Fenwick prefix in the vertex stage.
 // Compute updates the record and the log(n) dependent prefix entries atomically.
 const updateWGSL=`
-struct Packet {slot:u32, height:u32, color:u32, delta:i32, generation:u32}
-struct Limits {n:u32, count:u32, pad0:u32, pad1:u32}
+struct Packet {slot:u32, height:u32, color:u32, delta:i32, generation:u32,}
+struct Limits {n:u32, count:u32, pad0:u32, pad1:u32,}
 @group(0) @binding(0) var<storage,read_write> records:array<vec4<u32>>;
 @group(0) @binding(1) var<storage,read_write> tree:array<atomic<i32>>;
 @group(0) @binding(2) var<storage,read> packets:array<Packet>;
@@ -20,11 +20,11 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 }
 `;
 const renderWGSL=`
-struct View {height:f32, scroll:f32, pad0:f32, pad1:f32}
+struct View {height:f32, scroll:f32, pad0:f32, pad1:f32,}
 @group(0) @binding(0) var<storage,read> records:array<vec4<u32>>;
 @group(0) @binding(1) var<storage,read> tree:array<i32>;
 @group(0) @binding(2) var<uniform> view:View;
-struct Out {@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>}
+struct Out {@builtin(position) pos:vec4<f32>,@location(0) color:vec4<f32>,}
 fn top(slot:u32)->i32{
  var i=slot;var y=0;
  loop{if(i==0u){break;}y+=tree[i];i=i&(i-1u);}
@@ -33,7 +33,8 @@ fn top(slot:u32)->i32{
 @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) slot:u32)->Out{
  let corners=array<vec2<f32>,6>(vec2<f32>(0,0),vec2<f32>(1,0),vec2<f32>(0,1),vec2<f32>(0,1),vec2<f32>(1,0),vec2<f32>(1,1));
  let r=records[slot];let q=corners[v];
- let y=f32(top(slot))+q.y*f32(r.x)-view.scroll;
+ let whole=i32(floor(view.scroll));
+ let y=f32(top(slot)-whole)+q.y*f32(r.x)-(view.scroll-f32(whole));
  var o:Out;o.pos=vec4<f32>(q.x*2.0-1.0,1.0-y*2.0/view.height,0,1);
  let c=r.y;o.color=vec4<f32>(f32(c&255u),f32((c>>8u)&255u),f32((c>>16u)&255u),255.0)/255.0;
  return o;
