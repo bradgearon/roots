@@ -2361,7 +2361,19 @@ private:
     }
     void qualify_stock_memo(const char* path){
         const auto* opt=std::getenv("ROOTS_RAX_STOCK_MEMO");
-        if(!opt||std::string_view(opt)!="1")return;
+        const std::string_view mode=opt?opt:"auto";
+        if(mode=="0"){stock_memo_reason_="explicit_opt_out";return;}
+        need(mode=="auto"||mode=="1","ROOTS_RAX_STOCK_MEMO must be auto, 0 or 1");
+        // Stock memo is independently eligible even when every native
+        // replacement profile has failed. Never cache a negative decision
+        // for explicit trials or when the caller requests requalification.
+        const auto base_key=rejected_dense_key(path);
+        const auto stock_key=base_key.empty()?std::string{}:base_key+"|stock-q6-memo-v1";
+        if(mode=="auto"&&roots::rax2::dense_profile::rejected(stock_key)){
+            stock_memo_reason_="cached_minimum_cache_throughput";
+            std::cout<<"rax_stock_memo_qualification=disabled reason="<<stock_memo_reason_<<std::endl;
+            return;
+        }
         if(dense_rax_||dense_memo_||dense_pager_||!dense_gpu_layers_||
            roots::rax2::cognition::Trace::path()||roots::rax2::cognition::bridges::capture_enabled()){
             stock_memo_reason_="ineligible_route";return;
@@ -2369,6 +2381,13 @@ private:
         const auto* setting=std::getenv("ROOTS_RAX_OPERATION_MEMO_MIB");
         const auto budget=setting?policy::parse_memo_mib(setting):64*policy::mib;
         if(!budget){stock_memo_reason_="explicit_zero_budget";return;}
+        // Inspect geometry before spending time generating synthetic tokens.
+        // This does not read weight payloads or allocate the memo.
+        if(!roots::rax2::stock_memo::Cache::has_candidate(path,budget)){
+            stock_memo_reason_="no_eligible_stock_q6_geometry";
+            std::cout<<"rax_stock_memo_qualification=disabled reason="<<stock_memo_reason_<<std::endl;
+            return;
+        }
         dense_startup_phase("stock_operation_cache_qualification");
         const auto sample=tokenize("Explain why a clock measures time.");
         const auto n=unsigned(std::min<std::size_t>(32,capacity_>sample.size()?capacity_-sample.size():0));
@@ -2402,11 +2421,17 @@ private:
             }
             const bool speed=reference.decode_ms>0&&cold>0&&warm>0&&
                 cold<=reference.decode_ms*1.05&&warm<=reference.decode_ms*1.01&&warm<cold*0.99;
-            stock_memo_reason_=!exact?"logit_mismatch":!hits?"no_replay_hits":!speed?"minimum_cache_throughput":"qualified";
-            std::cout<<"rax_stock_memo_qualification="<<(exact&&hits&&speed?"exact":"disabled")
+            const bool accepted=exact&&hits&&(speed||dense_exact_cache_requested());
+            stock_memo_reason_=!exact?"logit_mismatch":!hits?"no_replay_hits":!speed?(accepted?"explicit_exact_cache_trial":"minimum_cache_throughput"):"qualified";
+            std::cout<<"rax_stock_memo_qualification="<<(accepted?"exact":"disabled")
                 <<" reason="<<stock_memo_reason_<<" stock_ms="<<reference.decode_ms<<" cold_ms="<<cold
                 <<" warm_ms="<<warm<<" replay_hits="<<hits<<" replay_lookups="<<lookups<<std::endl;
-            if(exact&&hits&&speed){stock_memo_->clear();return;}
+            if(accepted){
+                stock_memo_->clear();
+                return;
+            }
+            if(mode=="auto"&&exact&&hits&&!speed)
+                roots::rax2::dense_profile::remember(stock_key);
             recreate_dense_context();stock_memo_.reset();context_=make_dense_context(capacity_);
         }catch(const std::exception& e){
             recreate_dense_context();stock_memo_.reset();context_=make_dense_context(capacity_);
@@ -2863,7 +2888,9 @@ private:
             dense_admission_reason_=requested_mode=="stock"?"explicit_stock_control":known_slow?"cached_minimum_throughput":"cpu_memory_fallback";
             std::cout<<"rax_dense_admitted=no reason="<<dense_admission_reason_<<" route=stock_projection"<<std::endl;
             qualify_dense_prefill();qualify_dense_prompt_memo();
-            qualify_stock_memo(path);reset();qualified_=true;return;
+            qualify_stock_memo(path);
+            configure_dense_segment_memo(path);
+            reset();qualified_=true;return;
         }
         // The audit only needs three samples per projection. Separately
         // qualify sustained generation without retaining full vocabulary logits.
@@ -3229,14 +3256,16 @@ private:
             if(native_index_){recreate_dense_context();context_=make_dense_context(capacity_);}
         }
         if(!dense_rax_)qualify_stock_memo(path);
+        configure_dense_segment_memo(path);
+        reset();qualified_=true;
+    }
+    void configure_dense_segment_memo(const char* path){
         configure_segment_memo(path);
         if(segment_memo_){
-            // A qualification graph may have captured a null table.
-            // Retire it once before real requests bind the stable table.
+            // Applies equally to a cached stock rejection and a native win.
             recreate_dense_context();context_=make_dense_context(capacity_);
             roots_kv_vmm_configure_memo(kv_owner_.get(),segment_row_budget_);
         }
-        reset();qualified_=true;
     }
     Completion generate_mapped(const Catalog& epoch,MappedExecutor& executor,const std::vector<Token>& input,unsigned n,
                                const Observer& observe={},const TokenSink& sink={},bool retain_chat=false,
@@ -3495,7 +3524,7 @@ public:
             <<" placement_epoch="<<dense_placement_epoch_<<" gpu_effective_free_bytes="<<mem.available()
             <<" prompt_memo_enabled="<<(memo_qualified_?"yes":"no")
             <<" prompt_memo_cap_bytes="<<(memo_?memo_->limit():0)
-            <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():0)
+            <<" dense_memo_tensor_count="<<(dense_memo_?dense_memo_->tensor_count():stock_memo_?stock_memo_->tensor_count():0)
             <<" dense_memo_max_record_words="<<(dense_memo_?dense_memo_->largest_record_words():0)
             <<" native_evidence_batch="<<(native_evidence_batch_qualified_?"yes":"no")
             <<" canonical_index_enabled="<<(native_index_&&native_index_->healthy()?"yes":"no")
@@ -3514,15 +3543,16 @@ public:
             <<" dense_sparse_cache_bytes="<<(dense_rax_?dense_rax_->sparse_bytes():0)
             <<" dense_hybrid_percent="<<(dense_rax_?dense_rax_->hybrid_percent():0)
             <<" dense_mapped_direct="<<(dense_pager_&&dense_worker_mapped_?"yes":"no")
-            <<" dense_memo_enabled="<<(dense_memo_?"yes":"no")
-            <<" dense_memo_storage="<<(!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
+            <<" dense_memo_enabled="<<((dense_memo_||stock_memo_)?"yes":"no")
+            <<" dense_memo_storage="<<(stock_memo_?"gpu":!dense_memo_?"none":dense_memo_->gpu_resident()?"gpu":"mapped_ram")
+            <<" stock_memo_reason="<<stock_memo_reason_
             <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->partition_persistent()?"yes":"no")
             <<" dense_memo_restored_records="<<(dense_memo_?dense_memo_->partition_restored():0)
             <<" dense_memo_queued_records="<<(dense_memo_?dense_memo_->partition_queued():0)
             <<" dense_memo_saved_records="<<(dense_memo_?dense_memo_->partition_saved():0)
             <<" dense_memo_layout="<<(!dense_memo_?"none":dense_memo_->tensor_local()?"tensor_local_retained":"global")
-            <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():0)
-            <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():0)
+            <<" dense_memo_records_per_tensor="<<(dense_memo_?dense_memo_->window():stock_memo_?stock_memo_->window():0)
+            <<" dense_memo_bytes="<<(dense_memo_?dense_memo_->bytes():stock_memo_?stock_memo_->bytes():0)
             <<" dense_memo_used_bytes="<<(dense_memo_?dense_memo_->used_bytes():0)
             <<" dense_memo_persistent="<<(dense_memo_&&dense_memo_->persistent_partitions()?"yes":"no")
             <<" dense_memo_records_restored="<<(dense_memo_?dense_memo_->persistent_restored():0)
