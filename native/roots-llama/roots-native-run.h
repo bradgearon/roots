@@ -75,9 +75,17 @@ static Options parse(int argc,wchar_t** argv){
         const bool assigned=eq!=std::wstring::npos;
         if(assigned){inline_value=key.substr(eq+1);key.resize(eq);}
         auto value=[&]()->std::wstring{
-            if(assigned)return inline_value;
-            if(++i>=argc)throw std::runtime_error("missing value for "+utf8(key));
-            return argv[i];
+            // PowerShell can omit a null variable entirely. Never consume
+            // the following switch as a path or other option value. Literal
+            // values beginning with "--" can use --option=VALUE instead.
+            if(assigned){
+                if(inline_value.empty())throw std::runtime_error("empty value for "+utf8(key));
+                return inline_value;
+            }
+            if(i+1>=argc||std::wstring_view(argv[i+1]).empty()||
+               std::wstring_view(argv[i+1]).rfind(L"--",0)==0)
+                throw std::runtime_error("missing value for "+utf8(key)+" (use --option=VALUE; check empty shell variables)");
+            return argv[++i];
         };
         auto number=[&](unsigned min,unsigned max,const char* name){
             const auto n=integer(value(),max,name);
@@ -136,7 +144,12 @@ static Options parse(int argc,wchar_t** argv){
         else if(!assigned&&(key==L"--verbose"||key==L"-v"))o.verbose=true;
         else throw std::runtime_error("unsupported native run option: "+utf8(key));
     }
-    if((!o.web_spool.empty()&&(!o.meow||o.mode!=L"chat"))||(o.web_auto&&o.web_spool.empty()))throw std::runtime_error("web operations require --meow chat and --web-spool DIR");
+    if(o.web_auto&&o.web_spool.empty())
+        throw std::runtime_error("--web-auto requires a nonempty --web-spool DIR");
+    if(!o.web_spool.empty()&&!o.meow)
+        throw std::runtime_error("--web-spool requires --meow (parsed meow=no; check missing option values)");
+    if(!o.web_spool.empty()&&o.mode!=L"chat")
+        throw std::runtime_error("--web-spool requires --prompt-mode chat (parsed mode="+utf8(o.mode)+")");
     if(!o.fabric_observe.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--fabric-observe requires --meow and chat mode");
     if(!o.room_dir.empty()&&(!o.meow||o.mode!=L"chat"))throw std::runtime_error("--room-dir requires MEOW chat");
     if(o.meow_think&&!o.meow)throw std::runtime_error("--meow-think requires --meow");
@@ -700,6 +713,23 @@ static int self_test(){
        room_web.room_dir!=fs::path(L"room")||room_web.web_spool!=fs::path(L"web-requests")||
        room_web.context!=8192||room_web.attention!=L"mesh")
         throw std::runtime_error("native room auto-web option regression");
+    // An omitted PowerShell variable must never swallow the next flag.
+    for(const auto& test:std::vector<std::pair<std::vector<std::wstring>,std::string>>{
+        {{L"roots",L"run",L"--model",L"--meow",L"--web-spool",L"web",L"--web-auto"},"missing value for --model"},
+        {{L"roots",L"run",L"--model=x.gguf",L"--meow",L"--room-dir",L"--elastic-kv"},"missing value for --room-dir"},
+        {{L"roots",L"run",L"--model=x.gguf",L"--meow",L"--web-spool",L"--web-auto"},"missing value for --web-spool"},
+        {{L"roots",L"run",L"--model=",L"--meow"},"empty value for --model"},
+        {{L"roots",L"run",L"--model=x.gguf",L"--meow",L"--room-dir="},"empty value for --room-dir"}}){
+        bool correct=false;
+        try{(void)parse_case(test.first);}
+        catch(const std::runtime_error& e){correct=std::string(e.what()).rfind(test.second,0)==0;}
+        if(!correct)throw std::runtime_error("native missing argument diagnostic regression");
+    }
+    const auto explicit_room_web=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow",
+        L"--room-dir=room",L"--web-spool=web-requests",L"--web-auto",L"--prompt-mode=chat"});
+    if(!explicit_room_web.web_auto||explicit_room_web.room_dir!=fs::path(L"room")||
+       explicit_room_web.web_spool!=fs::path(L"web-requests"))
+        throw std::runtime_error("native inline room web argument regression");
     const auto room_manual=parse_case({L"roots",L"run",L"--model=x.gguf",L"--meow",
         L"--room-dir",L"room",L"--web-spool",L"web-requests"});
     if(room_manual.web_auto||room_manual.web_spool.empty())throw std::runtime_error("native room web opt-in regression");
