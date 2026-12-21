@@ -74,7 +74,7 @@ function tick(t){
     for(let k=0;k<64;k++){const el=source.children[(rand()>>>8)%source.children.length];el.style.height=(8+(rand()>>>8)%45)+"px";el.style.backgroundColor=colors[(rand()>>>8)%4];}
   }
   if(!failed&&renderer&&needsDraw&&mode==="dom"){
-    dirty.drain();scroll.max=String(Math.max(0,viewport.scrollHeight-viewport.clientHeight));needsDraw=false;
+    dirty.drain();needsDraw=false;
   }else if(!failed&&renderer&&needsDraw){
     try{
       const batch=dirty.drain();let data=new Int32Array(0);
@@ -87,6 +87,7 @@ function tick(t){
     }catch(e){fallback(e.message);}
   }
   if(t-prev>=1000&&!failed){
+    if(mode==="dom")scroll.max=String(Math.max(0,viewport.scrollHeight-viewport.clientHeight));
     const dt=(t-prev)/1000;const sorted=intervals.slice().sort((a,b)=>a-b);
     const p=mode!=="dom"&&scene.rows.length>1?scene.point(scene.rows[1].id):null;
     status.textContent=mode+" | "+(mode==="dom"?source.children.length+" DOM boxes (mesh paused)":scene.rows.length+" warp points | generation "+scene.generation)+
