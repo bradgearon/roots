@@ -12,7 +12,7 @@ body[data-mode="dom"] #gpu-panel{display:none}body[data-mode="dom"] #stage{grid-
 small{color:#abc3d6}
 </style>
 <header><h1>Roots Fabric · Document Warp Mesh</h1><p>16,384 ordinary DOM boxes. Change a box's height and all following geometry moves; GPU points resolve the new positions without uploading them individually.</p>
-<button id="grow">Grow first box +120 px</button><button id="shrink">Shrink first box</button><button id="run">Start / stop stream</button><button id="reorder">Move first to end</button><button id="add">Insert box</button><button id="del">Remove box</button><br>
+<button id="grow">Grow first box +120 px</button><button id="shrink">Shrink first box</button><button id="run">Start / stop stream</button><button id="reorder">Move first to end</button><button id="add">Insert box</button><button id="del">Remove box</button><button id="verify">Verify GPU state</button><span id="verification"></span><br>
 <button data-mode="both">Compare both</button><button data-mode="dom">DOM only</button><button data-mode="gpu">Mesh only</button>
 <label>Scroll <input id="scroll" type="range" min="0" max="0" value="0" style="width:45%"></label>
 <div id="status">Initializing…</div><small>Restricted geometry proof: solid, integer-height, full-width blocks. No general CSS, text, or accessibility replacement. Mesh-only hides the source region for a synthetic performance comparison.</small></header>
@@ -56,6 +56,13 @@ $("#reorder").onclick=()=>{if(source.firstElementChild)source.append(source.firs
 $("#add").onclick=()=>{if(source.children.length<65536)source.prepend(box(rand()%32));};
 $("#del").onclick=()=>{source.firstElementChild?.remove();};
 $("#run").onclick=()=>running=!running;
+$("#verify").onclick=async()=>{
+ const label=$("#verification");if(!renderer||failed||mode==="dom"||needsDraw){label.textContent="Wait for a mesh frame in Both or Mesh mode.";return;}
+ $("#verify").disabled=true;
+ try{const gen=scene.generation,r=await renderer.verify(scene.pack(),scene.layout.tree.slice());label.textContent="gen "+gen+" | "+r.checked_words+" GPU words | mismatches="+r.mismatches;}
+ catch(e){label.textContent="Verification failed: "+e.message;}
+ finally{$("#verify").disabled=false;}
+};
 scroll.oninput=()=>{viewport.scrollTop=Number(scroll.value);needsDraw=true;};
 viewport.addEventListener("scroll",()=>{if(mode!=="gpu"){scroll.value=String(viewport.scrollTop);needsDraw=true;}});
 canvas.addEventListener("wheel",e=>{e.preventDefault();scroll.value=String(Math.max(0,Math.min(Number(scroll.max),Number(scroll.value)+e.deltaY)));viewport.scrollTop=Number(scroll.value);needsDraw=true;},{passive:false});
