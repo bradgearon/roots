@@ -29,7 +29,8 @@ class Cache {
         const void* weight=nullptr;
         generic_memo::View view{};
     };
-    std::map<std::string,Entry,std::less<>> entries_;
+    using Entries=std::map<std::string,Entry,std::less<>>;
+    Entries entries_;
     Device records_,dirty_,counters_,state_;
     std::uint32_t* enabled_host_=nullptr;
     std::uint32_t* enabled_device_=nullptr;
@@ -51,30 +52,47 @@ class Cache {
     }
 public:
     struct Stats{std::uint64_t lookups=0,hits=0;std::size_t used_bytes=0;};
-    Cache(const char* path,std::uint64_t budget){
+    static Entries inventory(const char* path){
         // Metadata only; no second weights allocation.
         ggml_context* tensors=nullptr;
         std::unique_ptr<gguf_context,decltype(&gguf_free)> meta(
             roots::model_bytes::metadata(path,gguf_init_params{true,&tensors}),gguf_free);
         std::unique_ptr<ggml_context,decltype(&ggml_free)> ctx(tensors,ggml_free);
         if(!meta||!ctx)throw std::runtime_error("stock memo tensor directory");
-        std::size_t row_words=0;
+        Entries entries;
         for(int64_t i=0;i<gguf_get_n_tensors(meta.get());++i){
             const auto* name=gguf_get_tensor_name(meta.get(),i);
             const auto* w=ggml_get_tensor(ctx.get(),name);
             if(!w||w->type!=GGML_TYPE_Q6_K||w->ne[2]!=1||w->ne[3]!=1||
                w->ne[0]<=0||w->ne[1]<=0||i>=0x7fffffff)continue;
-            const auto words=generic_memo::extent(std::size_t(w->ne[0]),std::size_t(w->ne[1]));
-            if(!words||row_words>SIZE_MAX-words)continue;
-            if(entries_.emplace(name,Entry{unsigned(i)+1,unsigned(w->ne[0]),unsigned(w->ne[1])}).second)row_words+=words;
+            if(!generic_memo::extent(std::size_t(w->ne[0]),std::size_t(w->ne[1])))continue;
+            entries.emplace(name,Entry{unsigned(i)+1,unsigned(w->ne[0]),unsigned(w->ne[1])});
         }
-        if(entries_.empty()||row_words>SIZE_MAX/4)throw std::runtime_error("no eligible stock Q6_K tensors");
+        return entries;
+    }
+    static unsigned plan_window(const Entries& entries,std::uint64_t budget,std::size_t& row_bytes){
+        std::size_t words=0;
+        for(const auto& kv:entries){
+            const auto n=generic_memo::extent(kv.second.nx,kv.second.ny);
+            if(!n||words>SIZE_MAX/4-n)return 0;
+            words+=n;
+        }
+        row_bytes=words*4;
+        if(entries.empty()||entries.size()>SIZE_MAX/4||row_bytes>SIZE_MAX-entries.size()*4)return 0;
         const auto cap=std::min<std::uint64_t>(budget,64ull*1024*1024);
-        const auto row_bytes=row_words*4;
-        if(entries_.size()>SIZE_MAX/4||row_bytes>SIZE_MAX-entries_.size()*4)throw std::runtime_error("stock memo extent");
-        const auto per_slot=row_bytes+entries_.size()*4;
-        window_=unsigned(std::min<std::uint64_t>(32,cap>28?(cap-28)/per_slot:0));
-        if(!window_)throw std::runtime_error("stock memo budget below one tensor window");
+        const auto per_slot=row_bytes+entries.size()*4;
+        return unsigned(std::min<std::uint64_t>(32,cap>28?(cap-28)/per_slot:0));
+    }
+    static bool has_candidate(const char* path,std::uint64_t budget)noexcept{
+        try{
+            std::size_t bytes=0;
+            return plan_window(inventory(path),budget,bytes)>0;
+        }catch(...){return false;}
+    }
+    Cache(const char* path,std::uint64_t budget):entries_(inventory(path)){
+        std::size_t row_bytes=0;
+        window_=plan_window(entries_,budget,row_bytes);
+        if(!window_)throw std::runtime_error("stock memo budget below one eligible tensor window");
         record_bytes_=row_bytes*window_;slots_=entries_.size()*window_;
         bytes_=record_bytes_+slots_*4+28;
         std::size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
@@ -104,6 +122,7 @@ public:
     void reset_stream()noexcept{stream_=nullptr;}
     void set_window(bool on)noexcept{*enabled_host_=on?1u:0u;std::atomic_thread_fence(std::memory_order_seq_cst);}
     unsigned window()const noexcept{return window_;}
+    std::size_t tensor_count()const noexcept{return entries_.size();}
     std::size_t bytes()const noexcept{return bytes_;}
     void clear(){
         // Only at a retired token/request boundary. Captured pointers stay stable.
