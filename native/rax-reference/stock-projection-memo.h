@@ -21,7 +21,7 @@ class Cache {
     struct Device {
         void* data=nullptr;
         ~Device(){if(data)cudaFree(data);}
-        void allocate(std::size_t n){check(cudaMalloc(&data,n));check(cudaMemset(data,0,n));}
+        void allocate(std::size_t n,bool zero=true){check(cudaMalloc(&data,n));if(zero)check(cudaMemset(data,0,n));}
         template<class T>T* as()const{return static_cast<T*>(data);}
         Device()=default;Device(const Device&)=delete;
     };
@@ -33,14 +33,13 @@ class Cache {
     };
     using Entries=std::map<std::string,Entry,std::less<>>;
     Entries entries_;
-    Device records_,dirty_,counters_,state_;
+    Device records_,dirty_,fingerprints_,counters_,state_;
     std::uint32_t* enabled_host_=nullptr;
     std::uint32_t* enabled_device_=nullptr;
     std::size_t bytes_=0,slots_=0,record_bytes_=0;
     unsigned window_=0;
     std::unique_ptr<projection::ProjectionArchive> archive_;
     std::filesystem::path archive_dir_;
-    std::vector<std::uint8_t> occupied_;
     std::uint64_t restored_=0,queued_=0;
     bool archive_failed_=false;
     cudaStream_t stream_=nullptr;
@@ -94,10 +93,10 @@ public:
             words+=n;
         }
         row_bytes=words*4;
-        if(entries.empty()||entries.size()>SIZE_MAX/4||row_bytes>SIZE_MAX-entries.size()*4)return 0;
+        if(entries.empty()||entries.size()>SIZE_MAX/8||row_bytes>SIZE_MAX-entries.size()*8)return 0;
         const auto cap=std::min<std::uint64_t>(budget,64ull*1024*1024);
-        const auto per_slot=row_bytes+entries.size()*4;
-        return unsigned(std::min<std::uint64_t>(32,cap>28?(cap-28)/per_slot:0));
+        const auto per_slot=row_bytes+entries.size()*8;
+        return unsigned(std::min<std::uint64_t>(32,cap>32?(cap-32)/per_slot:0));
     }
     static bool has_candidate(const char* path,std::uint64_t budget)noexcept{
         try{
@@ -111,12 +110,16 @@ public:
         window_=plan_window(entries_,budget,row_bytes);
         if(!window_)throw std::runtime_error("stock memo budget below one eligible tensor window");
         record_bytes_=row_bytes*window_;slots_=entries_.size()*window_;
-        occupied_.resize(slots_);
-        bytes_=record_bytes_+slots_*4+28;
+        bytes_=record_bytes_+slots_*8+32;
         std::size_t free=0,total=0;check(cudaMemGetInfo(&free,&total));
         if(free<bytes_+256ull*1024*1024)throw std::runtime_error("stock memo GPU headroom");
         try{
-            records_.allocate(record_bytes_);dirty_.allocate(slots_*4);counters_.allocate(16);state_.allocate(8);
+            // A zero fingerprint means the payload is not initialized.
+            // The generic kernels test the directory before any record
+            // header access and publish complete payloads before the entry.
+            records_.allocate(record_bytes_,false);
+            dirty_.allocate(slots_*4);fingerprints_.allocate(slots_*4);
+            counters_.allocate(16);state_.allocate(12);
             check(cudaHostAlloc(reinterpret_cast<void**>(&enabled_host_),4,cudaHostAllocMapped));
             check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&enabled_device_),enabled_host_,0));
             *enabled_host_=0;
@@ -127,6 +130,10 @@ public:
                 e.view={records_.as<std::uint32_t>()+at,dirty_.as<std::uint32_t>()+slot,
                     counters_.as<std::uint64_t>(),state_.as<std::uint32_t>(),window_,stride};
                 e.view.enabled=enabled_device_;e.view.retain=true;
+                e.view.fingerprints=fingerprints_.as<std::uint32_t>()+slot;
+                // Reuse the lookup hash in save_record and avoid a second
+                // activation hash or system-wide fence on GPU-local data.
+                e.view.device_local=true;
                 at+=std::size_t(stride)*window_;slot+=window_;
             }
             // The first stock graph may run on a nonblocking stream.
@@ -157,16 +164,21 @@ public:
         archive_dir_=root/identity;
         std::filesystem::create_directories(archive_dir_);
         auto archive=std::make_unique<projection::ProjectionArchive>(identity);
+        std::vector<std::uint32_t> directory(slots_,0);
+        std::uint64_t restored=0;
         for(const auto& kv:entries_){
             const auto& e=kv.second;
             archive->restore(record_path(e),e.view.stride,[&](std::uint64_t slot,const persist::Bytes& record){
                 if(slot>=window_||!valid_record(e,record))return true;
                 auto* dst=records_.as<std::uint32_t>()+e.word_offset+std::size_t(slot)*e.view.stride;
                 check(cudaMemcpy(dst,record.data(),record.size(),cudaMemcpyHostToDevice));
-                occupied_[e.slot_offset+slot]=1;++restored_;return true;
+                std::uint32_t fp=0;
+                std::memcpy(&fp,record.data(),sizeof(fp));
+                directory[e.slot_offset+slot]=fp;++restored;return true;
             });
         }
-        archive_=std::move(archive);
+        check(cudaMemcpy(fingerprints_.data,directory.data(),slots_*4,cudaMemcpyHostToDevice));
+        restored_=restored;archive_=std::move(archive);
     }
     // The model thread has retired decode. Copy only dirty completed
     // records and hand immutable snapshots to the existing archive worker.
@@ -196,7 +208,7 @@ public:
                 const auto slots=batch.slots;
                 if(drain)archive_->submit(std::move(batch));
                 else if(!archive_->try_submit(std::move(batch)))break;
-                for(const auto slot:slots){dirty[e.slot_offset+slot]=0;occupied_[e.slot_offset+slot]=1;}
+                for(const auto slot:slots)dirty[e.slot_offset+slot]=0;
                 queued_+=slots.size();changed=true;
                 if(!drain&&!remaining)break;
             }
@@ -209,21 +221,20 @@ public:
     void clear(){
         // Only at a retired token/request boundary. Captured pointers stay stable.
         set_window(false);
-        check(cudaMemset(records_.data,0,record_bytes_));
+        check(cudaMemset(fingerprints_.data,0,slots_*4));
         check(cudaMemset(dirty_.data,0,slots_*4));
         check(cudaMemset(counters_.data,0,16));check(cudaDeviceSynchronize());
-        std::fill(occupied_.begin(),occupied_.end(),0);
     }
     Stats stats(bool occupancy=false)const{
         std::uint64_t counts[2]{};
         check(cudaMemcpy(counts,counters_.data,16,cudaMemcpyDeviceToHost));
         Stats s{counts[0],counts[1],0};
         if(occupancy){
-            std::vector<std::uint32_t> dirty(slots_);
-            check(cudaMemcpy(dirty.data(),dirty_.data,slots_*4,cudaMemcpyDeviceToHost));
+            std::vector<std::uint32_t> directory(slots_);
+            check(cudaMemcpy(directory.data(),fingerprints_.data,slots_*4,cudaMemcpyDeviceToHost));
             for(const auto& kv:entries_){
                 const auto& e=kv.second;
-                for(unsigned i=0;i<window_;++i)if(dirty[e.slot_offset+i]||occupied_[e.slot_offset+i])s.used_bytes+=std::size_t(e.view.stride)*4;
+                for(unsigned i=0;i<window_;++i)if(directory[e.slot_offset+i])s.used_bytes+=std::size_t(e.view.stride)*4;
             }
         }
         return s;
