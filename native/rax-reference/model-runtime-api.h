@@ -224,6 +224,7 @@ struct Completion {
     std::uint64_t dense_memo_restored_records=0,dense_memo_queued_records=0,dense_memo_saved_records=0;
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
+    std::string sampling_backend="greedy";
     std::uint64_t rax_host_submissions=0;
     std::uint64_t expert_slots=0,expert_gpu_slots=0,expert_upload_bytes=0,expert_evictions=0,expert_pool_bytes=0,expert_populated_bytes=0;
     double backfill_ms=0;
@@ -1737,10 +1738,14 @@ private:
             out.prefill_tokens_reused=unsigned(position);
             if(position){++memo_hits_;memo_reused_tokens_+=position;}
         }
-        // Install after any state restore. Observers, cognition and
-        // knowledge retain the full-logit path; only ordinary sampling
-        // requests can suppress the full vocabulary transfer.
-        const bool compact_allowed=sampler&&!observe&&!knowledge&&qualified_&&!dense_audit_&&
+        // Install after any state restore. Plain live steering consumes
+        // the same sampled candidates as ordinary generation, including
+        // after a user/evidence update. Only autonomous thought signatures,
+        // reconsideration and full-evidence trials need raw vocabulary logits.
+        const bool compact_live_steering=knowledge&&knowledge->steering()&&
+            !knowledge->reconsider()&&!roots::rax2::knowledge::meow_think_enabled&&
+            !roots::rax2::knowledge::full_memo_requested();
+        const bool compact_allowed=sampler&&!observe&&(!knowledge||compact_live_steering)&&qualified_&&!dense_audit_&&
             !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()&&
             sampler->candidate_limit(nv_)>1&&sampler->candidate_limit(nv_)<nv_;
         const std::size_t routed_tail=use_memo&&memo_qualified_?2:1;
@@ -1897,6 +1902,8 @@ private:
                 out.prompt_memo_save_ms=elapsed(begin);
             }
         }
+        out.sampling_backend=sampler?(backend_top_k?"graph_top_k":"host_top_k"):
+            anchored?"anchored":"greedy";
         out.prompt_memo_enabled=use_memo&&memo_qualified_;
         out.prompt_memo_bytes=use_memo&&memo_?memo_->bytes():0;
         out.prefill_ms=elapsed(start);start=Clock::now();
