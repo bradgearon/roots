@@ -692,6 +692,10 @@ static int fixture(int argc,wchar_t** argv){
     return 3;
 }
 static int self_test(){
+    SYSTEMTIME date{};date.wYear=2026;date.wMonth=1;date.wDay=2;
+    date.wHour=3;date.wMinute=4;date.wSecond=5;
+    if(meow_utc_date(date)!="2026-01-02T03:04:05Z")
+        throw std::runtime_error("MEOW UTC ISO 8601 date regression");
     std::wstring args[]={L"roots",L"run",L"--model",L"R:\\a path\\model.gguf",L"--interactive",L"--elastic-kv",L"--operation-memo-mib=256"};
     wchar_t* argv[7];for(int i=0;i<7;++i)argv[i]=args[i].data();
     const auto o=parse(7,argv);
