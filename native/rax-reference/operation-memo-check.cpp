@@ -81,6 +81,37 @@ int main()try{
         source[0]^=1;need(!import_record(dest.data(),32,words,source.data(),nx,ni,at));
     }
     {
+        // Actual production probe and admission helpers. A long novel
+        // scan must not erase every exact candidate of a previous scan.
+        constexpr unsigned slots=139;
+        std::vector<unsigned> keys(slots),scores(slots);
+        auto run=[&](unsigned base,unsigned length){
+            unsigned hits=0;
+            for(unsigned i=0;i<length;++i){
+                const auto key=base+i+1, hash=mix(key,0);
+                const auto priority=key_priority(hash);
+                const auto bucket_=bucket(hash,slots);
+                const auto width=probe_width(bucket_,slots,live_admission_mode(true));
+                unsigned found=slots,empty=slots;
+                for(unsigned way=0;way<width;++way){
+                    const auto at=probe_slot(bucket_,way,slots);
+                    if(keys[at]==key){found=at;break;}
+                    if(!keys[at]&&empty==slots)empty=at;
+                }
+                if(found<slots){priority_reward(scores.data(),found,priority);++hits;continue;}
+                const auto at=adaptive_slot(bucket_,width,slots,empty,scores.data(),priority);
+                if(at<slots){keys[at]=key;scores[at]=admitted_priority(priority);}
+            }
+            for(auto& score:scores)score=retire_priority(score);
+            return hits;
+        };
+        need(run(0,1288)==0&&run(10000,1986)==0);
+        const auto first=run(0,1288),second=run(10000,1986);
+        need(first>=30&&second>=30);
+        std::cout<<"rax_production_admission_replay=yes first_hits="<<first
+            <<" second_hits="<<second<<'\n';
+    }
+    {
         // Repeated long responses must retain decode candidates beyond
         // the initial prefix, even across alternating requests and a
         // restart. Use the exact production retention helpers.
@@ -134,11 +165,11 @@ int main()try{
             }
             need(admitted>350&&admitted<700);
             need(probe_width(b,64,scan_resistant_admission)==32);
-            // The production policy never switches to lookup-only
-            // after a cold streak, even late in a long generation.
+            // The production policy never switches to lookup-only.
+            // Saturated neighborhoods retain stable key priority.
             need(live_admission_mode(false)==0);
             for(unsigned token=0;token<8192;++token)
-                need(live_admission_mode(true)==prefill_admission);
+                need(live_admission_mode(true)==adaptive_admission);
             // Same admission for prompt and decode; no hash-priority
             // gate for a cold replacement, but actual repeated/observed
             // work cannot be evicted.
