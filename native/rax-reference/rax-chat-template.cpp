@@ -19,8 +19,24 @@ std::string render_history(llama_model* model,const std::string& json,unsigned d
             throw std::runtime_error("invalid chat history turn");
     }
     if(std::size_t(drop_pairs)>all.size()/2)return {};
+    // Optional request-scoped instructions are not another chat turn.
+    // Keep the original role alternation and preserve the same prefix
+    // if context admission drops old conversation pairs.
+    std::string runtime_prefix;
+    if(all.front().contains("runtime_prefix")){
+        const auto& p=all.front()["runtime_prefix"];
+        if(!p.is_string())throw std::runtime_error("invalid runtime prefix");
+        runtime_prefix=p.get<std::string>();
+        if(runtime_prefix.size()>4096||runtime_prefix.find('\0')!=std::string::npos)
+            throw std::runtime_error("runtime prefix extent");
+    }
     auto messages=common_json::array();
-    for(std::size_t i=std::size_t(drop_pairs)*2;i<all.size();++i)messages.push_back(all[i]);
+    for(std::size_t i=std::size_t(drop_pairs)*2;i<all.size();++i){
+        auto turn=all[i];turn.erase("runtime_prefix");
+        if(messages.empty()&&!runtime_prefix.empty())
+            turn["content"]=runtime_prefix+turn["content"].get<std::string>();
+        messages.push_back(std::move(turn));
+    }
     const auto prompt=all.back()["content"].get<std::string>();
     auto normal=roots::rct::chat::render_messages(model,messages,prompt);
     // Some Gemma 4 templates emit an empty thought primer only at the
