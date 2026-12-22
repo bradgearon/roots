@@ -702,6 +702,23 @@ static int self_test(){
     date.wHour=3;date.wMinute=4;date.wSecond=5;
     if(meow_utc_date(date)!="2026-01-02T03:04:05Z")
         throw std::runtime_error("MEOW UTC ISO 8601 date regression");
+    // Stable runtime context across requests, with one daily date anchor.
+    const auto primer=meow_web_prefix(date);
+    auto later=date;later.wHour=23;later.wMinute=59;later.wSecond=59;
+    if(primer!=meow_web_prefix(later)||primer.find("date: 2026-01-02T00:00:00Z")==std::string::npos)
+        throw std::runtime_error("MEOW runtime prefix changed within UTC day");
+    later.wDay=3;
+    if(primer==meow_web_prefix(later))
+        throw std::runtime_error("MEOW runtime date did not roll over");
+    const std::vector<std::string> turns{"first","reply","second"};
+    const auto wire=history_json(turns,primer);
+    const auto field=std::string("\"runtime_prefix\":")+json_string(primer);
+    if(wire.find(field)==std::string::npos||wire.find(field,wire.find(field)+field.size())!=std::string::npos||
+       wire.find("\"content\":\"first\"")==std::string::npos||
+       wire.find("\"content\":\"second\"")==std::string::npos||
+       history_json(turns).find("\"runtime_prefix\"")!=std::string::npos||
+       history_json(turns,meow_web_prefix(date))!=wire)
+        throw std::runtime_error("MEOW runtime prefix wire regression");
     std::wstring args[]={L"roots",L"run",L"--model",L"R:\\a path\\model.gguf",L"--interactive",L"--elastic-kv",L"--operation-memo-mib=256"};
     wchar_t* argv[7];for(int i=0;i<7;++i)argv[i]=args[i].data();
     const auto o=parse(7,argv);
