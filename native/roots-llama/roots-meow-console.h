@@ -404,9 +404,19 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                     const bool routed=result.count("operation_memo_hits")!=0;
                     append(get(result,routed?"operation_memo_hits":"dense_memo_hits","0"));
                     append("/");append(get(result,routed?"operation_memo_lookups":"dense_memo_lookups","0"));
+                    append(" | sampler ");append(get(result,"sampling_backend","unknown"));
                     append(" | KV reused ");append(get(result,"prefill_tokens_reused","0"));
                     append("/");append(get(result,"prompt_tokens","0"));
                     if(routed){
+                        append(" | prefill memo ");append(get(result,"prefill_operation_hits","0"));
+                        append("/");append(get(result,"prefill_operation_lookups","0"));
+                        const auto total=u64(result,"operation_memo_lookups"),hits=u64(result,"operation_memo_hits");
+                        const auto prefill=u64(result,"prefill_operation_lookups"),prefill_hits=u64(result,"prefill_operation_hits");
+                        if(total>=prefill&&hits>=prefill_hits){
+                            append(" | continuation memo ");append(std::to_string(hits-prefill_hits));
+                            append("/");append(std::to_string(total-prefill));
+                        }
+                        append(" | replaced ");append(get(result,"operation_overwrites","0"));
                         append(" | stored ");append(get(result,"operation_memo_stores","0"));
                         append(" | rejected ");append(get(result,"operation_memo_admission_rejected","0"));
                         append(" | restored hits ");append(get(result,"restored_operation_hits","0"));
