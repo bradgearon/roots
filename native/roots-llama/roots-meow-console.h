@@ -178,6 +178,13 @@ static std::string meow_utc_date(const SYSTEMTIME& t){
        <<std::setw(2)<<t.wMinute<<':'<<std::setw(2)<<t.wSecond<<'Z';
     return out.str();
 }
+// A date-only UTC anchor stays identical throughout the day. Never
+// insert a changing wall-clock second into the causal history.
+static std::string meow_web_prefix(SYSTEMTIME date){
+    date.wHour=date.wMinute=date.wSecond=date.wMilliseconds=0;
+    return "Runtime instructions: Use the UTC calendar date for relative dates; respect explicitly requested historical dates. For public web evidence, emit one standalone line WEB_SEARCH: query or WEB_FETCH: URL. No private data. Prefer readable pages, not downloads. Never claim a pending search succeeded.\ndate: "+
+        meow_utc_date(date)+" (UTC date, not clock time)\n\n";
+}
 static void meow_console(Child& child,Options& o,unsigned cap){
     MeowRoom room(o.room_dir);
     // MEOW is the execution operation, not the speaking identity.
@@ -260,13 +267,16 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         std::string payload=prompt,op=o.mode==L"raw"?"complete":utf8(o.mode);
         if(o.mode==L"chat"){
             next.push_back(prompt);
-            if(web_auto_turn){
+            // Keep raw conversation history separate. The stable primer is
+            // rendered once, before the first retained user message; it
+            // survives /clear, new sessions on the same UTC day and trimming.
+            std::string runtime_prefix;
+            if(o.web_auto){
                 SYSTEMTIME utc{};GetSystemTime(&utc);
-                next.back()+="\nCurrent runtime instructions:\ndate: "+meow_utc_date(utc)+
-                    "\nUse this current date for relative time and freshness. Preserve explicitly requested historical dates; do not infer a year from training data.\nIf public web evidence is needed, emit one standalone line WEB_SEARCH: query or WEB_FETCH: https://url (no private information). Use a readable project or documentation URL rather than a binary download unless specifically needed. If you request evidence, briefly continue with what is known; the runtime will deliver the result or explicit failure. Never claim a pending search succeeded.";
+                runtime_prefix=meow_web_prefix(utc);
             }
-            payload=history_json(next);
-            while(payload.size()>65536&&next.size()>1){next.erase(next.begin(),next.begin()+2);payload=history_json(next);}
+            payload=history_json(next,runtime_prefix);
+            while(payload.size()>65536&&next.size()>1){next.erase(next.begin(),next.begin()+2);payload=history_json(next,runtime_prefix);}
             op="history";
         }
         if(payload.empty()||payload.size()>65536||payload.find('\0')!=std::string::npos){
