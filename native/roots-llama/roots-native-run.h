@@ -312,12 +312,16 @@ static std::string json_string(std::string_view s){
     }
     return out+'"';
 }
-static std::string history_json(const std::vector<std::string>& turns){
+static std::string history_json(const std::vector<std::string>& turns,std::string_view runtime_prefix={}){
     std::string out="[";
     for(std::size_t i=0;i<turns.size();++i){
         if(i)out+=',';
         out+="{\"role\":\"";out+=(i%2?"assistant":"user");
-        out+="\",\"content\":"+json_string(turns[i])+"}";
+        out+="\",\"content\":"+json_string(turns[i]);
+        // The host applies this once to the first retained user turn,
+        // even if older complete pairs have to be dropped for context.
+        if(!i&&!runtime_prefix.empty())out+=",\"runtime_prefix\":"+json_string(runtime_prefix);
+        out+="}";
     }
     return out+"]";
 }
