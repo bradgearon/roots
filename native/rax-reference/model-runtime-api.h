@@ -1672,7 +1672,12 @@ private:
         // Graph captures retain the same table pointer. A device flag
         // gates hashing, so a stochastic continuation does not rebuild
         // the key tree on every token or require graph recapture.
-        const bool segment_window=segment_memo_&&!observe&&!knowledge&&
+        // The initial prompt is complete before live ingress is consumed.
+        // Ordinary MEOW steering can reuse exact initial-prompt state;
+        // reconsideration and non-steering evidence modes keep their policy.
+        const bool initial_prompt_memo_allowed=!knowledge||
+            (knowledge->steering()&&!knowledge->reconsider());
+        const bool segment_window=segment_memo_&&!observe&&initial_prompt_memo_allowed&&
             !roots::rax2::cognition::active&&
             (segment_explicit_||roots::rax2::mesh::services::memo_prefill(input.size()));
         roots_kv_vmm_configure_memo(kv_owner_.get(),segment_row_budget_);
@@ -1724,7 +1729,7 @@ private:
         Hook hook(epoch,executor);Completion out;out.prompt_tokens=unsigned(input.size());
         out.prefill_tokens_reused=unsigned(position);
         out.live_chat_reused=unsigned(position);
-        if(!position&&use_memo&&memo_qualified_&&(!independent_prompt_memo_||(!observe&&!knowledge&&
+        if(!position&&use_memo&&memo_qualified_&&(!independent_prompt_memo_||(!observe&&initial_prompt_memo_allowed&&
                 !roots::rax2::cognition::active&&!roots::rax2::cognition::bridges::capture_enabled()))){
             const auto begin=Clock::now();
             position=restore_prompt(input,executor);
@@ -1886,7 +1891,7 @@ private:
             logits=feed(input[position]);
             progress("prefill",position,input.size());
             if(use_memo&&memo_qualified_&&position==input.size()-1&&position>out.prefill_tokens_reused&&
-                (!independent_prompt_memo_||(!observe&&!knowledge&&!roots::rax2::cognition::active&&
+                (!independent_prompt_memo_||(!observe&&initial_prompt_memo_allowed&&!roots::rax2::cognition::active&&
                     !roots::rax2::cognition::bridges::capture_enabled()))){
                 const auto begin=Clock::now();
                 (void)capture_prompt(input,position);
