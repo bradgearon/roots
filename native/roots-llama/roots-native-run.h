@@ -64,8 +64,8 @@ static void help(){
         <<"  --kv-publish-async --mesh-value-early (independent experimental mesh switches)\n"
         <<"  --routed-prefill-width N (1..32, default 8; 1 selects serial prefill)\n"
         <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
-        <<"  --greedy | --sample (default) | --anchored (legacy deterministic variants)\n"
-        <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
+        <<"  --greedy (default, exact replay) | --sample | --anchored (deterministic variants)\n"
+        <<"  All runs default to greedy unless sampling is explicitly requested.\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
 static Options parse(int argc,wchar_t** argv){
@@ -165,7 +165,9 @@ static Options parse(int argc,wchar_t** argv){
     const bool custom=!o.temperature.empty()||!o.top_p.empty()||!o.top_k.empty();
     if((o.greedy&&(!o.seed.empty()||o.full_sample||o.anchored||custom))||
        (o.anchored&&(o.full_sample||custom)))throw std::runtime_error("conflicting sampling modes");
-    if(o.benchmark&&o.seed.empty()&&!o.full_sample&&!o.anchored&&!custom)o.greedy=true;
+    // Restore the pre-sampling replay behavior for normal and MEOW runs.
+    // Explicit seed/custom parameters still select full sampling.
+    if(o.seed.empty()&&!o.full_sample&&!o.anchored&&!custom)o.greedy=true;
     return o;
 }
 static void print_options(const Options& o){
@@ -815,7 +817,7 @@ static int self_test(){
     const auto benchmark=parse_case({L"roots",L"run",L"--model=x.gguf",L"--benchmark",L"2"});
     if(benchmark.interactive||!benchmark.greedy)throw std::runtime_error("native benchmark option regression");
     const auto seeded=parse_case({L"roots",L"run",L"--model=x.gguf",L"--seed",L"42"});
-    if(prompt.greedy||prompt.full_sample||interactive.greedy||interactive.full_sample||seeded.greedy||seeded.full_sample||seeded.seed!=L"42"||
+    if(!prompt.greedy||prompt.full_sample||!interactive.greedy||interactive.full_sample||!meow.greedy||seeded.greedy||seeded.full_sample||seeded.seed!=L"42"||
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--sample"}).full_sample||
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--greedy"}).greedy)
         throw std::runtime_error("native sampling option regression");
