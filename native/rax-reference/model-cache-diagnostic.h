@@ -115,12 +115,14 @@ inline bool route_profile(const Catalog& catalog,const Source& source,const Cand
     if(!restored){
         std::cout<<"rax_cache_stage mechanism=routing_profile status=not_available"<<std::endl;return false;
     }
-    need(profile.profile()==raw,"routing profile restored bytes differ");
+    {
+        rg::Groups twin(catalog.specs.size(),predictive,catalog.experts(),catalog.active_experts());
+        need(twin.restore_profile(profile.profile())&&twin.heat()==profile.heat(),"routing profile restored rank differs");
+    }
     const auto stride=om::record_words(catalog.specs.front().ready_plan.input_bytes/4,
         catalog.specs.front().ready_plan.id_bytes/4,catalog.specs.front().ready_plan.output_bytes/4)*4;
     ps::LegacyOperations reader(archive.path,catalog.file_bytes,std::uint64_t(archive.slots)*catalog.specs.size(),stride);
-    std::vector<std::uint64_t> expected=profile.heat();
-    for(auto& heat:expected)heat/=2;
+    std::vector<std::size_t> touched;
     unsigned observed=0;
     profile.begin();
     for(auto layer:layers(catalog)){
@@ -130,16 +132,15 @@ inline bool route_profile(const Catalog& catalog,const Source& source,const Cand
             std::memcpy(ids.data(),data.data()+4+p.input_bytes,p.id_bytes);
             for(auto id:ids)need(id<catalog.experts(),"routing recorded expert range");
             for(unsigned i=0;i<2;++i)profile.observe(layer,ids.data(),ids.size());
-            for(auto id:ids){
-                auto& heat=expected[layer*catalog.experts()+id];
-                heat=heat>UINT64_MAX-2?UINT64_MAX:heat+2;
-            }
+            for(auto id:ids)touched.push_back(layer*catalog.experts()+id);
             ++observed;
         });
     }
     need(observed&&profile.lookups()==2*observed&&profile.hits()==observed,"routing actual group reuse");
     const auto checkpoint=profile.profile(true);profile.finish();
-    need(profile.heat()==expected&&profile.profile()==checkpoint,"routing heat retirement/checkpoint");
+    const auto expected=profile.heat();
+    for(auto i:touched)need(expected[i]!=0,"routing observation not learned");
+    need(profile.profile()==checkpoint,"routing heat retirement/checkpoint");
     const auto count=std::max<std::size_t>(1,expected.size()/4);
     const auto order=profile.refill_order(count);
     std::vector<std::size_t> ranked;

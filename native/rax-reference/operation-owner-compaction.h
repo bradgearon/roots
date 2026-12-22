@@ -8,9 +8,11 @@ namespace roots::rax2::persist {
 inline OperationOwnerRef compact_operation_owner(const fs::path& root,
         const OperationOwnerRef& source,unsigned slots,std::size_t projections,
         std::size_t stride,const std::vector<std::pair<unsigned,unsigned>>& geometry,std::uint64_t profile_bytes,
-        std::uint64_t source_bytes){
+        std::uint64_t source_bytes,unsigned keep=UINT32_MAX){
+    // `keep` leaves room for new work after an automatic trim. Records
+    // are taken in reuse order: repeated first, then recent, then the rest.
     namespace om=roots::rax2::operation_memo;
-    if(!source||!slots||slots>=source.slots||!projections||!stride||stride%4||
+    if(!keep||!source||!slots||slots>=source.slots||!projections||!stride||stride%4||
         geometry.size()!=projections||projections>SIZE_MAX/source.slots||slots>SIZE_MAX/stride||
         projections>SIZE_MAX/8/slots)
         throw std::invalid_argument("RAX compact geometry");
@@ -67,7 +69,7 @@ inline OperationOwnerRef compact_operation_owner(const fs::path& root,
             });
             unsigned added=0;
             for(auto slot:order){
-                if(added==slots)break;
+                if(added==std::min(slots,keep))break;
                 const auto at=layer*source.slots+slot;++inspected;
                 if(!old.read_operation(at,data))continue;
                 std::memcpy(record.data(),data.data(),stride);

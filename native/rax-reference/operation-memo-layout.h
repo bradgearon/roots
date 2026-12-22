@@ -30,14 +30,17 @@ inline constexpr unsigned preserve_ways=32;
 inline constexpr unsigned live_admission_mode(bool request_active)noexcept{
     return request_active?adaptive_admission:0u;
 }
-// Fourfold growth gives a full table room for multiple continuations.
-// Bound the mapped allocation by measured RAM headroom, not a fixed
-// archive size or a speculative estimate of which keys will recur.
+// The whole table is pinned RAM and is allocated before Ready, so every
+// extra GiB is startup time. Automatic owners stop here; an explicit
+// --operation-memo-mib budget is still honored exactly.
+inline constexpr std::uint64_t automatic_table_bytes=4ull<<30;
+// Double, so a table that has just grown is still over a third full.
+// Bound the mapped allocation by measured RAM headroom and the limit above.
 inline constexpr unsigned growth_slots(unsigned current,unsigned maximum,
         std::uint64_t indexed,std::uint64_t capacity)noexcept{
     if(!current||maximum<=current||!capacity||
         indexed<capacity-capacity/4)return current;
-    const auto desired=std::uint64_t(current)*4;
+    const auto desired=std::uint64_t(current)*2;
     const auto capped=unsigned(desired<maximum?desired:maximum);
     // Exact multiples of a complete four-way table permit collision-free
     // relocation of its old neighborhoods. Prefer them where RAM permits.
@@ -190,6 +193,32 @@ ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned cou
     // without evicting an observed/repeated key.
     return choice<count&&(prefer_prompt||priority>best_priority)?choice:count;
 }
+// Production admission for a full neighborhood. One slot in three follows
+// recency, so a new prompt can still be learned after the table has
+// saturated. The rest keep the stable key sample, so one long scan
+// cannot erase every earlier candidate. Demonstrated hits stay protected
+// in both halves. Lookup geometry and the record format are unchanged.
+ROOTS_MEMO_HD inline unsigned split_slot(Bucket b,unsigned width,unsigned count,
+        unsigned empty,const std::uint32_t* scores,std::uint32_t priority){
+    if(empty<count)return empty;
+    if(!scores)return count;
+    unsigned recent=count,stable=count;std::uint32_t best_age=0,best_rank=0,low=0;
+    for(unsigned way=0;way<width;++way){
+        const auto at=probe_slot(b,way,count),score=scores[at];
+        if(score&repeat_bit)continue;
+        const auto rank=score&priority_mask;
+        if(at%3u){
+            if(stable==count||rank<low){stable=at;low=rank;}
+        }else if(!(score&observed_bit)){
+            const auto age=score&age_mask;
+            if(recent==count||age>best_age||(age==best_age&&rank<best_rank)){
+                recent=at;best_age=age;best_rank=rank;
+            }
+        }
+    }
+    if(recent<count)return recent;
+    return stable<count&&priority>low?stable:count;
+}
 ROOTS_MEMO_HD inline unsigned sampled_decode_slot(Bucket b,unsigned width,unsigned count,
         unsigned empty,const std::uint32_t* scores,std::uint32_t priority,std::uint32_t hash){
     if(empty<count)return empty;
@@ -287,6 +316,14 @@ inline bool import_record(std::uint32_t* table,unsigned count,std::size_t stride
     auto* dst=table+std::size_t(free)*stride;
     for(std::size_t j=0;j<stride;++j)dst[j]=record[j];
     inserted=free;return true;
+}
+// What earns a place on disk. A record whose experts were all resident
+// saves nothing on replay: recomputing it costs the same as a lookup.
+// Keep results that had to fetch an expert from system RAM, and any
+// result that has actually been reused. Everything still stays in the
+// live table for the rest of the session.
+inline constexpr bool worth_persisting(bool memo_hit,unsigned host_experts)noexcept{
+    return memo_hit||host_experts!=0;
 }
 inline bool use_exact_memo(bool allocated,bool request_active,bool qualification_enabled)noexcept{
     return allocated&&(request_active||qualification_enabled);

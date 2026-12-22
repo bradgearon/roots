@@ -592,13 +592,16 @@ class ResidentModel {
             const bool override_cap=compact&&*compact;
             // One-time migration only. Retain explicitly budgeted larger
             // owners and never compact diagnostic/package archives.
-            // Automatic creation is bounded, but an existing owner is
-            // evidence of useful reusable work. Do not silently rehash
-            // it to 1 GiB on every return to a previously used catalog.
-            // Migrate only on explicit request or real RAM pressure.
+            // Migrate on explicit request, real RAM pressure, or when an
+            // automatic owner outgrew the automatic limit: the table is
+            // pinned before Ready, so its size is paid on every launch.
+            // The larger source archive is retained on disk.
             const auto existing_bytes=std::uint64_t(chosen.slots)*stride*catalog_.specs.size();
+            const bool outgrown=adaptive_growth&&!explicit_budget&&!override_cap&&
+                existing_bytes>roots::rax2::operation_memo::automatic_table_bytes;
             auto cap=override_cap?policy::parse_memo_mib(compact):
-                (explicit_budget?budget:(memory_known&&existing_bytes>available?available:0));
+                (explicit_budget?budget:outgrown?roots::rax2::operation_memo::automatic_table_bytes:
+                    (memory_known&&existing_bytes>available?available:0));
             if(cap&&memory_known)cap=std::min(cap,available);
             if(cap&&explicit_budget)cap=std::min(cap,budget);
             const auto target=roots::rax2::operation_memo::slots_for(cap,catalog_.specs.size(),stride/4);
@@ -610,7 +613,8 @@ class ResidentModel {
                 const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
                 try{
                     chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
-                        stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes);
+                        stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes,
+                        outgrown?std::max(1u,target/5*3):target);
                     operation_owner_resized_=true;
                     path=persist::operation_archive_path(operation_owner_root_,chosen);
                 }catch(const std::exception& ex){
@@ -623,7 +627,7 @@ class ResidentModel {
                 namespace om=roots::rax2::operation_memo;
                 const auto count=std::uint64_t(chosen.slots)*catalog_.specs.size();
                 const roots::rax2::ready::Groups geometry(catalog_.specs.size(),predictive,catalog_.experts(),catalog_.active_experts());
-                const auto maximum=om::slots_for(available/2,catalog_.specs.size(),stride/4);
+                const auto maximum=om::slots_for(std::min(available/2,om::automatic_table_bytes),catalog_.specs.size(),stride/4);
                 try{
                     // Inventory with the exact same header contract as
                     // Store restore, then release the Windows file handle.

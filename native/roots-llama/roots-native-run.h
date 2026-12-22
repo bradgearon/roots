@@ -606,6 +606,11 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<"\n\n KV reused "<<u64(result,"prefill_tokens_reused")<<" / "<<u64(result,"prompt_tokens")<<" prompt tokens  |  new prefill "
             <<std::setprecision(0)<<real(result,"prefill_ms")<<" ms";
         if(slots)std::cout<<"  |  GPU expert hits "<<std::setprecision(1)<<hit<<"%";
+        // The number that decides speed: every one of these is a fetch
+        // across PCIe. Memo hits and resident experts cost about the same.
+        const auto evaluated=u64(result,"prompt_tokens")-u64(result,"prefill_tokens_reused")+u64(result,"decoded_tokens");
+        const auto gpu_slots=u64(result,"expert_gpu_slots");
+        if(slots&&evaluated&&executed>=gpu_slots)std::cout<<"  |  from RAM "<<double(executed-gpu_slots)/double(evaluated)<<" experts/token";
         std::cout<<"  |  operation memo "<<u64(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits")
             <<"/"<<u64(result,result.count("operation_memo_lookups")?"operation_memo_lookups":"dense_memo_lookups")
             <<"  |  bypassed "<<u64(result,"operation_memo_bypassed_nodes")<<"  |  shared prep "<<u64(result,"routed_prepared_reuses")<<'\n';

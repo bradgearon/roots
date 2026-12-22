@@ -99,7 +99,7 @@ int main()try{
                     if(!keys[at]&&empty==slots)empty=at;
                 }
                 if(found<slots){priority_reward(scores.data(),found,priority);++hits;continue;}
-                const auto at=adaptive_slot(bucket_,width,slots,empty,scores.data(),priority);
+                const auto at=split_slot(bucket_,width,slots,empty,scores.data(),priority);
                 if(at<slots){keys[at]=key;scores[at]=admitted_priority(priority);}
             }
             for(auto& score:scores)score=retire_priority(score);
@@ -110,6 +110,35 @@ int main()try{
         need(first>=30&&second>=30);
         std::cout<<"rax_production_admission_replay=yes first_hits="<<first
             <<" second_hits="<<second<<'\n';
+    }
+    {
+        // A saturated table must still learn most of a new prompt at once.
+        constexpr unsigned slots=632;
+        std::vector<unsigned> keys(slots),scores(slots);
+        auto run=[&](unsigned base,unsigned length){
+            unsigned hits=0;
+            for(unsigned i=0;i<length;++i){
+                const auto key=base+i+1,hash=mix(key,0),priority=key_priority(hash);
+                const auto home=bucket(hash,slots);
+                const auto width=probe_width(home,slots,live_admission_mode(true));
+                unsigned found=slots,empty=slots;
+                for(unsigned way=0;way<width;++way){
+                    const auto at=probe_slot(home,way,slots);
+                    if(keys[at]==key){found=at;break;}
+                    if(!keys[at]&&empty==slots)empty=at;
+                }
+                if(found<slots){priority_reward(scores.data(),found,priority);++hits;continue;}
+                const auto at=split_slot(home,width,slots,empty,scores.data(),priority);
+                if(at<slots){keys[at]=key;scores[at]=admitted_priority(priority);}
+            }
+            for(auto& score:scores)score=retire_priority(score);
+            return hits;
+        };
+        for(unsigned i=0;i<4;++i)need(run(100000*(i+1),900)==0);
+        need(run(900000,350)==0);
+        const auto replay=run(900000,350);
+        need(replay>=175);
+        std::cout<<"rax_saturated_admission_replay=yes hits="<<replay<<"/350\n";
     }
     {
         // Repeated long responses must retain decode candidates beyond
@@ -180,8 +209,9 @@ int main()try{
             scores[2]=age_step|20;
             need(adaptive_slot(b,4,4,4,scores,1,true)==2);
             // Grow on measured occupancy, preserving RAM headroom.
-            need(growth_slots(556,4000,43368,43368)==2224);
+            need(growth_slots(556,4000,43368,43368)==1112);
             need(growth_slots(556,1500,43368,43368)==1112);
+            need(growth_slots(556,900,43368,43368)==900);
             // Every possible probe displacement stays reachable and
             // congruent with the source position after 556 -> 2224.
             for(unsigned hash=0;hash<556*4;++hash){
@@ -194,8 +224,14 @@ int main()try{
             }
             need(aligned_growth_slot(0,33,556,2224)==2224);
             need(growth_slots(556,4000,32525,43368)==556);
-            need(growth_slots(556,4000,32526,43368)==2224);
+            need(growth_slots(556,4000,32526,43368)==1112);
             need(growth_slots(556,555,43368,43368)==556);
+            // Gemma 26B gate/up geometry: 30 projections, 56356 bytes.
+            // The automatic limit must hold a full table and stop there.
+            const auto top=slots_for(automatic_table_bytes,30,56356/4);
+            need(top==2540&&growth_slots(top,top,top*30ull,top*30ull)==top);
+            // Disk keeps what replay can actually make cheaper.
+            need(!worth_persisting(false,0)&&worth_persisting(false,1)&&worth_persisting(true,0));
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";

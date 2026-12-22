@@ -367,7 +367,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=all_retained_records full_table_policy=stable_key_priority protect_repeated_hits=yes grow_owner=on_next_startup overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=host_served_or_reused full_table_policy=recency_third_stable_rest protect_repeated_hits=yes grow_owner=on_next_startup overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -676,13 +676,19 @@ public:
                 if(request_active_&&record<catalog_.operation_memo_slots&&persistent_&&!operation_persisted_.empty()&&
                     persistent_->operation_restore_report().deferred==0){
                     const auto index=i*std::size_t(catalog_.operation_memo_slots)+record;
-                    // Every retained exact result is numerical work
-                    // actually executed by the GPU. Do not overwrite an
-                    // unseen disk slot when a diagnostic partial restore
-                    // was explicitly requested. Ordinary owners restore
-                    // fully. The writer owns immutable snapshots.
+                    // Do not overwrite an unseen disk slot when a
+                    // diagnostic partial restore was explicitly requested.
+                    // Ordinary owners restore fully. The writer owns
+                    // immutable snapshots. resident_ still describes the
+                    // table this token executed with.
+                    unsigned host_experts=0;
+                    for(std::size_t j=0;j<slots;++j){
+                        need(packet[slots+j]<experts,"mapped routed ID/status");
+                        host_experts+=!resident_[i*experts+packet[slots+j]];
+                    }
                     if(!memo_hit)operation_persisted_[index]=0;
-                    if(!operation_persisted_[index]){
+                    if(!operation_persisted_[index]&&
+                        roots::rax2::operation_memo::worth_persisting(memo_hit,host_experts)){
                         dirty_records_.insert(index);
                         operation_persisted_[index]=1;
                     }
@@ -716,7 +722,7 @@ public:
             }
             if(auto* trace=roots::rax2::cognition::active)
                 trace->finish_routed(cognition_events_[i],packet+slots,slots,memo_hit);
-            if(request_active_&&ready_)ready_->observe(i,packet+slots,slots);
+            if(request_active_&&ready_)ready_->observe(i,packet+slots,slots,memo_hit);
         }
         ++token_count_;
         }

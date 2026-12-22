@@ -33,6 +33,21 @@ The long sequence uses cheap integer keys at the previously reported 139-slot ge
 
 First build time depends on the compiler and CUDA toolchain; subsequent runs execute only the small tests. CPU checks can run in parallel; GPU checks run serially. Temporary archives are cleaned up by their fixtures.
 
+## Which layer makes new text fast
+
+The operation memo is exact: it hits only while the answer is token-for-token
+the start of an earlier one. The expert pool is what carries over to new text.
+Six sampled Gemma 26B runs on 2026-12-22 fit `ms/token = 7.9 + 0.33 * experts
+fetched from RAM per token` (R2 0.995); memo hit rate added nothing to the fit.
+
+- Watch `from RAM N experts/token`, not the memo hit count.
+- `ready-groups.h` keeps a long (4096 token) and a recent (48 token) memory of
+  executed routes. Exact replays teach at a quarter weight.
+- Disk keeps memo records that needed an expert from RAM or were reused. All
+  others stay in the live table for the session only.
+- Automatic memo tables stop at 4 GiB, because the table is pinned before Ready.
+  `--operation-memo-mib` still sets an exact larger budget.
+
 ## Runtime linkage diagnostic
 
 A pool resize may recreate the MappedExecutor while keeping WorkerBacking's operation RAM. Each executor binding must rebuild the GPU-local directory from that retained RAM, not only when initially restoring from disk. The routed GPU fixture checks the same directory builder with replacement sidecars and exact CUDA replay. In the actual host log, compare `rax_operation_directory_rebuilt=yes phase=pool_bind indexed_records=...` across pool epochs. A nonempty retained table must not silently acquire an empty directory. This fixture does not construct a full model or qualify actual graph scheduling.

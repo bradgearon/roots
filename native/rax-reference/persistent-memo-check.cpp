@@ -4,6 +4,7 @@
 #include "operation-owner-compaction.h"
 #include "prompt-memo.h"
 #include "ready-groups.h"
+#include <set>
 #include <chrono>
 #include <iostream>
 #include <source_location>
@@ -88,7 +89,12 @@ int main()try{
             reader.restore_operations(actual.data());
             const auto& report=reader.operation_restore_report();
             need(reader.op_restored()==occupied&&report.indexed==occupied&&report.rejected==0);
-            need(actual==expected);
+            // An empty slot only guarantees a cleared header; its body is
+            // never read, so restore does not spend time zeroing it.
+            for(std::size_t i=0;i<count;++i){
+                const auto* a=actual.data()+i*record_bytes;const auto* e=expected.data()+i*record_bytes;
+                need(std::equal(a,a+(i%101==0?4:record_bytes),e));
+            }
             need(report.read_calls<occupied/10&&report.payload_read_bytes<=expected.size());
         }
     }
@@ -191,11 +197,18 @@ int main()try{
                 std::memcpy(expected.data()+i*record_bytes,bytes.data(),bytes.size());return true;
             },&serial);
             const auto restored=archive.restore_operations(actual.data(),&parallel);
-            need(visited==occupied.size()-1&&restored==visited&&actual==expected);
+            need(visited==occupied.size()-1&&restored==visited);
+            // Restore reads straight into the slab. Valid records must be
+            // exact; every empty or rejected slot must read as invalid.
+            for(std::size_t i=0;i<records;++i){
+                const auto* a=actual.data()+i*record_bytes;
+                const bool valid=i!=4096&&std::find(occupied.begin(),occupied.end(),i)!=occupied.end();
+                std::uint32_t header=1;std::memcpy(&header,a,4);
+                need(valid?std::equal(a,a+record_bytes,expected.data()+i*record_bytes):header==0);
+            }
             need(parallel.indexed==occupied.size()+1&&parallel.rejected==2);
             need(serial.indexed==parallel.indexed&&serial.rejected==parallel.rejected&&
                 serial.unreadable_index_words==parallel.unreadable_index_words);
-            need(actual[100*record_bytes]==0x5a&&actual[4096*record_bytes]==0x5a);
         }
         std::cout<<"rax_parallel_operation_restore=validated sparse_and_corrupt_slots=yes exact_bytes=yes\n";
     }
@@ -348,6 +361,39 @@ int main()try{
             need(old.visit_operations([](auto,const auto&){return true;})==expected.size());
         }
         std::cout<<"rax_operation_growth=validated exact_records_retained=yes source_retained=yes\n";
+        // Automatic trim: reused records survive first, the table keeps
+        // room for new work, and the larger source is left untouched.
+        {
+            const auto count=std::size_t(layers)*old_slots;
+            std::vector<std::uint32_t> heat(count*2);
+            std::set<std::pair<unsigned,unsigned>> reused;
+            {
+                persist::IndexedArchive old(old_path,count,stride,0,0,source.identity,1234);
+                persist::Bytes data;std::vector<std::uint32_t> record(words);
+                for(std::size_t i=0;i<count;++i){
+                    need(old.read_operation(i,data));std::memcpy(record.data(),data.data(),stride);
+                    heat[count+i]=record[0];
+                    if(i%7==0){heat[i]=om::repeat_bit|om::key_priority(record[0]);reused.insert({record[2],record[1]});}
+                }
+            }
+            {
+                auto hp=old_path;hp+=".heat";std::ofstream f(hp,std::ios::binary|std::ios::trunc);
+                const std::array<std::uint64_t,2> header{0x3154414548584152ull,count};
+                f.write(reinterpret_cast<const char*>(header.data()),sizeof(header));
+                f.write(reinterpret_cast<const char*>(heat.data()),std::streamsize(heat.size()*4));
+            }
+            constexpr unsigned small=280,keep=168;
+            const auto trimmed=persist::compact_operation_owner(root,source,small,layers,stride,geometry,0,1234,keep);
+            need(trimmed.slots==small&&trimmed.identity==source.identity&&fs::is_regular_file(old_path));
+            persist::IndexedArchive target(persist::operation_archive_path(root,trimmed),layers*small,stride,0,0,trimmed.identity,1234);
+            std::array<unsigned,layers> kept{};
+            target.visit_operations([&](std::uint64_t index,const auto& data){
+                std::vector<std::uint32_t> record(words);std::memcpy(record.data(),data.data(),stride);
+                need(index/small==record[2]);++kept[record[2]];reused.erase({record[2],record[1]});return true;
+            });
+            need(kept[0]==keep&&kept[1]==keep&&reused.empty());
+            std::cout<<"rax_operation_trim=validated reused_retained=yes headroom=yes source_retained=yes\n";
+        }
     }
     // A logical reference store crosses the old 4096-slot archive boundary
     // without invalidating legacy shard zero or requiring a format migration.
