@@ -170,6 +170,14 @@ static bool web_poll(const fs::path& spool,MeowWebJob& job){
     job.result=std::move(text);job.ready=true;return true;
 }
 #include "roots-meow-room.h"
+// Use the host UTC clock, not a date inferred from model training data.
+static std::string meow_utc_date(const SYSTEMTIME& t){
+    std::ostringstream out;
+    out<<std::setfill('0')<<std::setw(4)<<t.wYear<<'-'<<std::setw(2)<<t.wMonth
+       <<'-'<<std::setw(2)<<t.wDay<<'T'<<std::setw(2)<<t.wHour<<':'
+       <<std::setw(2)<<t.wMinute<<':'<<std::setw(2)<<t.wSecond<<'Z';
+    return out.str();
+}
 static void meow_console(Child& child,Options& o,unsigned cap){
     MeowRoom room(o.room_dir);
     // MEOW is the execution operation, not the speaking identity.
@@ -252,7 +260,11 @@ static void meow_console(Child& child,Options& o,unsigned cap){
         std::string payload=prompt,op=o.mode==L"raw"?"complete":utf8(o.mode);
         if(o.mode==L"chat"){
             next.push_back(prompt);
-            if(web_auto_turn)next.back()+="\nIf public web evidence is needed, emit one standalone line WEB_SEARCH: query or WEB_FETCH: https://url (no private information). Use a readable project or documentation URL rather than a binary download unless specifically needed. If you request evidence, briefly continue with what is known; the runtime will deliver the result or explicit failure. Never claim a pending search succeeded.";
+            if(web_auto_turn){
+                SYSTEMTIME utc{};GetSystemTime(&utc);
+                next.back()+="\nCurrent runtime instructions:\ndate: "+meow_utc_date(utc)+
+                    "\nUse this current date for relative time and freshness. Preserve explicitly requested historical dates; do not infer a year from training data.\nIf public web evidence is needed, emit one standalone line WEB_SEARCH: query or WEB_FETCH: https://url (no private information). Use a readable project or documentation URL rather than a binary download unless specifically needed. If you request evidence, briefly continue with what is known; the runtime will deliver the result or explicit failure. Never claim a pending search succeeded.";
+            }
             payload=history_json(next);
             while(payload.size()>65536&&next.size()>1){next.erase(next.begin(),next.begin()+2);payload=history_json(next);}
             op="history";
@@ -389,7 +401,31 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                     append("\n\n[");append(get(result,"tokens_per_second","0"));append(" tok/s | ");
                     append(std::to_string(applied));append(" live updates applied | ");
                     append(get(result,"knowledge_tokens","0"));append(" update KV tokens | memo hits ");
-                    append(get(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits","0"));
+                    const bool routed=result.count("operation_memo_hits")!=0;
+                    append(get(result,routed?"operation_memo_hits":"dense_memo_hits","0"));
+                    append("/");append(get(result,routed?"operation_memo_lookups":"dense_memo_lookups","0"));
+                    append(" | KV reused ");append(get(result,"prefill_tokens_reused","0"));
+                    append("/");append(get(result,"prompt_tokens","0"));
+                    if(routed){
+                        append(" | stored ");append(get(result,"operation_memo_stores","0"));
+                        append(" | rejected ");append(get(result,"operation_memo_admission_rejected","0"));
+                        append(" | restored hits ");append(get(result,"restored_operation_hits","0"));
+                        append(" | prior-turn hits ");append(get(result,"prior_turn_hits","0"));
+                        append(" | live records ");append(get(result,"operation_live_records","0"));
+                        append(" | disk submitted/written (session) ");append(get(result,"operation_submitted","0"));
+                        append("/");append(get(result,"operation_written","0"));
+                        append(" | dirty ");append(get(result,"operation_dirty","0"));
+                        append(" | writer failed ");append(get(result,"operation_writer_failed","no"));
+                    }else if(result.count("dense_memo_lookups")){
+                        append(" | dense restored/queued/saved ");append(get(result,"dense_memo_restored_records","0"));
+                        append("/");append(get(result,"dense_memo_queued_records","0"));
+                        append("/");append(get(result,"dense_memo_saved_records","0"));
+                    }
+                    if(result.count("segment_memo_lookups")){
+                        append(" | mesh hits ");append(get(result,"segment_memo_hits","0"));
+                        append("/");append(get(result,"segment_memo_lookups","0"));
+                        append(" | mesh stores ");append(get(result,"segment_memo_stores","0"));
+                    }
                     if(o.meow_think){
                         append(" | thoughts ");append(get(result,"meow_thoughts","0"));
                         append(" | internal KV ");append(get(result,"meow_thought_kv","0"));
