@@ -24,12 +24,11 @@ inline constexpr unsigned scan_resistant_admission=4;
 inline constexpr unsigned lookup_only_admission=5;
 inline constexpr unsigned prefill_admission=6;
 inline constexpr unsigned preserve_ways=32;
-// Production uses the successful prompt admission policy for every
-// executed projection, including decode. Empty slots win; if the local
-// neighborhood is full, admit into a cold slot without a hash-rank gate.
-// Observed/repeated records remain protected by adaptive_slot().
+// Every executed projection still performs exact lookup. Empty slots
+// admit normally. On a full neighborhood, prompt and decode candidates
+// compete using stable key priority rather than arrival order.
 inline constexpr unsigned live_admission_mode(bool request_active)noexcept{
-    return request_active?prefill_admission:0u;
+    return request_active?adaptive_admission:0u;
 }
 // Fourfold growth gives a full table room for multiple continuations.
 // Bound the mapped allocation by measured RAM headroom, not a fixed
@@ -164,10 +163,11 @@ ROOTS_MEMO_HD inline unsigned admission_slot(std::uint32_t hash,Bucket b,
     }
     return priority>retention_value(scores[choice])?choice:count;
 }
-// All candidates remain in their original lookup neighborhood. Never
-// evict a hit or a newly admitted record within the current request.
-// Favor older, unobserved, low-priority entries; a recent repeated hit
-// is protected until a later request retires its unused protection.
+// All candidates remain in their original lookup neighborhood.
+// Protect demonstrated hits. For ordinary adaptive admission, newly
+// inserted one-off keys may compete on stable priority even within a
+// request, otherwise a long scan retains only its first candidates.
+// Legacy explicit prompt-priority mode keeps its old protection.
 ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned count,
         unsigned empty,const std::uint32_t* scores,std::uint32_t priority,bool prefer_prompt=false){
     if(empty<count)return empty;
@@ -175,9 +175,10 @@ ROOTS_MEMO_HD inline unsigned adaptive_slot(Bucket b,unsigned width,unsigned cou
     unsigned choice=count;std::uint32_t best_age=0,best_priority=0;
     for(unsigned way=0;way<width;++way){
         const auto at=probe_slot(b,way,count),score=scores[at];
-        if(score&(observed_bit|repeat_bit))continue;
+        if((score&repeat_bit)||(prefer_prompt&&(score&observed_bit)))continue;
         const auto age=score&age_mask,rank=score&priority_mask;
-        if(choice==count||age>best_age||(age==best_age&&rank<best_priority)){
+        if(choice==count||(prefer_prompt?(age>best_age||(age==best_age&&rank<best_priority)):
+                (rank<best_priority||(rank==best_priority&&age>best_age)))){
             choice=at;best_age=age;best_priority=rank;
         }
     }
