@@ -1782,8 +1782,7 @@ private:
             // Retain the answer-producing window, not early prompt work
             // the sequence KV cache skips. Prior token decode is synchronized.
             if(dense_memo_&&dense_memo_->tensor_local())
-                dense_memo_->set_window((full_scope||(position>=input.size()-1&&
-                    (full_dense_memo||position-(input.size()-1)<dense_memo_->window())))&&
+                dense_memo_->set_window((full_scope||position>=input.size()-1)&&
                     !roots::rax2::cognition::active);
             if(stock_memo_)stock_memo_->set_window(position>=input.size()-1&&
                 position-(input.size()-1)<stock_memo_->window()&&
@@ -3412,10 +3411,9 @@ public:
             result.dense_memo_restored_records=dense_memo_->partition_restored();
             result.dense_memo_queued_records=dense_memo_->partition_queued();
             result.dense_memo_saved_records=dense_memo_->partition_saved();
-            // Do not abandon on tiny prompts. Retire after a substantial
-            // real request if fewer than 0.1% of lookups hit.
-            if(catalog_.dense&&!dense_memo_->tensor_local()&&result.dense_memo_lookups>=4096&&result.dense_memo_hits<result.dense_memo_lookups/1000)
-                dense_memo_retire_pending_=true;
+            // A cold request does not establish that future exact
+            // replay is unprofitable. Keep the already qualified cache
+            // within its existing budget; do not retire its owner.
         }
         if(stock_memo_){
             const auto after=stock_memo_->stats(true);
