@@ -1,4 +1,6 @@
 #include "residency-policy.h"
+#include <utility>
+#include <vector>
 #include <iostream>
 using namespace roots::rax2::policy;
 static void need(bool ok){if(!ok)throw std::runtime_error("policy regression");}
@@ -79,6 +81,29 @@ int main()try{
     need(!fluctuating.decide(current,fresh,one,1001,true));
     auto exhaust=fluctuating.decide(current,empty,one,1002,true);
     need(exhaust&&*exhaust==0&&!fluctuating.decide(0,empty,one,1003,true));
+    // The same startup on a card with about 7 GiB really free, where each
+    // release becomes visible only after a few readings.
+    for(const bool wait:{false,true}){
+        constexpr std::uint64_t floor=1500*mib;
+        std::uint64_t pool=round(5800*mib),truth=floor-200*mib,shown=truth;
+        std::vector<std::pair<unsigned,std::uint64_t>> late;unsigned tick=0;
+        const auto read=[&]{++tick;for(auto& r:late)if(r.first<=tick){shown+=r.second;r.second=0;}return shown;};
+        const auto observe=[&]{const auto f=read()+pool,a=f>floor?f-floor:0;return Plan{std::min(a,total)/one*one,a,total,floor};};
+        PoolResize startup;
+        while(const auto shrink=startup.decide(pool,observe(),one,1000,true)){
+            const auto before=shown,released=pool-*shrink;pool=*shrink;late.push_back({tick+6,released});truth+=released;
+            if(wait)need(wait_for_release(before,released,read,[]{}));
+        }
+        const auto settled=pool;
+        for(int i=0;i<10;++i)(void)read();
+        if(!wait)need(settled<3500*mib);      // the spiral
+        else need(settled>5300*mib);          // one small step
+        // Either way, startup recovers what is really free.
+        if(const auto grown=startup.regrow(pool,observe(),one)){need(*grown>pool);truth-=*grown-pool;pool=*grown;}
+        need(pool>5200*mib&&truth>=floor);
+        need(!startup.regrow(pool,Plan{pool,pool+floor,total,floor},one));
+    }
+    need(!wait_for_release(100,1000,[]{return std::uint64_t(100);},[]{},3)&&wait_for_release(100,0,[]{return std::uint64_t(0);},[]{}));
     // Explicit cap reduction is honored without margin or cooldown.
     PoolResize cap_change;
     Plan capped_live{round(512*mib),catalog,512*mib,1500*mib};

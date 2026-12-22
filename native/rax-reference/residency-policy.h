@@ -142,7 +142,29 @@ public:
         target=stable_target_;hold(now);return target;
     }
     void settled(){shrink_attempts_=0;}
+    // Startup only, once readings have settled. The first pool often has
+    // to shrink a little, but late free-memory reports can carry that
+    // much too far, and a short run ends long before the growth cooldown.
+    // Recover measured headroom, keeping the usual slack.
+    std::optional<std::uint64_t> regrow(std::uint64_t current,const Plan& next,std::uint64_t one)const{
+        if(!one||current%one||next.pool%one)throw std::invalid_argument("unaligned resize");
+        auto target=next.pool;
+        if(next.available<next.cap)target=(target>slack_?target-slack_:0)/one*one;
+        const bool full=next.pool==next.cap/one*one;
+        if(target<=current||(!full&&target-current<min_growth_))return std::nullopt;
+        return target;
+    }
 };
+// Windows reports released VRAM late. Deciding again before it shows up
+// looks like continued pressure and releases more, and then more again.
+// Returns true when most of the release is visible.
+template<class Free,class Pause> bool wait_for_release(std::uint64_t before,std::uint64_t released,
+        Free&& free,Pause&& pause,unsigned attempts=40){
+    if(!released)return true;
+    const auto expected=add_saturated(before,released-released/4);
+    for(unsigned i=0;i<attempts;++i){if(free()>=expected)return true;pause();}
+    return free()>=expected;
+}
 inline std::filesystem::path rule_path(){
     if(auto* v=std::getenv("ROOTS_RAX_RUNTIME_RULE"))return std::filesystem::path(v);
     return {};

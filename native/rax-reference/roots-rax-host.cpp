@@ -640,12 +640,26 @@ int main(int argc,char** argv)try{
                         <<" cap_bytes="<<next.cap<<" floor_bytes="<<next.floor
                         <<" target_bytes="<<*target<<std::endl;
                     if(!executor.elastic_pool()){resize_to(*target);return false;}
+                    const auto held=executor.pool_bytes();
+                    const auto before=std::uint64_t(free_gpu());
                     executor.resize_pool(*target);
+                    if(executor.pool_bytes()<held&&!policy::wait_for_release(before,held-executor.pool_bytes(),
+                        []{return std::uint64_t(free_gpu());},[]{std::this_thread::sleep_for(std::chrono::milliseconds(25));}))
+                        std::cout<<"rax_pool_release_visible=no released_bytes="<<held-executor.pool_bytes()<<std::endl;
                     resumed=true; // monotone shrink only during this command
                 }
             };
             if(!announced){
                 if(!reconcile(true))return;
+                if(executor.elastic_pool()){
+                    next=model.plan(executor.pool_bytes());
+                    if(const auto target=resize.regrow(executor.pool_bytes(),next,model.expert_bytes())){
+                        std::cout<<"rax_pool_startup_regrow=yes current_bytes="<<executor.pool_bytes()
+                            <<" target_bytes="<<*target<<" available_bytes="<<next.available<<std::endl;
+                        executor.resize_pool(*target);
+                        if(!reconcile(true))return;
+                    }
+                }
                 executor.warm_ready_profile("startup");
                 next=model.plan(executor.pool_bytes());
                 model.status("rax_api_ready",executor,next);announced=true;
@@ -654,6 +668,7 @@ int main(int argc,char** argv)try{
                 reader=std::thread([transport]{transport->read();});
             }
             bool warm_on_idle=false;
+            auto idle_pool_check=now_ms();
             for(;;){
                 // Preserve the command across safe pool replacement.
                 // A resumed command may shrink again but cannot grow.
@@ -665,6 +680,14 @@ int main(int argc,char** argv)try{
                     else if(warm_on_idle){
                         warm_on_idle=false;
                         executor.warm_ready_profile("idle");
+                    }else if(executor.elastic_pool()&&now_ms()-idle_pool_check>=1000){
+                        // Between turns, give back VRAM another program
+                        // needs and take back what has become free. The
+                        // growth cooldown and stability rules still apply.
+                        idle_pool_check=now_ms();
+                        const auto held=executor.pool_bytes();
+                        (void)reconcile(false);
+                        warm_on_idle=executor.pool_bytes()!=held;
                     }
                 })){done=true;return;}
                 auto& line=command.line;
