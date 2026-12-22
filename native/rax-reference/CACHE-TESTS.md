@@ -33,20 +33,30 @@ The long sequence uses cheap integer keys at the previously reported 139-slot ge
 
 First build time depends on the compiler and CUDA toolchain; subsequent runs execute only the small tests. CPU checks can run in parallel; GPU checks run serially. Temporary archives are cleaned up by their fixtures.
 
-## Which layer makes new text fast
+## What makes sampled text fast
 
-The operation memo is exact: it hits only while the answer is token-for-token
-the start of an earlier one. The expert pool is what carries over to new text.
-Six sampled Gemma 26B runs on 2026-12-22 fit `ms/token = 7.9 + 0.33 * experts
-fetched from RAM per token` (R2 0.995); memo hit rate added nothing to the fit.
+Every expert read from system RAM costs about 0.3 ms per token. Six sampled
+Gemma 26B runs on 2026-12-22 fit `ms/token = 7.9 + 0.33 * experts from RAM`
+(R2 0.995). Two layers remove those reads, and both approach the same limit of
+roughly 120 tokens/s on that machine:
 
-- Watch `from RAM N experts/token`, not the memo hit count.
-- `ready-groups.h` keeps a long (4096 token) and a recent (48 token) memory of
-  executed routes. Exact replays teach at a quarter weight.
-- Disk keeps memo records that needed an expert from RAM or were reused. All
-  others stay in the live table for the session only.
-- Automatic memo tables stop at 4 GiB, because the table is pinned before Ready.
-  `--operation-memo-mib` still sets an exact larger budget.
+- The operation memo skips experts entirely, but only while an answer is token
+  for token the start of an earlier one. `answer-paths.h` records which token
+  followed each exact context. With `--familiar N`, a sampled token that would
+  leave every earlier answer is drawn again, in N percent of such cases, among
+  the known tokens the model already considers plausible. It never overrides
+  the end of an answer. Default 50 for sampling, 0 with a fixed seed.
+- The expert pool carries over to new wording. `ready-groups.h` keeps a long
+  (4096 token) and a recent (48 token) memory of executed routes. Exact replays
+  teach at a quarter weight.
+
+Watch `from RAM N experts/token` and the GPU pool size in the run and MEOW
+summaries. Automatic memo tables stop at 4 GiB, because the table is pinned
+before Ready; `--operation-memo-mib` still sets an exact larger budget. In a
+full table, results that needed an expert from RAM outlive cheap ones.
+
+A changed conversation keeps its KV state up to the first different token
+(`reason=shared_prefix`), so steering and web evidence do not re-read it all.
 
 ## Runtime linkage diagnostic
 

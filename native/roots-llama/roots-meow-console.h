@@ -417,6 +417,20 @@ static void meow_console(Child& child,Options& o,unsigned cap){
                     append(" | sampler ");append(get(result,"sampling_backend","unknown"));
                     append(" | KV reused ");append(get(result,"prefill_tokens_reused","0"));
                     append("/");append(get(result,"prompt_tokens","0"));
+                    if(result.count("known_path_tokens")){
+                        append(" | followed earlier answers ");append(get(result,"known_path_tokens","0"));
+                        append("/");append(get(result,"generated","0"));
+                    }
+                    if(const auto slots=u64(result,"expert_slots");slots){
+                        // Speed is mostly this: experts read over PCIe.
+                        const auto executed=slots-std::min(slots,u64(result,"expert_memo_slots")),gpu=std::min(executed,u64(result,"expert_gpu_slots"));
+                        const auto positions=std::max<std::uint64_t>(1,u64(result,"prompt_tokens")-std::min(u64(result,"prompt_tokens"),u64(result,"prefill_tokens_reused"))+
+                            u64(result,"decoded_tokens")+u64(result,"knowledge_tokens")+u64(result,"meow_thought_kv"));
+                        std::ostringstream pool;pool<<std::fixed<<std::setprecision(1)<<" | GPU expert hits "<<(executed?100.0*double(gpu)/double(executed):0.0)
+                            <<"% | from RAM "<<double(executed-gpu)/double(positions)<<" experts/token | GPU pool "
+                            <<double(u64(result,"expert_pool_bytes"))/(1ull<<30)<<" GiB";
+                        append(pool.str());
+                    }
                     if(routed){
                         append(" | prefill memo ");append(get(result,"prefill_operation_hits","0"));
                         append("/");append(get(result,"prefill_operation_lookups","0"));

@@ -4,6 +4,15 @@ using roots::rax2::prompt::Memo;
 static void need(bool ok){if(!ok)throw std::runtime_error("prompt memo regression");}
 int main()try{
     std::size_t cases=0;
+    {
+        using roots::rax2::prompt::reusable_prefix;
+        // Full cache: everything up to the change, but one live token.
+        need(reusable_prefix(500,700,0,1024)==500&&reusable_prefix(700,700,0,1024)==699&&reusable_prefix(90,40,0,1024)==39);
+        need(reusable_prefix(0,700,0,1024)==0&&reusable_prefix(5,1,0,1024)==0&&reusable_prefix(500,700,-1,1024)==0);
+        // A pruned window must still hold what the next token attends to.
+        need(reusable_prefix(2000,2100,977,1024)==2000&&reusable_prefix(2000,2100,978,1024)==0);
+        need(reusable_prefix(2000,2100,1,0)==0);
+    }
     // Exhaustively compare exact matching against a separate scalar oracle.
     for(unsigned key=0;key<256;++key)for(unsigned n=1;n<=8;++n){
         std::vector<std::int32_t> input(n+1);

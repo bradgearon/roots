@@ -228,7 +228,9 @@ int verify_kv_vmm(){
 void reply(const Completion& c){
     std::cout<<"rax_api_result prompt_tokens="<<c.prompt_tokens<<" generated="<<c.tokens.size()
         <<" prefill_ms="<<c.prefill_ms<<" decode_ms="<<c.decode_ms
-        <<" sampling_backend="<<c.sampling_backend
+        <<" sampling_backend="<<c.sampling_backend;
+    if(c.known_path_enabled)std::cout<<" known_path_tokens="<<c.known_path_tokens<<" known_path_kept="<<c.known_path_kept;
+    std::cout
         <<" decoded_tokens="<<c.decoded_tokens<<" tokens_per_second="<<(c.decode_ms>0?1000*c.decoded_tokens/c.decode_ms:0)
         <<" stopped="<<(c.stopped?"yes":"no")<<" stop_reason="<<(c.action_stopped?"action_end":c.stopped?"eos":"limit")<<" tokens=";
     if(c.tokens.empty())std::cout<<"-";

@@ -7,6 +7,17 @@
 #include <stdexcept>
 
 namespace roots::rax2::prompt {
+// How much of a live sequence survives when the conversation changed
+// after `common` tokens (live steering, web evidence, a different token
+// split). One token must stay live for logits. A sliding-window cache
+// only holds recent rows: the first evaluated token at `keep` attends to
+// positions after keep-window, so those must still be present.
+inline std::size_t reusable_prefix(std::size_t common,std::size_t input,std::int64_t oldest,std::int64_t window)noexcept{
+    if(input<2||!common||oldest<0)return 0;
+    const auto keep=std::min(common,input-1);
+    const bool complete=oldest==0||(window>0&&oldest<=std::int64_t(keep)-window+1);
+    return complete?keep:0;
+}
 // One model/context-local checkpoint. All keys are exact token sequences;
 // no hashes, addresses, sampled tokens or answer bodies are cached.
 class Memo {

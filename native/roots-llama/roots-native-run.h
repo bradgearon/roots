@@ -45,7 +45,7 @@ struct Options {
     bool web_auto=false;
     unsigned fabric_interval_ms=2000;
     std::wstring selection=L"gpu@auto+elastic+workers",mode=L"chat",prompt=L"Write a short C++ hello world.";
-    std::wstring memo,partial,attention,seed,temperature,top_p,top_k;
+    std::wstring memo,partial,attention,seed,temperature,top_p,top_k,familiar;
     bool kv_publish_async=false,mesh_value_early=false;
     unsigned layers=30,context=0,threads=20,batch=24,tokens=0,benchmark=0,routed_prefill_width=0;
     bool interactive=false,meow=false,meow_think=false,elastic=false,verbose=false,has_prompt=false,has_memo=false,has_partial=false,check_args=false,check_model=false,accept_cache_upgrade=false,greedy=false,full_sample=false,anchored=false;
@@ -65,6 +65,7 @@ static void help(){
         <<"  --routed-prefill-width N (1..32, default 8; 1 selects serial prefill)\n"
         <<"  --seed N | --temperature N | --top-p N | --top-k N (0 disables top-k)\n"
         <<"  --greedy (exact replay) | --sample (default) | --anchored (deterministic variants)\n"
+        <<"  --familiar 0..100: how often sampling stays on earlier answers it could leave (default 50; 0 is plain sampling)\n"
         <<"  Benchmarks default to greedy unless sampling is explicitly requested.\n"
         <<"Native C++ console and retained C++ RAX host; no Python required.\n";
 }
@@ -118,6 +119,7 @@ static Options parse(int argc,wchar_t** argv){
             (key==L"--temperature"?o.temperature:o.top_p)=v;
         }
         else if(key==L"--top-k"){o.top_k=value();integer(o.top_k,1048576,"top-k");}
+        else if(key==L"--familiar"){o.familiar=value();integer(o.familiar,100,"familiar percentage");}
         else if(!assigned&&key==L"--anchored")o.anchored=true;
         else if(!assigned&&key==L"--greedy")o.greedy=true;
         else if(!assigned&&key==L"--sample")o.full_sample=true;
@@ -168,6 +170,10 @@ static Options parse(int argc,wchar_t** argv){
     // Interactive and prompt runs default to full sampling; only benchmark
     // runs default to deterministic replay unless explicitly overridden.
     if(o.benchmark&&o.seed.empty()&&!o.full_sample&&!o.anchored&&!custom)o.greedy=true;
+    if(!o.familiar.empty()&&(o.greedy||o.anchored))throw std::runtime_error("--familiar requires --sample");
+    // Ordinary sampling stays on text the memo already holds about half
+    // the time it would leave it. A fixed seed or benchmark stays plain.
+    if(o.familiar.empty())o.familiar=o.greedy||o.anchored||o.benchmark||!o.seed.empty()?L"0":L"50";
     return o;
 }
 static void print_options(const Options& o){
@@ -177,6 +183,7 @@ static void print_options(const Options& o){
         <<"  |  prompt_bytes="<<(o.interactive?0:utf8(o.prompt).size())
         <<"  |  sampling="<<(o.greedy?"greedy":o.anchored?"anchored":"sample")
         <<"  |  seed="<<(o.greedy?"none":o.seed.empty()?"auto":utf8(o.seed))
+        <<"  |  familiar="<<utf8(o.familiar)
         <<"  |  room="<<(o.room_dir.empty()?"no":"yes")
         <<"  |  web_spool="<<(o.web_spool.empty()?"no":"yes")
         <<"  |  web_auto="<<(o.web_auto?"yes":"no")<<"\n"<<std::flush;
@@ -519,6 +526,7 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     settings.set(L"ROOTS_RAX_SKIP_CHAT_PROBE",o.mode==L"chat"?L"":L"1");
     settings.set(L"ROOTS_RAX_SAMPLING",o.greedy?L"greedy":o.anchored?L"anchored":L"sample");
     settings.set(L"ROOTS_RAX_SEED",o.seed);
+    settings.set(L"ROOTS_RAX_FAMILIAR",o.familiar);
     if(!o.temperature.empty())settings.set(L"ROOTS_RAX_TEMPERATURE",o.temperature);
     if(!o.top_p.empty())settings.set(L"ROOTS_RAX_TOP_P",o.top_p);
     if(!o.top_k.empty())settings.set(L"ROOTS_RAX_TOP_K",o.top_k);
@@ -555,7 +563,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
     const auto elapsed=std::chrono::duration<double>(Clock::now()-start).count();
     std::cout<<std::fixed<<std::setprecision(1)<<" Ready in "<<elapsed<<"s  |  "<<cap<<" context  |  "<<utf8(o.mode)<<" mode\n";
     if(get(status,"model_route")=="paged_routed"){
-        std::cout<<" RAX paged experts  |  "<<double(u64(status,"pool_bytes"))/(1ull<<30)<<" GiB GPU pool  |  "<<get(status,"workers","?")<<" workers  |  live KV "<<get(status,"live_chat_kv","no")<<'\n';
+        std::cout<<" RAX paged experts  |  "<<double(u64(status,"pool_bytes"))/(1ull<<30)<<" GiB GPU pool  |  "
+            <<double(u64(status,"gpu_free_bytes"))/(1ull<<30)<<" GiB VRAM still free, keeps "<<double(u64(status,"floor_bytes"))/(1ull<<30)<<"  |  "<<get(status,"workers","?")<<" workers  |  live KV "<<get(status,"live_chat_kv","no")<<'\n';
         std::cout<<" Operation memo  |  "<<(u64(status,"operation_memo_bytes")?"enabled":"disabled")
             <<"  |  "<<double(u64(status,"operation_memo_bytes"))/(1ull<<20)<<" MiB RAM  |  "
             <<u64(status,"persistent_operation_records_restored")+u64(status,"persistent_operation_records_imported")<<" restored records\n";
@@ -614,6 +623,8 @@ static int run(int argc,wchar_t** argv,const fs::path& bin,const fs::path& root)
         std::cout<<"  |  operation memo "<<u64(result,result.count("operation_memo_hits")?"operation_memo_hits":"dense_memo_hits")
             <<"/"<<u64(result,result.count("operation_memo_lookups")?"operation_memo_lookups":"dense_memo_lookups")
             <<"  |  bypassed "<<u64(result,"operation_memo_bypassed_nodes")<<"  |  shared prep "<<u64(result,"routed_prepared_reuses")<<'\n';
+        if(result.count("known_path_tokens"))std::cout<<" Earlier answers  |  "<<u64(result,"known_path_tokens")<<" of "<<u64(result,"generated")
+            <<" tokens followed one  |  "<<u64(result,"known_path_kept")<<" kept by --familiar "<<utf8(o.familiar)<<'\n';
         if(result.count("dense_memo_persistent"))std::cout<<" Dense persistence  |  "<<get(result,"dense_memo_persistent")
             <<"  |  "<<u64(result,"dense_memo_restored_records")<<" restored  |  "<<u64(result,"dense_memo_queued_records")
             <<" queued  |  "<<u64(result,"dense_memo_saved_records")<<" written\n";
@@ -843,6 +854,10 @@ static int self_test(){
     const auto benchmark=parse_case({L"roots",L"run",L"--model=x.gguf",L"--benchmark",L"2"});
     if(benchmark.interactive||!benchmark.greedy)throw std::runtime_error("native benchmark option regression");
     const auto seeded=parse_case({L"roots",L"run",L"--model=x.gguf",L"--seed",L"42"});
+    if(prompt.familiar!=L"50"||meow.familiar!=L"50"||seeded.familiar!=L"0"||benchmark.familiar!=L"0"||
+        parse_case({L"roots",L"run",L"--model=x.gguf",L"--greedy"}).familiar!=L"0"||
+        parse_case({L"roots",L"run",L"--model=x.gguf",L"--familiar",L"80"}).familiar!=L"80")
+        throw std::runtime_error("native familiar option regression");
     if(prompt.greedy||prompt.full_sample||interactive.greedy||interactive.full_sample||meow.greedy||seeded.greedy||seeded.full_sample||seeded.seed!=L"42"||
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--sample"}).full_sample||
         !parse_case({L"roots",L"run",L"--model=x.gguf",L"--greedy"}).greedy)

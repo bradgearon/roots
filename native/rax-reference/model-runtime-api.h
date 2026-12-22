@@ -10,6 +10,7 @@
 #include "dense-negative-profile.h"
 #include "positive-profile-registry.h"
 #include "request-sampling.h"
+#include "answer-paths.h"
 #include "lotus-action-stop.h"
 #include "operation-owner-compaction.h"
 #include "llama-context.h"
@@ -93,8 +94,24 @@ inline roots::rax2::sampling::Config request_sampling_config(){
     if(const auto* v=std::getenv("ROOTS_RAX_TOP_K");v&&*v)c.top_k=s::integer(v);
     return c;
 }
+// Percent of the time a sampled word that would leave every earlier
+// answer is drawn again among the words that stay on one. 0 disables.
+inline double request_familiar(){
+    const auto* v=std::getenv("ROOTS_RAX_FAMILIAR");
+    if(!v||!*v)return 0;
+    unsigned n=0;
+    for(const char* p=v;*p;++p){
+        if(*p<'0'||*p>'9'||(n=n*10+unsigned(*p-'0'))>100)throw RequestError("invalid ROOTS_RAX_FAMILIAR");
+    }
+    return n/100.0;
+}
 class RequestSampler{
     roots::rax2::sampling::Config config_;
+    double familiar_=0;
+    std::mt19937 path_rng_;
+    const llama_vocab* vocab_=nullptr;
+    const roots::rax2::paths::Children* known_=nullptr;
+    unsigned kept_=0;
     std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> chain_{
         llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free};
     std::vector<llama_token_data> candidates_;
@@ -119,8 +136,23 @@ public:
         llama_token_data_array data{candidates_.data(),candidates_.size(),-1,sorted};
         llama_sampler_apply(chain_.get(),&data);
         need(data.selected>=0&&std::size_t(data.selected)<data.size,"invalid sampled token");
-        return Token(data.data[data.selected].id);
+        const auto sampled=std::size_t(data.selected);
+        // Ending the answer is always the model's own decision.
+        if(!known_||!(familiar_>0)||llama_vocab_is_eog(vocab_,data.data[sampled].id))return Token(data.data[sampled].id);
+        std::uniform_real_distribution<double> unit(0,1);
+        const auto decide=unit(path_rng_),draw=unit(path_rng_);
+        const auto chosen=roots::rax2::paths::stay(data.size,sampled,
+            [&](std::size_t i){return double(data.data[i].p);},
+            [&](std::size_t i){return roots::rax2::paths::contains(known_,data.data[i].id);},familiar_,decide,draw);
+        kept_+=chosen!=sampled;
+        return Token(data.data[chosen].id);
     }
+    void familiar(double strength,std::uint32_t seed,const llama_vocab* vocab){
+        familiar_=strength;path_rng_.seed(seed^0x5bd1e995u);vocab_=vocab;
+    }
+    // Words that continue an earlier answer from exactly this context.
+    void known(const roots::rax2::paths::Children* next)noexcept{known_=next;}
+    unsigned kept()const noexcept{return kept_;}
     Token sample(const float* logits,unsigned nv){
         need(logits&&nv,"native logits");
         roots::rax2::sampling::select(logits,nv,candidate_limit(nv),candidates_);
@@ -225,6 +257,8 @@ struct Completion {
     std::uint64_t worker_dma_bytes=0,worker_prefetch_bytes=0,worker_evictions=0,worker_resident_bytes=0,worker_budget_bytes=0;
     std::string execution_route,rax_profile;
     std::string sampling_backend="greedy";
+    bool known_path_enabled=false;
+    unsigned known_path_tokens=0,known_path_kept=0;
     std::uint64_t rax_host_submissions=0;
     std::uint64_t expert_slots=0,expert_gpu_slots=0,expert_upload_bytes=0,expert_evictions=0,expert_pool_bytes=0,expert_populated_bytes=0;
     double backfill_ms=0;
@@ -356,6 +390,19 @@ class ResidentModel {
     std::vector<Qualification> teachers_;
     // Actual decoded sequence in the existing resident context, not a second KV cache.
     std::vector<Token> live_chat_prefix_;
+    std::unique_ptr<roots::rax2::paths::Memory> answer_paths_;
+    roots::rax2::paths::Memory& answer_paths(){
+        if(!answer_paths_){
+            // Beside the operation archive it describes: another model or
+            // tensor layout has its own tokens and its own results.
+            std::filesystem::path file;
+            if(!operation_owner_root_.empty()&&operation_owner_ref_&&!operation_owner_explicit_)
+                file=operation_owner_root_/"answer-paths-v1"/(operation_owner_ref_.identity+".paths");
+            answer_paths_=std::make_unique<roots::rax2::paths::Memory>(file);
+            std::cout<<"rax_answer_paths=yes known_edges="<<answer_paths_->size()<<" persistent="<<(file.empty()?"no":"yes")<<std::endl;
+        }
+        return *answer_paths_;
+    }
     // Preserve the actual sampled token IDs separately from the decoded
     // prefix (the final sampled token may not have been fed at a limit).
     std::vector<Token> live_chat_all_tokens_;
@@ -1657,11 +1704,16 @@ private:
         validate(input,n);
         std::optional<RequestSampler> sampler;
         std::optional<AnchoredSampler> anchored;
+        roots::rax2::paths::Memory* familiar=nullptr;
         if(sample_request&&!observe&&!roots::rax2::cognition::active){
             const auto seed=request_sampling_seed();
             if(request_full_sampling()){
                 const auto config=request_sampling_config();
                 sampler.emplace(seed,config);
+                if(const auto strength=request_familiar();strength>0&&config.temperature>0&&!catalog_.fixed_resident()){
+                    sampler->familiar(strength,seed,vocab_);
+                    familiar=&answer_paths();
+                }
                 std::cout<<"rax_sampling mode=sample seed="<<seed<<" temperature="<<config.temperature
                     <<" top_k="<<config.top_k<<" top_p="<<config.top_p<<" exact_top_k=yes"<<std::endl;
             }else{
@@ -1721,11 +1773,23 @@ private:
                 input.begin(),input.end()).first-live_chat_prefix_.begin());
             const auto maxpos=llama_memory_seq_pos_max(llama_get_memory(context_.get()),0);
             if(common==cached&&cached<input.size()&&maxpos==llama_pos(cached-1))position=cached;
+            else if(maxpos==llama_pos(cached-1)){
+                // Steering, web evidence and re-split words change the
+                // conversation somewhere in the middle. Keep everything
+                // before that point instead of reading it all again,
+                // unless a saved checkpoint already covers more.
+                auto memory=llama_get_memory(context_.get());
+                const auto keep=roots::rax2::prompt::reusable_prefix(common,input.size(),
+                    llama_memory_seq_pos_min(memory,0),llama_model_n_swa(loaded_.model.get()));
+                const auto checkpoint=use_memo&&memo_qualified_&&memo_?memo_->match(input):0;
+                if(keep>checkpoint&&llama_memory_seq_rm(memory,0,llama_pos(keep),-1)&&
+                    llama_memory_seq_pos_max(memory,0)==llama_pos(keep-1))position=keep;
+            }
             std::cout<<"rax_live_chat_kv="<<(position?"reused":"cold")
                 <<" cached_tokens="<<cached<<" matched_tokens="<<common
                 <<" input_tokens="<<input.size()<<" gpu_kv_position="<<maxpos
                 <<" prefill_tokens="<<input.size()-position
-                <<" reason="<<(position?"exact_prefix":common!=cached?"prefix_changed":
+                <<" reason="<<(position==cached?"exact_prefix":position?"shared_prefix":common!=cached?"prefix_changed":
                     cached>=input.size()?"no_new_tokens":"kv_position_changed")<<std::endl;
         }
         if(!position)reset();
@@ -2053,10 +2117,20 @@ private:
                 <<" relevance="<<unsigned(state.relevance)<<" related_region="<<thinker->related_region()
                 <<" sampled="<<generated<<" kv_tokens="<<position-begin<<std::endl;
         };
+        // Follow every token that is actually fed, including live updates,
+        // so a known path means the same context for the operation memo.
+        std::size_t followed=0;
+        if(familiar){familiar->begin(input);followed=input.size();out.known_path_enabled=true;}
         for(unsigned i=0;i<n;++i){
             ingest();
             i=unsigned(out.tokens.size()); // buffered reconsideration restarts output budget
             if(thinker){think();ingest();}
+            if(familiar){
+                if(knowledge&&knowledge_history.size()!=followed){
+                    familiar->begin(knowledge_history);followed=knowledge_history.size();
+                }
+                sampler->known(familiar->known());
+            }
             auto next=sampler?(backend_top_k?sampler->sample_backend(context_.get(),nv_):sampler->sample(logits,nv_)):
                 Token(top_finite(logits,nv_));
             if(anchored){
@@ -2071,12 +2145,14 @@ private:
             const auto signature=sample_uncertainty?meow::signature(logits,nv_,unsigned(next)):meow::Signature{};
             const auto ambiguity=signature.ambiguity;
             if(llama_vocab_is_eog(vocab_,next)){out.stopped=true;break;}
+            if(familiar)out.known_path_tokens+=roots::rax2::paths::contains(familiar->known(),next);
             out.tokens.push_back(next);
             const auto text=piece(next);out.content+=text;
             if(text.empty())text_identity=false;
             if(sink&&!text.empty())sink(text);
             if(i+1<n){
                 logits=feed(next);++out.decoded_tokens;
+                if(familiar){familiar->follow(next);++followed;}
                 if(knowledge)knowledge_history.push_back(next);
                 if(thinker){
                     thinker->observe(unsigned(position-1),std::uint32_t(next),ambiguity,sample_uncertainty,
@@ -2097,6 +2173,10 @@ private:
             out.knowledge_pending=retired.pending;out.knowledge_rejected+=retired.rejected;
         }
         out.decode_ms=elapsed(start);
+        if(familiar){
+            out.known_path_kept=sampler->kept();sampler->known(nullptr);
+            if(!familiar->save())std::cerr<<"rax_answer_paths_saved=no\n";
+        }
         progress(out.action_stopped?"action_end":out.stopped?"eos":"complete",out.tokens.size(),n,true);
         if(live){
             if(knowledge)live_chat_prefix_=std::move(knowledge_history);
