@@ -614,7 +614,7 @@ class ResidentModel {
                 try{
                     chosen=persist::compact_operation_owner(operation_owner_root_,chosen,target,catalog_.specs.size(),
                         stride,record_geometry,geometry.profile_bytes(),catalog_.file_bytes,
-                        outgrown?std::max(1u,target/5*3):target);
+                        outgrown?std::max(1u,target/4*3):target);
                     operation_owner_resized_=true;
                     path=persist::operation_archive_path(operation_owner_root_,chosen);
                 }catch(const std::exception& ex){

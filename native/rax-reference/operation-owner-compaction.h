@@ -1,6 +1,7 @@
 #pragma once
 #include "persistent-memo.h"
 #include "operation-memo-layout.h"
+#include <tuple>
 namespace roots::rax2::persist {
 // Caller owns the exclusive model owner lock. Create a smaller sibling
 // and publish only after all checksum-verified records have been written.
@@ -10,7 +11,8 @@ inline OperationOwnerRef compact_operation_owner(const fs::path& root,
         std::size_t stride,const std::vector<std::pair<unsigned,unsigned>>& geometry,std::uint64_t profile_bytes,
         std::uint64_t source_bytes,unsigned keep=UINT32_MAX){
     // `keep` leaves room for new work after an automatic trim. Records
-    // are taken in reuse order: repeated first, then recent, then the rest.
+    // are taken in reuse order: repeated first, then recent, then the
+    // ones that had to fetch an expert from RAM, then the rest.
     namespace om=roots::rax2::operation_memo;
     if(!keep||!source||!slots||slots>=source.slots||!projections||!stride||stride%4||
         geometry.size()!=projections||projections>SIZE_MAX/source.slots||slots>SIZE_MAX/stride||
@@ -62,8 +64,8 @@ inline OperationOwnerRef compact_operation_owner(const fs::path& root,
             if(!heat.empty())std::stable_sort(order.begin(),order.end(),[&](unsigned a,unsigned b){
                 const auto rank=[&](unsigned i){
                     const auto s=heat[layer*source.slots+i];
-                    return std::pair{(s&om::repeat_bit)!=0,
-                        (s&om::priority_mask)?(4u-((s&om::age_mask)>>28)):0u};
+                    return std::tuple{(s&om::repeat_bit)!=0,
+                        (s&om::priority_mask)?(4u-((s&om::age_mask)>>28)):0u,(s&om::costly_bit)!=0};
                 };
                 return rank(a)>rank(b);
             });

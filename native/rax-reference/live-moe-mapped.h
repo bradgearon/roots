@@ -87,7 +87,7 @@ class MappedExecutor final:public Executor {
     std::uint8_t* operation_host_=nullptr;
     roots::rax2::persist::Store* persistent_=nullptr,*routing_persistent_=nullptr;
     std::set<std::size_t> dirty_records_;
-    std::vector<unsigned char> restored_record_slots_,operation_persisted_;
+    std::vector<unsigned char> restored_record_slots_,operation_persisted_,operation_costly_;
     bool audit_queued_=false;
     unsigned batch_count_=1,batch_slice_=0;
     std::vector<std::uint64_t> operation_slot_turn_;
@@ -367,7 +367,7 @@ public:
                     // records before any token executes, including after
                     // a resize which does not repeat model qualification.
                     seed_restored_priorities(initial_archive_restore?"restore":"pool_bind");
-                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=host_served_or_reused full_table_policy=recency_third_stable_rest protect_repeated_hits=yes grow_owner=on_next_startup overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
+                    std::cout<<"rax_operation_retention=observed_execution decode_admission=every_token disk_admission=all_retained_records full_table_policy=recency_third_stable_rest protect_repeated_hits=yes grow_owner=on_next_startup overflow_ways=32 directory=gpu_local bytes="<<score_bytes*2<<std::endl;
                 }
             }
             if(compact_entries_){
@@ -679,19 +679,21 @@ public:
                     // Do not overwrite an unseen disk slot when a
                     // diagnostic partial restore was explicitly requested.
                     // Ordinary owners restore fully. The writer owns
-                    // immutable snapshots. resident_ still describes the
-                    // table this token executed with.
-                    unsigned host_experts=0;
-                    for(std::size_t j=0;j<slots;++j){
-                        need(packet[slots+j]<experts,"mapped routed ID/status");
-                        host_experts+=!resident_[i*experts+packet[slots+j]];
-                    }
+                    // immutable snapshots.
                     if(!memo_hit)operation_persisted_[index]=0;
-                    if(!operation_persisted_[index]&&
-                        roots::rax2::operation_memo::worth_persisting(memo_hit,host_experts)){
+                    if(!operation_persisted_[index]){
                         dirty_records_.insert(index);
                         operation_persisted_[index]=1;
                     }
+                }
+                if(!memo_hit&&record<catalog_.operation_memo_slots&&!operation_costly_.empty()){
+                    // resident_ still describes the table this token used.
+                    bool fetched=false;
+                    for(std::size_t j=0;j<slots;++j){
+                        need(packet[slots+j]<experts,"mapped routed ID/status");
+                        fetched|=!resident_[i*experts+packet[slots+j]];
+                    }
+                    operation_costly_[i*std::size_t(catalog_.operation_memo_slots)+record]=fetched;
                 }
                 if(request_active_&&!memo_hit){
                     if(record==catalog_.operation_memo_slots)++operation_admission_rejections_;
@@ -787,7 +789,7 @@ public:
         need(!active_&&!request_active_,"operation memo reset boundary");
         if(operation_host_)std::memset(operation_host_,0,mem::host_size(catalog_.operation_memo_bytes));
         dirty_records_.clear();
-        restored_record_slots_.clear();operation_persisted_.clear();
+        restored_record_slots_.clear();operation_persisted_.clear();operation_costly_.clear();
         operation_slot_turn_.clear();live_operation_records_=0;
         if(operation_scores_){
             ck(cudaMemset(operation_scores_,0,catalog_.specs.size()*std::size_t(catalog_.operation_memo_slots)*8));
@@ -806,6 +808,8 @@ public:
         if(persistent_)persistent_->load_operation_heat(metadata);
         operation_slot_turn_.assign(count,UINT64_MAX);
         operation_persisted_.assign(count,0);
+        operation_costly_.resize(count);
+        for(std::size_t i=0;i<count;++i)operation_costly_[i]=(metadata[i]&roots::rax2::operation_memo::costly_bit)!=0;
         live_operation_records_=populated;
         for(std::size_t i=0;i<count;++i)if(metadata[count+i]){
             operation_slot_turn_[i]=0;operation_persisted_[i]=1;
@@ -1128,8 +1132,11 @@ public:
             ck(cudaMemcpy(metadata.data(),operation_scores_,count*8,cudaMemcpyDeviceToHost));
             // Retain real reuse/age across process restarts as well as
             // turns; fingerprints make the sidecar advisory per slot.
-            for(std::size_t i=0;i<count;++i)
+            for(std::size_t i=0;i<count;++i){
+                if(operation_costly_.size()==count&&operation_costly_[i])
+                    metadata[i]=roots::rax2::operation_memo::mark_costly(metadata[i]);
                 metadata[i]=roots::rax2::operation_memo::retire_priority(metadata[i]);
+            }
             ck(cudaMemcpy(operation_scores_,metadata.data(),count*4,cudaMemcpyHostToDevice));
             if(persistent_){
                 if(operation_persisted_.size()==count)

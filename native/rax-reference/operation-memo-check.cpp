@@ -230,8 +230,18 @@ int main()try{
             // The automatic limit must hold a full table and stop there.
             const auto top=slots_for(automatic_table_bytes,30,56356/4);
             need(top==2540&&growth_slots(top,top,top*30ull,top*30ull)==top);
-            // Disk keeps what replay can actually make cheaper.
-            need(!worth_persisting(false,0)&&worth_persisting(false,1)&&worth_persisting(true,0));
+            // A full neighborhood gives up cheap results before ones that
+            // had to fetch an expert from RAM; those still expire unused.
+            std::uint32_t full[32];
+            for(unsigned i=0;i<32;++i)full[i]=i%2?mark_costly(100+i):100+i;
+            for(unsigned round=0;round<16;++round){
+                const auto at=split_slot({0,4},32,32,32,full,key_priority(round+1));
+                need(at<32&&!(full[at]&costly_bit));full[at]=observed_bit|0x07ffffffu;
+            }
+            auto held=mark_costly(admitted_priority(key_priority(9)));
+            held=retire_priority(held);need(held&costly_bit);
+            for(unsigned i=0;i<4;++i)held=retire_priority(held);
+            need(held==0&&mark_costly(0)==0&&!(key_priority(12345)&costly_bit));
         }
         std::cout<<"rax_scan_resistance=yes decode_replay="<<a.second+b.second
             <<" restored_decode_replay="<<ar.second+br.second<<" idle_aging=yes\n";

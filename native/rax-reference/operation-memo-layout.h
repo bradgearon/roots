@@ -135,8 +135,16 @@ inline constexpr std::uint32_t observed_bit=0x40000000u;
 inline constexpr std::uint32_t age_mask=0x30000000u;
 inline constexpr std::uint32_t age_step=0x10000000u;
 inline constexpr std::uint32_t priority_mask=0x0fffffffu;
+// Top priority bit: computing this result fetched an expert from system
+// RAM, so replaying it saves the most. New keys never carry the bit, so
+// in a full table such a record outlives every cheap one: always through
+// the next request, and in the stable slots until it ages out unused.
+inline constexpr std::uint32_t costly_bit=0x08000000u;
+inline std::uint32_t mark_costly(std::uint32_t score)noexcept{
+    return score&priority_mask?score|costly_bit:score;
+}
 ROOTS_MEMO_HD inline std::uint32_t key_priority(std::uint32_t fp){
-    const auto p=mix(fp,0x85ebca6bu)&priority_mask;
+    const auto p=mix(fp,0x85ebca6bu)&(priority_mask^costly_bit);
     return p?p:1;
 }
 ROOTS_MEMO_HD inline std::uint32_t retention_value(std::uint32_t score){
@@ -209,7 +217,7 @@ ROOTS_MEMO_HD inline unsigned split_slot(Bucket b,unsigned width,unsigned count,
         const auto rank=score&priority_mask;
         if(at%3u){
             if(stable==count||rank<low){stable=at;low=rank;}
-        }else if(!(score&observed_bit)){
+        }else if(!(score&observed_bit)&&!((score&costly_bit)&&!(score&age_mask))){
             const auto age=score&age_mask;
             if(recent==count||age>best_age||(age==best_age&&rank<best_rank)){
                 recent=at;best_age=age;best_rank=rank;
@@ -316,14 +324,6 @@ inline bool import_record(std::uint32_t* table,unsigned count,std::size_t stride
     auto* dst=table+std::size_t(free)*stride;
     for(std::size_t j=0;j<stride;++j)dst[j]=record[j];
     inserted=free;return true;
-}
-// What earns a place on disk. A record whose experts were all resident
-// saves nothing on replay: recomputing it costs the same as a lookup.
-// Keep results that had to fetch an expert from system RAM, and any
-// result that has actually been reused. Everything still stays in the
-// live table for the rest of the session.
-inline constexpr bool worth_persisting(bool memo_hit,unsigned host_experts)noexcept{
-    return memo_hit||host_experts!=0;
 }
 inline bool use_exact_memo(bool allocated,bool request_active,bool qualification_enabled)noexcept{
     return allocated&&(request_active||qualification_enabled);
