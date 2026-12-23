@@ -26,7 +26,7 @@ internal static class RaxModelApi
         if (string.IsNullOrWhiteSpace(model)) return null;
         string key = Environment.GetEnvironmentVariable("ROOTS_RESIDENT_API_KEY") ?? "";
         model = Path.GetFullPath(model, root);
-        string exe = Path.GetFullPath(Setting("ROOTS_RAX_HOST_EXE", "build/rax-live/Release/roots-rax-host.exe"), root);
+        string exe = Path.GetFullPath(Setting("ROOTS_RAX_HOST_EXE", "build/rax-ordered/Release/roots-rax-host.exe"), root);
         string adapter = Path.Combine(root, "native", "memory-fabric", "serve-gemma-native.py");
         foreach (string file in new[] { model, exe, adapter })
             if (!File.Exists(file)) throw new FileNotFoundException("RAX model API input not found", file);

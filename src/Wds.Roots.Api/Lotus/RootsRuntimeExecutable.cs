@@ -19,8 +19,8 @@ public static class RootsRuntimeExecutable
         foreach(string origin in new[]{repository??Directory.GetCurrentDirectory(),AppContext.BaseDirectory}){
             for(DirectoryInfo? dir=new DirectoryInfo(Path.GetFullPath(origin));dir!=null;dir=dir.Parent){
                 foreach(string candidate in new[]{
-                    Path.Combine(dir.FullName,"build","rax-live","Release",name),
-                    Path.Combine(dir.FullName,"build","rax-live",name),
+                    Path.Combine(dir.FullName,"build","rax-ordered","Release",name),
+                    Path.Combine(dir.FullName,"build","rax-ordered",name),
                     Path.Combine(dir.FullName,"bin",name),Path.Combine(dir.FullName,name)})
                     if(File.Exists(candidate)&&(OperatingSystem.IsWindows()||new FileInfo(candidate).Length>4096))
                         return candidate;
